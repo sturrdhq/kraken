@@ -1,7 +1,7 @@
 // Works with paths such as `docs/index.html`, without looking at any files. The parts of a path are
 // separated by `/`, as on macOS and Linux.
 
-pub fn is_absolute(path: &str) -> bool { return is_slash(path, 0) }
+pub fn is_absolute(path: &str) -> bool { return path.starts_with("/") }
 
 /// Puts `path` after `folder`, with one `/` between them. An empty `folder` is the current folder.
 ///
@@ -13,7 +13,7 @@ pub fn join(folder: &str, path: &str) -> str {
     let rest = path[start..path.len()]
     if folder.is_empty() { return rest.copy() }
     if rest.is_empty() { return folder.copy() }
-    let between = is_slash(folder, folder.len() - 1) ? "" : "/"
+    let between = folder.ends_with("/") ? "" : "/"
     return f"{folder}{between}{rest}"
 }
 
@@ -27,11 +27,9 @@ pub fn join(folder: &str, path: &str) -> str {
 /// `folder` can still point to a place outside it.
 pub fn join_inside(folder: &str, path: &str) -> str? {
     if is_absolute(path) { return none }
-    for i in 0..path.len() {
-        if (path.slice(i, i + 1) else "") == "\0" { return none }
-    }
+    if path.contains("\0") { return none }
     let inside = clean(path)
-    if &inside == ".." || (inside.slice(0, 3) else "") == "../" { return none }
+    if &inside == ".." || inside.starts_with("../") { return none }
     if &inside == "." { return folder.is_empty() ? inside : folder.copy() }
     return join(folder, &inside)
 }
@@ -44,11 +42,7 @@ pub fn join_inside(folder: &str, path: &str) -> str? {
 pub fn clean(path: &str) -> str {
     let absolute = is_absolute(path)
     let mut parts: [&str] = []
-    let mut start = 0usize
-    for i in 0..path.len() + 1 {
-        if i < path.len() && !is_slash(path, i) { continue }
-        let part = path[start..i]
-        start = i + 1
+    for part in path.split("/") {
         if part.is_empty() || part == "." { continue }
         if part != ".." {
             parts.push(part)
@@ -59,8 +53,11 @@ pub fn clean(path: &str) -> str {
         }
     }
     if parts.is_empty() { return absolute ? str("/") : str(".") }
-    let mut out = absolute ? f"/{parts[0]}" : parts[0].copy()
-    for i in 1..parts.len() { out = f"{out}/{parts[i]}" }
+    let mut out = str("")
+    for i in 0..parts.len() {
+        if i > 0 || absolute { out.push('/') }
+        out.push_str(parts[i])
+    }
     return out
 }
 

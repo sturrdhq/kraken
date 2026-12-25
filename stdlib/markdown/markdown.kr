@@ -1,0 +1,39 @@
+/// A page made from Markdown.
+pub struct Page {
+    pub html: str
+    /// In the order they have on the page. A table of contents links to `#` and the slug of each.
+    pub headings: [Heading]
+}
+
+pub struct Heading {
+    /// 1 for the largest, up to 6.
+    pub level: int
+    /// The text without any tags. Use `escape_html` to put it in a page.
+    pub text: str
+    /// The name for links to this heading, such as `getting-started`. No two on a page are the same.
+    pub slug: str
+}
+
+/// Makes HTML from Markdown, as CommonMark describes it: headings, paragraphs, bold and italic text, code,
+/// links, images, lists, quotes and lines. It also knows the tables of GitHub.
+///
+/// The HTML is safe to put in a page, also if the text comes from someone else. HTML in the text is shown
+/// as text and has no effect, and links that could run a script stay text.
+///
+/// A link can have its address after it, as in `[text](/address)`. It can also have a name, as in
+/// `[text][name]` or just `[name]`, with the address in a line such as `[name]: /address` anywhere on the
+/// page.
+pub fn render(text: &str) -> Page {
+    let reader = Reader.read(text)
+    let mut page = Page(html: str(""), headings: [])
+    let room = text.len() > 100000 ? text.len() : 100000
+    let mut writer = Writer(
+        page: &mut page,
+        links: &reader.links,
+        room: room,
+        slugs: [:],
+        empty_cells: 0,
+    )
+    writer.write_blocks(&reader.blocks, 0, false)
+    return page
+}

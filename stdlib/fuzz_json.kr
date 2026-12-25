@@ -1,0 +1,36 @@
+// Reads texts from `texts.txt` and prints what `parse` makes of each: the value on one line, the value
+// over several lines, or where the error is. `run_tests.py` works out the right answers in Python.
+//
+// Each text comes after a line with its length in bytes, and has a new line after it.
+import { Json, parse } from "json"
+
+fn show(text: &str) {
+    let value = parse(text) else err {
+        print("error", err.line, err.column)
+        return
+    }
+    let short = value.to_text()
+    let long = value.to_pretty()
+    print(&short)
+    print(&long)
+    if !reads_back(&short, &value) || !reads_back(&long, &value) { print("another value") }
+}
+
+fn reads_back(text: &str, value: &Json) -> bool {
+    let again = parse(text) else { return false }
+    return again == *value
+}
+
+fn main() {
+    let texts = read_file("texts.txt") else err {
+        print("can't read texts.txt:", err)
+        return
+    }
+    let mut at = 0usize
+    while at < texts.len() {
+        let start = at + (texts[at..texts.len()].find("\n") else 0) + 1
+        let length = (texts[at..start - 1].parse_int() else 0) as usize
+        show(texts[start..start + length])
+        at = start + length + 1
+    }
+}

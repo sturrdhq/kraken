@@ -1,0 +1,230 @@
+// Reads, uses, builds and writes JSON, and shows the message for each kind of mistake.
+import { Json, Member, parse } from "json"
+
+fn show(text: &str) {
+    let value = parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    print(value.to_text())
+}
+
+fn nested(levels: int) -> str {
+    let mut text = str("")
+    for _ in 0..levels { text = f"[{text}]" }
+    return text
+}
+
+fn main() {
+    print("- values")
+    show("null")
+    show(" [true, false, null] ")
+    show("[0, -0, 1.50, 1E3, 1e-7, 123456789012, 9007199254740993, 1e300, 1e-400]")
+    show(
+        "[\"\", \"a\\\"b\\\\c\\/d\", \"\\b\\f\\n\\r\\t\\u0000\\u001f\\u007f\", \"\\u00e9 \\u4E2D \\ud83d\\uDE00 é中😀\"]",
+    )
+    show("{\"b\": 1, \"a\": {}, \"\": [], \"b\": 2}")
+    show("\r\n\t [ 1 ,\n2 ] ")
+
+    print("- mistakes")
+    show("")
+    show("  ")
+    show("nul")
+    show("nulL")
+    show("True")
+    show("[1, 2")
+    show("[1 2]")
+    show("[1,]")
+    show("[,1]")
+    show("]")
+    show("[1] 2")
+    show("{a: 1}")
+    show("{'a': 1}")
+    show("{\"a\" 1}")
+    show("{\"a\": 1,}")
+    show("{\"a\": 1 \"b\": 2}")
+    show("[01]")
+    show("-")
+    show("+1")
+    show(".5")
+    show("5.")
+    show("1e")
+    show("1e+")
+    show("0x10")
+    show("NaN")
+    show("[1, -1e999]")
+    show("\"abc")
+    show("\"a\nb\"")
+    show("\"a\\xb\"")
+    show("\"\\u12g4\"")
+    show("\"\\u12")
+    show("[\"\\ud83d\"]")
+    show("[\"\\ude00\\ud83d\"]")
+    show("[\"\\ud83d\\u0041\"]")
+    show("\"\\udfff\"")
+    show("\"\\udc00\\udc00\"")
+    show("// text\n1")
+    show("[1,\n  2,\n  \"日本\", x]")
+    show("\u{feff}1")
+
+    print("- levels")
+    let deepest = parse(&nested(128)) else Json.Null
+    print(deepest.to_text() == nested(128))
+    show(&nested(129))
+    let side_by_side = f"[{nested(127)}, {nested(127)}, {nested(127)}]"
+    print((parse(&side_by_side) else Json.Null).to_text().len())
+
+    print("- reading values")
+    let user = parse(
+        "{\"name\": \"Ada\", \"age\": 36, \"admin\": true, \"tags\": [\"x\", 2.5], \"age\": 37}",
+    ) else { return }
+    let name = user.get("name") else { return }
+    print(name.as_str() else "no text", name.as_num() else -1.0, name.is_null())
+    let age = user.get("age") else { return }
+    print(age.as_int() else -1, age.as_num() else -1.0, age.as_str() else "no text")
+    print((user.get("admin") else &Json.Null).as_bool() else false)
+    print(user.get("missing").is_none(), user.at(0).is_none(), name.get("x").is_none())
+    let tags = user.get("tags") else { return }
+    print((tags.at(1) else tags).as_int() else -1, tags.at(2).is_none(), tags.get("x").is_none())
+    for tag in tags.as_array() else { return } { print(tag.to_text()) }
+    for member in user.as_object() else { return } { print(member.name, member.value.to_text()) }
+
+    let numbers = parse(
+        "[9007199254740991, 9007199254740992, -9007199254740991, -9007199254740992, -0, 1e300, 2.5]",
+    ) else {
+        return
+    }
+    for number in numbers.as_array() else { return } { print(number.as_int() else -1) }
+
+    print("- building values")
+    let mut items = [Json.Num(1.0), Json.Bool(false), Json.Null]
+    items.push(Json.Str(str("two \"words\"")))
+    items.push(Json.Array([]))
+    items.push(Json.Object([]))
+    let page = Json.Object([
+        Member.new("title", Json.Str(str("Año"))),
+        Member.new("items", Json.Array(items)),
+        Member.new("not numbers", Json.Array([Json.Num(float.nan), Json.Num(-float.inf)])),
+    ])
+    print(page.to_text())
+    print(page.to_pretty())
+    print(Json.Str(str("x")).to_pretty(), Json.Array([]).to_pretty())
+
+    print("- equal values")
+    let a = parse("{\"a\": 1, \"b\": [2]}") else { return }
+    let b = parse(&a.to_pretty()) else { return }
+    let c = parse("{\"b\": [2], \"a\": 1}") else { return }
+    print(a == b, a == a.copy(), a == c)
+
+    print("- text outlives the value and the parser")
+    let mut kept = str("")
+    {
+        let text = str("{\"key\": \"value\"}")
+        let whole = parse(&text) else { return }
+        kept = whole.get("key") else { return }.as_str() else { return }.copy()
+    }
+    print(kept)
+
+    print("- far more levels than parse allows")
+    let mut deep = Json.Array([])
+    for i in 0..100000 {
+        deep = i % 2 == 0 ? Json.Array([deep]) : Json.Object([Member.new("a", deep)])
+    }
+    print(deep.to_text().len())
+}
+
+//> - values
+//> null
+//> [true,false,null]
+//> [0,-0,1.5,1000,1e-07,123456789012,9007199254740992,1e+300,0]
+//> ["","a\"b\\c/d","\b\f\n\r\t\u0000\u001f","é 中 😀 é中😀"]
+//> {"b":1,"a":{},"":[],"b":2}
+//> [1,2]
+//> - mistakes
+//> line 1, column 1: expected a value, but the text ended
+//> line 1, column 3: expected a value, but the text ended
+//> line 1, column 4: expected `null`, but the text ended
+//> line 1, column 4: expected `null`
+//> line 1, column 1: expected a value
+//> line 1, column 6: expected `,` or `]`, but the text ended
+//> line 1, column 4: expected `,` or `]`
+//> line 1, column 4: expected a value
+//> line 1, column 2: expected a value
+//> line 1, column 1: expected a value
+//> line 1, column 5: expected nothing after the value
+//> line 1, column 2: expected a name in double quotes
+//> line 1, column 2: expected a name in double quotes
+//> line 1, column 6: expected `:`
+//> line 1, column 9: expected a name in double quotes
+//> line 1, column 9: expected `,` or `}`
+//> line 1, column 3: a number can't start with `0`
+//> line 1, column 2: expected a digit, but the text ended
+//> line 1, column 1: expected a value
+//> line 1, column 1: expected a value
+//> line 1, column 3: expected a digit, but the text ended
+//> line 1, column 3: expected a digit, but the text ended
+//> line 1, column 4: expected a digit, but the text ended
+//> line 1, column 2: expected nothing after the value
+//> line 1, column 1: expected a value
+//> line 1, column 5: this number is too large
+//> line 1, column 5: expected `"`, but the text ended
+//> line 1, column 3: a control character in text has to be written as an escape such as `\n`
+//> line 1, column 4: expected one of `"\/bfnrtu` after the backslash
+//> line 1, column 6: expected four digits or letters from `a` to `f` after `\u`
+//> line 1, column 6: expected four digits or letters from `a` to `f` after `\u`, but the text ended
+//> line 1, column 3: this escape is only half of a character
+//> line 1, column 3: this escape is only half of a character
+//> line 1, column 3: this escape is only half of a character
+//> line 1, column 2: this escape is only half of a character
+//> line 1, column 2: this escape is only half of a character
+//> line 1, column 1: expected a value
+//> line 3, column 9: expected a value
+//> line 1, column 1: expected a value
+//> - levels
+//> true
+//> line 1, column 129: more than 128 arrays and objects inside each other
+//> 766
+//> - reading values
+//> Ada -1 false
+//> 37 37 no text
+//> true
+//> true true true
+//> -1 true true
+//> "x"
+//> 2.5
+//> name "Ada"
+//> age 36
+//> admin true
+//> tags ["x",2.5]
+//> age 37
+//> 9007199254740991
+//> -1
+//> -9007199254740991
+//> -1
+//> 0
+//> -1
+//> -1
+//> - building values
+//> {"title":"Año","items":[1,false,null,"two \"words\"",[],{}],"not numbers":[null,null]}
+//> {
+//>   "title": "Año",
+//>   "items": [
+//>     1,
+//>     false,
+//>     null,
+//>     "two \"words\"",
+//>     [],
+//>     {}
+//>   ],
+//>   "not numbers": [
+//>     null,
+//>     null
+//>   ]
+//> }
+//> "x" []
+//> - equal values
+//> true true false
+//> - text outlives the value and the parser
+//> value
+//> - far more levels than parse allows
+//> 400002

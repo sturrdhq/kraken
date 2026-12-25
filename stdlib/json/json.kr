@@ -1,0 +1,102 @@
+/// A JSON value. `parse` reads one from text, and `to_text` and `to_pretty` write it.
+///
+/// An object keeps its members in the order they were read or added, so a value always gives the same
+/// text. `==` compares that order as well.
+///
+/// All numbers are floats, as in JavaScript. A whole number above 9007199254740991 can lose its last
+/// digits, so systems that need larger ones, such as for an id, send them as text.
+pub enum Json {
+    Null
+    Bool(value: bool)
+    Num(value: float)
+    Str(text: str)
+    Array(items: [Json])
+    Object(members: [Member])
+
+    pub fn is_null(&self) -> bool {
+        when self {
+            Null { return true }
+            _ { return false }
+        }
+    }
+
+    pub fn as_bool(&self) -> bool? {
+        when self {
+            Bool(value) { return value }
+            _ { return none }
+        }
+    }
+
+    pub fn as_num(&self) -> float? {
+        when self {
+            Num(value) { return value }
+            _ { return none }
+        }
+    }
+
+    /// Returns a number that is whole and small enough to be exact, up to 9007199254740991.
+    pub fn as_int(&self) -> int? {
+        let value = self.as_num() else { return none }
+        if !(value >= -9007199254740991.0 && value <= 9007199254740991.0) { return none }
+        let whole = value as int
+        if whole as float != value { return none }
+        return whole
+    }
+
+    pub fn as_str(&self) -> &str? {
+        when self {
+            Str(text) { return text }
+            _ { return none }
+        }
+    }
+
+    pub fn as_array(&self) -> &[Json]? {
+        when self {
+            Array(items) { return items }
+            _ { return none }
+        }
+    }
+
+    pub fn as_object(&self) -> &[Member]? {
+        when self {
+            Object(members) { return members }
+            _ { return none }
+        }
+    }
+
+    /// Returns a value of an array, or `none` if this isn't an array or it is shorter.
+    pub fn at(&self, i: usize) -> &Json? {
+        let items = self.as_array() else { return none }
+        return items.get(i)
+    }
+
+    /// Returns the value with this name, or `none` if this isn't an object or it has no such name.
+    ///
+    /// If the name is there more than once, the last one counts, as in most languages. This looks
+    /// through the members one by one.
+    pub fn get(&self, name: &str) -> &Json? from self {
+        let members = self.as_object() else { return none }
+        let mut i = members.len()
+        while i > 0 {
+            i -= 1
+            if &members[i].name == name { return &members[i].value }
+        }
+        return none
+    }
+
+    /// Writes the value on one line, without spaces.
+    ///
+    /// JSON has no `nan` and no `inf`, so they become `null`, as in JavaScript.
+    pub fn to_text(&self) -> str { return write(self, false) }
+
+    /// Writes the value over several lines, with two spaces for each level.
+    pub fn to_pretty(&self) -> str { return write(self, true) }
+}
+
+/// A name and its value in an object.
+pub struct Member {
+    pub name: str
+    pub value: Json
+
+    pub fn new(name: &str, value: Json) -> Member { return Member(name: name.copy(), value: value) }
+}
