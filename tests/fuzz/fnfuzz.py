@@ -18,12 +18,13 @@ class ByValue(Kr):
     def called(s, n): return f"{s.name[id(n)]}({', '.join(n[3])})"
     def block(s, b, d):
         for n in b:
-            if n[0] in ('call', 'fcall'):
-                f = n[2]; s.k += 1; g = f'g{s.k}'; way = s.r.choice(['typed', 'plain', 'list', 'field', 'result'])
+            for m in nodes([n]) if n[0] in INSIDE else [n]:   # calls inside a statement get their function values before it
+                if m[0] not in ('call', 'fcall'): continue
+                f = m[2]; s.k += 1; g = f'g{s.k}'; way = s.r.choice(['typed', 'plain', 'list', 'field', 'result'])
                 make = {'typed': f'let {g}: {fn_type(f)} = {f.name}', 'plain': f'let {g} = {f.name}', 'list': f'let {g} = [{f.name}, {f.name}]',
                         'field': f'let {g} = Has_{f.name}(call: {f.name})', 'result': ''}[way]
                 if make: s.out(d, make)
-                s.name[id(n)] = {'typed': g, 'plain': g, 'list': f'{g}[1]', 'field': f'{g}.call', 'result': f'get_{f.name}()'}[way]
+                s.name[id(m)] = {'typed': g, 'plain': g, 'list': f'{g}[1]', 'field': f'{g}.call', 'result': f'get_{f.name}()'}[way]
             super().block([n], d)
     def helpers(s, prog):
         return ''.join(f'struct Has_{f.name} {{\n    call: {fn_type(f)}\n}}\nfn get_{f.name}() -> {fn_type(f)} {{\n    return {f.name}\n}}\n' for f in prog.fns)

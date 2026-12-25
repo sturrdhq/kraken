@@ -72,6 +72,18 @@ fn mix_p(p: P) { p.l.list.push(&*p.x.text) }
 fn mix_fv(f: &mut FV) { f.list.push(f.v.item)
 *f.v.n += 1 }
 fn mix_fr(f: &mut FR) { f.list.push(f.v.item) }
+fn mix_frs(fs: &mut [FR]) { let f = fs.pop() else { return }
+f.list.push(f.v.item) }
+fn mix_frm(fs: &mut [int: FR]) { let f = fs.remove(0) else { return }
+f.list.push(f.v.item) }
+fn mix_fro(f: FR?) { let g = f else { return }
+g.list.push(g.v.item) }
+fn mix_gs(gs: &mut [G]) { let g = gs.pop() else { return }
+g.f.list.push(g.item) }
+fn mix_gm(gs: &mut [int: G]) { let g = gs.remove(0) else { return }
+g.f.list.push(g.f.item) }
+fn mix_go(g: G?) { let h = g else { return }
+h.f.list.push(h.item) }
 fn mix_fl(f: &mut FL) { let v = f.vs.pop() else { return }
 f.list.push(v.item) }
 fn mix_dr(d: &mut D) { d.a.list.push(d.b)
@@ -124,7 +136,7 @@ def func(r,i):
     def m(): return r.choice([f'm_a({ref})',f'm_b({wv()})',f'm_c({ref})']+[f'M(list: {lst()}, text: {own()})']*5)
     def vw(): return r.choice([f'v_a({ref})',f'v_b({ref})',f'v_c({ref})']*2+[f'V(n: &mut {at}.n, item: {txt()})']*3+['v_s(&mut sm)','v_s(&mut *sm2.s)','v_s2(&mut sm2)','V(n: &mut sm.n, item: &*sm.r)']*2)
     def far(): return lst() if r.random()<.4 else '&mut *out' if par else '&mut out'   # a list that lives longer than the values
-    c=r.randrange(34); v=nm()
+    c=r.randrange(38); v=nm()
     if c==0: body.append(f'mix_v({f()})')
     elif c in(1,2): body+= [f'let mut {v} = {f()}',f'mix_r(&mut {v})',f's({v}.item)']
     elif c==3: body.append(f'mix_o({r.choice([f(),f"fo_a({ref})"])})')
@@ -154,6 +166,18 @@ def func(r,i):
     elif c==31: body+=[f'let mut w = {vw()}',f'let mut {v} = FR(list: {far()}, v: &mut w)',f'mix_fr(&mut {v})']
     elif c==32: body+=[f'let mut {v} = FL(list: {far()}, vs: [{vw()}])',f'mix_fl(&mut {v})']
     elif c==33: body+=[f'let w = {vw()}','out.push(w.item)']
+    elif c>33:   # a struct that was in a variable first, or that got its pointer from one, goes into a list, a map or a `T?`
+        g=r.random()<.4; t='G' if g else 'FR'; to='mix_g' if g else 'mix_fr'; w='&mut w'; body.append(f'let mut w = {f() if g else vw()}')
+        if r.random()<.4: body.append('let q = &mut w'); w='q'
+        x=f'G(f: {w}, item: {txt()})' if g else f'FR(list: {far()}, v: {w})'
+        if r.random()<.7: body.append(f'let x = {x}'); x=r.choice(['x','x','x','{ x }'])
+        how=r.choice(['push','push','insert','append','=','set','map','map','opt','opt='])
+        if how in('push','insert','append','=','set'):
+            put={'push':f'.push({x})','insert':f'.insert(0, {x})','append':f'.append([{x}])','=':f' = [{x}]','set':f'[0] = {x}'}[how]
+            body+=[f'let mut {v}: [{t}] = []']+([f'let mut w0 = {f() if g else vw()}',f'{v}.push('+(f'G(f: &mut w0, item: {txt()})' if g else f'FR(list: {far()}, v: &mut w0)')+')'] if how=='set' else [])+[f'{v}{put}',f'{to}s(&mut {v})']
+        elif how=='map': body+=[f'let mut {v}: [int: {t}] = [:]',f'{v}[0] = {x}',f'{to}m(&mut {v})']
+        elif how=='opt': body+=[f'let {v}: {t}? = {x}',f'{to}o({v})']
+        else: body+=[f'let mut {v}: {t}? = none',f'{v} = {x}',f'{to}o({v})']
     hh='xs[0]' if form in ('xs','item') else 'h'
     ch=[f'{hh}.text = long(30)',f'{hh}.own = long(31)',f'{hh}.w.text = long(32)',f'{hh}.u.text = long(33)',f'*{hh}.r = long(36)',f'{hh}.text.push_str(&long(37))\n    {hh}.text.push_str(&long(38))']
     ch=r.sample(ch,r.randint(1,3))

@@ -837,3 +837,67 @@ fn main() {
     print(xs[0].s, xs[1].n)
 }
 //> a! 3
+
+=== a_pointer_that_moves_on_every_path
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn both(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { r = &mut *c } else { r = &mut *c }
+        wipe(r)
+        print(x)
+        break
+    }
+}
+
+fn or_leave(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { r = &mut *c } else { break }
+        wipe(r)
+        print(x)
+        break
+    }
+    wipe(r)
+}
+
+fn argument(b: &mut B, c: &mut B) -> int {
+    let mut r = &mut *b
+    return see(
+        &r.t,
+        {
+            r = &mut *c
+            1
+        },
+        wipe(r),
+    )
+}
+
+fn main() {
+    let mut b = B(xs: [str("one"), str("two")], t: str("text"))
+    let mut c = b.copy()
+    both(&mut b, &mut c, true)
+    print(b, c)
+    c = b.copy()
+    or_leave(&mut b, &mut c, true)
+    print(b, c)
+    or_leave(&mut b, &mut c, false)
+    print(b, c)
+    b.t = str("some")
+    print(argument(&mut b, &mut c))
+}
+//> one
+//> B(xs: ["one", "two"], t: "text") B(xs: ["new"], t: "new")
+//> one
+//> B(xs: ["one", "two"], t: "text") B(xs: ["new"], t: "new")
+//> B(xs: ["new"], t: "new") B(xs: ["new"], t: "new")
+//> 5

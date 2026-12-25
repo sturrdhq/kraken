@@ -75,6 +75,7 @@ import { mime_type, percent_decode, percent_encode, to_bytes, to_text } from "st
 import { parse } from "std/json"
 import { escape_html, render } from "std/markdown"
 import "std/path"
+import { Regex } from "std/regex"
 import { Values, fill } from "std/template"
 
 fn main() {
@@ -163,6 +164,17 @@ fn main() {
         return
     }
     print("docs:", docs.list().len(), rendered.contains("next.html"), rendered.contains("Intro"))
+
+    // std/regex
+    let re = Regex.new("(?<year>\\d{4})-(\\d\\d)") else err {
+        print("regex-err:", err.message)
+        return
+    }
+    let m = re.find("date: 2026-12-25") else {
+        print("regex-none")
+        return
+    }
+    print("regex:", m.text(), m.named("year") else "none", re.is_match("no digits"))
 }
 "###;
 
@@ -180,6 +192,7 @@ fn main() {
             "hash: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad true",
             "template: <p>A &amp; B</p>",
             "docs: 2 true true",
+            "regex: 2026-12 2026 false",
         ]
     );
 }
@@ -407,4 +420,183 @@ fn main() {
     assert!(stdout.contains("\"diagnostics\":[]"), "unexpected LSP diagnostics:\n{stdout}");
     assert!(stdout.contains("BTreeMap"), "expected BTreeMap in LSP hover/symbols:\n{stdout}");
     assert!(stdout.contains("parse.kr"), "expected parse.kr in LSP definition:\n{stdout}");
+}
+
+#[test]
+fn os_random_bytes_flush_fs_append_bytes_and_tcp_wait_compile() {
+    let source = r#"
+import "std/fs"
+import "std/os"
+
+fn main() {
+    let empty = os.random_bytes(0)
+    let a = os.random_bytes(32)
+    let b = os.random_bytes(32)
+    let mut diff = false
+    for i in 0..32 {
+        if a[i] != b[i] { diff = true }
+    }
+    print("rand:", empty.len(), a.len(), b.len(), diff)
+    os.flush()
+
+    let dir = fs.make_temp_dir() else err {
+        print("dir-err:", err)
+        return
+    }
+    let file = f"{dir}/bin.dat"
+    let first: [u8] = [0u8, 1u8, 255u8]
+    let more: [u8] = [10u8, 0u8, 42u8]
+    fs.write_bytes(&file, &first) else err { print("w-err:", err); return }
+    fs.append_bytes(&file, &more) else err { print("a-err:", err); return }
+    let all = fs.read_bytes(&file) else err { print("r-err:", err); return }
+    print("bytes:", all.len(), all[0], all[2], all[3], all[4], all[5])
+    fs.remove(&file) else _ { return }
+    fs.remove(&dir) else _ { return }
+}
+"#;
+    let stdout = run_program("os_fs_new_bindings", source);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, ["rand: 0 32 32 true", "bytes: 6 0 255 10 0 42"]);
+
+    // Verify `TcpStream.wait` compiles cleanly to C (full loopback wakeup tested separately).
+    let dir = TempDir::new("tcp_wait_compile");
+    let wait_src = dir.write(
+        "wait_check.kr",
+        r#"
+import { TcpStream } from "std/net"
+
+fn wait_for_data(conn: &TcpStream) -> bool {
+    conn.wait(1000) else _ { return false }
+    return true
+}
+
+fn main() {
+    print("ok")
+}
+"#,
+    );
+    let build = run_kraken(&dir.path, &["build", wait_src.to_str().expect("utf8"), "-o", "wait_bin"]);
+    assert!(
+        build.status.success(),
+        "TcpStream.wait build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
+#[test]
+fn kraken_test_exact_filter_matches_only_exact_name() {
+    let dir = TempDir::new("test_exact");
+    let file = dir.write(
+        "math_test.kr",
+        r#"
+test "adds" {
+    assert(1 + 1 == 2)
+}
+
+test "adds up" {
+    assert(1 + 2 + 3 == 6)
+}
+"#,
+    );
+    let path_str = file.to_str().expect("utf8");
+
+    let sub = run_kraken(&dir.path, &["test", path_str, "--filter", "adds"]);
+    assert!(sub.status.success(), "substring filter failed:\n{}", String::from_utf8_lossy(&sub.stderr));
+    let sub_out = String::from_utf8_lossy(&sub.stdout);
+    assert!(sub_out.contains("2 passed"), "expected 2 passed:\n{sub_out}");
+
+    let exact = run_kraken(&dir.path, &["test", path_str, "--filter", "adds", "--exact"]);
+    assert!(exact.status.success(), "exact filter failed:\n{}", String::from_utf8_lossy(&exact.stderr));
+    let exact_out = String::from_utf8_lossy(&exact.stdout);
+    assert!(exact_out.contains("1 passed"), "expected 1 passed with --exact:\n{exact_out}");
+    assert!(!exact_out.contains("adds up"), "unexpected `adds up` in --exact output:\n{exact_out}");
+}
+
+#[test]
+fn std_math_trig_exp_log_and_helpers_work() {
+    let source = r#"
+import "std/math"
+
+fn main() {
+    let s = math.sin(math.PI / 2.0)
+    let c = math.cos(0.0)
+    let a = math.atan2(1.0, 1.0)
+    let p = math.pow(2.0, 10.0)
+    let h = math.hypot(3.0, 4.0)
+    let l = math.ln(math.E)
+    let d = math.to_degrees(math.PI)
+    let r = math.to_radians(180.0)
+    let cl = math.clamp(12.0, 0.0, 10.0)
+    let lp = math.lerp(10.0, 20.0, 0.25)
+    let sf = math.sin_f32(0.0f32)
+    let cf = math.cos_f32(0.0f32)
+    print(f"{s:.4} {c:.4} {a:.4} {p:.1} {h:.1} {l:.4} {d:.1} {r:.4} {cl:.1} {lp:.2} {sf:.1} {cf:.1}")
+    print(f"{math.trunc(-3.7):.1} {math.fract(3.25):.2} {math.fmod(5.5, 2.0):.1} {math.cbrt(27.0):.1} {math.log2(8.0):.1} {math.log10(1000.0):.1} {math.exp2(5.0):.1}")
+}
+"#;
+    let stdout = run_program("std_math", source);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "1.0000 1.0000 0.7854 1024.0 5.0 1.0000 180.0 3.1416 10.0 12.50 0.0 1.0",
+            "-3.0 0.25 1.5 3.0 3.0 3.0 32.0",
+        ]
+    );
+}
+
+#[test]
+fn map_program_compiles_and_runs_under_asan_ubsan() {
+    let dir = TempDir::new("map_asan");
+    let src = dir.write(
+        "map_asan.kr",
+        r#"
+fn main() {
+    let mut ages: [str: int] = [:]
+    ages[str("Ada")] = 36
+    print(ages["Ada"])
+}
+"#,
+    );
+    let emitted = run_kraken(&dir.path, &["emit-c", src.to_str().expect("utf8")]);
+    assert!(
+        emitted.status.success(),
+        "emit-c failed:\n{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let c_path = dir.path.join("map_asan.c");
+    let bin_path = dir.path.join("map_asan_bin");
+    fs::write(&c_path, &emitted.stdout).expect("write C");
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O1",
+            "-fsanitize=address,undefined",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("-lm")
+        .output()
+        .expect("run clang");
+    assert!(
+        cc.status.success(),
+        "clang ASan+UBSan failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let mut run_cmd = Command::new(&bin_path);
+    if cfg!(target_os = "macos") {
+        run_cmd.env("ASAN_OPTIONS", "detect_leaks=0");
+    }
+    let out = run_cmd.output().expect("run map_asan_bin");
+    assert!(
+        out.status.success(),
+        "map_asan_bin failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "36");
 }

@@ -13,6 +13,7 @@ import KrakenProofs.Expr
 import KrakenProofs.Soundness
 import KrakenProofs.Auto
 import KrakenProofs.Closing
+import KrakenProofs.Order
 import KrakenProofs.MovedOut
 import KrakenProofs.FnValues
 import KrakenProofs.Tasks

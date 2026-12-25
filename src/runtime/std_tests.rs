@@ -949,6 +949,7 @@ fn files_clocks_and_other_programs_work() {
         "closed",
         "interrupts",
         "threads",
+        "here",
     ];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
@@ -999,6 +1000,7 @@ fn many_tasks_share_a_few_threads() {
         "running",
         "turns",
         "quiet",
+        "reuse",
         // The same, while one of the threads waits for connections.
         "net_storm",
         "net_wakes",
@@ -1119,16 +1121,21 @@ fn connections_work() {
         "echo",
         "interrupts",
         "many",
+        "idle",
         "both",
         "closed",
         "share",
         "ends",
         "busy",
         "lookups",
+        "udp",
+        "unix",
         // The same, but in a task, which waits in another way.
         "task_errors",
         "task_limits",
         "task_closing",
+        "task_udp",
+        "task_unix",
     ];
     // Larger steps than for files, because each one can become a packet.
     let steps = &["-O1", "-DKR_SYS_MOST=997"];
@@ -1312,6 +1319,42 @@ fn arguments_environment_input_and_exit_codes_work() {
             (b"123456\r", "-3 1 []\n0 0 []\n"),
         ] {
             let got = outcome(command("lines").arg("6"), input);
+            assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());
+        }
+
+        let large: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let sum = |bytes: &[u8]| {
+            let add = |sum: u32, &b: &u8| sum.wrapping_mul(31).wrapping_add(b.into());
+            bytes.iter().fold(0, add)
+        };
+        for (input, max, wanted) in [
+            (&b""[..], 0, "0 0 0"),
+            (b"x", 0, "-3 0 0"),
+            (b"\xff\0", 2, &format!("0 2 {}", 255 * 31)),
+            (b"abc", 2, "-3 0 0"),
+            (&large, 100_000, &format!("0 100000 {}", sum(&large))),
+            (
+                &large[..4096],
+                4096,
+                &format!("0 4096 {}", sum(&large[..4096])),
+            ),
+        ] {
+            let got = outcome(command("rest").arg(max.to_string()), input);
+            // After too much, what comes next depends on how much was read at once.
+            let first = got.1.lines().next().map(String::from);
+            assert_eq!((got.0, first.as_deref()), (Some(0), Some(wanted)), "{max}");
+            if !wanted.starts_with('-') {
+                assert_eq!(got.1, format!("{wanted}\n0 0 0\n"), "nothing is left");
+            }
+        }
+        for (input, wanted) in [
+            (&b"one\ntwo\nthree"[..], "one|0 [two\nthree]"),
+            (b"one\n", "one|0 []"),
+            (b"one\n\xff", "one|-2 []"),
+            (b"one\n0123456789", "one|0 [0123456789]"),
+            (b"one\n0123456789a", "one|-3 []"),
+        ] {
+            let got = outcome(command("text").arg("10"), input);
             assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());
         }
 

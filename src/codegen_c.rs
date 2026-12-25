@@ -336,6 +336,9 @@ struct CGenerator<'a> {
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
     const_ints: HashMap<LocalId, (u128, bool, IntType)>,
+    /// Monotonic counters for unique `static const` literal storage arrays/structs.
+    list_const_counter: usize,
+    array_const_counter: usize,
 
     /// Monomorphized container & composite types discovered across the module (in stable order).
     lists: Vec<Type>,
@@ -385,6 +388,8 @@ impl<'a> CGenerator<'a> {
             folded_exprs: HashMap::new(),
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
+            list_const_counter: 0,
+            array_const_counter: 0,
             lists: Vec::new(),
             list_set: HashSet::new(),
             arrays: Vec::new(),
@@ -575,6 +580,8 @@ impl<'a> CGenerator<'a> {
             | IrInst::UnwrapOk { res_ty, .. }
             | IrInst::UnwrapErr { res_ty, .. } => self.register_type(res_ty),
             IrInst::ListNew { elem_ty, .. }
+            | IrInst::ListConst { elem_ty, .. }
+            | IrInst::ListInit { elem_ty, .. }
             | IrInst::ListPush { elem_ty, .. }
             | IrInst::ListPop { elem_ty, .. }
             | IrInst::ListChange { elem_ty, .. }
@@ -591,7 +598,8 @@ impl<'a> CGenerator<'a> {
             IrInst::ArrayInit { elem_ty, elems, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), elems.len()));
             }
-            IrInst::ArrayRepeat { elem_ty, len, .. }
+            IrInst::ArrayConst { elem_ty, len, .. }
+            | IrInst::ArrayRepeat { elem_ty, len, .. }
             | IrInst::ArrayGet { elem_ty, len, .. }
             | IrInst::ArrayContains { elem_ty, len, .. }
             | IrInst::ArraySwap { elem_ty, len, .. } => {
@@ -5736,6 +5744,54 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
             }
+            IrInst::ListConst {
+                dst,
+                elem_ty,
+                values,
+            } => {
+                if values.is_empty() {
+                    let m = self.mangle(elem_ty);
+                    writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
+                } else {
+                    let cid = self.list_const_counter;
+                    self.list_const_counter += 1;
+                    let ct = self.c_type(elem_ty);
+                    let len = values.len();
+                    write!(
+                        self.out,
+                        "    {{\n        static const {ct} _kr_lconst_{cid}[{len}] = {{\n        "
+                    )
+                    .unwrap();
+                    self.emit_static_const_items(values);
+                    writeln!(
+                        self.out,
+                        "\n        }};\n        v{dst}.data = ({ct}*)kr_xmalloc(sizeof(_kr_lconst_{cid}));\n        memcpy(v{dst}.data, _kr_lconst_{cid}, sizeof(_kr_lconst_{cid}));\n        v{dst}.len = {len}u;\n        v{dst}.cap = {len}u;\n    }}"
+                    )
+                    .unwrap();
+                }
+            }
+            IrInst::ListInit {
+                dst,
+                elem_ty,
+                elems,
+            } => {
+                if elems.is_empty() {
+                    let m = self.mangle(elem_ty);
+                    writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
+                } else {
+                    let ct = self.c_type(elem_ty);
+                    let len = elems.len();
+                    writeln!(
+                        self.out,
+                        "    v{dst}.data = ({ct}*)kr_xmalloc((size_t){len}u * sizeof({ct}));"
+                    )
+                    .unwrap();
+                    for (i, e) in elems.iter().enumerate() {
+                        writeln!(self.out, "    v{dst}.data[{i}] = v{e};").unwrap();
+                    }
+                    writeln!(self.out, "    v{dst}.len = {len}u; v{dst}.cap = {len}u;").unwrap();
+                }
+            }
             IrInst::ListPush {
                 list,
                 auto_deref,
@@ -5885,6 +5941,31 @@ impl<'a> CGenerator<'a> {
                     for (i, e) in elems.iter().enumerate() {
                         writeln!(self.out, "    v{dst}.data[{i}] = v{e};").unwrap();
                     }
+                }
+            }
+            IrInst::ArrayConst {
+                dst,
+                elem_ty,
+                len,
+                values,
+            } => {
+                if *len == 0 || values.is_empty() {
+                    writeln!(self.out, "    v{dst}._empty = 0;").unwrap();
+                } else {
+                    let cid = self.array_const_counter;
+                    self.array_const_counter += 1;
+                    let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                    write!(
+                        self.out,
+                        "    {{\n        static const KrArr_{m} _kr_aconst_{cid} = {{ {{\n        "
+                    )
+                    .unwrap();
+                    self.emit_static_const_items(values);
+                    writeln!(
+                        self.out,
+                        "\n        }} }};\n        v{dst} = _kr_aconst_{cid};\n    }}"
+                    )
+                    .unwrap();
                 }
             }
             IrInst::ArrayRepeat { dst, val, len, .. } => {
@@ -6370,6 +6451,30 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{flag} = false;\n    }}").unwrap();
                 }
             }
+        }
+    }
+
+    fn emit_static_const_elem(&self, c: &IrConst) -> String {
+        match c {
+            IrConst::StrView(s) => {
+                let escaped = escape_c_str(s);
+                format!("{{ (const uint8_t*)\"{escaped}\", {}u }}", s.len())
+            }
+            other => self.emit_const(other),
+        }
+    }
+
+    fn emit_static_const_items(&mut self, values: &[IrConst]) {
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                if i % 16 == 0 {
+                    self.out.push_str(",\n        ");
+                } else {
+                    self.out.push_str(", ");
+                }
+            }
+            let expr = self.emit_static_const_elem(v);
+            self.out.push_str(&expr);
         }
     }
 
@@ -7079,6 +7184,13 @@ impl<'a> CGenerator<'a> {
     kr_str_drop(&_buf);",
                 p(0)
             ),
+            "std/os::flush" => "    fflush(stdout);".to_string(),
+            "std/os::random_bytes" => format!(
+                "\
+    KrStr _out = kr_sys_random_bytes(v{});
+    return (KrList_u8){{ _out.ptr, _out.len, _out.cap }};",
+                p(0)
+            ),
             "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
 
             // ---- std/clock ----
@@ -7087,6 +7199,36 @@ impl<'a> CGenerator<'a> {
             "std/clock::sleep_ms" => format!("    kr_time_sleep_ms(v{});", p(0)),
             "std/clock::iso_text" => format!("    return kr_time_iso_text(v{});", p(0)),
             "std/clock::http_date" => format!("    return kr_time_http_text(v{});", p(0)),
+
+            // ---- std/math ----
+            "std/math::sin" => format!("    return sin(v{});", p(0)),
+            "std/math::cos" => format!("    return cos(v{});", p(0)),
+            "std/math::tan" => format!("    return tan(v{});", p(0)),
+            "std/math::asin" => format!("    return asin(v{});", p(0)),
+            "std/math::acos" => format!("    return acos(v{});", p(0)),
+            "std/math::atan" => format!("    return atan(v{});", p(0)),
+            "std/math::atan2" => format!("    return atan2(v{}, v{});", p(0), p(1)),
+            "std/math::sinh" => format!("    return sinh(v{});", p(0)),
+            "std/math::cosh" => format!("    return cosh(v{});", p(0)),
+            "std/math::tanh" => format!("    return tanh(v{});", p(0)),
+            "std/math::exp" => format!("    return exp(v{});", p(0)),
+            "std/math::exp2" => format!("    return exp2(v{});", p(0)),
+            "std/math::ln" => format!("    return log(v{});", p(0)),
+            "std/math::log2" => format!("    return log2(v{});", p(0)),
+            "std/math::log10" => format!("    return log10(v{});", p(0)),
+            "std/math::pow" => format!("    return pow(v{}, v{});", p(0), p(1)),
+            "std/math::cbrt" => format!("    return cbrt(v{});", p(0)),
+            "std/math::hypot" => format!("    return hypot(v{}, v{});", p(0), p(1)),
+            "std/math::trunc" => format!("    return trunc(v{});", p(0)),
+            "std/math::fmod" => format!("    return fmod(v{}, v{});", p(0), p(1)),
+            "std/math::sin_f32" => format!("    return sinf(v{});", p(0)),
+            "std/math::cos_f32" => format!("    return cosf(v{});", p(0)),
+            "std/math::tan_f32" => format!("    return tanf(v{});", p(0)),
+            "std/math::atan2_f32" => format!("    return atan2f(v{}, v{});", p(0), p(1)),
+            "std/math::pow_f32" => format!("    return powf(v{}, v{});", p(0), p(1)),
+            "std/math::exp_f32" => format!("    return expf(v{});", p(0)),
+            "std/math::ln_f32" => format!("    return logf(v{});", p(0)),
+            "std/math::hypot_f32" => format!("    return hypotf(v{}, v{});", p(0), p(1)),
 
             // ---- std/fs ----
             "std/fs::read_file" => format!(
@@ -7156,6 +7298,22 @@ impl<'a> CGenerator<'a> {
                 "\
     {ret_ct} _res;
     int _err = kr_fs_append(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::append_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    int _err = kr_fs_append(v{0}, _data);
     if (_err != 0) {{
         _res.is_ok = false;
         _res.err = kr_err_text(_err);
@@ -7427,6 +7585,26 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1),
                 p(2)
+            ),
+            "std/net::TcpStream.wait" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    int _err = kr_net_wait((int)v{0}->f_fd, v{1});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
             ),
             "std/net::TcpStream.read" => format!(
                 "\
@@ -8255,7 +8433,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_c_main_if_present(&mut self) {
         if self.test_mode {
-            self.out.push_str("int main(int argc, char** argv) {\n");
+            self.out.push_str("int main(int argc, char** argv) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n");
             if self.uses_std_os() {
                 self.out.push_str("    kr_os_start(argc, argv);\n");
             }
@@ -8289,7 +8467,8 @@ impl<'a> CGenerator<'a> {
                 }
                 None => "    kr_fn_main();\n    return 0;\n".to_string(),
             };
-            write!(self.out, "int main({params}) {{\n{start}{call}}}\n").unwrap();
+            let lines = "    setvbuf(stdout, NULL, _IOLBF, 0);\n";
+            write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
         }
     }
 }
@@ -8938,6 +9117,8 @@ fn classify_inst_for_hoist(
         IrInst::Const { dst, .. }
         | IrInst::MakeNone { dst, .. }
         | IrInst::ListNew { dst, .. }
+        | IrInst::ListConst { dst, .. }
+        | IrInst::ArrayConst { dst, .. }
         | IrInst::MapNew { dst, .. } => disq!(*dst),
         IrInst::SetFlag { flag, .. } => disq!(*flag),
         IrInst::CopyLocal { dst, src } => {
@@ -9166,7 +9347,7 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*res);
         }
-        IrInst::ArrayInit { dst, elems, .. } => {
+        IrInst::ListInit { dst, elems, .. } | IrInst::ArrayInit { dst, elems, .. } => {
             disq!(*dst);
             for e in elems {
                 disq!(*e);
@@ -9371,12 +9552,15 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::UnwrapOk { dst, .. }
         | IrInst::UnwrapErr { dst, .. }
         | IrInst::ListNew { dst, .. }
+        | IrInst::ListConst { dst, .. }
+        | IrInst::ListInit { dst, .. }
         | IrInst::ListPop { dst, .. }
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
         | IrInst::ListContains { dst, .. }
         | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
+        | IrInst::ArrayConst { dst, .. }
         | IrInst::ArrayRepeat { dst, .. }
         | IrInst::ArrayGet { dst, .. }
         | IrInst::ArrayContains { dst, .. }
@@ -10532,6 +10716,8 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         | IrInst::SetFlag { .. }
         | IrInst::MakeNone { .. }
         | IrInst::ListNew { .. }
+        | IrInst::ListConst { .. }
+        | IrInst::ArrayConst { .. }
         | IrInst::MapNew { .. } => {}
         IrInst::CopyLocal { src, .. } | IrInst::CloneVal { src, .. } => on_read(*src),
         IrInst::Unary { val, .. }
@@ -10606,7 +10792,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*i);
             on_read(*j);
         }
-        IrInst::ArrayInit { elems, .. } => {
+        IrInst::ListInit { elems, .. } | IrInst::ArrayInit { elems, .. } => {
             for e in elems {
                 on_read(*e);
             }

@@ -288,7 +288,7 @@ fn main() {
 ```
 
 ```text
-error: cannot move non-copy value of type `str` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
+error: cannot move non-copy value of type `str` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()` / `.take()`)
  --> move_out.kr:3:17
   |
 3 |     let first = names[0]
@@ -349,32 +349,6 @@ fn main() {
 }
 //> old fresh build Idle
 ```
-
-### Moving a field out of a struct
-
-You can move a field out of a struct that you own. The other fields can still be used, but the struct as a whole can't, until the field has a new value:
-
-```kraken
-struct User {
-    name: str
-    email: str
-}
-
-fn send(user: &User) { print("to", user.email) }
-
-fn main() {
-    let mut user = User(name: str("Ada"), email: str("ada@example.com"))
-    let name = user.name // moves `name` out
-    print(name, user.email) // `email` is still there
-
-    user.name = str("Grace") // gives the field a new value
-    send(&user) // so `user` is whole again
-}
-//> Ada ada@example.com
-//> to ada@example.com
-```
-
-This doesn't work through a pointer (use `replace`), or for a struct with its own `auto fn close(self)`, because its `close` gets the whole struct.
 
 ### Moving and reassigning in a loop
 
