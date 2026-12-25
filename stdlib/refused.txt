@@ -594,3 +594,37 @@ fn main() {
     print(ext)
 }
 //> cannot reassign `whole` while it is borrowed
+
+=== json_value_outlived_by_its_text
+import { Json, parse } from "json"
+
+fn main() {
+    let mut name = ""
+    {
+        let user = parse("{\"name\": \"Ada\"}") else Json.Null
+        let value = user.get("name") else { return }
+        name = value.as_str() else ""
+    }
+    print(name)
+}
+//> cannot assign value with shorter lifetime into outer variable `name`
+
+=== json_changed_while_borrowed
+import { Json, parse } from "json"
+
+fn main() {
+    let mut user = parse("[1]") else Json.Null
+    let first = user.at(0) else { return }
+    user = Json.Null
+    print(first.to_text())
+}
+//> cannot reassign `user` while it is borrowed
+
+=== json_error_has_to_be_handled
+import parse from "json"
+
+fn main() {
+    let user = parse("[1")
+    print(user.to_text())
+}
+//> unhandled error on `json.Json fails json.ParseError`

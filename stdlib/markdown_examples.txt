@@ -1,0 +1,1162 @@
+Markdown, and after `=>` the HTML that `render` has to make of it. Each example starts with `=== name`.
+Some characters that are hard to see have a sign here: · is a space at the end of a line, → is a tab,
+␍ is a carriage return, and ␀ is a zero byte.
+
+=== headings
+# One
+###### Six #####
+####### Seven
+#No space
+#
+## Ends with \#
+### a # b
+   # Three spaces
+=>
+<h1 id="one">One</h1>
+<h6 id="six">Six</h6>
+<p>####### Seven
+#No space</p>
+<h1 id="section"></h1>
+<h2 id="ends-with-">Ends with #</h2>
+<h3 id="a--b">a # b</h3>
+<h1 id="three-spaces">Three spaces</h1>
+
+=== underlined headings
+One
+with two lines
+===
+
+Two
+---
+
+Not one
+- - -
+=>
+<h1 id="one-with-two-lines">One
+with two lines</h1>
+<h2 id="two">Two</h2>
+<p>Not one</p>
+<hr>
+
+=== paragraphs
+a
+   b
+
+c
+=>
+<p>a
+b</p>
+<p>c</p>
+
+=== line ends
+two spaces··
+backslash\
+one space·
+end\
+=>
+<p>two spaces<br>
+backslash<br>
+one space
+end\</p>
+
+=== rules
+***
+_ _ _
+----
+--
+=>
+<hr>
+<hr>
+<hr>
+<p>--</p>
+
+=== bold and italic
+*a* _b_ **c** __d__ ***e*** *f **g** h* **i *j* k**
+=>
+<p><em>a</em> <em>b</em> <strong>c</strong> <strong>d</strong> <em><strong>e</strong></em> <em>f <strong>g</strong> h</em> <strong>i <em>j</em> k</strong></p>
+
+=== bold and italic inside words
+a*b*c a_b_c a**b**c a__b__c _a_b a_b_ _a_.
+=>
+<p>a<em>b</em>c a_b_c a<strong>b</strong>c a__b__c <em>a_b a_b</em> <em>a</em>.</p>
+
+=== stars that mean nothing
+a * b * c ** d *
+*a **b* 2 * 3 * 4
+=>
+<p>a * b * c ** d *
+*a *<em>b</em> 2 * 3 * 4</p>
+
+=== stars in groups of three
+**a*b** *a**b* ***a** b* ***a* b** *a***b* a***b***c
+=>
+<p><strong>a*b</strong> <em>a**b</em> <em><strong>a</strong> b</em> <strong><em>a</em> b</strong> <em>a</em><em><em>b</em> a</em><strong>b</strong>*c</p>
+
+=== stars next to punctuation
+*(a)* a*"b"*c "*a*" **a.**b “*a*” a*。*b
+=>
+<p><em>(a)</em> a*&quot;b&quot;*c &quot;<em>a</em>&quot; **a.*<em>b “<em>a</em>” a</em>。*b</p>
+
+=== many stars
+*****a***** ****b**** **a **b** c**
+=>
+<p><em><strong><strong>a</strong></strong></em> <strong><strong>b</strong></strong> <strong>a <strong>b</strong> c</strong></p>
+
+=== underscores inside each other
+__a __b__ c__ _a __b_ c__ *a _b* c_
+=>
+<p><strong>a <strong>b</strong> c</strong> <em>a <em><em>b</em> c</em></em> <em>a _b</em> c_</p>
+
+=== code
+`a` ``b ` c`` ` `` ` `  d  ` `*e*` `\` ` ` `f
+g`
+=>
+<p><code>a</code> <code>b ` c</code> <code>``</code> <code> d </code> <code>*e*</code> <code>\</code> <code> </code> <code>f g</code></p>
+
+=== code that doesn't end
+`a ``b `c` ``d \``e`
+=>
+<p><code>a ``b </code>c<code> ``d \``e</code></p>
+
+=== code goes before other things
+*a `b* c` [d `e](f)`
+=>
+<p>*a <code>b* c</code> [d <code>e](f)</code></p>
+
+=== code of only spaces, and with a tab
+a `  ` b ` → ` c
+=>
+<p>a <code>  </code> b <code>→</code> c</p>
+
+=== an address in a link
+[a <http://b.c> d](/e) [a <x@y.z>](/e) [a <http://b.c>][n] [n] ![a <http://b.c>](/i) <http://b.c> [g](/h)
+
+[n]: /m
+=>
+<p>[a <a href="http://b.c">http://b.c</a> d](/e) [a <a href="mailto:x@y.z">x@y.z</a>](/e) [a <a href="http://b.c">http://b.c</a>]<a href="/m">n</a> <a href="/m">n</a> <img src="/i" alt="a http://b.c"> <a href="http://b.c">http://b.c</a> <a href="/h">g</a></p>
+
+=== code of only a line end
+a `
+` b
+=>
+<p>a <code> </code> b</p>
+
+=== escapes
+\*a\* \# \\ \a \` \[b](c) \<d> \&amp; \
+=>
+<p>*a* # \ \a ` [b](c) &lt;d&gt; &amp;amp; \</p>
+
+=== names for characters
+&copy; &amp; &lt; &#169; &#xA9; &nope &; &#; &#x; &#12345678; & &a_b;
+=>
+<p>&copy; &amp; &lt; &#169; &#xA9; &amp;nope &amp;; &amp;#; &amp;#x; &amp;#12345678; &amp; &amp;a_b;</p>
+
+=== links
+[a](/b) [a]() [a](<b c>) [a](b "t") [a](b 't') [a](b (t)) [a]( b ) [*a* `b`](c)
+=>
+<p><a href="/b">a</a> <a href="">a</a> <a href="b%20c">a</a> <a href="b" title="t">a</a> <a href="b" title="t">a</a> <a href="b" title="t">a</a> <a href="b">a</a> <a href="c"><em>a</em> <code>b</code></a></p>
+
+=== links with brackets
+[a](b(c)d) [a](b\)c) [a [b] c](d) [a\]](b) [](a) [a](b(c) [a](b)c) [a](b(c )
+=>
+<p><a href="b(c)d">a</a> <a href="b)c">a</a> <a href="d">a [b] c</a> <a href="b">a]</a> <a href="a"></a> [a](b(c) <a href="b">a</a>c) [a](b(c )</p>
+
+=== not quite links
+[a] (b) [a](b c) [a](<b) [a](<b>c) [a](b "c) [a](b "c" d) [a](b"c") [a] a](b) [a](<b>"c") [a](b (c(d))
+=>
+<p>[a] (b) [a](b c) [a](&lt;b) [a](&lt;b&gt;c) [a](b &quot;c) [a](b &quot;c&quot; d) <a href="b&quot;c&quot;">a</a> [a] a](b) [a](&lt;b&gt;&quot;c&quot;) [a](b (c(d))</p>
+
+=== links in links
+[a [b](c) d](e) [![a](b)](c) ![a [b](c) d](e)
+=>
+<p>[a <a href="c">b</a> d](e) <a href="c"><img src="b" alt="a"></a> <img src="e" alt="a b d"></p>
+
+=== links and bold
+*a [b*](c) **[a](b)** [a *b](c)*
+=>
+<p><em>a <a href="c">b*</a> <strong><a href="b">a</a></strong> <a href="c">a *b</a></em></p>
+
+=== link addresses
+[a](?b=1&c=2) [a](?b=1&amp;c=2) [a](?b&copy=1) [a](a"b'c) [a](é/日) [a](b\*c) [a](#d) [a](//e.f)
+=>
+<p><a href="?b=1&amp;c=2">a</a> <a href="?b=1&amp;c=2">a</a> <a href="?b&amp;copy=1">a</a> <a href="a&quot;b&#39;c">a</a> <a href="é/日">a</a> <a href="b*c">a</a> <a href="#d">a</a> <a href="//e.f">a</a></p>
+
+=== links that could run something
+[a](javascript:b) [a](JavaScript:b) [a](java&#115;cript:b) [a](javascript&colon;b) [a](\javascript:b)
+[a](<java→script:b>) [a](data:text/html,b) [a](vbscript:b) [a](file:///b) ![a](javascript:b)
+[a](a/javascript:b) [a](?javascript:b) [a](mailto:a@b.c) [a](tel:123) [a](HTTPS://b)
+=>
+<p>[a](javascript:b) [a](JavaScript:b) <a href="java&amp;#115;cript:b">a</a> <a href="javascript&amp;colon;b">a</a> [a](\javascript:b)
+[a](&lt;java→script:b&gt;) [a](data:text/html,b) [a](vbscript:b) [a](file:///b) ![a](javascript:b)
+<a href="a/javascript:b">a</a> <a href="?javascript:b">a</a> <a href="mailto:a@b.c">a</a> <a href="tel:123">a</a> <a href="HTTPS://b">a</a></p>
+
+=== addresses between < and >
+<https://a.b/c?d=1&e="f"> <HTTP://A> <mailto:a@b> <a.b+c@d-e.f> <javascript:a> <a:b> <a@-b> <a@b-> <a@b..c> <@b>
+<https://a b> <https://a
+=>
+<p><a href="https://a.b/c?d=1&amp;e=&quot;f&quot;">https://a.b/c?d=1&amp;e=&quot;f&quot;</a> <a href="HTTP://A">HTTP://A</a> <a href="mailto:a@b">mailto:a@b</a> <a href="mailto:a.b+c@d-e.f">a.b+c@d-e.f</a> &lt;javascript:a&gt; &lt;a:b&gt; &lt;a@-b&gt; &lt;a@b-&gt; &lt;a@b..c&gt; &lt;@b&gt;
+&lt;https://a b&gt; &lt;https://a</p>
+
+=== links with a name
+[a][b] [b] [b][] [*a* `c`][b] ![b] ![a *c*][b] [b](/c) [b] (/c) [b](/c d)
+
+[b]: /u?a=1&c=2 "t & *u*"
+=>
+<p><a href="/u?a=1&amp;c=2" title="t &amp; *u*">a</a> <a href="/u?a=1&amp;c=2" title="t &amp; *u*">b</a> <a href="/u?a=1&amp;c=2" title="t &amp; *u*">b</a> <a href="/u?a=1&amp;c=2" title="t &amp; *u*"><em>a</em> <code>c</code></a> <img src="/u?a=1&amp;c=2" alt="b" title="t &amp; *u*"> <img src="/u?a=1&amp;c=2" alt="a c" title="t &amp; *u*"> <a href="/c">b</a> <a href="/u?a=1&amp;c=2" title="t &amp; *u*">b</a> (/c) <a href="/u?a=1&amp;c=2" title="t &amp; *u*">b</a>(/c d)</p>
+
+=== names are the same with other spaces and capitals
+[Get
+  Started] [a][ get   STARTED ] [a][get-started] [a][getstarted]
+
+[get started]: /a
+=>
+<p><a href="/a">Get
+Started</a> <a href="/a">a</a> [a][get-started] [a][getstarted]</p>
+
+=== a name without an address
+[a] [a][] [a][b] [b][a] ![a][b] [] [][] [ ] [c][] [d][c]
+
+[c]: /c
+=>
+<p>[a] [a][] [a][b] [b][a] ![a][b] [] [][] [ ] <a href="/c">c</a> <a href="/c">d</a></p>
+
+=== the first address of a name counts
+[a]
+
+[a]: /b
+[a]: /c
+=>
+<p><a href="/b">a</a></p>
+
+=== addresses with a name, in many forms
+[a] [b] [c] [d] [e] [f] [g\]] [h]
+
+[a]:</b c>
+[b]:
+  /b
+  'two
+  lines'
+   [c]: /c (t)··
+[d]: <>
+[g\]]: /g\*h
+
+[e]: /e "e" more
+
+[f]: /f
+"f" more
+
+[h]: <h>"i"
+=>
+<p><a href="/b%20c">a</a> <a href="/b" title="two
+lines">b</a> <a href="/c" title="t">c</a> <a href="">d</a> [e] <a href="/f">f</a> <a href="/g*h">g]</a> [h]</p>
+<p>[e]: /e &quot;e&quot; more</p>
+<p>&quot;f&quot; more</p>
+<p>[h]: &lt;h&gt;&quot;i&quot;</p>
+
+=== not an address with a name
+[a] [b] [c] [d] [e]
+
+[a]
+: /a
+
+[b]:
+
+[c]: <c
+[ ]: /d
+[d]: /d e
+
+text
+[e]: /e
+
+    [e]: /e
+=>
+<p>[a] [b] [c] [d] [e]</p>
+<p>[a]
+: /a</p>
+<p>[b]:</p>
+<p>[c]: &lt;c
+[ ]: /d
+[d]: /d e</p>
+<p>text
+[e]: /e</p>
+<pre><code>[e]: /e
+</code></pre>
+
+=== addresses in other blocks
+[a] [b] [c] [d]
+
+> [a]: /a
+
+- [b]: /b
+- c
+
+# [c]: /c
+
+```
+[d]: /d
+```
+=>
+<p><a href="/a">a</a> <a href="/b">b</a> [c] [d]</p>
+<blockquote>
+</blockquote>
+<ul>
+<li></li>
+<li>c</li>
+</ul>
+<h1 id="c-c">[c]: /c</h1>
+<pre><code>[d]: /d
+</code></pre>
+
+=== text after an address
+[a]: /a
+[a]
+===
+[a]: /a
+===
+
+[a]: /a
+---
+=>
+<h1 id="a"><a href="/a">a</a></h1>
+<p>===</p>
+<hr>
+
+=== a table after an address
+[a]: /a
+| [a] |
+| --- |
+| [a][a] |
+=>
+<table>
+<thead>
+<tr>
+<th><a href="/a">a</a></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="/a">a</a></td>
+</tr>
+</tbody>
+</table>
+
+=== names inside links and brackets
+[[a]] [b [a] c](d) [b [a] c][a] [a][b][a] [a [b]][a] ![[a]][a] [`a]`][a]
+
+[a]: /a
+[b]: /b
+=>
+<p>[<a href="/a">a</a>] [b <a href="/a">a</a> c](d) [b <a href="/a">a</a> c]<a href="/a">a</a> <a href="/b">a</a><a href="/a">a</a> [a <a href="/b">b</a>]<a href="/a">a</a> <img src="/a" alt="a"> <a href="/a"><code>a]</code></a></p>
+
+=== links with a name and bold
+*a [b*][c] **[c]** [a *b][c]*
+
+[c]: /c
+=>
+<p><em>a <a href="/c">b*</a> <strong><a href="/c">c</a></strong> <a href="/c">a *b</a></em></p>
+
+=== names with a bracket or without text
+[ ] [] [][] [x][a [b] [b]
+
+[ ]: /a
+
+[a [b]: /a
+
+[b]: /b
+=>
+<p>[ ] [] [][] [x][a <a href="/b">b</a> <a href="/b">b</a></p>
+<p>[ ]: /a</p>
+<p>[a <a href="/b">b</a>: /a</p>
+
+=== an address that could run something has no name
+[a] [b] [c][a] ![a]
+
+[a]: javascript:a
+[a]: <java→script:a>
+[b]: data:text/html,b
+=>
+<p>[a] [b] [c][a] ![a]</p>
+<p>[a]: javascript:a
+[a]: &lt;java→script:a&gt;
+[b]: data:text/html,b</p>
+
+=== images
+![a](b) ![*a* `b` &amp; c](d "e") ![a ![b **c** [d](e)](f) "g"](h "i") ![a](<b c>) ![] !a \![a](b) ![a "b"](c)
+=>
+<p><img src="b" alt="a"> <img src="d" alt="a b &amp; c" title="e"> <img src="h" alt="a b c d &quot;g&quot;" title="i"> <img src="b%20c" alt="a"> ![] !a !<a href="b">a</a> <img src="c" alt="a &quot;b&quot;"></p>
+
+=== HTML is shown as text
+<b>a</b> <!-- c --> <a href="d">
+<script>
+alert('e')
+</script>
+=>
+<p>&lt;b&gt;a&lt;/b&gt; &lt;!-- c --&gt; &lt;a href=&quot;d&quot;&gt;
+&lt;script&gt;
+alert(&#39;e&#39;)
+&lt;/script&gt;</p>
+
+=== quotes
+> a
+b
+>c
+
+> d
+>
+> e
+>> f
+g
+=>
+<blockquote>
+<p>a
+b
+c</p>
+</blockquote>
+<blockquote>
+<p>d</p>
+<p>e</p>
+<blockquote>
+<p>f
+g</p>
+</blockquote>
+</blockquote>
+
+=== a `>` after 4 spaces is text
+> a
+    > b
+=>
+<blockquote>
+<p>a
+&gt; b</p>
+</blockquote>
+
+=== a quote ends
+> a
+- b
+
+> c
+***
+    > d
+=>
+<blockquote>
+<p>a</p>
+</blockquote>
+<ul>
+<li>b</li>
+</ul>
+<blockquote>
+<p>c</p>
+</blockquote>
+<hr>
+<pre><code>&gt; d
+</code></pre>
+
+=== lists
+- a
+- b
++ c
+* d
+*e
+=>
+<ul>
+<li>a</li>
+<li>b</li>
+</ul>
+<ul>
+<li>c</li>
+</ul>
+<ul>
+<li>d
+*e</li>
+</ul>
+
+=== numbered lists
+1. a
+2. b
+9. c
+
+3) d
+4) e
+
+0. f
+
+1234567890. g
+
+12345678901. h
+=>
+<ol>
+<li>a</li>
+<li>b</li>
+<li>c</li>
+</ol>
+<ol start="3">
+<li>d</li>
+<li>e</li>
+</ol>
+<ol start="0">
+<li>f</li>
+</ol>
+<p>1234567890. g</p>
+<p>12345678901. h</p>
+
+=== lists with blank lines
+- a
+
+- b
+=>
+<ul>
+<li>
+<p>a</p>
+</li>
+<li>
+<p>b</p>
+</li>
+</ul>
+
+=== items with two paragraphs
+- a
+
+  b
+- c
+=>
+<ul>
+<li>
+<p>a</p>
+<p>b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+</ul>
+
+=== a blank line in an inner list
+- a
+  - b
+
+  - c
+- d
+=>
+<ul>
+<li>a
+<ul>
+<li>
+<p>b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+</ul>
+</li>
+<li>d</li>
+</ul>
+
+=== a blank line after an inner list
+- a
+  - b
+
+  c
+=>
+<ul>
+<li>
+<p>a</p>
+<ul>
+<li>b</li>
+</ul>
+<p>c</p>
+</li>
+</ul>
+
+=== a blank line after a list
+- a
+- b
+
+c
+=>
+<ul>
+<li>a</li>
+<li>b</li>
+</ul>
+<p>c</p>
+
+=== lists in lists
+- a
+  - b
+    - c
+  - d
+ - e
+   1. f
+      g
+      2. h
+=>
+<ul>
+<li>a
+<ul>
+<li>b
+<ul>
+<li>c</li>
+</ul>
+</li>
+<li>d</li>
+</ul>
+</li>
+<li>e
+<ol>
+<li>f
+g
+2. h</li>
+</ol>
+</li>
+</ul>
+
+=== more to the left than its item
+- a
+ b
+
+ c
+=>
+<ul>
+<li>a
+b</li>
+</ul>
+<p>c</p>
+
+=== items that start with spaces
+-···
+  a
+=>
+<ul>
+<li>a</li>
+</ul>
+
+=== items that start with code or nothing
+-     a
+
+  b
+-
+  c
+-
+
+  d
+=>
+<ul>
+<li>
+<pre><code>a
+</code></pre>
+<p>b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+<li></li>
+</ul>
+<p>d</p>
+
+=== a list in a paragraph
+a
+- b
+
+a
+2. c
+
+a
+1. d
+
+a
+*
+
+a
+1.
+
+a
+-
+=>
+<p>a</p>
+<ul>
+<li>b</li>
+</ul>
+<p>a
+2. c</p>
+<p>a</p>
+<ol>
+<li>d</li>
+</ol>
+<p>a
+*</p>
+<p>a
+1.</p>
+<h2 id="a">a</h2>
+
+=== lists that hold other things
+- # a
+- > b
+- ```
+  c
+
+  d
+  ```
+- - e
+  - f
+-   | g |
+    | - |
+=>
+<ul>
+<li>
+<h1 id="a">a</h1>
+</li>
+<li>
+<blockquote>
+<p>b</p>
+</blockquote>
+</li>
+<li>
+<pre><code>c
+
+d
+</code></pre>
+</li>
+<li>
+<ul>
+<li>e</li>
+<li>f</li>
+</ul>
+</li>
+<li>
+<table>
+<thead>
+<tr>
+<th>g</th>
+</tr>
+</thead>
+</table>
+</li>
+</ul>
+
+=== a rule or a list
+- a
+- - -
+* * a
+=>
+<ul>
+<li>a</li>
+</ul>
+<hr>
+<ul>
+<li>
+<ul>
+<li>a</li>
+</ul>
+</li>
+</ul>
+
+=== code by its indent
+    a
+      b
+
+    c·
+
+d
+    e
+=>
+<pre><code>a
+  b
+
+c·
+</code></pre>
+<p>d
+e</p>
+
+=== code by its indent in a list
+- a
+
+      b
+
+     c
+=>
+<ul>
+<li>
+<p>a</p>
+<pre><code>b
+</code></pre>
+<p>c</p>
+</li>
+</ul>
+
+=== fences
+```
+a *b*
+
+  <c>
+```
+~~~ kraken more
+```
+~~~~
+````
+```
+=>
+<pre><code>a *b*
+
+  &lt;c&gt;
+</code></pre>
+<pre><code class="language-kraken">```
+</code></pre>
+<pre><code>```
+</code></pre>
+
+=== fences with an indent
+  ```
+  a
+    b
+ c
+  ```
+=>
+<pre><code>a
+  b
+c
+</code></pre>
+
+=== fences that don't start or end
+~~
+a
+~~
+
+``` a`b
+```` a
+```
+b
+=>
+<p>~~
+a
+~~</p>
+<p>``` a`b</p>
+<pre><code class="language-a">```
+b
+</code></pre>
+
+=== a line with 4 spaces doesn't end a fence
+```
+a
+    ```
+```
+=>
+<pre><code>a
+    ```
+</code></pre>
+
+=== a fence ends with its quote
+> ```
+> a
+b
+=>
+<blockquote>
+<pre><code>a
+</code></pre>
+</blockquote>
+<p>b</p>
+
+=== a language with odd characters
+```a&"<b
+```
+=>
+<pre><code class="language-a&amp;&quot;&lt;b"></code></pre>
+
+=== tables
+| a | b | c | d |
+|---|:--|--:|:-:|
+| 1 | 2 | 3 | 4 |
+| *5* | `6` | [7](8) | |
+=>
+<table>
+<thead>
+<tr>
+<th>a</th>
+<th style="text-align:left">b</th>
+<th style="text-align:right">c</th>
+<th style="text-align:center">d</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td style="text-align:left">2</td>
+<td style="text-align:right">3</td>
+<td style="text-align:center">4</td>
+</tr>
+<tr>
+<td><em>5</em></td>
+<td style="text-align:left"><code>6</code></td>
+<td style="text-align:right"><a href="8">7</a></td>
+<td style="text-align:center"></td>
+</tr>
+</tbody>
+</table>
+
+=== tables without outer bars
+a | b
+--|--
+1 | 2 | 3
+4
+=>
+<table>
+<thead>
+<tr>
+<th>a</th>
+<th>b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>2</td>
+</tr>
+<tr>
+<td>4</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+
+=== bars in tables
+| a \| b | `c \| d` |
+| --- | --- |
+| \\| e |
+=>
+<table>
+<thead>
+<tr>
+<th>a | b</th>
+<th><code>c | d</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>| e</td>
+<td></td>
+</tr>
+</tbody>
+</table>
+
+=== where a table ends
+| a |
+| - |
+| b |
+c
+> d
+
+| a |
+| - |
+
+b
+=>
+<table>
+<thead>
+<tr>
+<th>a</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>b</td>
+</tr>
+<tr>
+<td>c</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>d</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th>a</th>
+</tr>
+</thead>
+</table>
+<p>b</p>
+
+=== a line with 4 spaces is not in a table
+| a |
+| - |
+    | b |
+=>
+<table>
+<thead>
+<tr>
+<th>a</th>
+</tr>
+</thead>
+</table>
+<pre><code>| b |
+</code></pre>
+
+=== a table after text
+a
+| b |
+| - |
+| c |
+=>
+<p>a</p>
+<table>
+<thead>
+<tr>
+<th>b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>c</td>
+</tr>
+</tbody>
+</table>
+
+=== a table after text in a list
+- a
+  | b |
+  | - |
+- c
+=>
+<ul>
+<li>a
+<table>
+<thead>
+<tr>
+<th>b</th>
+</tr>
+</thead>
+</table>
+</li>
+<li>c</li>
+</ul>
+
+=== not a table
+| a |
+- |
+
+| a |
+| - - |
+
+| a |
+|-:-|
+
+| a | b |
+| - |
+
+a
+-|
+
+| a |
+| b |
+
+| a |
+|| - |
+
+|
+|
+=>
+<p>| a |</p>
+<ul>
+<li>|</li>
+</ul>
+<p>| a |
+| - - |</p>
+<p>| a |
+|-:-|</p>
+<p>| a | b |
+| - |</p>
+<p>a
+-|</p>
+<p>| a |
+| b |</p>
+<p>| a |
+|| - |</p>
+<p>|
+|</p>
+
+=== tabs
+→a
+
+-→b
+
+→c
+>→→d
+a→b→
+=>
+<pre><code>a
+</code></pre>
+<ul>
+<li>
+<p>b</p>
+<p>c</p>
+</li>
+</ul>
+<blockquote>
+<pre><code>  d
+</code></pre>
+</blockquote>
+<p>a→b</p>
+
+=== line ends and zero bytes
+a␍
+b␍
+- c␍
+␀
+=>
+<p>a
+b</p>
+<ul>
+<li>c
+�</li>
+</ul>
+
+=== other alphabets
+*日本* **año**。 *“a”*b
+=>
+<p><em>日本</em> <strong>año</strong>。 *“a”*b</p>
+
+=== a bit of everything
+# The *guide*
+
+Read [the docs](/docs "All of it") first:
+
+1. Install it:
+
+   ```sh
+   kraken new app
+   ```
+2. Write `main.kr`.
+
+> **Note:** it's *new*.
+
+| Name | Size |
+|------|-----:|
+| a    |    1 |
+=>
+<h1 id="the-guide">The <em>guide</em></h1>
+<p>Read <a href="/docs" title="All of it">the docs</a> first:</p>
+<ol>
+<li>
+<p>Install it:</p>
+<pre><code class="language-sh">kraken new app
+</code></pre>
+</li>
+<li>
+<p>Write <code>main.kr</code>.</p>
+</li>
+</ol>
+<blockquote>
+<p><strong>Note:</strong> it&#39;s <em>new</em>.</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th style="text-align:right">Size</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>a</td>
+<td style="text-align:right">1</td>
+</tr>
+</tbody>
+</table>

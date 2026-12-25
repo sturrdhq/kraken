@@ -1,0 +1,194 @@
+struct Writer {
+    page: &mut Page
+    // The links on the page that have a name, and how many bytes of those can still be used.
+    links: &[str: Link]
+    room: usize
+    // The slugs that are taken, and the last number that was put after each.
+    slugs: [str: int]
+    // How many cells were added to rows that are too short.
+    empty_cells: usize
+
+    /// Writes the blocks in a block. In a `tight` list, paragraphs have no tags of their own.
+    fn write_blocks(&mut self, blocks: &[Block], i: usize, tight: bool) {
+        for kid in &blocks[i].kids { self.write_block(blocks, kid, tight) }
+    }
+
+    fn write_block(&mut self, blocks: &[Block], i: usize, tight: bool) {
+        let block = &blocks[i]
+        let text = &block.text
+        when &block.kind {
+            Page {}
+            Links {}
+            Quote {
+                self.start_line()
+                self.add("<blockquote>\n")
+                self.write_blocks(blocks, i, false)
+                self.add("</blockquote>\n")
+            }
+            List(list) {
+                self.start_line()
+                let first = list.number else 1
+                let is_numbered = list.number.is_some()
+                if first != 1 {
+                    self.add(f"<ol start=\"{first}\">\n")
+                } else {
+                    self.add(is_numbered ? "<ol>\n" : "<ul>\n")
+                }
+                self.write_blocks(blocks, i, is_tight(blocks, i))
+                self.add(is_numbered ? "</ol>\n" : "</ul>\n")
+            }
+            Item(_) {
+                self.add("<li>")
+                self.write_blocks(blocks, i, tight)
+                self.add("</li>\n")
+            }
+            Paragraph {
+                if !tight {
+                    self.start_line()
+                    self.add("<p>")
+                }
+                self.write_text(text.trim())
+                if !tight { self.add("</p>\n") }
+            }
+            Heading(level) { self.write_heading(level, text.trim()) }
+            Rule {
+                self.start_line()
+                self.add("<hr>\n")
+            }
+            IndentedCode {
+                self.start_line()
+                self.add("<pre><code>")
+                add_escaped(&mut self.page.html, text)
+                self.add("</code></pre>\n")
+            }
+            FencedCode(fence) {
+                let language = first_word(&fence.info)
+                self.start_line()
+                self.add("<pre><code")
+                if !language.is_empty() {
+                    self.add(" class=\"language-")
+                    add_simple(&mut self.page.html, language)
+                    self.add("\"")
+                }
+                self.add(">")
+                add_escaped(&mut self.page.html, text)
+                self.add("</code></pre>\n")
+            }
+            Table(sides) { self.write_table(sides, text) }
+        }
+    }
+
+    fn write_heading(&mut self, level: int, text: &str) {
+        let inline = Inline.read(text, self.links, self.room)
+        self.room = inline.room
+        let plain = inline.plain()
+        let slug = self.new_slug(&plain)
+        self.start_line()
+        self.add(f"<h{level} id=\"")
+        add_escaped(&mut self.page.html, &slug)
+        self.add("\">")
+        inline.write(&mut self.page.html)
+        self.add(f"</h{level}>\n")
+        self.page.headings.push(Heading(level: level, text: plain, slug: slug))
+    }
+
+    /// Makes a slug as GitHub does: `-` for spaces, no punctuation, and `a` to `z` for `A` to `Z`. If it
+    /// is taken, it gets a number.
+    fn new_slug(&mut self, text: &str) -> str {
+        let mut slug = str("")
+        let mut i = 0usize
+        while i < text.len() {
+            let c = character_after(text, i)
+            i += c.len()
+            if is_space(c) {
+                slug.push('-')
+            } else if c == "-" || c == "_" || !(is_punctuation(c) || is_control(c)) {
+                slug.push_str(c)
+            }
+        }
+        slug = slug.to_lower()
+        if slug.is_empty() { slug = str("section") }
+        let start = slug.copy()
+        while self.slugs.contains(&slug) {
+            self.slugs[start.copy()] += 1
+            slug = f"{start}-{self.slugs[&start]}"
+        }
+        self.slugs[slug.copy()] = 0
+        return slug
+    }
+
+    fn write_table(&mut self, sides: &[Side], text: &str) {
+        self.start_line()
+        self.add("<table>\n<thead>\n")
+        let mut row = 0
+        for line in text.lines() {
+            let cells = read_cells(line)
+            // A row that is too short gets empty cells. Without a limit on those, a short text with many
+            // columns and rows could make a huge page.
+            let mut width = sides.len()
+            if cells.len() < width {
+                let missing = width - cells.len()
+                if self.empty_cells + missing > 65536 {
+                    width = cells.len()
+                } else {
+                    self.empty_cells += missing
+                }
+            }
+            if row == 1 { self.add("<tbody>\n") }
+            self.add("<tr>\n")
+            for i in 0..width {
+                self.add(row == 0 ? "<th" : "<td")
+                self.add(
+                    when sides[i] {
+                        Normal { ">" }
+                        Left { " style=\"text-align:left\">" }
+                        Center { " style=\"text-align:center\">" }
+                        Right { " style=\"text-align:right\">" }
+                    },
+                )
+                if i < cells.len() { self.write_text(&cells[i]) }
+                self.add(row == 0 ? "</th>\n" : "</td>\n")
+            }
+            self.add(row == 0 ? "</tr>\n</thead>\n" : "</tr>\n")
+            row += 1
+        }
+        self.add(row > 1 ? "</tbody>\n</table>\n" : "</table>\n")
+    }
+
+    fn write_text(&mut self, text: &str) {
+        let inline = Inline.read(text, self.links, self.room)
+        self.room = inline.room
+        inline.write(&mut self.page.html)
+    }
+
+    /// Goes to a new line, unless this is the start of one.
+    fn start_line(&mut self) {
+        let html = &self.page.html
+        if !html.is_empty() && at(html, html.len() - 1) != "\n" { self.add("\n") }
+    }
+
+    fn add(&mut self, piece: &str) { self.page.html.push_str(piece) }
+}
+
+/// Tells if there are no blank lines between the items of a list, or between the blocks in an item.
+fn is_tight(blocks: &[Block], list: usize) -> bool {
+    if has_gap(blocks, list) { return false }
+    for item in &blocks[list].kids {
+        if has_gap(blocks, item) { return false }
+    }
+    return true
+}
+
+fn has_gap(blocks: &[Block], i: usize) -> bool {
+    let kids = &blocks[i].kids
+    for k in 1..kids.len() {
+        if blocks[kids[k]].first_line != blocks[kids[k - 1]].last_line + 1 { return true }
+    }
+    return false
+}
+
+fn first_word(text: &str) -> &str {
+    let mut end = 0usize
+    while end < text.len() && at(text, end) != " " && at(text, end) != "\t" { end += 1 }
+    return text[0..end]
+}

@@ -1,0 +1,104 @@
+/// An array or object that isn't finished, and how many of its values are written.
+struct Open {
+    value: &Json
+    done: usize
+}
+
+/// Writes a value without calling itself for the values inside it. So it can't run out of stack, however
+/// deep the value is.
+fn write(value: &Json, pretty: bool) -> str {
+    let mut out = str("")
+    let mut open: [Open] = []
+    write_start(&mut out, &mut open, value)
+    while !open.is_empty() {
+        let level = open.len()
+        let around = open[level - 1].value
+        let i = open[level - 1].done
+        open[level - 1].done += 1
+        when around {
+            Array(items) {
+                let more = i < items.len()
+                write_between(&mut out, i, more, pretty ? level : 0)
+                if more {
+                    write_start(&mut out, &mut open, &items[i])
+                } else {
+                    out.push(']')
+                    open.pop()
+                }
+            }
+            Object(members) {
+                let more = i < members.len()
+                write_between(&mut out, i, more, pretty ? level : 0)
+                if more {
+                    write_text(&mut out, &members[i].name)
+                    out.push_str(pretty ? ": " : ":")
+                    write_start(&mut out, &mut open, &members[i].value)
+                } else {
+                    out.push('}')
+                    open.pop()
+                }
+            }
+            _ {}
+        }
+    }
+    return out
+}
+
+/// Writes a simple value, or the start of an array or object that has values.
+fn write_start(out: &mut str, open: &mut [Open] from value, value: &Json) {
+    when value {
+        Null { out.push_str("null") }
+        Bool(value) { out.push_str(value ? "true" : "false") }
+        Num(value) {
+            if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
+        }
+        Str(text) { write_text(out, text) }
+        Array(items) {
+            out.push_str(items.is_empty() ? "[]" : "[")
+            if !items.is_empty() { open.push(Open(value: value, done: 0)) }
+        }
+        Object(members) {
+            out.push_str(members.is_empty() ? "{}" : "{")
+            if !members.is_empty() { open.push(Open(value: value, done: 0)) }
+        }
+    }
+}
+
+/// Writes what goes before value `i`, or before the closing bracket if there is no more. With a `level`,
+/// each value gets its own line.
+fn write_between(out: &mut str, i: usize, more: bool, level: usize) {
+    if i > 0 && more { out.push(',') }
+    if level == 0 { return }
+    out.push('\n')
+    for _ in 0..(more ? level : level - 1) { out.push_str("  ") }
+}
+
+/// Writes text in quotes.
+fn write_text(out: &mut str, text: &str) {
+    out.push('"')
+    let mut start = 0usize
+    for i in 0..text.len() {
+        // This is `none` inside a character that is longer than one byte.
+        let c = text.slice(i, i + 1) else { continue }
+        if c >= " " && c != "\"" && c != "\\" { continue }
+        out.push_str(text[start..i])
+        start = i + 1
+        when c {
+            "\"" { out.push_str("\\\"") }
+            "\\" { out.push_str("\\\\") }
+            "\n" { out.push_str("\\n") }
+            "\r" { out.push_str("\\r") }
+            "\t" { out.push_str("\\t") }
+            "\u{8}" { out.push_str("\\b") }
+            "\u{c}" { out.push_str("\\f") }
+            _ {
+                // A control character, which is below 32.
+                let code = (c.byte(0) else 0) as usize
+                out.push_str(code < 16 ? "\\u000" : "\\u001")
+                out.push_str("0123456789abcdef"[code % 16..code % 16 + 1])
+            }
+        }
+    }
+    out.push_str(text[start..text.len()])
+    out.push('"')
+}
