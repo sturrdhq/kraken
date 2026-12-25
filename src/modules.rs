@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 use crate::ast::{Import, Item, Program};
+use crate::diagnostics::{self, ColorMode};
+use crate::lint::Style;
 use crate::{checker, lexer, names, parser};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
@@ -78,11 +80,17 @@ impl Project {
         (program, registry, errors)
     }
 
-    /// Writes a mistake out with the file and line it is on.
+    /// Writes a mistake out with the file and line it is on, and with every other place it points at.
+    #[allow(dead_code)]
     pub fn render(&self, diagnostic: &Diagnostic) -> String {
-        let file = self.file_at(diagnostic.span.start);
+        self.render_with(diagnostic, &ColorMode::Never.style(false))
+    }
+
+    /// The same, in the colours of a terminal.
+    pub fn render_with(&self, diagnostic: &Diagnostic, style: &Style) -> String {
+        let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
         let origin = diagnostic.origin.map(|origin| self.place(origin.start));
-        diagnostic.render_at(&file.source, file.start, origin)
+        diagnostics::render(diagnostic, &files, origin, style)
     }
 
     /// `src/main.kr:3:5`.
@@ -310,14 +318,14 @@ impl Loader<'_> {
                 let found = self.module_for(import, self.project.files[i].module);
                 let file = &mut self.project.files[i];
                 file.imports.push(found.as_ref().ok().copied());
-                file.errors.extend(found.err());
+                file.errors.extend(found.err().map(|error| *error));
             }
         }
     }
 
-    fn module_for(&mut self, import: &Import, own: usize) -> Result<usize, Diagnostic> {
+    fn module_for(&mut self, import: &Import, own: usize) -> Result<usize, Box<Diagnostic>> {
         let path = &import.path;
-        let error = |message: String| Err(Diagnostic::error(message, path.span));
+        let error = |message: String| Err(Box::new(Diagnostic::error(message, path.span)));
         if let Some(problem) = wrong_path(&path.name) {
             return error(problem);
         }
@@ -338,7 +346,7 @@ impl Loader<'_> {
             Err((message, note)) => {
                 let mut problem = Diagnostic::error(message, path.span);
                 problem.note = note;
-                return Err(problem);
+                return Err(Box::new(problem));
             }
         };
         Ok(self.add_module(path.name.clone(), files))
@@ -641,6 +649,44 @@ pub(crate) mod tests {
         let text = project.render(project.errors().next().expect("`?` isn't an expression"));
         assert!(text.contains("--> /no-such-folder/a.kr:2:10\n"), "{text}");
         assert!(text.contains("2 | fn f() { ? }\n  |          ^"), "{text}");
+    }
+
+    #[test]
+    fn a_mistake_can_point_at_other_files() {
+        let project = project(&[
+            ("main.kr", "import \"a\"\nimport \"b\"\nfn main() {}"),
+            ("a.kr", "\nfn one() {}"),
+            ("b.kr", "fn two() {}"),
+        ]);
+        let span = |file: usize, text: &str| {
+            let file = &project.files[file];
+            let start = file.start + file.source.src.find(text).expect("the text is there");
+            Span::new(start, start + text.len())
+        };
+        let diagnostic = Diagnostic::error("headline", span(1, "one"))
+            .with_label(span(2, "two"), "last")
+            .with_label(span(0, "main"), "first")
+            .with_note("note")
+            .with_origin(span(0, "\"b\""));
+        let expected = "error: headline
+ --> /no-such-folder/a.kr:2:4
+  |
+2 | fn one() {}
+  |    ^^^
+  |
+ ::: /no-such-folder/main.kr:3:4
+  |
+3 | fn main() {}
+  |    ---- first
+  |
+ ::: /no-such-folder/b.kr:1:4
+  |
+1 | fn two() {}
+  |    --- last
+  = note: note, because of /no-such-folder/main.kr:2:8";
+        assert_eq!(project.render(&diagnostic), expected);
+        let colored = project.render_with(&diagnostic, &ColorMode::Always.style(false));
+        assert!(colored.contains("\x1b[") && !expected.contains('\x1b'), "{colored}");
     }
 
     #[test]

@@ -7,10 +7,12 @@ It runs these checks side by side:
 - `kraken fmt --check` and `kraken lint` on every .kr file
 - main.kr and each test_*.kr, which have to print what is after `//>` in the file
 - each program in refused.txt, which has to be refused with the message after `//>`
-- fuzz_driver.kr, which gets random steps. The right answers come from Python. Some rounds also check
-  that the tree in `BTreeMap` keeps its shape.
+- fuzz_driver.kr, which gets random steps for the collections. The right answers come from Python. Some
+  rounds also check that the tree in `BTreeMap` keeps its shape.
+- fuzz_path.kr, which gets every short path and random longer ones. The right answers come from Python
+  and the C library.
 
-Programs run with the address and undefined behaviour sanitizers. The tests and the driver also run
+Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
 with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
 the leak sanitizer on Linux and by `leaks` on a Mac.
 
@@ -19,8 +21,11 @@ Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 import argparse
 import bisect
 import concurrent.futures
+import ctypes
 import glob
+import itertools
 import os
+import posixpath
 import random
 import re
 import shutil
@@ -36,6 +41,7 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
+MODULES = ["collections", "path"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -374,19 +380,99 @@ def write_steps(folder, seed):
     return want
 
 
-def fuzz(programs, seed):
+def fuzz(programs, seed, write=write_steps, file="ops.txt"):
     """Runs one file of random steps with each program, and compares it with Python."""
     with tempfile.TemporaryDirectory() as folder:
-        want = write_steps(folder, seed)
+        want = write(folder, seed)
         for program in programs:
             code, got, err = run([program], cwd=folder)
-            problem = difference(want, got.splitlines())
+            problem = difference(want, got.split("\n")[:-1])
             if code != 0 or problem:
-                keep = os.path.join(tempfile.gettempdir(), f"kraken-collections-{seed}.txt")
-                shutil.copy(os.path.join(folder, "ops.txt"), keep)
+                keep = os.path.join(tempfile.gettempdir(), f"kraken-{seed}-{file}")
+                shutil.copy(os.path.join(folder, file), keep)
                 name = os.path.basename(program)
-                return f"{name}, steps in {keep}: exit {code}, {problem}\n{err[:2000]}"
+                return f"{name}, input in {keep}: exit {code}, {problem}\n{err[:2000]}"
     return None
+
+
+# ----------------------------------------------------------------------------------------------
+# Paths
+# ----------------------------------------------------------------------------------------------
+
+
+def c_path_function(name):
+    """Returns `dirname` or `basename` from the C library, which follow POSIX."""
+    # They can share one buffer, so only one thread may use them at a time. `PyDLL` takes care of that.
+    library = ctypes.PyDLL(None)
+    # On Linux, plain `basename` can be another function that doesn't follow POSIX.
+    function = getattr(library, "__xpg_basename" if name == "basename" and not MAC else name)
+    function.restype = ctypes.c_char_p
+
+    def call(path):
+        # Both can change the text they get. POSIX lets them give `//` where Kraken gives `/`.
+        out = function(ctypes.create_string_buffer(path.encode())).decode()
+        return "/" if out == "//" else out
+
+    return call
+
+
+def path_answers(folder, path):
+    """The lines that fuzz_path.kr has to print."""
+    # `normpath` keeps two slashes at the start, because POSIX gives them no fixed meaning.
+    cleaned = posixpath.normpath(path)
+    cleaned = cleaned[1:] if cleaned.startswith("//") else cleaned
+    if "\0" in path:
+        # The C functions stop at a zero byte, so give them another character there.
+        name, parent = (f(path.replace("\0", "\1")).replace("\1", "\0") for f in (BASENAME, DIRNAME))
+    else:
+        name, parent = BASENAME(path), DIRNAME(path)
+    stem, extension = posixpath.splitext(name)
+    rest = path.lstrip("/")
+    joined = f"{folder}{'' if folder.endswith('/') else '/'}{rest}" if folder and rest else folder or rest
+
+    # Walk through the path, and see if it ever goes above where it starts.
+    parts, inside = [], not path.startswith("/") and "\0" not in path
+    for part in path.split("/"):
+        if part == "..":
+            inside = inside and bool(parts)
+            parts = parts[:-1]
+        elif part not in ("", "."):
+            parts.append(part)
+    if not inside:
+        below = "not inside"
+    elif not parts:
+        below = folder or "."
+    else:
+        below = f"{folder}{'/' if folder and not folder.endswith('/') else ''}{'/'.join(parts)}"
+    return [
+        f"{yes(path.startswith('/'))}|{cleaned}|{parent}|{name}|{stem}",
+        extension[1:] if extension else "no extension",
+        joined,
+        below,
+    ]
+
+
+def write_paths(folder, seed):
+    """Writes `paths.txt`, and returns the lines that fuzz_path.kr has to print. Without a seed, the
+    file has every path up to 7 characters."""
+    folders = ["", "/", "a", "a/", "/a", "../a", ".", "a//"]
+    if seed is None:
+        paths = ["".join(p) for n in range(8) for p in itertools.product("/.a", repeat=n)]
+        cases = [(folders[i % len(folders)], path) for i, path in enumerate(paths)]
+        cases += [(f, "".join(p)) for f in folders for n in range(5) for p in itertools.product("/.a", repeat=n)]
+    else:
+        rng = random.Random(seed)
+        pieces = ["/", "/", "/", ".", "..", "/../", "/./", "a", "b.txt", "é", "日本", "😀", " ", "\\", "\0", "%2e", "~"]
+        cases = []
+        for _ in range(2000):
+            path = "".join(rng.choices(pieces, k=rng.choice([2, 5, 12, 40])))
+            cases.append((rng.choice([*folders, "日本/x"]), path))
+    with open(os.path.join(folder, "paths.txt"), "w") as f:
+        f.writelines(f"{a}\n{b}\n" for a, b in cases)
+    return [line for case in cases for line in path_answers(*case)]
+
+
+BASENAME, DIRNAME = c_path_function("basename"), c_path_function("dirname")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -473,15 +559,16 @@ def leaks(program, folder):
     return None if code == 0 else f"exit {code}\n{(out + err)[-2000:]}"
 
 
-def leaks_with_steps(program, seed):
+def leaks_with_input(program, seed, write):
     with tempfile.TemporaryDirectory() as folder:
-        write_steps(folder, seed)
+        write(folder, seed)
         return leaks(program, folder)
 
 
 def refused(kraken, folder, name, code, want):
     own = os.path.join(folder, name)
-    shutil.copytree(os.path.join(HERE, "collections"), os.path.join(own, "collections"))
+    for module in MODULES:
+        shutil.copytree(os.path.join(HERE, module), os.path.join(own, module))
     path = os.path.join(own, "main.kr")
     with open(path, "w") as f:
         f.write(code)
@@ -515,9 +602,13 @@ def main():
             "format": pool.submit(tidy, kraken, ["fmt", "--check"]),
             "lint": pool.submit(tidy, kraken, ["lint"]),
         }
-        driver = os.path.join(HERE, "fuzz_driver.kr")
-        programs = {mode: os.path.join(folder, f"driver-{mode}") for mode in modes}
-        builds = {m: pool.submit(build, kraken, driver, programs[m], modes[m]) for m in modes}
+        programs, builds = {}, {}
+        for driver in ("driver", "path"):
+            for mode, flags in modes.items():
+                name = f"{driver}-{mode}"
+                programs[name] = os.path.join(folder, name)
+                source = os.path.join(HERE, f"fuzz_{driver}.kr")
+                builds[name] = pool.submit(build, kraken, source, programs[name], flags)
         programs["checked"] = os.path.join(folder, "driver-checked")
         builds["checked"] = pool.submit(build_checked, kraken, folder, programs["checked"])
         for path in [*sorted(glob.glob(os.path.join(HERE, "test_*.kr"))), os.path.join(HERE, "main.kr")]:
@@ -526,17 +617,23 @@ def main():
                 jobs[name] = pool.submit(example, kraken, path, folder, mode, flags)
         for name, code, want in sections(os.path.join(HERE, "refused.txt")):
             jobs[f"refused {name}"] = pool.submit(refused, kraken, folder, name, code, want)
-        jobs |= {f"driver ({mode})": job for mode, job in builds.items()}
+        jobs |= {f"build {name}": job for name, job in builds.items()}
         if not any(job.result() for job in builds.values()):
-            checked = [programs["sanitized"], programs["fast"]]
+            both = {d: [programs[f"{d}-sanitized"], programs[f"{d}-fast"]] for d in ("driver", "path")}
             for i in range(args.rounds):
-                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, checked, args.seed + i)
+                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, both["driver"], args.seed + i)
+            for i in range(args.rounds // 5 + 1):
+                job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
+                jobs[f"random paths {i + 1}"] = job
+            jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
             for i in range(args.rounds // 10 + 1):
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
-            if "leaks" in programs:
-                jobs["random steps (leaks)"] = pool.submit(leaks_with_steps, programs["leaks"], args.seed)
+            if "leaks" in modes:
+                for name, write in {"driver": write_steps, "path": write_paths}.items():
+                    job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
+                    jobs[f"random input for {name} (leaks)"] = job
         for name, job in jobs.items():
             problem = job.result()
             if problem:

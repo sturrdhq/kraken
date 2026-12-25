@@ -17,7 +17,7 @@ use crate::ir::{
     IrTerm, LocalId,
 };
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
-use crate::types::{FloatType, FnType, IntType, Type, TypeRegistry};
+use crate::types::{FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module`.
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -152,7 +152,12 @@ impl<'a> CGenerator<'a> {
 
         self.out.push_str(KRAKEN_RUNTIME_H);
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        if insts.any(|i| matches!(i, IrInst::Format { .. })) {
+        let uses_text = |i: &IrInst| match i {
+            IrInst::Format { .. } => true,
+            IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
+            _ => false,
+        };
+        if insts.any(uses_text) {
             self.out.push_str(KRAKEN_TEXT_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
@@ -252,6 +257,10 @@ impl<'a> CGenerator<'a> {
             IrInst::StrLines { .. } => {
                 self.register_type(&Type::List(Box::new(Type::StrView)));
             }
+            IrInst::StrByte { .. } => {
+                self.register_type(&Type::Optional(Box::new(Type::Int(IntType::U8))));
+            }
+            IrInst::Call { callee: IrCallee::Text(op), .. } => self.register_type(&op.sig().return_type),
             IrInst::StrSlice { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::StrView)));
             }
@@ -754,7 +763,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "KR_UNUSED static {ct} kr_clone_{m}({ct} v);").unwrap();
             }
             if needs_eq_helper(ty) {
-                writeln!(self.out, "KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b);").unwrap();
+                writeln!(self.out, "{};", self.eq_helper_sig(ty)).unwrap();
             }
         }
         let arrays = self.arrays.clone();
@@ -768,11 +777,14 @@ impl<'a> CGenerator<'a> {
             )
             .unwrap();
         }
-        // Freeing a value that closes itself calls its `close`.
+        // Freeing a value that closes itself calls its `close`, and comparing one can call its `equals`.
         for f in &self.module.functions {
-            if let Some((owner, "close")) = f.name.rsplit_once('.')
-                && self.registry.closes_itself(owner)
-            {
+            let is_used = match f.name.rsplit_once('.') {
+                Some((owner, "close")) => self.registry.closes_itself(owner),
+                Some((owner, "equals")) => self.registry.has_equals(owner),
+                _ => false,
+            };
+            if is_used {
                 writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
             }
         }
@@ -792,9 +804,18 @@ impl<'a> CGenerator<'a> {
             self.emit_array_methods(elem, *len);
         }
 
+        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        if insts.any(|inst| matches!(inst, IrInst::TextNext { .. })) {
+            self.out.push_str(TEXT_NEXT);
+        }
+
         // Emit `kr_str_lines` whenever `List(StrView)` is used
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
+        }
+        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+            self.out.push_str(TEXT_SPLIT);
         }
 
         // 2. Monomorphized Map methods
@@ -853,6 +874,9 @@ impl<'a> CGenerator<'a> {
         match ty {
             Type::Str => format!("kr_str_eq({a}, {b})"),
             Type::StrView => format!("kr_strview_eq({a}, {b})"),
+            t if needs_eq_helper(t) && self.registry.compares_by_equals(t) => {
+                format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
+            }
             t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
             _ => format!("{a} == {b}"),
         }
@@ -2817,9 +2841,17 @@ impl<'a> CGenerator<'a> {
                 "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk);"
             )
             .unwrap();
+            if self.registry.has_equals(name) {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk) {{\n    (void)stk;\n    return {};\n}}",
+                    self.equals_call(name, "a", "b")
+                )
+                .unwrap();
+            }
         }
 
-        for name in &members {
+        for name in members.iter().filter(|name| !self.registry.has_equals(name)) {
             if let Some(&s) = self.structs_by_name.get(name) {
                 let ty = Type::Struct(name.clone());
                 let m = self.mangle(&ty);
@@ -3059,22 +3091,22 @@ impl<'a> CGenerator<'a> {
             if !needs_eq_helper(ty) {
                 continue;
             }
-            let m = self.mangle(ty);
-            let ct = self.c_type(ty);
+            let by_pointer = self.registry.compares_by_equals(ty);
             writeln!(
                 self.out,
-                "KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b) {{\n\
+                "{} {{\n\
                  \x20   KrEStk_scc{scc_id} _stk;\n\
                  \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
                  \x20   KrEStk_scc{scc_id}* stk = &_stk;\n\
-                 \x20   bool _ok = true;"
+                 \x20   bool _ok = true;",
+                self.eq_helper_sig(ty)
             )
             .unwrap();
             self.emit_scc_eq_entry_check(
                 scc_id,
                 ty,
-                "(&a)",
-                "(&b)",
+                if by_pointer { "a" } else { "(&a)" },
+                if by_pointer { "b" } else { "(&b)" },
                 &pair_idx,
                 p_off,
                 &list_idx,
@@ -3589,11 +3621,33 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "}}").unwrap();
     }
 
+    /// How the helper that compares two values of type `ty` starts.
+    fn eq_helper_sig(&self, ty: &Type) -> String {
+        let (m, ct) = (self.mangle(ty), self.c_type(ty));
+        if self.registry.compares_by_equals(ty) {
+            return format!("KR_UNUSED static bool kr_eq_{m}({ct} const* a, {ct} const* b)");
+        }
+        format!("KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b)")
+    }
+
+    /// Calls the `equals` of the type `name` with two pointers.
+    fn equals_call(&self, name: &str, a: &str, b: &str) -> String {
+        let key = format!("{name}.equals");
+        if self.module.functions.iter().any(|f| f.name == key) {
+            return format!("{}({a}, {b})", c_fn_name(&key));
+        }
+        // The program never compares these, so this version of `equals` was never written out.
+        format!("((void){a}, (void){b}, kr_panic(\"`{key}` is missing\"), false)")
+    }
+
     fn emit_eq_helper(&mut self, ty: &Type) {
-        let m = self.mangle(ty);
-        let ct = self.c_type(ty);
-        writeln!(self.out, "KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b) {{").unwrap();
+        writeln!(self.out, "{} {{", self.eq_helper_sig(ty)).unwrap();
+        // With an `equals` somewhere inside, the helper gets pointers.
+        let (a, b) = if self.registry.compares_by_equals(ty) { ("(*a)", "(*b)") } else { ("a", "b") };
         match ty {
+            Type::Struct(name) | Type::Enum(name) if self.registry.has_equals(name) => {
+                writeln!(self.out, "    return {};", self.equals_call(name, "a", "b")).unwrap();
+            }
             Type::Struct(name) => {
                 if let Some(&s) = self.structs_by_name.get(name) {
                     if s.fields.is_empty() {
@@ -3602,8 +3656,8 @@ impl<'a> CGenerator<'a> {
                         for (fname, fty) in &s.fields {
                             let eq = self.emit_eq_expr(
                                 fty,
-                                &format!("a.f_{fname}"),
-                                &format!("b.f_{fname}"),
+                                &format!("{a}.f_{fname}"),
+                                &format!("{b}.f_{fname}"),
                             );
                             writeln!(self.out, "    if (!({eq})) return false;").unwrap();
                         }
@@ -3614,11 +3668,11 @@ impl<'a> CGenerator<'a> {
                 }
             }
             Type::Enum(name) => {
-                writeln!(self.out, "    if (a.tag != b.tag) return false;").unwrap();
+                writeln!(self.out, "    if ({a}.tag != {b}.tag) return false;").unwrap();
                 if let Some(&e) = self.enums_by_name.get(name) {
                     let has_payload = e.variants.iter().any(|var| !var.fields.is_empty());
                     if has_payload {
-                        writeln!(self.out, "    switch (a.tag) {{").unwrap();
+                        writeln!(self.out, "    switch ({a}.tag) {{").unwrap();
                         for (vidx, var) in e.variants.iter().enumerate() {
                             if var.fields.is_empty() {
                                 continue;
@@ -3627,13 +3681,13 @@ impl<'a> CGenerator<'a> {
                             for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                                 let (ae, be) = if self.registry.is_boxed_enum_field(name, fty) {
                                     (
-                                        format!("(*a.u.v{vidx}.f{fidx})"),
-                                        format!("(*b.u.v{vidx}.f{fidx})"),
+                                        format!("(*{a}.u.v{vidx}.f{fidx})"),
+                                        format!("(*{b}.u.v{vidx}.f{fidx})"),
                                     )
                                 } else {
                                     (
-                                        format!("a.u.v{vidx}.f{fidx}"),
-                                        format!("b.u.v{vidx}.f{fidx}"),
+                                        format!("{a}.u.v{vidx}.f{fidx}"),
+                                        format!("{b}.u.v{vidx}.f{fidx}"),
                                     )
                                 };
                                 let eq = self.emit_eq_expr(fty, &ae, &be);
@@ -3652,11 +3706,11 @@ impl<'a> CGenerator<'a> {
                 }
             }
             Type::List(elem) => {
-                let eq = self.emit_eq_expr(elem, "a.data[i]", "b.data[i]");
+                let eq = self.emit_eq_expr(elem, &format!("{a}.data[i]"), &format!("{b}.data[i]"));
                 writeln!(
                     self.out,
-                    "    if (a.len != b.len) return false;\n\
-                     \x20   for (size_t i = 0; i < a.len; i++) if (!({eq})) return false;\n\
+                    "    if ({a}.len != {b}.len) return false;\n\
+                     \x20   for (size_t i = 0; i < {a}.len; i++) if (!({eq})) return false;\n\
                      \x20   return true;"
                 )
                 .unwrap();
@@ -3665,7 +3719,7 @@ impl<'a> CGenerator<'a> {
                 if *len == 0 {
                     writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
                 } else {
-                    let eq = self.emit_eq_expr(elem, "a.data[i]", "b.data[i]");
+                    let eq = self.emit_eq_expr(elem, &format!("{a}.data[i]"), &format!("{b}.data[i]"));
                     writeln!(
                         self.out,
                         "    for (size_t i = 0; i < {len}ULL; i++) if (!({eq})) return false;\n\
@@ -3679,9 +3733,9 @@ impl<'a> CGenerator<'a> {
                 let vm = self.mangle(v);
                 let prefix = format!("kr_map_{km}__{vm}");
                 let eq_val = if **v == Type::Str {
-                    "kr_strview_eq(kr_str_as_view(&a.entries[i].val), got.val)".to_string()
+                    format!("kr_strview_eq(kr_str_as_view(&{a}.entries[i].val), got.val)")
                 } else {
-                    self.emit_eq_expr(v, "a.entries[i].val", "*got")
+                    self.emit_eq_expr(v, &format!("{a}.entries[i].val"), "*got")
                 };
                 let got_present = if **v == Type::Str {
                     "got.is_some"
@@ -3693,16 +3747,16 @@ impl<'a> CGenerator<'a> {
                     (**v).clone(),
                 ))));
                 let lookup_key = if **k == Type::Str {
-                    "kr_str_as_view(&a.entries[i].key)"
+                    format!("kr_str_as_view(&{a}.entries[i].key)")
                 } else {
-                    "a.entries[i].key"
+                    format!("{a}.entries[i].key")
                 };
                 writeln!(
                     self.out,
-                    "    if (a.len != b.len) return false;\n\
-                     \x20   for (size_t i = 0; i < a.cap; i++) {{\n\
-                     \x20       if (a.entries[i].state == 1) {{\n\
-                     \x20           {got_ty} got = {prefix}_get(&b, {lookup_key});\n\
+                    "    if ({a}.len != {b}.len) return false;\n\
+                     \x20   for (size_t i = 0; i < {a}.cap; i++) {{\n\
+                     \x20       if ({a}.entries[i].state == 1) {{\n\
+                     \x20           {got_ty} got = {prefix}_get(&{b}, {lookup_key});\n\
                      \x20           if (!({got_present}) || !({eq_val})) return false;\n\
                      \x20       }}\n\
                      \x20   }}\n\
@@ -3714,20 +3768,20 @@ impl<'a> CGenerator<'a> {
                 if is_opt_npo(ty) {
                     writeln!(self.out, "    return a == b;").unwrap();
                 } else if self.is_opt_boxed(ty) {
-                    let eq = self.emit_eq_expr(inner, "(*a)", "(*b)");
+                    let eq = self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})"));
                     writeln!(
                         self.out,
-                        "    if (a == NULL && b == NULL) return true;\n\
-                         \x20   if (a == NULL || b == NULL) return false;\n\
+                        "    if ({a} == NULL && {b} == NULL) return true;\n\
+                         \x20   if ({a} == NULL || {b} == NULL) return false;\n\
                          \x20   return {eq};"
                     )
                     .unwrap();
                 } else {
-                    let eq = self.emit_eq_expr(inner, "a.val", "b.val");
+                    let eq = self.emit_eq_expr(inner, &format!("{a}.val"), &format!("{b}.val"));
                     writeln!(
                         self.out,
-                        "    if (a.is_some != b.is_some) return false;\n\
-                         \x20   if (!a.is_some) return true;\n\
+                        "    if ({a}.is_some != {b}.is_some) return false;\n\
+                         \x20   if (!{a}.is_some) return true;\n\
                          \x20   return {eq};"
                     )
                     .unwrap();
@@ -3928,6 +3982,41 @@ impl<'a> CGenerator<'a> {
         if auto_deref { p } else { format!("&({p})") }
     }
 
+    /// Calls a function of `runtime/text.h`. The ones that can fail give an optional here.
+    fn emit_text_op(&mut self, dst: Option<LocalId>, op: TextOp, args: &[LocalId]) {
+        let args: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
+        let args = args.join(", ");
+        let Some(dst) = dst else {
+            let name = if op == TextOp::Push { "kr_text_add_char" } else { "kr_text_add" };
+            writeln!(self.out, "    {name}({args});").unwrap();
+            return;
+        };
+        let ty = self.c_type(&op.sig().return_type);
+        let parsed = |number: &str, name: &str| {
+            format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = ({ty}){{ok, n}}; }}")
+        };
+        let code = match op {
+            TextOp::Contains => format!("v{dst} = kr_text_contains({args});"),
+            TextOp::StartsWith => format!("v{dst} = kr_text_starts_with({args});"),
+            TextOp::EndsWith => format!("v{dst} = kr_text_ends_with({args});"),
+            TextOp::Split => format!("v{dst} = kr_strview_split({args});"),
+            TextOp::Replace => format!("v{dst} = kr_text_replace({args});"),
+            TextOp::ToLower => format!("v{dst} = kr_text_to_lower({args});"),
+            TextOp::ToUpper => format!("v{dst} = kr_text_to_upper({args});"),
+            TextOp::ParseInt => parsed("int64_t", "kr_parse_int"),
+            TextOp::ParseFloat => parsed("double", "kr_parse_float"),
+            TextOp::Find => format!(
+                "{{ size_t at = kr_text_find({args}, 0); v{dst} = at != KR_NOT_FOUND ? ({ty}){{true, at}} : ({ty}){{false, 0}}; }}"
+            ),
+            // The code points from 0xD800 to 0xDFFF are not characters.
+            TextOp::CharFrom => format!(
+                "v{dst} = {args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu) ? ({ty}){{true, {args}}} : ({ty}){{false, 0}};"
+            ),
+            TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
+        };
+        writeln!(self.out, "    {code}").unwrap();
+    }
+
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
             IrInst::Const { dst, value } => {
@@ -3951,6 +4040,16 @@ impl<'a> CGenerator<'a> {
                 let ty = &f.locals[*dst].ty;
                 let ct = self.c_type(ty);
                 writeln!(self.out, "    v{dst} = ({ct})({op_str}v{val});").unwrap();
+            }
+            IrInst::EqBehind {
+                dst,
+                negated,
+                left,
+                right,
+                ty,
+            } => {
+                let not = if *negated { "!" } else { "" };
+                writeln!(self.out, "    v{dst} = {not}kr_eq_{}(v{left}, v{right});", self.mangle(ty)).unwrap();
             }
             IrInst::Binary {
                 dst,
@@ -4389,6 +4488,28 @@ impl<'a> CGenerator<'a> {
                 let acc = if *is_ref { "->" } else { "." };
                 writeln!(self.out, "    v{dst} = v{map}{acc}len;").unwrap();
             }
+            IrInst::MapNext { found, pos, map } => {
+                // A map without entries has no table: `cap` is 0 then.
+                writeln!(
+                    self.out,
+                    "    while (v{pos} < v{map}->cap && v{map}->entries[v{pos}].state != 1) v{pos}++;\n\
+                     \x20   v{found} = v{pos} < v{map}->cap;\n\
+                     \x20   if (v{found}) v{pos}++;"
+                )
+                .unwrap();
+            }
+            IrInst::MapEntry {
+                dst,
+                map,
+                pos,
+                is_key,
+            } => {
+                let part = if *is_key { "key" } else { "val" };
+                writeln!(self.out, "    v{dst} = &v{map}->entries[v{pos} - 1u].{part};").unwrap();
+            }
+            IrInst::TextNext { found, ch, pos, text } => {
+                writeln!(self.out, "    v{found} = kr_text_next(v{text}, &v{pos}, &v{ch});").unwrap();
+            }
             IrInst::StrFromView { dst, view } => {
                 writeln!(self.out, "    v{dst} = kr_str_from_view(v{view});").unwrap();
             }
@@ -4431,6 +4552,21 @@ impl<'a> CGenerator<'a> {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
                 writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
             }
+            IrInst::StrByte {
+                dst,
+                s,
+                is_owned,
+                is_ref,
+                index,
+            } => {
+                let text = str_to_view_expr(*s, *is_owned, *is_ref);
+                let index = emit_index_to_size_t(&f.locals[*index].ty, *index);
+                writeln!(
+                    self.out,
+                    "    {{ KrStrView s = {text}; size_t i = {index}; v{dst} = i < s.len ? (KrOpt_u8){{true, s.ptr[i]}} : (KrOpt_u8){{false, 0}}; }}"
+                )
+                .unwrap();
+            }
             IrInst::StrSlice {
                 dst,
                 s,
@@ -4446,9 +4582,11 @@ impl<'a> CGenerator<'a> {
                 } else {
                     "kr_strview_slice_checked"
                 };
+                let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
+                let to = emit_index_to_size_t(&f.locals[*end].ty, *end);
                 writeln!(
                     self.out,
-                    "    v{dst} = {fn_name}({vw}, (size_t)v{start}, (size_t)v{end});"
+                    "    v{dst} = {fn_name}({vw}, {from}, {to});"
                 )
                 .unwrap();
             }
@@ -4478,11 +4616,13 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
             }
+            IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
                 let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Value(f) => format!("v{f}"),
+                    IrCallee::Text(_) => unreachable!("written out above"),
                 };
                 let call = format!("{callee}({})", parts.join(", "));
                 match dst {
@@ -4904,6 +5044,31 @@ fn mangled_type(kind: &str, name: &str) -> String {
     }
 }
 
+/// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
+/// valid UTF-8. Even so, this never reads past the end of it.
+const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
+    if (*pos >= s.len) return false;
+    uint32_t c = s.ptr[(*pos)++];
+    if (c >= 0x80u) {
+        size_t more = c >= 0xF0u ? 3u : c >= 0xE0u ? 2u : 1u;
+        c &= 0x3Fu >> more;
+        for (; more > 0 && *pos < s.len; more--) c = (c << 6) | (s.ptr[(*pos)++] & 0x3Fu);
+    }
+    *ch = c;
+    return true;
+}
+";
+
+/// The parts point into `s`, never into `separator`.
+const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
+    KrList_strview out = kr_list_strview_new();
+    KrSplit parts = kr_text_split(s, separator);
+    KrStrView part;
+    while (kr_split_next(&parts, &part)) kr_list_strview_push(&out, part);
+    return out;
+}
+";
+
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
 fn c_fn_name(name: &str) -> String {
@@ -5173,10 +5338,31 @@ mod tests {
         run_programs(include_str!("../tests/programs/closing_run.txt"), 30);
     }
 
+    #[test]
+    fn values_moved_out_run() {
+        run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
+    }
+
+    #[test]
+    fn text_methods_run() {
+        run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+    }
+
+    #[test]
+    fn loops_run() {
+        run_programs(include_str!("../tests/programs/loops_run.txt"), 20);
+    }
+
+    #[test]
+    fn equality_run() {
+        run_programs(include_str!("../tests/programs/equality_run.txt"), 6);
+    }
+
     /// Runs every program in a file of `tests/programs`, and compares what it prints.
     #[test]
     fn modules_run() {
-        let all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
+        let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
         assert!(all.len() > 8);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);

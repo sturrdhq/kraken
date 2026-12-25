@@ -1,0 +1,736 @@
+// Programs that loop over maps, text and their own iterators, each with what it prints after `//>`.
+=== map_basic
+struct Bag { m: [str: int] }
+
+fn total(m: &[str: int]) -> int {
+    let mut t = 0
+    for _, v in m { t += v }
+    return t
+}
+
+fn bump(m: &mut [str: int]) { for _, v in m { *v += 1 } }
+
+fn key_and_change(k: &str, v: &mut int) { *v += k.len() as int }
+
+fn main() {
+    let mut m: [str: int] = [:]
+    for k in &m { print("never", k) }
+    for k, v in &m { print("never", k, v) }
+    for i in 0..100 { m[f"k{i}"] = i }
+    m.remove("k3")
+    let mut keys = 0
+    let mut sum = 0
+    for k in &m { keys += k.len() as int }
+    for k, v in &m { if k.len() == 2 { sum += v } }
+    print(keys, sum, total(&m))
+    for k, v in &mut m { key_and_change(k, v) }
+    bump(&mut m)
+    print(total(&m), m["k0"], m["k99"])
+    let b = Bag(m: m)
+    for k, v in b.m { if v == 104 { print(k) } }
+    for k, v in &b.m { if v == 104 { print(k) } }
+}
+//> 288 42 4947
+//> 5334 3 103
+
+=== map_types
+struct P { x: int, y: str }
+
+fn make() -> [int: P] { return [1: P(x: 5, y: str("five"))] }
+
+fn main() {
+    for k, p in make() { print(k, p.x, p.y) }
+    let m = [2: P(x: 1, y: str("a"))]
+    for k, p in &m { print(k, p.y, p.x) }
+    let mut m2 = [2: P(x: 1, y: str("a"))]
+    for _, p in &mut m2 {
+        p.y = str("changed")
+        p.x += 1
+    }
+    for _, p in m2 { print(p.y, p.x) }
+    let words: [char: &str] = ['a': "apple"]
+    for k, w in words { print(k, w) }
+    let flags = [true: [1, 2, 3]]
+    for k, v in &flags { print(k, v.len()) }
+    let deep = ["x": ["y": 3]]
+    for a, inner in &deep { for b, n in inner { print(a, b, n) } }
+    let opt: [int: int?] = [1: none]
+    for k, v in opt { print(k, v == none) }
+    let mut texts = [str("k"): str("v")]
+    for k, v in &mut texts { *v = k.copy() }
+    for k, v in texts { print(k, v) }
+    let big: [u128: f64] = [5u128: 1.5]
+    for k, v in &big { print(k, v) }
+}
+//> 1 5 five
+//> 2 a 1
+//> changed 2
+//> a apple
+//> true 3
+//> x y 3
+//> 1 true
+//> k k
+//> 5 1.5
+
+=== map_break_return
+struct Loud {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn make() -> [int: Loud] { return [1: Loud(n: 1)] }
+
+fn early() -> int {
+    for _, v in make() { return v.n + 10 }
+    return 0
+}
+
+fn main() {
+    for k, v in make() {
+        print("in", k, v.n)
+        break
+    }
+    print("after")
+    print(early())
+    for k in make() {
+        if k == 1 { continue }
+        print("no")
+    }
+    print("end")
+}
+//> in 1 1
+//> close 1
+//> after
+//> close 1
+//> 11
+//> close 1
+//> end
+
+=== map_store_outer_text
+fn f(m: &mut [&str: [&str]]) { for k, v in m { v.push(k) } }
+
+fn main() {
+    let text = str("hello world")
+    let mut m: [&str: [&str]] = [:]
+    m[text[0..5]] = []
+    for k, v in &mut m { v.push(k) }
+    f(&mut m)
+    for k, v in &m { print(k, v) }
+}
+//> hello <[&str]>
+
+=== map_key_escape_ok
+fn longest(m: &[str: int]) -> &str {
+    let mut best = ""
+    for k in m { if k.len() > best.len() { best = k } }
+    return best
+}
+
+fn main() {
+    let mut m = [str("abc"): 1, str("ab"): 2]
+    let mut last = ""
+    for k, v in &mut m {
+        *v += 1
+        last = k
+    }
+    print(last.len() > 1)
+    m.remove("ab")
+    print(longest(&m))
+}
+//> true
+//> abc
+
+=== map_deep_places
+struct C { maps: [[str: int]] }
+
+fn add(k: &str, v: &mut int) { *v += k.len() as int }
+
+fn main() {
+    let mut c = C(maps: [[str("abc"): 1], [str("d"): 2]])
+    for k, v in &mut c.maps[0] { add(k, v) }
+    for m in &mut c.maps { for k, v in m { add(k, v) } }
+    for m in &c.maps { for k, v in m { print(k, v) } }
+    let mut nested: [str: [str: int]] = [:]
+    nested[str("out")] = [str("in"): 1]
+    for a, m in &mut nested {
+        for b, v in m {
+            add(a, v)
+            add(b, v)
+        }
+    }
+    for a, m in nested { for b, v in m { print(a, b, v) } }
+}
+//> abc 7
+//> d 3
+//> out in 6
+
+=== map_generic
+fn count_values[K, V](m: &[K: V], want: &V) -> int {
+    let mut n = 0
+    for _, v in m { if *v == *want { n += 1 } }
+    return n
+}
+
+fn each_key[V](m: &[str: V], f: fn(&str)) { for k in m { f(k) } }
+
+fn change[V](m: &mut [str: V], f: fn(&mut V)) { for _, v in m { f(v) } }
+
+fn show(k: &str) { print("key", k) }
+
+fn double(v: &mut int) { *v *= 2 }
+
+fn main() {
+    let mut m = [str("a"): 1]
+    print(count_values(&m, &1), count_values(&[1: "x", 2: "x", 3: "y"], &"x"))
+    each_key(&m, show)
+    change(&mut m, double)
+    print(m["a"])
+}
+//> 1 2
+//> key a
+//> 2
+
+=== text_basic
+struct Named { name: str, short: &str }
+
+fn count(s: &str) -> int {
+    let mut n = 0
+    for _ in s { n += 1 }
+    return n
+}
+
+fn show(n: &Named) {
+    for c in n.name { print(c) }
+    for c in n.short { print(c) }
+    for c in &n.name { print(c) }
+}
+
+fn main() {
+    let s = str("añ€😀z")
+    for c in &s { print(c, c as int) }
+    let mut out: [char] = []
+    for c in s { out.push(c) }
+    print(out.len(), count(&s), count(""), count("abc"))
+    let empty = str("")
+    for c in &empty { print("never", c) }
+    for c in "" { print("never", c) }
+    for c in "xy" { print(c) }
+    for c in f"n={1 + 1}" { print(c) }
+    show(&Named(name: str("ab"), short: "c"))
+    for c in s[1..6] { print(c) }
+    for c in "a\0b" { print(c == '\0') }
+    for a in "12" {
+        for b in "34" {
+            if b == '4' { continue }
+            print(a, b)
+        }
+    }
+    let lines = str("ab\ncd")
+    for line in lines.lines() { for c in line { print(c) } }
+}
+//> a 97
+//> ñ 241
+//> € 8364
+//> 😀 128512
+//> z 122
+//> 5 5 0 3
+//> x
+//> y
+//> n
+//> =
+//> 2
+//> a
+//> b
+//> c
+//> a
+//> b
+//> ñ
+//> €
+//> false
+//> true
+//> false
+//> 1 3
+//> 2 3
+//> a
+//> b
+//> c
+//> d
+
+=== text_view_changed
+fn main() {
+    let s = str("abc")
+    let mut v: &str = &s
+    for c in v {
+        v = "other"
+        print(c, v)
+    }
+}
+//> a other
+//> b other
+//> c other
+
+=== text_list
+fn main() {
+    let names = [str("ab"), str("c")]
+    for n in &names { for c in n { print(c) } }
+    let o: str? = str("zz")
+    if o.is_some() { for c in o else { return } { print(c) } }
+}
+//> a
+//> b
+//> c
+//> z
+//> z
+
+=== own_basic
+struct Count {
+    i: int
+    end: int
+
+    fn next(&mut self) -> int? {
+        if self.i == self.end { return none }
+        self.i += 1
+        return self.i
+    }
+}
+
+fn upto(n: int) -> Count { return Count(i: 0, end: n) }
+
+fn rest(c: &mut Count) -> int {
+    let mut t = 0
+    for x in c { t += x }
+    return t
+}
+
+fn main() {
+    for x in upto(3) { print(x) }
+    let mut c = upto(5)
+    for x in &mut c { if x == 2 { break } }
+    print(c.i)
+    print(rest(&mut c), c.i)
+    let r = &mut c
+    r.end = 7
+    for x in r { print("r", x) }
+    r.end = 8
+    for x in r { print("r", x) }
+    let d = upto(2)
+    for x in d { for y in upto(x) { print(x, y) } }
+    for _ in upto(2) { print("tick") }
+}
+//> 1
+//> 2
+//> 3
+//> 2
+//> 12 5
+//> r 6
+//> r 7
+//> r 8
+//> 1 1
+//> 2 1
+//> 2 2
+//> tick
+//> tick
+
+=== own_in_field
+struct Count {
+    i: int
+    name: str
+
+    fn next(&mut self) -> int? {
+        self.i += 1
+        return self.i < 3 ? self.i : none
+    }
+}
+
+struct Holder {
+    c: Count
+
+    fn run(&mut self) { for x in &mut self.c { print(x) } }
+}
+
+struct Through { c: &mut Count }
+
+fn main() {
+    let mut h = Holder(c: Count(i: 0, name: str("x")))
+    h.run()
+    print(h.c.i)
+    h.c.i = 0
+    let t = Through(c: &mut h.c)
+    for x in t.c { print("t", x) }
+    print(t.c.i)
+}
+//> 1
+//> 2
+//> 3
+//> t 1
+//> t 2
+//> 3
+
+=== own_words
+struct Words {
+    text: &str
+    pos: usize
+
+    fn next(&mut self) -> &str? from self.text {
+        let n = self.text.len()
+        while self.pos < n && self.text[self.pos..self.pos + 1] == " " { self.pos += 1 }
+        if self.pos == n { return none }
+        let start = self.pos
+        while self.pos < n && self.text[self.pos..self.pos + 1] != " " { self.pos += 1 }
+        return self.text[start..self.pos]
+    }
+}
+
+fn words(text: &str) -> Words { return Words(text: text, pos: 0) }
+
+fn longest(text: &str) -> &str {
+    let mut best = ""
+    for w in words(text) { if w.len() > best.len() { best = w } }
+    return best
+}
+
+fn main() {
+    let text = str(" the quick  brown fox ")
+    let mut all: [&str] = []
+    for w in words(&text) { all.push(w) }
+    for w in all { print(w) }
+    print(longest(&text))
+    let mut m: [&str: int] = [:]
+    for w in words("a b a") { m[w] = (m.contains(w) ? m[w] : 0) + 1 }
+    print(m["a"], m["b"])
+}
+//> the
+//> quick
+//> brown
+//> fox
+//> quick
+//> 2 1
+
+=== own_item_from_itself
+struct Lines {
+    buf: str
+    n: int
+
+    fn next(&mut self) -> &str? {
+        if self.n == 3 { return none }
+        self.n += 1
+        self.buf = f"{self.buf}x"
+        return &self.buf
+    }
+}
+
+fn main() {
+    for l in Lines(buf: str(""), n: 0) { print(l) }
+    let mut lines = Lines(buf: str("a"), n: 0)
+    for l in &mut lines { print(l) }
+    print(lines.buf)
+}
+//> x
+//> xx
+//> xxx
+//> ax
+//> axx
+//> axxx
+//> axxx
+
+=== own_closing
+struct Loud {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+
+    fn next(&mut self) -> int? {
+        self.n += 1
+        return self.n < 13 ? self.n : none
+    }
+}
+
+fn early() -> int {
+    for x in Loud(n: 10) { return x }
+    return 0
+}
+
+fn main() {
+    for x in Loud(n: 10) { print(x) }
+    print("one")
+    for x in Loud(n: 10) { if x == 11 { break } }
+    print("two", early())
+    let mut l = Loud(n: 10)
+    for x in &mut l { print(x) }
+    print("still open", l.n)
+}
+//> 11
+//> 12
+//> close 13
+//> one
+//> close 11
+//> close 11
+//> two 11
+//> 11
+//> 12
+//> still open 13
+//> close 13
+
+=== own_items_owned
+struct Give {
+    n: int
+
+    fn next(&mut self) -> str? {
+        self.n -= 1
+        if self.n < 0 { return none }
+        return f"item {self.n}"
+    }
+}
+
+fn main() {
+    let mut all: [str] = []
+    for s in Give(n: 3) { all.push(s) }
+    print(all)
+}
+//> <[str]>
+
+=== own_generic
+struct Walk[T] {
+    items: [T]
+
+    fn next(&mut self) -> T? { return self.items.pop() }
+}
+
+struct Pairs[T] {
+    a: &[T]
+    i: usize
+
+    fn next(&mut self) -> &T? from self.a {
+        if self.i == self.a.len() { return none }
+        self.i += 1
+        return &self.a[self.i - 1]
+    }
+}
+
+fn each[T](items: &[T], f: fn(&T)) { for x in Pairs(a: items, i: 0) { f(x) } }
+
+fn drain[T](walk: Walk[T]) -> [T] {
+    let mut out: [T] = []
+    for x in walk { out.push(x) }
+    return out
+}
+
+fn show(x: &str) { print("each", x) }
+
+fn show_int(x: &int) { print("each", x) }
+
+fn main() {
+    for x in Walk(items: [1, 2, 3]) { print(x) }
+    print(drain(Walk(items: [str("a"), str("b")])))
+    each(&[1, 2], show_int)
+}
+//> 3
+//> 2
+//> 1
+//> <[str]>
+//> each 1
+//> each 2
+
+=== own_optional_items
+struct Slots {
+    items: [int?]
+
+    fn next(&mut self) -> int?? { return self.items.pop() }
+}
+
+fn main() { for x in Slots(items: [1, none, 3]) { print(x == none, x else 0) } }
+//> false 3
+//> true 0
+//> false 1
+
+=== own_over_map_and_lists
+struct Count {
+    i: int
+
+    fn next(&mut self) -> int? {
+        self.i -= 1
+        return self.i < 0 ? none : self.i
+    }
+}
+
+fn main() {
+    let mut counts = [Count(i: 2), Count(i: 1)]
+    for c in &mut counts { for x in c { print(x) } }
+    let mut m = ["a": Count(i: 1)]
+    for k, c in &mut m { for x in c { print(k, x) } }
+    print(counts[0].i)
+    let xs = [1, 2, 3]
+    let v = if xs.len() == 3 {
+        for x in Count(i: 1) { print("in value", x) }
+        5
+    } else {
+        6
+    }
+    print(v)
+}
+//> 1
+//> 0
+//> 0
+//> a 0
+//> -1
+//> in value 0
+//> 5
+
+=== own_type_param_iter
+struct Count {
+    i: int
+
+    fn next(&mut self) -> int? {
+        self.i -= 1
+        return self.i < 0 ? none : self.i
+    }
+}
+
+fn run[I](it: I) { for x in it { print(x) } }
+
+fn main() {
+    run(Count(i: 2))
+    run([7, 8])
+    run("ab")
+}
+//> 1
+//> 0
+//> 7
+//> 8
+//> a
+//> b
+
+=== own_enum
+enum Step {
+    Go(n: int)
+    Done
+
+    fn next(&mut self) -> int? {
+        let n = when self {
+            Go(n) { n }
+            Done { return none }
+        }
+        *self = n > 1 ? Step.Go(n: n - 1) : Step.Done
+        return n
+    }
+}
+
+fn main() { for x in Step.Go(n: 3) { print(x) } }
+//> 3
+//> 2
+//> 1
+
+=== own_returns_value
+struct Count {
+    i: int
+
+    fn next(&mut self) -> int? {
+        self.i -= 1
+        return self.i < 0 ? none : self.i
+    }
+}
+
+fn find(c: Count, want: int) -> int? {
+    for x in c { if x == want { return x } }
+    return none
+}
+
+fn main() { print(find(Count(i: 5), 2) else -1, find(Count(i: 5), 9) == none) }
+//> 2 true
+
+=== own_try
+struct Reader {
+    n: int
+
+    fn next(&mut self) -> int? {
+        self.n -= 1
+        return self.n < 0 ? none : self.n
+    }
+}
+
+fn open(ok: bool) -> Reader fails &str {
+    if !ok { fail "closed" }
+    return Reader(n: 2)
+}
+
+fn run(ok: bool) -> int fails &str {
+    let mut t = 0
+    for x in try open(ok) {
+        if x == 9 { fail "nine" }
+        t += x
+    }
+    return t
+}
+
+fn main() {
+    print(run(true) else -1, run(false) else -1)
+    for x in open(true) else { return } { print(x) }
+}
+//> 1 -1
+//> 1
+//> 0
+
+=== own_changing_items
+struct Edit {
+    items: &mut [int]
+    i: usize
+
+    fn next(&mut self) -> usize? {
+        if self.i == self.items.len() { return none }
+        self.items[self.i] *= 2
+        self.i += 1
+        return self.i
+    }
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    for i in Edit(items: &mut xs, i: 0) { print(i) }
+    for x in xs { print(x) }
+}
+//> 1
+//> 2
+//> 3
+//> 2
+//> 4
+//> 6
+
+=== own_loop_over_a_tree
+struct Tree {
+    n: int
+    kids: [Tree]
+
+    fn sum(&self) -> int {
+        let mut t = self.n
+        for k in &self.kids { t += k.sum() }
+        return t
+    }
+}
+
+struct Walk {
+    waiting: [&Tree]
+
+    fn next(&mut self) -> &Tree? from self.waiting {
+        let t = self.waiting.pop() else { return none }
+        for k in &t.kids { self.waiting.push(k) }
+        return t
+    }
+}
+
+fn walk(t: &Tree) -> Walk { return Walk(waiting: [t]) }
+
+fn main() {
+    let t = Tree(n: 1, kids: [Tree(n: 2, kids: []), Tree(n: 3, kids: [Tree(n: 4, kids: [])])])
+    let mut best: &Tree = &t
+    for node in walk(&t) {
+        print(node.n)
+        if node.n > best.n { best = node }
+    }
+    print(t.sum(), best.n)
+}
+//> 1
+//> 3
+//> 4
+//> 2
+//> 10 4

@@ -303,6 +303,8 @@ pub enum StmtKind {
     },
     For {
         binding: Ident,
+        /// The second name in `for key, value in &map`.
+        value: Option<Ident>,
         iter: Expr,
         body: Block,
     },
@@ -349,6 +351,13 @@ impl AssignOp {
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+}
+
+impl Expr {
+    /// True for the word `true` itself, as in `while true`.
+    pub fn is_true(&self) -> bool {
+        matches!(self.kind, ExprKind::Literal(Literal::Bool(true)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -780,10 +789,12 @@ fn fmt_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
         }
         StmtKind::For {
             binding,
+            value,
             iter,
             body,
         } => {
-            writeln!(out, "For {}", binding.name).unwrap();
+            let value = value.as_ref().map_or(String::new(), |v| format!(", {}", v.name));
+            writeln!(out, "For {}{value}", binding.name).unwrap();
             pad(out, indent + 1);
             writeln!(out, "Iter:").unwrap();
             fmt_expr(out, iter, indent + 2);

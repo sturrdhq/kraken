@@ -405,3 +405,195 @@ fn main() {
 //> 4
 //> true
 //> 2
+
+=== optional_methods_through_pointers
+fn empty(p: &(int?)) -> bool { return p.is_none() }
+
+fn main() {
+    let mut a: int? = none
+    let p = &mut a
+    print(p.is_none(), p.is_some())
+    *p = 3
+    print(p.is_none(), p.is_some())
+    print(empty(&a), empty(&none))
+    let q = &a
+    let qq = &q
+    print(qq.is_some())
+    let mut o: str? = str("x")
+    let t = &mut o
+    let got = t.take() else { return }
+    print(got, t.is_none())
+    print(o.is_none())
+}
+//> true false
+//> false true
+//> false true
+//> true
+//> x true
+//> true
+
+=== take_through_two_pointers
+fn main() {
+    let mut o: str? = str("x")
+    let mut t = &mut o
+    let tt = &mut t
+    let got = tt.take() else { return }
+    print(got, o.is_none())
+}
+//> x true
+
+=== take_an_optional_pointer
+fn main() {
+    let x = 5
+    let mut o: &int? = &x
+    let p = &mut o
+    print(p.is_some())
+    let got = p.take() else { return }
+    print(got, o.is_none())
+}
+//> true
+//> 5 true
+
+=== take_closes_what_nobody_keeps
+struct Loud {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn main() {
+    let mut k: Loud? = Loud(n: 1)
+    let p = &mut k
+    p.take()
+    print("after", p.is_none())
+}
+//> close 1
+//> after true
+
+=== endless_loop_returns_or_fails
+fn first_even(xs: &[int]) -> int fails &str {
+    let mut i = 0usize
+    while true {
+        if i == xs.len() { fail "no even number" }
+        if xs[i] % 2 == 0 { return xs[i] }
+        i += 1
+    }
+}
+
+fn main() {
+    print(first_even(&[1, 2]) else 0, first_even(&[1]) else 0)
+}
+//> 2 0
+
+=== endless_loop_with_loops_inside
+fn f(n: int) -> int {
+    let mut n = n
+    while true {
+        while true { break }
+        for i in 0..3 { if i == 1 { break } }
+        if n > 5 { return n }
+        n += 1
+    }
+}
+
+fn main() { print(f(3)) }
+//> 6
+
+=== endless_loops_in_values
+fn f(x: int?, n: int) -> int {
+    let mut n = n
+    let y = x else {
+        while true {
+            n += 1
+            if n > 10 { return n }
+        }
+    }
+    let z = if y > 3 {
+        y
+    } else {
+        while true {
+            n += 1
+            if n > 20 { return n }
+        }
+    }
+    return z
+}
+
+fn main() { print(f(5, 0), f(1, 0), f(none, 0)) }
+//> 5 21 11
+
+=== endless_loop_closes_what_it_leaves
+struct Loud {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn f() -> int {
+    let a = Loud(n: 1)
+    let mut i = 0
+    while true {
+        let b = Loud(n: 10 + i)
+        if i == 1 { return b.n + a.n }
+        i += 1
+    }
+}
+
+fn main() { print(f()) }
+//> close 10
+//> close 11
+//> close 1
+//> 12
+
+=== text_compares_with_owned_text
+fn main() {
+    let a = str("x")
+    let v: &str = "x"
+    let n = 1
+    print(a == "x", "x" == a, a == v, v == a, a != "y", a < "y", "a" <= a, a > "a", a >= "x")
+    print(
+        str("x") == "x",
+        f"{n}" == "1",
+        "1" == f"{n}",
+        a == f"x",
+        str("a\0b") == "a",
+        "a\0b" == str("a\0b"),
+        "a" < str("a\0"),
+    )
+    print(a)
+}
+//> true true true true true true true true true
+//> true true true true false true true
+//> x
+=== an index or an argument can read what the object points at
+struct W {
+    v: &str
+    n: int
+
+    fn cut(&self, to: usize) -> &str { return self.v[0..to] }
+}
+struct Pair { w: W, l: [&str] }
+fn pair(s: &str) -> Pair { return Pair(w: W(v: s, n: 1), l: [s, "b"]) }
+fn view(s: &str) -> &str { return s }
+fn views(s: &str) -> [&str] { return [s, s] }
+fn first(l: &mut [int]) -> &mut [int] { return l }
+fn grow(s: &mut str) -> usize { *s = str("zz"); return 2 }
+fn main() {
+    let a = str("abcdef")
+    print(pair(&a).w.cut(a.len() - 2), pair(&a).w.v[0..a.len() - 1], pair(&a).l[a.len() - 6])
+    print(view(&a).slice(0, view(&a).len() - 3) else "none", views(&a)[a.len() - 5])
+    let mut xs = [1, 2, 3]
+    first(&mut xs).push(xs[0] + xs.len() as int)
+    first(&mut xs)[xs.len() - 1] += xs[0]
+    let mut other = str("x")
+    print(xs.len(), xs[3], view(&a)[0..grow(&mut other)], other)
+}
+//> abcd abcde abcdef
+//> abc abcdef
+//> 4 5 ab zz
+=== an index that is too large for the machine is not cut off
+fn main() {
+    let i: i128 = 18446744073709551617
+    print("abcdef".slice(i, i + 1) else "none")
+}
+//> none

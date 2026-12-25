@@ -113,6 +113,7 @@ impl<'a> FnChecker<'a> {
                 };
                 self.needs_value(&mut a, start);
                 self.needs_value(&mut b, end);
+                self.fit_numbers(start, &mut a, &b.ty);
 
                 if !a.ty.is_error() && !a.ty.is_int() {
                     self.error(
@@ -885,6 +886,19 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// True for `*self == *other` inside `equals(&self, other)`.
+    fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
+        let is_param = |e: &Expr| match &e.kind {
+            ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
+                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| id < self.stand_ins.start),
+                _ => false,
+            },
+            _ => false,
+        };
+        let owner = self.fn_name.strip_suffix(".equals");
+        owner.is_some_and(|owner| self.registry.has_equals(owner)) && is_param(left) && is_param(right)
+    }
+
     pub(super) fn check_binary(
         &mut self,
         left: &'a Expr,
@@ -955,6 +969,7 @@ impl<'a> FnChecker<'a> {
         if l.ty.is_error() || r.ty.is_error() {
             return ExprInfo::error();
         }
+        self.fit_numbers(left, &mut l, &r.ty);
 
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
@@ -1001,6 +1016,7 @@ impl<'a> FnChecker<'a> {
                     return ExprInfo::error();
                 }
                 let compat = l.ty == r.ty
+                    || (l.ty.is_text() && r.ty.is_text())
                     || matches!((&l.ty, &r.ty), (Type::Optional(_), Type::Optional(inner)) if **inner == Type::Unknown)
                     || matches!((&l.ty, &r.ty), (Type::Optional(inner), Type::Optional(_)) if **inner == Type::Unknown);
                 if !compat {
@@ -1016,19 +1032,29 @@ impl<'a> FnChecker<'a> {
                     return ExprInfo::error();
                 }
                 let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
-                if !is_none(left) && !is_none(right) && self.registry.fn_inside(&l.ty).is_some() {
-                    let message = format!("cannot compare `{}` with `{}`: functions can't be compared", l.ty, op.as_str());
-                    self.error(message, span);
-                    return ExprInfo::error();
+                if !is_none(left) && !is_none(right) {
+                    let compared = self.registry.compared(&l.ty);
+                    if compared.has_function {
+                        let message =
+                            format!("cannot compare `{}` with `{}`: functions can't be compared", l.ty, op.as_str());
+                        self.error(message, span);
+                        return ExprInfo::error();
+                    }
+                    if self.compares_itself(left, right) {
+                        let message = "this calls `equals` again, and that never ends: compare the fields instead";
+                        self.error(message, span);
+                        return ExprInfo::error();
+                    }
+                    for owner in compared.by_equals {
+                        self.use_equals(&owner, span);
+                    }
                 }
                 ExprInfo::primitive(Type::Bool)
             }
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                let orderable = l.ty.is_numeric()
-                    || l.ty == Type::Char
-                    || l.ty == Type::Str
-                    || l.ty == Type::StrView;
-                if !orderable || l.ty != r.ty {
+                let same = l.ty == r.ty && (l.ty.is_numeric() || l.ty == Type::Char);
+                let both_text = l.ty.is_text() && r.ty.is_text();
+                if !same && !both_text {
                     self.error(
                         format!(
                             "cannot compare `{}` and `{}` with `{}`",
@@ -1773,6 +1799,25 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// `(hex ? 3 : 2)..name.len()`: the type of the numbers on the left is only known after the right
+    /// side. The condition was checked in its turn, so only the numbers are checked again.
+    fn fit_numbers(&mut self, left: &'a Expr, info: &mut ExprInfo, ty: &Type) {
+        if info.ty == *ty || !ty.is_numeric() || !matches!(left.kind, ExprKind::Ternary { .. }) {
+            return;
+        }
+        let mut numbers = Vec::new();
+        if !numbers_of(left, &mut numbers) {
+            return;
+        }
+        let before = self.diagnostics.len();
+        if numbers.into_iter().all(|n| self.check_expr(n, Some(ty)).ty == *ty) {
+            info.ty = ty.clone();
+            self.findings.expr_types.insert(left.span, ty.clone());
+        } else if self.diagnostics.len() > before {
+            *info = ExprInfo::error();
+        }
+    }
+
     pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
         let mut obj = self.check_place_no_lock(object);
         self.needs_value(&mut obj, object);
@@ -1792,10 +1837,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
-        let lock_count = place
-            .as_ref()
-            .map(|p| self.push_two_phase_read_locks(p, span))
-            .unwrap_or(0);
+        let lock_count = self.lock_object(&obj, place.as_ref(), span);
 
         let result = match cur_ty {
             Type::List(elem_ty) => {

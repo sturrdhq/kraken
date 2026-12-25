@@ -1,0 +1,131 @@
+// Works with paths such as `docs/index.html`, without looking at any files. The parts of a path are
+// separated by `/`, as on macOS and Linux.
+
+pub fn is_absolute(path: &str) -> bool { return is_slash(path, 0) }
+
+/// Puts `path` after `folder`, with one `/` between them. An empty `folder` is the current folder.
+///
+/// A `/` at the start of `path` makes no difference: joining `/srv` and `/etc` gives `/srv/etc`. But
+/// `path` can still leave `folder` with `..`. Use `join_inside` for a path that you don't trust.
+pub fn join(folder: &str, path: &str) -> str {
+    let mut start = 0usize
+    while is_slash(path, start) { start += 1 }
+    let rest = path[start..path.len()]
+    if folder.is_empty() { return rest.copy() }
+    if rest.is_empty() { return folder.copy() }
+    let between = is_slash(folder, folder.len() - 1) ? "" : "/"
+    return f"{folder}{between}{rest}"
+}
+
+/// Puts `path` after `folder`, or returns `none` if that could be a place outside `folder`.
+///
+/// This is for a path from someone else, such as the address in a web request. It refuses a path that
+/// starts with `/`, that leaves `folder` with `..`, even if it comes back, or that has a zero byte in
+/// it, because the operating system stops reading there. The result has no `..` from `path`.
+///
+/// Two things are up to the caller. Text such as `%2e%2e` has to be decoded first. And a link inside
+/// `folder` can still point to a place outside it.
+pub fn join_inside(folder: &str, path: &str) -> str? {
+    if is_absolute(path) { return none }
+    for i in 0..path.len() {
+        if (path.slice(i, i + 1) else "") == "\0" { return none }
+    }
+    let inside = clean(path)
+    if &inside == ".." || (inside.slice(0, 3) else "") == "../" { return none }
+    if &inside == "." { return folder.is_empty() ? inside : folder.copy() }
+    return join(folder, &inside)
+}
+
+/// Returns the shortest path to the same place: without `.`, without `//` or a `/` at the end, and
+/// without `..` where that is possible. An empty path becomes `.`.
+///
+/// This only looks at the text. If `a` is a link to another folder, `a/../b` and `b` can be different
+/// files.
+pub fn clean(path: &str) -> str {
+    let absolute = is_absolute(path)
+    let mut parts: [&str] = []
+    let mut start = 0usize
+    for i in 0..path.len() + 1 {
+        if i < path.len() && !is_slash(path, i) { continue }
+        let part = path[start..i]
+        start = i + 1
+        if part.is_empty() || part == "." { continue }
+        if part != ".." {
+            parts.push(part)
+        } else if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+            parts.pop()
+        } else if !absolute {
+            parts.push(part)
+        }
+    }
+    if parts.is_empty() { return absolute ? str("/") : str(".") }
+    let mut out = absolute ? f"/{parts[0]}" : parts[0].copy()
+    for i in 1..parts.len() { out = f"{out}/{parts[i]}" }
+    return out
+}
+
+/// Returns the last part of a path: `c.txt` for `a/b/c.txt`, and `b` for `a/b/`. As in POSIX, it is `/`
+/// for `/` and `.` for an empty path.
+pub fn basename(path: &str) -> &str {
+    if path.is_empty() { return "." }
+    let end = end_without_slashes(path, path.len())
+    if end == 0 { return "/" }
+    return path[last_part(path, end)..end]
+}
+
+/// Returns the path without its last part: `a/b` for `a/b/c.txt`, and `a` for `a/b/`. As in POSIX, it
+/// is `.` if there is no other part, and `/` for `/` and `/a`.
+pub fn dirname(path: &str) -> &str {
+    let end = end_without_slashes(path, path.len())
+    let start = last_part(path, end)
+    if start == 0 { return is_absolute(path) ? "/" : "." }
+    let folder_end = end_without_slashes(path, start)
+    return folder_end == 0 ? "/" : path[0..folder_end]
+}
+
+/// Returns what is after the last dot in the last part: `gz` for `a.tar.gz`. It is `none` if there is no
+/// dot, and dots at the start don't count, so `.profile` has no extension.
+pub fn extension(path: &str) -> &str? {
+    let name = basename(path)
+    let dot = extension_dot(name) else { return none }
+    return name[dot + 1..name.len()]
+}
+
+/// Returns the last part without its extension: `a.tar` for `docs/a.tar.gz`.
+pub fn stem(path: &str) -> &str {
+    let name = basename(path)
+    let dot = extension_dot(name) else { return name }
+    return name[0..dot]
+}
+
+/// Returns where the dot before the extension is.
+fn extension_dot(name: &str) -> usize? {
+    let mut dot: usize? = none
+    let mut only_dots = true
+    for i in 0..name.len() {
+        if (name.slice(i, i + 1) else "") != "." {
+            only_dots = false
+        } else if !only_dots {
+            dot = i
+        }
+    }
+    return dot
+}
+
+/// Returns where the last part of the path before `end` starts.
+fn last_part(path: &str, end: usize) -> usize {
+    let mut start = end
+    while start > 0 && !is_slash(path, start - 1) { start -= 1 }
+    return start
+}
+
+/// Returns the length of the first `end` bytes of `path` without the slashes at their end.
+fn end_without_slashes(path: &str, end: usize) -> usize {
+    let mut end = end
+    while end > 0 && is_slash(path, end - 1) { end -= 1 }
+    return end
+}
+
+fn is_slash(path: &str, i: usize) -> bool {
+    return (path.slice(i, i + 1) else "") == "/"
+}

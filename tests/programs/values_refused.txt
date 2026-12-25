@@ -373,3 +373,53 @@ fn main() {
     print(f"{l()}")
 }
 //> unhandled error on `i64 fails str`: handle it with `else` or propagate with `try`
+
+=== take_through_a_shared_pointer_to_a_pointer
+fn main() {
+    let mut o: str? = str("x")
+    let t = &mut o
+    let tt = &t
+    let got = tt.take() else { return }
+    print(got)
+}
+//> `.take()` requires a mutable place (`let mut` or `&mut`)
+
+=== take_through_a_shared_pointer
+fn f(o: &(str?)) { o.take() }
+
+fn main() { f(&none) }
+//> `.take()` requires a mutable place (`let mut` or `&mut`)
+
+=== take_keeps_the_borrow
+fn main() {
+    let mut text = str("x")
+    let mut o: &str? = &text
+    let p = &mut o
+    let got = p.take() else { return }
+    text = str("y")
+    print(got)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== text_compares_and_changes
+fn change(s: &mut str) -> &str from s {
+    *s = str("other text that needs the heap for sure")
+    return s
+}
+
+fn main() {
+    let mut a = str("a text that is long enough for the heap")
+    print(a == change(&mut a))
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== lists_of_different_text
+fn main() { print([str("a")] == ["a"]) }
+//> type mismatch: expected `str`, found `&str`
+
+=== optional_text_and_text
+fn main() {
+    let o: str? = str("a")
+    print(o == "a")
+}
+//> cannot compare `str?` and `&str` with `==`

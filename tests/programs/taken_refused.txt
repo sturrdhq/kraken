@@ -1,0 +1,322 @@
+// Programs that point into data that a value was moved out of, or change it too early, each with the error after `//>`.
+=== the_text_stays_locked
+struct Pair { view: &str, owned: str }
+
+fn take(items: &mut [Pair]) -> Pair? { return items.pop() }
+
+fn main() {
+    let mut text = str("text")
+    let mut items = [Pair(view: &text, owned: str("x"))]
+    let one = take(&mut items) else { return }
+    text = str("other")
+    print(one.view)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== points_into_an_item
+struct Pair { view: &str, owned: str }
+
+fn make(items: &mut [Pair]) -> Pair { return Pair(view: &items[0].owned, owned: str("z")) }
+
+fn main() {
+    let mut items = [Pair(view: "a", owned: str("x"))]
+    let one = make(&mut items)
+    items.pop()
+    print(one.view)
+}
+//> `make` returns a value that points into `items`, but callers take it to be moved out of `items`: copy that data instead, or take `items` as a `&`
+
+=== points_into_a_field
+struct Pair { view: &str, owned: str }
+
+struct Queue {
+    items: [Pair]
+    name: str
+
+    fn make(&mut self, other: &str) -> Pair? from self, other {
+        return Pair(view: &self.name, owned: str("z"))
+    }
+}
+
+fn main() {}
+//> `Queue.make` returns a value that points into `self.name`, but callers take it to be moved out of `self`: write `-> Pair? from other, self.name`
+
+=== points_into_a_field_through_a_call
+struct Pair { view: &str, owned: str }
+
+struct Queue { items: [Pair], name: str }
+
+fn name_of(q: &mut Queue) -> &str { return &q.name }
+
+fn make(q: &mut Queue) -> Pair { return Pair(view: name_of(q), owned: str("z")) }
+
+fn main() {}
+//> `make` returns a value that points into `q`, but callers take it to be moved out of `q`: copy that data instead, or take `q` as a `&`
+
+=== an_error_points_into_a_field
+struct Pair { view: &str, owned: str }
+
+struct Queue {
+    items: [Pair]
+    name: str
+
+    fn check(&mut self) -> int fails Pair { fail Pair(view: &self.name, owned: str("z")) }
+}
+
+fn main() {}
+//> `Queue.check` fails with a value that points into `self.name`, but callers take it to be moved out of `self`: write `fails Pair from self.name`
+
+=== stores_a_pointer_into_a_field
+struct Pair { view: &str, owned: str }
+
+struct Queue { items: [Pair], name: str }
+
+fn move_name(to: &mut [Pair] from q, q: &mut Queue) {
+    to.push(Pair(view: &q.name, owned: str("z")))
+}
+
+fn main() {}
+//> `move_name` stores a value that points into `q.name`, but callers take it to be moved out of `q`: write `to: &mut [Pair] from q.name`
+
+=== the_named_field_stays_locked
+struct U { r: &str, s: str }
+
+struct Many { all: [U], text: str }
+
+fn f(p: &mut Many) -> U from p.text { return U(r: &p.text, s: str("new")) }
+
+fn main() {
+    let mut m = Many(all: [], text: str("text"))
+    let b = f(&mut m)
+    m.text = str("changed")
+    print(b.r)
+}
+//> cannot mutate `m.text` while it is mutably borrowed
+
+=== child_of_a_field_without_from
+struct Scope { parent: (&mut Scope)?, names: [str] }
+
+struct Parser {
+    scope: Scope
+
+    fn child(&mut self) -> Scope { return Scope(parent: &mut self.scope, names: []) }
+}
+
+fn main() {}
+//> `Parser.child` returns a value that points into `self.scope`, but callers take it to be moved out of `self`: write `-> Scope from self.scope`
+
+=== a_child_locks_its_parent
+struct Scope {
+    parent: (&mut Scope)?
+    names: [str]
+
+    fn child(&mut self) -> Scope { return Scope(parent: self, names: []) }
+}
+
+fn main() {
+    let mut top = Scope(parent: none, names: [str("a")])
+    let mut inner = top.child()
+    top.names.pop()
+    inner.names.push(str("b"))
+}
+//> cannot pop from `top.names` while it is mutably borrowed
+
+=== other_pointers_still_lock
+struct Pair { view: &str, owned: str }
+
+struct Queue {
+    items: [Pair]
+    name: str
+
+    fn title(&mut self) -> &str { return &self.name }
+}
+
+fn main() {
+    let mut q = Queue(items: [], name: str("q"))
+    let t = q.title()
+    q.name = str("changed")
+    print(t)
+}
+//> cannot mutate `q.name` while it is mutably borrowed
+
+=== generic_pointer_still_locks
+struct Two[K, V] {
+    keys: [K]
+    values: [V]
+
+    fn first(&mut self) -> &V { return &self.values[0] }
+}
+
+fn main() {
+    let mut t = Two[&str, str](keys: ["a"], values: [str("x")])
+    let v = t.first()
+    t.values.pop()
+    print(v)
+}
+//> cannot pop from `t.values` while it is mutably borrowed
+
+=== generic_result_that_points_in
+struct Pair { view: &str, owned: str }
+
+fn each[T, U](items: &mut [T], f: fn(&T) -> U) -> [U] {
+    let mut out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+fn on_owned(p: &Pair) -> Pair { return Pair(view: &p.owned, owned: str("z")) }
+
+fn main() {
+    let mut items = [Pair(view: "a", owned: str("x"))]
+    let all = each(&mut items, on_owned)
+    items.pop()
+    print(all[0].view)
+}
+//> cannot pop from `items` while it is mutably borrowed
+
+=== unused_generic_function
+struct Pair { view: &str, owned: str }
+
+struct Box2[T] {
+    pairs: [Pair]
+    item: T
+    name: str
+
+    fn make(&mut self) -> Pair { return Pair(view: &self.name, owned: str("z")) }
+}
+
+fn main() {}
+//> `Box2[T].make` returns a value that points into `self.name`, but callers take it to be moved out of `self`: write `-> Pair from self.name`
+
+=== function_that_says_less
+struct U { r: &str, s: str }
+
+struct Many { all: [U], text: str }
+
+fn f(p: &mut Many) -> U from p.text { return U(r: &p.text, s: str("new")) }
+
+fn call(g: fn(&mut Many) -> U) {
+    let mut m = Many(all: [], text: str("text"))
+    let b = g(&mut m)
+    m.text = str("changed")
+    print(b.r)
+}
+
+fn main() { call(f) }
+//> type mismatch: expected `fn(&mut Many) -> U`, found `fn(a: &mut Many) -> U from a.text` (it can borrow or store more than that)
+
+=== function_that_says_less_with_both
+struct U { r: &str, s: str }
+
+struct Many { all: [U], text: str }
+
+fn f(p: &mut Many) -> U from p, p.text { return U(r: &p.text, s: str("new")) }
+
+fn call(g: fn(&mut Many) -> U) {
+    let mut m = Many(all: [], text: str("text"))
+    let b = g(&mut m)
+    m.text = str("changed")
+    print(b.r)
+}
+
+fn main() { call(f) }
+//> type mismatch: expected `fn(&mut Many) -> U`, found `fn(a: &mut Many) -> U from a, a.text` (it can borrow or store more than that)
+
+=== generic_function_as_a_value
+struct Pair { view: &str, owned: str }
+
+fn each[T, U](items: &mut [T], f: fn(&T) -> U) -> [U] {
+    let mut out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+fn call(g: fn(&mut [Pair], fn(&Pair) -> Pair) -> [Pair]) {}
+
+fn main() { call(each) }
+//> `each[Pair, Pair]` can't be used as a value, because its type can't say that it may return or store a pointer into its `&mut` parameter
+
+=== store_behind_a_second_pointer
+struct Pair { view: &str, owned: str }
+
+struct Src { pair: Pair?, text: str }
+
+struct Dst { a: &mut [Pair], b: &mut [&str] }
+
+fn move_it(d: &mut Dst from s, s: &mut Src) { d.a.push(Pair(view: &s.text, owned: str("o"))) }
+
+fn main() {
+    let mut pairs: [Pair] = []
+    let mut views: [&str] = []
+    let mut s = Src(pair: none, text: str("text"))
+    {
+        let mut d = Dst(a: &mut pairs, b: &mut views)
+        move_it(&mut d, &mut s)
+    }
+    s.text = str("changed")
+    print(pairs[0].view)
+}
+//> cannot mutate `s.text` while it is mutably borrowed
+
+=== store_in_the_same_type
+struct Node { label: &str, name: str, kids: [Node] }
+
+fn name_after(a: &mut Node from b, b: &mut Node) { a.label = &b.name }
+
+fn main() {
+    let mut b = Node(label: "", name: str("b"), kids: [])
+    let mut a = Node(label: "", name: str("a"), kids: [])
+    name_after(&mut a, &mut b)
+    b.name = str("c")
+    print(a.label)
+}
+//> cannot mutate `b.name` while it is mutably borrowed
+
+=== stored_first_and_then_returned
+struct Pair { view: &str, owned: str }
+
+struct Src { pairs: [Pair], text: str }
+
+fn f(a: &mut [Pair] from k.text, k: &mut Src) -> Pair? from a, k {
+    a.push(Pair(view: &k.text, owned: str("o")))
+    return a.pop()
+}
+
+fn main() {
+    let mut a: [Pair] = []
+    let mut k = Src(pairs: [], text: str("text"))
+    let p = f(&mut a, &mut k) else { return }
+    k.text = str("changed")
+    print(p.view)
+}
+//> cannot mutate `k.text` while it is mutably borrowed
+
+=== view_of_its_own_part_passed_on
+struct Reader {
+    parts: [str]
+
+    fn step(&mut self, c: &str) {
+        self.parts.pop()
+        print(c)
+    }
+
+    fn read(&mut self) { self.step(&self.parts[0]) }
+}
+
+fn main() {}
+//> cannot borrow `self` here: `.step()` can change it during the call
+
+=== view_behind_a_mut_pointer_passed_on
+struct Reader {
+    text: &mut str
+
+    fn step(&mut self, c: &str) {
+        *self.text = str("x")
+        print(c)
+    }
+
+    fn read(&mut self) { self.step(&*self.text) }
+}
+
+fn main() {}
+//> cannot borrow `self` here: `.step()` can change it during the call

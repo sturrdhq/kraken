@@ -1,0 +1,15 @@
+struct User {
+    name: str
+    age: int
+}
+
+fn save(u: User) {
+    print("saved", u.name)
+}
+
+fn main() {
+    let name = str("Kai")
+    let kai = User(name: name, age: 21)
+    save(kai)
+    print(kai.age)
+}

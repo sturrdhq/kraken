@@ -71,13 +71,7 @@ fn same_program(src: &str, tokens: &[Token], program: &Program, out: &str) -> bo
     };
     // Read straight from the text, so that a comment that changes places is noticed.
     let comments = |src: &str, tokens: &[Token]| -> Vec<String> {
-        let mut pos = 0;
-        let mut all = Vec::new();
-        for token in tokens.iter().filter(|t| t.kind != TokenKind::Newline) {
-            all.extend(scan_gap(src, pos, token.span.start).0);
-            pos = token.span.end;
-        }
-        all.into_iter().map(|c| c.text).collect()
+        comments(src, tokens).into_iter().map(|c| c.text).collect()
     };
     let tree = |p: &Program| p.format_tree().replace(" (;)", "");
     significant(tokens) == significant(&new_tokens)
@@ -90,9 +84,11 @@ fn same_program(src: &str, tokens: &[Token], program: &Program, out: &str) -> bo
 // -------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Comment {
-    text: String,
-    is_line: bool,
+pub struct Comment {
+    /// Where it starts in the text.
+    pub start: usize,
+    pub text: String,
+    pub is_line: bool,
     /// Line breaks between this comment and whatever comes before it.
     newlines_before: usize,
     newline_after: bool,
@@ -145,6 +141,17 @@ fn attach_comments(src: &str, tokens: &[Token]) -> Vec<Tok> {
     out
 }
 
+/// Every comment in a text, in order.
+pub fn comments(src: &str, tokens: &[Token]) -> Vec<Comment> {
+    let mut pos = 0;
+    let mut all = Vec::new();
+    for token in tokens.iter().filter(|t| t.kind != TokenKind::Newline) {
+        all.extend(scan_gap(src, pos, token.span.start).0);
+        pos = token.span.end;
+    }
+    all
+}
+
 /// Reads the comments between two tokens, and counts the line breaks after the last one.
 fn scan_gap(src: &str, start: usize, end: usize) -> (Vec<Comment>, usize) {
     let bytes = src.as_bytes();
@@ -168,6 +175,7 @@ fn scan_gap(src: &str, start: usize, end: usize) -> (Vec<Comment>, usize) {
                 block_comment_end(bytes, pos, end)
             };
             comments.push(Comment {
+                start: pos,
                 text: src[pos..stop].trim_end().to_string(),
                 is_line,
                 newlines_before: newlines,
@@ -1072,15 +1080,15 @@ impl<'a> Printer<'a> {
                     self.block(body, BlockStyle::Auto),
                 ])
             }
-            StmtKind::For { iter, body, .. } => {
-                let head = concat(vec![
-                    self.tok(),
-                    text(" "),
-                    self.tok(),
-                    text(" "),
-                    self.tok(),
-                    text(" "),
-                ]);
+            StmtKind::For {
+                value, iter, body, ..
+            } => {
+                let mut head = vec![self.tok(), text(" "), self.tok()];
+                if value.is_some() {
+                    head.extend([self.tok(), text(" "), self.tok()]);
+                }
+                head.extend([text(" "), self.tok(), text(" ")]);
+                let head = concat(head);
                 let iter = self.header(iter);
                 concat(vec![head, iter, self.block(body, BlockStyle::Auto)])
             }
@@ -1828,6 +1836,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2001,6 +2012,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<String> = files
             .into_iter()

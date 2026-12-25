@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::checker::wants_view;
 use crate::span::Span;
 use crate::types::{
-    FloatType, FnSig, FnType, IntType, Type, TypeRegistry, pointee_expected, version_name,
+    FloatType, FnSig, FnType, IntType, TextOp, Type, TypeRegistry, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -141,6 +141,8 @@ pub enum IrCallee {
     Function(String),
     /// A function value.
     Value(LocalId),
+    /// A function of text that is written in C.
+    Text(TextOp),
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +169,14 @@ pub enum IrInst {
         op: BinaryOp,
         left: LocalId,
         right: LocalId,
+    },
+    /// Compares two values of type `ty` behind pointers, where they are.
+    EqBehind {
+        dst: LocalId,
+        negated: bool,
+        left: LocalId,
+        right: LocalId,
+        ty: Type,
     },
     Cast {
         dst: LocalId,
@@ -378,6 +388,26 @@ pub enum IrInst {
         val_ty: Type,
         is_ref: bool,
     },
+    /// Finds the next entry of the map that `map` points at. `pos` counts the slots that are done.
+    MapNext {
+        found: LocalId,
+        pos: LocalId,
+        map: LocalId,
+    },
+    /// Points at the key or the value of the entry that `MapNext` found.
+    MapEntry {
+        dst: LocalId,
+        map: LocalId,
+        pos: LocalId,
+        is_key: bool,
+    },
+    /// Reads the next character of a text, and moves `pos` to the byte after it.
+    TextNext {
+        found: LocalId,
+        ch: LocalId,
+        pos: LocalId,
+        text: LocalId,
+    },
     StrFromView {
         dst: LocalId,
         view: LocalId,
@@ -410,6 +440,14 @@ pub enum IrInst {
         s: LocalId,
         is_owned: bool,
         is_ref: bool,
+    },
+    /// `s.byte(index)`, which is `none` after the end.
+    StrByte {
+        dst: LocalId,
+        s: LocalId,
+        is_owned: bool,
+        is_ref: bool,
+        index: LocalId,
     },
     StrSlice {
         dst: LocalId,
@@ -651,6 +689,32 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*start, "start", &mut errors);
                         check_local(*end, "end", &mut errors);
                     }
+                    IrInst::StrByte { dst, s, index, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*s, "s", &mut errors);
+                        check_local(*index, "index", &mut errors);
+                    }
+                    IrInst::MapNext { found, pos, map } => {
+                        check_local(*found, "found", &mut errors);
+                        check_local(*pos, "pos", &mut errors);
+                        check_local(*map, "map", &mut errors);
+                    }
+                    IrInst::MapEntry { dst, map, pos, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*map, "map", &mut errors);
+                        check_local(*pos, "pos", &mut errors);
+                    }
+                    IrInst::TextNext { found, ch, pos, text } => {
+                        check_local(*found, "found", &mut errors);
+                        check_local(*ch, "ch", &mut errors);
+                        check_local(*pos, "pos", &mut errors);
+                        check_local(*text, "text", &mut errors);
+                    }
+                    IrInst::EqBehind { dst, left, right, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*left, "left", &mut errors);
+                        check_local(*right, "right", &mut errors);
+                    }
                     IrInst::Binary {
                         dst, left, right, ..
                     } => {
@@ -879,6 +943,13 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::CopyLocal { dst, src } => format!("%{dst} = copy %{src}"),
         IrInst::SetFlag { flag, active } => format!("flag %{flag} = {active}"),
         IrInst::Unary { dst, op, val } => format!("%{dst} = {}%{val}", op.as_str()),
+        IrInst::EqBehind {
+            dst,
+            negated,
+            left,
+            right,
+            ..
+        } => format!("%{dst} = *%{left} {} *%{right}", if *negated { "!=" } else { "==" }),
         IrInst::Binary {
             dst,
             op,
@@ -999,12 +1070,24 @@ fn fmt_inst(inst: &IrInst) -> String {
             format!("%{dst} = map_remove({}, %{key})", fmt_place(map))
         }
         IrInst::MapLen { dst, map, .. } => format!("%{dst} = map_len(%{map})"),
+        IrInst::MapNext { found, pos, map } => format!("%{found} = map_next(%{map}, %{pos})"),
+        IrInst::MapEntry {
+            dst,
+            map,
+            pos,
+            is_key,
+        } => {
+            let part = if *is_key { "key" } else { "value" };
+            format!("%{dst} = map_{part}(%{map}, %{pos})")
+        }
+        IrInst::TextNext { found, ch, pos, text } => format!("%{found}, %{ch} = text_next(%{text}, %{pos})"),
         IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
         IrInst::ViewAsStr { dst, view } => format!("%{dst} = view_as_str(%{view})"),
         IrInst::StrAsView { dst, str_val, .. } => format!("%{dst} = str_as_view(%{str_val})"),
         IrInst::StrLen { dst, s, .. } => format!("%{dst} = str_len(%{s})"),
         IrInst::StrTrim { dst, s, .. } => format!("%{dst} = str_trim(%{s})"),
         IrInst::StrLines { dst, s, .. } => format!("%{dst} = str_lines(%{s})"),
+        IrInst::StrByte { dst, s, index, .. } => format!("%{dst} = str_byte(%{s}, %{index})"),
         IrInst::StrSlice {
             dst,
             s,
@@ -1032,6 +1115,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let callee = match callee {
                 IrCallee::Function(name) => name.clone(),
                 IrCallee::Value(f) => format!("%{f}"),
+                IrCallee::Text(op) => op.sig().name,
             };
             match dst {
                 Some(d) => format!("%{d} = call {callee}({})", parts.join(", ")),
@@ -1100,6 +1184,8 @@ struct LoopTargets {
     continue_bb: BlockId,
     break_bb: BlockId,
     scope_idx: usize,
+    /// True once a `break` leaves this loop.
+    is_left: bool,
 }
 
 /// See `lower_mut_optional`.
@@ -1659,6 +1745,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some(lt) = self.loops.last().copied() {
                     self.emit_cleanups_down_to(lt.scope_idx);
                     self.terminate(IrTerm::Jump(lt.break_bb));
+                    self.loops.last_mut().unwrap().is_left = true;
                 }
             }
 
@@ -1684,10 +1771,15 @@ impl<'a> FnLowerer<'a> {
                     return;
                 };
                 self.pop_scope();
-                self.terminate(IrTerm::Branch {
-                    cond: c,
-                    then_bb: body_bb,
-                    else_bb: exit_bb,
+                let is_endless = cond.is_true();
+                self.terminate(if is_endless {
+                    IrTerm::Jump(body_bb)
+                } else {
+                    IrTerm::Branch {
+                        cond: c,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    }
                 });
 
                 self.switch_to(body_bb);
@@ -1696,23 +1788,26 @@ impl<'a> FnLowerer<'a> {
                     continue_bb: cond_bb,
                     break_bb: exit_bb,
                     scope_idx,
+                    is_left: false,
                 });
                 self.lower_block_stmts(body, None, false);
-                self.loops.pop();
+                let is_left = self.loops.pop().is_some_and(|l| l.is_left);
                 if !self.terminated {
                     self.terminate(IrTerm::Jump(cond_bb));
                 }
 
                 self.switch_to(exit_bb);
+                if is_endless && !is_left {
+                    self.terminate(IrTerm::Unreachable);
+                }
             }
 
             StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
-            } => {
-                self.lower_for_stmt(binding, iter, body);
-            }
+            } => self.lower_for_stmt(binding, value.as_ref(), iter, body),
 
             StmtKind::Expr { expr, .. } => {
                 self.push_scope();
@@ -1722,7 +1817,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_for_stmt(&mut self, binding: &Ident, iter: &Expr, body: &Block) {
+    fn lower_for_stmt(&mut self, binding: &Ident, value: Option<&Ident>, iter: &Expr, body: &Block) {
         self.push_scope();
 
         // Case 1: Integer range `for i in start..end` (with bounds-check elision when `end` is `xs.len()`!)
@@ -1832,6 +1927,7 @@ impl<'a> FnLowerer<'a> {
                 continue_bb: step_bb,
                 break_bb: exit_bb,
                 scope_idx,
+                is_left: false,
             });
             for s in &body.stmts {
                 if self.terminated {
@@ -1869,13 +1965,13 @@ impl<'a> FnLowerer<'a> {
             return;
         }
 
-        // Case 2: Iterating over a list `[T]`, fixed array `[T; N]`, or pointer to one.
+        // Case 2: Iterating over a list `[T]`, fixed array `[T; N]`, map, text, or pointer to one.
         // Borrow place-rooted owned containers directly via `AddrOf` so we never shallow-copy
         // or drop a borrowed container.
         let (iter_id, iter_ty) = if is_place_expr(iter)
             && let Some((place, place_ty, _)) = self.lower_place_with_ty(iter)
         {
-            if matches!(place_ty, Type::List(_) | Type::Array(_, _)) {
+            if matches!(place_ty, Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Str) {
                 let ptr_ty = Type::Ref {
                     mutable: false,
                     inner: Box::new(place_ty),
@@ -1900,6 +1996,20 @@ impl<'a> FnLowerer<'a> {
             let ty = self.locals[id].ty.clone();
             (id, ty)
         };
+
+        let inside = match &iter_ty {
+            Type::Ref { inner, .. } => &**inner,
+            ty => ty,
+        };
+        if matches!(inside, Type::Map(..) | Type::Str | Type::StrView) {
+            let names: Vec<&Ident> = std::iter::once(binding).chain(value).collect();
+            match inside {
+                Type::Map(..) => self.lower_map_loop(&names, iter_id, &iter_ty, body),
+                _ => self.lower_text_loop(binding, iter_id, body),
+            }
+            self.pop_scope();
+            return;
+        }
 
         let (is_ref, is_mut_ref, elem_ty, arr_len) = match &iter_ty {
             Type::Ref { mutable, inner } => match inner.as_ref() {
@@ -2023,6 +2133,7 @@ impl<'a> FnLowerer<'a> {
             continue_bb: step_bb,
             break_bb: exit_bb,
             scope_idx,
+            is_left: false,
         });
         for s in &body.stmts {
             if self.terminated {
@@ -2062,6 +2173,150 @@ impl<'a> FnLowerer<'a> {
     // -------------------------------------------------------------------------
     // Expressions
     // -------------------------------------------------------------------------
+
+    /// Lowers `for key, value in map`. The entries come in the order of the hash table.
+    fn lower_map_loop(&mut self, names: &[&Ident], iter: LocalId, iter_ty: &Type, body: &Block) {
+        let (map, map_ty, mutable) = match iter_ty {
+            Type::Ref { mutable, inner } => (iter, &**inner, *mutable),
+            ty => (self.pointer_to_local(iter), ty, false),
+        };
+        let Type::Map(key_ty, val_ty) = map_ty else {
+            return;
+        };
+        let pos = self.zero("_pos");
+        let next = |me: &mut Self| {
+            let found = me.new_local("_found", Type::Bool);
+            me.emit(IrInst::MapNext { found, pos, map });
+            found
+        };
+        self.lower_loop(body, next, |me| {
+            for (name, (ty, is_key)) in names.iter().zip([(key_ty, true), (val_ty, false)]) {
+                let mutable = mutable && !is_key;
+                let entry_ty = Type::Ref {
+                    mutable,
+                    inner: ty.clone(),
+                };
+                let entry = me.new_local("_entry", entry_ty);
+                me.emit(IrInst::MapEntry {
+                    dst: entry,
+                    map,
+                    pos,
+                    is_key,
+                });
+                let item = if !mutable && me.registry.copies_item(ty, name.span) {
+                    let dst = me.new_local(&name.name, (**ty).clone());
+                    me.emit(IrInst::LoadPlace {
+                        dst,
+                        place: IrPlace::Deref(entry),
+                    });
+                    dst
+                } else if !mutable && **ty == Type::Str {
+                    let dst = me.new_local(&name.name, Type::StrView);
+                    me.emit(IrInst::StrAsView {
+                        dst,
+                        str_val: entry,
+                        is_ref: true,
+                    });
+                    dst
+                } else {
+                    entry
+                };
+                me.name_local(name, item);
+            }
+        });
+    }
+
+    /// Lowers `for c in text`.
+    fn lower_text_loop(&mut self, binding: &Ident, iter: LocalId, body: &Block) {
+        let text = match self.locals[iter].ty {
+            Type::StrView => iter,
+            _ => {
+                let is_ref = self.locals[iter].ty != Type::Str;
+                let view = self.new_local("_text", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: view,
+                    str_val: iter,
+                    is_ref,
+                });
+                view
+            }
+        };
+        let pos = self.zero("_pos");
+        let ch = self.new_local(&binding.name, Type::Char);
+        let next = |me: &mut Self| {
+            let found = me.new_local("_found", Type::Bool);
+            me.emit(IrInst::TextNext { found, ch, pos, text });
+            found
+        };
+        self.lower_loop(body, next, |me| me.name_local(binding, ch));
+    }
+
+    /// Lowers a loop that goes on for as long as `next` gives true. `bind` makes its variables.
+    fn lower_loop(&mut self, body: &Block, next: impl FnOnce(&mut Self) -> LocalId, bind: impl FnOnce(&mut Self)) {
+        let next_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(IrTerm::Jump(next_bb));
+        self.switch_to(next_bb);
+        let found = next(self);
+        self.terminate(IrTerm::Branch {
+            cond: found,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(body_bb);
+        let scope_idx = self.scopes.len();
+        self.push_scope();
+        bind(self);
+        self.loops.push(LoopTargets {
+            continue_bb: next_bb,
+            break_bb: exit_bb,
+            scope_idx,
+            is_left: false,
+        });
+        for s in &body.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s);
+        }
+        self.loops.pop();
+        self.pop_scope();
+        if !self.terminated {
+            self.terminate(IrTerm::Jump(next_bb));
+        }
+        self.switch_to(exit_bb);
+    }
+
+    /// Makes `local` the variable that `name` stands for in this scope.
+    fn name_local(&mut self, name: &Ident, local: LocalId) {
+        let scope = self.scopes.last_mut().unwrap();
+        scope.vars.insert(name.name.clone(), (local, None));
+    }
+
+    fn pointer_to_local(&mut self, local: LocalId) -> LocalId {
+        let ty = Type::Ref {
+            mutable: false,
+            inner: Box::new(self.locals[local].ty.clone()),
+        };
+        let dst = self.new_local("_ref", ty);
+        self.emit(IrInst::AddrOf {
+            dst,
+            place: IrPlace::Local(local),
+            mutable: false,
+        });
+        dst
+    }
+
+    fn zero(&mut self, name: &str) -> LocalId {
+        let dst = self.new_local(name, Type::Int(IntType::Usize));
+        self.emit(IrInst::Const {
+            dst,
+            value: IrConst::Int(0, false, IntType::Usize),
+        });
+        dst
+    }
 
     fn lower_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<LocalId> {
         self.lower_expr_inner(expr, expected, true, false)
@@ -2744,6 +2999,17 @@ impl<'a> FnLowerer<'a> {
         });
     }
 
+    /// A `&str` for the text in `text`, which stays where it is.
+    fn view_of_text(&mut self, text: LocalId) -> LocalId {
+        let dst = self.new_local("_sview", Type::StrView);
+        self.emit(IrInst::StrAsView {
+            dst,
+            str_val: text,
+            is_ref: false,
+        });
+        dst
+    }
+
     /// The `str` that a `&str` points at, for `*x`. It is only read, so it is never dropped.
     fn text_behind(&mut self, view: LocalId) -> LocalId {
         let dst = self.new_local("_deref", Type::Str);
@@ -2823,11 +3089,86 @@ impl<'a> FnLowerer<'a> {
             let l = self.lower_expr(left, Some(&rty))?;
             (l, r)
         } else {
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) && !self.registry.own_equals.is_empty() {
+                return self.lower_equality(left, op, right);
+            }
             let l = self.lower_expr(left, left_exp)?;
             let lty = self.locals[l].ty.clone();
             let r = self.lower_expr(right, Some(&lty))?;
             (l, r)
         };
+        Some(self.lower_binary_op(l, op, r))
+    }
+
+    /// Like `lower_binary`, for `==` and `!=` in a program that has an `equals`. The `equals` gets
+    /// pointers to the values themselves, and not to copies.
+    fn lower_equality(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Option<LocalId> {
+        let (l, l_pointer) = self.lower_compared(left, None)?;
+        let ty = match (&self.locals[l].ty, l_pointer) {
+            (Type::Ref { inner, .. }, true) => (**inner).clone(),
+            (ty, _) => ty.clone(),
+        };
+        let (r, r_pointer) = self.lower_compared(right, Some(&ty))?;
+        let (l, ty) = match &self.locals[r].ty {
+            // `none == x` only gets its type from the right side.
+            Type::Ref { inner, .. } if r_pointer && has_unknown_ty(&ty) => {
+                let ty = (**inner).clone();
+                (self.coerce_if_needed(l, &ty), ty)
+            }
+            _ => (l, ty),
+        };
+        if !l_pointer && !r_pointer {
+            return Some(self.lower_binary_op(l, op, r));
+        }
+        let mut pointer_to = |value: LocalId, is_pointer: bool| {
+            if is_pointer {
+                return value;
+            }
+            let dst = self.new_local("_cmp_ref", Type::make_ref(false, self.locals[value].ty.clone()));
+            self.emit(IrInst::AddrOf {
+                dst,
+                place: IrPlace::Local(value),
+                mutable: false,
+            });
+            dst
+        };
+        let (left, right) = (pointer_to(l, l_pointer), pointer_to(r, r_pointer));
+        let dst = self.new_local("_bin", Type::Bool);
+        self.emit(IrInst::EqBehind {
+            dst,
+            negated: op == BinaryOp::NotEq,
+            left,
+            right,
+            ty,
+        });
+        Some(dst)
+    }
+
+    /// One side of a comparison. True means that the local is a pointer to the value.
+    fn lower_compared(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<(LocalId, bool)> {
+        if !is_place_expr(expr) {
+            return Some((self.lower_expr(expr, expected)?, false));
+        }
+        let (place, ty, _) = self.lower_place_with_ty(expr)?;
+        let by_equals = self.registry.compares_by_equals(&ty);
+        if let (IrPlace::Local(id), false) = (&place, by_equals) {
+            return Some((*id, false));
+        }
+        if by_equals {
+            let dst = self.new_local("_cmp_ref", Type::make_ref(false, ty));
+            self.emit(IrInst::AddrOf {
+                dst,
+                place,
+                mutable: false,
+            });
+            return Some((dst, true));
+        }
+        let dst = self.new_local("_load", ty);
+        self.emit(IrInst::LoadPlace { dst, place });
+        Some((dst, false))
+    }
+
+    fn lower_binary_op(&mut self, l: LocalId, op: BinaryOp, r: LocalId) -> LocalId {
 
         let out_ty = match op {
             BinaryOp::Eq
@@ -2838,6 +3179,11 @@ impl<'a> FnLowerer<'a> {
             | BinaryOp::GtEq => Type::Bool,
             _ => self.locals[l].ty.clone(),
         };
+        let (l, r) = match (&self.locals[l].ty, &self.locals[r].ty) {
+            (Type::Str, Type::StrView) => (self.view_of_text(l), r),
+            (Type::StrView, Type::Str) => (l, self.view_of_text(r)),
+            _ => (l, r),
+        };
         let dst = self.new_local("_bin", out_ty);
         self.emit(IrInst::Binary {
             dst,
@@ -2845,7 +3191,7 @@ impl<'a> FnLowerer<'a> {
             left: l,
             right: r,
         });
-        Some(dst)
+        dst
     }
 
     fn lower_if(
@@ -3280,7 +3626,14 @@ impl<'a> FnLowerer<'a> {
             return self.lower_user_call(&sig, None, args);
         }
 
-        // 3. Method call `receiver.method(args...)`
+        // 3. `char.from(n)`
+        if let ExprKind::Field { object, .. } = &callee.kind
+            && matches!(&object.kind, ExprKind::Ident(name) if name == "char" && self.lookup_var(name).is_none())
+        {
+            return self.lower_text_op(TextOp::CharFrom, None, args);
+        }
+
+        // 4. Method call `receiver.method(args...)`
         if let ExprKind::Field { object, field } = &callee.kind {
             return self.lower_method_call(object, field, args, expected);
         }
@@ -3452,10 +3805,7 @@ impl<'a> FnLowerer<'a> {
         {
             base = inner;
         }
-        if !is_place_expr(base)
-            && is_place_expr(object)
-            && self.registry.has_method_named(&method.name)
-        {
+        if !is_place_expr(base) && is_place_expr(object) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(base, None)?;
             self.lowered.push((base.span, value));
             let out = self.lower_method_on(object, method, args);
@@ -3479,9 +3829,23 @@ impl<'a> FnLowerer<'a> {
             let receiver = self.lower_receiver(&sig, object, place, ty)?;
             return self.lower_user_call(&sig, Some(receiver), args);
         }
-        if !is_place_expr(object) && self.registry.has_method_named(&method.name) {
+        // `text.split(",")`
+        if let Some(op) = TextOp::method(&method.name)
+            && self.place_type(object).is_some_and(|ty| ty.behind_pointers().is_text())
+        {
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            let text = self.lower_text(op, place, ty);
+            return self.lower_text_op(op, Some(text), args);
+        }
+        if !is_place_expr(object) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
+            if let Some(op) = TextOp::method(&method.name)
+                && ty.behind_pointers().is_text()
+            {
+                let text = self.lower_text(op, IrPlace::Local(value), ty);
+                return self.lower_text_op(op, Some(text), args);
+            }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
                 let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
                 return self.lower_user_call(&sig, Some(receiver), args);
@@ -3489,6 +3853,49 @@ impl<'a> FnLowerer<'a> {
             return self.lower_builtin_method(object, Some(value), method, args);
         }
         self.lower_builtin_method(object, None, method, args)
+    }
+
+    /// True if a method with this name can be a call of a function, declared or for text.
+    fn may_be_a_call(&self, name: &str) -> bool {
+        TextOp::method(name).is_some() || self.registry.has_method_named(name)
+    }
+
+    fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
+        self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
+    }
+
+    /// The text at `place` or behind its pointers, as the `&str` or `&mut str` that `op` takes.
+    fn lower_text(&mut self, op: TextOp, place: IrPlace, ty: Type) -> LocalId {
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        let pointer = match &ty {
+            Type::StrView => {
+                let view = self.new_local("_self", ty);
+                self.emit(IrInst::LoadPlace { dst: view, place });
+                return view;
+            }
+            Type::Ref { .. } => {
+                let pointer = self.new_local("_self", ty);
+                self.emit(IrInst::LoadPlace { dst: pointer, place });
+                pointer
+            }
+            _ => {
+                let mutable = op.changes();
+                let inner = Box::new(ty);
+                let pointer = self.new_local("_self", Type::Ref { mutable, inner });
+                self.emit(IrInst::AddrOf { dst: pointer, place, mutable });
+                pointer
+            }
+        };
+        if op.changes() {
+            return pointer;
+        }
+        let view = self.new_local("_self", Type::StrView);
+        self.emit(if self.locals[pointer].ty.behind_pointers() == &Type::StrView {
+            IrInst::LoadPlace { dst: view, place: IrPlace::Deref(pointer) }
+        } else {
+            IrInst::StrAsView { dst: view, str_val: pointer, is_ref: true }
+        });
+        view
     }
 
     /// The value of `expr`, if it is the start of a method's object and was worked out already.
@@ -3530,7 +3937,8 @@ impl<'a> FnLowerer<'a> {
                 let (_, ty, _) = def.fields.iter().find(|(n, _, _)| *n == field.name)?;
                 Some(ty.clone())
             }
-            ExprKind::Index { object, .. } => match base_of(self.place_type(object)?) {
+            ExprKind::Index { object, index } => match base_of(self.place_type(object)?) {
+                Type::Str | Type::StrView if matches!(index.kind, ExprKind::Range { .. }) => Some(Type::StrView),
                 Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 Type::Map(_, value) => Some(*value),
                 _ => None,
@@ -3598,6 +4006,13 @@ impl<'a> FnLowerer<'a> {
         // `.take()` operates on a mutable place directly.
         if method.name == "take" {
             let (place, ty, _) = self.lower_object_place(object, lowered)?;
+            let (mut place, mut ty) = self.place_behind_pointers(place, ty);
+            if let Type::Ref { inner, .. } = &ty {
+                let inside = (**inner).clone();
+                let pointer = self.new_local("_mref", ty);
+                self.emit(IrInst::LoadPlace { dst: pointer, place });
+                (place, ty) = (IrPlace::Deref(pointer), inside);
+            }
             let dst = self.new_local("_take", ty.clone());
             self.emit(IrInst::TakeOptional {
                 dst,
@@ -3832,7 +4247,19 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Optional `.is_some()` / `.is_none()`
-        if let Type::Optional(_) = &recv_ty {
+        if matches!(method.name.as_str(), "is_some" | "is_none") {
+            let recv = self.value_behind_pointers(recv);
+            let (recv, recv_ty) = match self.locals[recv].ty.clone() {
+                Type::Ref { inner, .. } => {
+                    let value = self.new_local("_deref", (*inner).clone());
+                    self.emit(IrInst::LoadPlace {
+                        dst: value,
+                        place: IrPlace::Deref(recv),
+                    });
+                    (value, *inner)
+                }
+                ty => (recv, ty),
+            };
             let is_some = self.new_local("_is_some", Type::Bool);
             self.emit(IrInst::IsSome {
                 dst: is_some,
@@ -3932,6 +4359,18 @@ impl<'a> FnLowerer<'a> {
                             is_ref,
                         });
                         self.register_temp(dst);
+                        Some(dst)
+                    }
+                    "byte" => {
+                        let index = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
+                        self.emit(IrInst::StrByte {
+                            dst,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                            index,
+                        });
                         Some(dst)
                     }
                     "slice" => {

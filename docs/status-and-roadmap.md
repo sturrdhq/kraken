@@ -1,0 +1,70 @@
+# Status, Proofs, and Roadmap
+
+Kraken is currently at **v0.1**. The core language, native compiler, editor tooling, Lean 4 memory proofs, and first pure-Kraken libraries are live and tested — while I/O, networking, and concurrency are actively being built.
+
+---
+
+## Honest v0.1 scorecard
+
+| Area | Status | Notes |
+| :--- | :--- | :--- |
+| Core language | **Live** | 23 keywords, structs, enums, `when`, recursive types, `T?`, `fails`/`try`/`else`, `f"..."`, methods, `equals`, custom `next` iterators, `auto fn close`, generics `[T]`, folder modules/`pub`/`import`, function values |
+| Ownership & borrow checker | **Live** | `&` / `&mut`, non-lexical locks, per-field borrows, block-depth lifetimes (no `'a`), optional `from` |
+| Native compiler & runtime | **Live** | Typed Middle IR (`kIR`) -> C11 (`restrict`, stack unions, iterative recursive drop/copy/`==`, abort-on-panic) -> `clang -O3`, plus headerless per-thread size-class allocator |
+| CLI & editor tooling | **Live** | `run`, `build`, `check`, `fmt`, `lint --fix`, `lsp` (doc hover, inlay hints, folding, outline, rename, completion) for VS Code, Neovim, and Zed |
+| Standard library: `collections` & `path` | **Live** | Pure-Kraken `Set`, `Deque`, `Pool`, `sort`, `binary_search`, `BTreeMap`, and `path` in `stdlib/` |
+| Formal proofs (`proofs/`) | **Proven** | Memory rules proven sound in Lean 4 with zero `sorry`s; differential tests check the Rust compiler against the proven checker |
+| Standard library: I/O, strings, time, `kraken test` | **In progress** | C runtime layer (`sys`, `fs`, `os`, `clock`, `exec`, `str`, `bytes`) is landing now |
+| Concurrency, networking, JSON, HTTP | **Up next** | `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]`, `std/net`, `std/json`, `std/http` |
+| Package manager & manifest (`kraken.toml`) | **Later** | `kraken new`, `kraken add`, `kraken publish`, `kraken.lock` |
+
+---
+
+## How Kraken compiles to fast native code
+
+```text
+.kr source
+  -> Lexer & Parser (AST)
+  -> Modules & Name Resolution (`pub` + full names)
+  -> Type, Ownership & Block-Depth Borrow Checker
+  -> Middle IR (kIR) — explicit drops, 1-bit drop flags, bounds-check elision
+  -> C11 Codegen (`restrict` pointers, stack tagged unions, iterative drop/copy/==)
+  -> clang -O3 + headerless per-thread size-class allocator
+  -> Native binary
+```
+
+A few performance details built in from day one:
+
+- **Zero garbage collector:** memory frees deterministically when scopes end.
+- **Fast small-object allocator:** every allocation has a statically known byte size at `free`/`realloc` time, so small objects (up to 512 bytes) come from 16-byte-aligned thread-local slabs and free lists with zero per-object header overhead (and cross-thread frees recycle cleanly through shared batch lists). Diagnostic flags `-DKR_PLAIN_MALLOC` and `-DKR_CHECK_ALLOC_SIZE` exist for sanitizers and allocator testing.
+- **`restrict` non-aliasing pointers:** compile-time `&mut` exclusivity lets C11 emit `restrict`, giving LLVM's optimizer full aliasing guarantees.
+- **Abort on panic + bounds-check elision:** no stack-unwinding tables, and redundant bounds checks are elided on provably safe `0..list.len()` loops.
+
+---
+
+## The Lean 4 memory-safety proofs
+
+Inside `proofs/`, Kraken has a formal model of the language, a checker for its borrow and ownership rules, and machine-checked Lean 4 proofs (`KrakenProofs/Soundness.lean` and `KrakenProofs/Tasks.lean`) using **zero `sorry`s** and only Lean's three standard axioms.
+
+### What is proven
+
+If the formal checker accepts a program, then however long it runs:
+
+- It never uses memory that was freed or moved, never double-frees, never follows a dangling pointer, never mutates through `&`, and never copies `&mut` (`accepted_never_faults`).
+- When it finishes, it has freed every single allocation (`accepted_never_leaks`).
+- Across concurrent `spawn` tasks (already modeled and proven ahead of implementation in `Tasks.lean`), tasks never fault, never leak, and never send raw pointers across threads (`tasks_never_fault`, `tasks_never_leak`, `sent_without_pointers`).
+
+### What is *not* proven (being upfront)
+
+The Lean proof proves the **formal rules and Lean checker**, not the Rust compiler implementation or the generated C11 code. To bridge that gap, `proofs/compare/compare.py` generates thousands of randomized Kraken programs (with structs, enums, `T?`, recursive types, `from` clauses, and nested pointers) and verifies that the real Rust compiler agrees with the proven Lean checker.
+
+---
+
+## What's coming next
+
+The big near-term target is building **Kraken's own HTTP server, web framework, docs site, and browser playground in Kraken itself** (hosted on Pier):
+
+1. **Core stdlib & testing:** `std/str`, `std/fs`, `std/os`, `std/env`, `std/io`, `std/time`, `std/bytes`, Linux testing, and `kraken test`.
+2. **Concurrency & networking:** `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]` (no `async`/`await` coloring — lightweight tasks will later sit behind the exact same `spawn`), plus `std/net`, `std/json`, and `std/http`.
+3. **Web framework, docs site & sandboxed playground:** `kraken.toml`, lightweight Express/Hono-style router, live docs site, and two-stage sandboxed playground.
+4. **Scale & ergonomics:** lightweight tasks (`kqueue`/`epoll`) + `select`, `soa [T]` struct-of-arrays layout for SIMD loops, interfaces/constraints on generics, closures, direct LLVM/Cranelift backend from `kIR`, and package registry.

@@ -305,6 +305,38 @@ static void spawn(int depth, int ms) {
     kr_spawn(work, &w, sizeof(w));
 }
 
+/* Ends when this many tasks have run at once. Tasks that only sleep for a while may run
+ * one after the other when the computer is busy. */
+static void together(void* args) {
+    int wanted;
+    memcpy(&wanted, args, sizeof(wanted));
+    int64_t start = kr_time_timer_ns();
+    begin();
+    while (atomic_load(&most_running) < wanted) {
+        CHECK(ms_since(start) < 60000, "tasks have to run at once");
+        kr_time_sleep_ms(1);
+    }
+    end();
+}
+
+/* Starts `n` tasks that all run at once. */
+static void spawn_together(int n) {
+    atomic_store(&most_running, 0);
+    for (int i = 0; i < n; i++) kr_spawn(together, &n, sizeof(n));
+}
+
+static atomic_int step;
+
+static void wait_for_step(int wanted) {
+    while (atomic_load(&step) < wanted) kr_time_sleep_ms(1);
+}
+
+static void end_at_step(void* args) {
+    int when;
+    memcpy(&when, args, sizeof(when));
+    wait_for_step(when);
+}
+
 /* Uses more than 4 KB of stack for each level, and touches all of it. */
 static KR_NOINLINE int deep(int levels) {
     volatile char part[4096];
@@ -340,11 +372,19 @@ static size_t threads_now(void) {
     return n;
 }
 
+/* How long a thread waits for a task before it ends. */
+static void idle_time(int64_t ms) {
+    KrMutex l = kr_tasks_lock();
+    kr_tasks.idle_ms = ms;
+    kr_mutex_unlock(l);
+}
+
 static void tasks(void) {
     CHECK(kr_tasks_wait(-1), "nothing to wait for");
     kr_tasks_limit(4);
     for (int i = 0; i < 3000; i++) spawn(0, 0);
     CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 3000, "every task ran");
+    spawn_together(4);
     for (int i = 0; i < 40; i++) spawn(0, 5);
     CHECK(kr_tasks_wait(-1), "wait");
     CHECK(atomic_load(&most_running) == 4, "as many at once as the limit");
@@ -357,11 +397,16 @@ static void tasks(void) {
     CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 63, "tasks of tasks");
 
     int64_t start = kr_time_timer_ns();
-    spawn(0, 400);
+    int when = 1;
+    kr_spawn(end_at_step, &when, sizeof(when));
     CHECK(!kr_tasks_wait(0), "still running");
     CHECK(!kr_tasks_wait(50), "still running after a while");
     CHECK(ms_since(start) >= 50, "it waited");
-    CHECK(kr_tasks_wait(-1) && ms_since(start) >= 400, "ended");
+    atomic_store(&step, 1);
+    CHECK(kr_tasks_wait(-1), "ended");
+    atomic_store(&ended, 0);
+    spawn(0, 100);
+    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 1, "it waited until the end");
 
     /* Two tasks in a row never get the same thread, also when just one is waiting. */
     KrChannel* c[2] = {kr_channel_new(1, sizeof(int)), kr_channel_new(1, sizeof(int))};
@@ -391,13 +436,14 @@ static void tasks(void) {
     CHECK(kr_tasks_wait(-1), "wait");
 
     /* A lower limit ends the threads that are too many. */
-    for (int i = 0; i < 20; i++) spawn(0, 30);
-    CHECK(kr_tasks_wait(-1) && threads_now() > 3, "many threads");
+    idle_time(600000);
+    spawn_together(20);
+    CHECK(kr_tasks_wait(-1) && threads_now() == 20, "many threads");
     kr_tasks_limit(3);
     start = kr_time_timer_ns();
     while (threads_now() > 3) {
         /* Sooner than threads that only have nothing to do. */
-        CHECK(ms_since(start) < KR_TASKS_IDLE_MS / 2, "threads above the limit have to end");
+        CHECK(ms_since(start) < 60000, "threads above the limit have to end");
         kr_time_sleep_ms(1);
     }
     atomic_store(&most_running, 0);
@@ -406,11 +452,9 @@ static void tasks(void) {
 
     /* Threads with nothing to do end, and tasks work after that. */
     const int idle_ms = 5;
-    KrMutex l = kr_tasks_lock();
-    kr_tasks.idle_ms = idle_ms;
-    kr_mutex_unlock(l);
+    idle_time(idle_ms);
     kr_tasks_limit(8);
-    for (int i = 0; i < 8; i++) spawn(0, 1); /* so that every thread sees the new time */
+    spawn_together(8); /* so that every thread sees the new time */
     start = kr_time_timer_ns();
     while (threads_now() > 0) {
         CHECK(ms_since(start) < 20000, "idle threads have to end");
@@ -433,9 +477,7 @@ static void* spawn_often(void* arg) {
 
 /* The limit goes up and down while many others start tasks. */
 static void changes(void) {
-    KrMutex l = kr_tasks_lock();
-    kr_tasks.idle_ms = 1;
-    kr_mutex_unlock(l);
+    idle_time(1);
     pthread_t threads[THREADS];
     for (int i = 0; i < THREADS; i++) {
         CHECK(pthread_create(&threads[i], NULL, spawn_often, NULL) == 0, "thread");
@@ -452,8 +494,7 @@ static void changes(void) {
 
 static void no_threads(void) {
     kr_tasks_limit(50);
-    spawn(0, 20);
-    spawn(0, 20);
+    spawn_together(2);
     refuse_threads = true;
     for (int i = 0; i < 20; i++) spawn(0, 1);
     CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the two threads do it all");
@@ -468,18 +509,6 @@ static void start_and_wait(void* args) {
     while (atomic_load(&most_running) < 3) kr_time_sleep_ms(1);
     kr_spawn(start_and_wait, NULL, 0);
     end();
-}
-
-static atomic_int step;
-
-static void wait_for_step(int wanted) {
-    while (atomic_load(&step) < wanted) kr_time_sleep_ms(1);
-}
-
-static void end_at_step(void* args) {
-    int when;
-    memcpy(&when, args, sizeof(when));
-    wait_for_step(when);
 }
 
 static void spawn_at_step_1(void* args) {

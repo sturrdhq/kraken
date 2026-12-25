@@ -10,7 +10,7 @@ use crate::format::format_source;
 use crate::lexer;
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
-use crate::span::{Diagnostic, Span};
+use crate::span::{Diagnostic, Label, LabelStyle, Span};
 use crate::token::{Token, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,14 +28,35 @@ pub struct Lint {
     pub severity: Severity,
     pub message: String,
     pub span: Span,
+    /// The other places to show, and what to write next to `span`. They can be in other files.
+    pub labels: Vec<Label>,
+    /// Why this is a mistake. In generic code, this is for which types it goes wrong.
+    pub note: Option<String>,
+    /// What to do about it.
     pub help: Option<String>,
     pub fix: Option<Fix>,
     /// Editors fade code that isn't used.
     pub unused: bool,
-    /// For a mistake in generic code: the types it goes wrong for.
-    pub note: Option<String>,
     /// For a mistake in generic code: the place that uses it with the types it goes wrong for.
     pub origin: Option<Span>,
+}
+
+impl Lint {
+    /// Something that the compiler doesn't accept.
+    pub fn error(rule: &'static str, error: Diagnostic) -> Lint {
+        Lint {
+            rule,
+            severity: Severity::Error,
+            message: error.message,
+            span: error.span,
+            labels: error.labels,
+            note: error.note,
+            help: error.help,
+            fix: None,
+            unused: false,
+            origin: error.origin,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,23 +95,23 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
     let (here, elsewhere): (Vec<_>, Vec<_>) = errors.partition(|error| is_here(error.span));
     let mut lints = with_errors(src, &file.program, analysis, here);
     // This file can also use generic code of another one with types that don't fit.
-    for error in elsewhere {
-        let Some(origin) = error.origin.filter(|origin| is_here(*origin)) else {
+    for mut error in elsewhere {
+        let Some(origin) = error.origin.take().filter(|origin| is_here(*origin)) else {
             continue;
         };
         let place = project.place(error.span.start);
         let types = error.note.map_or(String::new(), |note| format!("{note}, "));
-        lints.push(Lint {
-            rule: "error",
-            severity: Severity::Error,
-            message: error.message,
-            span: origin,
-            help: None,
-            fix: None,
-            unused: false,
-            note: Some(format!("{types}in the generic code at {place}")),
-            origin: None,
-        });
+        error.note = Some(format!("{types}in the generic code at {place}"));
+        let is_marked = |l: &Label| l.span == error.span && !l.message.is_empty();
+        if !error.labels.iter().any(is_marked) {
+            let span = error.span;
+            error = error.with_label(span, "the generic code");
+        }
+        for label in &mut error.labels {
+            label.style = LabelStyle::Secondary;
+        }
+        error.span = origin;
+        lints.push(Lint::error("error", error));
     }
     lints.extend(circles(project));
     lints.sort_by_key(|l| (l.span.start, l.span.end));
@@ -119,18 +140,10 @@ fn circles(project: &Project) -> Vec<Lint> {
     let file = &project.files[0];
     let imports = file.program.imports.iter().zip(&file.imports);
     let circles = imports.filter(|(_, module)| module.is_some_and(|m| leads_back(project, m)));
-    let lint = |path: &str, span: Span| Lint {
-        rule: "import",
-        severity: Severity::Error,
-        message: format!(
-            "modules can't import each other in a circle, and \"{path}\" leads back here"
-        ),
-        span,
-        help: None,
-        fix: None,
-        unused: false,
-        note: None,
-        origin: None,
+    let lint = |path: &str, span: Span| {
+        let message =
+            format!("modules can't import each other in a circle, and \"{path}\" leads back here");
+        Lint::error("import", Diagnostic::error(message, span))
     };
     circles
         .map(|(import, _)| lint(&import.path.name, import.span))
@@ -151,17 +164,8 @@ pub fn is_broken(file: &LoadedFile) -> bool {
 
 /// The only thing to say about a file with imports that isn't saved: nothing that it imports is known.
 pub fn not_saved(import: &Import) -> Lint {
-    Lint {
-        rule: "import",
-        severity: Severity::Error,
-        message: "this file has to be saved before its imports can be found".to_string(),
-        span: import.span,
-        help: None,
-        fix: None,
-        unused: false,
-        note: None,
-        origin: None,
-    }
+    let message = "this file has to be saved before its imports can be found";
+    Lint::error("import", Diagnostic::error(message, import.span))
 }
 
 /// Says that a file can't be checked because of a mistake in another one. This is shown at the import
@@ -176,17 +180,15 @@ fn blocked_by(project: &Project, broken: &LoadedFile) -> Lint {
         .path
         .strip_prefix(&project.top)
         .unwrap_or(&broken.path);
-    Lint {
-        rule: "import",
-        severity: Severity::Error,
-        message: format!("this can't be checked until `{}` is fixed", path.display()),
-        span: import.map_or(Span::new(0, 0), |(import, _)| import.path.span),
-        help: None,
-        fix: None,
-        unused: false,
-        note: Some(format!("line {line} there: {}", error.message)),
-        origin: None,
+    let message = format!("this can't be checked until `{}` is fixed", path.display());
+    let span = import.map_or(Span::new(0, 0), |(import, _)| import.path.span);
+    let mut blocked =
+        Diagnostic::error(message, span).with_note(format!("line {line} there: {}", error.message));
+    // A file that can't be opened has nothing to show.
+    if !broken.source.src.is_empty() {
+        blocked = blocked.with_label(error.span, "this has to be fixed first");
     }
+    Lint::error("import", blocked)
 }
 
 fn with_errors(
@@ -214,22 +216,16 @@ fn with_errors(
         let from_fix = fix_from(program, &diag);
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
-        // For generic code, the checker's note says which types it goes wrong for.
-        let (help, note) = match diag.origin {
-            Some(_) => (None, diag.note),
-            None => (diag.note, None),
-        };
-        lints.push(Lint {
-            rule: found.as_ref().map_or("error", |l| l.rule),
-            severity: Severity::Error,
-            message: diag.message,
-            span: diag.span,
-            help: found.as_ref().and_then(|l| l.help.clone()).or(help),
-            note,
-            fix: found.and_then(|l| l.fix).or(from_fix),
-            unused: false,
-            origin: diag.origin,
-        });
+        let mut lint = Lint::error("error", diag);
+        if let Some(found) = found {
+            lint.rule = found.rule;
+            lint.help = found.help.or(lint.help);
+            lint.fix = found.fix;
+        }
+        lint.fix = lint.fix.or(from_fix);
+        // Both can know the same answer.
+        lint.note = lint.note.filter(|note| lint.help.as_ref() != Some(note));
+        lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
     let mut tokens = lexer::lex_with_recovery(src).0;
@@ -516,9 +512,8 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     }
     let file = &project.files[0];
     for error in &file.errors {
-        report
-            .text
-            .push_str(&format!("{}\n\n", project.render(error)));
+        let error = project.render_with(error, style);
+        report.text.push_str(&format!("{error}\n\n"));
     }
     report.errors = file.errors.len();
     if is_broken(file) {
@@ -626,6 +621,17 @@ impl Style {
 }
 
 fn render(lint: &Lint, project: &Project, style: &Style) -> String {
+    if lint.severity == Severity::Error {
+        // The same as in every other command.
+        let error = Diagnostic {
+            labels: lint.labels.clone(),
+            note: lint.note.clone(),
+            help: lint.help.clone(),
+            origin: lint.origin,
+            ..Diagnostic::error(&lint.message, lint.span)
+        };
+        return format!("{}\n", project.render_with(&error, style));
+    }
     let file = &project.files[0].source;
     let (line, col) = file.line_col(lint.span.start);
     let (end_line, end_col) = file.line_col(lint.span.end);
@@ -648,38 +654,24 @@ fn render(lint: &Lint, project: &Project, style: &Style) -> String {
         .take(col - 1)
         .map(|c| if c == '\t' { '\t' } else { ' ' })
         .collect();
-    let (word, marks) = match lint.severity {
-        Severity::Error => (style.error("error"), style.error(&"^".repeat(width))),
-        Severity::Warning => (style.warning("warning"), style.warning(&"^".repeat(width))),
-    };
+    let marks = style.warning(&"^".repeat(width));
     let bar = style.quiet("|");
     let mut out = format!(
-        "{word}{}\n{pad}{} {}\n{pad} {bar}\n{} {bar} {source}\n{pad} {bar} {before}{marks}\n",
+        "{}{}\n{pad}{} {}\n{pad} {bar}\n{} {bar} {source}\n{pad} {bar} {before}{marks}\n",
+        style.warning("warning"),
         style.bold(&format!(": {}", lint.message)),
         style.quiet("-->"),
         style.quiet(&format!("{}:{line}:{col}", file.name)),
         style.quiet(&number),
     );
-    if let Some(help) = &lint.help {
-        out.push_str(&format!(
-            "{pad} {} {}: {help}\n",
-            style.quiet("="),
-            style.bold("help")
-        ));
+    let sign = style.quiet("=");
+    let parts = [("note", &lint.note), ("help", &lint.help)];
+    for (word, text) in parts {
+        if let Some(text) = text {
+            out.push_str(&format!("{pad} {sign} {}: {text}\n", style.bold(word)));
+        }
     }
-    if let Some(note) = &lint.note {
-        let place = lint.origin.map_or(String::new(), |origin| {
-            format!(", because of {}", project.place(origin.start))
-        });
-        let word = style.bold("note");
-        out.push_str(&format!(
-            "{pad} {} {word}: {note}{place}\n",
-            style.quiet("=")
-        ));
-    }
-    if lint.severity == Severity::Warning {
-        out.push_str(&format!("{pad} {} rule: {}\n", style.quiet("="), lint.rule));
-    }
+    out.push_str(&format!("{pad} {sign} rule: {}\n", lint.rule));
     out
 }
 
@@ -875,6 +867,140 @@ fn all() -> int fails str {
             let rules: Vec<&str> = lints.map(|l| l.rule).collect();
             assert_eq!(rules, want, "{src}");
         }
+    }
+
+    /// Loops call `next`, and `==` calls `equals`, without naming them.
+    #[test]
+    fn functions_that_have_a_meaning_are_used() {
+        const DOWN: &str = "struct Down {\n    n: int\n\n    fn next(&mut self) -> int? {\n        self.n -= 1\n        return self.n < 0 ? none : self.n\n    }\n}\n\nstruct Same {\n    n: int\n\n    fn equals(&self, other: &Same) -> bool { return self.n == other.n }\n}\n\n";
+        let next = ("unused-function", "next".to_string());
+        for (rest, want) in [
+            (
+                "fn main() { print(Down(n: 1).n, Same(n: 1).n) }\n",
+                &[next][..],
+            ),
+            (
+                "fn main() {\n    for x in Down(n: 1) { print(x) }\n}\n",
+                &[],
+            ),
+            (
+                "fn main() {\n    let mut d = Down(n: 1)\n    for x in &mut d { print(x) }\n}\n",
+                &[],
+            ),
+            (
+                "fn all[T](x: T) {\n    for a in x { print(a) }\n}\n\nfn main() { all(Down(n: 1)) }\n",
+                &[],
+            ),
+        ] {
+            assert_eq!(found(&format!("{DOWN}{rest}")), want, "{rest}");
+        }
+    }
+
+    /// The first name of a loop has to be there, but nobody needs the second one.
+    #[test]
+    fn unused_names_in_loops() {
+        let advice = |line: &str| -> Vec<(String, String)> {
+            let src = format!(
+                "fn main() {{\n    let mut m: [int: int] = [:]\n    m[1] = 2\n    {line}\n}}\n"
+            );
+            let after = |lint: Lint| {
+                let after = apply(&src, lint.fix.expect("a fix").edits);
+                (
+                    lint.help.expect("some help"),
+                    after.lines().nth(3).unwrap_or_default().trim().to_string(),
+                )
+            };
+            lints(&src).into_iter().map(after).collect()
+        };
+        let own = |help: &str, line: &str| vec![(help.to_string(), line.to_string())];
+        assert_eq!(
+            advice("for k, v in &m { print(k) }"),
+            own(
+                "remove it, or call it `_v` if that's on purpose",
+                "for k, _v in &m { print(k) }"
+            )
+        );
+        assert_eq!(
+            advice("for k, v in &m { print(v) }"),
+            own(
+                "call it `_k` if that's on purpose",
+                "for _k, v in &m { print(v) }"
+            )
+        );
+        assert_eq!(
+            advice("for i in 0..3 { print(m.len()) }"),
+            own(
+                "call it `_i` if that's on purpose",
+                "for _i in 0..3 { print(m.len()) }"
+            )
+        );
+        assert_eq!(advice("for _, v in &m { print(v) }"), []);
+    }
+
+    /// A loop holds on to what it goes over. A second list only helps where there was a first one.
+    #[test]
+    fn changes_inside_a_loop() {
+        const DOWN: &str =
+            "struct Down {\n    n: int\n\n    fn next(&mut self) -> int? { return none }\n}\n\n";
+        for (line, want) in [
+            ("let mut v = [1]\n    for x in &v { v = [x] }", true),
+            (
+                "let mut v: [int: int] = [:]\n    for k in &v { v = [k: 1] }",
+                true,
+            ),
+            (
+                "let mut v = Down(n: 1)\n    for x in &mut v { v = Down(n: x) }",
+                false,
+            ),
+        ] {
+            let all = lints(&format!("{DOWN}fn main() {{\n    {line}\n}}\n"));
+            let errors: Vec<&Lint> = all
+                .iter()
+                .filter(|l| l.severity == Severity::Error)
+                .collect();
+            assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+            let help = errors[0].help.as_deref().unwrap_or_default();
+            assert_eq!(
+                help.contains("a second list"),
+                want,
+                "{line}: {:?}",
+                errors[0]
+            );
+        }
+    }
+
+    /// Text can be compared with a view of text, and a loop without an end never gets further.
+    #[test]
+    fn endless_loops_and_text() {
+        expect(
+            "let a = str(\"x\")\nprint(a == \"x\", \"x\" != a, &a == a, a < \"y\")",
+            &[],
+        );
+        expect(
+            "while true { print(1) }\nprint(2)",
+            &[("unreachable-code", "print(2)")],
+        );
+        expect(
+            "while true { if _find(1).is_none() { break } }\nprint(2)",
+            &[],
+        );
+        expect(
+            "while true { for _ in 0..3 { break } }\nprint(2)",
+            &[("unreachable-code", "print(2)")],
+        );
+        assert_eq!(
+            found(
+                "fn f(o: int?) -> int {\n    let a = o else {\n        while true { print(1) }\n    }\n    while true { print(a) }\n}\nfn main() { print(f(1)) }"
+            ),
+            []
+        );
+        // Taking the value through a pointer changes `o` as well, so its `mut` is needed.
+        assert_eq!(
+            found(
+                "fn f(o: &mut (str?)) -> bool { return o.take().is_some() }\nfn main() {\n    let mut o: str? = none\n    print(f(&mut o))\n}"
+            ),
+            []
+        );
     }
 
     #[test]
@@ -1353,6 +1479,70 @@ fn all() -> int fails str {
         );
     }
 
+    /// A mistake looks the same as in `kraken check`, with every place, the note and the help.
+    #[test]
+    fn mistakes_look_like_those_of_the_compiler() {
+        let project = modules::tests::project_in(
+            "--- main.kr\nimport \"lib\"\nfn main() { lib.go() }\n--- lib.kr\npub fn go() {}\n",
+        );
+        let there = project.files[1].start;
+        let error = Diagnostic::error("headline", Span::new(25, 31))
+            .with_primary_label("next to it")
+            .with_label(Span::new(there + 7, there + 9), "over there")
+            .with_note("why")
+            .with_help("what to do")
+            .with_origin(Span::new(16, 20));
+        let lint = Lint::error("error", error.clone());
+        for color in [true, false] {
+            let style = Style { color };
+            let text = render(&lint, &project, &style);
+            assert_eq!(text, format!("{}\n", project.render_with(&error, &style)));
+            assert_eq!(text.contains("\x1b["), color);
+        }
+        // A warning can have the same parts in the same order.
+        let warning = Lint {
+            rule: "some-rule",
+            severity: Severity::Warning,
+            ..Lint::error("error", error)
+        };
+        let text = render(&warning, &project, &Style { color: false });
+        assert!(
+            text.ends_with("\n  = note: why\n  = help: what to do\n  = rule: some-rule\n"),
+            "{text}"
+        );
+    }
+
+    /// The compiler says why something is wrong and what to do. Both stay what they are, but the
+    /// linter's own advice for the same place is more exact.
+    #[test]
+    fn notes_and_help_stay_apart() {
+        let src = "fn main() {\n    let name = 1\n    print(name, nme)\n}\n";
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        let analysis = Analysis::new(&program);
+        let of = |text: &str, note: Option<&str>, help: Option<&str>| {
+            let start = src.rfind(text).expect(text);
+            let span = Span::new(start, start + text.len());
+            let mut error = Diagnostic::error("wrong", span).with_label(Span::new(20, 24), "here");
+            (error.note, error.help) = (note.map(String::from), help.map(String::from));
+            let mut lints = with_errors(src, &program, &analysis, vec![error]);
+            lints.retain(|l| l.severity == Severity::Error);
+            assert_eq!(lints.len(), 1, "{lints:?}");
+            let lint = lints.remove(0);
+            assert_eq!(lint.labels.len(), 1, "{lint:?}");
+            (lint.note, lint.help)
+        };
+        let some = |text: &str| Some(text.to_string());
+        let own = some("did you mean `name`?");
+        assert_eq!(of("print", None, None), (None, None));
+        assert_eq!(of("print", some("a").as_deref(), None), (some("a"), None));
+        assert_eq!(of("print", None, Some("b")), (None, some("b")));
+        assert_eq!(of("print", Some("a"), Some("b")), (some("a"), some("b")));
+        assert_eq!(of("nme", None, None), (None, own.clone()));
+        assert_eq!(of("nme", Some("a"), Some("b")), (some("a"), own.clone()));
+        // Nobody needs to read the same thing twice.
+        assert_eq!(of("nme", own.as_deref(), None), (None, own));
+    }
+
     /// The command reads real files. A mistake is only reported for the file it is in, and a file is
     /// checked with what is on the disk after the one before it was fixed.
     #[test]
@@ -1384,7 +1574,7 @@ fn all() -> int fails str {
         let lint = |name: &str, fix: bool| {
             let found = run(&path(name), fix, &style);
             let messages = found.text.lines().filter(|line| {
-                ["error: ", "warning: ", "  = note"]
+                ["error: ", "warning: ", " ::: ", "  = note"]
                     .iter()
                     .any(|start| line.starts_with(start))
             });
@@ -1411,6 +1601,9 @@ fn all() -> int fails str {
             lint("net/b.kr", false),
         ];
         let missing = lint("nope.kr", false);
+        // The colours of a terminal, also for a mistake in the syntax.
+        let color = Style { color: true };
+        let colored = run(&path("net/a.kr"), false, &color).text;
         fs::remove_dir_all(&top).expect("removes its own folder");
 
         let messages = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
@@ -1418,10 +1611,18 @@ fn all() -> int fails str {
         let mistakes = [
             "error: type mismatch: expected `i64`, found `&str`",
             "error: struct `User` has no field `name`",
+            " ::: text.kr:1:40",
             "  = note: `T` is `User`, in the generic code at text.kr:1:40",
         ];
-        let [mismatch, field, note] = mistakes;
-        let all = messages(&[nope, "warning: `t` is never used", mismatch, field, note]);
+        let [mismatch, field, there, note] = mistakes;
+        let all = messages(&[
+            nope,
+            "warning: `t` is never used",
+            mismatch,
+            field,
+            there,
+            note,
+        ]);
         assert_eq!(main, (all, 3, 1, 1, 0));
         assert_eq!(a, (Vec::new(), 0, 0, 0, 0));
         let three = "warning: `three` is never called";
@@ -1440,7 +1641,7 @@ fn all() -> int fails str {
 
         assert_eq!(
             fixed[0],
-            (messages(&[nope, mismatch, field, note]), 3, 0, 0, 1)
+            (messages(&[nope, mismatch, field, there, note]), 3, 0, 0, 1)
         );
         assert_eq!(fixed[1], (messages(&[three]), 0, 1, 0, 1));
         assert_eq!(after[0], files[0].1.replace("import \"text\" as t\n", ""));
@@ -1448,6 +1649,7 @@ fn all() -> int fails str {
 
         let wrong = [
             "error: this can't be checked until `net/a.kr` is fixed",
+            " ::: net/a.kr:1:12",
             "  = note: line 1 there: expected `)`, found end of file",
         ];
         assert_eq!(blocked[0], (messages(&wrong), 1, 0, 0, 0));
@@ -1463,6 +1665,10 @@ fn all() -> int fails str {
         );
         assert_eq!(blocked[2], (messages(&wrong), 1, 0, 0, 0));
         assert_eq!((missing.0.len(), missing.1), (1, 1));
+        assert!(
+            colored.starts_with(&format!("{}\x1b[1m: expected `)`", color.error("error"))),
+            "{colored:?}"
+        );
     }
 
     /// Messages about `from` say what to write. The fix has to write it, and the message has to go.
@@ -1474,6 +1680,9 @@ fn all() -> int fails str {
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
+            include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/equality_refused.txt"),
+            include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -1641,6 +1850,9 @@ fn use_all(l: L) {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()

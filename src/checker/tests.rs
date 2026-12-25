@@ -95,6 +95,135 @@ fn functions_used_as_values_are_checked() {
     }
 }
 
+/// Values that a function moves out of a `&mut` parameter don't lock it, and can't point into it.
+#[test]
+fn values_moved_out_are_checked() {
+    let all = programs(include_str!("../../tests/programs/taken_refused.txt"));
+    assert!(all.len() > 20);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+/// The methods of text that are written in C follow the rules for declared functions.
+#[test]
+fn text_methods_are_checked() {
+    let all = programs(include_str!("../../tests/programs/text_refused.txt"));
+    assert!(all.len() > 50);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+/// `view(&a)[grow(&mut a)]`: the object is worked out first, and no variable holds it. What it points
+/// at must stay as it is until the index or the arguments are ready too.
+#[test]
+fn an_index_or_argument_cannot_change_what_the_object_points_at() {
+    const PRE: &str = r#"
+        fn grow(s: &mut str) -> usize { *s = str("zz"); return 0 }
+        fn gkey(s: &mut str) -> str { *s = str("zz"); return str("k") }
+        struct T { v: &str, l: [&str], p: &str, n: [T2] }
+        struct T2 { v: &str }
+        fn view(s: &str) -> &str { return s }
+        fn views(s: &str) -> [&str] { return [s, s] }
+        fn arr(s: &str) -> [&str; 2] { return [s, s] }
+        fn nest(s: &str) -> [[&str]] { return [[s, s]] }
+        fn map(s: &str) -> [str: &str] { let mut m: [str: &str] = [:]; m[str("k")] = s; return m }
+        fn mk(s: &str) -> T { return T(v: s, l: [s], p: s, n: [T2(v: s)]) }
+        fn some(s: &str) -> &str? { return s }
+        struct W { v: &str, n: int
+            fn cut(&self, to: usize) -> &str { return self.v[0..to] }
+            fn eat(self, to: usize) -> &str { return self.v[0..to] }
+        }
+        struct WW { w: W, ws: [W] }
+        fn w(s: &str) -> W { return W(v: s, n: 1) }
+        fn ww(s: &str) -> WW { return WW(w: W(v: s, n: 1), ws: [W(v: s, n: 1)]) }
+        fn pt(t: &WW) -> &WW { return t }
+        fn ptw(t: &W) -> &W { return t }
+        fn pl(l: &[&str]) -> &[&str] { return l }
+        fn ps(s: &&str) -> &&str { return s }
+        fn cut(s: &str, to: usize) -> &str from s { return s[0..to] }
+        fn cut2(to: usize, s: &str) -> &str from s { return s[0..to] }
+    "#;
+    for (first, expr) in [
+        ("", "view(&a).slice(0, grow(&mut a) + 20) else \"none\""),
+        ("", "view(&a)[0..grow(&mut a) + 20]"),
+        ("", "view(&a).trim().slice(0, grow(&mut a) + 20) else \"none\""),
+        ("", "mk(&a).v.slice(0, grow(&mut a) + 20) else \"none\""),
+        ("", "mk(&a).v[0..grow(&mut a) + 20]"),
+        ("", "views(&a)[grow(&mut a)]"),
+        ("", "arr(&a)[grow(&mut a)]"),
+        ("", "nest(&a)[grow(&mut a)][0]"),
+        ("", "nest(&a)[0][grow(&mut a)]"),
+        ("", "map(&a)[&gkey(&mut a)]"),
+        ("", "mk(&a).l[grow(&mut a)]"),
+        ("", "mk(&a).n[grow(&mut a)].v"),
+        ("", "view(&a).lines()[grow(&mut a)]"),
+        ("", "[view(&a), view(&a)][grow(&mut a)]"),
+        ("", "(some(&a) else \"x\").slice(0, grow(&mut a) + 20) else \"none\""),
+        ("", "(some(&a) else \"x\")[0..grow(&mut a) + 20]"),
+        ("", "(a.len() > 0 ? view(&a) : \"x\")[0..grow(&mut a) + 20]"),
+        ("", "(&a)[0..grow(&mut a) + 20]"),
+        ("", "(&a).slice(0, grow(&mut a) + 20) else \"none\""),
+        ("", "w(&a).cut(grow(&mut a) + 20)"),
+        ("", "w(&a).eat(grow(&mut a) + 20)"),
+        ("", "ww(&a).w.cut(grow(&mut a) + 20)"),
+        ("", "ww(&a).ws[0].cut(grow(&mut a) + 20)"),
+        ("", "ww(&a).ws[grow(&mut a)].cut(20)"),
+        ("", "ww(&a).ws[grow(&mut a)].v[0..20]"),
+        ("", "cut(view(&a), grow(&mut a) + 20)"),
+        ("let t = ww(&a)", "t.w.v[0..grow(&mut a) + 20]"),
+        ("let t = ww(&a)", "pt(&t).w.v[0..grow(&mut a) + 20]"),
+        ("let t = ww(&a)", "pt(&t).ws[grow(&mut a)].v"),
+        ("let t = ww(&a)", "pt(&t).w.cut(grow(&mut a) + 20)"),
+        ("let t = ww(&a)", "ptw(&pt(&t).w).v.slice(0, grow(&mut a) + 20) else \"none\""),
+        ("let l = views(&a)", "pl(&l)[grow(&mut a)]"),
+        ("let l = views(&a)", "pl(&l).get(grow(&mut a)) else { return }"),
+        ("let l = views(&a)", "l[grow(&mut a)]"),
+        ("let mut l = views(&a)", "(l.pop() else \"x\")[0..grow(&mut a) + 20]"),
+        ("let v = view(&a)", "ps(&v)[0..grow(&mut a) + 20]"),
+        ("let t = ww(&a)", "(&t).w.v[0..grow(&mut a) + 20]"),
+        ("", "view(&a) == cut2(grow(&mut a), \"abc\")"),
+        ("", "W(v: view(&a), n: grow(&mut a) as int).v"),
+        ("", "[view(&a), cut2(grow(&mut a), \"abc\")][0]"),
+        ("", "f\"{view(&a)} {grow(&mut a)}\""),
+    ] {
+        let main = format!("fn main() {{\n    let mut a = str(\"abcdefghijklmnopqrstuvwxyz\")\n    {first}\n    let x = {expr}\n}}");
+        let errs = refused(&format!("{PRE}{main}"));
+        let is_borrow = |e: &Diagnostic| {
+            e.message.starts_with("cannot mutably borrow `a` while") || e.message.starts_with("cannot borrow `a` multiple times")
+        };
+        assert!(errs.iter().any(is_borrow), "{expr}: {errs:?}");
+    }
+}
+
+/// Loops over maps, text and types with their own `next`.
+#[test]
+fn loops_are_checked() {
+    let all = programs(include_str!("../../tests/programs/loops_refused.txt"));
+    assert!(all.len() > 35);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
+fn equals_is_checked() {
+    let all = programs(include_str!("../../tests/programs/equality_refused.txt"));
+    assert!(all.len() > 8);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// Closing is a use of the value, at the end of its block. These programs break something then: they
 /// use data that is gone, or data that closing can change.
 #[test]

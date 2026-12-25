@@ -1,0 +1,266 @@
+=== every method
+fn show(found: usize?) -> str {
+    let at = found else { return str("none") }
+    return f"{at}"
+}
+fn main() {
+    let s = str("Hello, World")
+    print(s.contains("World"), s.contains("world"), s.contains(""), "".contains("a"))
+    print(s.starts_with("Hell"), s.starts_with("ello"), s.ends_with("rld"), s.ends_with("Hello, World!"))
+    print(show(s.find("o")), show(s.find("World")), show(s.find("x")), show(s.find("")))
+    print(s.to_lower(), s.to_upper(), "éÉ aZ".to_lower(), "éÉ aZ".to_upper())
+    print(s.replace("o", "0"), s.replace("l", ""), s.replace("", "x"), s.replace("Hello, World", ""), ".")
+    print(s.replace(from: "World", to: "you"))
+    print(s)
+}
+//> true false true false
+//> true false true false
+//> 4 7 none 0
+//> hello, world HELLO, WORLD éÉ az éÉ AZ
+//> Hell0, W0rld Heo, Word Hello, World  .
+//> Hello, you
+//> Hello, World
+=== numbers from text
+fn int_of(s: &str) -> str {
+    let n = s.parse_int() else { return str("none") }
+    return f"{n}"
+}
+fn float_of(s: &str) -> str {
+    let n = s.parse_float() else { return str("none") }
+    return f"{n}"
+}
+fn main() {
+    print(int_of("42"), int_of("-7"), int_of("+7"), int_of("007"), int_of(""), int_of("-"), int_of(" 1"), int_of("1_000"), int_of("4.5"))
+    print(int_of("9223372036854775807"), int_of("-9223372036854775808"), int_of("9223372036854775808"))
+    print(float_of("3.5"), float_of("-.5"), float_of("6.02e23"), float_of("4"), float_of("nan"), float_of("1e999"), float_of("x"))
+    let total = ("12".parse_int() else 0) + ("x".parse_int() else 30)
+    print(total)
+}
+//> 42 -7 7 7 none none none none none
+//> 9223372036854775807 -9223372036854775808 none
+//> 3.5 -0.5 6.02e+23 4 none none none
+//> 42
+=== bytes
+fn main() {
+    let s = str("aé")
+    let v = &s
+    let mut i = 0
+    while true {
+        let b = s.byte(i) else { break }
+        print(i, b, (v.byte(i as usize) else 0) == b, (v.byte(i as u8) else 0) == b)
+        i += 1
+    }
+    let minus = -1
+    print(s.byte(3).is_none(), s.byte(minus).is_none(), "".byte(0).is_none())
+    let big: i128 = 18446744073709551616
+    print(s.byte(big).is_none())
+}
+//> 0 97 true true
+//> 1 195 true true
+//> 2 169 true true
+//> true true true
+//> true
+=== characters from numbers
+fn show(n: u32) -> str {
+    let c = char.from(n) else { return str("none") }
+    return f"{c}"
+}
+fn main() {
+    print(show(65), show(0xE9), show(0x1F600), show(0xD7FF) != "none", show(0xE000) != "none", show(0x10FFFF) != "none")
+    print(show(0xD800), show(0xDFFF), show(0x110000), show(0xFFFFFFFF))
+    let c = char.from(0x263A) else '?'
+    print(c, c as u32, char.from(n: 66) else '?')
+}
+//> A é 😀 true true true
+//> none none none none
+//> ☺ 9786 B
+=== building text
+struct Writer {
+    out: str
+    indent: str
+
+    fn line(&mut self, text: &str) {
+        self.out.push_str(&self.indent)
+        self.out.push_str(text)
+        self.out.push('\n')
+    }
+}
+fn quote(out: &mut str, text: &str) {
+    out.push('"')
+    for c in text {
+        if c == '"' { out.push('\\') }
+        out.push(c)
+    }
+    out.push('"')
+}
+fn main() {
+    let mut w = Writer(out: str(""), indent: str("- "))
+    w.line("one")
+    w.line(f"two {1 + 1}")
+    print(w.out)
+    let mut out = str("")
+    quote(&mut out, "say \"é\" 😀")
+    print(out, out.len())
+    let mut all = [str("a"), str("b")]
+    all[1].push_str(&all[0].to_upper())
+    all[0].push('!')
+    print(all[0], all[1])
+    let mut m: [str: str] = [:]
+    m[str("k")] = str("v")
+    m["k"].push_str("w")
+    print(m["k"])
+    let mut big = str("")
+    for i in 0..1000 { big.push_str("ab") }
+    print(big.len(), big[1996..big.len()])
+    let copy = big.copy()
+    big.push('x')
+    print(copy.len(), big.len())
+}
+//> - one
+//> - two 2
+//>
+//> "say \"é\" 😀" 17
+//> a! bA
+//> vw
+//> 2000 abab
+//> 2000 2001
+=== splitting
+fn fields(row: &str) -> [&str] { return row.split(",") }
+fn main() {
+    let row = str("a,bc,,d")
+    let parts = fields(&row)
+    print(parts.len(), parts[0], parts[1], parts[2].is_empty(), parts[3])
+    print("abc".split(",").len(), "".split(",").len(), "abc".split("").len(), ",".split(",").len(), "a--b--c".split("--")[2])
+    let words = {
+        let by = str(" ")
+        "one two three".split(&by)
+    }
+    print(words[1], words.len())
+    for part in "x=1;y=2".split(";") {
+        let at = part.find("=") else { continue }
+        print(part[0..at], part[at + 1..part.len()])
+    }
+}
+//> 4 a bc true d
+//> 1 1 1 2 c
+//> two 3
+//> x 1
+//> y 2
+=== on every kind of object
+struct Name { text: str, view: &str }
+enum E { Word(str), None }
+fn make() -> str { return str("made here") }
+fn same(s: &mut str) -> &mut str { return s }
+fn named(s: &str) -> Name { return Name(text: str(s), view: s) }
+fn check(p: &str, m: &mut str, n: &Name, nm: &mut Name, l: &[str], pp: &&str, pm: &mut &mut str) {
+    print(p.contains("a"), m.contains("a"), n.text.contains("a"), n.view.contains("a"), nm.text.contains("a"), l[0].contains("a"), pp.contains("a"), pm.contains("a"))
+    print(p.split("a").len(), m.split("a").len(), n.view.split("a").len(), pp.split("a").len(), pm.to_upper())
+    m.push('1')
+    nm.text.push('2')
+    pm.push('3')
+    (*m).push_str(p)
+}
+fn main() {
+    let a = str("banana")
+    let mut b = str("banana")
+    let n = named(&a)
+    let mut o = named(&a)
+    let l = [str("banana")]
+    let v = a.trim()
+    let mut c = str("banana")
+    let mut pc = &mut c
+    check(&a, &mut b, &n, &mut o, &l, &v, &mut pc)
+    print(b, o.text, c)
+    print(make().to_upper(), make().split(" ")[0], make()[0..4].ends_with("e"), named(&a).text.find("n") else 99)
+    print(named(&a).view.split("n")[0], (a.is_empty() ? "x" : "yy").replace("y", "z"), f"{a}!".ends_with("!"))
+    same(&mut b).push_str("end")
+    print(b)
+    let e = E.Word(str("tell"))
+    when e {
+        Word(w) { print(w.starts_with("te"), w.to_upper()) }
+        None {}
+    }
+    let some: str? = str("maybe")
+    let t = some else { return }
+    print(t.replace("may", "to "))
+}
+//> true true true true true true true true
+//> 4 4 4 4 BANANA
+//> banana1banana banana2 banana3
+//> MADE HERE made true 2
+//> ba zz true
+//> banana1bananaend
+//> true TELL
+//> to be
+=== your own type can have the same methods
+struct Bag {
+    items: [int]
+
+    fn push(&mut self, n: int) { self.items.push(n * 2) }
+    fn contains(&self, n: int) -> bool {
+        for i in &self.items { if i == n { return true } }
+        return false
+    }
+    fn find(&self) -> str { return str("bag") }
+}
+fn bag() -> Bag { return Bag(items: [1]) }
+fn list(xs: &mut [int]) -> &mut [int] { return xs }
+fn map() -> [int: int] { return [1: 2] }
+fn main() {
+    let mut b = bag()
+    b.push(3)
+    print(b.contains(6), bag().contains(6), bag().find().find("g") else 9)
+    let mut xs = [1]
+    list(&mut xs).push(4)
+    print(xs.len(), xs[1], map().contains(1), map().contains(2))
+}
+//> true false 2
+//> 2 4 true false
+=== a variable called char
+struct Maker {
+    n: int
+
+    fn from(&self, n: int) -> int { return self.n + n }
+}
+fn main() {
+    let char = Maker(n: 1)
+    print(char.from(2))
+}
+//> 3
+=== the type of numbers comes from the other side
+fn eat(s: str) -> usize { return s.len() }
+fn after[T](xs: &[T], b: bool) -> usize {
+    let mut sum = 0 as usize
+    for i in (b ? 1 : 0)..xs.len() { sum += i }
+    return sum
+}
+struct Log { text: str }
+fn yes(l: &mut Log) -> bool { l.text.push('y'); return true }
+fn three(l: &mut Log) -> usize { l.text.push('3'); return 3 }
+fn main() {
+    let name = str("abcdef")
+    for hex in [true, false] {
+        let mut sum = 0 as usize
+        for i in (hex ? 3 : 2)..name.len() { sum += i }
+        print(sum, name[(hex ? 3 : 2)..name.len()], name[(hex ? 1 : sum > 14 ? 2 : 0)..5])
+    }
+    let n: u8 = 200
+    print((n > 5 ? 50 : 2) + n, (n > 5 ? 1 : 2) < n, (n > 5 ? 200 : 2) == n)
+    let f: f32 = 1.5
+    let i: i32 = -5
+    print((n > 5 ? 0.5 : 1.5) * f, (n > 5 ? -7 : 2) - i)
+    print(after(&[1, 2, 3], true), after(&["a", "b"], false))
+    let mut l = Log(text: str(""))
+    for i in (yes(&mut l) ? 1 : 2)..three(&mut l) { l.text.push('i') }
+    let sum = (yes(&mut l) ? 1 : 2) + three(&mut l)
+    print(l.text, sum)
+    for i in (name.is_empty() ? 1 : 4)..eat(name) { print(i) }
+}
+//> 12 def bcde
+//> 14 cdef abcde
+//> 250 true true
+//> 0.75 -2
+//> 3 1
+//> y3iiy3 4
+//> 4
+//> 5

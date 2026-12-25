@@ -91,6 +91,8 @@ impl<'p> ProgramChecker<'p> {
         }
         if self.has_generics() {
             self.finish_generics(program, checked);
+        } else {
+            self.finish_loops(program, checked);
         }
     }
 
@@ -298,6 +300,18 @@ impl<'p> ProgramChecker<'p> {
             } else {
                 self.error(
                     "`auto fn close(self)` has no other parameters and returns nothing, because it runs by itself",
+                    f.name.span,
+                );
+            }
+        }
+        if let Some(owner) = f.owner.as_ref().filter(|_| f.name.name == "equals") {
+            let params: Vec<&str> = owner_params.iter().map(|p| p.name.as_str()).collect();
+            if is_equals(f, owner, &params) {
+                self.registry.own_equals.insert(owner.clone());
+            } else {
+                let of = if params.is_empty() { String::new() } else { format!("[{}]", params.join(", ")) };
+                self.error(
+                    format!("`==` uses `equals`, so it has to be `fn equals(&self, other: &{owner}{of}) -> bool`"),
                     f.name.span,
                 );
             }
@@ -929,6 +943,28 @@ impl<'r> FromCheck<'r> {
         let all_mistakes = out.is_empty() && self.found.len() > before;
         (!all_mistakes).then_some(out)
     }
+}
+
+/// True if `f` is an `equals` that `==` can use for the type `owner`.
+fn is_equals(f: &FnDecl, owner: &str, params: &[&str]) -> bool {
+    let is_owner = |ty: &TypeExpr| match &ty.kind {
+        TypeKind::Named(name) => name == owner && params.is_empty(),
+        TypeKind::Generic { name, args } => {
+            let same = |(arg, param): (&TypeExpr, &&str)| matches!(&arg.kind, TypeKind::Named(n) if n == param);
+            name.name == owner && args.len() == params.len() && args.iter().zip(params).all(same)
+        }
+        _ => false,
+    };
+    let shared = |ty: &TypeExpr| matches!(&ty.kind, TypeKind::Ref { mutable: false, inner } if is_owner(inner));
+    let gives_bool = f.return_type.as_ref().is_some_and(|ty| matches!(&ty.kind, TypeKind::Named(n) if n == "bool"));
+    f.has_self
+        && f.params.len() == 2
+        && matches!(f.params[0].ty.kind, TypeKind::Ref { mutable: false, .. })
+        && shared(&f.params[1].ty)
+        && gives_bool
+        && f.error_type.is_none()
+        && f.type_params.is_empty()
+        && !f.is_auto
 }
 
 pub(super) fn check_array_size_limits(

@@ -5,7 +5,8 @@
 //! reported about it. Lints with `Severity::Error` are advice for errors that `checker.rs` finds:
 //! `lint::check` only shows them when the checker reports the same place.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
@@ -510,9 +511,11 @@ impl Ty {
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
-    fn is_known(&self) -> bool {
+    pub fn is_known(&self) -> bool {
         match self {
             Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) | Ty::Fails(..) => false,
+            // These aren't values. They only stand in front of a `.` or a `(`.
+            Ty::TypeName(..) | Ty::Module(_) => false,
             Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => inner.is_known(),
             Ty::Ref { inner, .. } => inner.is_known(),
             Ty::Map(k, v) => k.is_known() && v.is_known(),
@@ -831,6 +834,45 @@ impl Symbol {
         let origin = self.origin.as_ref();
         origin.is_some_and(|origin| self.span.end > origin.end)
     }
+
+    /// True for the function that `==` calls. The compiler refuses any other function in a type with
+    /// this name.
+    pub fn is_equals(&self) -> bool {
+        self.kind == Kind::Method && self.name == "equals"
+    }
+
+    /// True for a function that a loop can call: `fn next(&mut self) -> T?`, and nothing else. This
+    /// follows `has_next` in `checker/generics.rs`.
+    pub fn is_next(&self) -> bool {
+        let is_plain = self.params.is_empty() && self.type_params.is_empty();
+        let by_pointer = self.receiver == Some("&mut self");
+        self.kind == Kind::Method
+            && self.name == "next"
+            && by_pointer
+            && is_plain
+            && matches!(self.ty, Ty::Opt(_))
+    }
+}
+
+/// The value in front of the `PROBE` name.
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    pub ty: Ty,
+    /// True if it is behind a `&` somewhere, so it can't change.
+    pub is_shared: bool,
+    /// True if it is behind a pointer or part of something else, so it can't be moved away.
+    pub has_to_stay: bool,
+}
+
+impl Probe {
+    /// Takes in the type of something on the way to the value.
+    fn pass(&mut self, mut ty: &Ty) {
+        while let Ty::Ref { mutable, inner } = ty {
+            self.has_to_stay = true;
+            self.is_shared |= !mutable;
+            ty = inner;
+        }
+    }
 }
 
 /// One file of a program, as the analysis reads it.
@@ -848,12 +890,15 @@ pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub lints: Vec<Lint>,
     /// The type before the `PROBE` name, if there was one.
-    pub probe: Option<Ty>,
+    pub probe: Option<Probe>,
     /// Fields and methods used on a value whose type isn't known, or is a type parameter, so they
     /// could belong to anything.
     pub unresolved: Vec<Ident>,
     /// The same for names of arguments, with a parameter that each one could mean.
     pub unresolved_args: Vec<(SymbolId, Ident)>,
+    /// Each `next` that a loop calls by itself, and what that loop goes over. None if it can be any
+    /// `next`, because the type isn't known.
+    pub loops: Vec<(Option<SymbolId>, Span)>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
     /// What each name stands for in the open file.
@@ -901,6 +946,7 @@ impl Analysis {
             probe: walker.probe,
             unresolved: walker.unresolved,
             unresolved_args: walker.unresolved_args,
+            loops: walker.loops,
             filled: walker.filled,
             globals: walker.globals,
             types: walker.types,
@@ -973,6 +1019,186 @@ impl Analysis {
     /// True if the open file can use this field or function of a type.
     pub fn is_visible(&self, symbol: &Symbol) -> bool {
         is_visible(&self.symbols, symbol, 0)
+    }
+
+    /// True if the open file can write this type: all of it is built in, declared here or imported.
+    pub fn can_write(&self, ty: &Ty) -> bool {
+        let has_name = |name: &str| {
+            let Some(id) = self.type_called(name) else {
+                return true;
+            };
+            let item = &self.symbols[id];
+            let mut imports = self.symbols.iter().filter(|s| s.file == 0);
+            item.module == 0
+                || imports.any(|s| {
+                    s.origin.as_ref().is_some_and(|origin| {
+                        let has_all = origin.item.is_none() && origin.module == Some(item.module);
+                        origin.target == Some(id) || has_all
+                    })
+                })
+        };
+        let can = Cell::new(true);
+        ty.map(&|part| {
+            let fits = match part {
+                Ty::Fn(function) => self.can_lend(function),
+                _ => part.parts().is_none_or(|(name, _)| has_name(name)),
+            };
+            can.set(can.get() && fits);
+            None
+        });
+        can.get()
+    }
+
+    /// True if every `from` in this type can be written. A `T` in a function can become a type that has
+    /// nothing to lend, as in `fn(a: int) -> &str from a`, and the compiler refuses that.
+    ///
+    /// This follows `resolve` in `checker/decls.rs`.
+    fn can_lend(&self, function: &FnTy) -> bool {
+        let sources = |from: &str| -> Vec<Vec<String>> {
+            let paths = from.trim_start().strip_prefix("from ").unwrap_or_default();
+            let paths = paths.split(',').filter(|path| !path.is_empty());
+            let parts = |path: &str| path.trim().split('.').map(String::from).collect();
+            paths.map(parts).collect()
+        };
+        let can_keep = |holders: &[Ty], from: &str| {
+            sources(from).iter().all(|path| {
+                let source = self.lender(function, path);
+                source.is_some_and(|source| self.can_keep(holders, &source))
+            })
+        };
+        let params = function.params.iter().all(|(_, ty, from)| {
+            // A borrow can only be stored behind a `&mut`.
+            let mut stores = Vec::new();
+            self.each_part(ty, &mut Vec::new(), &mut |part| match part {
+                Ty::Ref { mutable, inner } => {
+                    stores.extend(mutable.then(|| (**inner).clone()));
+                    *mutable
+                }
+                _ => true,
+            });
+            let is_open = self.is_open(ty) && !matches!(ty, Ty::Ref { mutable: false, .. });
+            from.is_empty() || (stores.is_empty() && is_open) || can_keep(&stores, from)
+        });
+        let mut results = function.results.iter();
+        params && results.all(|(_, ty, from)| can_keep(std::slice::from_ref(ty), from))
+    }
+
+    /// The type of `s.text` after a `from`. None if this file can't write that.
+    fn lender(&self, function: &FnTy, path: &[String]) -> Option<Ty> {
+        let (name, fields) = path.split_first()?;
+        let mut params = function.params.iter();
+        let mut ty = params.find(|p| p.0.as_ref() == Some(name))?.1.clone();
+        for (i, name) in fields.iter().enumerate() {
+            let base = match &ty {
+                Ty::Ref { inner, .. } if i == 0 => &**inner,
+                Ty::Ref { .. } => return None,
+                other => other,
+            };
+            let id = self.type_called(base.parts()?.0)?;
+            let field = self.members(id).find(|m| m.name == *name)?;
+            if !self.is_visible(field) {
+                return None;
+            }
+            ty = field.ty.fill(&self.types_in(base));
+        }
+        Some(ty)
+    }
+
+    /// True if one of `holders` can keep a borrow of something in `source`.
+    fn can_keep(&self, holders: &[Ty], source: &Ty) -> bool {
+        let same_names = |ty: &Ty| {
+            ty.map(&|ty| match ty {
+                Ty::Named(name) if name == "int" => Some(Ty::named("i64")),
+                Ty::Named(name) if name == "float" => Some(Ty::named("f64")),
+                _ => None,
+            })
+        };
+        let mut wanted = Vec::new();
+        for holder in holders {
+            self.each_part(holder, &mut Vec::new(), &mut |part| {
+                match part {
+                    Ty::Ref { .. } if *part == Ty::view() => wanted.push(Ty::view()),
+                    Ty::Ref { inner, .. } => wanted.push(same_names(inner)),
+                    _ => {}
+                }
+                true
+            });
+        }
+        let mut lent = Vec::new();
+        self.each_part(source, &mut Vec::new(), &mut |part| {
+            if *part == Ty::named("str") {
+                lent.push(Ty::view());
+            }
+            lent.push(same_names(part));
+            true
+        });
+        if wanted.iter().any(|ty| lent.contains(ty)) {
+            return true;
+        }
+        // With a `T` in it, the answer can be different for each version of a function.
+        let is_open = |ty: &Ty| self.is_open(ty);
+        let holds = |ty: &Ty| {
+            let mut holds = false;
+            self.each_part(ty, &mut Vec::new(), &mut |part| {
+                holds |= matches!(part, Ty::Ref { .. });
+                true
+            });
+            holds
+        };
+        let never = holders.iter().all(|ty| !is_open(ty) && !holds(ty));
+        let is_certain = !is_open(source) && (!holders.iter().any(is_open) || !holds(source));
+        !never && !is_certain
+    }
+
+    /// True if a type parameter is written in this type.
+    fn is_open(&self, ty: &Ty) -> bool {
+        let is_open = Cell::new(false);
+        ty.map(&|part| {
+            if let Ty::Named(name) = part {
+                let is_type =
+                    PRIMITIVES.contains(&name.as_str()) || self.type_called(name).is_some();
+                is_open.set(is_open.get() || !is_type);
+            }
+            None
+        });
+        is_open.get()
+    }
+
+    /// Calls `look` for this type and for everything that a value of it leads to: its items, its
+    /// fields, and what is behind a pointer. It goes no further where `look` gives false. A type can
+    /// hold itself, so `seen` are the ones that were looked at already.
+    fn each_part(&self, ty: &Ty, seen: &mut Vec<Ty>, look: &mut dyn FnMut(&Ty) -> bool) {
+        if !look(ty) {
+            return;
+        }
+        match ty {
+            // Its text is a part of it, and not something behind it.
+            Ty::Ref { .. } if *ty == Ty::view() => {}
+            Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) | Ty::Ref { inner, .. } => {
+                self.each_part(inner, seen, look);
+            }
+            Ty::Map(a, b) | Ty::Fails(a, b) => {
+                self.each_part(a, seen, look);
+                self.each_part(b, seen, look);
+            }
+            // A generic type that holds a bigger version of itself never ends.
+            Ty::Named(name) | Ty::Generic(name, _) if !seen.contains(ty) && seen.len() < 100 => {
+                let Some(id) = self.type_called(name) else {
+                    return;
+                };
+                seen.push(ty.clone());
+                let types = self.types_in(ty);
+                for member in self.members(id) {
+                    let is_variant = member.kind == Kind::Variant;
+                    let own = Some(&member.ty).filter(|_| !is_variant);
+                    let parts = member.params.iter().map(|p| &p.1).filter(|_| is_variant);
+                    for part in own.into_iter().chain(parts) {
+                        self.each_part(&part.fill(&types), seen, look);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Fields of a struct or variants of an enum, in the order they were written.
@@ -1237,9 +1463,12 @@ struct Walker {
     function: FnContext,
     /// Variables that an enclosing `for` loop is reading.
     looped: Vec<SymbolId>,
-    probe: Option<Ty>,
+    probe: Option<Probe>,
     unresolved: Vec<Ident>,
     unresolved_args: Vec<(SymbolId, Ident)>,
+    loops: Vec<(Option<SymbolId>, Span)>,
+    /// Names that can't be left out, because something is written after them or in place of them.
+    needed: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
     params_of: HashMap<SymbolId, Vec<SymbolId>>,
     /// Every parameter, by its file and where its name starts.
@@ -1262,6 +1491,7 @@ impl Walker {
             severity,
             message,
             span,
+            labels: Vec::new(),
             help: None,
             fix: None,
             unused: false,
@@ -1930,7 +2160,10 @@ impl Walker {
     fn source_fields(&mut self, mut ty: Ty, fields: &[Ident]) {
         for field in fields {
             if field.name == PROBE {
-                self.probe = Some(ty);
+                self.probe = Some(Probe {
+                    ty,
+                    ..Probe::default()
+                });
                 return;
             }
             if self.is_open(ty.target()) {
@@ -2165,9 +2398,10 @@ impl Walker {
             }
             StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
-            } => self.for_loop(binding, iter, body),
+            } => self.for_loop(binding, value.as_ref(), iter, body),
             StmtKind::Expr { expr, has_semi } => {
                 let is_value = is_value && !has_semi;
                 let ty = self.expr_in(expr, is_value);
@@ -2181,16 +2415,48 @@ impl Walker {
         Ty::Void
     }
 
-    fn for_loop(&mut self, binding: &Ident, iter: &Expr, body: &Block) {
-        let ty = self.expr(iter);
-        let item = match &ty {
-            Ty::Range(inner) => (**inner).clone(),
-            Ty::List(item) | Ty::Array(item, _) => (**item).clone().borrowed(false),
-            Ty::Ref { mutable, inner } => match &**inner {
-                Ty::List(item) | Ty::Array(item, _) => (**item).clone().borrowed(*mutable),
-                _ => Ty::Unknown,
-            },
+    /// What a loop over a type with a `next` gives. The loop calls that function, but there is no name
+    /// in the program for it.
+    fn own_item(&mut self, ty: &Ty, iter: &Expr) -> Ty {
+        if *ty == Ty::Unknown || self.is_type_param(ty) {
+            // This may call any `next`, so none of them is unused.
+            let all = self.symbols.iter_mut().filter(|s| s.is_next());
+            all.for_each(|s| s.reads += 1);
+            self.loops.push((None, iter.span));
+        }
+        let Some(id) = self.method_of(ty, "next") else {
+            return Ty::Unknown;
+        };
+        // The compiler already says so if this `next` doesn't fit. Nobody needs to hear that it isn't
+        // called too.
+        self.symbols[id].reads += 1;
+        if !self.symbols[id].is_next() {
+            return Ty::Unknown;
+        }
+        self.loops.push((Some(id), iter.span));
+        match &self.symbols[id].ty {
+            Ty::Opt(item) => item.fill(&self.types_in(ty)),
             _ => Ty::Unknown,
+        }
+    }
+
+    fn for_loop(&mut self, binding: &Ident, value: Option<&Ident>, iter: &Expr, body: &Block) {
+        let ty = self.expr(iter);
+        let (mutable, inside) = match &ty {
+            Ty::Ref { mutable, inner } => (*mutable, &**inner),
+            other => (false, other),
+        };
+        let (item, value_ty) = match inside {
+            Ty::Range(item) => ((**item).clone(), Ty::Unknown),
+            Ty::List(item) | Ty::Array(item, _) => {
+                ((**item).clone().borrowed(mutable), Ty::Unknown)
+            }
+            Ty::Map(key, value) => (
+                (**key).clone().borrowed(false),
+                (**value).clone().borrowed(mutable),
+            ),
+            Ty::Named(name) if name == "str" => (Ty::named("char"), Ty::Unknown),
+            _ => (self.own_item(inside, iter), Ty::Unknown),
         };
         // While the loop reads a list, the list has to stay the same.
         let source = match &iter.kind {
@@ -2200,8 +2466,10 @@ impl Walker {
             } => expr,
             _ => iter,
         };
+        let is_built_in =
+            !matches!(inside, Ty::Named(name) | Ty::Generic(name, _) if name != "str");
         let looped = match &source.kind {
-            ExprKind::Ident(name) => self
+            ExprKind::Ident(name) if is_built_in => self
                 .lookup(name)
                 .filter(|&id| self.symbols[id].kind.is_local()),
             _ => None,
@@ -2213,6 +2481,11 @@ impl Walker {
         self.block_ends.push(body.span.end);
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
+        self.needed.insert(id);
+        if let Some(value) = value {
+            let id = self.declare_local(value, Kind::Binding, value.span, value_ty);
+            self.symbols[id].visible = body.span;
+        }
         self.block(body, false);
         self.block_ends.pop();
         self.scopes.pop();
@@ -2976,6 +3249,30 @@ impl Walker {
         symbol.ty.fill(&types)
     }
 
+    /// Remembers what is known about this value, which has the type `ty`.
+    fn probe_value(&mut self, value: &Expr, ty: Ty) {
+        let mut probe = Probe::default();
+        probe.pass(&ty);
+        let mut place = value;
+        while let ExprKind::Field { object, .. }
+        | ExprKind::Index { object, .. }
+        | ExprKind::Unary {
+            op: UnaryOp::Deref,
+            expr: object,
+        } = &place.kind
+        {
+            let on = self.expr(object);
+            if matches!(on, Ty::TypeName(..) | Ty::Module(_)) {
+                // `Side.Left` makes a new value.
+                break;
+            }
+            probe.has_to_stay = true;
+            probe.pass(&on);
+            place = object;
+        }
+        self.probe = Some(Probe { ty, ..probe });
+    }
+
     fn field(&mut self, object: &Expr, field: &Ident) -> Ty {
         self.field_with(object, field, None)
     }
@@ -2989,7 +3286,7 @@ impl Walker {
     /// The field of `object`, which has this type.
     fn field_of(&mut self, ty: Ty, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         if field.name == PROBE {
-            self.probe = Some(ty);
+            self.probe_value(object, ty);
             return Ty::Unknown;
         }
         if let Ty::Module(name) = &ty {
@@ -3252,7 +3549,8 @@ impl Walker {
                 };
                 if field.name == PROBE {
                     // With the types in brackets after the name.
-                    self.probe = Some(self.expr(object));
+                    let ty = self.expr(object);
+                    self.probe_value(object, ty);
                     return Ty::Unknown;
                 }
                 // `User.create(...)`, or `Shape.Circle(...)`.
@@ -3550,7 +3848,7 @@ impl Walker {
     ) -> Ty {
         let actual = self.args(args);
         if method.name == PROBE {
-            self.probe = Some(ty);
+            self.probe_value(object, ty);
             return Ty::Unknown;
         }
         self.check_handled(object, &ty);
@@ -3926,6 +4224,7 @@ impl Walker {
             };
             let id = self.declare_local(binding, Kind::Binding, binding.span, field);
             self.symbols[id].visible = body;
+            self.needed.insert(id);
         }
     }
 
@@ -3943,7 +4242,8 @@ impl Walker {
             if matches!(s.kind, Kind::Fn | Kind::Method) {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
                 // Other modules can call a `pub` function.
-                if is_used && s.reads == 0 && !is_main && !s.is_pub && !s.is_auto {
+                let is_for_compiler = s.is_auto || s.is_equals();
+                if is_used && s.reads == 0 && !is_main && !s.is_pub && !is_for_compiler {
                     self.warn(
                         "unused-function",
                         format!("`{}` is never called", s.name),
@@ -3976,8 +4276,12 @@ impl Walker {
                 };
                 self.warn(rule, message, s.span);
                 self.mark_unused();
+                let remove = match self.needed.contains(&id) {
+                    true => "",
+                    false => "remove it, or ",
+                };
                 self.help(format!(
-                    "remove it, or call it `_{}` if that's on purpose",
+                    "{remove}call it `_{}` if that's on purpose",
                     s.name
                 ));
                 let edits = std::iter::once(s.span)
@@ -4575,6 +4879,8 @@ pub(crate) mod tests {
     use crate::checker::tests::programs;
     use crate::token::TokenKind;
     use crate::{checker, ir, lexer, parser};
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     /// Every variable in a program, with its type here and its type in the compiler. The compiler
     /// writes out each version of a generic function, so those are compared one by one.
@@ -4594,6 +4900,15 @@ pub(crate) mod tests {
         let module = ir::lower(&program, &registry);
         let analysis = Analysis::new(&program);
         let functions: Vec<&FnDecl> = program.items.iter().flat_map(Item::functions).collect();
+        // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
+        // at those.
+        let map_loops: Vec<Vec<Span>> = loops_in(src).into_iter().map(|l| l.0).collect();
+        let is_nameless = |s: &Symbol| {
+            let in_map = map_loops
+                .iter()
+                .any(|l| l.len() == 2 && l.contains(&s.span));
+            in_map && matches!(s.ty, Ty::Ref { .. }) && s.ty != Ty::view()
+        };
         let mut out = Vec::new();
         for lowered in &module.functions {
             let (name, args) = split_name(&lowered.name);
@@ -4610,7 +4925,7 @@ pub(crate) mod tests {
             let mut seen: HashMap<&str, usize> = HashMap::new();
             for s in &analysis.symbols {
                 let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
-                if !inside || !s.kind.is_local() || s.name.starts_with('_') {
+                if !inside || !s.kind.is_local() || s.name.starts_with('_') || is_nameless(s) {
                     continue;
                 }
                 let nth = seen.entry(&s.name).or_default();
@@ -4713,6 +5028,187 @@ pub(crate) mod tests {
         ours == real || (real.contains("fn(") && read(ours) == read(real))
     }
 
+    fn parsed(src: &str) -> Program {
+        let tokens = lexer::lex(src).expect("lexes");
+        parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}\n{src}"))
+    }
+
+    /// The names of each `for` loop, and where its body starts.
+    fn loops_in(src: &str) -> Vec<(Vec<Span>, usize)> {
+        let tokens = lexer::lex(src).expect("lexes");
+        let analysis = Analysis::new(&parser::parse(&tokens).expect("parses"));
+        let starts = (0..tokens.len()).filter(|&i| tokens[i].kind == TokenKind::For);
+        let names = starts.map(|i| match tokens[i + 2].kind {
+            TokenKind::Comma => vec![tokens[i + 1].span, tokens[i + 3].span],
+            _ => vec![tokens[i + 1].span],
+        });
+        let body = |names: Vec<Span>| {
+            let mut symbols = analysis.symbols.iter();
+            let first = symbols.find(|s| s.span == names[0]).expect("a variable");
+            (names, first.visible.start + 1)
+        };
+        names.map(body).collect()
+    }
+
+    /// Asks the compiler for the type of every variable of a loop, by using it where nothing fits.
+    #[test]
+    fn loop_variables_match_the_compiler() {
+        const MORE: &str = "struct Id { n: int }\nenum Kind { A, B }\nstruct Each[T] {\n    all: &[T]\n    i: usize\n    fn next(&mut self) -> &T? from self.all { return none }\n}\nstruct Own[T] {\n    all: [T]\n    fn next(&mut self) -> T? { return self.all.pop() }\n}\nstruct Pairs[K, V] {\n    all: [K: V]\n    fn next(&mut self) -> Own[V]? { return none }\n}\nfn all[T](xs: &[T], own: Own[T], each: &mut Each[T]) {\n    for x in xs {}\n    for x in own {}\n    for x in each {}\n}\nfn main() {\n    let mut ids: [int: Id] = [:]\n    let mut kinds: [&str: [str]] = [:]\n    let mut nested: [str: [int: bool]] = [:]\n    for k, v in &ids {}\n    for k, v in &mut ids {}\n    for k in &ids {}\n    for k, v in &kinds {}\n    for k, v in &mut kinds { for x in v {} }\n    for k, v in &mut nested { for a, b in v {} for c in k {} }\n    for k, v in &nested { for a, b in v {} }\n    for c in \"abc\" {}\n    let s = str(\"abc\")\n    for c in &s {}\n    for c in s.trim() {}\n    for x in Own(all: [1]) {}\n    for x in Own[str](all: []) { for c in &x {} }\n    let p = Pairs[str, int](all: [:])\n    for own in p { for x in own {} }\n    let xs = [Id(n: 1)]\n    let mut each = Each(all: &xs, i: 0)\n    for x in &mut each {}\n    for x in each {}\n    for k, v in ids {}\n    all(&[1], Own(all: [1]), &mut Each(all: &[1], i: 0))\n}\n";
+        let files = [
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
+        ];
+        let all = files.into_iter().flat_map(programs);
+        let mut all: Vec<(String, String)> = all.map(|p| (p.0.to_string(), p.1)).collect();
+        all.push(("more".to_string(), MORE.to_string()));
+        all.extend(library());
+        let (mut checked, mut open, mut uncalled) = (0, 0, 0);
+        for (name, src) in &all {
+            let analysis = Analysis::new(&parsed(src));
+            // One wrong line for every variable, so the compiler says all their types at once.
+            let mut lines: Vec<(usize, &Symbol)> = Vec::new();
+            for (names, body) in loops_in(src) {
+                for span in names {
+                    let mut symbols = analysis.symbols.iter();
+                    let s = symbols.find(|s| s.span == span).expect("a variable");
+                    if s.name != "_" && s.ty == Ty::Unknown {
+                        open += 1;
+                    } else if s.name != "_" {
+                        lines.push((body, s));
+                    }
+                }
+            }
+            lines.sort_by_key(|(body, _)| *body);
+            let (mut wrong, mut copied, mut places) = (String::new(), 0, Vec::new());
+            for (body, s) in lines {
+                wrong.push_str(&src[copied..body]);
+                copied = body;
+                let start = wrong.len();
+                wrong.push_str(&format!(" let _q: fn(fn()) = {}\n", s.name));
+                places.push((start..wrong.len(), s));
+            }
+            wrong.push_str(&src[copied..]);
+            let found = checker::check_with_recovery(&parsed(&wrong)).1;
+            let params = analysis.symbols.iter();
+            let params = params.filter(|s| s.kind == Kind::TypeParam);
+            let params: Vec<String> = params.map(|p| p.name.clone()).collect();
+            for (place, s) in places {
+                let mut here = found.iter().filter(|d| place.contains(&d.span.start));
+                let real = here.find_map(|d| {
+                    let real = d.message.split("expected `fn(fn())`, found `").nth(1)?;
+                    real.strip_suffix('`')
+                });
+                let Some(real) = real else {
+                    // A generic function that nothing calls is only checked for what is always wrong.
+                    let text = s.ty.to_string();
+                    let mut words = text.split(|c: char| !c.is_alphanumeric());
+                    let is_generic = words.any(|w| params.iter().any(|p| p == w));
+                    assert!(is_generic, "no type for {} in {name}: {found:?}", s.name);
+                    uncalled += 1;
+                    continue;
+                };
+                // In generic code, the compiler says what `T` is in one version of it.
+                let mut types = Types::new();
+                s.ty.fit(&read(real), &params, &mut types);
+                let ours = in_compiler(&s.ty.fill(&types));
+                assert!(
+                    is_same(&ours, real),
+                    "{} in {name}: {ours} and {real}",
+                    s.name
+                );
+                checked += 1;
+            }
+        }
+        // Loops over a `T` or one of its fields. That can be anything.
+        assert!(checked > 200 && open == 2, "{checked} and {open}");
+        assert!(uncalled < checked / 2, "{uncalled} and {checked}");
+    }
+
+    /// The compiler and `block_exits` have to agree on which blocks never get to their end.
+    #[test]
+    fn endless_loops_match_the_compiler() {
+        /// Up to three statements, with others inside.
+        fn block(next: &mut dyn FnMut(usize) -> usize, depth: usize, in_loop: bool) -> String {
+            let mut out = String::from("{\n");
+            for _ in 0..next(3) + usize::from(depth == 3) {
+                let simple = [
+                    "print(1)",
+                    "return 1",
+                    "let _a = 1",
+                    "if c { return 1 }",
+                    "break",
+                    "continue",
+                ];
+                let kind = next(if depth == 0 { 6 } else { 14 });
+                let text = match kind {
+                    4 | 5 if !in_loop => "print(2)".to_string(),
+                    0..6 => simple[kind].to_string(),
+                    6..9 => format!("while true {}", block(next, depth - 1, true)),
+                    9 => format!("while c {}", block(next, depth - 1, true)),
+                    10 => format!("for _ in 0..3 {}", block(next, depth - 1, true)),
+                    11 => {
+                        let (a, b) = (
+                            block(next, depth - 1, in_loop),
+                            block(next, depth - 1, in_loop),
+                        );
+                        format!("if c {a} else {b}")
+                    }
+                    12 => format!("for _, _ in m {}", block(next, depth - 1, true)),
+                    _ => {
+                        let (a, b) = (
+                            block(next, depth - 1, in_loop),
+                            block(next, depth - 1, in_loop),
+                        );
+                        format!("when o {{ A {a}\n B {b}\n }}")
+                    }
+                };
+                out.push_str(&text);
+                out.push('\n');
+            }
+            out + "}"
+        }
+        let mut seed = 7_u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let (mut ends, mut never, mut wrong) = (0, 0, Vec::new());
+        for _ in 0..4000 {
+            let body = block(&mut next, 3, false);
+            let src = format!(
+                "enum O {{ A, B }}\nfn f(c: bool, o: O, m: &[int: int]) -> int {body}\nfn main() {{}}\n"
+            );
+            let program = parsed(&src);
+            let found = checker::check_with_recovery(&program).1;
+            let is_missing = |d: &&crate::span::Diagnostic| d.message.contains("on all paths");
+            let real = !found.iter().any(|d| is_missing(&d));
+            let functions = program.items.iter().flat_map(Item::functions);
+            let f = functions
+                .into_iter()
+                .find(|f| f.name.name == "f")
+                .expect("f");
+            *(if real { &mut never } else { &mut ends }) += 1;
+            if block_exits(&f.body) != real {
+                wrong.push(format!("{real}:\n{body}"));
+            }
+        }
+        wrong.sort_by_key(String::len);
+        assert!(
+            wrong.is_empty(),
+            "{} wrong, such as {}",
+            wrong.len(),
+            wrong[0]
+        );
+        assert!(ends > 500 && never > 500, "{ends} and {never}");
+    }
+
     /// The types that hover and call help show for a call are the ones the compiler picked.
     #[test]
     fn calls_match_the_compiler() {
@@ -4722,6 +5218,9 @@ pub(crate) mod tests {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4731,6 +5230,8 @@ pub(crate) mod tests {
         all.push(("generics", GENERICS.to_string()));
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
+        let library = library();
+        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -4748,7 +5249,7 @@ pub(crate) mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(open, 24);
-        assert!(checked > 200, "{checked}");
+        assert!(checked > 700, "{checked}");
     }
 
     /// Splits `Stack[i64].map[&str]` into `Stack.map` and the types in its brackets.
@@ -4766,7 +5267,51 @@ pub(crate) mod tests {
             }
             depth -= usize::from(matches!(c, ']' | ')'));
         }
-        (name, args.iter().map(|a| Ty::named(a.trim())).collect())
+        let read = |arg: &String| match arg.trim().strip_suffix('?') {
+            Some(inner) if !inner.starts_with("fn(") => Ty::opt(Ty::named(inner)),
+            _ => Ty::named(arg.trim()),
+        };
+        (name, args.iter().map(read).collect())
+    }
+
+    /// Every program in `stdlib`, each in one text with the library itself.
+    pub fn library() -> Vec<(String, String)> {
+        let paths = |folder: &Path| -> Vec<PathBuf> {
+            let entries = fs::read_dir(folder).expect("a folder");
+            let mut paths: Vec<PathBuf> = entries.map(|e| e.expect("an entry").path()).collect();
+            paths.sort();
+            paths
+        };
+        // Everything is in one text, so `path.join` is just `join` there.
+        let read = |path: &PathBuf| {
+            let src = fs::read_to_string(path).expect("a text");
+            let tokens = lexer::lex(&src).expect("lexes");
+            let imports = parser::parse(&tokens).expect("parses").imports;
+            let mut text = src.clone();
+            for import in imports.iter().rev() {
+                text.replace_range(import.span.start..import.span.end, "");
+            }
+            for import in &imports {
+                if let ImportKind::Module { alias } = &import.kind {
+                    assert!(alias.is_none(), "{path:?} has a module with another name");
+                    let module = import.path.name.rsplit('/').next().unwrap_or_default();
+                    text = text.replace(&format!("{module}."), "");
+                }
+            }
+            text
+        };
+        let is_program = |path: &PathBuf| path.extension().is_some_and(|e| e == "kr");
+        let top = paths(&Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib"));
+        let folders = top.iter().filter(|path| path.is_dir());
+        let files = folders.flat_map(|folder| paths(folder));
+        let shared: String = files.filter(is_program).map(|path| read(&path)).collect();
+        let programs = top.iter().filter(|path| is_program(path));
+        programs
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                (name.to_string(), format!("{shared}{}", read(path)))
+            })
+            .collect()
     }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
@@ -4779,6 +5324,9 @@ pub(crate) mod tests {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4794,6 +5342,9 @@ pub(crate) mod tests {
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
         all.push(("copies", COPIES.to_string()));
+        let library = library();
+        assert!(library.len() > 5);
+        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let mut checked = 0;
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -4803,7 +5354,7 @@ pub(crate) mod tests {
                 checked += 1;
             }
         }
-        assert!(checked > 300, "{checked}");
+        assert!(checked > 1500, "{checked}");
         // `T` is several types here, and each one is compared.
         let vars = compare(GENERICS).expect("compiles");
         let real = |name: &str| -> Vec<&str> {
@@ -5142,6 +5693,9 @@ fn main() {
         const MORE: &str = "struct L {\n    id: int\n\n    auto fn close(self) {}\n}\nstruct Holds[T] { val: T }\nstruct Tree { kids: [Tree], lock: L }\nstruct Plain { kids: [Plain], n: int }\nstruct Sees { lock: &L, make: fn(int) -> L }\nenum Slot {\n    Empty\n    Full(lock: L)\n}\nfn make(id: int) -> L { return L(id: id) }\nfn main() {\n    let a = make(1)\n    let b = &a\n    let c = Sees(lock: b, make: make)\n    let d: [L; 0] = []\n    let e: [L; 1] = [make(1)]\n    let f: [int: Slot] = [:]\n    let g: [Holds[Slot]?] = []\n    let h: Holds[&L] = Holds(val: b)\n    let i = Tree(kids: [], lock: make(2))\n    let j = Plain(kids: [], n: 1)\n    let k: Holds[Holds[[int]]] = Holds(val: Holds(val: [1]))\n    let l: L? = none\n    let m = make\n    let n: [str: int] = [:]\n}\n";
         let files = [
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];

@@ -1396,3 +1396,31 @@ fn main() {
 //> 1
 //> 4
 //> closing 1
+
+=== take_through_a_pointer_closes
+struct Storer {
+    out: &mut [&str]
+    name: &str
+
+    auto fn close(self) {
+        print("closing", self.name)
+        self.out.push(self.name)
+    }
+}
+
+fn drop_it(p: &mut (Storer?)) { p.take() }
+
+fn main() {
+    let text = str("text")
+    let mut out: [&str] = []
+    {
+        let mut o: Storer? = Storer(out: &mut out, name: &text)
+        drop_it(&mut o)
+        print(o.is_none())
+        drop_it(&mut o)
+    }
+    print(out[0], out.len())
+}
+//> closing text
+//> true
+//> text 1

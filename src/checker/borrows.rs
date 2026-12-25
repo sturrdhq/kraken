@@ -238,6 +238,66 @@ impl<'a> FnChecker<'a> {
                 return;
             }
         }
+        self.check_not_taken(Gives::Stored(target), borrows, span);
+    }
+
+    /// Rejects giving the caller a pointer to a parameter's own data, if the signature says that all of
+    /// this was taken out of it. The caller doesn't keep that data locked.
+    fn check_not_taken(&mut self, what: Gives, borrows: &[BorrowEntry], span: Span) {
+        let Some(sig) = self.sig.clone() else {
+            return;
+        };
+        let holders = match what {
+            Gives::Stored(param) => self.registry.mut_ref_inner_types(&sig.params[param].1),
+            _ => sig.type_of(what).cloned().into_iter().collect(),
+        };
+        let sources = sig.sources_of(what);
+        let points_into = |b: &&BorrowEntry| {
+            let Some(param) = self.stand_in_param(b.target) else {
+                return false;
+            };
+            let mut covering = sources.iter().filter(|s| s.covers(param, &b.fields)).peekable();
+            hops(&b.fields) == 0
+                && b.points_at_target()
+                && covering.peek().is_some()
+                && covering.all(|s| self.registry.is_taken_out(&sig, what, s))
+                && holders.iter().any(|holder| self.could_hold(holder, b))
+        };
+        let Some(b) = borrows.iter().find(points_into) else {
+            return;
+        };
+        let param = b.target - self.stand_ins.start;
+        let owner = sig.source_name(param, &[]);
+        let part = sig.source_name(param, &b.fields);
+        let (gives, start) = match what {
+            Gives::Result => ("returns", format!("-> {}", sig.return_type)),
+            Gives::Error => ("fails with", format!("fails {}", holders[0])),
+            Gives::Stored(to) if sig.has_self && to == 0 => ("stores", "&mut self".to_string()),
+            Gives::Stored(to) => ("stores", format!("{}: {}", sig.params[to].0, sig.params[to].1)),
+        };
+        let field = FromSource {
+            param,
+            fields: b.fields.clone(),
+        };
+        let fix = if b.fields.is_empty() || !self.registry.can_name(&sig, what, &field) {
+            format!("copy that data instead, or take `{owner}` as a `&`")
+        } else {
+            let lends = |s: &&FromSource| {
+                let types = self.registry.types_at(&sig.params[s.param].1, &s.fields);
+                types.iter().any(|t| holders.iter().any(|holder| self.registry.output_can_borrow_from(holder, t)))
+            };
+            let listed = sources.iter().filter(lends).map(|s| sig.source_name(s.param, &s.fields));
+            let mut listed: Vec<String> = listed.filter(|s| *s != owner).collect();
+            listed.push(part.clone());
+            format!("write `{start} from {}`", listed.join(", "))
+        };
+        self.error(
+            format!(
+                "`{}` {gives} a value that points into `{part}`, but callers take it to be moved out of `{owner}`: {fix}",
+                self.fn_name
+            ),
+            span,
+        );
     }
 
     /// Rejects returning (or failing with) a borrow from a parameter the signature doesn't allow.
@@ -270,6 +330,8 @@ impl<'a> FnChecker<'a> {
             sig.source_name(i, if listed { &b.fields } else { &[] })
         };
         let Some(bad) = used.iter().find(missing).map(label) else {
+            let what = if is_error { Gives::Error } else { Gives::Result };
+            self.check_not_taken(what, borrows, span);
             return;
         };
         let mut sources: Vec<String> = Vec::new();
@@ -862,9 +924,13 @@ fn next_use(stmts: &[Stmt], name: &str, skip: &[Span]) -> NextUse {
             StmtKind::While { cond, body } => reads(cond) || (name != JUMP && block_reads(body)),
             StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
-            } => reads(iter) || (name != JUMP && binding.name != name && block_reads(body)),
+            } => {
+                let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
+                reads(iter) || (name != JUMP && !hidden && block_reads(body))
+            }
         };
         if read {
             return NextUse::Read;
