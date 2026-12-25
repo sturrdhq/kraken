@@ -7944,6 +7944,11 @@ mod tests {
     }
 
     #[test]
+    fn parts_that_run_sometimes_or_later_run() {
+        run_programs(include_str!("../tests/programs/order_run.txt"), 11);
+    }
+
+    #[test]
     fn list_changes_run() {
         run_programs(include_str!("../tests/programs/lists_run.txt"), 17);
     }

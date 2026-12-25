@@ -555,7 +555,9 @@ impl<'a> FnChecker<'a> {
         };
         let arg_spans: Vec<Span> = (0..sig.params.len()).map(arg_span).collect();
 
+        let mut object_root = None;
         if let Some((object, recv)) = receiver {
+            object_root = recv.place.as_ref().and_then(|place| place.root);
             arg_infos.push(self.check_receiver(sig, object, recv));
         }
 
@@ -657,6 +659,7 @@ impl<'a> FnChecker<'a> {
         // A method that takes its object holds it like any other argument.
         if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
+            self.check_no_new_pointer(object_root, &arg_infos[0].borrowed_vars, false, all_args(args));
         }
 
         let ret_ty = match &sig.error_type {
@@ -848,6 +851,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn unlock_to(&mut self, count: usize) {
         self.scoped_locks.truncate(count);
         self.waiting.retain(|(before, _)| *before < count);
+        self.pinned.retain(|(before, _)| *before < count);
     }
 
     /// The object was only locked for reading while the arguments were worked out. Once the method
@@ -2271,6 +2275,7 @@ impl<'a> FnChecker<'a> {
                     self.pop_locks(lock_count);
 
                     if let Some(p) = &deref_place {
+                        self.check_still_free(p, false, args[0].span);
                         self.record_place_write(p, &item, args[0].span, "push");
                     }
                     ExprInfo::void()
@@ -2303,6 +2308,9 @@ impl<'a> FnChecker<'a> {
                         self.check_position(a, "list");
                     }
                     self.pop_locks(lock_count);
+                    if let Some(p) = &deref_place {
+                        self.check_still_free(p, false, all_args(args));
+                    }
                     ExprInfo::void()
                 }
                 "get" => {
@@ -2384,6 +2392,9 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     self.pop_locks(lock_count);
+                    if let Some(p) = &deref_place {
+                        self.check_still_free(p, false, all_args(args));
+                    }
                     ExprInfo::void()
                 }
                 "get" => {
@@ -2495,6 +2506,9 @@ impl<'a> FnChecker<'a> {
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
+                    if let Some(p) = &deref_place {
+                        self.check_still_free(p, false, args[0].span);
+                    }
                     self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
@@ -2593,4 +2607,9 @@ impl<'a> FnChecker<'a> {
         self.pop_locks(lock_count);
         ExprInfo::primitive(Type::Bool)
     }
+}
+
+/// Where the arguments of a call are written.
+pub(super) fn all_args(args: &[CallArg]) -> Span {
+    args.iter().map(|a| a.span).reduce(Span::merge).unwrap_or_default()
 }

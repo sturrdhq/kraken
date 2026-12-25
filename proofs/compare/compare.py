@@ -251,6 +251,9 @@ class Gen:
         if pp and g.leaving < 2: o += ['pop'] * 2
         if mv: o += ['move'] * 2
         if tk: o += ['take'] * 3
+        sw = g.places(t, True) if d < 2 else []; cut = g.places(own(t[1]), True) if t[0] == 'q' else []
+        if sw: o += ['swap']
+        if cut: o += ['cut'] * 2
         gone = g.held_in(t[1], True) if g.dics and t[0] == 'q' else []
         if gone: o += ['remove'] * 3
         if t[0] in 'ok': o += ['new'] * 2
@@ -261,6 +264,8 @@ class Gen:
         k = r.choice(o or ['none' if t[0] == 'q' else 'pair'])
         if k == 'text': return g.let(t, ('text', r.choice(['a', 'a', 'a', 'b', ''])), keep)
         if k == 'take': return g.let(t, ('take', *r.choice(tk)), keep)
+        if k == 'swap': pl, f = r.choice(sw); a, x = g.val(t, d + 1); b, n = g.let(t, ('swap', pl, f, x), keep); return a + b, n
+        if k == 'cut': pl, f = r.choice(cut); s = g.fill(t[1], pl, f, d); a, i = g.let(I, ('int', r.choice([0, 0, 0, 1, -1]))); b, n = g.let(t, ('cut', pl, f, i), keep); return s + a + b, n
         if k == 'remove':
             dt, pl, f = r.choice(gone); s = g.fill_dic(dt, pl, f); a, x, kt = g.key(dt[1]); b, n = g.let(t, ('remove', dt, pl, f, x, kt), keep); return s + a + b, n
         if k == 'none': return g.let(t, ('none',), keep)
@@ -417,6 +422,46 @@ class Gen:
             g.scopes.append([(y, u)]); c, x = g.let(t[2], ('copy', ('d', y), ()), True); c += g.clash([(x, t[2])], None); g.scopes.pop()
         else: c = g.branch([(y, u)], r.randint(0, 3), d - 1, ((pl, f), t, 1))
         return s + [('unwrap', 'own', o, opt(u), y, u, c, b)]
+    def lists(g, d):
+        """Loop over a list, or change it with one of its methods."""
+        r = g.r; s = []; kinds = sorted({t for t in g.plain + g.muts_ * g.muts if t[0] == 'o' and g.may(t)}, key=repr); q = [(t, *x) for t in kinds for x in g.places(t, True)]
+        if q and r.random() < .8: t, pl, f = r.choice(q)
+        else: t = r.choice(kinds); s, x = g.val(t, 0, True); pl, f = ('v', x), ()
+        for _ in range(r.randint(0, 2)): s += g.fill(t[1], pl, f, 1)
+        k = r.choice(['for'] * 6 + ['insert', 'append', 'truncate', 'clear'] * 2 + ['reverse', 'cut', 'cut', 'swap'])
+        if k == 'for': return s + g.each(t, pl, f, d)
+        a, i = g.let(I, ('int', r.choice([0, 1, 1, 2, -1] if k == 'truncate' else [0] * 6 + [1] * 2 + [-1] * (k == 'cut')))); s += a
+        x = None
+        if k in ('insert', 'append'): a, x = g.val(t[1] if k == 'insert' else t, 1); s += a
+        if k == 'swap':
+            a, x = g.val(t[1], 1); b, p = g.let(mut(t[1]), ('item', 1, t[1], pl, f, i)); c, n = g.let(t[1], ('swap', ('d', p), (), x), True); s += a + b + c; u = t[1]
+        elif k == 'cut': a, n = g.let(opt(t[1]), ('cut', pl, f, i), True); s += a; u = opt(t[1])
+        else:
+            s.append(('change', k, pl, f, *{'insert': (i, x), 'append': (x,), 'truncate': (i,)}.get(k, ())))
+            if flat(t[1]) or r.random() < .2: return s
+            if k == 'clear': return s + g.clash([], None)
+            a, n = g.pop(t[1], pl, f, True); s += a; u = t[1]   # is it still known what is in the list?
+        return s + (g.clash([(n, u)], ((pl, f), t, 1)) if r.random() < .6 else [])
+    def each(g, t, pl, f, d):
+        """A loop over a list. It often keeps its items, and uses them after the loop."""
+        r = g.r; u = t[1]; m = int(r.random() < .75); w = mut(u) if m else u if copies(u) else ref(u); s = []; y = g.new_name(); how = r.choice(['push'] * 3 + ['last', 'no', 'no']) if w != I else 'no'
+        if how == 'push': s, k = g.let(own(w), ('new', w), True)
+        if how == 'last': s, k = g.let(opt(w), ('none',), True)
+        def keep():
+            if how == 'push': return [('push', ('v', k), (), y)]
+            a, o = g.let(opt(w), ('some', y)); return a + [('assign', k, o)]
+        inside = lambda names, n: g.branch(names, r.randint(*n), d - 1, ((pl, f), t, 1)); g.loops += 1; g.lent.append((pl, f)); c = r.random()
+        if how == 'no': b = inside([(y, w)], (1, 3))
+        elif c < .5: b = keep() + inside([], (0, 2))
+        elif c < .8: b = inside([(y, w)], (0, 2)) + keep()
+        else: a, i = g.let(I, ('int', r.choice([0, 1]))); b = a + [('if', i, keep(), inside([(y, w)], (0, 1)))]
+        g.loops -= 1; s.append(('for', m, y, w, pl, f, b)); g.lent.append((pl, f))
+        if how == 'no': return s
+        if r.random() < .3 and (pl, f) in g.places(t, True): s += g.change(t, pl, f)
+        if how == 'push':
+            if r.random() < .3: s.append(('change', 'reverse', ('v', k), ()))
+            a, n = g.pop(w, ('v', k), (), True); return s + a + g.clash([(n, w)], ((pl, f), t, 1))
+        z = g.new_name(); b = g.leave(); return s + [('unwrap', 'own', k, opt(w), z, w, g.branch([(z, w)], r.randint(0, 2), d - 1, ((pl, f), t, 1)), b)]
     def use(g):
         q = [x for t in g.plain if t[0] in 'oks' for x in g.places(t)]
         if not q: return []
@@ -572,6 +617,7 @@ class Gen:
         if d and g.rich and g.muts and r.random() < .06: return g.taken(d)
         if d and g.rich and r.random() < .22: return g.open(d)
         if d and g.dics and r.random() < .22: return g.dic(d)
+        if d and r.random() < .18: return g.lists(d)
         k = r.random()
         if d and k < .22:
             h = r.choice(['block', 'if', 'if', 'while', 'while'])
@@ -893,7 +939,7 @@ def unkept(prog, rnd):
         o = []
         for n in b:
             n = tuple(go(x) if isinstance(x, list) and n[0] != 'call' else x for x in n)
-            t = n[2] if n[0] == 'let' and n[3][0] == 'pair' else n[2].ret if n[0] in ('call', 'fcall') and n[1] else None
+            t = n[2] if n[0] == 'let' and n[3][0] in ('pair', 'swap', 'cut') else n[2].ret if n[0] in ('call', 'fcall') and n[1] else None
             o.append(('bare', [n]) if t and closing(t) and count[n[1]] == 1 and rnd.random() < .5 else n)
         return o
     for f in prog.fns: f.body = go(f.body)
@@ -1059,6 +1105,8 @@ class Kr:
         if k == 'some': return r[1]
         if k == 'make': v = ENUMS[t[1]][r[1]][0]; return f'{t[1]}.{v}' + (f"({', '.join(r[2])})" if r[2] else '')
         if k == 'take': return kr_place(r[1], r[2]) + '.take()'
+        if k == 'swap': return f'replace(&mut {kr_place(r[1], r[2])}, {r[3]})'
+        if k == 'cut': return f'{kr_place(r[1], r[2], True)}.remove({r[3]})'
         if k == 'pair': return f'{t[1]}(a: {r[1]}, b: {r[2]})'
         if k == 'try': return 'try ' + s.called((0, 0, *r[1:]))
     def called(s, n):
@@ -1095,6 +1143,8 @@ class Kr:
             elif k == 'store': s.out(d, f'{kr_place(n[1], n[2])} = {n[3]}', n)
             elif k == 'set': s.out(d, f'{kr_place(n[2], n[3], True)}[{n[4]}] = {n[5]}', n)
             elif k == 'push': s.out(d, f'{kr_place(n[1], n[2], True)}.push({n[3]})', n)
+            elif k == 'change': s.out(d, f"{kr_place(n[2], n[3], True)}.{n[1]}({', '.join(n[4:])})", n)
+            elif k == 'for': s.out(d, f"for {n[2]} in {'&mut ' if n[1] else '&'}{kr_place(n[4], n[5])} {{", n); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'block': s.out(d, '{'); s.block(n[1], d + 1); s.out(d, '}')
             elif k == 'if': s.out(d, f'if {n[1]} != 0 {{', n); s.block(n[2], d + 1); s.out(d, '} else {'); s.block(n[3], d + 1); s.out(d, '}')
             elif k == 'while': s.out(d, f'while {n[1]} != 0 {{', n); s.block(n[2], d + 1); s.out(d, '}')
@@ -1307,6 +1357,38 @@ def core(b, ids, env=(), at=(None, 1, 0)):
                 i = let(f'item 1 {entry(t)} {p} {ix(at)}'); o.append(f"store {ix(i)} {core_path(('*', 1))} {ix(y)}"); let(f'move {ix(x)}')
             o.append(f"if {ix(found)} {sub([], there)} {sub([], lambda: o.append(f'push {p} ' + ix(let(f'pair {ix(x)} {ix(y)}'))))}")
         o.append('block ' + sub([], go))
+    def repeat(c, step):
+        """Do this as often as `c` says. It counts down to 0."""
+        o.append(f'while {ix(c)} {sub([], lambda: (less(c), step()))}')
+    def less(c): x = let('int -1'); x = let(f'add {ix(c)} {ix(x)}'); o.append(f'assign {ix(c)} {ix(x)}')
+    def after(p, i):
+        """The number of items from item `i` on, and a number that isn't 0 if the list has no such place."""
+        c = let(f'len {p}'); k = let(f'copy {ix(i)} 0'); o.append(f"scope while {ix(c)} if {ix(k)} {sub([], lambda: (less(c), less(k)))} exit 0"); return c, k
+    def change(how, pl_, f, *xs):
+        """The methods that change a list, as in `Lists.lean`."""
+        p = pl(pl_, f); again = lambda i: o.append(f'push {p} ' + ix(let(f'pull {p} {ix(i)}')))
+        if how == 'insert': c, k = after(p, xs[0]); o.append(f'if {ix(k)} stop skip'); o.append(f'push {p} {ix(xs[1])}'); repeat(c, lambda: again(xs[0]))
+        if how == 'append': one = let('int 1'); x = f' {len(env)}'; o.append(f"scope while {ix(one)} scope first {ix(xs[0])} {sub([x], lambda: o.append(f'push {p} {ix(x)}'))} exit 1")
+        if how == 'truncate': c, _ = after(p, xs[0]); repeat(c, lambda: let(f'pull {p} {ix(xs[0])}'))
+        if how == 'clear' and pl_[0] == 'v' and not f: x = let('new ' + core_ty(now.types[pl_[1]][1], True)); o.append(f'assign {ix(pl_[1])} {ix(x)}')   # the variable has no pointers any more
+        elif how == 'clear': c = let(f'len {p}'); z = let('int 0'); repeat(c, lambda: let(f'pull {p} {ix(z)}'))
+        if how == 'reverse': c = let(f'len {p}'); repeat(c, lambda: again(c))
+    def cut(name, u, p, i):
+        """`p.remove(i)`"""
+        o.append('decl ' + core_ty(opt(u))); env.append(name)
+        def go():
+            c, _ = after(p, i); done = lambda x: o.append(f'assign {ix(name)} {ix(x)}')
+            o.append(f"if {ix(c)} {sub([], lambda: done(tag(held(let(f'pull {p} {ix(i)}'), u), 1, ['i', part(u)], f' {len(env)}some')))} {sub([], lambda: done(none(u)))}")
+        o.append('block ' + sub([], go))
+    def each(m, y, w, pl_, f, b2):
+        """A loop over a list: first a pointer to every item, and then each round takes the next one."""
+        now.types[y] = w; u = now.types[pl_[1]]
+        for x in (('*',) if pl_[0] == 'd' else ()) + tuple(f): u = u[1] if x == '*' else STRUCTS[u[1]][x]
+        ps = let(f'all {m} {core_ty(u[1], True)} {pl(pl_, f)}'); one = let('int 1'); x = y if m or not copies(u[1]) else f' {len(env)}'
+        def go():
+            if x != y: dup(f'{ix(x)} 1 *', u[1], y)
+            o.append(core(b2, ids, env, (fn, depth + 2, depth + 1)))
+        o.append(f'scope while {ix(one)} scope first {ix(ps)} {sub([x], go)} exit 1')
     for n in [y for x in b for y in pointed(x)]:
         if gone: break
         k = n[0]; gone = leaves(n); first = k == 'set' and n[2][1] in empty and n[2:4] == (('v', n[2][1]), ())
@@ -1323,6 +1405,10 @@ def core(b, ids, env=(), at=(None, 1, 0)):
             elif q == 'none': tag(let('int 0'), 0, ['i', part(t[1])], n[1])
             elif q == 'take' and r[1][0] == 'v' and not r[2]:   # the variable has no pointers any more
                 let(f'move {ix(r[1][1])}', n[1]); y = tag(let('int 0'), 0, ['i', part(t[1])], f' {len(env)}'); o.append(f'assign {ix(r[1][1])} {ix(y)}')
+            elif q == 'swap' and r[1][0] == 'v' and not r[2]:   # the variable only has the new pointers
+                let(f'move {ix(r[1][1])}', n[1]); o.append(f'assign {ix(r[1][1])} {ix(r[3])}')
+            elif q == 'swap': o.append(f'swap {pl(r[1], r[2])} {ix(r[3])}'); env.append(n[1])
+            elif q == 'cut': cut(n[1], t[1], pl(r[1], r[2]), r[3])
             elif q == 'new' and t[0] == 'k': let('new ' + entry(t), n[1])
             elif q == 'text':
                 let('new i', n[1])
@@ -1370,6 +1456,8 @@ def core(b, ids, env=(), at=(None, 1, 0)):
         elif k == 'assign': o.append(f'assign {ix(n[1])} {ix(n[2])}')
         elif k == 'set': set_key(n[1], pl(n[2], n[3]), n[4], n[5], first)
         elif k in ('store', 'push'): o.append(f'{k} {pl(n[1], n[2])} {ix(n[3])}')
+        elif k == 'change': o.append('block ' + sub([], lambda: change(*n[1:])))
+        elif k == 'for': o.append('block ' + sub([], lambda: each(*n[1:])))
         elif k == 'block': o.append('block ' + core(n[1], ids, env, at))
         elif k == 'if': o.append(f'if {ix(n[1])} {core(n[2], ids, env, at)} {core(n[3], ids, env, at)}')
         elif k == 'while': o.append(f'scope while {ix(n[1])} scope {core(n[2], ids, env, (fn, depth + 2, depth + 1))}')
@@ -1474,26 +1562,41 @@ def unwrap(b, g):
         o.append(tuple(unwrap(x, g) if isinstance(x, list) and n[0] != 'call' else x for x in n))
     return o
 
+def strings(x): return {x} if isinstance(x, str) else set().union(*map(strings, x)) if isinstance(x, (tuple, list)) else set()
+def users(bodies, n):
+    """A statement, and every statement that can't stay without it, because it uses the variable."""
+    all_ = [m for b in bodies for m in nodes(b)]; gone = [n]; names = set()
+    while True:
+        more = {m[1] for m in gone if m[0] in ('let', 'pop', 'call', 'fcall') and isinstance(m[1], str)} - names
+        if not more: return gone
+        names |= more; gone += [m for m in all_ if m not in gone and strings([x for x in m[1:] if m[0] == 'call' or not isinstance(x, list)]) & more]
 def shrink(kraken, lean, f, ast, want, end):
     """Remove statements while the two checkers still disagree in the same way, until the time `end`."""
-    def same(a):
+    def same(x):
+        a, k = x
+        if time.time() > end: return False
         try: l = prove(lean, [a])[0].split(' ')
-        except Unknown: return False
+        except (Unknown, KeyError): return False
         if l[:len(want)] != want: return False
-        open(f, 'w').write(Kr(a).text()[0])
-        return subprocess.run([kraken, 'check', f], capture_output=True, timeout=20).returncode == 0
-    size = lambda a: len(Kr(a).lines); again = True
-    while again and time.time() < end:
-        again = False
-        tries = [('fn', g) for g in [*ast.fns, *ast.close.values()]]
-        for b in ast.bodies()[::-1]:
-            for n in list(nodes(b))[::-1]:
-                if n[0] != 'say': tries += [('drop', n)] + [('open', n)] * (n[0] in ('block', 'if', 'while', 'when', 'unwrap'))
-        for k, (how, n) in enumerate(tries):
+        part = f'{f[:-3]}_part{k}.kr'; open(part, 'w').write(Kr(a).text()[0])
+        try: return subprocess.run([kraken, 'check', part], capture_output=True, timeout=20).returncode == 0
+        except subprocess.TimeoutExpired: return False
+        finally: os.remove(part)
+    def change(how, n):
+        if how == 'fn': return ast.map(lambda b: b, [g for g in [*ast.fns, *ast.close.values()] if g.name == n.name])
+        if how == 'open': return ast.map(lambda b: unwrap(b, n))
+        gone = [n] if how == 'drop' else [m for x in n for m in users(ast.bodies(), x)]; return ast.map(lambda b: drop(b, gone))
+    size = lambda a: len(Kr(a).lines); most = 64; before = 0
+    while (most > 1 or size(ast) != before) and time.time() < end:   # first many statements at once, then one at a time
+        before = size(ast); all_ = [n for b in ast.bodies()[::-1] for n in list(nodes(b))[::-1] if n[0] != 'say']; most = max(1, most // 2)
+        tries = [('fn', g) for g in [*ast.fns, *ast.close.values()]] + [('users', all_[i:i + most]) for i in range(0, len(all_), most)]
+        if most == 1: tries += [x for n in all_ for x in [('drop', n)] + [('open', n)] * (n[0] in ('block', 'if', 'while', 'for', 'when', 'unwrap'))]
+        for i in range(0, len(tries), 4):
             if time.time() > end: break
-            a = ast.map(lambda b: b, [g for g in [*ast.fns, *ast.close.values()] if g.name == n.name]) if how == 'fn' else ast.map(lambda b: drop(b, [n]) if how == 'drop' else unwrap(b, n))
-            if size(a) < size(ast) and same(a): ast = a; again = True
-    open(f, 'w').write(Kr(ast).text()[0])
+            old = size(ast); q = [a for a in (change(*x) for x in tries[i:i + 4]) if size(a) < old]
+            with cf.ThreadPoolExecutor(4) as ex: q = [a for a, ok in zip(q, ex.map(same, zip(q, range(4)))) if ok]
+            if q: ast = min(q, key=size)
+    ast.use(); open(f, 'w').write(Kr(ast).text()[0])
     return ast
 
 def accepted(kraken, f, sd, close, short, why=None):

@@ -326,6 +326,7 @@ impl<'a> FnChecker<'a> {
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
                 self.pop_locks(lock_count);
+                self.check_still_free(&place, false, index.span.merge(value.span));
                 self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
                 self.record_place_write(&place, &k_info, index.span, "assign");
@@ -418,6 +419,7 @@ impl<'a> FnChecker<'a> {
 
         if op == AssignOp::Assign && place.kind == PlaceKind::DirectVar {
             if let Some(root) = place.root {
+                self.check_not_pinned(root, target.span);
                 self.check_not_locked_path(
                     root,
                     &[],
@@ -451,6 +453,7 @@ impl<'a> FnChecker<'a> {
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.pop_locks(lock_count);
+            self.check_still_free(&place, is_mut_ref_reassign, value.span);
             self.close_replaced(&target_info, &target_info.ty);
 
             if place.kind == PlaceKind::DirectVar {
@@ -492,12 +495,19 @@ impl<'a> FnChecker<'a> {
             }
         } else {
             self.pop_locks(lock_count);
+            self.check_still_free(&place, false, value.span);
         }
         val_info.diverges
     }
 
     pub(super) fn push_two_phase_read_locks(&mut self, place: &PlaceInfo, span: Span) -> usize {
         let mut count = 0;
+        if place.through_ref
+            && let Some(root) = place.root
+            && matches!(self.vars[root].ty, Type::Ref { .. })
+        {
+            self.pinned.push((self.scoped_locks.len(), root));
+        }
         let entries = self.derive_place_borrows(place, false, true, false, span);
         for entry in entries {
             self.scoped_locks.push(ScopedLock {

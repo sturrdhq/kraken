@@ -49,6 +49,7 @@ test "negative numbers" {
 - **`kraken doctor`** checks your `kraken` version, `clang` availability, bundled standard library count, and compiles and runs a small smoke-test program — printing platform-specific install or linking instructions if anything is missing.
 - **`kraken --version`** (or `-V`) prints `kraken 0.1.0`.
 - **`--error-format=human|json`** works on `check`, `build`, and `lint`. Passing `--error-format=json` prints a single-line JSON array to stdout where each diagnostic object has `severity`, `message`, `file`, `line`, `column`, `end_line`, `end_column`, `labels`, `notes`, `help`, and `rule` — handy for CI and editor scripts.
+- **Expression depth and nesting guard:** the parser caps syntactic nesting at 128 levels (parentheses, blocks, `if`/`else if` chains, unary chains, nested `?` types) and expression AST height at 3,500 nodes (long flat chains like thousands of `+` terms or `.field` accesses), returning clean parse errors across `check`, `build`, `lint`, `fmt`, and `ast` instead of overflowing the compiler stack.
 
 ### Integer overflow modes (`--overflow`)
 
