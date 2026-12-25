@@ -12,7 +12,7 @@ for (const button of buttons) {
   button.addEventListener('click', () => {
     const on = !isOpen(button)
     buttons.forEach(b => open(b, b === button && on))
-    if (on) target(button).querySelector('input')?.focus()
+    if (on) (target(button).querySelector('input:checked') || target(button).querySelector('input'))?.focus()
   })
 }
 document.addEventListener('click', e => {

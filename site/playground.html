@@ -29,7 +29,23 @@
       </div>
       <div class="acts">
         <button class="btn" type="button" id="format">Format</button>
-        <button class="btn" type="button" id="share">Share</button>
+        <div class="sharing">
+          <button class="btn" type="button" id="share" data-opens aria-expanded="false" aria-controls="link">Share</button>
+          <form class="link" id="link" aria-labelledby="link-title">
+            <h2 id="link-title">Share a temporary link</h2>
+            <fieldset>
+              <legend>Expires in</legend>
+              <label><input type="radio" name="ttl" value="3600"><span>1 hour</span></label>
+              <label><input type="radio" name="ttl" value="10800" checked><span>3 hours</span></label>
+              <label><input type="radio" name="ttl" value="86400"><span>24 hours</span></label>
+            </fieldset>
+            <p>Shared links expire automatically and are not stored permanently.</p>
+            <input class="url" type="text" id="url" aria-label="Share link" readonly hidden>
+            <p class="told" id="told" role="status"></p>
+            <button class="btn main" type="submit" id="copy">Copy link</button>
+            <button class="btn" type="button" id="copy-code" hidden>Copy permanent link</button>
+          </form>
+        </div>
         <button class="btn main" type="button" id="run"><img src="img/run.svg" width="12" height="14" alt="">Run <kbd>⌘ ↵</kbd></button>
       </div>
       <button class="menu-btn" type="button" data-opens aria-label="Menu" aria-expanded="false" aria-controls="nav"></button>
