@@ -1,10 +1,13 @@
 /* ============================================================================
- * std/os, std/env and std/io: arguments, environment, input, errors and exit
+ * std/os, std/env and std/io: arguments, environment, the current folder, input, errors
+ * and exit
  *
  * Needs KRAKEN_RUNTIME_H, text.h and sys.h before it.
  * ============================================================================ */
 #ifndef KR_STD_OS
 #define KR_STD_OS
+
+#include <sched.h>
 
 extern char** environ;
 
@@ -51,6 +54,61 @@ KR_UNUSED static int kr_env_get(KrStrView name, bool* found, KrStr* out) {
     return kr_sys_text(value, out);
 }
 
+/* ---- The current folder ---- */
+
+/* If somebody has removed the folder, the error is ENOENT. */
+KR_UNUSED static int kr_os_cwd(KrStr* out) {
+    KrStr path = {NULL, 0, 0};
+    int err = 0;
+    *out = path;
+    kr_text_reserve(&path, 256);
+    while (err == 0 && getcwd((char*)path.ptr, path.cap) == NULL) {
+        if (errno == ERANGE) kr_text_reserve(&path, path.cap * 2u);
+        else err = errno;
+    }
+    /* What Linux gives for a folder that this program cannot reach. */
+    if (err == 0 && path.ptr[0] != '/') err = ENOENT;
+    if (err == 0) err = kr_sys_text((const char*)path.ptr, out);
+    kr_str_drop(&path);
+    return err;
+}
+
+/* This is for the whole program. A task that opens a file by a relative path at the same
+ * time gets it from the old folder or the new one. So use it at the start, or only use
+ * full paths. `kr_exec` can start another program in a different folder. */
+KR_UNUSED static int kr_os_chdir(KrStrView path) {
+    KrStr name;
+    int err = kr_sys_name(path, &name);
+    if (err != 0) return err;
+    while (chdir((const char*)name.ptr) != 0 && err == 0) {
+        if (errno != EINTR) err = errno;
+    }
+    kr_str_drop(&name);
+    return err;
+}
+
+/* ---- The program and the computer ---- */
+
+KR_UNUSED static int64_t kr_os_pid(void) { return (int64_t)getpid(); }
+
+#ifndef KR_PROCESSORS /* also in tasks.h, which does not need this file */
+#define KR_PROCESSORS
+KR_UNUSED static size_t kr_processors(void) {
+#if defined(__linux__) && defined(__USE_GNU)
+    /* Also right if this program may only use some of them. */
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+        return (size_t)CPU_COUNT(&set);
+    }
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (size_t)n : 1u;
+}
+#endif
+
+/* How many processors this program may use, at least 1. */
+KR_UNUSED static int64_t kr_os_cpu_count(void) { return (int64_t)kr_processors(); }
+
 /* ---- Input and errors ---- */
 
 /* Reads one line, without its line break. `got` is false at the end of the input.
@@ -90,6 +148,47 @@ KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
     if (err == 0 && !kr_utf8_valid(kr_str_as_view(&line))) err = KR_ERR_NOT_TEXT;
     if (err != 0) kr_str_drop(&line);
     *out = line;
+    return err;
+}
+
+/* Reads all input that is left, as bytes. More than `max` bytes is an error, and part of
+ * the input is lost then. This also works after `kr_os_read_line`. */
+KR_UNUSED static int kr_os_read_stdin(size_t max, KrStr* out) {
+    KrStr got = {NULL, 0, 0};
+    int err = 0;
+    *out = got;
+    fflush(stdout);
+    flockfile(stdin);
+    while (err == 0) {
+        kr_text_reserve(&got, got.len < 4096u ? 4096u : 1u);
+        size_t room = got.cap - got.len;
+        size_t left = max - got.len;
+        if (room > left) room = left + 1u; /* the one byte more finds out if there is more */
+        kr_errno_set(0);
+        size_t n = fread(got.ptr + got.len, 1, room, stdin);
+        int failed = errno;
+        got.len += n;
+        if (got.len > max) {
+            err = KR_ERR_TOO_LARGE;
+        } else if (n < room) {
+            if (!ferror(stdin)) break;
+            clearerr(stdin);
+            if (failed != EINTR) err = failed;
+        }
+    }
+    funlockfile(stdin);
+    if (err != 0 || got.len == 0) kr_str_drop(&got);
+    *out = got;
+    return err;
+}
+
+/* The same for input that must be valid UTF-8, for a Kraken `str`. */
+KR_UNUSED static int kr_os_read_stdin_text(size_t max, KrStr* out) {
+    int err = kr_os_read_stdin(max, out);
+    if (err == 0 && !kr_utf8_valid(kr_str_as_view(out))) {
+        kr_str_drop(out);
+        err = KR_ERR_NOT_TEXT;
+    }
     return err;
 }
 

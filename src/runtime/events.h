@@ -57,6 +57,7 @@ typedef struct KrPollFile {
     KrPollWait* first;
     unsigned asked;      /* what the system reports, until the file is closed */
     atomic_ullong state; /* see below */
+    atomic_bool local;   /* a Unix socket */
 } KrPollFile;
 
 /* The upper half of `state` is how many changes the system has reported. The lower half is
@@ -168,6 +169,7 @@ KR_UNUSED static KrPollFile* kr_poll_file(int fd) {
         for (size_t i = 0; i < KR_POLL_PART; i++) {
             kr_mutex_start(&part[i].lock);
             atomic_init(&part[i].state, KR_POLL_NEW);
+            atomic_init(&part[i].local, false);
         }
         atomic_store(&kr_poll_all.parts[fd / KR_POLL_PART], part);
     }
@@ -416,6 +418,8 @@ KR_UNUSED static unsigned long long kr_poll_state(int fd) {
 KR_UNUSED static void kr_poll_has_read(int fd, unsigned long long seen, size_t n) {
     KrPollFile* f = kr_poll_known(fd);
     if (f == NULL || n < (seen & KR_POLL_LEFT)) return;
+    /* This also stops early if the other side has sent an open file with its bytes. */
+    if (n != SIZE_MAX && atomic_load(&f->local)) return;
     atomic_compare_exchange_strong(&f->state, &seen, seen & ~KR_POLL_LEFT);
 }
 
@@ -510,9 +514,21 @@ KR_UNUSED static void kr_poll_start(int fd) {
     f->asked = 0;
     /* One more change, so that nobody mixes it up with the earlier one. */
     atomic_store(&f->state, (atomic_load(&f->state) | KR_POLL_LEFT) + 1u + KR_POLL_NEW);
+    atomic_store(&f->local, false);
     KrPollWait* won = kr_poll_list_win(f, KR_POLL_IN | KR_POLL_OUT, KR_POLL_CLOSED);
     kr_sys_unlock(&f->lock);
     kr_poll_wake_all(won, NULL);
+}
+
+/* It is a Unix socket. Call this after `kr_poll_start`. */
+KR_UNUSED static void kr_poll_set_local(int fd) {
+    KrPollFile* f = kr_poll_file(fd);
+    if (f != NULL) atomic_store(&f->local, true);
+}
+
+KR_UNUSED static bool kr_poll_is_local(int fd) {
+    KrPollFile* f = kr_poll_known(fd);
+    return f != NULL && atomic_load(&f->local);
 }
 
 /* Closes a file that tasks may still wait for. They get POLLNVAL. Without this, they

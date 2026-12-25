@@ -338,6 +338,8 @@ KR_HANDOVER static KrTask* kr_task_here(void) {
     return w == NULL ? NULL : w->now;
 }
 
+#ifndef KR_PROCESSORS /* also in os.h, which does not need this file */
+#define KR_PROCESSORS
 KR_UNUSED static size_t kr_processors(void) {
 #if defined(__linux__) && defined(__USE_GNU)
     /* Also right if this program may only use some of them. */
@@ -349,6 +351,7 @@ KR_UNUSED static size_t kr_processors(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (size_t)n : 1u;
 }
+#endif
 
 /* The caller holds the lock. */
 KR_UNUSED static void kr_tasks_allow(void) {
