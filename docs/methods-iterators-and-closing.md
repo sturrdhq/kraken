@@ -48,7 +48,7 @@ fn main() {
 A few small details:
 
 - Method calls borrow automatically — write `visits.add(3)`, not `(&mut visits).add(3)`.
-- Methods work on variables, struct fields (`app.visits.add(1)`), list items (`all[0].add(1)`), and pointers.
+- Methods work on variables, struct fields (`app.visits.add(1)`), list items (`all[0].add(1)`), and pointers. A method taking `self` by value is checked just like a standalone function with the same parameters, and cannot be called directly through a pointer (`&T` / `&mut T`) — call `.copy()` first or move the value out with `.take()` or `replace(&mut slot, new_val)`.
 - `self` and `from` are ordinary identifiers everywhere else, not reserved keywords.
 - A method can share a name with a field, but can't be named `copy` (every type already has built-in `.copy()`) or match one of its enum's variants.
 
@@ -87,7 +87,7 @@ fn main() {
 
 Rules for `equals`:
 
-- `a == b` calls `equals`, and `a != b` returns the opposite. It also propagates automatically into `[Ring]`, `Ring?`, structs/enums holding a `Ring`, and generic `*a == *b`.
+- `a == b` calls `equals`, and `a != b` returns the opposite. It also propagates automatically into `[Ring]`, `Ring?`, `list.contains(...)`, `[T; N].contains(...)`, structs/enums holding a `Ring`, and generic `*a == *b`.
 - The signature is always `fn equals(&self, other: &Type) -> bool` (no `pub` needed, since `==` works everywhere).
 - `self` and `other` are pointers to the actual values, so `self == other` compares addresses as a fast-path identity check.
 - Writing `*self == *other` inside `equals` is a compile error (it would recurse forever).
@@ -151,8 +151,23 @@ How ownership works with custom iterators:
 
 - **`for x in walk`** moves `walk` into the loop and frees (or closes) it when the loop finishes, including on `break` or `return`.
 - **`for x in &mut walk`** borrows `walk`, so you can keep using it after the loop and pick up right where it left off. (`for x in &walk` is an error because `next` needs `&mut self`.)
+- **Keeping items from built-in `&mut` loops:** when looping over a list with `for item in &mut xs`, each round yields a distinct mutable borrow, so you can store those `&mut` items in an outer list (`kept.push(item)`) while `xs` stays locked until `kept` is done.
+- **Iterating maps lazily with `map.next_key(&mut at)`:** custom iterators over a hash map `[K: V]` can step through keys one at a time using `self.map.next_key(&mut self.at) -> &K?` (with `from self.map` on `next`) — see the `Keys` iterator in [Types, Text, and Collections](types-and-collections.md#maps-k-v).
 - **Returning borrows from `next`:** Add `from self.text` (`fn next(&mut self) -> &str? from self.text`) if you want yielded items to borrow from an underlying field and outlive each iteration. Without `from`, each yielded borrow points into `self` and must finish before the next round.
 - `next` cannot declare `fails` or take extra parameters (for fallible iteration, write `while true` with `try`). Mark `pub fn next` if other modules should loop over your type.
+
+```kraken
+fn main() {
+    let mut labels = [str("a"), str("b"), str("c")]
+    let mut kept: [&mut str] = []
+    for item in &mut labels {
+        kept.push(item)
+    }
+    kept[1].push_str("-updated")
+    print(labels)
+}
+//> ["a", "b-updated", "c"]
+```
 
 ---
 
@@ -185,9 +200,9 @@ What to know about `auto fn close`:
 - **Runs exactly once:** Fires on block exit, `return`, `fail`, `try`, `break`, `continue`, variable reassignment, and when any enclosing struct, enum, optional, list, or map drops. A value moved elsewhere closes at its new owner.
 - **Early close:** Calling `b.close()` takes `self` by value, so `b` can't be used afterward.
 - **Errors on close:** `auto fn close(self) fails E` is allowed. Calling `f.close()` early surfaces the error so you handle it with `else` or `try`; when `close` runs implicitly on scope exit, there is no caller to handle the error so it is ignored. Call `.close()` explicitly whenever the error matters.
-- **Order:** Variables close in reverse declaration order (newest first). A struct closes before its own fields do; fields close in declaration order, and list elements from first to last.
-- **Temporary values:** A bare `Timer(name: str("x"))` closes at the end of its statement. Bind it (`let _guard = Timer(...)` or `let _ = Timer(...)`) to keep it alive until the end of the block.
-- **No `.copy()`:** A type with `auto fn close` (or any struct/container holding one) cannot be `.copy()`-ed, because a copy would close the same resource twice.
+- **Order:** Variables close in reverse declaration order (newest first). A struct closes before its own fields do; fields close in declaration order, and list elements from first to last. Closing order is unspecified for hash-map entries and values inside recursive types.
+- **Temporary values:** A bare `Timer(name: str("x"))` closes at the end of its statement, and a temporary created inside an `if` or `while` condition closes before the body runs. Bind it (`let _guard = Timer(...)` or `let _ = Timer(...)`) to keep it alive until the end of the block.
+- **No `.copy()` and no self-recursion:** A type with `auto fn close` (or any struct/container holding one) cannot be `.copy()`-ed, because a copy would close the same resource twice. Inside `close`, fields can be used normally and `self` cannot be moved away as a whole. A closing struct cannot contain itself directly (though a recursive type can hold a closing struct).
 - **Visibility:** `pub auto fn close(self)` lets other modules call `.close()` early; automatic closing on drop always runs either way.
 - **Panics:** A panic aborts the process immediately without running `close`.
 
