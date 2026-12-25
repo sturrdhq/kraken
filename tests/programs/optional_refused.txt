@@ -71,3 +71,32 @@ fn f(o: &mut (str?)) {
 
 fn main() {}
 //> cannot match on `o` while it is mutably borrowed
+
+=== none_with_a_handler
+fn main() {
+    let v = none else { return }
+    print(v)
+}
+//> this is always `none`, so only the part after `else` is used
+
+=== none_with_a_value
+fn main() {
+    let v: int = none else 3
+    print(v)
+}
+//> this is always `none`, so only the part after `else` is used
+
+=== none_with_a_type_and_a_handler
+fn main() {
+    let v: int = none else { return }
+    print(v)
+}
+//> this is always `none`, so only the part after `else` is used
+
+=== none_in_both_branches
+fn main() {
+    let yes = true
+    let v = (yes ? none : none) else 3
+    print(v)
+}
+//> this is always `none`, so only the part after `else` is used

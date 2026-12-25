@@ -2444,6 +2444,10 @@ impl<'a> FnChecker<'a> {
         if info.ty.points_at_optional() {
             info = self.behind_pointers(&info, inner.span);
         }
+        if matches!(&info.ty, Type::Optional(item) if **item == Type::Unknown) {
+            self.error("this is always `none`, so only the part after `else` is used", inner.span);
+            return (ExprInfo::error(), None, false);
+        }
         match info.ty.clone() {
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {
