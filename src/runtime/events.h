@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sys/socket.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -36,11 +37,13 @@
 
 #define KR_POLL_IN 1u
 #define KR_POLL_OUT 2u
+#define KR_POLL_NOTE 4u /* no task waits, but one will start, see `kr_poll_note` */
 
 typedef enum KrPollWin {
     KR_POLL_LOOK = 1, /* something may have changed */
     KR_POLL_CLOSED,   /* somebody closed it here */
     KR_POLL_FAILED,   /* the system could not tell us about it */
+    KR_POLL_STOPPED,  /* the program should stop. Only for notes */
 } KrPollWin;
 
 /* One who waits for a file. The lock of the file guards it. */
@@ -468,6 +471,191 @@ KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsign
     }
     return won;
 }
+
+/* ---- Tasks that start later ----
+ *
+ * A server can have a lot of visitors who say nothing for a long time. A task for each one
+ * would need a stack. So there is only a note of what to start when something arrives.
+ *
+ * A note waits just as a task does: it is in the list of its file, and in the limits. The
+ * one who wins puts `task` in a queue. Only the worker that takes it out gives it a stack.
+ * So if thousands become ready at once, they use the same few stacks, one after the other. */
+
+typedef struct KrNote {
+    KrTask task;       /* without a stack */
+    KrSpawnWait place; /* first for what it waits for, and then maybe for a place */
+    KrPollWait poll;
+    KrPollFile* file; /* NULL after it has started */
+    int fd;
+    bool counts;             /* `kr_tasks_wait` waits for it */
+    const atomic_bool* stop; /* or NULL */
+    _Alignas(16) uint8_t args[];
+} KrNote;
+
+#define KR_NOTE_STOPPED (-4) /* the same as KR_ERR_STOPPED in sys.h */
+
+/* What the new task gets to know. */
+KR_UNUSED static int kr_note_why(int won) {
+    switch (won) {
+    case KR_POLL_LOOK: return 0;
+    case KR_WAIT_TIMED_OUT: return ETIMEDOUT;
+    case KR_POLL_STOPPED: return KR_NOTE_STOPPED;
+    default: return EBADF;
+    }
+}
+
+/* Whether a read would give something, or find the end or an error. */
+KR_UNUSED static bool kr_poll_can_read(int fd) {
+#if !defined(__linux__)
+    /* On macOS, `poll` can take a quarter of a millisecond to find nothing. This is fast, and
+     * the next read still gets the same bytes, or the same error. On Linux the error would be
+     * gone, but there `poll` is fast. */
+    char c;
+    ssize_t got;
+    do got = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    while (got < 0 && errno == EINTR);
+    if (got >= 0) return true;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
+    if (errno != ENOTSOCK) return true;
+#endif
+    struct pollfd p = {fd, POLLIN, 0};
+    int n;
+    do n = poll(&p, 1, 0);
+    while (n < 0 && errno == EINTR);
+    return n != 0;
+}
+
+/* The note waits from now on. Returns 0 or an error of the system. After 0, it can have
+ * started already, and be gone. */
+KR_UNUSED static int kr_note_wait(KrNote* n) {
+    KrPollFile* f = n->file;
+    KrWait* w = &n->place.wait;
+    int err = 0;
+    int won = 0; /* not 0 if there is no reason to wait */
+    atomic_store(&w->won, 0);
+    atomic_store(&n->task.state, KR_TASK_WAITS);
+    kr_sys_lock(&f->lock);
+    if (n->stop != NULL && atomic_load(n->stop)) {
+        won = KR_POLL_STOPPED;
+    } else if ((f->asked & KR_POLL_IN) == 0) {
+        /* If there is something already, the system reports that first. */
+        err = kr_poll_ask(f, n->fd, KR_POLL_IN);
+    } else if (!kr_poll_is_empty(atomic_load(&f->state)) && kr_poll_can_read(n->fd)) {
+        won = KR_POLL_LOOK;
+    }
+    if (err == 0 && won == 0) {
+        kr_poll_list_add(f, &n->poll);
+        if (w->limit != KR_TIME_NEVER) kr_limits_add(w);
+    }
+    kr_sys_unlock(&f->lock);
+    if (won != 0) {
+        kr_wait_win(w, won);
+        kr_wait_wake(w);
+    }
+    return err;
+}
+
+/* Starts `run` in a new task when there is something to read, at the end, after an error,
+ * after the limit, or if `stop` is set and somebody calls `kr_poll_stop_notes`. The first
+ * bytes of `args` are an `int` that says why, see `kr_note_why`.
+ *
+ * Returns 0, or an error of the system. Then nothing starts, and the arguments still belong
+ * to the caller. */
+KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop, bool counts,
+                                  void (*run)(void* args), const void* args, size_t size) {
+    int err = kr_poll_open();
+    if (err != 0) return err;
+    KrPollFile* f = kr_poll_file(fd);
+    if (f == NULL) return EBADF;
+    if (size > SIZE_MAX - sizeof(KrNote)) kr_panic("out of memory");
+    KrNote* n = (KrNote*)kr_xmalloc(sizeof(KrNote) + size);
+    memset(n, 0, sizeof(*n));
+    memcpy(n->args, args, size);
+    n->task.run = run;
+    n->task.args = n->args;
+    n->task.size = size;
+    n->place.wait.task = &n->task;
+    n->place.wait.limit = limit;
+    n->poll.wait = &n->place.wait;
+    n->poll.what = KR_POLL_IN | KR_POLL_NOTE;
+    n->file = f;
+    n->fd = fd;
+    n->counts = counts;
+    n->stop = stop;
+    kr_tasks_lock();
+    if (counts) kr_tasks.left++;
+    /* If there was no task yet, nobody waits for connections or limits. */
+    if (!kr_tasks.watched) kr_tasks_add_worker();
+    kr_sys_unlock(&kr_tasks.lock);
+    err = kr_note_wait(n);
+    if (err == 0) return 0;
+    if (counts) {
+        kr_sys_lock(&kr_tasks.lock);
+        if (--kr_tasks.left == 0) pthread_cond_broadcast(&kr_tasks.ended);
+        kr_sys_unlock(&kr_tasks.lock);
+    }
+    kr_free(n, sizeof(KrNote) + size);
+    return err;
+}
+
+/* Starts all notes that wait, because the program should stop. */
+KR_UNUSED static void kr_poll_stop_notes(void) {
+    KrReady ready = {NULL, NULL, 0};
+    for (size_t i = 0; i < KR_POLL_PARTS; i++) {
+        KrPollFile* part = atomic_load(&kr_poll_all.parts[i]);
+        for (size_t k = 0; part != NULL && k < KR_POLL_PART; k++) {
+            kr_sys_lock(&part[k].lock);
+            KrPollWait* won = kr_poll_list_win(&part[k], KR_POLL_NOTE, KR_POLL_STOPPED);
+            kr_sys_unlock(&part[k].lock);
+            kr_poll_wake_all(won, &ready);
+        }
+    }
+    kr_ready_end(&ready);
+}
+
+/* A worker has taken this note out of a queue. Returns a real task for it. Or NULL if it
+ * has to wait: for something to read, or because there are too many tasks. Then it gets into
+ * a queue again. */
+KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
+    KrTasks* p = &kr_tasks;
+    KrNote* n = (KrNote*)(void*)t;
+    KrWait* w = &n->place.wait;
+    if (n->file != NULL) {
+        /* After this, nobody can find it any more. */
+        kr_sys_lock(&n->file->lock);
+        kr_poll_list_remove(n->file, &n->poll);
+        kr_sys_unlock(&n->file->lock);
+        if (w->limit != KR_TIME_NEVER) kr_limits_remove(w);
+        int won = atomic_load(&w->won);
+        if (won == KR_POLL_LOOK && !kr_poll_can_read(n->fd)) {
+            /* The report came late, and somebody has already read what it was about. */
+            if (kr_note_wait(n) == 0) return NULL;
+            won = KR_POLL_CLOSED;
+        }
+        int why = kr_note_why(won);
+        memcpy(n->args, &why, sizeof(why));
+        n->file = NULL;
+        kr_sys_lock(&p->lock);
+        if (!n->counts) p->left++;
+        if (p->live >= p->most) {
+            atomic_store(&w->won, 0);
+            atomic_store(&t->state, KR_TASK_WAITS);
+            n->place.next = NULL;
+            if (p->spawn_first == NULL) p->spawn_first = &n->place;
+            else p->spawn_last->next = &n->place;
+            p->spawn_last = &n->place;
+            kr_sys_unlock(&p->lock);
+            return NULL;
+        }
+        p->live++;
+        kr_sys_unlock(&p->lock);
+    }
+    KrTask* started = kr_task_new(t->run, t->args, t->size);
+    kr_free(n, sizeof(KrNote) + t->size);
+    return started;
+}
+
+/* ---- Waiting like `poll` ---- */
 
 /* Like `poll`, but in a task only the task waits. Returns how many are ready, 0 after
  * the limit, or an error of the system as a negative number.

@@ -174,14 +174,15 @@ typedef enum KrTaskState {
     KR_TASK_WOKEN, /* somebody woke it up before it had really stopped */
 } KrTaskState;
 
-/* This is at the top of its stack, followed by the arguments. */
+/* This is at the top of its stack, followed by the arguments. A task that starts later has no
+ * stack yet, see events.h. */
 typedef struct KrTask {
     _Alignas(16) void* sp; /* where its stack is, while it does not run */
     struct KrTask* next;
     void (*run)(void* args);
     void* args;
     size_t size;
-    uint8_t* low; /* the lowest byte of its stack */
+    uint8_t* low; /* the lowest byte of its stack, or NULL if it has none yet */
     atomic_int state;
 #if defined(KR_TASKS_ASAN)
     void* fake;
@@ -682,6 +683,7 @@ static int kr_poll_look(void);
 static void kr_poll_look_all(void);
 static void kr_poll_stop_waiting(void);
 static void kr_worker_poll(KrWorker* w);
+static KrTask* kr_note_start(KrTask* t);
 
 /* The caller holds the lock. */
 KR_UNUSED static void kr_watcher_wake(void) {
@@ -888,7 +890,7 @@ KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
         last = p->spawn_first;
         p->spawn_first = last->next;
         p->live++;
-        if (last->wait.task != NULL) p->waiting--;
+        if (last->wait.task != NULL && last->wait.task->low != NULL) p->waiting--;
         kr_wait_win(&last->wait, 1);
     }
     if (last == NULL) return NULL;
@@ -1003,6 +1005,10 @@ KR_UNUSED KR_NOINLINE static void kr_worker_not_stuck(KrWorker* w) {
 
 KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     kr_order_take(t);
+    if (t->low == NULL) {
+        t = kr_note_start(t);
+        if (t == NULL) return; /* it has to wait again */
+    }
     atomic_fetch_add(&w->runs, 1u);
     KrTaskStop why = kr_worker_switch(w, t);
     atomic_fetch_add(&w->runs, 1u);
