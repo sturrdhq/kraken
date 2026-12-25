@@ -1678,6 +1678,7 @@ pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_SYNC_H: &str = concat!(
     include_str!("runtime/tasks.h"),
+    include_str!("runtime/events.h"),
     include_str!("runtime/sync.h")
 );
 
