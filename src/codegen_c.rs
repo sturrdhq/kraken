@@ -7,8 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, UnaryOp};
@@ -17,8 +18,8 @@ use crate::ir::{
     IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm, LocalId,
 };
 use crate::runtime::{
-    KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SYS_H,
-    KRAKEN_TEXT_H,
+    KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
+    KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H,
 };
 use crate::types::{ConstVal, FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
 
@@ -39,9 +40,126 @@ pub fn emit_c_with_overflow(
     cg.out
 }
 
+fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
+    for &b in bytes {
+        *h ^= u128::from(b);
+        *h = h.wrapping_mul(PRIME);
+    }
+}
+
+fn clang_version_string() -> Result<&'static str, String> {
+    static VERSION: OnceLock<Result<String, String>> = OnceLock::new();
+    let res = VERSION.get_or_init(|| {
+        let out = Command::new("clang")
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("failed to invoke `clang --version`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`clang --version` failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    });
+    res.as_deref().map_err(Clone::clone)
+}
+
+/// Compiles bundled `sqlite3.c` once into a cached `.o` file keyed by source, flags,
+/// `clang --version`, build mode, and extra compiler flags. Uses atomic rename so concurrent
+/// builds never observe a partial object file.
+pub(crate) fn cached_sqlite_object(
+    release: bool,
+    extra_flags: &[&str],
+) -> Result<PathBuf, String> {
+    static SQLITE_TMP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let version = clang_version_string()?;
+    let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
+    fnv1a_128_update(&mut h, crate::runtime::sqlite::SOURCE);
+    fnv1a_128_update(&mut h, &[0xFF]);
+    for flag in crate::runtime::sqlite::FLAGS {
+        fnv1a_128_update(&mut h, flag.as_bytes());
+        fnv1a_128_update(&mut h, &[0]);
+    }
+    fnv1a_128_update(&mut h, &[0xFE]);
+    fnv1a_128_update(&mut h, version.as_bytes());
+    fnv1a_128_update(&mut h, &[u8::from(release)]);
+    for flag in extra_flags {
+        fnv1a_128_update(&mut h, flag.as_bytes());
+        fnv1a_128_update(&mut h, &[0]);
+    }
+
+    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    let obj_path = cache_dir.join(format!("sqlite3-{h:032x}.o"));
+    if obj_path.is_file() {
+        return Ok(obj_path);
+    }
+
+    fs::create_dir_all(&cache_dir).map_err(|e| {
+        format!(
+            "failed to create cache directory `{}`: {e}",
+            cache_dir.display()
+        )
+    })?;
+
+    let pid = std::process::id();
+    let seq = SQLITE_TMP_COUNT.fetch_add(1, Ordering::Relaxed);
+    let src_path = cache_dir.join(format!("sqlite3_src_{pid}_{seq}.c"));
+    let tmp_obj = cache_dir.join(format!("sqlite3_tmp_{pid}_{seq}.o"));
+
+    fs::write(&src_path, crate::runtime::sqlite::SOURCE).map_err(|e| {
+        format!(
+            "failed to write temporary SQLite source `{}`: {e}",
+            src_path.display()
+        )
+    })?;
+
+    let mut cmd = Command::new("clang");
+    cmd.args(crate::runtime::sqlite::FLAGS);
+    if !release {
+        cmd.arg("-g");
+    }
+    cmd.args(extra_flags)
+        .arg("-c")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&tmp_obj);
+    let out = cmd.output();
+    let _ = fs::remove_file(&src_path);
+
+    let out = out.map_err(|e| {
+        let _ = fs::remove_file(&tmp_obj);
+        format!("failed to invoke `clang` for SQLite: {e}")
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_obj);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`clang` failed compiling SQLite:\n{stderr}"));
+    }
+
+    if let Err(err) = fs::rename(&tmp_obj, &obj_path) {
+        let _ = fs::remove_file(&tmp_obj);
+        if !obj_path.is_file() {
+            return Err(format!(
+                "failed to cache SQLite object `{}`: {err}",
+                obj_path.display()
+            ));
+        }
+    }
+    Ok(obj_path)
+}
+
 /// Compiles generated C11 source into a native executable using `clang`.
 pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
+    let sqlite_obj = if uses_sqlite {
+        Some(cached_sqlite_object(release, &[])?)
+    } else {
+        None
+    };
+
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -71,7 +189,18 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     // thread's data. On macOS clang always checks.
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
-    cmd.arg("-o").arg(out_bin).arg(&c_path).arg("-lm");
+    cmd.arg("-o").arg(out_bin).arg(&c_path);
+    if let Some(obj) = &sqlite_obj {
+        cmd.arg(obj);
+    }
+    cmd.arg("-lm");
+    #[cfg(target_os = "linux")]
+    if uses_sqlite || c_source.contains("#define KR_STD_NET\n") {
+        cmd.arg("-lpthread");
+        if uses_sqlite {
+            cmd.arg("-ldl");
+        }
+    }
 
     let output = cmd.output();
     let _ = fs::remove_file(&c_path);
@@ -185,20 +314,35 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/exec::")
     }
 
+    fn uses_std_net(&self) -> bool {
+        self.uses_std_module("std/net::")
+    }
+
+    fn uses_std_sqlite(&self) -> bool {
+        self.uses_std_module("std/sqlite::")
+    }
+
     fn generate(&mut self) {
         self.collect_types();
 
+        let uses_os = self.uses_std_os();
+        let uses_clock_mod = self.uses_std_clock();
+        let uses_fs = self.uses_std_fs();
+        let uses_exec = self.uses_std_exec();
+        let uses_net = self.uses_std_net();
+        let uses_sqlite = self.uses_std_sqlite();
+        let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
+        let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite;
+        let uses_sync = uses_net;
+
+        if uses_sync {
+            self.out.push_str("#define KR_TASKS 1\n");
+        }
         self.out.push_str(KRAKEN_RUNTIME_H);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
         self.out.push_str(PRINT_QUOTED_HELPERS);
-        let uses_os = self.uses_std_os();
-        let uses_clock_mod = self.uses_std_clock();
-        let uses_fs = self.uses_std_fs();
-        let uses_exec = self.uses_std_exec();
-        let uses_sys = uses_os || uses_fs || uses_exec;
-        let uses_clock = uses_clock_mod || uses_exec;
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
@@ -222,6 +366,15 @@ impl<'a> CGenerator<'a> {
         }
         if uses_exec {
             self.out.push_str(KRAKEN_EXEC_H);
+        }
+        if uses_sync {
+            self.out.push_str(KRAKEN_SYNC_H);
+        }
+        if uses_net {
+            self.out.push_str(KRAKEN_NET_H);
+        }
+        if uses_sqlite {
+            self.out.push_str(KRAKEN_SQLITE_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
@@ -5714,6 +5867,595 @@ impl<'a> CGenerator<'a> {
                 )
             }
 
+            // ---- std/net ----
+            "std/net::TcpListener.bind" => format!(
+                "\
+    {ret_ct} _res;
+    int _fd = -1;
+    int _err = kr_net_listen(v{}, v{}, &_fd);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_fd = (int64_t)_fd;
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/net::TcpListener.port" => format!(
+                "\
+    if (v{0}->f_fd < 0) return 0u;
+    KrNetAddress _addr;
+    if (kr_net_own_address((int)v{0}->f_fd, &_addr) != 0) return 0u;
+    return _addr.port;",
+                p(0)
+            ),
+            "std/net::TcpListener.accept" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    int _fd = -1;
+    KrNetAddress _from;
+    int _err = kr_net_accept((int)v{0}->f_fd, v{1}, &_fd, &_from);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_fd = (int64_t)_fd;
+    _res.u.ok.f_peer_ip = kr_net_ip_text(_from);
+    _res.u.ok.f_peer_port = _from.port;
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/net::TcpListener.close_now" => format!(
+                "\
+    if (v{0}->f_fd >= 0) {{
+        int _fd = (int)v{0}->f_fd;
+        kr_net_finish(&_fd, 0);
+        v{0}->f_fd = -1;
+    }}",
+                p(0)
+            ),
+            "std/net::TcpListener.close" => format!(
+                "\
+    if (v{0}.f_fd >= 0) {{
+        int _fd = (int)v{0}.f_fd;
+        kr_net_finish(&_fd, 0);
+    }}",
+                p(0)
+            ),
+            "std/net::TcpStream.connect" => format!(
+                "\
+    {ret_ct} _res;
+    int _fd = -1;
+    int _err = kr_net_connect(v{0}, v{1}, v{2}, &_fd);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    KrNetAddress _peer;
+    memset(&_peer, 0, sizeof(_peer));
+    struct sockaddr_storage _ss;
+    socklen_t _slen = sizeof(_ss);
+    memset(&_ss, 0, sizeof(_ss));
+    if (getpeername(_fd, (struct sockaddr*)&_ss, &_slen) == 0) {{
+        _peer = kr_net_address(&_ss);
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_fd = (int64_t)_fd;
+    _res.u.ok.f_peer_ip = kr_net_ip_text(_peer);
+    _res.u.ok.f_peer_port = _peer.port;
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/net::TcpStream.read" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    KrStr _tmp = {{ v{1}->data, v{1}->len, v{1}->cap }};
+    size_t _got = 0;
+    int _err = kr_net_read((int)v{0}->f_fd, &_tmp, v{2}, v{3}, &_got);
+    v{1}->data = _tmp.ptr;
+    v{1}->len = _tmp.len;
+    v{1}->cap = _tmp.cap;
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _got;
+    return _res;",
+                p(0),
+                p(1),
+                p(2),
+                p(3)
+            ),
+            "std/net::TcpStream.write_all" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    int _err = kr_net_write((int)v{0}->f_fd, _data, v{2});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/net::TcpStream.write_str" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    int _err = kr_net_write((int)v{0}->f_fd, v{1}, v{2});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/net::TcpStream.shutdown_write" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    int _err = kr_net_end_writing((int)v{0}->f_fd);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/net::TcpStream.close_now" => format!(
+                "\
+    if (v{0}->f_fd >= 0) {{
+        int _fd = (int)v{0}->f_fd;
+        kr_net_finish(&_fd, v{1});
+        v{0}->f_fd = -1;
+    }}",
+                p(0),
+                p(1)
+            ),
+            "std/net::TcpStream.close" => format!(
+                "\
+    if (v{0}.f_fd >= 0) {{
+        int _fd = (int)v{0}.f_fd;
+        kr_net_finish(&_fd, 0);
+    }}
+    kr_str_drop(&v{0}.f_peer_ip);",
+                p(0)
+            ),
+            "std/net::stop_on_signals" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_net_stop_on_signals();
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;"
+            ),
+            "std/net::stop" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_net_stop();
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;"
+            ),
+            "std/net::stopping" => "    return kr_net_stopping();".to_string(),
+
+            // ---- std/sqlite ----
+            "std/sqlite::Db.open" | "std/sqlite::Db.open_readonly" => {
+                let open_fn = if f.name == "std/sqlite::Db.open" {
+                    "kr_db_open"
+                } else {
+                    "kr_db_open_readonly"
+                };
+                format!(
+                    "\
+    {ret_ct} _res;
+    KrDb _db = {{ NULL }};
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = {open_fn}(v{0}, 5000, &_db, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.u.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.u.ok.f_raw = (size_t)(uintptr_t)_db.open;
+    return _res;",
+                    p(0)
+                )
+            }
+            "std/sqlite::Db.exec" => format!(
+                "\
+    {ret_ct} _res;
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = kr_db_exec(_db, v{1}, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Db.prepare" => format!(
+                "\
+    {ret_ct} _res;
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStmt _st = {{ NULL }};
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = kr_db_prepare(_db, v{1}, &_st, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.u.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.u.ok.f_raw = (size_t)(uintptr_t)_st.open;
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Db.begin" | "std/sqlite::Db.begin_write" => {
+                let is_write = if f.name == "std/sqlite::Db.begin_write" {
+                    "true"
+                } else {
+                    "false"
+                };
+                format!(
+                    "\
+    {ret_ct} _res;
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = kr_db_begin(_db, {is_write}, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                    p(0)
+                )
+            }
+            "std/sqlite::Db.commit" => format!(
+                "\
+    {ret_ct} _res;
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = kr_db_commit(_db, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/sqlite::Db.rollback" => format!(
+                "\
+    {ret_ct} _res;
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = kr_db_rollback(_db, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/sqlite::Db.in_transaction" => format!(
+                "\
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    return kr_db_in_transaction(_db);",
+                p(0)
+            ),
+            "std/sqlite::Db.changes" => format!(
+                "\
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    return kr_db_changes(_db);",
+                p(0)
+            ),
+            "std/sqlite::Db.last_id" => format!(
+                "\
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}->f_raw }};
+    return kr_db_last_id(_db);",
+                p(0)
+            ),
+            "std/sqlite::Db.close" => format!(
+                "\
+    KrDb _db = {{ (KrDbOpen*)(uintptr_t)v{0}.f_raw }};
+    kr_db_drop(&_db);
+    v{0}.f_raw = 0;",
+                p(0)
+            ),
+            "std/sqlite::Stmt.bind_null" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    int _err = kr_stmt_bind_null(_st, v{1});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Stmt.bind_int" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    int _err = kr_stmt_bind_int(_st, v{1}, v{2});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/sqlite::Stmt.bind_float" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    int _err = kr_stmt_bind_float(_st, v{1}, v{2});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/sqlite::Stmt.bind_text" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    int _err = kr_stmt_bind_text(_st, v{1}, v{2});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/sqlite::Stmt.bind_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStrView _data = {{ v{2}->data, v{2}->len }};
+    int _err = kr_stmt_bind_blob(_st, v{1}, _data);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1),
+                p(2)
+            ),
+            "std/sqlite::Stmt.clear_bindings" => format!(
+                "\
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    sqlite3_clear_bindings(_st.open->h);",
+                p(0)
+            ),
+            "std/sqlite::Stmt.reset" => format!(
+                "\
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    kr_stmt_reset(_st);",
+                p(0)
+            ),
+            "std/sqlite::Stmt.step" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    bool _row = false;
+    KrStr _why = {{ NULL, 0, 0 }};
+    int _err = kr_stmt_step(_st, &_row, &_why);
+    if (_err != 0) {{
+        if (_why.len == 0) {{ kr_str_drop(&_why); _why = kr_db_err_text(_err); }}
+        _res.is_ok = false;
+        _res.u.err = _why;
+        return _res;
+    }}
+    kr_str_drop(&_why);
+    _res.is_ok = true;
+    _res.u.ok = _row;
+    return _res;",
+                p(0)
+            ),
+            "std/sqlite::Stmt.column_count" => format!(
+                "\
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    return kr_stmt_columns(_st);",
+                p(0)
+            ),
+            "std/sqlite::Stmt.column_is_null" => format!(
+                "\
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    KrDbType _t = KR_DB_NULL;
+    if (kr_stmt_type(_st, v{1}, &_t) != 0) return true;
+    return _t == KR_DB_NULL;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Stmt.column_int" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    int64_t _val = 0;
+    int _err = kr_stmt_int(_st, v{1}, &_val);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _val;
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Stmt.column_float" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    double _val = 0.0;
+    int _err = kr_stmt_float(_st, v{1}, &_val);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _val;
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Stmt.column_text" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStrView _view = {{ NULL, 0 }};
+    int _err = kr_stmt_text(_st, v{1}, &_view);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = kr_str_from_view(_view);
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Stmt.column_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
+    KrStrView _view = {{ NULL, 0 }};
+    int _err = kr_stmt_blob(_st, v{1}, &_view);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_db_err_text(_err);
+        return _res;
+    }}
+    KrStr _copy = kr_str_from_view(_view);
+    _res.is_ok = true;
+    _res.u.ok = (KrList_u8){{ _copy.ptr, _copy.len, _copy.cap }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/sqlite::Stmt.close" => format!(
+                "\
+    KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}.f_raw }};
+    kr_stmt_drop(&_st);
+    v{0}.f_raw = 0;",
+                p(0)
+            ),
+            "std/sqlite::fts5_quote" => format!("    return kr_db_search_words(v{});", p(0)),
+
             _ => return false,
         };
         writeln!(self.out, "{} {{\n{body}\n}}\n", self.fn_sig_string(f)).unwrap();
@@ -8737,6 +9479,166 @@ fn main() {
                 String::from_utf8_lossy(&run.stderr)
             );
             assert_eq!(String::from_utf8(run.stdout).unwrap(), expected, "{label} stdout mismatch");
+        }
+        let _ = fs::remove_file(&c_path);
+    }
+
+    #[test]
+    fn native_sqlite_and_net_zero_leaks_under_sanitizers() {
+        let project = crate::modules::tests::project_in(
+            r#"--- main.kr
+import "std/sqlite"
+import "std/net"
+
+fn touch_net(s: &mut net.TcpStream) -> usize fails str {
+    try s.write_str("hi", 100)
+    try s.write_all(&[1u8, 2u8], 100)
+    try s.shutdown_write()
+    let mut buf: [u8] = []
+    let n = try s.read(&mut buf, 64, 100)
+    s.close_now(10)
+    return n
+}
+
+fn main() {
+    net.stop_on_signals() else err { print(err); return }
+    let s0 = net.stopping()
+    net.stop() else err { print(err); return }
+    let s1 = net.stopping()
+    if false {
+        let mut l = net.TcpListener.bind("127.0.0.1", 0u16) else { return }
+        let _p = l.port()
+        let mut st = l.accept(10) else { return }
+        let _ = touch_net(&mut st) else { return }
+        let mut c = net.TcpStream.connect("127.0.0.1", 1u16, 10) else { return }
+        let _ = touch_net(&mut c) else { return }
+        l.close_now()
+    }
+
+    let db = sqlite.Db.open(":memory:") else err { print(err); return }
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB); CREATE VIRTUAL TABLE ft USING fts5(body);") else err {
+        print(err)
+        return
+    }
+    db.begin_write() else err { print(err); return }
+    let mut ins = db.prepare("INSERT INTO t (name, score, raw) VALUES (?1, ?2, ?3)") else err {
+        print(err)
+        return
+    }
+    ins.bind_text(1, "ada") else err { print(err); return }
+    ins.bind_float(2, 3.5) else err { print(err); return }
+    ins.bind_bytes(3, &[0u8, 7u8, 255u8]) else err { print(err); return }
+    let _ = ins.step() else err { print(err); return }
+    ins.clear_bindings()
+    ins.reset()
+    db.commit() else err { print(err); return }
+
+    db.exec("INSERT INTO ft (body) VALUES ('hello kraken world')") else err { print(err); return }
+    let qstr = sqlite.fts5_quote("kraken")
+    let mut q = db.prepare("SELECT id, name, score, raw FROM t") else err { print(err); return }
+    let has = q.step() else err { print(err); return }
+    let id = q.column_int(0) else err { print(err); return }
+    let name = q.column_text(1) else err { print(err); return }
+    let score = q.column_float(2) else err { print(err); return }
+    let raw = q.column_bytes(3) else err { print(err); return }
+    let mut fq = db.prepare("SELECT body FROM ft WHERE ft MATCH ?1") else err { print(err); return }
+    fq.bind_text(1, &qstr) else err { print(err); return }
+    let fhas = fq.step() else err { print(err); return }
+    let body = fq.column_text(0) else err { print(err); return }
+    print(s0, s1, has, id, name, score, raw, fhas, body)
+}
+"#,
+        );
+        let errs: Vec<_> = project.errors().collect();
+        assert!(errs.is_empty(), "project errors: {errs:?}");
+        let (prog, reg, check_errs) = project.check();
+        assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).expect("ir verify failed");
+        let c_src = emit_c(&module, &reg);
+
+        let expected = "false true true 1 ada 3.5 [0, 7, 255] true hello kraken world\n";
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_netsql_{}_{id}.c", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+
+        let fast_obj = cached_sqlite_object(true, &[]).expect("cached sqlite fast obj");
+        let asan_flags = &[
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+        ];
+        let asan_obj = cached_sqlite_object(false, asan_flags).expect("cached sqlite asan obj");
+
+        let modes: &[(&str, &[&str], &Path)] = &[
+            (
+                "fast",
+                &["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3"],
+                &fast_obj,
+            ),
+            (
+                "chk",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                    "-DKR_CHECK_ALLOC_SIZE",
+                ],
+                &fast_obj,
+            ),
+            (
+                "asan",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O1",
+                    "-g",
+                    "-DKR_PLAIN_MALLOC",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined",
+                ],
+                &asan_obj,
+            ),
+        ];
+        for (label, flags, obj) in modes {
+            let bin = std::env::temp_dir().join(format!(
+                "kraken_netsql_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let cc = Command::new("clang")
+                .args(*flags)
+                .arg("-o")
+                .arg(&bin)
+                .arg(&c_path)
+                .arg(obj)
+                .arg("-lm")
+                .output()
+                .expect("clang failed");
+            assert!(
+                cc.status.success(),
+                "{label} clang failed:\n{}",
+                String::from_utf8_lossy(&cc.stderr)
+            );
+            let run = Command::new(&bin).output().expect("binary failed");
+            let _ = fs::remove_file(&bin);
+            let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+            assert!(
+                run.status.success(),
+                "{label} runtime failed:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(run.stdout).unwrap(),
+                expected,
+                "{label} stdout mismatch"
+            );
         }
         let _ = fs::remove_file(&c_path);
     }
