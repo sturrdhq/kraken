@@ -26,6 +26,7 @@ use crate::format::{self, Comment, block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Lint, Severity};
+use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
 use crate::span::{Diagnostic, Label, Span};
@@ -179,6 +180,10 @@ struct Server {
     open: OpenFiles,
     /// The open files that use a file with a new text, and haven't been checked again yet.
     unchecked: BTreeSet<String>,
+    /// The mistakes that the editor shows in the `kraken.toml` of each folder.
+    manifests: BTreeMap<PathBuf, Vec<Json>>,
+    /// True when the editor can tell which files changed on the disk.
+    watches: bool,
     /// True when the editor understands `$1` placeholders in completions.
     snippets: bool,
     /// True when it shows the text next to a completion as markdown.
@@ -438,6 +443,79 @@ fn cache_folder(system: &str, variable: impl Fn(&str) -> Option<OsString>) -> Op
     folder("XDG_CACHE_HOME").or_else(usual)
 }
 
+const MANIFEST: &str = "kraken.toml";
+
+/// The closest folder around a file with a `kraken.toml`.
+fn project_folder(file: &Path) -> Option<PathBuf> {
+    let mut folders = file.ancestors().skip(1);
+    let found = folders.find(|folder| folder.join(MANIFEST).is_file());
+    found.map(Path::to_path_buf)
+}
+
+/// What is wrong with the `kraken.toml` in this folder. Every command of `kraken` that works on the
+/// whole project stops at these mistakes.
+fn manifest_problems(folder: &Path) -> Vec<Json> {
+    let problem = |text: &Text, mistake: Diagnostic| {
+        // Everything that is wrong here is in this folder, so its name says nothing.
+        let own = |text: &str| text.replace(&format!("{}/", folder.display()), "");
+        let labels = mistake.labels.iter();
+        let (here, others): (Vec<_>, Vec<_>) = labels.partition(|l| l.span == mistake.span);
+        let mut lines = vec![own(&mistake.message)];
+        lines.extend(here.into_iter().map(|label| label.message.clone()));
+        let help = mistake.help.iter();
+        lines.extend(help.map(|help| format!("help: {}", own(help))));
+        let related = others.into_iter().map(|label| {
+            Json::obj([
+                ("location", text.location(label.span)),
+                ("message", label.message.as_str().into()),
+            ])
+        });
+        let related: Vec<Json> = related.collect();
+        let place = text.location(mistake.span);
+        Json::obj([
+            ("range", place.get("range").clone()),
+            ("severity", 1.into()),
+            ("source", "kraken".into()),
+            ("message", lines.join("\n").into()),
+            ("relatedInformation", related.into()),
+        ])
+    };
+    let uri = uri_of(&folder.join(MANIFEST));
+    match manifest::load(folder.to_path_buf()) {
+        Ok(_) => Vec::new(),
+        Err(Problem::InManifest(project, mistakes)) => {
+            let text = Text::new(uri, project.files[0].source.src.clone(), 0);
+            mistakes.into_iter().map(|m| problem(&text, m)).collect()
+        }
+        Err(Problem::Other { message, help, .. }) => {
+            let mut mistake = Diagnostic::error(message, Span::new(0, 0));
+            mistake.help = help;
+            vec![problem(&Text::new(uri, String::new(), 0), mistake)]
+        }
+    }
+}
+
+/// Asks the editor to tell when a `kraken.toml` changes, because it is not open as Kraken code.
+fn watch_manifests() -> Json {
+    let pattern = format!("**/{}", MANIFEST);
+    let watchers = vec![Json::obj([("globPattern", pattern.as_str().into())])];
+    let registration = Json::obj([
+        ("id", "manifests".into()),
+        ("method", "workspace/didChangeWatchedFiles".into()),
+        (
+            "registerOptions",
+            Json::obj([("watchers", watchers.into())]),
+        ),
+    ]);
+    let params = Json::obj([("registrations", vec![registration].into())]);
+    Json::obj([
+        ("jsonrpc", "2.0".into()),
+        ("id", "watch manifests".into()),
+        ("method", "client/registerCapability".into()),
+        ("params", params),
+    ])
+}
+
 type Reply = Result<Json, (i32, String)>;
 
 impl Server {
@@ -454,7 +532,7 @@ impl Server {
             };
         }
         if method.is_empty() {
-            // The answer to `refresh`, which says nothing new.
+            // The answer to `refresh` or `watch_manifests`, which says nothing new.
             return Vec::new();
         }
         if self.shutdown {
@@ -479,9 +557,14 @@ impl Server {
     }
 
     fn notified(&mut self, method: &str, params: &Json) -> Vec<Json> {
+        match method {
+            "exit" => self.exit = true,
+            "initialized" if self.watches => return vec![watch_manifests()],
+            "workspace/didChangeWatchedFiles" => return self.check_manifests(),
+            _ => {}
+        }
         let document = params.get("textDocument");
         let Some(uri) = document.get("uri").as_str() else {
-            self.exit |= method == "exit";
             return Vec::new();
         };
         let path = path_of(uri);
@@ -501,7 +584,9 @@ impl Server {
                     self.open.uris.remove(&self.open.place_of(&path));
                     self.check_others_later(uri, &path, true);
                 }
-                return vec![publish(uri, Vec::new())];
+                let mut sent = vec![publish(uri, Vec::new())];
+                sent.extend(self.check_manifests());
+                return sent;
             }
             _ => None,
         };
@@ -514,11 +599,32 @@ impl Server {
             self.open.uris.insert(place, uri.to_string());
         }
         self.unchecked.remove(uri);
-        let sent = self.check(uri, text.to_string());
+        let mut sent = vec![self.check(uri, text.to_string())];
         if let Some(path) = path {
             self.check_others_later(uri, &path, method == "textDocument/didOpen");
         }
-        vec![sent]
+        sent.extend(self.check_manifests());
+        sent
+    }
+
+    /// Reads the `kraken.toml` of every project with an open file. Returns the messages for the ones
+    /// with other mistakes than before.
+    fn check_manifests(&mut self) -> Vec<Json> {
+        let paths = self.open.texts.keys();
+        let own = paths.filter(|path| !self.open.library.has(path));
+        let folders: BTreeSet<PathBuf> = own.filter_map(|path| project_folder(path)).collect();
+        let now = folders.into_iter().map(|folder| {
+            let problems = manifest_problems(&folder);
+            (folder, problems)
+        });
+        let before = std::mem::replace(&mut self.manifests, now.collect());
+        let gone = before.keys().filter(|f| !self.manifests.contains_key(*f));
+        let gone = gone.map(|folder| (folder, Vec::new()));
+        let now = self.manifests.iter().map(|(f, found)| (f, found.clone()));
+        now.chain(gone)
+            .filter(|(folder, found)| before.get(*folder).map_or(&[][..], |old| old) != &found[..])
+            .map(|(folder, found)| publish(&uri_of(&folder.join(MANIFEST)), found))
+            .collect()
     }
 
     /// Reads a file again and returns the message with its problems.
@@ -675,6 +781,9 @@ impl Server {
                 self.markdown = formats.iter().any(|f| f.as_str() == Some("markdown"));
                 let hints = params.get("capabilities").get("workspace").get("inlayHint");
                 self.refreshes = hints.get("refreshSupport").as_bool().unwrap_or(false);
+                let workspace = params.get("capabilities").get("workspace");
+                let files = workspace.get("didChangeWatchedFiles");
+                self.watches = files.get("dynamicRegistration").as_bool() == Some(true);
                 return Ok(capabilities());
             }
             "shutdown" => {
@@ -2179,11 +2288,15 @@ impl Doc {
     }
 
     /// The buttons that run the program and each of its tests. `kraken` reads the file from the disk,
-    /// so there are none for a file that isn't there.
+    /// so there are none for a file that isn't there. For the program of a `kraken.toml`, the button also
+    /// gets the folder of the project, because `kraken run` only uses its settings without a file.
     fn run_buttons(&self) -> Json {
-        if path_of(&self.text.uri).is_none() {
+        let Some(path) = path_of(&self.text.uri) else {
             return Vec::new().into();
-        }
+        };
+        let project = project_folder(&path).and_then(|folder| manifest::load(folder).ok());
+        let project = project.filter(|project| project.entry == path);
+        let project = project.map(|project| uri_of(&project.root));
         let button = |span: Span, title: &str, command: &str, name: Option<&str>| {
             let uri = self.text.uri.as_str();
             let arguments = std::iter::once(uri).chain(name).map(Json::from);
@@ -2195,7 +2308,9 @@ impl Doc {
             Json::obj([("range", self.range(span)), ("command", command)])
         };
         let items = self.program.items.iter().filter_map(|item| match item {
-            Item::Fn(f) if f.name.name == "main" => Some(button(f.name.span, "Run", RUN, None)),
+            Item::Fn(f) if f.name.name == "main" => {
+                Some(button(f.name.span, "Run", RUN, project.as_deref()))
+            }
             Item::Test(t) => Some(button(
                 t.name.span,
                 "Run test",
@@ -8664,6 +8779,183 @@ test \"second\" {
         server.handle(&notification("textDocument/didOpen", params.clone()));
         let reply = server.request("textDocument/codeLens", &params);
         assert!(reply.expect("an answer").as_arr().is_empty());
+    }
+
+    /// The messages about each `kraken.toml`: the end of its address, and every problem in it with its
+    /// line.
+    fn about_manifests(sent: &[Json]) -> Vec<(String, Vec<String>)> {
+        let params = sent.iter().map(|message| message.get("params"));
+        let found = params.filter_map(|params| {
+            let folder = params.get("uri").as_str()?.strip_suffix("/kraken.toml")?;
+            let show = |problem: &Json| {
+                let line = problem.get("range").get("start").get("line").as_usize();
+                let message = problem.get("message").as_str().expect("a message");
+                format!("{} {message}", line.expect("a line") + 1)
+            };
+            let problems = params.get("diagnostics").as_arr().iter().map(show);
+            let name = folder.rsplit('/').next().unwrap_or_default();
+            Some((name.to_string(), problems.collect()))
+        });
+        found.collect()
+    }
+
+    #[test]
+    fn mistakes_in_the_manifest_of_a_project() {
+        let folder = Folder::new("manifest");
+        let write = |path: &str, text: &str| {
+            let path = folder.0.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, text).expect("a file");
+        };
+        let note = |server: &mut Server, method: &str, path: &str, text: &str| {
+            let uri = uri_of(&folder.0.join(path));
+            let document = Json::obj([("uri", uri.as_str().into()), ("text", text.into())]);
+            let change = Json::obj([("text", text.into())]);
+            let params = Json::obj([
+                ("textDocument", document),
+                ("contentChanges", vec![change].into()),
+            ]);
+            let method = format!("textDocument/{method}");
+            about_manifests(&server.handle(&notification(&method, params)))
+        };
+        let on_the_disk = |server: &mut Server| {
+            let method = "workspace/didChangeWatchedFiles";
+            let params = Json::obj([("changes", Vec::new().into())]);
+            about_manifests(&server.handle(&notification(method, params)))
+        };
+        let shop = |problems: &[&str]| {
+            let problems = problems.iter().map(|p| p.to_string()).collect();
+            vec![("shop".to_string(), problems)]
+        };
+        let good = "[package]\nname = \"shop\"\nversion = \"1.0.0\"\n";
+        write("shop/kraken.toml", good);
+        write("shop/src/main.kr", "fn main() {}\n");
+        write("shop/src/web/web.kr", "pub fn f() {}\n");
+        let server = &mut Server::default();
+        assert_eq!(
+            note(server, "didOpen", "shop/src/web/web.kr", "pub fn f() {}\n"),
+            []
+        );
+        assert_eq!(on_the_disk(server), []);
+
+        // Every mistake is shown once, and goes away when it is fixed.
+        let wrong = "[package]\nname = \"shop\"\nversoin = \"1.0.0\"\nentry = \"src/app.kr\"\n";
+        write("shop/kraken.toml", wrong);
+        let mistakes = shop(&[
+            "1 missing `version` in `[package]`",
+            "3 unknown key `versoin` in `[package]`\nhelp: did you mean `version`?",
+            "4 entry file `src/app.kr` does not exist",
+        ]);
+        assert_eq!(on_the_disk(server), mistakes);
+        assert_eq!(on_the_disk(server), []);
+        assert_eq!(
+            note(
+                server,
+                "didChange",
+                "shop/src/web/web.kr",
+                "pub fn g() {}\n"
+            ),
+            []
+        );
+        // An editor that can't watch files gets the news with the next change.
+        write("shop/kraken.toml", good);
+        assert_eq!(
+            note(server, "didChange", "shop/src/web/web.kr", "fn f() {}\n"),
+            shop(&[])
+        );
+
+        // Something that isn't about a place in the file.
+        fs::remove_file(folder.0.join("shop/src/main.kr")).expect("removed");
+        let missing = "1 cannot find default entry file `src/main.kr`\nhelp: create `src/main.kr`, or set `entry` in `[package]` inside `kraken.toml`";
+        assert_eq!(on_the_disk(server), shop(&[missing]));
+        assert_eq!(
+            note(server, "didClose", "shop/src/web/web.kr", ""),
+            shop(&[])
+        );
+        assert_eq!(on_the_disk(server), []);
+
+        // The place where a name was used first.
+        write("shop/kraken.toml", &format!("{good}name = \"b\"\n"));
+        let uri = uri_of(&folder.0.join("shop/src/web/web.kr"));
+        let document = Json::obj([("uri", uri.as_str().into()), ("text", "".into())]);
+        let params = Json::obj([("textDocument", document)]);
+        let sent = server.handle(&notification("textDocument/didOpen", params));
+        let first = &sent[1].get("params").get("diagnostics").as_arr()[0];
+        let related = &first.get("relatedInformation").as_arr()[0];
+        let start = related.get("location").get("range").get("start");
+        assert_eq!(start.get("line").as_usize(), Some(1), "{first}");
+        let message = first.get("message").as_str();
+        assert_eq!(message, Some("duplicate key `name`\ndefined again here"));
+    }
+
+    /// `kraken run` only uses the settings of a `kraken.toml` if it isn't given a file.
+    #[test]
+    fn the_button_for_the_program_of_a_project() {
+        let folder = Folder::new("entry");
+        let shop = folder.0.join("my shop");
+        let main = "fn main() {}\n";
+        for path in ["app/server.kr", "tools/main.kr"] {
+            let path = shop.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, main).expect("a file");
+        }
+        let write = |entry: &str| {
+            let text =
+                format!("[package]\nname = \"shop\"\nversion = \"1\"\nentry = \"{entry}\"\n");
+            fs::write(shop.join("kraken.toml"), text).expect("a file");
+        };
+        let run = |path: &str| {
+            let doc = Doc::open(
+                &uri_of(&shop.join(path)),
+                main.to_string(),
+                &OpenFiles::default(),
+                Reach::Module,
+            );
+            let buttons = doc.run_buttons();
+            let command = buttons.as_arr()[0].get("command").clone();
+            let arguments = command.get("arguments").as_arr().iter();
+            let arguments: Vec<_> = arguments
+                .map(|a| a.as_str().unwrap_or("").to_string())
+                .collect();
+            assert_eq!(arguments[0], uri_of(&shop.join(path)));
+            arguments.get(1).cloned()
+        };
+        write("app/server.kr");
+        assert_eq!(run("app/server.kr"), Some(uri_of(&shop)));
+        assert_eq!(run("tools/main.kr"), None);
+        write("./tools/main.kr");
+        assert_eq!(run("tools/main.kr"), Some(uri_of(&shop)));
+        // With a mistake in the manifest, only the file by itself can run.
+        write("nope.kr");
+        assert_eq!(run("app/server.kr"), None);
+    }
+
+    #[test]
+    fn asking_the_editor_to_watch_the_manifests() {
+        let start = |can_watch: bool| {
+            let files = Json::obj([("dynamicRegistration", can_watch.into())]);
+            let workspace = Json::obj([("didChangeWatchedFiles", files)]);
+            let capabilities = Json::obj([("workspace", workspace)]);
+            let params = Json::obj([("capabilities", capabilities)]);
+            let mut server = Server::default();
+            server.handle(&Json::obj([
+                ("id", 1.into()),
+                ("method", "initialize".into()),
+                ("params", params),
+            ]));
+            server.handle(&notification("initialized", Json::obj([])))
+        };
+        assert!(start(false).is_empty());
+        let sent = start(true);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].get("method").as_str(),
+            Some("client/registerCapability")
+        );
+        let registration = &sent[0].get("params").get("registrations").as_arr()[0];
+        let watchers = registration.get("registerOptions").get("watchers");
+        let pattern = watchers.as_arr()[0].get("globPattern").as_str();
+        assert_eq!(pattern, Some("**/kraken.toml"));
     }
 
     #[test]
