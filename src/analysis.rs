@@ -803,7 +803,7 @@ pub struct Symbol {
     /// True if it is declared with `pub`.
     pub is_pub: bool,
     /// True for an `auto fn close`, which runs by itself.
-    is_auto: bool,
+    pub is_auto: bool,
     /// For an imported name.
     pub origin: Option<Origin>,
     /// Every use after the declaration.
@@ -4694,6 +4694,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4748,6 +4749,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()

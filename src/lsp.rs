@@ -342,12 +342,15 @@ impl Server {
                 .map(|s| Json::obj([("range", doc.range(s))]))
                 .collect::<Vec<_>>()
                 .into()),
-            "textDocument/prepareRename" => Ok(doc
-                .places(pos, false)
-                .into_iter()
-                .filter(|_| !doc.is_self(pos))
-                .find(|s| s.start <= pos && pos <= s.end)
-                .map_or(Json::Null, |s| doc.range(s))),
+            "textDocument/prepareRename" => match doc.fixed_name(pos) {
+                Some(reason) => Err((-32803, reason)),
+                None => Ok(doc
+                    .places(pos, false)
+                    .into_iter()
+                    .filter(|_| !doc.is_self(pos))
+                    .find(|s| s.start <= pos && pos <= s.end)
+                    .map_or(Json::Null, |s| doc.range(s))),
+            },
             "textDocument/rename" => {
                 let name = params.get("newName").as_str().unwrap_or_default();
                 doc.rename(pos, name, &self.open)
@@ -1272,6 +1275,17 @@ impl Doc {
         })
     }
 
+    /// Why the name at this place can't be changed to anything else, if that is so.
+    fn fixed_name(&self, pos: usize) -> Option<String> {
+        let symbol = &self.analysis.symbols[self.meaning_at(pos)?];
+        symbol.is_auto.then(|| {
+            format!(
+                "`{}` has to keep this name, because `auto fn {0}` runs by itself",
+                symbol.name
+            )
+        })
+    }
+
     fn rename(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
         let is_name = lexer::lex(name).is_ok_and(|tokens| {
             matches!(&tokens[..], [t, ..] if matches!(&t.kind, TokenKind::Ident(n) if n == name))
@@ -1294,6 +1308,9 @@ impl Doc {
         let old = &self.analysis.symbols[id];
         if name == old.name {
             return Ok(self.edits(Vec::new()));
+        }
+        if let Some(reason) = self.fixed_name(pos) {
+            return refuse(reason);
         }
         let is_type = matches!(old.kind, Kind::Struct | Kind::Enum | Kind::TypeParam);
         let built_in = PRIMITIVES.contains(&name)
@@ -3413,8 +3430,10 @@ fn return_it() {}
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
+            include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -3463,14 +3482,23 @@ fn return_it() {}
                     let reply = match doc.rename(s.span.start, new, &OpenFiles::default()) {
                         Ok(reply) => reply,
                         Err((_, e)) => {
-                            // It can only refuse if a use on a `T` would keep the old name.
-                            assert!(e.starts_with("can't tell"), "{name}: {}: {e}", s.name);
+                            // It can only refuse if a use on a `T` would keep the old name, or if
+                            // nothing else can have this name.
+                            let is_right = if s.is_auto {
+                                "has to keep"
+                            } else {
+                                "can't tell"
+                            };
+                            assert!(e.contains(is_right), "{name}: {}: {e}", s.name);
                             let places = [s.span].into_iter().chain(s.uses.iter().copied());
                             let edits = places.map(|at| (at, new.to_string())).collect();
                             let after = lint::apply(src, edits);
-                            let found = messages(&after).expect("parses");
-                            assert!(found.len() > before.len(), "{name}: {} in\n{after}", s.name);
-                            refused.fetch_add(1, Relaxed);
+                            let is_broken = match messages(&after) {
+                                Some(found) => found.len() > before.len(),
+                                None => s.is_auto,
+                            };
+                            assert!(is_broken, "{name}: {} in\n{after}", s.name);
+                            refused.fetch_add(usize::from(!s.is_auto), Relaxed);
                             continue;
                         }
                     };
@@ -3878,6 +3906,43 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         ] {
             assert!(!has(src), "{src}");
         }
+    }
+
+    /// Only `close` can run by itself. A normal function called `close` can get any name.
+    #[test]
+    fn renaming_the_function_that_closes() {
+        let asked = |src: &str, method: &str| {
+            let reply = ask(src, method, vec![("newName", "stop".into())]);
+            let refused = reply.get("error").get("message").as_str().map(String::from);
+            refused.map_or_else(|| Ok(reply.get("result").clone()), Err)
+        };
+        let program = |start: &str, name: &str, call: &str| {
+            format!(
+                "struct S {{\n    n: int\n\n    {start} {name}(self) {{ print(self.n) }}\n}}\nfn main() {{\n    let s = S(n: 1)\n    s.{call}()\n}}\n"
+            )
+        };
+        let reason = "`close` has to keep this name, because `auto fn close` runs by itself";
+        for (name, call) in [("|close", "close"), ("close", "clo|se")] {
+            for start in ["auto fn", "pub auto fn"] {
+                let src = program(start, name, call);
+                for method in ["rename", "prepareRename"] {
+                    assert_eq!(asked(&src, method), Err(reason.to_string()), "{src}");
+                }
+            }
+            let src = program("fn", name, call);
+            assert!(!asked(&src, "prepareRename").expect("a range").is_null());
+            let after = edited(
+                &src,
+                asked(&src, "rename")
+                    .expect("edits")
+                    .get("changes")
+                    .get(URI),
+            );
+            assert_eq!(after, program("fn", "stop", "stop"));
+        }
+        // The other names around it can still change.
+        let src = program("auto fn", "close", "close").replace("s.close", "|s.close");
+        assert!(asked(&src, "rename").is_ok());
     }
 
     #[test]
@@ -5015,7 +5080,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                         .unresolved_args
                                         .iter()
                                         .any(|u| u.1.span.start == pos);
-                            if !is_built_in(old) && !is_open {
+                            if !is_built_in(old) && !is_open && old != "auto" {
                                 unknown
                                     .lock()
                                     .unwrap()
@@ -5031,7 +5096,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                             Ok(reply) => reply,
                             Err((_, e)) => {
                                 // Changing the places that are known has to break something.
-                                assert!(e.starts_with("can't tell"), "{place}: {e}");
+                                let is_right = ["can't tell", "`close` has to keep"];
+                                let is_right = is_right.iter().any(|start| e.starts_with(start));
+                                assert!(is_right, "{place}: {e}");
                                 let places = doc.places(pos, false).into_iter();
                                 let edits = places.map(|at| (at, new.to_string())).collect();
                                 let reply = doc.edits(edits);
