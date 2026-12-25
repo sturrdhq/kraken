@@ -20,7 +20,6 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 
 /* ---- Asking the program to stop ----
@@ -298,6 +297,9 @@ KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stop
     return kr_net_ready_as(fd, events, limit, stops, seen.changes);
 }
 
+/* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. */
+KR_UNUSED static void kr_net_close(int* fd) { kr_poll_close(fd); }
+
 /* ---- Making connections ---- */
 
 KR_UNUSED static int kr_net_set(int fd, int level, int option, int value) {
@@ -318,26 +320,8 @@ KR_UNUSED static int kr_net_prepare(int fd) {
     return err;
 }
 
-/* On macOS a program starts with a limit of 256 open files, and often 1,024 on Linux.
- * That is too few for a server. This raises it as far as the system allows, but not
- * above 65,536: programs that this one starts get the same limit, and some of them
- * close every number up to the limit first. */
-KR_UNUSED static void kr_net_more_files(void) {
-    const rlim_t want = 65536;
-    struct rlimit r;
-    if (getrlimit(RLIMIT_NOFILE, &r) != 0 || r.rlim_cur >= want) return;
-    rlim_t before = r.rlim_cur;
-    r.rlim_cur = r.rlim_max < want ? r.rlim_max : want;
-    if (setrlimit(RLIMIT_NOFILE, &r) == 0) return;
-    /* Some versions of macOS allow no more than this. */
-    r.rlim_cur = 10240;
-    if (before < r.rlim_cur && r.rlim_cur <= r.rlim_max) setrlimit(RLIMIT_NOFILE, &r);
-}
-
-static pthread_once_t kr_net_once = PTHREAD_ONCE_INIT;
-
 KR_UNUSED static int kr_net_socket(int family, int* out) {
-    pthread_once(&kr_net_once, kr_net_more_files);
+    kr_sys_more_files();
 #if defined(__linux__)
     *out = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 #else
@@ -501,7 +485,7 @@ KR_UNUSED static int kr_net_connect_to(const struct sockaddr* a, socklen_t len, 
             err = ECONNREFUSED;
         }
     }
-    if (err != 0) kr_sys_close(out);
+    if (err != 0) kr_net_close(out);
     return err;
 }
 
@@ -602,9 +586,6 @@ KR_UNUSED static int kr_net_write(int fd, KrStrView data, int64_t timeout_ms) {
 KR_UNUSED static int kr_net_end_writing(int fd) {
     return shutdown(fd, SHUT_WR) == 0 ? 0 : errno;
 }
-
-/* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. */
-KR_UNUSED static void kr_net_close(int* fd) { kr_poll_close(fd); }
 
 /* Closes a connection so that the other side can still read all that was written. If
  * something it sent has not been read, a plain `kr_net_close` makes the system throw

@@ -71,6 +71,16 @@ static KrPoll kr_poll_all = {.lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1, .wake 
 
 KR_UNUSED static bool kr_poll_is_open(void) { return atomic_load(&kr_poll_all.fd) >= 0; }
 
+#if !defined(__linux__)
+/* Gives these to kqueue. Returns 0 or an error of the system. */
+KR_UNUSED static int kr_poll_tell(int fd, const struct kevent* e, int n) {
+    int r;
+    do r = kevent(fd, e, n, NULL, 0, NULL);
+    while (r != 0 && errno == EINTR);
+    return r == 0 ? 0 : errno;
+}
+#endif
+
 /* Returns 0 or an error of the system. */
 KR_UNUSED static int kr_poll_open_now(int* out) {
 #if defined(__linux__)
@@ -93,8 +103,8 @@ KR_UNUSED static int kr_poll_open_now(int* out) {
     if (fd < 0) return errno;
     struct kevent e;
     EV_SET(&e, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || kevent(fd, &e, 1, NULL, 0, NULL) != 0) {
-        int err = errno;
+    int err = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 ? kr_poll_tell(fd, &e, 1) : errno;
+    if (err != 0) {
         close(fd);
         return err;
     }
@@ -207,7 +217,8 @@ KR_UNUSED static int kr_poll_ask(KrPollFile* f, int fd, unsigned what) {
     int n = 0;
     if (what & KR_POLL_IN) EV_SET(&e[n++], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
     if (what & KR_POLL_OUT) EV_SET(&e[n++], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(all, e, n, NULL, 0, NULL) != 0 && errno != EINTR) return errno;
+    int err = kr_poll_tell(all, e, n);
+    if (err != 0) return err;
 #endif
     f->asked = what;
     return 0;
@@ -337,7 +348,7 @@ KR_UNUSED static void kr_poll_stop_waiting(void) {
 #else
     struct kevent e;
     EV_SET(&e, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-    kevent(atomic_load(&kr_poll_all.fd), &e, 1, NULL, 0, NULL);
+    kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1);
 #endif
 }
 

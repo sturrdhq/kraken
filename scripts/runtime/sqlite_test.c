@@ -838,6 +838,11 @@ static void fails_to_write(void* args) {
  * turn it is. */
 static void turns(void) {
     const int n = (int)KR_THREADS_MOST + 20;
+    /* As on a Mac where nobody has changed it. The first database raises it. */
+    struct rlimit files;
+    CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0, "limit");
+    files.rlim_cur = 256;
+    CHECK(setrlimit(RLIMIT_NOFILE, &files) == 0, "limit");
     KrDb db = open_db("turns.db");
     OK(kr_db_exec(db, S("CREATE TABLE turns(n); INSERT INTO turns VALUES (0)"), &why));
     OK(kr_db_begin(db, true, &why)); /* nobody can start before all of them are there */

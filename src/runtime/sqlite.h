@@ -304,6 +304,7 @@ KR_UNUSED static int kr_db_open_as(KrStrView path, int64_t wait_ms, bool read_on
     if (err != 0) return kr_db_refuse(err, why);
     const char* file = (const char*)name.ptr;
     if (pthread_once(&kr_db_once, kr_db_start) != 0) kr_panic("could not start SQLite");
+    kr_sys_more_files(); /* each open database needs two or three */
 
     /* Without SQLITE_OPEN_URI, a name that starts with "file:" is only a name. */
     int flags = read_only ? KR_SQLITE_OPEN_READONLY : KR_SQLITE_OPEN_READWRITE | KR_SQLITE_OPEN_CREATE;

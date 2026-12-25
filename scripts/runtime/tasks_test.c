@@ -11,6 +11,7 @@
  *   tasks_test os_threads  tasks with a thread of their own
  *   tasks_test memory      stacks give back what they do not need
  *   tasks_test parked      the program ends while tasks wait
+ *   tasks_test running     the program ends while tasks run
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
@@ -742,6 +743,34 @@ static int64_t cpu_us(void) {
     return (int64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000 + u.ru_utime.tv_usec + u.ru_stime.tv_usec;
 }
 
+static void runs_on(void* args) {
+    (void)args;
+    atomic_fetch_add(&arrived, 1);
+    for (size_t i = 0;; i++) {
+        size_t size = 16 + i * 37 % 5000;
+        char* block = (char*)kr_xmalloc(size);
+        block[0] = 1;
+        if (i % 7 == 0) kr_task_yield();
+        kr_free(block, size);
+    }
+}
+
+static void ends_at_once(void* args) { (void)args; }
+
+static void spawns_on(void* args) {
+    (void)args;
+    atomic_fetch_add(&arrived, 1);
+    for (;;) kr_spawn(ends_at_once, NULL, 0);
+}
+
+/* `main` returns after this. */
+static void running(void) {
+    for (int i = 0; i < 10; i++) kr_spawn(runs_on, NULL, 0);
+    for (int i = 0; i < 2; i++) kr_spawn(spawns_on, NULL, 0);
+    for (int i = 0; i < 2; i++) kr_spawn_os(runs_on, NULL, 0);
+    wait_for(&arrived, 14);
+}
+
 static void quiet(void) {
     kr_tasks_limit(1000);
     for (int i = 0; i < 500; i++) spawn_at_gate();
@@ -854,6 +883,8 @@ int main(int argc, char** argv) {
         memory();
     } else if (strcmp(mode, "parked") == 0) {
         parked();
+    } else if (strcmp(mode, "running") == 0) {
+        running();
     } else if (strcmp(mode, "quiet") == 0) {
         quiet();
     } else if (strcmp(mode, "race") == 0) {

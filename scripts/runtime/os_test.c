@@ -507,6 +507,10 @@ static void check_gone(KrStr number) {
     CHECK(false, "a program it started is still running");
 }
 
+/* For programs that end by themselves. It only has to catch one that hangs: on a busy
+ * computer, starting a program with ThreadSanitizer has taken more than 20 s. */
+#define EXEC_LIMIT_MS 100000
+
 static void exec_basics(void) {
     KrExecDone d;
     /* Everything here would mean something to a shell. */
@@ -518,9 +522,9 @@ static void exec_basics(void) {
     CHECK(d.err.len == 0 && !d.timed_out && !d.too_much_output, "args");
     kr_exec_done_drop(&d);
 
-    d = run("exit", "42", lit(""), 20000, 100);
+    d = run("exit", "42", lit(""), EXEC_LIMIT_MS, 100);
     CHECK(ended_with(&d, 42, 0), "exit code");
-    d = run("signal", "15", lit(""), 20000, 100);
+    d = run("signal", "15", lit(""), EXEC_LIMIT_MS, 100);
     CHECK(ended_with(&d, -1, 15), "signal");
 
     CHECK(kr_fs_make_folder(lit("folder")) == 0, "make");
@@ -572,7 +576,7 @@ static void write_script(const char* path, const char* text, mode_t mode) {
 
 static int try_name(const char* name, KrExecDone* d) {
     KrStrView args[] = {lit(name)};
-    KrExec job = {.args = args, .arg_count = 1, .timeout_ms = 20000, .max_output = 1000, .keep_env = true};
+    KrExec job = {.args = args, .arg_count = 1, .timeout_ms = EXEC_LIMIT_MS, .max_output = 1000, .keep_env = true};
     int err = kr_exec(&job, d);
     kr_str_drop(&d->out);
     kr_str_drop(&d->err);
@@ -607,7 +611,7 @@ static void exec_names(void) {
         CHECK(try_name("./bin/kr-plain", &d) == ENOEXEC, "a shell ran a file that is not a program");
     }
     KrStrView arg = lit("./kr-good");
-    KrExec job = {.args = &arg, .arg_count = 1, .dir = lit("bin"), .timeout_ms = 20000, .max_output = 9};
+    KrExec job = {.args = &arg, .arg_count = 1, .dir = lit("bin"), .timeout_ms = EXEC_LIMIT_MS, .max_output = 9};
     CHECK(kr_exec(&job, &d) == 0 && d.code == 6, "a path that starts in the given folder");
     CHECK(try_name("bin", &d) == ENOENT && try_name("./bin", &d) == EACCES, "a folder is not a program");
     CHECK(mkfifo("queue", 0755) == 0, "make a pipe with a name");
@@ -635,10 +639,10 @@ static void exec_streams(void) {
     KrExecDone d = run("cat", NULL, view(&large), 60000, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && kr_str_eq(d.out, large) && kr_str_eq(d.err, large), "cat");
     kr_exec_done_drop(&d);
-    d = run("cat", NULL, lit(""), 20000, SIZE_MAX);
+    d = run("cat", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && d.out.len == 0, "cat nothing");
     /* It closes its input, so writing fails and sends this program SIGPIPE. */
-    d = run("no-input", NULL, view(&large), 20000, SIZE_MAX);
+    d = run("no-input", NULL, view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && is(d.out, "fine"), "a program that does not read");
     kr_exec_done_drop(&d);
     sigset_t waiting;
@@ -647,22 +651,22 @@ static void exec_streams(void) {
     sigset_t blocked;
     pthread_sigmask(SIG_BLOCK, NULL, &blocked);
     CHECK(!sigismember(&blocked, SIGPIPE), "SIGPIPE is still blocked");
-    d = run("exit", "9", view(&large), 20000, SIZE_MAX);
+    d = run("exit", "9", view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 9, 0), "a program that ends without reading");
     kr_str_drop(&large);
 
-    d = run("write", "100000", lit(""), 20000, 100000);
+    d = run("write", "100000", lit(""), EXEC_LIMIT_MS, 100000);
     CHECK(ended_with(&d, 0, 0) && d.out.len == 100000 && !d.too_much_output, "exactly the most");
     kr_exec_done_drop(&d);
-    d = run("write", "100001", lit(""), 20000, 100000);
+    d = run("write", "100001", lit(""), EXEC_LIMIT_MS, 100000);
     CHECK(d.out.len == 100000 && d.too_much_output && !d.timed_out, "one byte too much");
     kr_exec_done_drop(&d);
-    d = run("write", "1", lit(""), 20000, 0);
+    d = run("write", "1", lit(""), EXEC_LIMIT_MS, 0);
     CHECK(d.out.ptr == NULL && d.too_much_output, "no output allowed");
-    d = run("flood", NULL, lit(""), 20000, 1000000);
+    d = run("flood", NULL, lit(""), EXEC_LIMIT_MS, 1000000);
     CHECK(ended_with(&d, -1, SIGKILL) && d.out.len == 1000000 && d.too_much_output, "endless output");
     kr_exec_done_drop(&d);
-    d = run("flood", "errors", lit(""), 20000, 1000000);
+    d = run("flood", "errors", lit(""), EXEC_LIMIT_MS, 1000000);
     CHECK(ended_with(&d, -1, SIGKILL) && d.err.len == 1000000 && d.too_much_output, "endless errors");
     kr_exec_done_drop(&d);
 }
@@ -677,7 +681,7 @@ static void exec_endings(void) {
     d = run("sleep", NULL, lit(""), 0, SIZE_MAX);
     CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "no time at all");
     kr_exec_done_drop(&d);
-    d = run("quiet", NULL, lit(""), 20000, SIZE_MAX);
+    d = run("quiet", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 5, 0), "a program that closes its output");
 
     /* What it started has the pipes open, but must not make us wait. */
@@ -716,7 +720,7 @@ static void exec_clean(void) {
     /* Files and signal settings of this program that the new one must not get. */
     int extra = open("/dev/null", O_RDONLY);
     CHECK(extra > 2 && dup2(extra, 77) == 77, "open");
-    KrExecDone d = run("files", NULL, lit(""), 20000, SIZE_MAX);
+    KrExecDone d = run("files", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "open files");
     kr_exec_done_drop(&d);
     close(extra);
@@ -730,9 +734,9 @@ static void exec_clean(void) {
     signal(SIGINT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
-    d = run("signals", NULL, lit(""), 20000, SIZE_MAX);
+    d = run("signals", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && d.out.len == 0, "signal settings");
-    d = run("exit", "7", lit(""), 20000, SIZE_MAX);
+    d = run("exit", "7", lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 7, 0), "exit code when SIGCHLD was ignored");
     signal(SIGINT, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
@@ -747,7 +751,15 @@ static void exec_all(void) {
     exec_endings();
     exec_clean();
     CHECK(open_files() == before, "a file was left open");
-    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "a zombie was left");
+    /* After `posix_spawn` has failed, macOS still counts a child that nobody can wait for.
+     * It goes away by itself, usually within a few milliseconds. `emulated` does that. */
+    pid_t left;
+    int64_t start = kr_time_timer_ns();
+    while ((left = waitpid(-1, NULL, WNOHANG)) == 0) {
+        CHECK(kr_time_timer_ns() - start < 20 * (int64_t)1000000000, "a child is still running");
+        kr_time_sleep_ms(1);
+    }
+    CHECK(left == -1 && errno == ECHILD, "a zombie was left");
 }
 
 static void closed(void) {
@@ -755,7 +767,7 @@ static void closed(void) {
     close(0);
     close(1);
     close(2);
-    KrExecDone d = run("cat", NULL, lit("text"), 20000, SIZE_MAX);
+    KrExecDone d = run("cat", NULL, lit("text"), EXEC_LIMIT_MS, SIZE_MAX);
     bool ok = d.code == 0 && is(d.out, "text") && is(d.err, "text");
     kr_exec_done_drop(&d);
     CHECK(dup2(errors, 2) == 2 && ok, "files 0, 1 and 2 were closed");

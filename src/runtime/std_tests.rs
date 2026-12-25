@@ -963,6 +963,7 @@ fn many_tasks_share_a_few_threads() {
         "os_threads",
         "memory",
         "parked",
+        "running",
         "quiet",
         // The same, while one of the threads waits for connections.
         "net_storm",
