@@ -36,6 +36,9 @@ const KEYWORDS: [&str; 23] = [
     "continue", "return", "fails", "fail", "try", "true", "false", "none", "as", "pub", "import",
 ];
 
+/// Words that start a declaration, but can be names everywhere else.
+const DECLARES: [&str; 2] = ["const", "test"];
+
 /// What the protocol calls a field in a list of completions.
 const FIELD: usize = 5;
 
@@ -758,7 +761,7 @@ fn capabilities() -> Json {
                     "legend",
                     Json::obj([
                         ("tokenTypes", types.into()),
-                        ("tokenModifiers", Vec::new().into()),
+                        ("tokenModifiers", vec!["readonly".into()].into()),
                     ]),
                 ),
                 ("full", true.into()),
@@ -3412,8 +3415,15 @@ impl Doc {
             }
         }
         if before.last()?.kind == TokenKind::Pub {
-            let words: &[&str] = &["fn", "struct", "enum"];
-            return Some(&words[..if depth(before) > 0 { 1 } else { 3 }]);
+            let words: &[&str] = &["fn", "struct", "enum", "const"];
+            return Some(&words[..if depth(before) > 0 { 1 } else { 4 }]);
+        }
+        let (word, earlier) = before.split_last()?;
+        let declares = |word: &str| DECLARES.contains(&word);
+        if matches!(&word.kind, TokenKind::Ident(name) if declares(name))
+            && (starts_item(earlier) || earlier.last().is_some_and(|t| t.kind == TokenKind::Pub))
+        {
+            return Some(&[]);
         }
         let start = before.iter().rposition(|t| t.kind == TokenKind::Import)?;
         let line = &before[start + 1..];
@@ -3756,7 +3766,9 @@ impl Doc {
                 items.push(item(name, 25, "type parameter", ""));
             }
         }
-        for (name, signature, doc) in BUILTIN_FUNCTIONS {
+        // A program can have its own `replace` or `assert`.
+        let built_in = BUILTIN_FUNCTIONS.iter();
+        for &(name, signature, doc) in built_in.filter(|b| !seen.contains(&b.0)) {
             let text = if snippets {
                 format!("{name}($0)")
             } else {
@@ -3766,7 +3778,10 @@ impl Doc {
         }
         let types = PRIMITIVES.iter().filter(|&&t| t != "str");
         items.extend(types.map(|t| item(t, 25, "type", &type_doc(t))));
-        items.extend(KEYWORDS.iter().map(|k| item(k, 14, "keyword", "")));
+        let before = &self.tokens[..self.tokens.partition_point(|t| is_before(t, pos))];
+        let more = DECLARES.iter().filter(|_| starts_item(before));
+        let keywords = KEYWORDS.iter().chain(more);
+        items.extend(keywords.map(|k| item(k, 14, "keyword", "")));
         items
     }
 
@@ -3992,14 +4007,17 @@ impl Doc {
 
     /// Every name with its kind, so editors can colour a parameter differently from a function.
     fn semantic_tokens(&self) -> Json {
-        let mut marks: Vec<(Span, usize)> = Vec::new();
+        let mut marks: Vec<(Span, usize, usize)> = Vec::new();
         for (id, s) in self.analysis.symbols.iter().enumerate() {
             // Editors colour `self` like a keyword.
             if s.name == "self" {
                 continue;
             }
             let target = self.analysis.target(id);
-            let kind = match self.analysis.symbols[target].kind {
+            let kind = self.analysis.symbols[target].kind;
+            // Without `readonly`, editors colour a constant like any other variable.
+            let modifiers = usize::from(kind == Kind::Const);
+            let kind = match kind {
                 Kind::Struct => 0,
                 Kind::Enum => 1,
                 Kind::Variant => 2,
@@ -4018,18 +4036,18 @@ impl Doc {
             let declared = Some(&s.span).filter(|_| !is_text);
             let spans = declared.into_iter().chain(&s.uses);
             let spans = spans.filter(|&&span| self.is_here(span));
-            marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));
+            marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind, modifiers)));
         }
-        marks.sort_by_key(|(span, _)| span.start);
-        marks.dedup_by_key(|(span, _)| span.start);
+        marks.sort_by_key(|(span, ..)| span.start);
+        marks.dedup_by_key(|(span, ..)| span.start);
         // Each position is written relative to the one before it.
         let mut data: Vec<Json> = Vec::new();
         let (mut last_line, mut last_column) = (0, 0);
-        for (span, kind) in marks {
+        for (span, kind, modifiers) in marks {
             let (line, column) = self.line_column(span.start);
             let length = self.text.src[span.start..span.end].encode_utf16().count();
             let from = if line == last_line { last_column } else { 0 };
-            for n in [line - last_line, column - from, length, kind, 0] {
+            for n in [line - last_line, column - from, length, kind, modifiers] {
                 data.push(n.into());
             }
             (last_line, last_column) = (line, column);
@@ -4070,6 +4088,13 @@ fn uri_of(path: &Path) -> String {
         }
     }
     uri
+}
+
+/// True if a new declaration can start after these words, at the top of a file.
+fn starts_item(before: &[Token]) -> bool {
+    use TokenKind::{Newline, RBrace, Semicolon};
+    let last = before.last().map(|t| &t.kind);
+    matches!(last, None | Some(Newline | RBrace | Semicolon)) && depth(before) == 0
 }
 
 /// How many `{` are still open after these words.
@@ -5594,6 +5619,25 @@ fn return_it() {}
         assert_eq!(data, want.map(Some));
     }
 
+    /// Editors have a colour of their own for constants, which are variables that are `readonly`.
+    #[test]
+    fn semantic_tokens_of_constants() {
+        let src = "|const A: int = 1\nfn main() {\n    let b = A\n    print(b)\n}";
+        let reply = ask(src, "semanticTokens/full", Vec::new());
+        let data = reply.get("result").get("data");
+        let data: Vec<_> = data.as_arr().iter().filter_map(Json::as_usize).collect();
+        let marks: Vec<_> = data.chunks(5).map(|m| (m[3], m[4])).collect();
+        assert_eq!(marks, [(6, 1), (4, 0), (6, 0), (6, 1), (6, 0)]);
+        assert_eq!(
+            capabilities()
+                .get("capabilities")
+                .get("semanticTokensProvider")
+                .get("legend")
+                .get("tokenModifiers"),
+            &vec!["readonly".into()].into()
+        );
+    }
+
     #[test]
     fn the_outline_nests_fields() {
         let reply = ask(
@@ -5975,6 +6019,7 @@ fn return_it() {}
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
@@ -6288,6 +6333,116 @@ fn return_it() {}
         assert!(at("for u in us { u.| }").contains(&"age".to_string()));
     }
 
+    /// What `|` shows about the call it is in: `insert(index: usize, item: T)`.
+    fn call_help(marked: &str) -> Option<String> {
+        let reply = ask(marked, "signatureHelp", Vec::new());
+        let first = reply.get("result").get("signatures").as_arr().first();
+        first?.get("label").as_str().map(String::from)
+    }
+
+    /// The methods that change a list, and the one that goes through the keys of a map.
+    #[test]
+    fn methods_that_change_a_list() {
+        let body = |line: &str| {
+            format!(
+                "fn main() {{\n    let mut xs = [\"a\"]\n    let mut m = [\"a\": 1]\n    let mut at: usize = 0\n    {line}\n}}\n"
+            )
+        };
+        for (call, signature, about) in [
+            (
+                "xs.insert(0, \"b\")",
+                "insert(index: usize, item: T)",
+                "Puts an item",
+            ),
+            (
+                "xs.remove(0)",
+                "remove(index: usize) -> T?",
+                "Takes out the item",
+            ),
+            ("xs.append([\"b\"])", "append(list: [T])", "Moves all items"),
+            (
+                "xs.truncate(1)",
+                "truncate(len: usize)",
+                "Keeps the first `len` items",
+            ),
+            ("xs.clear()", "clear()", "Removes all items."),
+            ("xs.reverse()", "reverse()", "Turns the order"),
+            (
+                "m.next_key(&mut at)",
+                "next_key(at: &mut usize) -> &K?",
+                "Borrows the next key",
+            ),
+        ] {
+            let shown = hover(&body(&call.replacen('.', ".|", 1)));
+            assert!(
+                shown.contains(&format!("\n{signature}\n")),
+                "{call}: {shown}"
+            );
+            assert!(shown.contains(about), "{call}: {shown}");
+            let help = call_help(&body(&call.replacen('(', "(|", 1)));
+            assert_eq!(help.as_deref(), Some(signature), "{call}");
+        }
+        for (line, want) in [
+            ("let old| = xs.remove(0)", "let old: &str?"),
+            ("let old| = xs.remove(0) else \"\"", "let old: &str"),
+            ("let key| = m.next_key(&mut at)", "let key: &&str?"),
+        ] {
+            let shown = hover(&body(line));
+            assert!(shown.contains(&format!("\n{want}\n")), "{line}: {shown}");
+        }
+        // The length of an array is part of its type, so it has none of these.
+        let array = labels("fn f(xs: &mut [int; 2]) {\n    xs.|\n}\n");
+        assert!(array.contains(&"swap".to_string()), "{array:?}");
+        for name in ["insert", "remove", "append", "truncate", "clear", "reverse"] {
+            assert!(!array.contains(&name.to_string()), "{name}");
+        }
+    }
+
+    /// `replace` and `assert` are part of the language, unless the program has its own.
+    #[test]
+    fn built_in_functions_and_own_ones() {
+        const BUILT_IN: &str = "replace(place: &mut T, value: T) -> T";
+        let main = |line: &str| format!("fn main() {{\n    let mut a = 1\n    {line}\n}}\n");
+        let shown = hover(&main("print(repl|ace(&mut a, 2))"));
+        assert!(shown.contains(BUILT_IN) && shown.contains("returns the old one"));
+        assert!(hover(&main("let old| = replace(&mut a, 2)")).contains("\nlet old: int\n"));
+        let help = call_help(&main("replace(&mut a, |2)"));
+        assert_eq!(help.as_deref(), Some(BUILT_IN));
+
+        let own = "/// Mine.\nfn replace(text: &str) -> bool { return text == \"\" }\nfn assert(n: int) {}\n";
+        let import = "import { replace, assert } from \"a\"\n";
+        let count = |src: &str, name: &str| labels(src).iter().filter(|l| *l == name).count();
+        for name in ["replace", "assert"] {
+            for before in ["", own, import] {
+                let src = format!("{before}{}", main("|"));
+                assert_eq!(count(&src, name), 1, "{name}: {src}");
+            }
+        }
+        let own = |line: &str| format!("{own}{}", main(line));
+        let shown = hover(&own("repl|ace(\"a\")"));
+        assert!(shown.contains("fn replace(text: &str) -> bool") && shown.contains("Mine."));
+        assert!(hover(&own("let b| = replace(\"a\")")).contains("\nlet b: bool\n"));
+        let help = call_help(&own("replace(|\"a\")"));
+        assert_eq!(help.as_deref(), Some("replace(text: &str) -> bool"));
+        let help = call_help(&own("assert(|1)"));
+        assert_eq!(help.as_deref(), Some("assert(n: int)"));
+        let src = own("print(repl|ace(\"a\"))");
+        let plain = src.replace('|', "");
+        let new = plain
+            .replace("fn replace", "fn is_none")
+            .replace("(replace(", "(is_none(");
+        let reply = ask(&src, "rename", vec![("newName", "is_none".into())]);
+        let after = edited(&src, reply.get("result").get("changes").get(URI));
+        assert_eq!(after, new);
+        // Its new name can't be one that means something in every file.
+        let refused = ask(
+            &own("print(repl|ace(\"a\"))"),
+            "rename",
+            vec![("newName", "print".into())],
+        );
+        assert!(!refused.get("error").is_null());
+    }
+
     /// What is behind a `&` can't change, so nothing that would change it is offered.
     #[test]
     fn functions_that_change_something() {
@@ -6301,12 +6456,15 @@ fn return_it() {}
             (
                 "[int]",
                 &["len", "is_empty", "get"],
-                &["len", "is_empty", "push", "pop", "get", "swap"],
+                &[
+                    "len", "is_empty", "push", "pop", "get", "swap", "insert", "remove", "append",
+                    "truncate", "clear", "reverse",
+                ],
             ),
             (
                 "[int: int]",
-                &["len", "is_empty", "contains", "get"],
-                &["len", "is_empty", "contains", "get", "remove"],
+                &["len", "is_empty", "contains", "get", "next_key"],
+                &["len", "is_empty", "contains", "get", "remove", "next_key"],
             ),
             ("Down", &["n", "left"], &["n", "next", "left"]),
         ] {
@@ -6651,6 +6809,7 @@ fn return_it() {}
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
@@ -6658,6 +6817,7 @@ fn return_it() {}
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
+            include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
@@ -7348,12 +7508,19 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("import { A } |", &["from"]),
             ("import {\n    A\n} |", &["from"]),
             ("import \"a\"\nimport B |\n\nfn main() {}", &["from", "as"]),
-            ("pub |", &["fn", "struct", "enum"]),
-            ("pub |\nfn main() {}", &["fn", "struct", "enum"]),
+            ("pub |", &["fn", "struct", "enum", "const"]),
+            ("pub |\nfn main() {}", &["fn", "struct", "enum", "const"]),
             ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
             ("enum S {\n    A\n    pub |\n}", &["fn"]),
-            ("struct S { a: int }\npub s|", &["fn", "struct", "enum"]),
+            (
+                "struct S { a: int }\npub s|",
+                &["fn", "struct", "enum", "const"],
+            ),
+            // A new name comes next.
+            ("const |", &[]),
+            ("pub const A|", &[]),
+            ("fn main() {}\ntest |", &[]),
             // Another file declares these.
             ("import \"a\"\nfn main() { a.| }", &[]),
             ("import \"a\"\nfn main() { let b = a.B.| }", &[]),
@@ -7371,6 +7538,21 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert!(labels("import \"a\"\n|").contains(&"struct".to_string()));
         assert!(labels("import { A } from \"a\"\n|").contains(&"struct".to_string()));
         assert!(labels("import \"a\"\nfn f(x: |").contains(&"a".to_string()));
+        // `const` and `test` only start something at the top of a file.
+        for (src, declares) in [
+            ("|", true),
+            ("import \"a\"\nc|", true),
+            ("fn main() {}\n|", true),
+            ("const A = 1; |", true),
+            ("const A = |", false),
+            ("fn main() {\n    |\n}", false),
+            ("fn main() {\n    const |\n}", false),
+        ] {
+            let found = labels(src);
+            for word in DECLARES {
+                assert_eq!(found.iter().any(|l| l == word), declares, "{src}: {word}");
+            }
+        }
     }
 
     #[test]
@@ -8268,6 +8450,93 @@ fn main() {
         });
         assert_ne!(folder_name(changed), name);
         assert_ne!(folder_name(library_files().skip(1)), name);
+    }
+
+    /// The modules that the runtime implements work like the others: their functions are offered and
+    /// explained, and lead to a file that can be opened.
+    #[test]
+    fn modules_of_the_runtime() {
+        const MAIN: &str = "\
+import \"std/os\"
+import \"std/clock\"
+import \"std/fs\"
+import { run, Output } from \"std/exec\"
+
+fn main() {
+    let home = os.env(\"HOME\")
+    let start = clock.now_ms()
+    let bytes = fs.read_bytes(\"a\") else []
+    let done: Output = run(\"ls\", &[], 1000) else { return }
+    print(home, start, bytes, done.stdout)
+}
+";
+        let cache = Folder::new("runtime");
+        let server = &mut with_library(&cache, &[("main.kr", MAIN)]);
+        for (at, file, signature, about) in [
+            (
+                ("os.", "env"),
+                "os/os.kr",
+                "fn os.env(name: &str) -> str?",
+                "environment variable",
+            ),
+            (
+                ("clock.", "now_ms"),
+                "clock/clock.kr",
+                "fn clock.now_ms() -> int",
+                "wall-clock time",
+            ),
+            (
+                ("fs.", "read_bytes"),
+                "fs/fs.kr",
+                "fn fs.read_bytes(path: &str) -> [u8] fails str",
+                "raw bytes",
+            ),
+            (
+                (": ", "Output"),
+                "exec/exec.kr",
+                "struct Output",
+                "captured result",
+            ),
+            (
+                ("done.", "stdout"),
+                "exec/exec.kr",
+                "stdout: str",
+                "standard output",
+            ),
+        ] {
+            let found = ask_in(server, "main.kr", at, "definition", &[]);
+            let found = found.get("result");
+            let (path, name) = on_the_disk(found.get("uri"), found.get("range"));
+            assert!(
+                path.ends_with(file) && name == at.1,
+                "{at:?}: {path:?} {name}"
+            );
+            let shown = ask_in(server, "main.kr", at, "hover", &[]);
+            let shown = shown.get("result").get("contents").get("value");
+            let shown = shown.as_str().unwrap_or_default().to_string();
+            assert!(shown.contains(signature), "{at:?}: {shown}");
+            assert!(shown.contains(about), "{at:?}: {shown}");
+        }
+        for (before, want) in [
+            ("os.", &["args", "env", "exit"][..]),
+            ("clock.", &["now_ms", "sleep_ms", "http_date"]),
+            ("fs.", &["read_file", "read_bytes"]),
+            ("done.", &["code", "stdout", "stderr", "timed_out"]),
+        ] {
+            let word = MAIN.split_once(before).unwrap().1;
+            let word = &word[..word.find(|c| !is_word(c)).unwrap()];
+            let found = ask_in(server, "main.kr", (before, word), "completion", &[]);
+            let found = found.get("result").as_arr();
+            let found: Vec<_> = found
+                .iter()
+                .filter_map(|i| i.get("label").as_str())
+                .collect();
+            assert!(
+                want.iter().all(|name| found.contains(name)),
+                "{before}: {found:?}"
+            );
+        }
+        assert_eq!(errors_in(server, "main.kr"), [""; 0]);
     }
 
     /// An opened copy is a file like any other: it finds its own imports, and has no problems.
@@ -9874,17 +10143,17 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
 
     #[test]
     fn quick_fixes_put_every_import_back() {
-        // Nothing says what a name was before `as`, so only the other ones can come back.
+        // Nothing says what a name was before `as`, so only the other ones can come back. Without its
+        // import, `replace` is the built-in function, so nothing says that the import is missing.
         let imports = |doc: &Doc| {
-            let has_alias = |import: &Import| match &import.kind {
+            let is_built_in = |name: &Ident| BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name.name);
+            let is_lost = |import: &Import| match &import.kind {
                 ImportKind::Module { alias } => alias.is_some(),
-                ImportKind::Names { names, .. } => names.iter().any(|n| n.alias.is_some()),
+                ImportKind::Names { names, .. } => names
+                    .iter()
+                    .any(|n| n.alias.is_some() || is_built_in(&n.name)),
             };
-            let imports = doc
-                .program
-                .imports
-                .iter()
-                .filter(|import| !has_alias(import));
+            let imports = doc.program.imports.iter().filter(|import| !is_lost(import));
             imports.map(|import| import.span).collect()
         };
         let (repaired, failed) = take_out_and_repair(imports, &["Import ", "Change to "]);
@@ -10507,6 +10776,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             .iter()
             .chain(&PRIMITIVES)
             .chain(&["void", "from", "self", "auto"])
+            .chain(&DECLARES)
         {
             assert!(has(&vscode_words, word), "VS Code: {word}");
             assert!(has(&nvim_words, word), "Neovim: {word}");
@@ -10520,7 +10790,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let colours = include_str!("../editors/zed/languages/kraken/highlights.scm");
         // How formatted text starts.
         assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
-        for word in KEYWORDS.iter().chain(&["from", "self", "auto"]) {
+        let words = KEYWORDS.iter().chain(&["from", "self", "auto"]);
+        for word in words.chain(&DECLARES) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
             assert!(parser.contains(&quoted), "Zed's parser: {word}");
@@ -10530,6 +10801,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             .iter()
             .chain(&PRIMITIVES)
             .chain(&["void", "self", "auto"])
+            .chain(&DECLARES)
         {
             let boolean = matches!(*word, "true" | "false");
             let word = if boolean { "boolean" } else { word };
