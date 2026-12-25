@@ -116,10 +116,7 @@ document.querySelector('.tabs').addEventListener('keydown', e => {
 pane('code')
 
 const point = error => {
-  const at = kraken.place(error)
-  if (!at) return
-  const under = error.match(/^\s*\|\s*(\^+)/m)
-  mistake = { ...at, length: under ? under[1].length : 1 }
+  mistake = kraken.place(error)
   draw()
 }
 

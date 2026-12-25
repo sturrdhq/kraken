@@ -27,16 +27,20 @@ const kraken = (() => {
     let m
     if ((m = line.match(/^(error|warning)(:.*)$/))) return tag('k', m[1]) + safe(m[2])
     if (/^\s*-->/.test(line)) return tag('d', line)
-    if ((m = line.match(/^(\s*\|\s*)(\^+)(.*)$/))) return tag('d', m[1]) + tag('k', m[2]) + safe(m[3])
+    if ((m = line.match(/^(\s*\|)(.*)$/))) {   // the marks under a line: ^^^^ for the mistake, ---- for other places
+      return tag('d', m[1]) + m[2].split(/(\^+|(?<=\s)-+(?=\s|$))/).filter(Boolean)
+        .map(p => /^\^+$/.test(p) ? tag('k', p) : /^-+$/.test(p) ? tag('d', p) : safe(p)).join('')
+    }
     if ((m = line.match(/^(\s*\d*\s*\|)(.*)$/))) return tag('d', m[1]) + safe(m[2])
     if ((m = line.match(/^(\s*=)( )help(.*)$/))) return tag('d', m[1]) + m[2] + tag('h', 'help') + safe(m[3])
     return safe(line)
   }).join('\n')
 
-  // The line and column an error points at, or null.
+  // The line, column and length of the place an error points at, or null.
   const place = text => {
     const m = text.match(/-->\s*\S+?:(\d+):(\d+)/)
-    return m && { line: +m[1], column: +m[2] }
+    const marks = text.match(/^ *\|[^^\n]*(\^+)/m)
+    return m && { line: +m[1], column: +m[2], length: marks ? marks[1].length : 1 }
   }
 
   return { color, error, place, safe }
