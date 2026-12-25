@@ -8903,6 +8903,36 @@ fn run[T](x: T, f: fn(int) -> int) {
         }
     }
 
+    /// Both files show it, and both are right again once one of them is changed.
+    #[test]
+    fn the_same_name_in_two_files_of_a_module() {
+        let server = &mut opened(&[
+            (
+                "main.kr",
+                "import \"shapes\"\nfn main() { print(shapes.count()) }\n",
+            ),
+            (
+                "shapes/a.kr",
+                "enum Part { One }\npub fn count() -> int { return when Part.One { One { 1 } } }\n",
+            ),
+            ("shapes/b.kr", "pub struct Part { pub name: str }\n"),
+        ]);
+        let a = ["shapes/a.kr:1:6 duplicate type `Part`"];
+        assert_eq!(errors_in(server, "shapes/a.kr"), a);
+        let b = ["shapes/b.kr:1:12 duplicate type `Part`"];
+        assert_eq!(errors_in(server, "shapes/b.kr"), b);
+        assert_eq!(errors_in(server, "main.kr"), [""; 0]);
+        let problem = &server.docs[&uri("shapes/a.kr")].problems()[0];
+        let other = &problem.get("relatedInformation").as_arr()[0];
+        assert_eq!(other.get("message").as_str(), Some("also defined here"));
+        let place = other.get("location").get("uri").as_str();
+        assert_eq!(place, Some(&uri("shapes/b.kr")[..]));
+        tell(server, "didChange", "shapes/b.kr", "pub struct Piece {}\n");
+        for path in ["main.kr", "shapes/a.kr", "shapes/b.kr"] {
+            assert_eq!(errors_in(server, path), [""; 0]);
+        }
+    }
+
     /// Names that other files use without importing them: arguments with a name, and what generic code
     /// uses of a type that it gets.
     const USED_FROM_AFAR: &str = "\
