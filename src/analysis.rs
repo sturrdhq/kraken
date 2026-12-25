@@ -6570,7 +6570,7 @@ pub(crate) mod tests {
     #[test]
     fn code_after_exit_never_runs() {
         let main = Path::new("/nowhere/main.kr");
-        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\n\n";
+        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\nfn exit(n: int) { print(n) }\n\n";
         for (body, never_runs) in [
             ("os.exit(1)", ""),
             ("stop(1)", ""),
@@ -6599,6 +6599,8 @@ pub(crate) mod tests {
             ("let a = c ? 5 : os.exit(1)\nprint(a)", ""),
             ("let stop = 2\nprint(stop)", ""),
             ("os.eprint(\"a\")\nprint(2)", ""),
+            // Another function with the same name.
+            ("exit(1)\nprint(2)", ""),
         ] {
             let src = format!(
                 "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
@@ -6615,7 +6617,11 @@ pub(crate) mod tests {
                 lint.map_or("", |l| &src[l.span.start..l.span.end])
             };
             assert_eq!(find("unreachable-code"), never_runs, "{body}");
-            assert_eq!(find("missing-return") != "", !errors.is_empty(), "{body}");
+            assert_eq!(
+                find("missing-return").is_empty(),
+                errors.is_empty(),
+                "{body}"
+            );
             assert_eq!(find("else-must-exit"), "", "{body}");
         }
     }

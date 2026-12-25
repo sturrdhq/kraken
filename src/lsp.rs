@@ -12594,6 +12594,18 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         ] {
             assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
         }
+        // Also with nothing after the cursor.
+        let at_the_end = |text: &str| labels(&format!("fn main() {{\n    {text}|"));
+        assert!(!at_the_end("ma").is_empty());
+        for text in [
+            "let s = \"ma",
+            "let s = \"\"\"\n    ma",
+            "let s = \"\"\"\n    \"a\" ma",
+            "let s = \"\"\"\n    ma\"\"",
+            "let s = f\"\"\"\n    ma",
+        ] {
+            assert_eq!(at_the_end(text), [""; 0], "{text}");
+        }
         for body in [
             "/* a */ ma|",
             "/* a */|",
