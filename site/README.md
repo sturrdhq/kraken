@@ -77,6 +77,8 @@ Run and Format both send `{ "file": "moved.kr", "code": "..." }`. The file name 
 | `POST /api/fmt` | `{ "code": "..." }`, or `{ "error": "..." }` when the code has a syntax error |
 | `GET /search?q=...` | A page with search results. It has no design yet |
 
+The playground page uses addresses without a slash in front (`api/run`, `css/site.css`), so the site also works in a subfolder. Serve the page as `/playground` or `/playground.html`. With a slash at the end, `/playground/`, the browser would look for `/playground/api/run`, so redirect that to `/playground`.
+
 Status 429 or 503 shows "Playground's busy right now." Any other failure shows "Can't reach the playground server."
 
-Share links keep the code in the part after `#code=`, compressed. The server never sees it.
+Share links keep the code in the part after `#code=`, compressed. The server never sees it. Programs over 64 KB or 5,000 lines cannot be shared, and the page ignores links that hold more than that.

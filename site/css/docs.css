@@ -192,8 +192,9 @@
   .body .code code { min-width: 0; }
   .body .ln { grid-template-columns: var(--no) var(--arm) minmax(0, 1fr); }
   .body .tx { padding-right: 8px; padding-left: calc(var(--in) + 4ch); text-indent: calc(-1 * var(--in) - 4ch); white-space: pre-wrap; }
-  .body .tx > span { display: inline-block; max-width: 100%; text-indent: 0; white-space: pre-wrap; vertical-align: top; }
-  .body .under .tx > .note { display: block; }
+  .body .tx > span { display: inline-block; max-width: 100%; padding-left: 4ch; text-indent: -4ch; white-space: pre-wrap; vertical-align: top; }
+  .body .tx > .note { padding: 0; text-indent: 0; }
+  .body .under .tx > span + .note { display: block; }
 
   /* Tables become cards: one per row */
   .body table, .body tbody, .body tr, .body td { display: block; width: auto !important; }

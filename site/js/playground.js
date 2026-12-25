@@ -25,10 +25,10 @@ let mistake = null   // { line, column, length } of the error the compiler point
 
 const draw = () => {
   const at = code.value.slice(0, code.selectionStart).split('\n').length
-  paint.innerHTML = code.value.split('\n').map((line, i) => {
+  paint.innerHTML = kraken.read(code.value).map((pieces, i) => {
     const bad = mistake?.line === i + 1
     const wave = bad ? `<i class="wave" style="--from:${mistake.column - 1};--len:${mistake.length}"></i>` : ''
-    return `<span class="row${bad ? ' bad' : i + 1 === at && !mistake ? ' on' : ''}" data-n="${i + 1}">${kraken.color(line)}${wave}</span>`
+    return `<span class="row${bad ? ' bad' : i + 1 === at && !mistake ? ' on' : ''}" data-n="${i + 1}">${kraken.paint(pieces)}${wave}</span>`
   }).join('')
 }
 
@@ -46,6 +46,15 @@ const replace = text => {
   else { code.focus(); code.select(); type(text) }
 }
 
+// Keeps the program while the tab is open. Some browsers refuse that, for example in a
+// private window, and then the page works without it.
+const keep = () => {
+  try { sessionStorage.setItem('program', JSON.stringify({ code: code.value, file: $('file').textContent })) } catch {}
+}
+const kept = () => {
+  try { return JSON.parse(sessionStorage.getItem('program')) } catch { return null }
+}
+
 const load = text => {
   replace(short(text))
   code.setSelectionRange(0, 0)
@@ -56,8 +65,7 @@ const load = text => {
 const edited = () => {
   mistake = null
   $('format').textContent = 'Format'
-  sessionStorage.setItem('code', code.value)
-  sessionStorage.setItem('file', $('file').textContent)
+  keep()
   draw()
 }
 
@@ -153,8 +161,9 @@ const run = alone(async () => {
   const r = await ask('api/run')
   if (!r) return
   if (r.result === 'compile_error') {
-    show('error', `<pre>${kraken.error(r.error.trimEnd())}</pre>`)
-    if (code.value === sent) point(r.error)
+    const error = r.error || ''
+    show('error', `<pre>${kraken.error(error.trimEnd())}</pre>`)
+    if (code.value === sent) point(error)
   } else if (r.result === 'runtime_error') show('crash', text(r.output) + text(r.error))
   else if (r.result === 'timeout') show('crash', text(r.output) + line(say.slow))
   else show('ok', text(r.output) + (r.cut ? line(say.cut) : r.output ? '' : line(say.nothing)))
@@ -179,21 +188,60 @@ const format = alone(async () => {
 
 // ---- Share: the link holds the code itself ----
 
+// A short link can hold a huge program, which would freeze the page of whoever opens it.
+const most = { bytes: 64 * 1024, lines: 5000 }
+const fits = t => new Blob([t]).size <= most.bytes && t.split('\n').length <= most.lines
+
 const pack = async t => {
   const zipped = new Blob([t]).stream().pipeThrough(new CompressionStream('deflate-raw'))
   const bytes = new Uint8Array(await new Response(zipped).arrayBuffer())
   return btoa(Array.from(bytes, b => String.fromCharCode(b)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
+// Returns null if the program does not fit. It stops as soon as it knows that.
 const unpack = async t => {
   const bytes = Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
-  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text()
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
+  const parts = []
+  for (let size = 0; ;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.length
+    if (size > most.bytes) { reader.cancel().catch(() => {}); return null }
+    parts.push(value)
+  }
+  const text = await new Blob(parts).text()
+  return fits(text) ? text : null
+}
+
+// `link` is a promise. Safari only allows copying right after the click, so it gets the promise itself.
+const copy = async link => {
+  if (window.ClipboardItem && navigator.clipboard?.write) {
+    const text = link.then(t => new Blob([t], { type: 'text/plain' }))
+    try { return await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })]) } catch {}
+  }
+  await navigator.clipboard.writeText(await link)
+}
+
+let reset
+const tell = (words, more) => {
+  const button = $('share')
+  const label = (text, long) => {
+    button.textContent = text
+    for (const name of ['title', 'aria-label']) long ? button.setAttribute(name, long) : button.removeAttribute(name)
+  }
+  label(words, more)
+  clearTimeout(reset)
+  reset = setTimeout(() => label('Share'), 2000)
 }
 const share = async () => {
-  history.replaceState(null, '', '#code=' + await pack(code.value))
-  await navigator.clipboard.writeText(location.href)
-  $('share').textContent = 'Copied'
-  setTimeout(() => { $('share').textContent = 'Share' }, 2000)
+  if (!fits(code.value)) return tell('Too big', 'Program is too big to fit in a share link.')
+  const link = pack(code.value).then(packed => {
+    history.replaceState(null, '', '#code=' + packed)
+    return location.href
+  })
+  try { await copy(link); tell('Copied') } catch { tell('Copy URL') }
 }
+if (!window.CompressionStream) $('share').hidden = true   // a browser from before 2023
 
 // ---- Examples ----
 
@@ -240,13 +288,14 @@ code.classList.add('live')
 const start = async () => {
   const hash = location.hash.slice(1)
   const example = examples.find(b => b.dataset.example === hash)
+  const last = kept()
   if (hash.startsWith('code=')) {
     const shared = await unpack(hash.slice(5)).catch(() => null)
     if (shared !== null) { name(); code.value = shared }
   } else if (example) return choose(example, true)
-  else if (sessionStorage.getItem('code') !== null) {
-    name(examples.find(b => b.dataset.file === sessionStorage.getItem('file')))
-    code.value = sessionStorage.getItem('code')
+  else if (last) {
+    name(examples.find(b => b.dataset.file === last.file))
+    code.value = last.code
   }
   code.value = short(code.value)
   code.setSelectionRange(0, 0)

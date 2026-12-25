@@ -17,23 +17,36 @@ const arms = text => {
   return at
 }
 
-// Long lines may break after a comma, before "else" and before a comment.
-const row = (line, n, arm, bad) => {
-  const note = line.search(/(^|\s)\/\/(?!.*")/)
-  const cut = note > 0 ? note + 1 : line.length
-  const text = line.slice(0, cut).trimEnd()
-  const pieces = text.split(/(?<=, )|(?<= )(?=else )/)
-  const code = pieces.map(p => `<span>${kraken.color(p)}</span>`).join('')
-  const last = cut < line.length ? `<span class="note">${kraken.color(line.slice(cut))}</span>` : ''
-  const indent = line.match(/^ */)[0].length
-  const gap = line.slice(text.length, cut)
-  return `<span class="ln${bad ? ' bad' : ''}" data-n="${n}"><i class="${arm || ''}"></i><span class="tx" style="--in:${indent}ch">${code}${gap}${last}</span></span>`
+const blank = piece => !piece.text.trim()
+const isNote = piece => piece?.kind === 'm' && piece.text.startsWith('//')
+
+// Whether a comment follows the code on this line.
+const hasNote = pieces => isNote(pieces.at(-1)) && !pieces.slice(0, -1).every(blank)
+
+// Long lines may break after a comma, before "else" and before a comment, but not inside a string.
+const row = (pieces, n, arm, bad) => {
+  pieces = [...pieces]
+  const indent = pieces[0] && blank(pieces[0]) ? pieces.shift().text : ''
+  const note = isNote(pieces.at(-1)) ? pieces.pop() : null
+  const gap = note && pieces.length && blank(pieces.at(-1)) ? pieces.pop().text : ''
+  const parts = pieces.length ? [[]] : []
+  pieces.forEach((p, i) => {
+    const before = pieces[i - 1]
+    const afterComma = i > 1 && blank(before) && pieces[i - 2].text === ','
+    const beforeElse = i > 1 && blank(before) && p.text === 'else'
+    if (!p.inside && (afterComma || beforeElse)) parts.push([])
+    parts.at(-1).push(p)
+  })
+  const code = parts.map(p => `<span>${kraken.paint(p)}</span>`).join('')
+  const last = note ? `<span class="note">${kraken.paint([note])}</span>` : ''
+  return `<span class="ln${bad ? ' bad' : ''}" data-n="${n}"><i class="${arm || ''}"></i><span class="tx" style="--in:${indent.length}ch">${indent}${code}${gap}${last}</span></span>`
 }
 
 const program = pre => {
   const lines = pre.textContent.replace(/\n$/, '').split('\n')
-  const code = lines.filter(l => !l.startsWith('//>'))
-  const prints = lines.filter(l => l.startsWith('//>')).map(l => l.slice(4))
+  const print = /^\s*\/\/>\s?/   // the same as in scripts/check-docs.py
+  const code = lines.filter(l => !print.test(l))
+  const prints = lines.filter(l => print.test(l)).map(l => l.replace(print, ''))
   while (code.length && !code.at(-1).trim()) code.pop()
 
   const next = pre.nextElementSibling
@@ -47,8 +60,9 @@ const program = pre => {
   pre.replaceWith(box)
   pre.className = 'code'
   pre.tabIndex = 0
-  if (code.some(l => l.length > 47 && l.trim().indexOf('//') > 0)) pre.classList.add('under')
-  pre.innerHTML = `<code>${code.map((l, i) => row(l, i + 1, at[i + 1], bad === i + 1)).join('')}</code>`
+  const read = kraken.read(code.join('\n'))
+  if (read.some((pieces, i) => code[i].length > 47 && hasNote(pieces))) pre.classList.add('under')
+  pre.innerHTML = `<code>${read.map((pieces, i) => row(pieces, i + 1, at[i + 1], bad === i + 1)).join('')}</code>`
   box.append(pre)
 
   const panel = html => {
@@ -119,7 +133,7 @@ if (entries.length) {
 // "/" goes to the search field.
 const find = document.querySelector('.find input')
 document.addEventListener('keydown', e => {
-  if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || e.target.closest('input, textarea')) return
+  if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input, textarea')) return
   if (!find.offsetParent) document.querySelector('.find-btn').click()
   e.preventDefault()
   find.focus()
