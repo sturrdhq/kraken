@@ -88,7 +88,7 @@ class Now(threading.local):
     types of its variables, and its functions and function types (`sigs`, by name). `ids` has the number of each of those in
     the small language, and `pairs` has the functions that are used as a value, each with its type. `half`: a struct may have a field that closes itself next to one with pointers that doesn't.
     The proven checker often refuses that, so it is rare."""
-    closers = (); generic = (); types = {}; sigs = {}; ids = {}; pairs = {}; half = False; takes = True; moves = False
+    closers = (); generic = (); types = {}; sigs = {}; ids = {}; pairs = {}; half = False; takes = True; moves = False; soon = False
 now = Now()
 MAPS = sorted({t for t in DICS + DIC_MUTS + FULL_DICS + [dic(I, J)] if t[0] == 'k'}, key=repr)
 
@@ -1528,8 +1528,10 @@ def signature(f, exact, sure, body=False):
 def fallible(f):
     """The result of a function that can fail is an enum: the error, or the value."""
     return f's {part(f.err)} {part(f.ret or I)}'
-def core_prog(p, exact=False, sure=True, body=False):
-    p.use(); now.pairs = {}; now.moves = any(n[0] == 'let' and n[3][0] == 'part' for b in p.bodies() for n in nodes(b)); end = {t: Fn(f'end_{t[1]}', [(f'end_{t[1]}_x', t)], None) for t in NAMES if closing(t)}   # closes a value of a recursive type
+def core_prog(p, exact=False, sure=True, body=False, soon=False):
+    """`soon`: a branch writes the flags of a struct's fields when it doesn't use the struct any more, and not at its end. At the end, the
+    struct may not be usable. But before that, a pointer into the field may still be in use."""
+    now.soon = soon; p.use(); now.pairs = {}; now.moves = any(n[0] == 'let' and n[3][0] == 'part' for b in p.bodies() for n in nodes(b)); end = {t: Fn(f'end_{t[1]}', [(f'end_{t[1]}_x', t)], None) for t in NAMES if closing(t)}   # closes a value of a recursive type
     fns = [*p.close.values(), *end.values(), *p.fns]; ids = now.ids = {f.name: k for k, f in enumerate([*fns, *p.types])}; now.types = {n: t for f in fns for n, t in f.params}
     ids |= {h.name: ids[h.same] for h in p.types if getattr(h, 'same', None) in ids}
     o = [str(len(NAMES)), *(str(ids[end[t].name]) if t in end else '0' for t in NAMES), str(len(fns) + len(p.types))]
@@ -1540,8 +1542,9 @@ def core_prog(p, exact=False, sure=True, body=False):
     return ' '.join([str(len(NAMES)), *map(core_ty, NAMES), str(len(now.pairs)), *(f'{f} {h}' for f, h in now.pairs)] + o)
 def prove(lean, progs):
     """What the proven checker says about each program. A function's signature is part of the program, so any that it accepts will do."""
-    res = [''] * len(progs); left = list(range(len(progs)))
-    for how in (True, True), (False, True), (True, False), (False, False), (True, True, True), (False, True, True):
+    res = [''] * len(progs); left = list(range(len(progs))); hows = (True, True, False), (False, True, False), (True, False, False), (False, False, False), (True, True, True), (False, True, True)
+    for how in [(*h, soon) for soon in (False, True) for h in hows]:
+        if how == (*hows[0], True): left = [i for i in left if any(n[0] == 'let' and n[3][0] == 'part' for b in progs[i].bodies() for n in nodes(b))]
         if not left: break
         out = subprocess.run([lean], input=''.join(core_prog(progs[i], *how) + '\n' for i in left), capture_output=True, text=True).stdout.split('\n')
         for i, l in zip(left, out):
@@ -1644,6 +1647,12 @@ def gone_after(n, fields):
     elif k in ('ret', 'fail'): out['ret'].append(start); end = None
     elif k in ('break', 'continue'): out[k].append(start); end = None
     return end, out, start, end
+def exits(b):
+    """The ways out of a body before its end."""
+    for n in b:
+        if n[0] in ('ret', 'fail') or n[0] == 'fcall' and n[4] == 'try': yield 'ret'
+        if n[0] in ('break', 'continue'): yield n[0]
+        for x in n: yield from (k for k in exits(x) if k == 'ret' or n[0] not in ('for', 'while')) if isinstance(x, list) and n[0] != 'call' else ()
 def leaves(n):
     """The code after this statement can never run."""
     k = n[0]; ends = lambda b: any(map(leaves, b))
@@ -1774,10 +1783,22 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
     def ending(loop_):
         """A loop, in the scope that `break` leaves."""
         return 'scope ' + (loop_ if end_ == start else sub([], lambda: (o.append(loop_), turn(start, end_))))
-    for n in [y for x in b for y in pointed(x)]:
+    def settle(rest):
+        """The rest of this block doesn't use a struct any more: the flags of its fields can be written now."""
+        text = repr(rest); out = {*exits(rest)}; mine = lambda x: fn is None or x not in dict(fn.params)   # nobody needs it after a `return`
+        soon = {(x, f): v for (x, f), v in end.items() if f is not None and v == 'maybe' != fields.get((x, f)) and (x, None) not in fields and repr(x) not in text
+                and all(k == 'ret' and mine(x) or (ways.get(k) or {}).get((x, f)) == v for k in out)}
+        turn(fields, soon); return {**fields, **soon}
+    steps = [y for x in b for y in pointed(x)]
+    for i, n in enumerate(steps):
         if gone: break
+        if now.soon and end: fields = settle(steps[i:])
         if n[0] == 'let': now.types[n[1]] = n[2]
-        k = n[0]; gone = leaves(n); then, _, start, end_ = gone_after(n, fields); first = k == 'set' and n[2][1] in empty and n[2:4] == (('v', n[2][1]), ())
+        k = n[0]; gone = leaves(n); then, _, start, end_ = gone_after(n, fields)
+        if end and end_:   # `n` sometimes moves all of `x`, and the code after this block needs another type for a field of `x`: `n` has to see to it
+            late = {(x, f): v for (x, f), v in end.items() if f is not None and v == 'maybe' != end_.get((x, f)) and end_.get((x, None)) == 'maybe'}
+            end_ = {**end_, **late}; then = then and {**then, **late}
+        first = k == 'set' and n[2][1] in empty and n[2:4] == (('v', n[2][1]), ())
         if empty: text = repr(n); empty = {x for x in empty if repr(x) not in text}
         if k == 'let' and n[2][0] == 'k' and n[3][0] == 'new': empty.add(n[1])
         if k == 'let':
@@ -1829,7 +1850,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
                 y = dup(ix(n[3]) + ' 0', opt(t)) if copies(t) else n[3]; h = f' {len(env)}'
                 o.append(f"when {ix(y)} {sub([h], lambda: o.append('block ' + into(n[4])))} {sub([h], lambda: (x and o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(h)}') if t in BOXED else h)), turn(start, end_)))}")
         elif k == 'put': p = let(f'item 1 {core_ty(n[1], True)} {pl(n[2], n[3])} {ix(n[4])}'); o.append(f'store {ix(p)} 1 * {ix(n[5])}')
-        elif k == 'bare': o.append('block ' + core(n[1], ids, env, at, None, start))
+        elif k == 'bare': o.append('block ' + core(n[1], ids, env, at, None, start, end_))
         elif k == 'call': run(n[2], n[3]); env.append(n[1] or ' '); now.types[n[1]] = n[2].ret
         elif k == 'fcall':
             _, x, f, args, how, err, b2 = n; h = f' {len(env)}'; now.types |= {x: f.ret, err: f.err}
@@ -1859,7 +1880,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
         elif k in ('store', 'push'): o.append(f'{k} {pl(n[1], n[2])} {ix(n[3])}')
         elif k == 'change': o.append('block ' + sub([], lambda: change(*n[1:])))
         elif k == 'for': now.types[n[2]] = n[3]; turn(fields, start); o.append('block ' + sub([], lambda: each(*n[1:])))
-        elif k == 'block': o.append('block ' + core(n[1], ids, env, at, None, start))
+        elif k == 'block': o.append('block ' + core(n[1], ids, env, at, None, start, end_))
         elif k == 'if': o.append(f'if {ix(n[1])} {core(n[2], ids, env, at, None, start, end_)} {core(n[3], ids, env, at, None, start, end_)}')
         elif k == 'while':
             turn(fields, start); inner = core(n[2], ids, env, (fn, depth + 2, depth + 1, {**ways, 'break': end_, 'continue': start}), None, start, start)

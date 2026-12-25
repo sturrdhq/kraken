@@ -380,9 +380,9 @@ checker is stricter than the compiler. The known causes:
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
 - A value closes in only one branch of an `if`, and that branch then changes what the value pointed at. After the `if`,
   the proven checker doesn't know that these two belong together, so it doesn't let the value close at the end.
-- One branch of an `if` moves a field out of a struct, and one of the two changes what the struct points at. Then
-  `compare.py` can't write the flag at the end of that branch, because the struct can't be used there any more. The same
-  happens at a `break` or a `return`, if something that closes itself still uses the field.
+- One branch of an `if` moves a field out of a struct, and one of the two changes what the struct points at. `compare.py`
+  writes the flag at the end of each branch. If the struct can't be used there any more, it tries again with the flag
+  after the last use of the struct. In a few programs neither works, because a pointer into the field is still needed there.
 - A struct has a field that closes itself next to a field with a pointer that doesn't, and what the pointer leads to is
   gone or changed when the struct ends. The compiler sees that closing doesn't use that pointer. The proven checker only
   knows if a variable can be used as a whole. The random programs have this in one of 20 programs that close something.
