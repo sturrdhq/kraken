@@ -10852,7 +10852,30 @@ fn analyze_fn_folding(
                         dep_set.insert(r);
                     }
                 }
-                let conflict = depth > 12
+                let const_signed_overflow = dep_set.is_empty()
+                    && u < bb.insts.len()
+                    && match &bb.insts[u] {
+                        IrInst::Unary {
+                            op: UnaryOp::Neg,
+                            val,
+                            ..
+                        } => {
+                            *val == dst
+                                && matches!(f.locals[*val].ty, Type::Int(it) if it.is_signed())
+                        }
+                        IrInst::Binary {
+                            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+                            left,
+                            right,
+                            ..
+                        } if matches!(f.locals[*left].ty, Type::Int(it) if it.is_signed()) => {
+                            let other = if *left == dst { right } else { left };
+                            folded_deps.get(other).is_some_and(|(d, _)| d.is_empty())
+                        }
+                        _ => false,
+                    };
+                let conflict = const_signed_overflow
+                    || depth > 12
                     || dep_set.iter().any(|dep| {
                         addr_taken.contains(dep)
                             || written_at
