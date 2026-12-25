@@ -344,7 +344,7 @@ fn help() {
         "  kraken check [file.kr]           type-check and safety-check a project or source file\n",
         "  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)\n",
         "  kraken run [file.kr] [--debug]   compile and run immediately (--overflow=auto|check|wrap)\n",
-        "  kraken test [paths]              run test blocks (--filter <pat>, --debug)\n",
+        "  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)\n",
         "  kraken fmt [paths]               format files in place (--check, --stdin)\n",
         "  kraken lint [paths]              find mistakes and untidy code (--fix)\n",
         "\nInside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.\n",
