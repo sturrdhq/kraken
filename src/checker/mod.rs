@@ -206,12 +206,20 @@ fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
     }
 }
 
-/// Adds the borrows of another part of the same value. Two `&mut` pointers can only have the same entry
-/// if they go to separate parts of the data.
+/// Marks two `&mut` pointers that have the same place. They must go to separate parts of the data there,
+/// so they don't have to point at the same type: `&mut h.list` and `&mut h.text`.
+fn mark_two_pointers(a: &mut BorrowEntry, b: &mut BorrowEntry) {
+    if a.is_pointer_mut() && b.is_pointer_mut() && a.target == b.target && a.fields == b.fields {
+        a.several = true;
+        b.several = true;
+    }
+}
+
+/// Adds the borrows of another part of the same value.
 fn combine_borrows(list: &mut Vec<BorrowEntry>, more: Vec<BorrowEntry>) {
     let before = list.len();
     for mut entry in more {
-        entry.several |= entry.is_pointer_mut() && list[..before].iter().any(|e| same_borrow_entry(e, &entry));
+        list[..before].iter_mut().for_each(|old| mark_two_pointers(old, &mut entry));
         push_borrow_unique(list, entry);
     }
 }

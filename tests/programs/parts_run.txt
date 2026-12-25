@@ -689,3 +689,184 @@ fn main() {
     print(xs.len())
 }
 //> 6
+
+=== context_with_a_log
+struct Log { lines: [&str], name: str }
+
+struct App { log: &mut Log, n: int }
+
+struct Ctx {
+    n: &mut int
+    name: &str
+
+    fn step(&mut self) {
+        *self.n += 1
+        print(self.name)
+    }
+}
+
+fn ctx(a: &mut App) -> Ctx { return Ctx(n: &mut a.n, name: &a.log.name) }
+
+fn main() {
+    let mut l = Log(lines: [], name: str("log"))
+    let mut a = App(log: &mut l, n: 0)
+    if true {
+        let mut c = ctx(&mut a)
+        c.step()
+        c.step()
+    }
+    a.log.name.push('x')
+    print(a.n, a.log.name)
+}
+//> log
+//> log
+//> 2 logx
+
+=== sub_parser_twice
+struct Out { words: [&str], errors: [str] }
+
+struct Parser {
+    src: &str
+    out: &mut Out
+    at: usize
+
+    fn sub(&mut self) -> Parser { return Parser(src: self.src, out: &mut *self.out, at: 0) }
+
+    fn word(&mut self) {
+        self.out.words.push(self.src[0..2])
+        self.at += 1
+    }
+}
+
+fn main() {
+    let s = str("hello")
+    let mut out = Out(words: [], errors: [])
+    if true {
+        let mut p = Parser(src: &s, out: &mut out, at: 0)
+        for i in 0..2 {
+            let mut q = p.sub()
+            q.word()
+            let mut r = q.sub()
+            r.word()
+            r.word()
+        }
+        p.word()
+    }
+    print(out.words.len(), out.words[0])
+}
+//> 7 he
+
+=== view_kept_then_changed_after
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.r) }
+
+fn main() {
+    let mut s = str("text")
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let g = mk(&mut h)
+        *g.n += 1
+        print(g.item)
+    }
+    h.r.push('x')
+    print(h.r, h.n)
+}
+//> text
+//> textx 1
+
+=== iterator_over_a_pointer
+struct List { items: [str] }
+
+struct Box2 { l: &mut List, n: int }
+
+struct It {
+    l: &List
+    at: usize
+
+    fn next(&mut self) -> &str? {
+        if self.at == self.l.items.len() { return none }
+        self.at += 1
+        return &self.l.items[self.at - 1]
+    }
+}
+
+fn iter(b: &mut Box2) -> It { return It(l: &*b.l, at: 0) }
+
+fn main() {
+    let mut l = List(items: [str("a"), str("b")])
+    let mut b = Box2(l: &mut l, n: 0)
+    if true {
+        let mut it = iter(&mut b)
+        while true {
+            let x = it.next() else { break }
+            print(x)
+        }
+    }
+    b.l.items.push(str("c"))
+    print(b.l.items.len())
+}
+//> a
+//> b
+//> 3
+
+=== context_with_the_whole_log
+struct Log { lines: [&str], name: str }
+
+struct App { log: &mut Log, title: str }
+
+struct Ctx {
+    log: &mut Log
+    name: &str
+
+    fn step(&mut self) {
+        self.log.lines.push("x")
+        print(self.name)
+    }
+}
+
+fn ctx(a: &mut App) -> Ctx { return Ctx(log: &mut *a.log, name: "x") }
+
+fn main() {
+    let mut l = Log(lines: [], name: str("log"))
+    let mut a = App(log: &mut l, title: str("t"))
+    if true {
+        let mut c = ctx(&mut a)
+        c.step()
+        c.step()
+    }
+    print("done")
+}
+//> x
+//> x
+//> done
+
+=== context_for_a_list_item
+struct W { list: [&str], text: str }
+
+struct H { u: W, r: &mut str }
+
+struct D { a: &mut W, b: &str, n: int }
+
+fn make(w: &mut W, t: &str) -> D { return D(a: w, b: t, n: 1) }
+
+fn mix(d: &mut D) {
+    d.a.list.push(d.b)
+    d.n += 1
+}
+
+fn main() {
+    let base = str("base")
+    let mut s = str("text")
+    let mut xs = [H(u: W(list: [], text: str("t")), r: &mut s)]
+    if true {
+        let mut d = make(&mut xs[0].u, &base)
+        mix(&mut d)
+        mix(&mut d)
+    }
+    xs[0].r.push('x')
+    print(xs[0].u.list.len(), xs[0].r)
+}
+//> 2 textx
