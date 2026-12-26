@@ -711,9 +711,16 @@ impl<'a> FnChecker<'a> {
         }
         let (items, loop_locks) = self.resolve_for_iter(names, &iter_info, loop_depth, iter.span);
 
+        // For a pointer into a new value, such as `&make(&s).items`, only the lock knows what the items borrow, so it
+        // stays until the loop is over. All other items hold that themselves.
+        let is_pointer = matches!(iter_info.ty, Type::Ref { .. });
+        let items_hold_it = !is_pointer || self.is_known_pointer(&iter_info.ty, &iter_info);
         self.push_scope();
         for lock in &loop_locks {
-            self.lock(lock.clone(), false);
+            match items_hold_it {
+                true => self.lock_for_loop(lock.clone()),
+                false => self.lock(lock.clone(), false),
+            }
         }
         for (name, item) in names.iter().zip(items) {
             self.define_var(name, item.ty, false, item.depth, item.write_depth, item.borrows);
@@ -992,6 +999,12 @@ impl<'a> FnChecker<'a> {
             if let Some(p) = &iter.place {
                 self.check_place_not_locked(p, false, "iterate over", span);
                 locks = self.derive_place_borrows(p, false, flat, true, span);
+            }
+            if iter.place.as_ref().is_none_or(PlaceInfo::is_temporary) {
+                // Nobody can change a new value such as `text.lines()`, but the next items still point at what it borrows.
+                for b in &iter.borrowed_vars {
+                    push_borrow_unique(&mut locks, b.clone());
+                }
             }
         } else if let Some(p) = &iter.place {
             if mutable && p.through_immutable_ref {
