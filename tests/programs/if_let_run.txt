@@ -1,0 +1,199 @@
+// `if let x = f(); x < 50 { ... }`, each program with what it prints after `//>`.
+=== numbers
+fn f(n: int) -> int { return n * 10 }
+
+fn size(n: int) -> &str {
+    if let x = f(n); x < 50 {
+        return "small"
+    } else if x < 100 {
+        return "medium"
+    } else if let y = x / 100; y == 1 {
+        return "large"
+    } else {
+        return y < 5 && x > 0 ? "larger" : "largest"
+    }
+}
+
+fn main() { print(size(1), size(7), size(15), size(30), size(90)) }
+//> small medium large larger largest
+=== where_it_closes
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn log(name: &str) -> Log { return Log(name: str(name)) }
+
+fn give(n: int) -> int {
+    if let a = log("give"); n > 1 { return a.name.len() as int }
+    return 0
+}
+
+fn main() {
+    if let a = log("a"); a.name == "a" { print("in", a.name) }
+    if let b = log("b"); b.name == "a" { print("no") } else { print("else", b.name) }
+    if let c = log("c"); c.name == "a" {
+        print("no")
+    } else if let d = log("d"); d.name == "c" {
+        print("no")
+    } else if c.name == "c" {
+        print("both", c.name, d.name)
+    }
+    if let e = log("e"); e.name == "a" { print("no") }
+    print(give(1), give(2))
+    for i in 0..4 {
+        if let f = log(f"f{i}"); i == 0 { continue } else if i == 2 { break }
+        print("round", i)
+    }
+    print("end")
+}
+//> in a
+//> close a
+//> else b
+//> close b
+//> both c d
+//> close d
+//> close c
+//> close e
+//> close give
+//> close give
+//> 0 4
+//> close f0
+//> close f1
+//> round 1
+//> close f2
+//> end
+=== as_a_value
+fn f(n: int) -> int { return n * 10 }
+
+fn name(n: int) -> str { return f"name{n}" }
+
+fn main() {
+    let k = if let x = f(3); x < 50 { 1 } else { 2 }
+    let long = if let s = name(1000); s.len() > 5 { s } else { str("short") }
+    let short = if let s = name(1); s.len() > 5 {
+        s
+    } else if let t = name(22); t.len() > 5 {
+        t
+    } else {
+        str("short")
+    }
+    print(k, long, short, if let x = f(7); x < 50 { 1 } else { x })
+    let list = [if let x = f(1); x > 5 { x } else { 0 }, 2]
+    print(list, f"{if let x = f(2); x > 5 { x } else { 0 }}")
+}
+//> 1 name1000 name22 70
+//> [10, 2] 20
+=== borrows
+struct User { name: str, tags: [str] }
+
+fn main() {
+    let mut users = [User(name: str("Ada"), tags: [str("a"), str("b")])]
+    if let first = &users[0]; first.tags.len() > 1 { print(first.name) }
+    users.push(User(name: str("Bo"), tags: []))
+    if let last = &mut users[1]; last.tags.is_empty() { last.tags.push(str("new")) }
+    if let tag = users[1].tags.get(0); tag != none { print(tag else "") }
+    if let n = users.len(); n == 2 { users.push(User(name: str("Cy"), tags: [])) }
+    if let user = users.pop(); users.len() == 2 { print((user else { return }).name) }
+    let mut words = ["a": 1]
+    if let old = words["a"]; old == 1 { words["a"] = old + 1 }
+    print(words["a"], users.len())
+}
+//> Ada
+//> new
+//> Cy
+//> 2 2
+=== with_mut_and_a_type
+fn main() {
+    let x = 5
+    if let mut x: u8 = 250; x > 100 {
+        x += 5
+        print(x)
+    }
+    if let mut x = x; x == 5 {
+        while x > 0 { x -= 2 }
+        print(x)
+    } else {
+        x = 1
+    }
+    print(x)
+}
+//> 255
+//> -1
+//> 5
+=== errors
+fn load(n: int) -> int fails str {
+    if n > 5 { fail f"no {n}" }
+    return n
+}
+
+fn half(n: int) -> int? { return n % 2 == 0 ? n / 2 : none }
+
+fn all(n: int) -> int fails str {
+    if let x = try load(n); x > 3 { return x * 100 }
+    if let x = load(n + 3) else e { return e.len() as int }; x > 5 { return x }
+    if let x = half(n) else { return -1 }; x == 1 { fail str("one") }
+    return if let x = half(n) else 7; x < 7 { x } else { 0 - x }
+}
+
+fn main() {
+    for n in 0..7 {
+        print(
+            n,
+            all(n) else e {
+                print(e)
+                continue
+            },
+        )
+    }
+}
+//> 0 0
+//> 1 -1
+//> one
+//> 3 4
+//> 4 400
+//> 5 500
+//> no 6
+=== over_several_lines
+fn main() {
+    if let a = 3; a > 2 && a < 5 {
+        print(a)
+    }
+    if let b = 3; // a comment
+        b > 2
+    {
+        print(b)
+    } else if let c = 4; b > c {
+        print(c)
+    }
+    print("end")
+}
+//> 3
+//> 3
+//> end
+=== in_generic_code
+struct Stack[T] {
+    items: [T]
+
+    fn take(&mut self, wanted: usize) -> T? {
+        if let n = self.items.len(); n > wanted {
+            return self.items.pop()
+        } else if n == wanted {
+            return none
+        }
+        return none
+    }
+}
+
+fn largest[T](list: &[T], other: T) -> T {
+    return if let n = list.len(); n > 0 { list[n - 1].copy() } else { other }
+}
+
+fn main() {
+    let mut stack = Stack(items: [str("a"), str("b")])
+    print(stack.take(1) else str("none"), stack.take(1) else str("none"))
+    print(largest(&[1, 2], 3), largest(&[], 3), largest(&[str("x")], str("y")))
+}
+//> b none
+//> 2 3 x
