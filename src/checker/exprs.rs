@@ -1210,6 +1210,12 @@ impl<'a> FnChecker<'a> {
             self.keep_temp(&mut scr_info);
             scr_info = self.behind_pointers(&scr_info, scrutinee.span);
         }
+        if scr_info.ty == Type::Optional(Box::new(Type::Unknown)) {
+            let found = Diagnostic::error("this is always `none`", scrutinee.span).with_code("always-none");
+            self.report(found.with_help("use only what the arm for `none` does"));
+            return ExprInfo::error();
+        }
+        self.reject_open_none(&scr_info.ty, scrutinee.span, NONE_NEEDS_TYPE);
 
         let (enum_name, borrowed_mut) = match &scr_info.ty {
             Type::Enum(name) => (Some(name.clone()), None),

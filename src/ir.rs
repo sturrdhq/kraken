@@ -7,7 +7,7 @@ use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
-    item_expected, pointee_expected, version_name,
+    has_unknown_ty, item_expected, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -7622,17 +7622,6 @@ fn is_const_scalar_elem_ty(ty: &Type) -> bool {
         ty,
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::StrView
     )
-}
-
-fn has_unknown_ty(ty: &Type) -> bool {
-    match ty {
-        Type::Unknown => true,
-        Type::Optional(i) | Type::List(i) | Type::Array(i, _) | Type::Ref { inner: i, .. } => {
-            has_unknown_ty(i)
-        }
-        Type::Map(k, v) => has_unknown_ty(k) || has_unknown_ty(v),
-        _ => false,
-    }
 }
 
 /// True when `expr` designates an addressable memory place (variable, deref, field, or index).

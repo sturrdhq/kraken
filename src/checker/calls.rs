@@ -127,6 +127,7 @@ impl<'a> FnChecker<'a> {
                 }
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
+                self.reject_open_none(&info.ty, arg.span, NONE_NEEDS_TYPE);
                 self.lock_read_value(&info, true, arg.span);
             }
             self.unlock_to(lock_start);

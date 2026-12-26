@@ -894,6 +894,43 @@ fn main() {
 //>   |             ^^^^
 //>   = help: use only the part after `else`
 
+=== none without return
+fn first(xs: &[int]) -> int? {
+    if xs.is_empty() { none }
+    return xs[0]
+}
+//> error: cannot infer type of `none`
+//>  --> main.kr:2:24
+//>   |
+//> 2 |     if xs.is_empty() { none }
+//>   |                        ^^^^
+//>   = help: to give it back, write `return none`
+
+=== none that nothing uses
+fn main() {
+    { none }
+}
+//> error: cannot infer type of `none`
+//>  --> main.kr:2:7
+//>   |
+//> 2 |     { none }
+//>   |       ^^^^
+//>   = help: nothing uses this value, so leave it out
+
+=== when none
+fn main() {
+    when none {
+        none { print(1) }
+        _ { print(2) }
+    }
+}
+//> error: this is always `none`
+//>  --> main.kr:2:10
+//>   |
+//> 2 |     when none {
+//>   |          ^^^^
+//>   = help: use only what the arm for `none` does
+
 === main with another error
 enum E { Bad }
 fn main() fails E { fail E.Bad }

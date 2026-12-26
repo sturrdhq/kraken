@@ -6,8 +6,9 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES, REPLACE,
-    StructDef, TextOp, Type, TypeRegistry, VariantDef, item_expected, pointee_expected,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES,
+    REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, item_expected,
+    pointee_expected,
 };
 
 mod answers;
@@ -32,8 +33,8 @@ pub(crate) use generics::bracket_types;
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use wording::{
-    BUILTIN_TYPES, Change, OptionalUse, Wanted, count, how_to_fit, in_module_of, listed, or_similar, short,
-    takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, how_to_fit, in_module_of, listed,
+    or_similar, short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
