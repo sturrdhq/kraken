@@ -145,117 +145,133 @@ pub fn http_date(unix_ms: int) -> str {
 /// Years go from 0 to 9999. After the point, only the first three digits count. The second 60 is allowed,
 /// and it is the first one of the next minute.
 pub fn parse_iso(text: &str) -> int? {
-    if !has(text, 4, "-") || !has(text, 7, "-") { return none }
-    let year = digits(text, 0, 4) else { return none }
-    let month = digits(text, 5, 2) else { return none }
-    let day = digits(text, 8, 2) else { return none }
-    if text.len() == 10 { return moment(year, month, day, "00:00:00") }
-    if !has(text, 10, "T") && !has(text, 10, "t") && !has(text, 10, " ") { return none }
-    let mut unix_ms = moment(year, month, day, text.slice(11, 19) else "") else { return none }
+    let all = text.bytes()
+    let len = all.len()
+    if len < 10 || all[4] as char != '-' || all[7] as char != '-' { return none }
+    let year = two_digits(all, 0) * 100 + two_digits(all, 2)
+    let month = two_digits(all, 5)
+    let day = two_digits(all, 8)
+    if len == 10 { return from_date(year, month, day, 0, 0, 0) }
+    let between = all[10] as char
+    if len < 20 || between != 'T' && between != 't' && between != ' ' { return none }
+    let mut unix_ms = moment(year, month, day, all, 11) else { return none }
     let mut at = 19usize
-    if has(text, 19, ".") {
+    if all[19] as char == '.' {
         at = 20
         let mut worth = 100
-        while at < text.len() {
-            let digit = digits(text, at, 1) else { break }
-            unix_ms += digit * worth
+        while at < len && all[at] >= 48 && all[at] <= 57 {
+            unix_ms += (all[at] - 48) as int * worth
             worth /= 10
             at += 1
         }
-        if at == 20 { return none }
+        if at == 20 || at == len { return none }
     }
-    if at + 1 == text.len() && (has(text, at, "Z") || has(text, at, "z")) { return unix_ms }
-    if at + 6 != text.len() || !has(text, at + 3, ":") { return none }
-    let hours = digits(text, at + 1, 2) else { return none }
-    let minutes = digits(text, at + 4, 2) else { return none }
+    let zone = all[at] as char
+    if zone == 'Z' || zone == 'z' { return at + 1 == len ? unix_ms : none }
+    if at + 6 != len || zone != '+' && zone != '-' || all[at + 3] as char != ':' { return none }
+    let hours = two_digits(all, at + 1)
+    let minutes = two_digits(all, at + 4)
     if hours > 23 || minutes > 59 { return none }
     let offset = (hours * 60 + minutes) * 60000
-    if has(text, at, "+") { return unix_ms - offset }
-    if has(text, at, "-") { return unix_ms + offset }
-    return none
+    return zone == '+' ? unix_ms - offset : unix_ms + offset
 }
 
 /// Reads the date of an HTTP header such as `If-Modified-Since` and returns its milliseconds since 1970,
 /// or `none` if there is no such date.
 ///
 /// It also reads the two older forms that HTTP still allows: `Sunday, 06-Nov-94 08:49:37 GMT` and
-/// `Sun Nov  6 08:49:37 1994`. A year with two digits is never more than 50 years ahead of this one. It
-/// doesn't check whether the date is on that day of the week.
+/// `Sun Nov  6 08:49:37 1994`. A year with two digits is never more than 50 years ahead of this one.
+///
+/// It doesn't check whether the date is on that day of the week. Dates before 1970 are negative. The second
+/// 60 is allowed, and it is the first one of the next minute.
 pub fn parse_http_date(text: &str) -> int? {
-    let comma = text.find(", ") else {
+    let all = text.bytes()
+    let len = all.len()
+    if len == 24 {
         // Sun Nov  6 08:49:37 1994
-        if text.len() != 24 || !is_weekday(text.slice(0, 3) else "", false) { return none }
-        if !has(text, 3, " ") || !has(text, 7, " ") || !has(text, 10, " ") || !has(text, 19, " ") {
-            return none
-        }
-        let day = (has(text, 8, " ") ? digits(text, 9, 1) : digits(text, 8, 2)) else { return none }
-        let year = digits(text, 20, 4) else { return none }
-        return moment(year, month_of(text.slice(4, 7) else ""), day, text.slice(11, 19) else "")
+        if !is_weekday(all[..3], false) || !is_space(all, 3) || !is_space(all, 7) { return none }
+        if !is_space(all, 10) || !is_space(all, 19) { return none }
+        let day = is_space(all, 8) ? two_digits(&[48, all[9]], 0) : two_digits(all, 8)
+        let year = two_digits(all, 20) * 100 + two_digits(all, 22)
+        return moment(year, month_at(all, 4), day, all, 11)
     }
-    let rest = text[comma + 2..text.len()]
-    // 06 Nov 1994 08:49:37 GMT, or 06-Nov-94 08:49:37 GMT after the whole name of the day
-    let is_old = rest.len() == 22
-    if !is_old && rest.len() != 24 { return none }
-    if !is_weekday(text[0..comma], is_old) || !rest.ends_with(" GMT") { return none }
-    let between = is_old ? "-" : " "
-    let time = rest.len() - 12
-    if !has(rest, 2, between) || !has(rest, 6, between) || !has(rest, time - 1, " ") { return none }
-    let day = digits(rest, 0, 2) else { return none }
-    let mut year = digits(rest, 7, is_old ? 2 : 4) else { return none }
-    if is_old {
-        let latest = (digits(&iso_text(now_ms()), 0, 4) else { return none }) + 50
+    // Sun, 06 Nov 1994 08:49:37 GMT, or Sunday, 06-Nov-94 08:49:37 GMT
+    if len < 29 { return none }
+    let is_old = len > 29
+    let comma = is_old ? len - 24 : 3
+    if !is_weekday(all[..comma], is_old) || all[comma] as char != ',' { return none }
+    if !is_space(all, comma + 1) || !is_space(all, len - 13) || all[len - 4..] != " GMT".bytes() {
+        return none
+    }
+    let between = is_old ? '-' : ' '
+    if all[comma + 4] as char != between || all[comma + 8] as char != between { return none }
+    let mut year = two_digits(all, comma + 9)
+    if !is_old {
+        year = year * 100 + two_digits(all, 14)
+    } else if year < 100 {
+        let latest = this_year() + 50
         year = latest - (latest - year) % 100
     }
-    return moment(year, month_of(rest.slice(3, 6) else ""), day, rest.slice(time, time + 8) else "")
+    return moment(year, month_at(all, comma + 5), two_digits(all, comma + 2), all, len - 12)
 }
 
-/// `time` is a text such as `20:03:00`. The second 60 is allowed, because some years have one more second,
-/// and it counts as the first one of the next minute.
-fn moment(year: int, month: int, day: int, time: &str) -> int? {
-    if time.len() != 8 || !has(time, 2, ":") || !has(time, 5, ":") { return none }
-    let hour = digits(time, 0, 2) else { return none }
-    let minute = digits(time, 3, 2) else { return none }
-    let second = digits(time, 6, 2) else { return none }
+/// Adds the time at `at`, such as `20:03:00`, to a day. The second 60 is allowed, because some years have one
+/// more second, and it counts as the first one of the next minute.
+fn moment(year: int, month: int, day: int, all: &[u8], at: usize) -> int? {
+    if all[at + 2] as char != ':' || all[at + 5] as char != ':' { return none }
+    let hour = two_digits(all, at)
+    let minute = two_digits(all, at + 3)
+    let second = two_digits(all, at + 6)
     if second != 60 { return from_date(year, month, day, hour, minute, second) }
     let before = from_date(year, month, day, hour, minute, 59) else { return none }
     return before + 1000
 }
 
-/// Returns `none` if there is no such date or time.
+/// Returns `none` if there is no such date or time, or if the year isn't from 0 to 9999.
 fn from_date(year: int, month: int, day: int, hour: int, minute: int, second: int) -> int? {
     return none
 }
 
-fn is_weekday(name: &str, is_whole: bool) -> bool {
-    for day in ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] {
-        if name == (is_whole ? day : day[0..3]) { return true }
+/// The year that it is now, in UTC.
+fn this_year() -> int {
+    return 0
+}
+
+/// Whether it is a name such as `Sun`, or `Sunday` if `is_whole`.
+fn is_weekday(name: &[u8], is_whole: bool) -> bool {
+    let first = three_letters(name, 0)
+    let names = "SunMonTueWedThuFriSat".bytes()
+    for i in 0usize..7 {
+        if first == three_letters(names, i * 3) {
+            let rest = ["day", "day", "sday", "nesday", "rsday", "day", "urday"]
+            return is_whole ? name[3..] == rest[i].bytes() : name.len() == 3
+        }
     }
     return false
 }
 
 /// Returns 1 for `Jan` and 12 for `Dec`, or 0 if there is no such month.
-fn month_of(name: &str) -> int {
-    let names = "JanFebMarAprMayJunJulAugSepOctNovDec"
+fn month_at(all: &[u8], at: usize) -> int {
+    let name = three_letters(all, at)
+    let names = "JanFebMarAprMayJunJulAugSepOctNovDec".bytes()
     for i in 0usize..12 {
-        if name == names[i * 3..i * 3 + 3] { return i as int + 1 }
+        if name == three_letters(names, i * 3) { return i as int + 1 }
     }
     return 0
 }
 
-/// Whether the text has this character there.
-fn has(text: &str, at: usize, wanted: &str) -> bool {
-    return (text.slice(at, at + 1) else "") == wanted
+/// Three letters as one number, so that they can be compared in one step.
+fn three_letters(all: &[u8], at: usize) -> int {
+    return all[at] as int * 65536 + all[at + 1] as int * 256 + all[at + 2] as int
 }
 
-/// Reads exactly `count` digits.
-fn digits(text: &str, at: usize, count: usize) -> int? {
-    let found = text.slice(at, at + count) else { return none }
-    let mut value = 0
-    for byte in found.bytes() {
-        if byte < 48 || byte > 57 { return none }
-        value = value * 10 + (byte - 48) as int
-    }
-    return value
+fn is_space(all: &[u8], at: usize) -> bool { return all[at] as char == ' ' }
+
+/// Reads two digits. If they aren't digits, the result is too large for every part of a date.
+fn two_digits(all: &[u8], at: usize) -> int {
+    let tens = all[at] as int - 48
+    let ones = all[at + 1] as int - 48
+    return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9 ? tens * 10 + ones : 1000000
 }
 "#;
 

@@ -8519,9 +8519,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             "std/clock::sleep_ms" => format!("    kr_time_sleep_ms(v{});", p(0)),
             "std/clock::iso_text" => format!("    return kr_time_iso_text(v{});", p(0)),
             "std/clock::http_date" => format!("    return kr_time_http_text(v{});", p(0)),
+            "std/clock::this_year" => "    return kr_time_to_date(kr_time_now_ms()).year;".to_string(),
             "std/clock::from_date" => format!(
                 "\
-    if (v{1} < 1 || v{1} > 12 || v{2} < 1 || v{2} > 31) return ({ret_ct}){{ false, 0 }};
+    if (v{0} < 0 || v{0} > 9999 || v{1} < 1 || v{1} > 12 || v{2} < 1 || v{2} > 31) return ({ret_ct}){{ false, 0 }};
     if (v{3} < 0 || v{3} > 23 || v{4} < 0 || v{4} > 59 || v{5} < 0 || v{5} > 59) return ({ret_ct}){{ false, 0 }};
     const KrDate _date = {{ v{0}, (int)v{1}, (int)v{2}, (int)v{3}, (int)v{4}, (int)v{5}, 0, 0 }};
     int64_t _ms = 0;
