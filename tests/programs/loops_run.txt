@@ -1,4 +1,5 @@
 // Programs that loop over maps, text and their own iterators, each with what it prints after `//>`.
+
 === map_basic
 struct Bag { m: [str: int] }
 
@@ -734,6 +735,108 @@ fn main() {
 //> 4
 //> 2
 //> 10 4
+
+=== a_loop_keeps_a_pointer_into_every_item
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs { kept.push(&mut x.s) }
+    for k in &mut kept { k.push('!') }
+    print(xs[0].s, xs[1].s)
+}
+//> a! b!
+
+=== also_with_continue
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs {
+        if x.n == 1 {
+            kept.push(&mut x.s)
+            continue
+        }
+        kept.push(&mut x.s)
+    }
+    for k in &mut kept { k.push('!') }
+    print(xs[0].s, xs[1].s)
+}
+//> a! b!
+
+=== and_into_every_value_of_a_map
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut m = [1: Item(s: str("a"), n: 1), 2: Item(s: str("b"), n: 2)]
+    let mut kept: [&mut str] = []
+    for _, v in &mut m { kept.push(&mut v.s) }
+    for k in &mut kept { k.push('!') }
+    let a = m.get(1) else { return }
+    print(a.s)
+}
+//> a!
+
+=== and_in_a_loop_inside_a_loop
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+struct Box2 { ys: [Item] }
+
+fn main() {
+    let mut xs = [Box2(ys: items()), Box2(ys: items())]
+    let mut kept: [&mut str] = []
+    for x in &mut xs { for y in &mut x.ys { kept.push(&mut y.s) } }
+    for k in &mut kept { k.push('!') }
+    print(xs[0].ys[0].s, xs[1].ys[1].s, kept_len(2))
+}
+
+fn kept_len(n: int) -> int { return n }
+//> a! b! 2
+
+=== and_in_the_data_of_the_caller
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn all(xs: &mut [Item], out: &mut [&mut str] from xs) { for x in xs { out.push(&mut x.s) } }
+
+fn main() {
+    let mut xs = items()
+    let mut out: [&mut str] = []
+    all(&mut xs, &mut out)
+    for k in &mut out { k.push('!') }
+    print(xs[0].s, xs[1].s)
+}
+//> a! b!
+
+=== and_two_into_each_item
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut a: [&mut str] = []
+    let mut b: [&mut int] = []
+    for x in &mut xs {
+        a.push(&mut x.s)
+        b.push(&mut x.n)
+    }
+    for k in &mut a { k.push('!') }
+    for k in &mut b { **k += 1 }
+    print(xs[0].s, xs[1].n)
+}
+//> a! 3
 
 === a_pointer_that_moves_on_every_path
 struct B { xs: [str], t: str }

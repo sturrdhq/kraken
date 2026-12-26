@@ -11,6 +11,21 @@ fn first_known<'t>(wanted: Option<&'t Type>, first: &'t Type) -> Option<&'t Type
     }
 }
 
+/// The value of a pattern, written so that equal values are the same text.
+fn literal_value(neg: bool, lit: &Literal) -> String {
+    let sign = if neg { "-" } else { "" };
+    match lit {
+        Literal::Int { value: 0, .. } => "0".to_string(),
+        Literal::Int { value, .. } => format!("{sign}{value}"),
+        Literal::Float { value, .. } if *value == 0.0 => "0.0".to_string(),
+        Literal::Float { value, .. } => format!("{sign}{value:?}"),
+        Literal::Bool(b) => b.to_string(),
+        Literal::Char(c) => format!("{c:?}"),
+        Literal::Str(s) => format!("{s:?}"),
+        Literal::None => "none".to_string(),
+    }
+}
+
 impl<'a> FnChecker<'a> {
     // -------------------------------------------------------------------------
     // Expressions
@@ -1191,6 +1206,11 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
+        if scr_info.ty.points_at_optional() {
+            self.keep_temp(&mut scr_info);
+            scr_info = self.behind_pointers(&scr_info, scrutinee.span);
+        }
+
         let (enum_name, borrowed_mut) = match &scr_info.ty {
             Type::Enum(name) => (Some(name.clone()), None),
             Type::Ref { mutable, inner } => match inner.as_ref() {
@@ -1202,6 +1222,7 @@ impl<'a> FnChecker<'a> {
 
         let mut covered_variants: HashMap<String, Span> = HashMap::new();
         let mut covered_bools = (false, false);
+        let mut literals: HashMap<String, Span> = HashMap::new();
         let mut has_wildcard = false;
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
@@ -1211,7 +1232,7 @@ impl<'a> FnChecker<'a> {
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            let moves_non_copy = arms.iter().any(|a| match &a.pattern {
+            let moves_non_copy = arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
                 Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
                     .variants
                     .iter()
@@ -1226,7 +1247,8 @@ impl<'a> FnChecker<'a> {
             if moves_non_copy {
                 // A `_` arm takes nothing out of the value, so all of it closes after the arm.
                 let named = |variant: &str| {
-                    arms.iter().any(|a| matches!(&a.pattern, Pattern::Variant { name, .. } if name.name == variant))
+                    let is_it = |p: &Pattern| matches!(p, Pattern::Variant { name, .. } if name.name == variant);
+                    arms.iter().flat_map(WhenArm::patterns).any(is_it)
                 };
                 let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
                 left_to_close = self.that_use_pointers_to_close(left.map(|(_, ty, _)| ty));
@@ -1258,156 +1280,187 @@ impl<'a> FnChecker<'a> {
             self.push_scope();
             let first_var = self.vars.len();
             let open = self.temp_count;
+            self.check_pattern_names(arm);
 
-            match &arm.pattern {
-                Pattern::Wildcard(_) => {
-                    has_wildcard = true;
-                    if !left_to_close.is_empty() {
-                        self.close_later(ClosingValue {
-                            types: left_to_close.clone(),
-                            ..ClosingValue::new(&scr_info)
-                        });
+            for (side, pattern) in arm.patterns().enumerate() {
+                match pattern {
+                    Pattern::Wildcard(_) => {
+                        has_wildcard = true;
+                        if !left_to_close.is_empty() {
+                            self.close_later(ClosingValue {
+                                types: left_to_close.clone(),
+                                ..ClosingValue::new(&scr_info)
+                            });
+                        }
                     }
-                }
-                Pattern::Literal {
-                    neg,
-                    lit,
-                    span: pspan,
-                } => {
-                    let pat_target = match &scr_info.ty {
-                        Type::Optional(inner) => inner.as_ref(),
-                        Type::Ref { inner, .. } => inner.as_ref(),
-                        other => other,
-                    };
-                    if matches!(lit, Literal::None) {
-                        if !matches!(scr_info.ty, Type::Optional(_)) {
-                            self.error(
-                                format!(
-                                    "`none` pattern cannot match non-optional type `{}`",
-                                    scr_info.ty
-                                ),
-                                *pspan,
-                            );
+                    Pattern::Literal {
+                        neg,
+                        lit,
+                        span: pspan,
+                    } => {
+                        let pat_target = match &scr_info.ty {
+                            Type::Optional(inner) => inner.as_ref(),
+                            Type::Ref { inner, .. } => inner.as_ref(),
+                            other => other,
+                        };
+                        let value = literal_value(*neg, lit);
+                        if let Some(first) = literals.get(&value) {
+                            let message = format!("duplicate `when` arm for `{value}`");
+                            let found = Diagnostic::error(message, *pspan)
+                                .with_code("duplicate")
+                                .with_label(*first, "first arm here");
+                            self.report(found);
                         }
-                    } else {
-                        let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
-                        if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
-                            self.error(
-                                format!(
-                                    "pattern type `{}` does not match `when` scrutinee `{}`",
-                                    lit_info.ty, scr_info.ty
-                                ),
-                                *pspan,
-                            );
-                        }
-                        if let Literal::Bool(b) = lit {
-                            if *b {
-                                covered_bools.0 = true;
-                            } else {
-                                covered_bools.1 = true;
+                        literals.entry(value).or_insert(*pspan);
+                        if matches!(lit, Literal::None) {
+                            if !matches!(scr_info.ty, Type::Optional(_)) {
+                                self.error(
+                                    format!(
+                                        "`none` pattern cannot match non-optional type `{}`",
+                                        scr_info.ty
+                                    ),
+                                    *pspan,
+                                );
+                            }
+                        } else {
+                            let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
+                            if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
+                                self.error(
+                                    format!(
+                                        "pattern type `{}` does not match `when` scrutinee `{}`",
+                                        lit_info.ty, scr_info.ty
+                                    ),
+                                    *pspan,
+                                );
+                            }
+                            if let Literal::Bool(b) = lit {
+                                if *b {
+                                    covered_bools.0 = true;
+                                } else {
+                                    covered_bools.1 = true;
+                                }
                             }
                         }
                     }
-                }
-                Pattern::Variant {
-                    module,
-                    qualifier,
-                    name,
-                    bindings,
-                    span: pspan,
-                } => {
-                    if let Some(module) = module {
-                        let name = &module.name;
-                        self.error(format!("cannot find import `{name}` in this file"), module.span);
-                    }
-                    if let Some(ename) = &enum_name {
-                        if let Some(q) = qualifier
-                            && q.name != REPORTED
-                            && q.name != self.registry.declared_name(ename)
-                        {
-                            self.error(
-                                format!(
-                                    "pattern qualifier `{}` does not match enum `{ename}`",
-                                    q.name
-                                ),
-                                q.span,
-                            );
+                    Pattern::Variant {
+                        module,
+                        qualifier,
+                        name,
+                        bindings,
+                        span: pspan,
+                    } => {
+                        if let Some(module) = module {
+                            let name = &module.name;
+                            self.error(format!("cannot find import `{name}` in this file"), module.span);
                         }
-                        let def = self.registry.enums.get(ename).cloned();
-                        if let Some(edef) = def {
-                            if let Some(vdef) = edef.variants.iter().find(|v| v.name == name.name) {
-                                if let Some(first) = covered_variants.insert(name.name.clone(), *pspan) {
-                                    let message = format!("duplicate `when` arm for `{}`", name.name);
-                                    let found = Diagnostic::error(message, *pspan)
-                                        .with_code("duplicate")
-                                        .with_label(first, "first arm here");
-                                    self.report(found);
-                                }
-                                if bindings.len() != vdef.fields.len() {
-                                    let fields = count(vdef.fields.len(), "field");
-                                    let message =
-                                        format!("`{ename}.{}` has {fields}, found {}", name.name, bindings.len());
-                                    self.report(Diagnostic::error(message, *pspan).with_code("field-count"));
-                                } else {
-                                    for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
-                                        let is_copy = match borrowed_mut {
-                                            Some(true) => false,
-                                            Some(false) => self.copies_item(fty, b.span),
-                                            None => self.registry.is_auto_copy(fty),
-                                        };
-                                        let f_flat = !self.registry.contains_borrow(fty);
-                                        let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
-                                            if is_copy {
-                                                if f_flat {
-                                                    (fty.clone(), 0, usize::MAX, Vec::new())
-                                                } else if borrowed_mut.is_some() {
-                                                    let (cb, cd, cw) = self
-                                                        .collect_content_borrows(
-                                                            &scr_info.borrowed_vars,
-                                                            None,
-                                                            false,
-                                                        );
-                                                    let d = if cb.is_empty()
-                                                        && scr_info.borrowed_vars.is_empty()
-                                                    {
-                                                        scr_info.value_depth
-                                                    } else {
-                                                        cd
-                                                    };
-                                                    (fty.clone(), d, cw, cb)
-                                                } else {
-                                                    (
-                                                        fty.clone(),
-                                                        scr_info.value_depth,
-                                                        usize::MAX,
-                                                        scr_info.borrowed_vars.clone(),
-                                                    )
-                                                }
-                                            } else if let Some(is_mut) = borrowed_mut {
-                                                let mut bs = Vec::new();
-                                                if let Some(p) = &scr_info.place {
-                                                    if p.kind == PlaceKind::DirectVar
-                                                        && !p.through_ref
-                                                    {
-                                                        if is_mut
-                                                            && let Some(r) = p.root
-                                                        {
-                                                            push_borrow_unique(
-                                                                &mut bs,
-                                                                BorrowEntry {
-                                                                    target: r,
-                                                                    fields: Vec::new(),
-                                                                    deep: true,
-                                                                    flat: f_flat,
-                                                                    from_mut_reborrow: true,
-                                                                    through: false,
-                                                                    several: false,
-                                                                    came_in: None,
-                                                                    mutable: true,
-                                                                    span: b.span,
-                                                                },
+                        if let Some(ename) = &enum_name {
+                            if let Some(q) = qualifier
+                                && q.name != REPORTED
+                                && q.name != self.registry.declared_name(ename)
+                            {
+                                self.error(
+                                    format!(
+                                        "pattern qualifier `{}` does not match enum `{ename}`",
+                                        q.name
+                                    ),
+                                    q.span,
+                                );
+                            }
+                            let def = self.registry.enums.get(ename).cloned();
+                            if let Some(edef) = def {
+                                if let Some(vdef) = edef.variants.iter().find(|v| v.name == name.name) {
+                                    if let Some(first) = covered_variants.insert(name.name.clone(), *pspan) {
+                                        let message = format!("duplicate `when` arm for `{}`", name.name);
+                                        let found = Diagnostic::error(message, *pspan)
+                                            .with_code("duplicate")
+                                            .with_label(first, "first arm here");
+                                        self.report(found);
+                                    }
+                                    if bindings.len() != vdef.fields.len() {
+                                        let fields = count(vdef.fields.len(), "field");
+                                        let message =
+                                            format!("`{ename}.{}` has {fields}, found {}", name.name, bindings.len());
+                                        self.report(Diagnostic::error(message, *pspan).with_code("field-count"));
+                                    } else {
+                                        for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
+                                            let is_copy = match borrowed_mut {
+                                                Some(true) => false,
+                                                Some(false) => self.copies_item(fty, b.span),
+                                                None => self.registry.is_auto_copy(fty),
+                                            };
+                                            let f_flat = !self.registry.contains_borrow(fty);
+                                            let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
+                                                if is_copy {
+                                                    if f_flat {
+                                                        (fty.clone(), 0, usize::MAX, Vec::new())
+                                                    } else if borrowed_mut.is_some() {
+                                                        let (cb, cd, cw) = self
+                                                            .collect_content_borrows(
+                                                                &scr_info.borrowed_vars,
+                                                                None,
+                                                                false,
                                                             );
+                                                        let d = if cb.is_empty()
+                                                            && scr_info.borrowed_vars.is_empty()
+                                                        {
+                                                            scr_info.value_depth
+                                                        } else {
+                                                            cd
+                                                        };
+                                                        (fty.clone(), d, cw, cb)
+                                                    } else {
+                                                        (
+                                                            fty.clone(),
+                                                            scr_info.value_depth,
+                                                            usize::MAX,
+                                                            scr_info.borrowed_vars.clone(),
+                                                        )
+                                                    }
+                                                } else if let Some(is_mut) = borrowed_mut {
+                                                    let mut bs = Vec::new();
+                                                    if let Some(p) = &scr_info.place {
+                                                        if p.kind == PlaceKind::DirectVar
+                                                            && !p.through_ref
+                                                        {
+                                                            if is_mut
+                                                                && let Some(r) = p.root
+                                                            {
+                                                                push_borrow_unique(
+                                                                    &mut bs,
+                                                                    BorrowEntry {
+                                                                        target: r,
+                                                                        fields: Vec::new(),
+                                                                        deep: true,
+                                                                        flat: f_flat,
+                                                                        from_mut_reborrow: true,
+                                                                        through: false,
+                                                                        several: false,
+                                                                        came_in: None,
+                                                                        mutable: true,
+                                                                        span: b.span,
+                                                                    },
+                                                                );
+                                                            }
+                                                            for sb in &scr_info.borrowed_vars {
+                                                                push_borrow_unique(
+                                                                    &mut bs,
+                                                                    sb.sub(
+                                                                        &[],
+                                                                        true,
+                                                                        f_flat,
+                                                                        is_mut,
+                                                                        b.span,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        } else if let Some(dp) = &behind {
+                                                            for sb in self.derive_place_borrows(
+                                                                dp, is_mut, f_flat, true, b.span,
+                                                            ) {
+                                                                push_borrow_unique(&mut bs, sb);
+                                                            }
                                                         }
+                                                    } else {
                                                         for sb in &scr_info.borrowed_vars {
                                                             push_borrow_unique(
                                                                 &mut bs,
@@ -1420,67 +1473,66 @@ impl<'a> FnChecker<'a> {
                                                                 ),
                                                             );
                                                         }
-                                                    } else if let Some(dp) = &behind {
-                                                        for sb in self.derive_place_borrows(
-                                                            dp, is_mut, f_flat, true, b.span,
-                                                        ) {
-                                                            push_borrow_unique(&mut bs, sb);
-                                                        }
                                                     }
+                                                    let bt = Type::make_ref(is_mut, fty.clone());
+                                                    (bt, scr_info.value_depth, scr_info.write_depth, bs)
                                                 } else {
-                                                    for sb in &scr_info.borrowed_vars {
-                                                        push_borrow_unique(
-                                                            &mut bs,
-                                                            sb.sub(
-                                                                &[],
-                                                                true,
-                                                                f_flat,
-                                                                is_mut,
-                                                                b.span,
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                                let bt = Type::make_ref(is_mut, fty.clone());
-                                                (bt, scr_info.value_depth, scr_info.write_depth, bs)
-                                            } else {
-                                                let (bd, bwd, bs) = if f_flat {
-                                                    (0, usize::MAX, Vec::new())
-                                                } else {
-                                                    (
-                                                        scr_info.value_depth,
-                                                        scr_info.write_depth.min(self.block_depth),
-                                                        scr_info.borrowed_vars.clone(),
-                                                    )
+                                                    let (bd, bwd, bs) = if f_flat {
+                                                        (0, usize::MAX, Vec::new())
+                                                    } else {
+                                                        (
+                                                            scr_info.value_depth,
+                                                            scr_info.write_depth.min(self.block_depth),
+                                                            scr_info.borrowed_vars.clone(),
+                                                        )
+                                                    };
+                                                    (fty.clone(), bd, bwd, bs)
                                                 };
-                                                (fty.clone(), bd, bwd, bs)
-                                            };
-                                        dedup_borrows(&mut bind_borrows);
-                                        self.define_var(
-                                            b,
-                                            bind_ty,
-                                            false,
-                                            bind_depth,
-                                            bind_write_depth,
-                                            bind_borrows,
-                                        );
+                                            dedup_borrows(&mut bind_borrows);
+                                            // `A(n) | B(n)`: the same variable, with what it can point at on either side.
+                                            if side > 0
+                                                && b.name != "_"
+                                                && let Some(known) = self.lookup_var(&b.name).filter(|id| *id >= first_var)
+                                            {
+                                                if !self.vars[known].ty.is_error() && self.vars[known].ty != bind_ty {
+                                                    let first = &self.vars[known];
+                                                    let message = format!("`{}` is `{}` before the `|` and `{bind_ty}` here", b.name, first.ty);
+                                                    self.report(Diagnostic::error(message, b.span).with_code("pattern-type"));
+                                                }
+                                                let var = &mut self.vars[known];
+                                                var.value_depth = var.value_depth.max(bind_depth);
+                                                var.write_depth = var.write_depth.min(bind_write_depth);
+                                                for borrow in bind_borrows {
+                                                    push_borrow_unique(&mut var.holds_borrows, borrow);
+                                                }
+                                                continue;
+                                            }
+                                            self.define_var(
+                                                b,
+                                                bind_ty,
+                                                false,
+                                                bind_depth,
+                                                bind_write_depth,
+                                                bind_borrows,
+                                            );
+                                        }
                                     }
+                                } else {
+                                    let found = self.no_variant(ename, &name.name, *pspan);
+                                    self.report(found);
                                 }
-                            } else {
-                                let found = self.no_variant(ename, &name.name, *pspan);
-                                self.report(found);
                             }
-                        }
-                    } else {
-                        self.report(Diagnostic::error(
-                            format!(
-                                "variant pattern `{}` cannot match non-enum type `{}`",
-                                name.name, scr_info.ty
-                            ),
-                            *pspan,
-                        ).with_code("pattern-type"));
-                        for b in bindings {
-                            self.define_unknown(b);
+                        } else {
+                            self.report(Diagnostic::error(
+                                format!(
+                                    "variant pattern `{}` cannot match non-enum type `{}`",
+                                    name.name, scr_info.ty
+                                ),
+                                *pspan,
+                            ).with_code("pattern-type"));
+                            for b in bindings {
+                                self.define_unknown(b);
+                            }
                         }
                     }
                 }
@@ -1564,6 +1616,39 @@ impl<'a> FnChecker<'a> {
             merged_info.unwrap_or_else(ExprInfo::void).leave_branch(base_len)
         } else {
             ExprInfo::void()
+        }
+    }
+
+    /// Every side of `A(n) | B(n)` has to set the same variables, and each of them once.
+    fn check_pattern_names(&mut self, arm: &WhenArm) {
+        let names = |p: &'_ Pattern| match p {
+            Pattern::Variant { bindings, .. } => bindings.iter().filter(|b| b.name != "_").cloned().collect(),
+            _ => Vec::<Ident>::new(),
+        };
+        let sides: Vec<(Span, Vec<Ident>)> = arm.patterns().map(|p| (p.span(), names(p))).collect();
+        for (_, side) in &sides {
+            for (i, b) in side.iter().enumerate() {
+                if let Some(first) = side[..i].iter().find(|other| other.name == b.name) {
+                    self.report(
+                        Diagnostic::error(format!("there are two variables called `{}` in this pattern", b.name), b.span)
+                            .with_code("duplicate")
+                            .with_label(first.span, "first one here"),
+                    );
+                }
+            }
+        }
+        for b in sides.iter().flat_map(|(_, side)| side) {
+            if let Some((span, _)) = sides.iter().find(|(_, side)| side.iter().all(|other| other.name != b.name)) {
+                let message = format!("`{}` is missing from this side of the `|`", b.name);
+                let help = "use the same names on every side, or `_` for a value that you don't need";
+                self.report(
+                    Diagnostic::error(message, *span)
+                        .with_code("pattern-names")
+                        .with_label(b.span, "named here")
+                        .with_help(help),
+                );
+                return;
+            }
         }
     }
 
@@ -2251,6 +2336,18 @@ impl<'a> FnChecker<'a> {
         }
 
         self.keep_temp(&mut info);
+        // `o else 0` is `*o else 0` if `o` is a pointer.
+        if info.ty.points_at_optional() {
+            info = self.behind_pointers(&info, inner.span);
+        }
+        if matches!(&info.ty, Type::Optional(item) if **item == Type::Unknown) {
+            self.report(
+                Diagnostic::error("this is always `none`", inner.span)
+                    .with_code("always-none")
+                    .with_help("use only the part after `else`"),
+            );
+            return (ExprInfo::error(), None, false);
+        }
         match info.ty.clone() {
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {

@@ -105,7 +105,7 @@ pub struct Response {
     }
 
     fn write(&self, is_head: bool, keep_open: bool) -> [u8] {
-        let mut out = self.start(keep_open)
+        let mut out = self.start(keep_open, "")
         if self.has_body() && !is_head {
             for byte in &self.body { out.push(byte) }
         }
@@ -117,23 +117,35 @@ pub struct Response {
         return self.status != Status.NoContent && self.status != Status.NotModified
     }
 
-    /// Returns everything before the body.
-    fn start(&self, keep_open: bool) -> [u8] {
-        let mut out = to_bytes(f"HTTP/1.1 {self.status.code()} {self.status.reason()}\r\n")
+    /// Returns everything before the body. If `date` isn't empty, it is added as a header.
+    fn start(&self, keep_open: bool, date: &str) -> [u8] {
+        let mut out: [u8] = []
+        add_text(&mut out, "HTTP/1.1 ")
+        add_number(&mut out, self.status.code() as usize)
+        add_text(&mut out, " ")
+        add_text(&mut out, self.status.reason())
+        add_text(&mut out, "\r\n")
         for header in &self.headers.items {
             if is_written_by_us(&header.name) { continue }
-            add_text(&mut out, &header.name)
-            add_text(&mut out, ": ")
-            add_text(&mut out, &header.value)
+            add_header(&mut out, &header.name, &header.value)
+        }
+        if !date.is_empty() { add_header(&mut out, "date", date) }
+        if self.has_body() {
+            add_text(&mut out, "content-length: ")
+            add_number(&mut out, self.body.len())
             add_text(&mut out, "\r\n")
         }
-        if self.has_body() { add_text(&mut out, f"content-length: {self.body.len()}\r\n") }
-        add_text(
-            &mut out,
-            keep_open ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n",
-        )
+        add_header(&mut out, "connection", keep_open ? "keep-alive" : "close")
+        add_text(&mut out, "\r\n")
         return out
     }
+}
+
+fn add_header(out: &mut [u8], name: &str, value: &str) {
+    add_text(out, name)
+    add_text(out, ": ")
+    add_text(out, value)
+    add_text(out, "\r\n")
 }
 
 fn is_written_by_us(name: &str) -> bool {

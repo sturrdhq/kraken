@@ -43,15 +43,36 @@ function skip_text(line, start, is_formatted)
   return #line
 end
 
+-- What `depth` is inside of text over several lines.
+local IN_TEXT = -1
+
+-- Where the `"""` ends that comes after `i`, if it is on this line.
+local function end_of_long_text(line, i)
+  while i <= #line do
+    if line:sub(i, i + 2) == '"""' then
+      return i + 2
+    end
+    i = i + (line:sub(i, i) == "\\" and 2 or 1)
+  end
+end
+
 -- The brackets in a line from left to right, and the line without its comments and without what is in its
--- text. Brackets in text and in comments don't count. `depth` says how many `/*` are open before the line, and the last result
--- how many are open after it.
+-- text. Brackets in text and in comments don't count. `depth` says how many `/*` are open before the
+-- line, and the last result how many are open after it.
 local function read(line, depth)
   local found, code = {}, {}
   local i = 1
   while i <= #line do
     local two = line:sub(i, i + 1)
-    if two == "/*" then
+    local is_long = depth == 0 and line:sub(i, i + 2) == '"""'
+    if is_long or depth == IN_TEXT then
+      local last = end_of_long_text(line, is_long and i + 3 or i)
+      depth = last and 0 or IN_TEXT
+      if is_long or last then
+        code[#code + 1] = '"""'
+      end
+      i = (last or #line) + 1
+    elseif two == "/*" then
       depth = depth + 1
       i = i + 2
     elseif depth > 0 then
@@ -71,8 +92,8 @@ local function read(line, depth)
   return found, (table.concat(code):gsub("%s+$", "")), depth
 end
 
--- How many `/*` are open at the start of each line. Indenting a line doesn't change that, so Neovim
--- asks for a whole file and this reads it once.
+-- How many `/*` are open at the start of each line, or `IN_TEXT`. Indenting a line doesn't change that,
+-- so Neovim asks for a whole file and this reads it once.
 local cache = {}
 
 local function depths()
@@ -82,7 +103,7 @@ local function depths()
     local depth = 0
     for row, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
       cache[row] = depth
-      if line:find("/*", 1, true) or line:find("*/", 1, true) then
+      if line:find("/*", 1, true) or line:find("*/", 1, true) or line:find('"""', 1, true) then
         depth = select(3, read(line, depth))
       end
     end
@@ -102,9 +123,9 @@ local function code_line(row)
 end
 
 -- How far a line is indented. After a comment of several lines, `b */ if true {` goes by the line
--- where the comment starts.
+-- where the comment starts. The same goes for what comes after a long text.
 local function indent_of(row)
-  while depths()[row] > 0 do
+  while depths()[row] ~= 0 do
     row = row - 1
   end
   return vim.fn.indent(row)
@@ -234,8 +255,13 @@ end
 
 function M.get(row)
   row = row or vim.v.lnum
-  -- The rest of a `/* */` stays as it is.
-  if depths()[row] > 0 then
+  -- The rest of a `/* */` or of a long text stays as it is. A new line below the first `"""` gets one
+  -- step more than the line above.
+  if depths()[row] ~= 0 then
+    local is_first = depths()[row] == IN_TEXT and depths()[row - 1] ~= IN_TEXT
+    if is_first and not vim.fn.getline(row):find("%S") then
+      return indent_of(row - 1) + vim.fn.shiftwidth()
+    end
     return -1
   end
   local open, kind = opening_line(row - 1, 0)

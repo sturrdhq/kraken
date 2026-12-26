@@ -688,6 +688,9 @@ impl<'a> FnChecker<'a> {
         for i in 0..sig.params.len() {
             self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
+        if sig.never_returns() {
+            return ExprInfo::never();
+        }
         let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
 
@@ -2552,7 +2555,7 @@ impl<'a> FnChecker<'a> {
                 self.check_assignable_type(&Type::StrView, &mut vi, args[0].value.span);
             }
         } else {
-            let mut vi = self.check_expr(&args[0].value, Some(elem_ty));
+            let mut vi = self.check_expr(&args[0].value, Some(&item_expected(&args[0].value, elem_ty)));
             self.needs_value(&mut vi, &args[0].value);
             let ok = vi.ty.is_error()
                 || vi.ty.is_never()
