@@ -163,7 +163,7 @@ KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
  * passing `&b->cap` lets the compiler keep `b->len` and `b->cap` in registers. */
 KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     if (KR_UNLIKELY(extra > b->cap - b->len)) {
-        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_panic("out of memory");
+        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_fatal("out of memory");
         size_t ncap = b->len + extra;
         if (b->cap <= SIZE_MAX / 2u && ncap < b->cap * 2u) ncap = b->cap * 2u;
         if (ncap < 16u) ncap = 16u;
@@ -292,7 +292,7 @@ KR_UNUSED static void kr_big_mul_add(KrBig* b, uint32_t by, uint32_t add) {
         carry >>= 32;
     }
     if (carry == 0) return;
-    if (b->len == KR_BIG_PARTS) kr_panic("number too large in parse_float");
+    if (b->len == KR_BIG_PARTS) kr_fatal("number too large in parse_float");
     b->part[b->len++] = (uint32_t)carry;
 }
 

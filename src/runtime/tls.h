@@ -254,7 +254,7 @@ KR_UNUSED static KrStr kr_tls_err_text(int err) {
 
 /* AWS-LC only fails like this without memory, and then a program cannot go on. */
 KR_UNUSED static void* kr_tls_need(void* p) {
-    if (p == NULL) kr_panic("out of memory");
+    if (p == NULL) kr_fatal("out of memory");
     return p;
 }
 
@@ -347,7 +347,7 @@ KR_UNUSED static int kr_tls_trust(KrStrView pem, KrTlsTrust** out) {
     size_t count = 0;
     bool damaged;
     for (X509* x; (x = kr_tls_next_cert(from, &damaged)) != NULL; count++) {
-        if (X509_STORE_add_cert(store, x) != 1) kr_panic("out of memory");
+        if (X509_STORE_add_cert(store, x) != 1) kr_fatal("out of memory");
         X509_free(x);
     }
     BIO_free(from);
@@ -1125,7 +1125,7 @@ KR_UNUSED static CFMutableArrayRef kr_tls_chain(const SSL* ssl) {
         const CRYPTO_BUFFER* one = (const CRYPTO_BUFFER*)OPENSSL_sk_value(sent, i);
         long len = (long)CRYPTO_BUFFER_len(one);
         CFDataRef bytes = CFDataCreate(NULL, CRYPTO_BUFFER_data(one), len);
-        if (bytes == NULL) kr_panic("out of memory");
+        if (bytes == NULL) kr_fatal("out of memory");
         SecCertificateRef certificate = SecCertificateCreateWithData(NULL, bytes);
         CFRelease(bytes);
         good = certificate != NULL;
@@ -1254,7 +1254,7 @@ KR_UNUSED static int kr_tls_set_alpn(KrTls* t, KrStrView alpn) {
     list[0] = (uint8_t)alpn.len;
     memcpy(list + 1, alpn.ptr, alpn.len);
     kr_tls_enter();
-    if (SSL_set_alpn_protos(t->ssl, list, alpn.len + 1) != 0) kr_panic("out of memory");
+    if (SSL_set_alpn_protos(t->ssl, list, alpn.len + 1) != 0) kr_fatal("out of memory");
     kr_tls_leave();
     return 0;
 }
@@ -1566,8 +1566,8 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
  * then `kr_tls_accept` in `run`. */
 KR_UNUSED static int kr_tls_park(KrTls* t, int64_t timeout_ms, void (*run)(void* args), const void* args,
                                  size_t size) {
-    if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
-    if (size > SIZE_MAX - sizeof(KrTlsNote)) kr_panic("out of memory");
+    if (size < sizeof(int)) kr_fatal("the arguments have to start with a number");
+    if (size > SIZE_MAX - sizeof(KrTlsNote)) kr_fatal("out of memory");
     size_t all = sizeof(KrTlsNote) + size;
     KrTlsNote* n = (KrTlsNote*)kr_xmalloc(all);
     memset(n, 0, sizeof(*n));
