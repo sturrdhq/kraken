@@ -77,7 +77,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let mut info = match &expr.kind {
-            ExprKind::Format(parts) => self.check_format(parts, expected),
+            ExprKind::Format(parts) => self.check_format(parts, expected, expr.span),
 
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
@@ -813,8 +813,8 @@ impl<'a> FnChecker<'a> {
                     let mut bs = self.derive_place_borrows(place, mutable, pointee_flat, false, span);
                     if !place.through_ref && place.root.is_none() {
                         // Temporary struct/list field or element (`&Pair(a: [&text], b: 0).a`):
-                        for b in &info.borrowed_vars {
-                            push_borrow_unique(&mut bs, b.in_new(mutable, span));
+                        for b in self.to_new_value(&info, mutable, span) {
+                            push_borrow_unique(&mut bs, b);
                         }
                     }
 
@@ -829,8 +829,7 @@ impl<'a> FnChecker<'a> {
                     if mutable {
                         self.error("cannot take `&mut` of a temporary value", span);
                     }
-                    let bs = info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).collect();
-                    (self.block_depth + 1, usize::MAX, bs)
+                    (self.block_depth + 1, usize::MAX, self.to_new_value(&info, mutable, span))
                 };
 
                 let beyond = match &info.place {
@@ -1407,6 +1406,7 @@ impl<'a> FnChecker<'a> {
                                                                         several: false,
                                                                         came_in: None,
                                                                         in_new: 0,
+                                                                        new_value: None,
                                                                         mutable: true,
                                                                         span: b.span,
                                                                     },
@@ -2472,12 +2472,8 @@ impl<'a> FnChecker<'a> {
                     let mut borrows =
                         self.derive_place_borrows(place, false, pointee_flat, true, inner.span);
                     if !place.through_ref && place.root.is_none() {
-                        for b in &info.borrowed_vars {
-                            let mut e = b.clone();
-                            e.deep = true;
-                            e.mutable = false;
-                            e.span = inner.span;
-                            push_borrow_unique(&mut borrows, e);
+                        for b in self.to_new_value(&info, false, inner.span) {
+                            push_borrow_unique(&mut borrows, b);
                         }
                     }
                     let depth = if pointee_flat {

@@ -956,8 +956,7 @@ impl<'a> FnChecker<'a> {
                     }
                     // A temporary goes away after the loop, so a pointer to its items can't leave it.
                     _ => {
-                        let inside = iter.borrowed_vars.iter().map(|b| b.in_new(mutable, b.span));
-                        (iter.value_depth.max(loop_depth), usize::MAX, inside.collect())
+                        (iter.value_depth.max(loop_depth), usize::MAX, self.to_new_value(iter, mutable, span))
                     }
                 }
             };
@@ -1018,6 +1017,7 @@ impl<'a> FnChecker<'a> {
                             several: false,
                             came_in: None,
                             in_new: 0,
+                            new_value: None,
                             mutable: true,
                             span,
                         },

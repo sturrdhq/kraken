@@ -130,6 +130,9 @@ struct BorrowEntry {
     /// How many values without a name lie on the way to this data. In `&V(text: &t)` it is one: the
     /// pointer leads to the new `V`, and only what is in there leads to `t`.
     in_new: u8,
+    /// The type of the new value, if this points at one. `target` is then the variable that stands for
+    /// all new values of its block.
+    new_value: Option<Rc<Type>>,
     mutable: bool,
     span: Span,
 }
@@ -139,6 +142,11 @@ impl BorrowEntry {
     fn in_new(&self, mutable: bool, span: Span) -> Self {
         let in_new = self.in_new.saturating_add(1);
         Self { deep: true, in_new, mutable: self.mutable && mutable, span, ..self.clone() }
+    }
+
+    /// True if this points at a value without a name, or at something behind one.
+    fn leads_to_new(&self) -> bool {
+        self.in_new > 0 || self.new_value.is_some()
     }
 
     /// Lets this stand for the pointers of `other` too, which has the same place.
@@ -209,6 +217,7 @@ impl BorrowEntry {
             several: self.several,
             came_in: self.came_in.clone(),
             in_new: self.in_new,
+            new_value: self.new_value.clone(),
             mutable: self.mutable && mutable,
             span,
         }
@@ -256,6 +265,7 @@ fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
         && a.from_mut_reborrow == b.from_mut_reborrow
         && a.through == b.through
         && a.mutable == b.mutable
+        && a.new_value == b.new_value
 }
 
 /// For two entries with the same place: true if the same is known about their pointers.
@@ -464,6 +474,27 @@ struct VarInfo {
 }
 
 impl VarInfo {
+    /// A variable that no program can name. It only has a place where the data lives that it stands for.
+    fn hidden(name: &str, declared_depth: usize) -> Self {
+        Self {
+            name: name.to_string(),
+            ty: Type::Void,
+            is_mut: false,
+            decl_span: Span::default(),
+            declared_depth,
+            value_depth: 0,
+            write_depth: 0,
+            move_state: MoveState::Available,
+            moved_parts: Vec::new(),
+            ended_locks: Vec::new(),
+            holds_borrows: Vec::new(),
+            stored: Vec::new(),
+            shadowed: false,
+            gone: false,
+            closing: Closing::Nothing,
+        }
+    }
+
     /// True if this variable may still hold a value that uses its pointers when it closes.
     fn still_closes(&self) -> bool {
         self.closing != Closing::Nothing && !self.gone && !matches!(self.move_state, MoveState::Moved(_))
@@ -672,6 +703,9 @@ struct FnChecker<'a> {
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
     /// `&mut` parameter, because the caller can still use those after this function returns.
     caller_var: VarId,
+    /// For each open block, the variable that stands for the values without a name that are made in it.
+    /// They are gone at the end of their statement, so they live one level deeper than the block.
+    new_values: Vec<VarId>,
     /// One hidden variable per parameter, in order, right after the parameters. Each stands for the
     /// caller's data that the parameter points at, so a borrow can be traced back to where it came
     /// from and compared with `from`. They never lock anything.
@@ -763,6 +797,7 @@ impl<'a> FnChecker<'a> {
             guessed: false,
             closes_self: decl.is_auto,
             caller_var: 0,
+            new_values: Vec::new(),
             stand_ins: decl.params.len()..2 * decl.params.len(),
         };
 
@@ -790,6 +825,7 @@ impl<'a> FnChecker<'a> {
                     several: !is_pointer && registry.keeps_several_pointers(&ty),
                     came_in: None,
                     in_new: 0,
+                    new_value: None,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });
@@ -829,23 +865,7 @@ impl<'a> FnChecker<'a> {
         }
 
         checker.caller_var = checker.vars.len();
-        checker.vars.push(VarInfo {
-            name: "the caller's data".to_string(),
-            ty: Type::Void,
-            is_mut: false,
-            decl_span: Span::default(),
-            declared_depth: 0,
-            value_depth: 0,
-            write_depth: 0,
-            move_state: MoveState::Available,
-            moved_parts: Vec::new(),
-            ended_locks: Vec::new(),
-            holds_borrows: Vec::new(),
-            stored: Vec::new(),
-            shadowed: false,
-            gone: false,
-            closing: Closing::Nothing,
-        });
+        checker.vars.push(VarInfo::hidden("the caller's data", 0));
 
         checker
     }
@@ -955,11 +975,14 @@ impl<'a> FnChecker<'a> {
         self.block_depth += 1;
         self.scopes.push(HashMap::new());
         self.scope_starts.push(self.vars.len());
+        self.new_values.push(self.vars.len());
+        self.vars.push(VarInfo::hidden("a new value", self.block_depth + 1));
         self.held_outside.push(self.held());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.new_values.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
         for v in self.vars.iter_mut().skip(first) {
             v.holds_borrows.clear();

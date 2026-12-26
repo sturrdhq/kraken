@@ -7407,3 +7407,180 @@ fn main() {
     print(text)
 }
 //> cannot reassign `text` while it is borrowed
+
+=== new_value__in_a_new_value_in_a_list
+fn listed[T](x: T) -> [T] from x { return [x] }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    for outer in listed([&[&s]]) {
+        for inner in outer {
+            for t in inner { show(t, change(&mut s)) }
+        }
+    }
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== new_value__two_levels_through_functions
+struct Box1[T] { v: T }
+
+fn boxed[T](x: T) -> Box1[T] from x { return Box1(v: x) }
+
+fn same[T](x: T) -> T from x { return x }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    show(same(boxed(&boxed(&s))).v.v, change(&mut s))
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__deeper_part_of_a_new_value
+struct Box1[T] { v: T }
+
+fn inside[T](x: &Box1[T]) -> &T { return &x.v }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    for outer in [Box1(v: &Box1(v: &s))] {
+        let inner = *inside(outer)
+        show(*inside(inner), change(&mut s))
+    }
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__second_pointer_after_a_loop
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    for two in [Two(a: &a, b: &long(2))] { kept = second(two) }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_field_after_a_loop
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    for two in [Two(a: &a, b: &long(2))] { kept = two.b }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_value_of_an_arm
+enum Pair {
+    Both(&str, &str)
+    Nothing
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    when &Pair.Both(&a, &long(2)) {
+        Both(x, y) { kept = y }
+        Nothing {}
+    }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_pointer_through_a_function
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn same[T](x: T) -> T from x { return x }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    kept = second(same(&Two(a: &a, b: &long(2))))
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_pointer_in_a_list
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let mut kept: [&str] = []
+    for two in [Two(a: &a, b: &long(2))] { kept.push(second(two)) }
+    print(kept)
+}
+//> cannot push a shorter-lived borrow into `kept`
+
+=== new_value__either_a_variable_or_a_new_value
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let two = Two(a: &a, b: &a)
+    let mut kept: &str = "none"
+    for t in [a.len() > 90 ? &two : &Two(a: &a, b: &long(2))] { kept = t.b }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__cleared_after_a_loop
+struct Clears {
+    list: &mut [str]
+
+    auto fn close(self) { self.list.clear() }
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn first(c: &Clears) -> &str { return &c.list[0] }
+
+fn main() {
+    let mut list = [long(1)]
+    let mut kept: &str = "none"
+    for c in &[Clears(list: &mut list)] { kept = first(c) }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`

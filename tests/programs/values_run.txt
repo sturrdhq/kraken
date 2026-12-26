@@ -985,3 +985,64 @@ fn main() {
 //> other third
 //> third
 //> 2 fourth
+
+=== new_value__pointers_that_stay
+struct Two { a: &str, b: &str }
+
+struct Box1[T] { v: T }
+
+enum Shape {
+    Of(&Two)
+    Both(&str, &str)
+    Nothing
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn inside[T](x: &Box1[T]) -> &T { return &x.v }
+
+fn same[T](x: T) -> T from x { return x }
+
+fn main() {
+    let a = long(1)
+    let b = long(2)
+    let mut kept: &str = "none"
+
+    // Only the new values on the way go away, and not the text at the end.
+    for two in [Two(a: &a, b: &b)] { kept = second(two) }
+    print(kept)
+    when &Shape.Both(&b, &a) {
+        Both(x, y) { kept = y }
+        _ {}
+    }
+    print(kept)
+    when Shape.Of(&Two(a: &a, b: &b)) {
+        Of(two) { kept = two.b }
+        _ {}
+    }
+    print(kept)
+    kept = second(same(&Two(a: &b, b: &a)))
+    print(kept)
+    kept = (&Two(a: &a, b: &b)).b
+    print(kept)
+    kept = *inside(&Box1(v: &a))
+    print(kept)
+    let mut list: [&str] = []
+    list.push(*inside(*inside(&Box1(v: &Box1(v: &b)))))
+    print(list)
+
+    // One of the two is new, and it is only used while it is there.
+    for two in [Two(a: &a, b: &long(3))] { print(two.a, second(two)) }
+    print(second(&Two(a: &a, b: &long(4))))
+}
+//> text number 2 that is long enough for the heap
+//> text number 1 that is long enough for the heap
+//> text number 2 that is long enough for the heap
+//> text number 1 that is long enough for the heap
+//> text number 2 that is long enough for the heap
+//> text number 1 that is long enough for the heap
+//> ["text number 2 that is long enough for the heap"]
+//> text number 1 that is long enough for the heap text number 3 that is long enough for the heap
+//> text number 4 that is long enough for the heap

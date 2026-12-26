@@ -375,6 +375,7 @@ impl<'a> FnChecker<'a> {
                     several: false,
                     came_in: None,
                     in_new: 0,
+                    new_value: None,
                     mutable: false,
                     span,
                 });
@@ -385,7 +386,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
     /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
-    pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>) -> ExprInfo {
+    pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>, all: Span) -> ExprInfo {
         let lock_start = self.held();
         for part in parts {
             let FormatPart::Value { expr: value, spec } = part else {
@@ -430,11 +431,15 @@ impl<'a> FnChecker<'a> {
             self.lock_read_value(&info, false, value.span);
         }
         self.unlock_to(lock_start);
-        let is_view = wants_view(expected);
+        let text = ExprInfo::primitive(Type::Str);
+        if !wants_view(expected) {
+            return text;
+        }
         ExprInfo {
-            ty: if is_view { Type::StrView } else { Type::Str },
-            value_depth: if is_view { self.block_depth + 1 } else { 0 },
-            beyond_depth: is_view.then_some(0),
+            ty: Type::StrView,
+            value_depth: self.block_depth + 1,
+            beyond_depth: Some(0),
+            borrowed_vars: self.to_new_value(&text, false, all),
             ..ExprInfo::error()
         }
     }
@@ -681,6 +686,7 @@ impl<'a> FnChecker<'a> {
                             several: false,
                             came_in: None,
                             in_new: 0,
+                            new_value: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -817,9 +823,6 @@ impl<'a> FnChecker<'a> {
             Type::Ref { inner, .. } => !self.registry.contains_borrow(inner),
             _ => true,
         };
-        let inside_temp = |recv: &ExprInfo| -> Vec<BorrowEntry> {
-            recv.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).collect()
-        };
         // A new value goes away after the statement, so a built-in method without a result does nothing for it.
         // What a method stores in it isn't followed, so it must not be able to hold a borrow.
         let is_lost = sig.places.name == Span::default() && sig.return_type == Type::Void;
@@ -829,7 +832,7 @@ impl<'a> FnChecker<'a> {
                 let found = self.cannot_change(Change::Call(method), None, span);
                 self.report(found);
             }
-            let borrowed_vars = inside_temp(&recv);
+            let borrowed_vars = self.to_new_value(&recv, mutable, span);
             self.lock_for_call(&borrowed_vars);
             return ExprInfo {
                 ty: self_ty,
@@ -850,7 +853,7 @@ impl<'a> FnChecker<'a> {
         self.check_place_not_locked(p, mutable, action, span);
         let mut borrowed_vars = self.derive_place_borrows(p, mutable, flat, false, span);
         if !p.through_ref && p.root.is_none() {
-            let inside = inside_temp(&recv);
+            let inside = self.to_new_value(&ExprInfo { ty: behind.ty.clone(), ..recv.clone() }, mutable, span);
             self.lock_for_call(&inside);
             borrowed_vars.extend(inside);
         }
@@ -969,9 +972,13 @@ impl<'a> FnChecker<'a> {
             }
         } else {
             // A pointer to a new value, or to a part of one, leads to everything that value points at.
-            let leads_to_more = points_at_own && self.registry.direct_pointees(holder).iter().any(|(_, t)| self.registry.contains_borrow(t));
-            let keeps = |b: &BorrowEntry| b.in_new > 0 && leads_to_more;
-            borrows.extend(own.iter().filter_map(|b| if keeps(b) { Some(b.clone()) } else { self.borrow_or_lock(holder, b) }));
+            let to_new = own.iter().any(|b| b.in_new > 0) && self.points_on_the_way(holder, &at_path, is_taken);
+            borrows.extend(own.iter().filter_map(|b| match b.in_new > 0 {
+                true if to_new => Some(b.clone()),
+                // If it holds this at all, then without a new value in between.
+                true => self.borrow_or_lock(holder, &BorrowEntry { in_new: 0, ..b.clone() }),
+                false => self.borrow_or_lock(holder, b),
+            }));
             if matches!(param_ty, Type::Ref { .. }) && !points_at_own {
                 depth = match own.iter().any(|b| b.in_new > 0) {
                     true => self.depth_behind(info),
@@ -1014,6 +1021,30 @@ impl<'a> FnChecker<'a> {
             push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, span, ..b });
         }
         Some((depth, out))
+    }
+
+    /// True if a pointer kept in a `holder` could point at a value with pointers in it, somewhere on the way
+    /// through `types` to the data at the end. With `is_taken`, not at `types` themselves.
+    fn points_on_the_way(&self, holder: &Type, types: &[Type], is_taken: bool) -> bool {
+        let pointees = self.registry.direct_pointees(holder).into_iter().filter(|(_, t)| self.registry.contains_borrow(t));
+        let pointers: Vec<Type> = pointees.map(|(_, t)| Type::make_ref(false, t)).collect();
+        if pointers.is_empty() {
+            return false;
+        }
+        let mut on_the_way: Vec<Type> = types.to_vec();
+        let mut next = 0;
+        while let Some(ty) = on_the_way.get(next) {
+            if !(is_taken && next < types.len()) && pointers.iter().any(|p| self.points_into(p, ty)) {
+                return true;
+            }
+            for (_, behind) in self.registry.direct_pointees(ty) {
+                if !on_the_way.contains(&behind) {
+                    on_the_way.push(behind);
+                }
+            }
+            next += 1;
+        }
+        false
     }
 
     /// True if `info` is a pointer to stored data, so its borrows say exactly where it points. For a
@@ -1647,7 +1678,7 @@ impl<'a> FnChecker<'a> {
         }
         let (ref_targets, val_depth, write_depth) = if let Some(prev) = prev_place {
             if prev.through_ref {
-                if prev.place_depth > self.block_depth {
+                if !self.knows_inside(prev) {
                     (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
                 } else {
                     let (mut cb, cd, cw) =
@@ -1752,8 +1783,8 @@ impl<'a> FnChecker<'a> {
         if let Some(p) = deref_place {
             let mut borrows = self.derive_place_borrows(p, false, result_flat, true, span);
             if !p.through_ref && p.root.is_none() {
-                for b in &recv.borrowed_vars {
-                    push_borrow_unique(&mut borrows, b.in_new(false, span));
+                for b in self.to_new_value(recv, false, span) {
+                    push_borrow_unique(&mut borrows, b);
                 }
             }
             let depth = if result_flat {
@@ -1764,7 +1795,7 @@ impl<'a> FnChecker<'a> {
             (depth, borrows)
         } else {
             // Temporary owned `str` / `[T]` / `[T; N]` / `[K: V]`:
-            (self.block_depth + 1, recv.borrowed_vars.iter().map(|b| b.in_new(true, b.span)).collect())
+            (self.block_depth + 1, self.to_new_value(recv, true, span))
         }
     }
 
@@ -2645,7 +2676,7 @@ impl<'a> FnChecker<'a> {
             // The pointers inside a temporary value can live longer than the value.
             found = (from.beyond_depth.unwrap_or(from.value_depth), from.borrowed_vars.clone());
             let (_, target) = self.auto_deref_place(from, at);
-            if let Some(p) = target.filter(|p| p.place_depth <= self.block_depth) {
+            if let Some(p) = target.filter(|p| self.knows_inside(p)) {
                 let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(&p), p.place_depth, false);
                 if !borrows.is_empty() || !p.ref_targets.is_empty() {
                     found.0 = depth;
