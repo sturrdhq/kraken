@@ -89,7 +89,8 @@ import make_unicode
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAC = sys.platform == "darwin"
-BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
+# `kraken build` uses `-fexceptions` too. Without it, nothing is given back after `sync.catch_panic` has caught a panic.
+BASE = ["clang", "-std=c11", "-fwrapv", "-fexceptions", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]

@@ -367,8 +367,10 @@ language has two branches with the same statements. So the proof already covers 
 
 A choice can have different kinds of pointers in its branches: in `let w: &[int] = c ? p : v`, `p` can be a `&mut [int]` and `v` a
 `&[int]`. In the small language, the branch with the `&mut` ends with a new `&` to the same place, so the proof needs no rule for
-this. A compiler older than `4c60734` refuses such a choice, and then `compare.py` leaves it out. `../tests/fuzz/choicefuzz.py`
-tests only choices, also with `&` to fixed arrays and with a `?` in one branch, and runs the programs with memory checks.
+this. A compiler older than `4c60734` refuses such a choice, and then `compare.py` leaves it out. Mostly, both branches point to
+something from outside, because the compiler refuses a pointer to what is made in the branch. `compare.py` prints how many choices
+are left in the programs: without any, it can't find a mistake there. `../tests/fuzz/choicefuzz.py` tests only choices, also with
+`&` to fixed arrays and with a `?` in one branch, and runs the programs with memory checks.
 
 With `-b`, every `&str` is a `&[u8]` instead, made with `text.bytes()`. The small language has one type for a text and a list of
 numbers, so its rules for pointers into a text are the ones for a list. These programs put many such pointers in lists, structs and

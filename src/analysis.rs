@@ -2613,11 +2613,24 @@ impl Walker {
 
     /// True for `os.exit`, which ends the program.
     fn is_exit(&self, value: &Expr) -> bool {
-        self.item_named(value).is_some_and(|id| {
-            let item = &self.symbols[id];
-            let module = self.paths.get(item.module);
-            item.name == "exit" && module.is_some_and(|path| path == "std/os")
-        })
+        let item = self.item_named(value);
+        item.is_some_and(|id| self.is_from(id, "std/os", "exit"))
+    }
+
+    fn is_from(&self, id: SymbolId, module: &str, name: &str) -> bool {
+        let item = &self.symbols[id];
+        item.name == name && self.paths.get(item.module).is_some_and(|m| m == module)
+    }
+
+    /// The function that a call really runs. If the first argument of `sync.catch_panic` is a function
+    /// without a result, the compiler takes another one, which returns a `bool`.
+    fn really_called(&self, id: SymbolId, actual: &[(Ty, bool)]) -> SymbolId {
+        let has_no_result = matches!(actual.first(), Some((Ty::Fn(f), _)) if f.results.is_empty());
+        if !has_no_result || !self.is_from(id, "std/sync", "catch_panic") {
+            return id;
+        }
+        let items = &self.modules[self.symbols[id].module];
+        items.get("catch_panic_only").copied().unwrap_or(id)
     }
 
     fn declare_type_params(&mut self, params: &[Ident], full: Span, parent: SymbolId) {
@@ -4859,6 +4872,10 @@ impl Walker {
                 if symbol.kind == Kind::Fn {
                     self.called.push((id, name));
                 }
+                let id = match given {
+                    None => self.really_called(id, &actual),
+                    Some(_) => id,
+                };
                 self.result_of(id, name, &owner, given, args, actual)
             }
             Kind::Enum => {
@@ -7299,6 +7316,15 @@ fn up() -> Up { return Up(n: 1) }
                 _ => format!("{}_{path}", s.name),
             }
         };
+        // The compiler knows `sync.catch_panic` by its name, and takes another function if there is no `R`.
+        let name_at = |s: &Symbol, at: Span| {
+            let types = analysis.filled.get(&at.start);
+            let is_only = s.name == "catch_panic" && types.is_some_and(|t| !t.contains_key("R"));
+            match is_only {
+                true => new_name(s).replace("catch_panic", "catch_panic_only"),
+                false => new_name(s),
+            }
+        };
         let imports = project.files.iter().flat_map(|f| &f.program.imports);
         let mut edits: Vec<(Span, String)> = imports.map(|i| (i.span, String::new())).collect();
         for s in symbols
@@ -7312,12 +7338,12 @@ fn up() -> Up { return Up(n: 1) }
                     edits.extend(uses.map(|u| (Span::new(u.start, u.end + 1), String::new())));
                 }
                 Some(origin) => {
-                    let name = new_name(&symbols[origin.target.expect("an item")]);
-                    edits.extend(uses.map(|u| (u, name.clone())));
+                    let item = &symbols[origin.target.expect("an item")];
+                    edits.extend(uses.map(|u| (u, name_at(item, u))));
                 }
                 None if s.kind != Kind::TypeParam => {
                     let all = uses.chain([s.span]);
-                    edits.extend(all.map(|u| (u, new_name(s))));
+                    edits.extend(all.map(|u| (u, name_at(s, u))));
                 }
                 None => {}
             }
@@ -7408,6 +7434,7 @@ import "std/os"
 import "std/sqlite"
 import "std/sync"
 import "std/tls"
+import { catch_panic as caught } from "std/sync"
 
 fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
     while true {
@@ -7440,6 +7467,19 @@ fn secure(certs: &[tls.TlsCert]) fails str {
     let port = stream.peer_port
     print(chosen, count, port, buf.index_of(10))
     server.close()
+}
+
+fn half(n: int) -> int { return n / 2 }
+
+fn shown[T](x: T) { print(1) }
+
+fn panics(on_job: fn(int), config: str) {
+    let is_well = sync.catch_panic(on_job, 1)
+    let is_shown = caught(shown[int], 1)
+    let is_any = sync.catch_panic(shown, config)
+    let result = sync.catch_panic(half, 2)
+    let other = caught(half, 2) else 0
+    if sync.catch_panic(on_job, 2) && is_well { print(is_shown, is_any, result, other) }
 }
 
 fn pieces() fails str {
@@ -7486,6 +7526,7 @@ fn main() {
     talk(0) else { return }
     secure(&[]) else { return }
     pieces() else { return }
+    panics(shown[int], str("a"))
     let stored = store() else 0
     print(date, home, args, text, bytes, code, out, was_sent, name, next, is_done, stored, sum, first)
 }
