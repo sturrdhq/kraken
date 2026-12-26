@@ -113,6 +113,16 @@ def leaves (body : List Stmt) : List Stmt := [.scope (.while 3 (prog (body ++ [e
 -- a `break` before the field has its new value
 #guard bad (user ++ [letv (int 1)] ++ [.scope (.while 3 (prog (takeAt [a] 4 ++ [.ite 3 (exit 0) skip] ++ setAt [a] 6)))] ++ [size [a]]) .fault
 
+/-- `Item(link: &x, text: str())`, where `x` is variable 0 and the next variable is `n`. The value is in `n + 2`. -/
+def item (n : Nat) : List Stmt := [letv (borrow false str (var 0 [])), letv (new .int), letv (pair n (n + 1))]
+/-- `user.item` may be gone from here on. This adds four variables. `user` is in variable 5. -/
+def itemMayGo (n : Nat) : List Stmt := [letv (int 0), swap (var 5 [a]) n, letv (inr .int (n + 1)), swap (var 5 [a]) (n + 2)]
+/-- let mut user = User(item: Item(..), name: str()); let mut more = 1 -/
+def withItem : List Stmt := [letv (new .int)] ++ item 1 ++ [letv (new .int), letv (pair 3 4), letv (int 1)]
+-- while more != 0 { user.item = Item(..); more = 0 }: what the pointers in the field depend on doesn't add up from round to round
+#guard good (withItem ++ itemMayGo 7 ++
+  [.while 6 (prog (item 11 ++ [swap (var 5 [a]) 13] ++ itemMayGo 15 ++ [letv (int 0), assign 6 19])), letv (len (var 5 [b]))])
+
 /-! ## Fields that close themselves
 
 struct Two { x: A, y: A }, where `A` closes itself (see `Closing.lean`)

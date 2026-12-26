@@ -9345,13 +9345,16 @@ impl<'a> CGenerator<'a> {
             };
             let call = match &main.error_type {
                 Some(err) => {
-                    let view = if *err == Type::Str { "kr_str_as_view(&end.err)" } else { "end.err" };
+                    let (view, free) = match err {
+                        Type::Str => ("kr_str_as_view(&end.err)", "kr_str_drop(&end.err);\n    "),
+                        _ => ("end.err", ""),
+                    };
                     let result = self.c_type(&Self::fn_ret_type(main));
                     format!(
                         "    {result} end = kr_fn_main();\n    if (end.is_ok) return 0;\n    \
                          fflush(stdout);\n    KrStrView text = {view};\n    \
                          fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
-                         return 1;\n"
+                         {free}return 1;\n"
                     )
                 }
                 None => "    kr_fn_main();\n    return 0;\n".to_string(),

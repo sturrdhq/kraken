@@ -12,6 +12,36 @@ pub struct Request {
     pub body: [u8]
     // Whether more requests can come over the same connection.
     pub keep_alive: bool
+    // The parts of the path that have a name in the route, such as `id` for `/users/:id`. A `Server` sets them.
+    pub params: Params
+    // The address of the visitor, such as `127.0.0.1`. Behind a proxy, this is the address of the proxy. A `Server`
+    // sets it.
+    pub peer_ip: str
+
+    /// Makes a request for a test. The address is as in the first line of a request, such as `/users/5?tab=1`.
+    /// Change the fields to add more, such as a body.
+    pub fn new(method: Method, address: &str) -> Request fails str {
+        if !address.starts_with("/") { fail f"the address `{address}` has to start with `/`" }
+        let mark = address.find("?") else address.len()
+        let raw_path = address[0..mark]
+        return Request(
+            method: method,
+            path: percent_decode(raw_path) else { fail f"a wrong `%` in the address `{address}`" },
+            raw_path: str(raw_path),
+            raw_query: str(address.slice(mark + 1, address.len()) else ""),
+            headers: Headers.new(),
+            body: [],
+            keep_alive: true,
+            params: Params(items: []),
+            peer_ip: str(""),
+        )
+    }
+
+    /// Returns the part of the path that has this name in the route, such as `id` for `/users/:id`.
+    ///
+    /// A visitor can put any text in it, such as `../../secret`. Never use it for the name of a file without
+    /// `path.join_inside`.
+    pub fn param(&self, name: &str) -> &str? from self { return self.params.get(name) }
 
     /// Returns the names and values after the `?`, or `none` if they can't be read. See `parse_query`.
     pub fn query(&self) -> Params? { return parse_query(&self.raw_query) }

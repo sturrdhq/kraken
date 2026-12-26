@@ -1,0 +1,64 @@
+// A server that has only routes, and nothing that they share.
+import { Request, Response, Server, ServerConfig, Status } from "http"
+import "std/net"
+import "std/sync"
+
+fn hello(request: &Request) -> Response {
+    return Response.text(Status.Ok, &f"Hello {request.param("name") else "nobody"}\n")
+}
+
+fn visit(port: u16) {
+    visit_all(port) else err {
+        print(err)
+        return
+    }
+}
+
+fn visit_all(port: u16) fails str {
+    for path in ["/hello/Ada", "/other"] { try ask(port, path) }
+    try net.stop()
+}
+
+fn ask(port: u16, path: &str) fails str {
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    try stream.write_str(&f"GET {path} HTTP/1.0\r\n\r\n", 5000)
+    let mut bytes: [u8] = []
+    while (try stream.read(&mut bytes, 4096, 10000)) > 0 {}
+    let mut answer = str("")
+    for byte in &bytes { answer.push(byte as char) }
+    for line in answer.split("\r\n") { print(line.trim()) }
+}
+
+fn start() fails str {
+    let mut config = ServerConfig.standard()
+    config.add_date_header = false
+    let mut server = Server.with_config(config)
+    try server.get("/hello/:name", hello)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    sync.spawn1(visit, listener.port())
+    try server.listen_on(listener)
+    print("the server has stopped")
+}
+
+fn main() {
+    start() else err {
+        print(err)
+        return
+    }
+}
+
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 10
+//> connection: close
+//>
+//> Hello Ada
+//> HTTP/1.1 404 Not Found
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 14
+//> connection: close
+//>
+//> 404 Not Found
+//> the server has stopped
