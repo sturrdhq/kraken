@@ -1,19 +1,39 @@
 // Reads texts from `texts.txt` and prints what `parse` makes of each: the value on one line, the value
-// over several lines, or where the error is. `run_tests.py` works out the right answers in Python.
+// over several lines, or where the error is. For a number, it also prints what `as_int` and `as_num`
+// give, and what `from_digits` makes of the same text. At the end it says if the value is equal to the
+// one before it. `run_tests.py` works out the right answers in Python.
 //
 // Each text comes after a line with its length in bytes, and has a new line after it.
 import { Json, parse } from "json"
 
-fn show(text: &str) {
+/// Prints everything about one text. Returns its value, or the one before it if the text isn't JSON.
+fn show(text: &str, before: Json) -> Json {
     let value = parse(text) else err {
         print("error", err.line, err.column)
-        return
+        return before
     }
     let short = value.to_text()
     let long = value.to_pretty()
     print(&short)
     print(&long)
     if !reads_back(&short, &value) || !reads_back(&long, &value) { print("another value") }
+    when &value {
+        Int(_) { show_number("Int", text, &value) }
+        BigInt(_) { show_number("BigInt", text, &value) }
+        Num(_) { show_number("Num", text, &value) }
+        _ {}
+    }
+    if (value == before) != (before == value) { print("it depends on the order") }
+    print(value == before ? "equal" : "different")
+    return value
+}
+
+fn show_number(kind: &str, text: &str, value: &Json) {
+    let whole = value.as_int()
+    let float_text = Json.Num(value.as_num() else float.nan).to_text()
+    let same = Json.from_digits(text)
+    print(kind, whole.is_some() ? f"{whole else 0}" : str("none"), float_text)
+    print("from digits:", same.is_none() ? str("none") : (same else Json.Null).to_text())
 }
 
 fn reads_back(text: &str, value: &Json) -> bool {
@@ -27,10 +47,11 @@ fn main() {
         return
     }
     let mut at = 0usize
+    let mut value = Json.Null
     while at < texts.len() {
         let start = at + (texts[at..texts.len()].find("\n") else 0) + 1
         let length = (texts[at..start - 1].parse_int() else 0) as usize
-        show(texts[start..start + length])
+        value = show(texts[start..start + length], value)
         at = start + length + 1
     }
 }

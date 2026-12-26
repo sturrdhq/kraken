@@ -24,6 +24,8 @@ fn write_compact(out: &mut str, value: &Json, depth: int) {
     when value {
         Null { out.push_str("null") }
         Bool(v) { out.push_str(v ? "true" : "false") }
+        Int(v) { write_int(out, v) }
+        BigInt(v) { out.push_str(&v.digits) }
         Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
         Array(items) {
@@ -71,6 +73,8 @@ fn write_pretty(out: &mut str, value: &Json, depth: int) {
     when value {
         Null { out.push_str("null") }
         Bool(v) { out.push_str(v ? "true" : "false") }
+        Int(v) { write_int(out, v) }
+        BigInt(v) { out.push_str(&v.digits) }
         Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
         Array(items) {
@@ -157,6 +161,8 @@ fn write_start(out: &mut str, open: &mut [Open] from value, value: &Json) {
     when value {
         Null { out.push_str("null") }
         Bool(v) { out.push_str(v ? "true" : "false") }
+        Int(v) { write_int(out, v) }
+        BigInt(v) { out.push_str(&v.digits) }
         Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
         Array(items) {
@@ -188,16 +194,8 @@ fn write_num(out: &mut str, value: float) {
     if value > -10000000000000000.0 && value < 10000000000000000.0 {
         let whole = value as int
         if whole as float == value {
-            if whole == 0 {
-                out.push_str(1.0 / value < 0.0 ? "-0" : "0")
-                return
-            }
-            if whole < 0 {
-                out.push('-')
-                write_u64(out, (0 - whole) as u64)
-            } else {
-                write_u64(out, whole as u64)
-            }
+            if whole == 0 && 1.0 / value < 0.0 { out.push('-') }
+            write_int(out, whole)
             return
         }
         let neg = value < 0.0
@@ -222,6 +220,16 @@ fn write_num(out: &mut str, value: float) {
         }
     }
     out.push_str(f"{value}")
+}
+
+fn write_int(out: &mut str, value: int) {
+    if value >= 0 {
+        write_u64(out, value as u64)
+        return
+    }
+    out.push('-')
+    // The smallest `int` has no counterpart above 0, so this takes one less.
+    write_u64(out, (-(value + 1)) as u64 + 1u64)
 }
 
 fn write_u64(out: &mut str, value: u64) {

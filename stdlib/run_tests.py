@@ -697,7 +697,7 @@ def json_error(text):
             end, complete = number_end(text, i)
             if not complete:
                 return end
-            if math.isinf(float(text[i:end])):
+            if re.search("[.eE]", text[i:end]) and math.isinf(float(text[i:end])):
                 return i
             i, want = end, "end"
 
@@ -714,12 +714,25 @@ class Members(list):
     """The names and values of an object, in order and with names that are there twice."""
 
 
+class BigInt(str):
+    """The digits of a whole number that doesn't fit in an `int`."""
+
+
+def whole_number(text):
+    if text == "-0":
+        return -0.0
+    # Python needs very long for a number with a million digits.
+    if len(text) < 30 and -(1 << 63) <= int(text) < 1 << 63:
+        return int(text)
+    return BigInt(text)
+
+
 def to_json(value, line):
     """Writes a value on one line if `line` is None. If not, `line` is a new line and the spaces after it."""
     if not isinstance(value, list):
         if isinstance(value, float):
             return kraken_float(value)
-        return json.dumps(value, ensure_ascii=False)
+        return str(value) if isinstance(value, BigInt) else json.dumps(value, ensure_ascii=False)
     first, last = "{}" if isinstance(value, Members) else "[]"
     if not value:
         return first + last
@@ -732,8 +745,33 @@ def to_json(value, line):
     return f"{first}{inside or ''}{(',' + (inside or '')).join(parts)}{line or ''}{last}"
 
 
-def json_answers(text):
-    """The lines that fuzz_json.kr has to print."""
+def number_answers(text, value):
+    """The lines that fuzz_json.kr has to print about a number."""
+    kind = {int: "Int", BigInt: "BigInt", float: "Num"}[type(value)]
+    whole = value if kind == "Int" else None
+    if kind == "Num" and abs(value) < 1 << 53 and value == int(value):
+        whole = int(value)
+    near = float(value)
+    digits = re.fullmatch("-?[0-9]+", text)
+    return [
+        f"{kind} {'none' if whole is None else whole} {'null' if math.isinf(near) else kraken_float(near)}",
+        f"from digits: {'none' if not digits else '0' if text == '-0' else text}",
+    ]
+
+
+def json_equal(a, b):
+    """Compares two values as `==` does in Kraken. Python compares an `int` and a `float` exactly too."""
+    if type(a) is not type(b):
+        return {type(a), type(b)} == {int, float} and a == b
+    if isinstance(a, Members):
+        return len(a) == len(b) and all(m == n and json_equal(v, w) for (m, v), (n, w) in zip(a, b))
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(json_equal, a, b))
+    return a == b
+
+
+def json_answers(text, before):
+    """The lines that fuzz_json.kr has to print, and the value for the next text."""
 
     def refuse(name):
         raise ValueError(name)
@@ -741,17 +779,20 @@ def json_answers(text):
     error = json_error(text)
     try:
         value = json.loads(
-            text, object_pairs_hook=Members, parse_int=float, parse_float=float, parse_constant=refuse
+            text, object_pairs_hook=Members, parse_int=whole_number, parse_float=float, parse_constant=refuse
         )
         accepted = fits(value, 0)
     except ValueError:
         accepted = False
     if accepted != (error is None):
-        return [f"the two parsers in Python don't agree about {text!r}: {error}"]
+        return [f"the two parsers in Python don't agree about {text!r}: {error}"], before
     if error is None:
-        return [to_json(value, None), *to_json(value, "\n").split("\n")]
+        lines = [to_json(value, None), *to_json(value, "\n").split("\n")]
+        if type(value) in (int, BigInt, float):
+            lines += number_answers(text, value)
+        return [*lines, "equal" if json_equal(value, before) else "different"], value
     line_start = text.rfind("\n", 0, error) + 1
-    return [f"error {text.count(chr(10), 0, error) + 1} {error - line_start + 1}"]
+    return [f"error {text.count(chr(10), 0, error) + 1} {error - line_start + 1}"], before
 
 
 def fits(value, level):
@@ -777,11 +818,25 @@ def random_json_text(rng):
     return f'"{"".join(out)}"'
 
 
+def near_json_number(rng):
+    """Numbers around the edges of `int` and `float`, each written in different ways. Many are the same number."""
+    middle = rng.choice([0, 7, 1 << 53, (1 << 53) + 2, 10**16, 10**18, (1 << 63) - 512, 1 << 63, 1 << 64, 10**19, 10**20])
+    value = rng.choice([1, 1, -1]) * (middle + rng.choice([0, 0, 0, 1, -1, 2, -2]))
+    return rng.choice(["{}", "{}", "{}.0", "{}e0", "{}0e-1", "{}.00E+0"]).format(value)
+
+
 def random_json_number(rng):
+    if rng.random() < 0.2:
+        return near_json_number(rng)
     if rng.random() < 0.3:
         return rng.choice(["0", "-0", "1", "-1", "0.1", "1e5", "1E+5", "12e-1", "0e0", "-0.0", "10"])
     if rng.random() < 0.1:
         return rng.choice(["1e308", "1.7976931348623157e308", "1.7976931348623159e308", "1e309", "-1e999"])
+    if rng.random() < 0.2:
+        # About as many digits as a float can hold, with the point somewhere.
+        digits = str(rng.randrange(10 ** rng.randrange(14, 21)))
+        at = rng.randrange(len(digits))
+        return f"{rng.choice(['', '-'])}{digits[:at] or 0}.{digits[at:]}"
     if rng.random() < 0.1:
         # Exactly between two floats, or just next to that.
         middle = rng.randrange(1 << 53, 1 << 54) * 2 + 1
@@ -851,17 +906,48 @@ def write_texts(folder, seed):
         # Every escape at the edges of the two halves, by itself and in pairs.
         edges = ["0000", "007f", "0080", "07ff", "0800", "d7ff", "d800", "dbff", "dc00", "dfff", "e000", "ffff"]
         texts += [f'"\\u{a}"' for a in edges] + [f'"\\u{a}\\u{b}"' for a in edges for b in edges]
+        # Whole numbers around the edges of `int` and `float`, and the same with one more digit. The last 64 bits
+        # of the last one are the same as those of the smallest `int`.
+        middles = [0, 1 << 53, 10**18, 1 << 63, 10**19, 1 << 64, 3 << 63]
+        whole = [sign * (middle + more) for middle in middles for more in (-1, 0, 1) for sign in (1, -1)]
+        texts += [f"{number}{end}" for number in whole for end in ("", "", ".0", "e0", "0", "1", "00")]
+        # The same edges with the point in every place. The last ones don't fit in a `u64`.
+        edges = [(1 << 53) + more for more in (-1, 0, 1, 2, 3)] + [10**19 - 1, (1 << 64) + 1, (10 << 64) + 5]
+        texts += [f"{str(n)[:at]}.{str(n)[at:]}" for n in edges for at in range(1, len(str(n)))]
+        texts += [f"-0.{'0' * zeros}{n}" for n in (1, *edges) for zeros in range(20)]
+        # Each is compared to the one before it, and they only differ in one place.
+        texts += ['{"a":1}', '{"b":1}', '{"b":2}', '{"b":2,"c":3}', '{"c":3,"b":2}', '{"c":3}', "[[1],2]", "[[1],3]", "[[4],3]"]
     else:
         rng = random.Random(seed)
         texts = []
         for _ in range(1500):
-            text = deep(rng) if rng.random() < 0.02 else random_json(rng)
-            texts.append(damaged(rng, text) if rng.random() < 0.5 else text)
+            if texts and rng.random() < 0.2:
+                # The one before it, or almost. So there are values that are equal, also with other spaces.
+                text = re.sub(rf"(?<=[\[,:{{]) *", lambda _: " " * rng.randrange(2), texts[-1])
+                texts.append(text if rng.random() < 0.5 else damaged(rng, text))
+                continue
+            text = near_json_number(rng) if rng.random() < 0.2 else deep(rng) if rng.random() < 0.02 else random_json(rng)
+            texts.append(damaged(rng, text) if rng.random() < 0.4 else text)
+    return write_json_texts(folder, texts)
+
+
+def long_json_numbers(folder, _):
+    """Numbers that take far too long if the time grows faster than their length."""
+    digits = "1234567890" * 100_000
+    numbers = [digits, digits, digits[:-1] + "1", "-" + digits, "1" + "0" * 308, "2" + "0" * 308, "9" * 309, "0." + digits, "0." + digits, digits + "e-1000000"]
+    return write_json_texts(folder, [*numbers, digits + ".5", digits + "e1", digits + "x", f"[{digits},{digits}]", f"[{digits},-{digits}]"])
+
+
+def write_json_texts(folder, texts):
     with open(os.path.join(folder, "texts.txt"), "wb") as f:
         for text in texts:
             data = text.encode()
             f.write(b"%d\n%s\n" % (len(data), data))
-    return [line for text in texts for line in json_answers(text)]
+    lines, before = [], None
+    for text in texts:
+        more, before = json_answers(text, before)
+        lines += more
+    return lines
 
 
 # ----------------------------------------------------------------------------------------------
@@ -4955,6 +5041,7 @@ def main():
         # The other builds are slower, and here only the time matters.
         jobs["hard regexes"] = pool.submit(slow_regexes, programs["regex-fast"])
         jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
+        jobs["long numbers in JSON"] = pool.submit(fuzz, [programs["json-fast"]], None, long_json_numbers, "texts.txt", 3)
         for program in tested["markdown"]:
             jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
         if os.path.exists(SUMMARY):

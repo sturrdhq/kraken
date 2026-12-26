@@ -3,11 +3,16 @@
 /// An object keeps its members in the order they were read or added, so a value always gives the same
 /// text. `==` compares that order as well.
 ///
-/// All numbers are floats, as in JavaScript. A whole number above 9007199254740991 can lose its last
-/// digits, so systems that need larger ones, such as for an id, send them as text.
+/// A number without a `.` and an `e` is whole, and it always keeps all its digits. It is an `Int`, or a
+/// `BigInt` if it doesn't fit in an `int`. Every other number is a `Num`, and so is `-0`.
+///
+/// `==` compares an `Int` and a `Num` by their exact value, so `5` and `5.0` are equal. A `BigInt` is only
+/// equal to a `BigInt` with the same digits, and never to a `Num`.
 pub enum Json {
     Null
     Bool(value: bool)
+    Int(value: int)
+    BigInt(value: BigInt)
     Num(value: float)
     Str(text: str)
     Array(items: [Json])
@@ -27,20 +32,30 @@ pub enum Json {
         }
     }
 
+    /// Returns any number as a float. That is the nearest one, as a float can't hold all digits of a whole
+    /// number above 9007199254740992. If a `BigInt` is too large for a float, this gives `none`.
     pub fn as_num(&self) -> float? {
         when self {
             Num(value) { return value }
+            Int(value) { return value as float }
+            BigInt(value) { return value.digits.parse_float() }
             _ { return none }
         }
     }
 
-    /// Returns a number that is whole and small enough to be exact, up to 9007199254740991.
+    /// Returns an `Int`, or a `Num` that is whole and small enough to be exact, up to 9007199254740991. A
+    /// `BigInt` doesn't fit in an `int`, so it gives `none`.
     pub fn as_int(&self) -> int? {
-        let value = self.as_num() else { return none }
-        if !(value >= -9007199254740991.0 && value <= 9007199254740991.0) { return none }
-        let whole = value as int
-        if whole as float != value { return none }
-        return whole
+        when self {
+            Int(value) { return value }
+            Num(value) {
+                if !(value >= -9007199254740991.0 && value <= 9007199254740991.0) { return none }
+                let whole = value as int
+                if whole as float != value { return none }
+                return whole
+            }
+            _ { return none }
+        }
     }
 
     pub fn as_str(&self) -> &str? {
@@ -84,6 +99,14 @@ pub enum Json {
         return none
     }
 
+    /// Reads a whole number of any size, as it can be in JSON. So a program can also write a number that
+    /// doesn't fit in an `int`, such as a `u64`: `Json.from_digits(&f"{id}")`.
+    ///
+    /// Gives an `Int` if it fits and a `BigInt` if not, or `none` if the text isn't a whole number.
+    pub fn from_digits(text: &str) -> Json? { return whole_number(text) }
+
+    fn equals(&self, other: &Json) -> bool { return are_equal(self, other) }
+
     /// Writes the value on one line, without spaces.
     ///
     /// JSON has no `nan` and no `inf`, so they become `null`, as in JavaScript.
@@ -91,6 +114,14 @@ pub enum Json {
 
     /// Writes the value over several lines, with two spaces for each level.
     pub fn to_pretty(&self) -> str { return write(self, true) }
+}
+
+/// A whole number that doesn't fit in an `int`. `parse` and `Json.from_digits` make these.
+pub struct BigInt {
+    digits: str
+
+    /// Returns the number as text, with a `-` if it is below 0.
+    pub fn digits(&self) -> &str { return &self.digits }
 }
 
 /// A name and its value in an object.
