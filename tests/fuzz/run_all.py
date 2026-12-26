@@ -204,6 +204,18 @@ def check_filled(out):
     return problems
 
 
+def check_crashes(out):
+    """For crashfuzz. Each program has to run, and some checks have to fail on purpose."""
+    m = re.search(r"^(\d+) of (\d+) programs ran, (\d+) checks failed on purpose, .*; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    ran, count, tried, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ ", l)]
+    if ran != count or not tried:
+        problems.append(f"{ran} of {count} programs ran, with {tried} checks that failed on purpose")
+    return problems
+
+
 def check_same(out):
     """For bytefuzz.py, which writes each program in three ways and ends with how many of those had the same errors."""
     m = re.search(r"^(\d+) of (\d+) programs compared to the end, (\d+) versions with the same errors; (\d+) programs with a problem$", out, re.M)
@@ -444,6 +456,11 @@ def main():
             "fillfuzz",
             [py, os.path.join(FUZZ_DIR, "fillfuzz.py"), kraken, os.path.join(tmp, "fill"), str(seed), str(cnt(13, 1))],
             check_filled,
+        ),
+        (
+            "crashfuzz",
+            [py, os.path.join(FUZZ_DIR, "crashfuzz.py"), kraken, os.path.join(tmp, "crash"), str(seed), str(cnt(12, 3))],
+            check_crashes,
         ),
         (
             "callfuzz",
