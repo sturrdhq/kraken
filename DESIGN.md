@@ -522,7 +522,7 @@ fn main() {
 }
 ```
 
-- **Working out the types.** Kraken uses the arguments first, then the type the result is expected to have, then literals: `Stack(items: [1, 2])`, `let s: Stack[str] = Stack.new()`. When none of these decide it, write the type: `Stack[int].new()`, `make[int]()`, `box.with[str](x)`, `Tree[int].Empty`.
+- **Working out the types.** Kraken uses the arguments first, then the type the result is expected to have, then literals: `Stack(items: [1, 2])`, `let s: Stack[str] = Stack.new()`. When none of these decide it, write the type: `Stack[int].new()`, `make[int]()`, `box.with[str](x)`, `Tree[int].Empty`. The expected type also counts for a call before `try` or `else`: `let xs: [int] = load(path) else { return }`.
 - **Methods** can use the type's own `T`, and can add type parameters of their own: `fn with[U](self, u: U) -> Pair[T, U] from self, u`.
 - **Names.** A type parameter can't have the name of a type, or repeat one from the type around it.
 - **What `T` can do.** There are no constraints to write. The body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
