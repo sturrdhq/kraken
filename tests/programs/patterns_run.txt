@@ -495,3 +495,25 @@ fn main() {
 //> close note 3, a text for the heap
 //> close note 2, a text for the heap
 //> close note 1, a text for the heap
+=== changed_after_the_old_value_closed
+struct Tag {
+    text: &str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way { One(Tag), Two(Tag), Not }
+
+fn main() {
+    let mut text = f"a text that is long enough for the heap {1}"
+    let mut w = Way.Two(Tag(text: &text))
+    when w {
+        One(a) { print(a.text) }
+        _ {
+            w = Way.Not
+            text = f"another text that is long enough {2}"
+        }
+        Two(b) { print(b.text) }
+    }
+}
+//> close a text that is long enough for the heap 1
