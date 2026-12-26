@@ -2,6 +2,7 @@
  *
  *   sandbox compile DIR UID    turn DIR/main.kr into DIR/main
  *   sandbox run DIR UID        run DIR/main
+ *   sandbox format DIR UID     print DIR/main.kr, formatted
  *
  * It is made for a normal Pier app container, where namespaces and nested
  * cgroups are blocked. It uses what still works there:
@@ -66,6 +67,10 @@ typedef struct Limits {
  * limit, because it cannot start a process at all. */
 static const Limits COMPILE = {10, 8, 1024 * MIB, 32, 32 * MIB, 128, 64 * 1024};
 static const Limits RUN = {5, 3, 256 * MIB, 0, 0, 16, 256 * 1024};
+/* The formatted code can be larger than the code, because of the spaces in front of the lines. */
+static const Limits FORMAT = {5, 3, 1024 * MIB, 32, 0, 16, 1024 * 1024};
+
+typedef enum Stage { TO_COMPILE, TO_RUN, TO_FORMAT } Stage;
 
 static int status_fd = -1; /* the child reports a failed setup here */
 
@@ -95,7 +100,7 @@ static void allow(int rules, const char* path, uint64_t access, bool required) {
     close(attr.parent_fd);
 }
 
-static void limit_files(bool compile, const char* dir) {
+static void limit_files(Stage stage, const char* dir) {
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) child_fail("Landlock is not available");
 #ifdef MAX_LANDLOCK
@@ -116,7 +121,11 @@ static void limit_files(bool compile, const char* dir) {
     int rules = (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0);
     if (rules < 0) child_fail("landlock_create_ruleset");
 
-    if (compile) {
+    if (stage == TO_FORMAT) {
+        /* The code is its input, so it does not need the folder of the job. */
+        allow(rules, "/usr", READ_TREE | EXECUTE, true);
+        allow(rules, "/etc/ld.so.cache", READ_FILE, false);
+    } else if (stage == TO_COMPILE) {
         allow(rules, "/usr", READ_TREE | EXECUTE, true);
         allow(rules, "/etc/ld.so.cache", READ_FILE, false);
         allow(rules, "/dev/null", READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE, true);
@@ -241,17 +250,18 @@ static void become(uid_t uid) {
     }
 }
 
-static _Noreturn void child(bool compile, const char* dir, uid_t uid, int out, int err,
-                            pid_t parent) {
-    const Limits* l = compile ? &COMPILE : &RUN;
-    int in = open("/dev/null", O_RDONLY);
+static _Noreturn void child(Stage stage, const Limits* l, const char* dir, uid_t uid, int out,
+                            int err, pid_t parent) {
+    if (chdir(dir) != 0) child_fail(dir);
+    /* `take_folder` has made sure that nobody else could have put another main.kr there. */
+    int in = open(stage == TO_FORMAT ? "main.kr" : "/dev/null", O_RDONLY | O_NOFOLLOW);
     if (in < 0 || dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0) child_fail("dup2");
     /* Nothing else that the server has open may reach the job. */
     if (dup2(status_fd, 3) < 0 || fcntl(3, F_SETFD, FD_CLOEXEC) != 0) child_fail("dup2");
     status_fd = 3;
     if (syscall(SYS_close_range, 4u, ~0u, 0) != 0) child_fail("close_range");
     if (setsid() < 0) child_fail("setsid");
-    if (chdir(compile ? dir : "/") != 0) child_fail(dir);
+    if (stage != TO_COMPILE && chdir("/") != 0) child_fail("/");
 
     /* If the container runs out of memory, jobs go first and not the server. */
     int oom = open("/proc/self/oom_score_adj", O_WRONLY);
@@ -272,10 +282,14 @@ static _Noreturn void child(bool compile, const char* dir, uid_t uid, int out, i
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) child_fail("PR_SET_PDEATHSIG");
     if (getppid() != parent) _exit(125); /* it ended before the line above */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) child_fail("PR_SET_NO_NEW_PRIVS");
-    limit_files(compile, dir);
-    limit_calls(compile);
+    limit_files(stage, dir);
+    limit_calls(stage != TO_RUN);
 
-    if (compile) {
+    if (stage == TO_FORMAT) {
+        char* env[] = {NULL};
+        char* args[] = {"kraken", "fmt", "--stdin", NULL};
+        execve("/usr/local/bin/kraken", args, env);
+    } else if (stage == TO_COMPILE) {
         char tmp[4096];
         snprintf(tmp, sizeof(tmp), "TMPDIR=%s", dir);
         char* env[] = {"PATH=/usr/local/bin:/usr/bin", tmp, NULL};
@@ -319,7 +333,8 @@ static bool has_only_source(DIR* folder) {
            S_ISREG(st.st_mode) && st.st_nlink == 1;
 }
 
-/* Checks the folder of the job. The compile stage gives a new one to the job's user.
+/* Checks the folder of the job. The compile stage gives a new one to the job's user. The format
+ * stage needs a new one too, but keeps it for root.
  *
  * This is root, so it must not give away anything else. The folder has to be
  * directly inside the one where `fs.make_temp_dir` of the server makes it, and no
@@ -330,7 +345,7 @@ static bool has_only_source(DIR* folder) {
  * The other steps use the name again. Nobody can put another folder there: only
  * root can change what is in the parent, or it has the sticky bit, like /tmp. The
  * job's user could rename its own folder in there, but Landlock does not let it. */
-static void take_folder(bool compile, const char* dir, uid_t uid) {
+static void take_folder(Stage stage, const char* dir, uid_t uid) {
     const char* parent = secure_getenv("TMPDIR");
     if (parent == NULL || parent[0] == '\0') parent = "/tmp";
     if (parent[0] != '/') {
@@ -362,22 +377,25 @@ static void take_folder(bool compile, const char* dir, uid_t uid) {
     if (fd < 0) parent_fail(dir);
     close(outside);
     if (fstat(fd, &st) != 0) parent_fail(dir);
-    if (st.st_uid == uid) {
+    if (st.st_uid == uid && stage != TO_FORMAT) {
         close(fd);
         return;
     }
-    if (!compile) {
+    if (stage == TO_RUN) {
         fprintf(stderr, "sandbox: DIR must be a folder owned by UID\n");
         exit(125);
     }
     DIR* folder = fdopendir(fd);
     if (folder == NULL) parent_fail(dir);
     if (st.st_uid != 0 || (st.st_mode & 0777) != 0700 || !has_only_source(folder)) {
-        fprintf(stderr, "sandbox: DIR must be owned by UID, or be a mode-700 folder owned by root "
-                        "containing only main.kr\n");
+        fprintf(stderr, "sandbox: DIR must be %sa mode-700 folder owned by root "
+                        "containing only main.kr\n",
+                stage == TO_COMPILE ? "owned by UID, or be " : "");
         exit(125);
     }
-    if (fchown(fd, uid, uid) != 0) parent_fail("could not change owner of DIR");
+    if (stage == TO_COMPILE && fchown(fd, uid, uid) != 0) {
+        parent_fail("could not change owner of DIR");
+    }
     closedir(folder);
 }
 
@@ -420,12 +438,22 @@ int main(int argc, char** argv) {
     if (spare < 0) return 125;
     close(spare);
 
-    bool compile = argc == 4 && strcmp(argv[1], "compile") == 0;
-    if (!compile && !(argc == 4 && strcmp(argv[1], "run") == 0)) {
-        fprintf(stderr, "usage: sandbox compile|run DIR UID\n");
+    static const struct {
+        const char* name;
+        const char* doing;
+        const Limits* limits;
+    } STAGES[] = {
+        [TO_COMPILE] = {"compile", "compiling", &COMPILE},
+        [TO_RUN] = {"run", "the program", &RUN},
+        [TO_FORMAT] = {"format", "formatting", &FORMAT},
+    };
+    size_t stage = 0;
+    while (argc == 4 && stage < COUNT(STAGES) && strcmp(argv[1], STAGES[stage].name) != 0) stage++;
+    if (argc != 4 || stage == COUNT(STAGES)) {
+        fprintf(stderr, "usage: sandbox compile|run|format DIR UID\n");
         return 125;
     }
-    const Limits* l = compile ? &COMPILE : &RUN;
+    const Limits* l = STAGES[stage].limits;
     char* end;
     long uid = strtol(argv[3], &end, 10);
     char dir[4000];
@@ -442,7 +470,7 @@ int main(int argc, char** argv) {
         parent_fail("DIR");
     }
     strcpy(dir, argv[2]);
-    take_folder(compile, dir, (uid_t)uid);
+    take_folder((Stage)stage, dir, (uid_t)uid);
 
     signal(SIGPIPE, SIG_IGN);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) parent_fail("PR_SET_CHILD_SUBREAPER");
@@ -456,7 +484,7 @@ int main(int argc, char** argv) {
     if (pid < 0) parent_fail("fork");
     if (pid == 0) {
         status_fd = status[1];
-        child(compile, dir, (uid_t)uid, out[1], err[1], parent);
+        child((Stage)stage, l, dir, (uid_t)uid, out[1], err[1], parent);
     }
     close(out[1]);
     close(err[1]);
@@ -528,23 +556,26 @@ int main(int argc, char** argv) {
         if (p == pid && !ended) code = s;
     }
 
-    const char* stage = compile ? "compiling" : "the program";
+    const char* doing = STAGES[stage].doing;
     if (stopped == 124) {
-        fprintf(stderr, "sandbox: stopped %s after %d seconds\n", stage, l->seconds);
+        fprintf(stderr, "sandbox: stopped %s after %d seconds\n", doing, l->seconds);
         return 124;
     }
     if (stopped == 123) {
-        fprintf(stderr, "sandbox: stopped %s after %zu KB of output\n", stage, l->output / 1024);
+        fprintf(stderr, "sandbox: stopped %s after %zu KB of output\n", doing, l->output / 1024);
         return 123;
     }
     if (WIFSIGNALED(code)) {
         int sig = WTERMSIG(code);
         if (sig == SIGXCPU || (sig == SIGKILL && l->cpu > 0)) {
-            fprintf(stderr, "sandbox: stopped %s at a CPU or memory limit\n", stage);
+            fprintf(stderr, "sandbox: stopped %s at a CPU or memory limit\n", doing);
         } else {
-            fprintf(stderr, "sandbox: %s was ended by signal %d\n", stage, sig);
+            fprintf(stderr, "sandbox: %s was ended by signal %d\n", doing, sig);
         }
         return 128 + sig;
     }
-    return WEXITSTATUS(code);
+    /* A program can end with any code, but 123 to 125 are only for the sandbox. The
+     * server trusts them. */
+    int own = WEXITSTATUS(code);
+    return own >= 123 && own <= 125 ? 1 : own;
 }
