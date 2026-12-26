@@ -462,20 +462,18 @@ fn go_on_with[A](stream: net.TcpStream, half: Half[A], is_busy: bool) {
 /// Lets the visitor read the last response. If the server closed the connection while they still send something, the
 /// system would take the response away from them.
 fn leave(stream: net.TcpStream, ends_at: int, reason: WakeReason) {
-    let mut stream = stream
     when reason {
         Ready {}
-        Stopped {
-            stream.close_now(ms_until(ends_at, clock.monotonic_ns()))
-            return
-        }
+        // They still have the rest of the time.
+        Stopped {}
         _ { return }
     }
+    let mut stream = stream
     let mut ignored: [u8] = []
     while true {
         let now = clock.monotonic_ns()
         let left_ms = ms_until(ends_at, now)
-        let wait_ms = left_ms < BUSY_MS ? left_ms : BUSY_MS
+        let wait_ms = left_ms < BUSY_MS || net.stopping() ? left_ms : BUSY_MS
         ignored.clear()
         let size = stream.read(&mut ignored, 16384, wait_ms) else _ {
             let then = clock.monotonic_ns()
@@ -632,8 +630,10 @@ fn read_request(
             stream.write_str(go_ahead else "", config.write_timeout_ms) else _ { return Found.Left }
         }
         let left_ms = ms_until(*ends_at, now)
-        // After this, the visitor waits without a task. That isn't possible any more when the server has to stop.
-        let wait_ms = left_ms < BUSY_MS || net.stopping() ? left_ms : BUSY_MS
+        // After this, the visitor waits without a task. That isn't possible any more when the server has to stop, and
+        // then it only waits for requests that have started.
+        let most_ms = !net.stopping() ? BUSY_MS : reader.has_started() ? left_ms : 0
+        let wait_ms = left_ms < most_ms ? left_ms : most_ms
         let size = stream.read(&mut reader.input, 16384, wait_ms) else _ {
             let then = clock.monotonic_ns()
             if then - now < wait_ms * 1000000 { return Found.Left }

@@ -4798,6 +4798,59 @@ def stuck_visitors(program):
     return server.stop() or problem
 
 
+def stop_after_empty_lines(program):
+    """Somebody who has only sent an empty line has no request, so the server doesn't wait for one when it stops."""
+    server = RunningServer(program, shutdown=20_000)
+    visitors = [server.connect() for _ in range(20)]
+    server.count()
+    # It finds the empty lines and the signal at the same time.
+    server.process.send_signal(signal.SIGSTOP)
+    for visitor in visitors:
+        visitor.sendall(b"\r\n")
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGTERM)
+    server.process.send_signal(signal.SIGCONT)
+    problem = server.end()
+    for visitor in visitors:
+        visitor.close()
+    return problem
+
+
+def last_answers_at_stop(program):
+    """Visitors have 1 second to read their last answer, also if the server has to stop in this time."""
+    want = some_bytes(300_000)
+    for _ in range(20):
+        server = RunningServer(program)
+        visitors, got = [server.connect() for _ in range(10)], []
+        start = time.monotonic()
+        for visitor in visitors:
+            visitor.sendall(b"GET /large/300000 HTTP/1.0\r\n\r\n")
+        firsts = [visitor.recv(1000) for visitor in visitors]
+        time.sleep(0.2)
+        server.process.send_signal(signal.SIGTERM)
+        time.sleep(0.1)
+        for first, visitor in zip(firsts, visitors):
+            try:
+                # If the connection is closed already, this makes the system throw away what they haven't read.
+                visitor.sendall(b"x")
+                time.sleep(0.01)
+                got.append(first + receive_all(visitor))
+            except OSError as err:
+                got.append(str(err).encode())
+        took = time.monotonic() - start
+        for visitor in visitors:
+            visitor.close()
+        problem = server.end()
+        if problem:
+            return problem
+        if all(answer.partition(b"\r\n\r\n")[2] == want for answer in got):
+            return None
+        # Otherwise this program was too slow itself.
+        if took < 0.9:
+            return f"the server stopped, and visitors got only {sorted(map(len, got))} bytes of their last answer"
+    return "the computer is too busy for this test"
+
+
 def resident_bytes(pid):
     if sys.platform == "linux":
         with open(f"/proc/{pid}/statm") as f:
@@ -5194,6 +5247,8 @@ def main():
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
+            jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
+            jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)
             jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
             if kind == "fast":
