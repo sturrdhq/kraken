@@ -1816,9 +1816,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The compiler does not have a module for TLS yet, so this puts calls to AWS-LC into the C code.
+    /// The compiler does not have a module for TLS yet, so this writes the calls in C.
     #[test]
     fn programs_with_tls_are_linked_with_aws_lc() {
+        use crate::runtime;
+
         let dir = env::temp_dir().join(format!("kraken_tls_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1832,9 +1834,26 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         };
 
-        let small = dir.join("small");
-        codegen_c::compile_c(&format!("{header}{call}int main(void) {{ return 0; }}\n"), &small, false, true).unwrap();
-        assert_eq!(run(&small), "AWS-LC 5.19.0 1\n");
+        // A program in one file, with the real header. The system may not have a list of who to trust.
+        let small_c = [
+            "#define KR_TASKS 1\n",
+            KRAKEN_RUNTIME_H,
+            KRAKEN_TEXT_H,
+            runtime::KRAKEN_SYS_H,
+            runtime::KRAKEN_CLOCK_H,
+            runtime::KRAKEN_SYNC_H,
+            runtime::KRAKEN_NET_H,
+            runtime::KRAKEN_TLS_H,
+            "int main(void) {\n    KrTlsTrust* trust = NULL;\n    if (kr_tls_trust_system(&trust) == 0) ",
+            "kr_tls_trust_drop(&trust);\n    puts(\"asked\");\n    return 0;\n}\n",
+        ];
+        for release in [false, true] {
+            let small = dir.join(format!("small_{release}"));
+            codegen_c::compile_c(&small_c.concat(), &small, release, true).unwrap();
+            assert_eq!(run(&small), "asked\n");
+        }
+
+        // And one in several files.
 
         let mut src: String = (0..70).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
         src += "fn main() { print(f0(1) + f69(2)) }\n";
