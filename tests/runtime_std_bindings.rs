@@ -213,6 +213,150 @@ fn main() {
 }
 
 #[test]
+fn std_clock_reads_dates() {
+    let dir = temp_dir("dates");
+    let bin = build_program(
+        &dir,
+        r#"
+import "std/clock"
+
+fn show(ms: int?) -> str {
+    let ms = ms else { return str("none") }
+    return clock.iso_text(ms)
+}
+
+fn main() {
+    print("right")
+    for text in [
+        "2026-12-24T20:03:00.123Z", "2026-12-24t20:03:00z", "2026-12-24 20:03:00Z", "2026-12-24",
+        "2026-12-24T21:33:00+01:30", "2026-12-24T12:03:00-08:00", "2026-12-24T20:03:00-00:00",
+        "2026-12-24T20:03:00.5Z", "2026-12-24T20:03:00.1239999999999999999999999Z", "2024-02-29T00:00:00Z",
+        "2016-12-31T23:59:60Z", "0000-01-01T00:00:00Z", "9999-12-31T23:59:59.999Z", "1969-12-31T23:59:59.999Z",
+    ] { print(show(clock.parse_iso(text))) }
+    for text in [
+        "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994",
+        "Wed Nov 16 08:49:37 1994", "Sat, 31 Dec 2016 23:59:60 GMT", "Tuesday, 29-Feb-00 00:00:00 GMT",
+    ] { print(show(clock.parse_http_date(text))) }
+
+    print("wrong")
+    for text in [
+        "", "2026", "2026-12-2", "2026-12-241", "2026-13-01", "2026-00-01", "2026-12-00", "2026-02-29",
+        "1900-02-29", "2026-04-31", "2026/12/24", "+026-12-24", "2026-12-24T", "2026-12-24T20:03Z",
+        "2026-12-24T20:03:00", "2026-12-24T24:00:00Z", "2026-12-24T20:60:00Z", "2026-12-24T20:03:61Z",
+        "2026-12-24T20:03:00.Z", "2026-12-24T20:03:00,5Z", "2026-12-24T20:03:00.5", "2026-12-24T20:03:00Z ",
+        "2026-12-24T20:03:00+24:00", "2026-12-24T20:03:00+01:60", "2026-12-24T20:03:00+0100",
+        "2026-12-24T20:03:00 01:00", "2026-12-24T20:03:00+01", "2026-12-24X20:03:00Z", " 2026-12-24",
+        "2026-12-2é", "202é-12-24", "2026-12-24T20:03:0éZ", "٢٠٢٦-12-24",
+    ] {
+        if clock.parse_iso(text).is_some() { print("read as a date:", text) }
+    }
+    for text in [
+        "", ", ", "GMT", "2026-12-24", "Sun, 06 Nov 1994 08:49:37", "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun, 6 Nov 1994 08:49:37 GMT", "Sun, 31 Nov 1994 08:49:37 GMT", "Sun, 06 nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 24:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 GMT ", "Sun,  6 Nov 1994 08:49:37 GMT",
+        "Xyz, 06 Nov 1994 08:49:37 GMT", "Sunday, 06 Nov 1994 08:49:37 GMT", "Sun, 06-Nov-94 08:49:37 GMT",
+        "Sun, 06-Nov-1994 08:49:37 GMT", "Sun, 06 Nov 1994-08:49:37 GMT", "Sun, 06 anF 1994 08:49:37 GMT",
+        "Sun Nov 6 08:49:37 1994", "Sun Nov 06 08:49:37 94", "Sunday Nov 6 08:49:37 1994",
+        "Sun Nov 31 08:49:37 1994", "Sun Nov  6 08:49:37 199é", "é, 06 Nov 1994 08:49:37 GMT",
+    ] {
+        if clock.parse_http_date(text).is_some() { print("read as a date:", text) }
+    }
+
+    print("there and back")
+    // Every 1,000 hours and a bit from the year 0 to 9999.
+    let mut ms = -62167219200000
+    while ms < 253402300800000 {
+        if (clock.parse_iso(&clock.iso_text(ms)) else 1) != ms { print("ISO", ms, clock.iso_text(ms)) }
+        let second = ms - (ms % 1000 + 1000) % 1000
+        if (clock.parse_http_date(&clock.http_date(ms)) else 1) != second { print("HTTP", ms, clock.http_date(ms)) }
+        ms += 3600061001
+    }
+    print("done")
+}
+"#,
+    );
+    let out = Command::new(&bin).output().expect("run dates binary");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "right
+2026-12-24T20:03:00.123Z
+2026-12-24T20:03:00.000Z
+2026-12-24T20:03:00.000Z
+2026-12-24T00:00:00.000Z
+2026-12-24T20:03:00.000Z
+2026-12-24T20:03:00.000Z
+2026-12-24T20:03:00.000Z
+2026-12-24T20:03:00.500Z
+2026-12-24T20:03:00.123Z
+2024-02-29T00:00:00.000Z
+2017-01-01T00:00:00.000Z
+0000-01-01T00:00:00.000Z
+9999-12-31T23:59:59.999Z
+1969-12-31T23:59:59.999Z
+1994-11-06T08:49:37.000Z
+1994-11-06T08:49:37.000Z
+1994-11-06T08:49:37.000Z
+1994-11-16T08:49:37.000Z
+2017-01-01T00:00:00.000Z
+2000-02-29T00:00:00.000Z
+wrong
+there and back
+done
+"
+    );
+    assert!(out.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A year with two digits is the one from 49 years ago to 50 years ahead. The clock is moved to the first and the last
+/// moments of a year, because a year that is only roughly right is wrong there.
+#[test]
+fn std_clock_reads_years_with_two_digits() {
+    let dir = temp_dir("two_digits");
+    let source = emit_c_output(
+        &dir,
+        r#"
+import "std/clock"
+
+fn main() {
+    let now = clock.iso_text(clock.now_ms())
+    let mut this_year = 0
+    for byte in now[0..4].bytes() { this_year = this_year * 10 + (byte - 48) as int }
+    for year in this_year - 49..this_year + 51 {
+        let two = year % 100 < 10 ? f"0{year % 100}" : f"{year % 100}"
+        let ms = clock.parse_http_date(&f"Monday, 15-Jun-{two} 12:00:00 GMT") else 0
+        let found = clock.iso_text(ms)
+        if found != f"{year}-06-15T12:00:00.000Z" { print("wrong at", now, year, found) }
+    }
+    print(now)
+}
+"#,
+    );
+    let head = "static int64_t kr_time_now_ms(void) {\n";
+    assert_eq!(source.matches(head).count(), 1);
+    let moved = format!("{head}    if (getenv(\"NOW\")) return atoll(getenv(\"NOW\"));\n");
+    fs::write(dir.join("moved.c"), source.replace(head, &moved)).unwrap();
+    let built = Command::new("clang")
+        .args(["-std=c11", "-fwrapv", "-w", "-O1", "moved.c", "-o", "moved", "-lm"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    for (now, shown) in [
+        ("1798761599999", "2026-12-31T23:59:59.999Z"),
+        ("1798761600000", "2027-01-01T00:00:00.000Z"),
+        ("1830297600000", "2028-01-01T00:00:00.000Z"),
+        ("1861919999999", "2028-12-31T23:59:59.999Z"),
+        ("4102444799999", "2099-12-31T23:59:59.999Z"),
+        ("4102444800000", "2100-01-01T00:00:00.000Z"),
+    ] {
+        let out = Command::new(dir.join("moved")).env("NOW", now).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{shown}\n"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn std_fs_full_lifecycle_and_binary_bytes() {
     let dir = temp_dir("fs");
     let bin = build_program(
