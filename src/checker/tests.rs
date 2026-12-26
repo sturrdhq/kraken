@@ -115,7 +115,7 @@ fn values_moved_out_are_checked() {
 #[test]
 fn pointers_to_parts_of_one_value_are_checked() {
     let all = programs(include_str!("../../tests/programs/parts_refused.txt"));
-    assert!(all.len() > 68);
+    assert!(all.len() > 95);
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }
