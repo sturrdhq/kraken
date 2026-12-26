@@ -4,7 +4,7 @@ the same. All of it runs with memory checks and a count of what was never freed.
 The enums have structs that close themselves, text, lists, optionals, pointers, and values of the same enum. Some functions are generic.
 Usage: whenfuzz.py <kraken> <out> <seed> <count> [-v], with 40 functions for each of `count`. `-v` shows why functions were refused."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
-from ask import ask, run
+from ask import ask, run, QUIET
 
 HERE = os.path.dirname(os.path.abspath(__file__)); N = 40
 ENUMS = {   # The names of the variants, with the types of their fields.
@@ -185,12 +185,14 @@ def one(K, D, seed):
         open(b + '.kr', 'w').write(HEAD + ''.join(both[i, j] for i in ids for j in (True, False)) + main(ids, e)); q, wrong = ask(K, 'emit-c', b + '.kr', 120)
         if wrong or q.returncode: return wrong or 'EMIT ' + q.stderr[:300], None
         open(b + '.c', 'w').write(q.stdout)
-        c = subprocess.run(['clang', '-std=c11', '-fwrapv', '-w', '-O1', '-include', 'stdlib.h', '-include', 'stdio.h', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', b + '.c', '-o', b, '-lm'], capture_output=True, text=True)
+        c = subprocess.run(['clang', '-std=c11', '-fwrapv', *QUIET, '-O1', '-include', 'stdlib.h', '-include', 'stdio.h', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', b + '.c', '-o', b, '-lm'], capture_output=True, text=True)
         if c.returncode: return 'CLANG ' + c.stderr[:400], None
         x, wrong = run(b, 120)
         if wrong: return wrong, None
         parts = re.split(r'^@(\d+) (\d+) (true|false)\n', x.stdout, flags=re.M)[1:]; runs = [(int(parts[k]), parts[k + 1], parts[k + 2], parts[k + 3]) for k in range(0, len(parts), 4)]
         if x.returncode: return ' '.join(re.findall(r'(?:ERROR: |runtime error: |kraken panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}', runs[-1][0] if runs else None
+        lost = set(ids) - {r[0] for r in runs}
+        if lost: return 'NOTHING PRINTED', min(lost)
         for (i, way, _, j), (_, _, _, s) in zip(runs[::2], runs[1::2]):
             if j != s and not (rev[i] and sorted(j.split('\n')) == sorted(s.split('\n'))): return f'DIFFERENT OUTPUT with way = {way}', i
         return ('LEAK' if 'LEAKED' in x.stderr else ''), None

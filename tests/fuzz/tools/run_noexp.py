@@ -1,4 +1,6 @@
 import sys,os,re,subprocess,concurrent.futures as cf
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from ask import QUIET
 K,src,out=map(os.path.abspath,sys.argv[1:4]); os.makedirs(out,exist_ok=True)
 CL='/usr/bin/clang'; TR=os.path.dirname(os.path.abspath(__file__))+'/track.h'
 progs=[]; cur=None
@@ -39,11 +41,12 @@ def go(p):
         if m: res.append('LEAK '+m[1])
         if 'kraken panic' in r.stderr: res.append(re.search('kraken panic.*',r.stderr)[0])
         o3=f'{out}/{name}.o3'
-        c3=subprocess.run([CL,'-std=c11','-fwrapv','-O3','-w','-o',o3,f'{out}/{name}.c','-lm'],capture_output=True,text=True,timeout=60)
+        c3=subprocess.run([CL,'-std=c11','-fwrapv','-O3',*QUIET,'-o',o3,f'{out}/{name}.c','-lm'],capture_output=True,text=True,timeout=60)
         r3=subprocess.run([o3],capture_output=True,text=True,errors='replace',timeout=5,cwd=out)
         if r3.stdout!=r.stdout and not res: res.append(f'O3 DIFFERS {r3.stdout[:80]!r} vs {r.stdout[:80]!r}')
         if name[:2]=='x_': res.insert(0,'ACCEPTED')
         elif exp and exp!=got: res.append(f'OUTPUT want {exp} got {got}')
+        elif not got and not r.returncode and not res: res.append('NO OUTPUT')
         if w: res.append('warn '+w[0])
         if r.returncode and not res: res.append(f'exit {r.returncode} '+r.stderr[:200])
         return name,'BAD' if res else 'ok','; '.join(res)
