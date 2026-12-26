@@ -1834,6 +1834,17 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         };
 
+        // The usual cache is empty in a new container, so Cargo's folder keeps the library for the next run.
+        let tests = env::current_exe().unwrap();
+        let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache")).unwrap();
+        let usual = cache_root_dir().join(kept.file_name().unwrap());
+        if !usual.exists() {
+            let new = usual.with_extension(std::process::id().to_string());
+            fs::create_dir_all(cache_root_dir()).unwrap();
+            fs::copy(&kept, &new).unwrap();
+            fs::rename(&new, &usual).unwrap();
+        }
+
         // A program in one file, with the real header. The system may not have a list of who to trust.
         let small_c = [
             "#define KR_TASKS 1\n",
@@ -1863,7 +1874,6 @@ mod tests {
             sharded.shared_header.insert_str(0, header);
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            // Not a cache of its own, so that AWS-LC is only compiled in the first run of this test.
             compile_sharded(&sharded, &large, release, true, &cache_root_dir()).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
