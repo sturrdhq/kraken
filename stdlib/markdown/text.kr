@@ -214,6 +214,21 @@ fn numbered_character(name: &str) -> char? {
     return code == 0 ? none : char.from(code)
 }
 
+/// Returns the text without the spaces, tabs and line ends around it. `trim` would also take away a no-break
+/// space, but in Markdown that is a character like any other.
+fn without_spaces(text: &str) -> &str {
+    let mut start = 0usize
+    let mut end = text.len()
+    while start < end && is_ascii_space(text, start) { start += 1 }
+    while end > start && is_ascii_space(text, end - 1) { end -= 1 }
+    return text[start..end]
+}
+
+fn is_ascii_space(text: &str, i: usize) -> bool {
+    let byte = text.byte(i) else 0
+    return byte == 0x20 || byte >= 0x09 && byte <= 0x0D
+}
+
 /// Returns the place after the last character before `end` that isn't a space or a tab, but not before
 /// `start`.
 fn before_spaces(text: &str, start: usize, end: usize) -> usize {

@@ -803,7 +803,7 @@ theorem Out.All.arrive {E : Event → Prop} {P Q : St → Prop} {L L' : Nat → 
   | left j s => cases j with
     | zero => exact h0 s h
     | succ j => exact hs j s h
-  | ask e go ih => exact ⟨h.1, fun a ha => ih a (h.2 a ha)⟩
+  | ask e _ go ih => exact ⟨h.1, fun a ha => ih a (h.2 a ha)⟩
   | fault => exact h
   | _ => trivial
 
@@ -812,7 +812,7 @@ theorem Out.All.done {α} {E : Event → Prop} {P : α → Prop} {L L' : Nat →
   induction o with
   | ok a => exact h
   | left j s => exact absurd h (hL j s)
-  | ask e go ih => exact ⟨h.1, fun a ha => ih a (h.2 a ha)⟩
+  | ask e _ go ih => exact ⟨h.1, fun a ha => ih a (h.2 a ha)⟩
   | fault => exact h
   | _ => trivial
 

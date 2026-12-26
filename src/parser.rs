@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
-use crate::token::{IntSuffix, Token, TokenKind};
+use crate::token::{Token, TokenKind};
 
 const MAX_DEPTH: usize = 128;
 const MAX_EXPR_DEPTH: usize = 3_500;
-const MAX_ARRAY_LEN: usize = 16_777_216;
 
 /// Parses a slice of tokens produced by the lexer into a Kraken `Program`.
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
@@ -86,6 +86,8 @@ struct Parser<'a> {
     left_over: HashSet<usize>,
     /// What can be used of the statement that has a mistake: the variable of an `if let`.
     unfinished: Option<Stmt>,
+    /// The lengths of arrays that are made of constants.
+    lengths: Vec<Arc<ConstLen>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -102,6 +104,7 @@ impl<'a> Parser<'a> {
             unclosed_at: None,
             left_over: HashSet::new(),
             unfinished: None,
+            lengths: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -464,7 +467,11 @@ impl<'a> Parser<'a> {
             self.skip_separators();
         }
 
-        Program { imports, items }
+        Program {
+            imports,
+            items,
+            lengths: std::mem::take(&mut self.lengths),
+        }
     }
 
     /// Parses one `import`. `from` is only special after the names.
@@ -1607,42 +1614,25 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_array_len(&mut self) -> Result<usize, ()> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Int { value, suffix } => {
-                self.bump();
-                if let Some(suf) = suffix
-                    && suf != IntSuffix::Usize
-                {
-                    self.error(
-                        "array length must be an unsuffixed or `usize` integer literal",
-                        tok.span,
-                    );
-                    return Ok(0);
-                }
-                if value > MAX_ARRAY_LEN as u128 {
-                    self.error(
-                        format!(
-                            "array length `{value}` exceeds the maximum size of {MAX_ARRAY_LEN}"
-                        ),
-                        tok.span,
-                    );
-                    return Ok(0);
-                }
-                Ok(value as usize)
+    /// Parses a number, or an expression made of constants. The checker works that out.
+    fn parse_array_len(&mut self) -> Result<ArrayLen, ()> {
+        let has_brackets = matches!(self.peek_kind(), TokenKind::LParen);
+        let expr = self.parse_expr()?;
+        let value = match expr.kind {
+            ExprKind::Literal(Literal::Int { value, suffix: None }) if !has_brackets => value,
+            _ => {
+                let len = Arc::new(ConstLen::new(expr));
+                self.lengths.push(len.clone());
+                return Ok(ArrayLen::Constant(len));
             }
-            other => {
-                self.error(
-                    format!(
-                        "expected non-negative integer literal for array length, found {}",
-                        other.describe()
-                    ),
-                    tok.span,
-                );
-                Err(())
+        };
+        Ok(ArrayLen::Number(match usize::try_from(value) {
+            Ok(len) if len <= MAX_ARRAY_LEN => len,
+            _ => {
+                self.diagnostics.push(array_too_long(value, expr.span));
+                0
             }
-        }
+        }))
     }
 
     // -------------------------------------------------------------------------
@@ -2620,7 +2610,7 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::Semicolon) {
             let len = self.parse_array_len()?;
             let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
-            let h = max_h + 1;
+            let h = max_h.max(self.expr_height) + 1;
             self.check_expr_height(h)?;
             self.expr_height = h;
             return Ok(Expr {
@@ -3779,11 +3769,11 @@ fn demo(p: &mut [int; 4]?) {
         };
         assert!(matches!(
             s.fields[0].ty.kind,
-            TypeKind::Array { len: 3, .. }
+            TypeKind::Array { len: ArrayLen::Number(3), .. }
         ));
         assert!(matches!(
             s.fields[1].ty.kind,
-            TypeKind::Array { len: 0, .. }
+            TypeKind::Array { len: ArrayLen::Number(0), .. }
         ));
 
         let Item::Fn(f) = &prog.items[1] else {
@@ -3797,21 +3787,16 @@ fn demo(p: &mut [int; 4]?) {
                     TypeKind::Ref {
                         mutable: true,
                         inner: ref arr
-                    } if matches!(arr.kind, TypeKind::Array { len: 4, .. })
+                    } if matches!(arr.kind, TypeKind::Array { len: ArrayLen::Number(4), .. })
                 )
         ));
         let StmtKind::Let { value, .. } = &f.body.stmts[1].kind else {
             panic!("expected let");
         };
-        assert!(matches!(value.kind, ExprKind::ArrayRepeat { len: 256, .. }));
+        assert!(matches!(value.kind, ExprKind::ArrayRepeat { len: ArrayLen::Number(256), .. }));
 
-        // Invalid array lengths must fail cleanly
-        for bad in [
-            "fn f() { let a: [int; -1] = [] }",
-            "fn f() { let a = [0; x] }",
-            "fn f() { let a = [0; 4u8] }",
-            "fn f() { let a = [0; 999999999] }",
-        ] {
+        // The checker works out all others, see lengths_refused.txt.
+        for bad in ["fn f() { let a = [0; 999999999] }", "fn f() { let a = [0; ] }", "fn f() { let a: [int; let] = [] }"] {
             let tokens = lexer::lex(bad).unwrap();
             assert!(parse(&tokens).is_err(), "expected error for `{bad}`");
         }
