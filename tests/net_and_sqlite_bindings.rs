@@ -475,7 +475,6 @@ fn main() {
     );
 }
 
-/// Uses only this computer's own addresses, and a Unix socket in the folder of the test.
 #[test]
 fn std_net_sends_two_texts_in_parts() {
     let dir = temp_dir("net_parts");
@@ -553,6 +552,7 @@ fn main() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Uses only this computer's own addresses, and a Unix socket in the folder of the test.
 #[test]
 fn std_net_parking_unix_sockets_udp_and_stop() {
     let dir = temp_dir("net_more");
