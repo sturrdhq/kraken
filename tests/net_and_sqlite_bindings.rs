@@ -704,13 +704,20 @@ woke: stopped 127.0.0.1
 true
 udp stop: The program was asked to stop
 ";
+    same_in_each_build(&dir, src, expected);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Builds the program in three ways, runs all of them, and compares what they print. The program gets a name for a Unix
+/// socket.
+fn same_in_each_build(dir: &Path, src: &str, expected: &str) {
     let c_path = dir.join("app.c");
-    fs::write(&c_path, emit_c_output(&dir, "app", src)).unwrap();
+    fs::write(&c_path, emit_c_output(dir, "app", src)).unwrap();
     // A path of a Unix socket has to be short, so this one is not a full path.
-    let start = |bin: &Path, socket: &str| Command::new(bin).arg(socket).current_dir(&dir).output().unwrap();
+    let start = |bin: &Path, socket: &str| Command::new(bin).arg(socket).current_dir(dir).output().unwrap();
     std::thread::scope(|scope| {
         for kind in ["fast", "address,undefined", "thread"] {
-            let (c_path, dir, start) = (&c_path, &dir, &start);
+            let (c_path, dir, start) = (&c_path, dir, &start);
             scope.spawn(move || {
                 let bin = dir.join(kind);
                 let mut clang = Command::new("clang");
@@ -729,6 +736,172 @@ udp stop: The program was asked to stop
             });
         }
     });
+}
+
+#[test]
+fn tcp_sends_without_waiting() {
+    let dir = temp_dir("net_some");
+    let src = r#"
+import "std/net"
+import { TcpListener, TcpStream, WakeReason } from "std/net"
+import "std/sync"
+import { Channel } from "std/sync"
+
+struct Reply {
+    text: [u8]
+    /// How much of `text` is sent.
+    at: usize
+    timeout_ms: int
+    said: Channel[str]
+
+    auto fn close(self) { print("reply gone") }
+}
+
+/// Sends what there is room for, and goes on in another task when there is more room.
+fn send(stream: TcpStream, reply: Reply) {
+    let mut stream = stream
+    let mut reply = reply
+    let said = reply.said.clone_handle()
+    while reply.at < reply.text.len() {
+        // The first 10 bytes are a text of their own, like the start of an answer from a web server.
+        let head = reply.at < 10 ? reply.text[reply.at..10] : reply.text[0..0]
+        let body = reply.at < 10 ? reply.text[10..] : reply.text[reply.at..]
+        let sent = stream.write_some(head, body) else _ {
+            let _ = said.send(str("the visitor is gone"))
+            return
+        }
+        if sent == 0 {
+            let timeout_ms = reply.timeout_ms
+            let _ = said.send(str("no room"))
+            stream.park_writing_with(timeout_ms, reply, go_on) else err {
+                let _ = said.send(f"not parked: {err}")
+                return
+            }
+            return
+        }
+        reply.at += sent
+    }
+    let _ = said.send(str("all sent"))
+}
+
+fn go_on(stream: TcpStream, reply: Reply, reason: WakeReason) {
+    let why = when reason {
+        Ready { "" }
+        TimedOut { "timed out" }
+        Stopped { "stopped" }
+        Closed { "closed" }
+    }
+    if why == "" {
+        send(stream, reply)
+        return
+    }
+    let _ = reply.said.send(str(why))
+}
+
+/// More than the system keeps for a connection.
+fn large() -> [u8] {
+    let mut text: [u8] = []
+    for i in 0..16000000 { text.push((i % 251) as u8) }
+    return text
+}
+
+/// Lets a visitor in and starts to send.
+fn visitor(listener: &TcpListener, said: &Channel[str], timeout_ms: int) -> TcpStream fails str {
+    let out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    let there = try listener.accept(1000)
+    send(there, Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.clone_handle()))
+    return out
+}
+
+/// Waits until all tasks are done, and shows how it ended.
+fn show_end(said: &Channel[str]) {
+    let done = sync.wait_all(20000)
+    let mut last = str("no room")
+    while last == "no room" { last = said.try_recv() else str("nothing") }
+    print(last, done)
+}
+
+fn refused(stream: &mut TcpStream) {
+    let sent = stream.write_some("a".bytes(), "b".bytes()) else err {
+        print(err)
+        return
+    }
+    print("sent:", sent)
+}
+
+fn closed(listener: &TcpListener, said: &Channel[str]) fails str {
+    let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    print("nothing to send:", try out.write_some(&[], &[]))
+    out.close_now(0)
+    refused(&mut out)
+    let reply = Reply(text: [], at: 0, timeout_ms: 0, said: said.clone_handle())
+    out.park_writing_with(100, reply, go_on) else err {
+        print(err)
+        return
+    }
+}
+
+fn work() fails str {
+    let listener = try TcpListener.bind("127.0.0.1", 0)
+    let said = sync.channel[str](100000)
+
+    print("a visitor who reads later")
+    let mut slow = try visitor(&listener, &said, 10000)
+    print(said.recv() else str("nothing"))
+    let mut got: [u8] = []
+    while got.len() < 16000000 {
+        if (try slow.read(&mut got, 1000000, 10000)) == 0 { break }
+    }
+    show_end(&said)
+    print(got == large())
+
+    print("a visitor who reads nothing")
+    let quiet = try visitor(&listener, &said, 100)
+    show_end(&said)
+
+    print("a visitor who leaves")
+    let mut leaves = try visitor(&listener, &said, 10000)
+    leaves.close_now(0)
+    show_end(&said)
+
+    print("a closed connection")
+    try closed(&listener, &said)
+
+    print("a program that stops")
+    let waits = try visitor(&listener, &said, -1)
+    try net.stop()
+    show_end(&said)
+}
+
+fn main() {
+    work() else err {
+        print("failed:", err)
+        return
+    }
+}
+"#;
+    let expected = "\
+a visitor who reads later
+no room
+reply gone
+all sent true
+true
+a visitor who reads nothing
+reply gone
+timed out true
+a visitor who leaves
+reply gone
+the visitor is gone true
+a closed connection
+nothing to send: 0
+Bad file descriptor
+reply gone
+Bad file descriptor
+a program that stops
+reply gone
+stopped true
+";
+    same_in_each_build(&dir, src, expected);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -754,6 +927,16 @@ fn leave(tcp: TcpStream, unix: UnixStream, name: &str) fails str {
     try unix.park_with(1000, name, woke_unix)
 }
 
+struct Page {
+    lines: [&str]
+}
+
+fn go_on(stream: TcpStream, page: Page, reason: WakeReason) {}
+
+fn send(stream: TcpStream, name: &str) fails str {
+    try stream.park_writing_with(1000, Page(lines: [name]), go_on)
+}
+
 fn main() {}
 "#,
     )
@@ -763,5 +946,6 @@ fn main() {}
     assert!(!out.status.success());
     assert!(text.contains("error: cannot send `Held` across tasks"), "{text}");
     assert!(text.contains("error: cannot send `&str` across tasks"), "{text}");
+    assert!(text.contains("error: cannot send `Page` across tasks"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
