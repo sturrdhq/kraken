@@ -1,8 +1,9 @@
 import "std/clock"
 import "std/net"
+import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Shared } from "std/sync"
+import { Channel, Shared } from "std/sync"
 
 /// How a server treats its visitors. Start with `ServerConfig.standard()`, and change what should be different.
 /// The times are in milliseconds, and one day at most.
@@ -289,11 +290,42 @@ fn run[A](site: Site[A], listener: net.TcpListener) fails str {
     if listener.port() == 0u16 { fail str("the listener is closed") }
     if site.config.handle_signals { try net.stop_on_signals() }
     let last_ms = site.config.shutdown_timeout_ms
-    let shared = sync.shared(site)
+    // A task starts other tasks faster than `main` can. It ends when the server has to stop.
+    let ended = sync.channel[bool](1)
+    sync.spawn3(accept_all[A], sync.shared(site), listener, ended.clone_handle())
+    let _ = ended.recv()
+    if !sync.wait_all(last_ms) {
+        fail f"the server has stopped, but {last_ms} ms weren't enough for all visitors"
+    }
+}
+
+/// A visitor whose connection waits for the next request without a task, so it needs only little memory.
+struct Visitor[A] {
+    site: Shared[Site[A]]
+    // How many requests have come over this connection.
+    count: int
+    // When the last answer was sent, in nanoseconds.
+    quiet_since: int
+}
+
+/// Somebody who sends one request after the other with shorter pauses than this keeps a task. For all others,
+/// starting a new one for each request takes no longer than waiting in a task, and it needs far less memory.
+const BUSY_MS: int = 10
+/// How long to wait for the other side after the last response, so that it can still read it.
+const LAST_MS: int = 1000
+// How much of a response is sent at once.
+const PART_BYTES: usize = 65536
+// The longest time that a server can wait for something: one day.
+const MOST_MS: int = 86400000
+
+/// Takes new visitors until the server has to stop.
+fn accept_all[A](site: Shared[Site[A]], listener: net.TcpListener, ended: Channel[bool]) {
     let mut listener = listener
+    let read_timeout_ms = site.get().config.read_timeout_ms
     let mut is_failing = false
     while !net.stopping() {
-        let stream = listener.accept(-1) else err {
+        // Many connect some time before they send something, or never do.
+        accept_one(&site, &listener, read_timeout_ms) else err {
             if net.stopping() { break }
             // This can be over in a moment, such as when too many files are open. So it says it once and goes on.
             if !is_failing { os.eprint(&f"the server can't take new connections: {err}") }
@@ -302,49 +334,83 @@ fn run[A](site: Site[A], listener: net.TcpListener) fails str {
             continue
         }
         is_failing = false
-        sync.spawn2(serve_connection[A], shared.clone_handle(), stream)
     }
     listener.close_now()
-    if !sync.wait_all(last_ms) {
-        fail f"the server has stopped, but {last_ms} ms weren't enough for all visitors"
-    }
+    ended.close_channel()
 }
 
-/// How long to wait for the other side after the last response, so that it can still read it.
-const LAST_MS: int = 1000
-// How much of a response is sent at once.
-const PART_BYTES: usize = 65536
-// The longest time that a server can wait for something: one day.
-const MOST_MS: int = 86400000
+fn accept_one[A](
+    site: &Shared[Site[A]],
+    listener: &net.TcpListener,
+    read_timeout_ms: int,
+) fails str {
+    let stream = try listener.accept(-1)
+    let visitor = Visitor(site: site.clone_handle(), count: 0, quiet_since: 0)
+    try stream.park_with(read_timeout_ms, visitor, go_on[A])
+}
 
-fn serve_connection[A](shared: Shared[Site[A]], stream: net.TcpStream) {
-    let site = shared.get()
-    let config = &site.config
+/// Starts when a visitor sends something. It answers until the visitor is quiet.
+fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
+    when reason {
+        Ready {}
+        _ { return }
+    }
+    // A request can arrive at the same moment.
+    if net.stopping() { return }
     let mut stream = stream
+    let mut visitor = visitor
+    let pause = clock.monotonic_ns() - visitor.quiet_since
+    let is_busy = visitor.count > 0 && pause < BUSY_MS * 1000000
+    let site = visitor.site.get()
+    let quiet_ms = answer_all(&mut stream, site, &mut visitor.count, is_busy) else { return }
+    let left_ms = site.config.read_timeout_ms - quiet_ms
+    if left_ms <= 0 { return }
+    visitor.quiet_since = clock.monotonic_ns() - quiet_ms * 1000000
+    stream.park_with(left_ms, visitor, go_on[A]) else _ { return }
+}
+
+/// Answers all requests that are there, and if the visitor is busy, also the ones that come soon. Returns for how
+/// long the visitor has been quiet since then, or `none` if the connection has ended.
+fn answer_all[A](
+    stream: &mut net.TcpStream,
+    site: &Site[A],
+    count: &mut int,
+    is_busy: bool,
+) -> int? {
+    let config = &site.config
     let mut reader = RequestReader.new(config.limits.copy())
-    let mut count = 0
     let mut date = Date(second: -1, text: str(""))
     while true {
-        let next = read_request(&mut stream, &mut reader, config) else err {
+        let next = read_request(stream, &mut reader, config) else err {
             let response = Response.error(err.status.copy())
             let start = response.start(false, date.text_for(&response, config))
-            send(&mut stream, start, &response, false, config.write_timeout_ms) else _ { return }
+            send(stream, start, &response, false, config.write_timeout_ms) else _ { return none }
             break
         }
-        let mut request = next else { return }
+        let mut request = next else { return none }
         let is_head = request.method == Method.Head
         request.peer_ip = stream.peer_ip.copy()
         let mut response = (site.answer)(&site.app, &mut request)
-        count += 1
-        if count == config.max_requests_per_conn || net.stopping() { response.close = true }
+        *count += 1
+        if *count == config.max_requests_per_conn || net.stopping() { response.close = true }
         let keep_open = response.keeps_open(&request)
         // Sending can take long, and nobody needs this any more.
         request.body = []
         let start = response.start(keep_open, date.text_for(&response, config))
-        send(&mut stream, start, &response, is_head, config.write_timeout_ms) else _ { return }
+        send(stream, start, &response, is_head, config.write_timeout_ms) else _ { return none }
         if !keep_open || net.stopping() { break }
+        if !reader.has_started() {
+            if !is_busy { return 0 }
+            reader.input = []
+            // This also ends when the server has to stop.
+            let wait_ms = config.read_timeout_ms < BUSY_MS ? config.read_timeout_ms : BUSY_MS
+            stream.wait(wait_ms) else _ { return wait_ms }
+            // A request can arrive at the same moment.
+            if net.stopping() { return none }
+        }
     }
     stream.close_now(LAST_MS)
+    return none
 }
 
 /// The text for the header `Date`. It is the same for a whole second, so it isn't made again for each response.
@@ -387,27 +453,26 @@ fn send(
     try stream.write_all(&part, write_timeout_ms)
 }
 
-/// Returns the next request, or `none` if the visitor has left or sends nothing any more.
+/// Returns the next request, or `none` if the visitor has left or sends nothing any more. Something has to be there
+/// to read, from the connection or in the reader.
 fn read_request(
     stream: &mut net.TcpStream,
     reader: &mut RequestReader,
     config: &ServerConfig,
 ) -> Request? fails RequestError {
     let mut end = clock.monotonic_ns() + config.read_timeout_ms * 1000000
+    // Only the first time, it is known that the connection has something.
+    let mut is_ready = !reader.has_started()
     while true {
         let request = try reader.read()
         if request.is_some() { return request }
-        if !reader.has_started() {
-            // Most connections wait here most of the time, so they shouldn't keep the memory of old requests. This
-            // also ends when the server has to stop, so they don't hold it up.
-            reader.input = []
-            if net.stopping() { return none }
+        if !is_ready && !reader.has_started() {
+            // There was only an empty line, which some programs send before a request.
             stream.wait(config.read_timeout_ms) else _ { return none }
-            // A request can arrive at the same moment.
             if net.stopping() { return none }
-            // The time for a request starts with its first byte.
             end = clock.monotonic_ns() + config.read_timeout_ms * 1000000
         }
+        is_ready = false
         let go_ahead = reader.go_ahead()
         if go_ahead.is_some() {
             stream.write_str(go_ahead else "", config.write_timeout_ms) else _ { return none }

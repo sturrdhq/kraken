@@ -4296,6 +4296,110 @@ def slow_visitors(program):
     return server.stop() or ("\n".join(bad)[:3000] if bad else None)
 
 
+def quiet_visitors(program):
+    """Visitors who are quiet for so long that their connection waits without a task. Nothing may be different for them."""
+    ask = b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n"
+    post = b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 100000\r\n\r\n" + b"b" * 100_000
+    server = RunningServer(program, most=4)
+
+    def answer(is_last, method=b"GET", body=b""):
+        return server_answer("200 OK", method + b" a  127.0.0.1 %d\n" % len(body) + body, not is_last)
+
+    def receives(visitor, want):
+        got = b""
+        while len(DATE.sub(b"DATE\r\n", got)) < len(want):
+            part = visitor.recv(1 << 16)
+            if not part:
+                break
+            got += part
+        got = DATE.sub(b"DATE\r\n", got)
+        return None if got == want else f"expected {want[:300]}, got {got[:300]}"
+
+    def pauses(parts):
+        """Sends each part after a pause. A part has what is sent at once, and the answers to all of it."""
+        with server.connect() as visitor:
+            for pause, sent, wants in parts:
+                time.sleep(pause)
+                for some in sent:
+                    visitor.sendall(some)
+                    time.sleep(0.05)
+                problem = receives(visitor, b"".join(wants))
+                if problem:
+                    return problem
+            return "the connection is still open" if visitor.recv(1) else None
+
+    one, last = answer(False), answer(True)
+    # A task waits for 10 ms. The pauses are shorter and longer than that, about the same, and different ones.
+    plans = [[(pause, [ask], [one])] * 3 + [(pause, [ask], [last])] for pause in (0, 0.003, 0.008, 0.009, 0.01, 0.011, 0.012, 0.03, 1)]
+    plans += [[(0, [ask], [one]), (0, [ask], [one]), (0.5, [ask], [one]), (0, [ask], [last])]]
+    plans += [
+        # Two at once, a part of one, and an empty line before one.
+        [(1, [ask + ask], [one, one]), (1, [ask + ask], [one, last])],
+        [(1, [ask[:10], ask[10:]], [one]), (1, [b"\r\n" + ask], [one]), (1, [b"\r\n", ask], [one]), (1, [ask], [last])],
+        [(1, [post], [answer(False, b"POST", b"b" * 100_000)]), (1, [post + b"\r\n"], [answer(False, b"POST", b"b" * 100_000)]), (1, [ask + ask], [one, last])],
+        # No request can come after the last one.
+        [(1, [ask * 6], [one, one, one, last])],
+        [(0, [ask], [one]), (1, [b"GET / HTTP/3.0\r\n\r\n"], [server_answer("505 HTTP Version Not Supported", b"505 HTTP Version Not Supported\n", False)])],
+    ]
+    bad = []
+    with concurrent.futures.ThreadPoolExecutor(60) as pool:
+        bad += [problem for problem in pool.map(pauses, plans * 5) if problem]
+
+    def leaves(is_rude):
+        with server.connect() as visitor:
+            visitor.sendall(ask)
+            problem = receives(visitor, one)
+            time.sleep(0.8)
+            if is_rude:
+                visitor.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            return problem
+
+    # Many are quiet when the server has to stop, and some have left before.
+    with concurrent.futures.ThreadPoolExecutor(60) as pool:
+        bad += [problem for problem in pool.map(leaves, [False, True] * 30) if problem]
+    visitors = [server.connect() for _ in range(200)]
+    for i, visitor in enumerate(visitors):
+        if i % 2:
+            visitor.sendall(ask)
+            bad += filter(None, [receives(visitor, one)])
+    time.sleep(1)
+    started = time.monotonic()
+    problem = server.stop()
+    if time.monotonic() - started > 60:
+        bad.append("quiet visitors hold it up")
+    for visitor in visitors:
+        with visitor:
+            if visitor.recv(1):
+                bad.append("somebody got an answer without a request")
+
+    # The time for a quiet connection is the same with and without a task, and starts again after each request.
+    server = RunningServer(program, read=2000)
+
+    def is_closed_in_time(requests):
+        with server.connect() as visitor:
+            for i in range(requests):
+                if i:
+                    time.sleep(1.2)
+                visitor.sendall(ask)
+                try:
+                    receives(visitor, one)
+                except OSError:
+                    return None
+            started = time.monotonic()
+            try:
+                got = visitor.recv(1000)
+            except OSError as e:
+                got = e
+            took = time.monotonic() - started
+        # It can take longer on a busy computer.
+        return None if got == b"" and 1.9 < took < 40 else f"after {requests} requests, the connection ended after {took} s with {got}"
+
+    with concurrent.futures.ThreadPoolExecutor(60) as pool:
+        bad += [problem for problem in pool.map(is_closed_in_time, [0, 1, 2, 3] * 10) if problem]
+    problem = problem or server.stop()
+    return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
 def rude_visitors(program, seed):
     """Visitors who leave at any time, and some who don't send HTTP. The others still have to get their answers."""
     rng = random.Random(seed)
@@ -4557,6 +4661,7 @@ def main():
                 jobs[f"random visitors {i + 1} ({kind})"] = pool.submit(random_visits, program, args.seed + i)
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
+            jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
             jobs[f"rude visitors ({kind})"] = pool.submit(rude_visitors, program, args.seed)
             jobs[f"stopping server ({kind})"] = pool.submit(stopping_server, program, programs["server-fast"])
         jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
