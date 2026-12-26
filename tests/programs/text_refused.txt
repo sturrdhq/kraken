@@ -97,7 +97,7 @@ print(s.replace("a", &eat(s))) }
 fn mk() -> str { return str("a b") }
 fn main() { let l = mk().split(" ")
 print(l[0]) }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `l` still needs it
 === returned parts of a local
 fn f() -> [&str] { let s = str("a b")
 return s.split(" ") }
