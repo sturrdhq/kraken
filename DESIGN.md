@@ -63,6 +63,7 @@ let ratio: f64 = 0.5
   - Every number: `x.min(other)`, `x.max(other)`, `x.clamp(low, high)`. `clamp` panics if `low` is above `high`. A `nan` stays a `nan`.
   - Floats and signed integers: `x.abs()`
   - Floats: `x.sqrt()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`
+- **Constants**: `const SIZE: int = 4 * 1024` is worked out by the compiler. If the result of an integer `+`, `-`, `*`, `/`, `%` or `-x` doesn't fit in the type, that is an error, and so is a shift by a negative number or by as many bits as the type has. This is the same in every build. `200u8 << 1` and `300 as u8` just lose bits. In `N > 5 ? N - 5 : 0`, and with `&&` and `||`, only the part that counts has to fit. Rust has the same rules.
 - **The same result everywhere**: `+`, `-`, `*`, `/` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
 
 ### Operators
@@ -191,6 +192,7 @@ struct Tree {
   let mut buf = [0u8; 256]
   ```
   - `[val; N]` repeats a copyable value `N` times (evaluating `val` once). `[a, b, c]` creates `[T; N]` when the expected type is `[T; N]` and stays a dynamic list `[T]` otherwise.
+  - The length is a number, or a calculation with constants: `[0; SIZE]`, `[int; SIZE * 2]`, `[u8; sizes.LINE]`. It can use the same things as a `const`, so no function and no `.len()`. Every integer type is allowed, so `const SIZE: int = 16` works. In Rust only `usize` does. `[int; SIZE]` and `[int; 16]` are the same type. A variable can't be a length, and neither can a type parameter, as in `fn f[N](xs: [int; N])`.
   - Auto-copy when `T` is auto-copy (such as `[u8; 16]`), move-only when `T` owns dynamic memory (such as `[str; 2]`). Supports `a[i]`, `a[i] = v`, `.len()`, `.is_empty()`, `.get(i) -> &T?`, `.swap(i, j)`, `.copy()`, `for` loops, `==` / `!=`, and `print(a)`.
   - Because items live inline in the variable's stack slot (not a separate buffer), borrows like `&a[0]` and `a.get(i)` are always bounded by `a`'s own lexical scope. Constant out-of-bounds indices (`a[3]` on `[int; 3]`) and oversized stack arrays are rejected at compile time.
   - A function that only reads takes a `&[T]`, and `&fixed` works for it too. `&mut [T]` always points to a dynamic list, because it can `push`. To change a fixed array, take a `&mut [T; N]`.

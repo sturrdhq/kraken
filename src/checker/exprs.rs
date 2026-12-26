@@ -115,7 +115,7 @@ impl<'a> FnChecker<'a> {
                 {
                     function
                 } else {
-                    if name != REPORTED {
+                    if name != REPORTED && !self.registry.wrong_consts.contains(name) {
                         let found = self.unknown_variable(name, expr.span, false);
                         self.report(found);
                     }

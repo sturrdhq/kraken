@@ -1151,7 +1151,8 @@ mod tests {
     fn wrong_programs_in_several_files() {
         let mut all = programs(include_str!("../tests/programs/modules_refused.txt"));
         all.extend(programs(include_str!("../tests/programs/lengths_refused.txt")));
-        assert!(all.len() > 33);
+        all.extend(programs(include_str!("../tests/programs/constants_refused.txt")));
+        assert!(all.len() > 60);
         for (name, src, want) in all {
             let project = project_in(&src);
             let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
