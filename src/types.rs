@@ -203,11 +203,26 @@ pub fn is_view(ty: &Type) -> bool {
 }
 
 /// Adds what a pointer to a place of the type `ty` can point at. A `&[T]` can also point into a `[T; N]`.
+/// True for the data of a `&[u8]` or a `&u8`. Because of `text.bytes()`, such a pointer can also lead into
+/// a text.
+fn can_be_text(mutable: bool, data: &Type) -> bool {
+    let is_byte = |ty: &Type| *ty == Type::Int(IntType::U8);
+    !mutable && (is_byte(data) || matches!(data, Type::List(item) if is_byte(item)))
+}
+
 fn add_slot(ty: &Type, slots: &mut HashSet<Type>) {
     if let Type::Array(item, _) = ty {
         slots.insert(Type::List(item.clone()));
     }
     slots.insert(ty.clone());
+}
+
+/// Adds the text that the bytes among `pointees` can be.
+fn add_text(pointees: &mut Vec<(bool, Type)>) {
+    let text = (false, Type::Str);
+    if pointees.iter().any(|(mutable, data)| can_be_text(*mutable, data)) && !pointees.contains(&text) {
+        pointees.push(text);
+    }
 }
 
 impl Type {
@@ -432,8 +447,12 @@ pub enum TextOp {
     ToUpper,
     ParseInt,
     ParseFloat,
+    /// The bytes of a text, without copying them.
+    Bytes,
     /// `char.from(n)`
     CharFrom,
+    /// `str.from_utf8(bytes)`
+    FromUtf8,
 }
 
 impl TextOp {
@@ -452,8 +471,18 @@ impl TextOp {
             "to_upper" => Self::ToUpper,
             "parse_int" => Self::ParseInt,
             "parse_float" => Self::ParseFloat,
+            "bytes" => Self::Bytes,
             _ => return None,
         })
+    }
+
+    /// The one function that is written after the name of the type itself, like `char.from`.
+    pub fn of_type(name: &str) -> Option<Self> {
+        match name {
+            "char" => Some(Self::CharFrom),
+            "str" => Some(Self::FromUtf8),
+            _ => None,
+        }
     }
 
     /// True if it changes the text, so it needs a `&mut str`.
@@ -466,6 +495,7 @@ impl TextOp {
     pub fn sig(self) -> FnSig {
         let opt = |ty| Type::Optional(Box::new(ty));
         let list = |ty| Type::List(Box::new(ty));
+        let bytes = Type::make_ref(false, list(Type::Int(IntType::U8)));
         let (name, params, return_type) = match self {
             Self::Push => ("str.push", vec![("c", Type::Char)], Type::Void),
             Self::PushStr => ("str.push_str", vec![("text", Type::StrView)], Type::Void),
@@ -479,9 +509,11 @@ impl TextOp {
             Self::ToUpper => ("str.to_upper", vec![], Type::Str),
             Self::ParseInt => ("str.parse_int", vec![], opt(Type::Int(IntType::I64))),
             Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
+            Self::Bytes => ("str.bytes", vec![], bytes),
             Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
+            Self::FromUtf8 => ("str.from_utf8", vec![("bytes", bytes)], opt(Type::Str)),
         };
-        let has_self = self != Self::CharFrom;
+        let has_self = !matches!(self, Self::CharFrom | Self::FromUtf8);
         let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
         FnSig::built_in(name, itself.into_iter().chain(params), return_type)
     }
@@ -493,6 +525,8 @@ pub enum ListOp {
     Insert,
     Remove,
     Append,
+    /// Adds a copy of each item of a `&[T]`.
+    Extend,
     Truncate,
     Clear,
     Reverse,
@@ -504,6 +538,7 @@ impl ListOp {
             "insert" => Self::Insert,
             "remove" => Self::Remove,
             "append" => Self::Append,
+            "extend" => Self::Extend,
             "truncate" => Self::Truncate,
             "clear" => Self::Clear,
             "reverse" => Self::Reverse,
@@ -516,6 +551,7 @@ impl ListOp {
             Self::Insert => "insert",
             Self::Remove => "remove",
             Self::Append => "append",
+            Self::Extend => "extend",
             Self::Truncate => "truncate",
             Self::Clear => "clear",
             Self::Reverse => "reverse",
@@ -525,10 +561,12 @@ impl ListOp {
     /// The names of the arguments, and for each one its type if it goes into the list. The others are
     /// positions, which can be any integer.
     pub fn params(self, item: &Type) -> Vec<(&'static str, Option<Type>)> {
+        let list = || Type::List(Box::new(item.clone()));
         match self {
             Self::Insert => vec![("index", None), ("item", Some(item.clone()))],
             Self::Remove => vec![("index", None)],
-            Self::Append => vec![("list", Some(Type::List(Box::new(item.clone()))))],
+            Self::Append => vec![("list", Some(list()))],
+            Self::Extend => vec![("items", Some(Type::make_ref(false, list())))],
             Self::Truncate => vec![("len", None)],
             Self::Clear | Self::Reverse => Vec::new(),
         }
@@ -591,6 +629,17 @@ impl FnSig {
             span: Span::default(),
             places: SigPlaces::default(),
         }
+    }
+
+    /// `fn extend(&mut self from items, items: &[T])` of a list. Without pointers in a `T`, there is nothing
+    /// that `self` could keep.
+    pub fn extend(list: Type, keeps_pointers: bool) -> Self {
+        let params = [("self", Type::make_ref(true, list.clone())), ("items", Type::make_ref(false, list))];
+        let mut sig = Self::built_in("list.extend", params, Type::Void);
+        if keeps_pointers {
+            sig.param_from[0].push(FromSource { param: 1, fields: Vec::new() });
+        }
+        sig
     }
 
     /// `fn next_key(&self, at: &mut usize) -> &K?` of a map.
@@ -1603,7 +1652,10 @@ impl TypeRegistry {
             Type::StrView => {
                 out.insert(Type::StrView);
             }
-            Type::Ref { inner, .. } => {
+            Type::Ref { mutable, inner } => {
+                if can_be_text(*mutable, inner) {
+                    out.insert(Type::StrView);
+                }
                 out.insert((**inner).clone());
                 self.borrow_targets_in(inner, out, visited);
             }
@@ -1686,7 +1738,10 @@ impl TypeRegistry {
             Type::StrView => {
                 out.insert(Type::Str);
             }
-            Type::Ref { inner, .. } => {
+            Type::Ref { mutable, inner } => {
+                if can_be_text(*mutable, inner) {
+                    out.insert(Type::Str);
+                }
                 out.insert((**inner).clone());
                 self.pointees(inner, out, visited);
             }
@@ -1886,20 +1941,17 @@ impl TypeRegistry {
         let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
         let anything = unsure(whole) || reached.iter().any(unsure);
         let is_part = |parts: &HashSet<Type>, t: &Type| anything || unsure(t) || parts.contains(t);
-        let pointee = |leaf: &Type| match leaf {
-            Type::StrView => Type::Str,
-            Type::Ref { inner, .. } => (**inner).clone(),
-            _ => Type::Unknown,
+        let stored_in = |place: &Type, from: &Type| {
+            self.aims(from).iter().any(|(_, data)| is_part(&reached, data) && self.leads_into(place, data))
         };
         leaves.iter().enumerate().any(|(i, to)| {
-            let place = pointee(to);
-            let changes = !matches!(to, Type::StrView | Type::Ref { mutable: false, .. });
-            changes
-                && is_part(&inside, &place)
-                && leaves.iter().enumerate().any(|(j, from)| {
-                    let data = pointee(from);
-                    i != j && is_part(&reached, &data) && self.leads_into(&place, &data)
-                })
+            let place = match to {
+                Type::StrView | Type::Ref { mutable: false, .. } => return false,
+                Type::Ref { inner, .. } => inner,
+                _ => &Type::Unknown,
+            };
+            let mut others = leaves.iter().enumerate().filter(|(j, _)| i != *j);
+            is_part(&inside, place) && others.any(|(_, from)| stored_in(place, from))
         })
     }
 
@@ -1907,7 +1959,7 @@ impl TypeRegistry {
     /// `whole`, next to its own `&mut` pointers. If the `holder` always has a `&mut` to all the data
     /// behind that pointer, there can't be a `&` to it as well.
     pub fn view_beside(&self, holder: &Type, whole: &Type, sources: &[Type]) -> bool {
-        let pointees = self.direct_pointees(holder).into_iter();
+        let pointees = self.aims(holder).into_iter();
         let views: Vec<Type> = pointees.filter(|(mutable, _)| !mutable).map(|(_, t)| t).collect();
         if views.is_empty() {
             return false;
@@ -1986,7 +2038,7 @@ impl TypeRegistry {
         let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
         let (mut waiting, mut seen, mut parts) = (vec![param.clone()], Vec::new(), Vec::new());
         while let Some(ty) = waiting.pop() {
-            for (mutable, to) in self.direct_pointees(&ty) {
+            for (mutable, to) in self.aims(&ty) {
                 if only_mut && !mutable || seen.contains(&to) {
                     continue;
                 }
@@ -2009,6 +2061,14 @@ impl TypeRegistry {
     pub fn direct_pointees(&self, ty: &Type) -> Vec<(bool, Type)> {
         let mut out = Vec::new();
         self.direct_pointees_rec(ty, &mut out, &mut HashSet::new());
+        out
+    }
+
+    /// What the pointers kept in a `holder` can point at, as in `direct_pointees`. For a `&[u8]` and a
+    /// `&u8`, that is also the text of a `str`.
+    pub fn aims(&self, holder: &Type) -> Vec<(bool, Type)> {
+        let mut out = self.direct_pointees(holder);
+        add_text(&mut out);
         out
     }
 
@@ -2125,6 +2185,7 @@ impl TypeRegistry {
         }
         let mut pointers = Vec::new();
         self.direct_pointees_rec(holder, &mut pointers, &mut held);
+        add_text(&mut pointers);
         Some((pointers.into_iter().map(|(_, t)| t).collect(), slots))
     }
 
@@ -2212,7 +2273,7 @@ impl TypeRegistry {
         let mut slots = HashSet::new();
         self.inline_slots(owner, &mut slots, &mut HashSet::new());
         let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
-        let mut pointees = self.direct_pointees(holder).into_iter();
+        let mut pointees = self.aims(holder).into_iter();
         pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))
     }
 
@@ -2228,7 +2289,7 @@ impl TypeRegistry {
         let mut slots = HashSet::new();
         self.owned_slots(owner, &mut slots, &mut HashSet::new());
         let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
-        let mut pointees = self.direct_pointees(holder).into_iter();
+        let mut pointees = self.aims(holder).into_iter();
         pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))
     }
 

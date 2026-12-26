@@ -11,6 +11,11 @@ use crate::types::{
 };
 
 pub type LocalId = usize;
+
+/// What `index_of` gives.
+fn found_at() -> Type {
+    Type::Optional(Box::new(Type::Int(IntType::Usize)))
+}
 pub type BlockId = usize;
 
 #[derive(Debug, Clone)]
@@ -409,8 +414,10 @@ pub enum IrInst {
         elem_ty: Type,
         is_ref: bool,
     },
+    /// `list.contains(val)`, or `list.index_of(val)` if `position` is true.
     ListContains {
         dst: LocalId,
+        position: bool,
         list: LocalId,
         val: LocalId,
         elem_ty: Type,
@@ -457,6 +464,7 @@ pub enum IrInst {
     },
     ArrayContains {
         dst: LocalId,
+        position: bool,
         arr_ptr: LocalId,
         val: LocalId,
         elem_ty: Type,
@@ -1382,8 +1390,9 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
-        IrInst::ListContains { dst, list, val, .. } => {
-            format!("%{dst} = list_contains(%{list}, %{val})")
+        IrInst::ListContains { dst, position, list, val, .. } => {
+            let name = if *position { "index_of" } else { "contains" };
+            format!("%{dst} = list_{name}(%{list}, %{val})")
         }
         IrInst::ListJoin { dst, list, sep, .. } => {
             format!("%{dst} = list_join(%{list}, %{sep})")
@@ -1428,12 +1437,10 @@ fn fmt_inst(inst: &IrInst) -> String {
             index,
             ..
         } => format!("%{dst} = array_get(%{arr_ptr}, %{index})"),
-        IrInst::ArrayContains {
-            dst,
-            arr_ptr,
-            val,
-            ..
-        } => format!("%{dst} = array_contains(%{arr_ptr}, %{val})"),
+        IrInst::ArrayContains { dst, position, arr_ptr, val, .. } => {
+            let name = if *position { "index_of" } else { "contains" };
+            format!("%{dst} = array_{name}(%{arr_ptr}, %{val})")
+        }
         IrInst::ArraySwap { arr, i, j, .. } => {
             format!("array_swap({}, %{i}, %{j})", fmt_place(arr))
         }
@@ -5295,11 +5302,13 @@ impl<'a> FnLowerer<'a> {
             return self.lower_user_call(&sig, None, args);
         }
 
-        // 3. `char.from(n)`
+        // 3. `char.from(n)` and `str.from_utf8(bytes)`
         if let ExprKind::Field { object, .. } = &callee.kind
-            && matches!(&object.kind, ExprKind::Ident(name) if name == "char" && self.lookup_var(name).is_none())
+            && let ExprKind::Ident(name) = &object.kind
+            && let Some(op) = TextOp::of_type(name)
+            && self.lookup_var(name).is_none()
         {
-            return self.lower_text_op(TextOp::CharFrom, None, args);
+            return self.lower_text_op(op, None, args);
         }
 
         // 4. Method call `receiver.method(args...)`
@@ -6408,11 +6417,13 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "contains" => {
+                "contains" | "index_of" => {
                     let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
-                    let dst = self.new_local("_has", Type::Bool);
+                    let position = method.name == "index_of";
+                    let dst = self.new_local("_has", if position { found_at() } else { Type::Bool });
                     self.emit(IrInst::ListContains {
                         dst,
+                        position,
                         list: recv,
                         val,
                         elem_ty: *elem_ty,
@@ -6487,7 +6498,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
-                "contains" => {
+                "contains" | "index_of" => {
                     let arr_ptr = if is_ref {
                         recv
                     } else {
@@ -6506,9 +6517,11 @@ impl<'a> FnLowerer<'a> {
                         p
                     };
                     let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
-                    let dst = self.new_local("_ahas", Type::Bool);
+                    let position = method.name == "index_of";
+                    let dst = self.new_local("_ahas", if position { found_at() } else { Type::Bool });
                     self.emit(IrInst::ArrayContains {
                         dst,
+                        position,
                         arr_ptr,
                         val,
                         elem_ty: *elem_ty,
@@ -7802,7 +7815,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             if let ExprKind::Field { object, field } = &callee.kind
                 && matches!(
                     field.name.as_str(),
-                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "join" | "byte"
+                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "index_of" | "join" | "byte" | "bytes"
                 )
                 && unwrap_derefs_ident(object) == Some(var_name)
             {

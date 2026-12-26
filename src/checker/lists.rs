@@ -8,11 +8,14 @@ impl<'a> FnChecker<'a> {
         &mut self,
         op: ListOp,
         item: Type,
-        (object, recv): (&Expr, ExprInfo),
+        (object, recv): (&'a Expr, ExprInfo),
         place: Option<PlaceInfo>,
         args: &'a [CallArg],
         span: Span,
     ) -> ExprInfo {
+        if op == ListOp::Extend {
+            return self.check_extend(item, (object, recv), args, span);
+        }
         let name = op.name();
         if !place.as_ref().is_some_and(|p| p.mutable && !p.through_immutable_ref) {
             let found = self.cannot_change(Change::Call(name), place.as_ref(), object.span);
@@ -22,7 +25,7 @@ impl<'a> FnChecker<'a> {
             let verb = match op {
                 ListOp::Insert => "insert into",
                 ListOp::Remove => "remove from",
-                ListOp::Append => "append to",
+                ListOp::Append | ListOp::Extend => "append to",
                 ListOp::Truncate => "truncate",
                 ListOp::Clear => "clear",
                 ListOp::Reverse => "reverse",
@@ -84,6 +87,26 @@ impl<'a> FnChecker<'a> {
             }
         }
         ExprInfo::void()
+    }
+
+    /// Checks `xs.extend(&items)`. It copies the items, so `xs` can keep the pointers in them, but none to
+    /// `items`. And it can't read its own list, which moves when it grows.
+    fn check_extend(
+        &mut self,
+        item: Type,
+        (object, recv): (&'a Expr, ExprInfo),
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        if !item.is_error() && !self.registry.can_explicit_copy(&item) {
+            let found = self.cannot_copy(&item, &item, span);
+            self.report(found.with_help("`.append(list)` moves the items out of another list instead"));
+            self.check_args(args);
+            return ExprInfo::void();
+        }
+        let keeps_pointers = self.registry.contains_borrow(&item);
+        let sig = FnSig::extend(Type::List(Box::new(item)), keeps_pointers);
+        self.check_user_fn_call(&sig, Some((object, recv)), args, span)
     }
 
     /// Checks `xs.slice(a, b)`, for a list or an array.

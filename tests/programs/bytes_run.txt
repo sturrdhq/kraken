@@ -1,0 +1,286 @@
+// Bytes of texts, `extend` and `index_of`, and what each program prints.
+
+=== bytes_of_a_text
+fn tail(text: &str) -> &[u8] { return text.bytes()[1..] }
+
+fn total(bytes: &[u8]) -> int {
+    let mut sum = 0
+    for b in bytes { sum += b as int }
+    return sum
+}
+
+fn main() {
+    let text = str("héllo")
+    let bytes = text.bytes()
+    print(bytes.len(), text.len(), bytes[1], bytes[..3], tail(&text)[0], total(bytes))
+    print("".bytes().len(), "".bytes(), "ab".bytes() == &[97u8, 98], "ab".bytes() == "ac".bytes())
+    print(
+        text[1..3].bytes(),
+        " x ".trim().bytes(),
+        f"a{text}".bytes().len(),
+        text.bytes().contains(108),
+    )
+}
+//> 6 6 195 [104, 195, 169] 195 795
+//> 0 [] true false
+//> [195, 169] [120] 7 true
+
+=== text_from_bytes
+fn show(bytes: &[u8]) { print(str.from_utf8(bytes)) }
+
+fn main() {
+    let word = "héllo".bytes()
+    show(word)
+    show(word[..1])
+    show(word[..2])
+    show(&[])
+    show(&[0xF0, 0x9F, 0x90, 0x99])
+    for wrong in &[
+        [0x80u8],
+        [0xC0, 0x80],
+        [0xED, 0xA0, 0x80],
+        [0xF4, 0x90, 0x80, 0x80],
+        [0xE2, 0x82],
+    ] { show(wrong) }
+    let mut owned = str.from_utf8(word) else { return }
+    owned.push('!')
+    print(owned, str.from_utf8(&[1, 200]) == none)
+}
+//> "héllo"
+//> "h"
+//> none
+//> ""
+//> "🐙"
+//> none
+//> none
+//> none
+//> none
+//> none
+//> héllo! true
+
+=== extend_a_list
+struct Tag {
+    name: str
+    at: int
+}
+
+struct Tree {
+    name: str
+    kids: [Tree]
+}
+
+fn both[T](a: &[T], b: &[T]) -> [T] {
+    let mut out: [T] = []
+    out.extend(a)
+    out.extend(b)
+    return out
+}
+
+fn words(text: &str) -> [&str] {
+    let mut out = ["first"]
+    let all = text.split(" ")
+    out.extend(all[1..])
+    out.extend(&text.split("-"))
+    return out
+}
+
+fn main() {
+    let fixed: [int; 3] = [7, 8, 9]
+    let mut nums = [1]
+    nums.extend(&fixed)
+    nums.extend(fixed[1..])
+    nums.extend(&[])
+    nums.extend(&nums.copy())
+    print(nums)
+    let mut line: [u8] = []
+    line.extend("GET ".bytes())
+    line.extend("/".bytes())
+    print(str.from_utf8(&line))
+    let more = [str("b"), str("a longer text")]
+    let mut names = [str("a")]
+    names.extend(&more)
+    names[1].push('!')
+    print(names, more)
+    let mut tags = [Tag(name: str("x"), at: 1)]
+    let others = [Tag(name: str("y"), at: 2)]
+    let r = &mut tags
+    r.extend(&others)
+    print(tags)
+    let leaf = Tree(name: str("leaf"), kids: [Tree(name: str("deep"), kids: [])])
+    let mut tree = Tree(name: str("root"), kids: [])
+    tree.kids.extend(&[leaf.copy(), leaf])
+    print(tree)
+    print(both(&["a", "b"], &["c"]), both(&names, names[..1]), both(&[1.5], &[]), words("x y-z"))
+}
+//> [1, 7, 8, 9, 8, 9, 1, 7, 8, 9, 8, 9]
+//> "GET /"
+//> ["a", "b!", "a longer text"] ["b", "a longer text"]
+//> [Tag(name: "x", at: 1), Tag(name: "y", at: 2)]
+//> Tree(name: "root", kids: [Tree(name: "leaf", kids: [Tree(name: "deep", kids: [])]), Tree(name: "leaf", kids: [Tree(name: "deep", kids: [])])])
+//> ["a", "b", "c"] ["a", "b!", "a longer text", "a"] [1.5] ["first", "y-z", "x y", "z"]
+
+=== index_of
+struct Id {
+    text: str
+    hits: int
+
+    fn equals(&self, other: &Id) -> bool { return self.text == other.text }
+}
+
+enum Shape {
+    Dot
+    Line(len: int)
+}
+
+fn find[T](xs: &[T], x: &T) -> usize? { return xs.index_of(x) }
+
+fn main() {
+    let nums = [5, 6, 7, 6]
+    print(nums.index_of(6), nums.index_of(9), nums[2..].index_of(6), find(&nums, &7))
+    let small: [i8; 3] = [1, -5, -5]
+    let nothing: [int; 0] = []
+    let mut empty: [u8] = []
+    print(small.index_of(-5), nothing.index_of(1), empty.index_of(1), empty.contains(0))
+    empty.push(0)
+    print(empty.index_of(0), "a/b".bytes().index_of(47), "a/b".bytes().index_of(200))
+    let names = [str("a"), str("b")]
+    print(
+        names.index_of("b"),
+        names.index_of(&names[0]),
+        names.index_of("c"),
+        ["x", "y"].index_of("y"),
+    )
+    let ids = [Id(text: str("a"), hits: 1), Id(text: str("b"), hits: 2)]
+    print(
+        ids.index_of(Id(text: str("b"), hits: 9)),
+        [Shape.Dot, Shape.Line(3)].index_of(Shape.Line(3)),
+    )
+    print([[1], [2, 3]].index_of([2, 3]), (nums.index_of(7) else 0) + 1)
+}
+//> 1 none 1 2
+//> 1 none none false
+//> 0 1 none
+//> 1 0 none 1
+//> 1 1
+//> 1 3
+
+=== a_pointer_to_a_pointer
+struct P {
+    x: int
+}
+
+fn show(p: &mut P) {
+    let q = &p
+    print(q.x)
+    p.x += 1
+}
+
+fn main() {
+    let mut p = P(x: 1)
+    show(&mut p)
+    print(p.x)
+}
+//> 1
+//> 2
+
+=== bytes_one_byte
+struct View {
+    data: &[u8]
+}
+
+struct Holder {
+    text: str
+    hits: int
+
+    fn raw(&self) -> &[u8] { return self.text.bytes() }
+
+    fn first(&self) -> &u8 { return &self.text.bytes()[0] }
+
+    fn both(&self) -> View { return View(data: self.text.bytes()) }
+}
+
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn main() {
+    let mut h = Holder(text: str("ab"), hits: 0)
+    let b = *h.first()
+    h.text.push('c')
+    print(b)
+}
+//> 97
+
+=== bytes_stored
+struct View {
+    data: &[u8]
+}
+
+fn set(v: &mut View from t, t: &str) { v.data = t.bytes() }
+
+fn main() {
+    let nothing: [u8] = []
+    let mut v = View(data: &nothing)
+    let mut t = str("ab")
+    set(&mut v, &t)
+    print(v.data)
+    t.push('c')
+}
+//> [97, 98]
+
+=== bytes_walker_text
+struct Walker {
+    text: &str
+    at: int
+
+    fn rest(&self) -> &[u8] { return self.text.bytes()[self.at..] }
+
+    fn next(&mut self) -> u8? {
+        let b = self.text.byte(self.at)
+        self.at += 1
+        return b
+    }
+}
+
+fn main() {
+    let t = str("abc")
+    let mut w = Walker(text: &t, at: 0)
+    let b = w.rest()
+    let n = w.next()
+    print(b, n)
+}
+//> [97, 98, 99] 97
+
+=== bytes_function_value
+fn use_it(f: fn(&str) -> &[u8], t: &str) -> &[u8] from t { return f(t) }
+
+fn tail(t: &str) -> &[u8] { return t.bytes()[1..] }
+
+fn main() {
+    let mut t = str("ab")
+    print(use_it(tail, &t))
+    t.push('c')
+}
+//> [98]
+
+=== bytes_generic_keeper
+struct Keeper[T] {
+    kept: [&T]
+}
+
+fn main() {
+    let mut t = str("ab")
+    let mut k = Keeper[u8](kept: [])
+    k.kept.push(&t.bytes()[0])
+    print(*k.kept[0])
+    t.push('c')
+}
+//> 97
+
+=== bytes_extend_views
+fn main() {
+    let mut t = str("ab")
+    let mut all: [&[u8]] = []
+    all.extend(&[t.bytes()])
+    print(all)
+    t.push('c')
+}
+//> [[97, 98]]

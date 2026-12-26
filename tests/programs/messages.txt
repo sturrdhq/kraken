@@ -1049,3 +1049,62 @@ fn main() {
 //>   |             - first arm here
 //> 5 |         2 | 3 { print("b") }
 //>   |         ^
+
+=== a list with itself
+fn main() {
+    let mut xs = [1, 2]
+    xs.extend(&xs)
+}
+//> error: cannot borrow `xs` while `.extend()` mutably borrows it
+//>  --> main.kr:3:15
+//>   |
+//> 3 |     xs.extend(&xs)
+//>   |     --        ^^^
+//>   |     |
+//>   |     mutably borrowed by `.extend()`
+
+=== extend with items that close
+struct Door {
+    id: int
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+fn main() {
+    let mut doors = [Door(id: 1)]
+    let more = [Door(id: 2)]
+    doors.extend(&more)
+}
+//> error: cannot copy `Door`
+//>   --> main.kr:10:5
+//>    |
+//> 10 |     doors.extend(&more)
+//>    |     ^^^^^^^^^^^^^^^^^^^
+//>    = note: `Door` has `auto fn close(self)`, so copying it would close it twice
+//>    = help: `.append(list)` moves the items out of another list instead
+
+=== bytes of a text that changes
+fn main() {
+    let mut text = str("ab")
+    let bytes = text.bytes()
+    text.push('c')
+    print(bytes)
+}
+//> error: cannot mutably borrow `text` while it is borrowed
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     let bytes = text.bytes()
+//>   |                 ------------ borrow starts here
+//> 4 |     text.push('c')
+//>   |     ^^^^ mutably borrowed here
+//> 5 |     print(bytes)
+//>   |           ----- borrow is still used here
+//>   = help: finish using `bytes` before mutably borrowing `text`
+
+=== a wrong function of str
+fn main() { print(str.from_bytes(&[97u8])) }
+//> error: `str` only has the function `str.from_utf8(bytes)`
+//>  --> main.kr:1:23
+//>   |
+//> 1 | fn main() { print(str.from_bytes(&[97u8])) }
+//>   |                       ^^^^^^^^^^
