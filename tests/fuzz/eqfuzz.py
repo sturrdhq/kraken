@@ -4,6 +4,7 @@ parts of lists and of fixed arrays, and for copies, which must also stay the sam
 with memory checks. Usage: eqfuzz.py <kraken> <out> <seed> <count>, with 12 pairs of values for each of `count`."""
 import random,subprocess,sys,os,concurrent.futures as cf
 from ask import ask,run, QUIET
+from jobs import JOBS
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h'); NAN=float('nan')
 # Values that differ in a single byte, or that are equal with different bytes.
 PLAIN={'u8':[0,1,255],'i8':[0,-1,-128],'i16':[0,256,-1],'u32':[0,1<<24,1],'u64':[0,1<<56,(1<<64)-1],'i128':[0,1<<64,-(1<<127),1],'u128':[0,1<<120,(1<<128)-1],
@@ -161,7 +162,7 @@ def batch(seed):
     for e in('','.c','.kr'): os.remove(p+e)
     return seed,len(cases),sum(eq(info,*c) for c in cases),''
 n=e=0; bads=[]
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,k,q,b in ex.map(batch,range(SEED,SEED+N)):
         n+=k; e+=q
         if b: bads.append((sd,b))

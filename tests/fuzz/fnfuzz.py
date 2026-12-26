@@ -1,6 +1,7 @@
 """Random programs written twice: with plain calls, and with the same calls through function values.
 The compiler must find the same mistakes in both. usage: fnfuzz.py <kraken> <out> <seed> <count> [-r run the accepted ones]"""
 import os, sys
+from jobs import JOBS
 HERE = os.path.dirname(os.path.abspath(__file__))
 src = open(os.path.join(HERE, '..', '..', 'proofs', 'compare', 'compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
@@ -57,7 +58,7 @@ def make(sd):
 if __name__ == '__main__':
     KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); RUN = '-r' in sys.argv
     os.makedirs(OUT, exist_ok=True)
-    with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(make, range(SEED, SEED + COUNT)))
     print(dict(Counter(r[1].split('\n')[0][:12] for r in rs)), '|', sum(r[2] for r in rs), 'pairs compared,', sum(r[3] for r in rs), 'calls by value in the final programs')
     for r in rs:
         if r[1] not in ('ok', 'ran', 'panic', 'endless loop', 'not finished'): print(r[0], r[1])

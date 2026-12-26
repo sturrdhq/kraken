@@ -1,7 +1,7 @@
 All 509 programs of tests/ui/borrowck in rust-lang/rust, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, sorted by
 reading them. A program with several functions counts as possible if a function that shows its subject can be written.
 
-== 52: written in Kraken, in borrowck.txt
+== 208: written in Kraken, in borrowck.txt
 access-mode-in-closures
 already-borrowed-as-mutable-if-let-133941
 array-disjoint-borrows-issue-135671
@@ -54,10 +54,8 @@ borrowck-imm-ref-to-mut-rec-field-issue-3162-c
 borrowck-issue-14498
 borrowck-issue-2657-1
 borrowck-issue-2657-2
-
-== 155: can be written in Kraken, not done yet
 borrowck-issue-48962
-borrowck-lend-args (Rust accepts it)
+borrowck-lend-args
 borrowck-lend-flow-if
 borrowck-lend-flow-loop
 borrowck-lend-flow-match
@@ -68,7 +66,7 @@ borrowck-loan-of-static-data-issue-27616
 borrowck-loan-rcvr
 borrowck-local-borrow-outlives-fn
 borrowck-local-borrow-with-panic-outlives-fn
-borrowck-local-borrow (Rust accepts it)
+borrowck-local-borrow
 borrowck-match-already-borrowed
 borrowck-match-binding-is-assignment
 borrowck-move-error-with-note
@@ -80,34 +78,35 @@ borrowck-move-out-of-overloaded-deref
 borrowck-move-out-of-struct-with-dtor
 borrowck-move-out-of-tuple-struct-with-dtor
 borrowck-move-subcomponent
-borrowck-multiple-borrows-interior-boxes (Rust accepts it)
+borrowck-multiple-borrows-interior-boxes
 borrowck-mut-addr-of-imm-var
 borrowck-mut-borrow-linear-errors
 borrowck-mut-borrow-of-mut-base-ptr
 borrowck-mut-slice-of-imm-vec
-borrowck-mut-uniq (Rust accepts it)
-borrowck-mut-vec-as-imm-slice (Rust accepts it)
+borrowck-mut-uniq
+borrowck-mut-vec-as-imm-slice
 borrowck-no-cycle-in-exchange-heap
 borrowck-partial-reinit-1
 borrowck-partial-reinit-2
 borrowck-partial-reinit-3
-borrowck-pat-enum (Rust accepts it)
+borrowck-pat-enum
 borrowck-pat-reassign-binding
-borrowck-pat-reassign-no-binding (Rust accepts it)
+borrowck-pat-reassign-no-binding
 borrowck-reborrow-from-mut
+borrowck-reborrow-from-shorter-lived-andmut
 borrowck-ref-mut-of-imm
 borrowck-reinit
 borrowck-report-with-custom-diagnostic
 borrowck-return-variable-on-stack-via-clone
-borrowck-rvalues-mutable (Rust accepts it)
-borrowck-scope-of-deref-issue-4666 (Rust accepts it)
+borrowck-rvalues-mutable
+borrowck-scope-of-deref-issue-4666
 borrowck-swap-mut-base-ptr
 borrowck-unary-move
 borrowck-uninit-field-access
 borrowck-uniq-via-lend
-borrowck-uniq-via-ref (Rust accepts it)
-borrowck-unused-mut-locals (Rust accepts it)
-borrowck-use-mut-borrow-rpass (Rust accepts it)
+borrowck-uniq-via-ref
+borrowck-unused-mut-locals
+borrowck-use-mut-borrow-rpass
 borrowck-use-mut-borrow
 borrowck-vec-pattern-element-loan
 borrowck-vec-pattern-loan-from-mut
@@ -117,31 +116,31 @@ borrowck-vec-pattern-tail-element-loan
 borrowck_for_loop_pattern_assignment
 borrowed-mut-pointer-assign-overflow-off
 borrowed-mut-pointer-assign-overflow-on
-borrowed-pointer-in-struct-5884 (Rust accepts it)
+borrowed-pointer-in-struct-5884
 buffer-reuse-pattern-issue-147694
-call-and-ref-option-mutate (Rust accepts it)
+call-and-ref-option-mutate
 cannot-assign-borrowed-ref-in-slice
 cannot-borrow-index-of-hashmap-in-for
 clone-on-ref
 clone-span-on-try-operator
 copy-suggestion-region-vid
 drop-in-loop
-enum-variants-share-field-name (Rust accepts it)
+enum-variants-share-field-name
 format-args-temporary-scopes
 immut-function-arguments
 immutable-arg
 immutable-borrow-prevents-mut-method
-incorrect-loan-error-on-local-update-5550 (Rust accepts it)
-index-self-with-arithmetic-on-self-item (Rust accepts it)
-issue-10876 (Rust accepts it)
+incorrect-loan-error-on-local-update-5550
+index-self-with-arithmetic-on-self-item
+issue-10876
 issue-11493
-issue-17263 (Rust accepts it)
+issue-17263
 issue-25793
-issue-29166 (Rust accepts it)
+issue-29166
 issue-33819
 issue-41962
 issue-45199
-issue-46095 (Rust accepts it)
+issue-46095
 issue-46471
 issue-47646
 issue-51117
@@ -149,10 +148,10 @@ issue-52713-bug
 issue-54499-field-mutation-of-moved-out-with-mut
 issue-54499-field-mutation-of-moved-out
 issue-54597-reject-move-out-of-borrow-via-pat
-issue-62007-assign-box (Rust accepts it)
-issue-62007-assign-field (Rust accepts it)
+issue-62007-assign-box
+issue-62007-assign-field
 issue-69789-iterator-mut-suggestion
-issue-70919-drop-in-loop (Rust accepts it)
+issue-70919-drop-in-loop
 issue-82032
 issue-82462
 issue-83309-ice-immut-in-for-loop
@@ -175,19 +174,19 @@ mut-borrow-outside-loop
 mutability-errors
 mutate-vec-while-iterating
 promote-ref-mut-in-let-issue-46557
-push-on-nested-vec (Rust accepts it)
-reborrow-in-loop-match-recursive-enum (Rust accepts it)
-reborrow-in-match-ref-mut-option (Rust accepts it)
-ref-mut-rebind-does-not-affect-outer (Rust accepts it)
+push-on-nested-vec
+reborrow-in-loop-match-recursive-enum
+reborrow-in-match-ref-mut-option
+ref-mut-rebind-does-not-affect-outer
 return-local-binding-from-desugaring
 return-ref-to-temporary
 rvalue-borrow-scope-error
-rvalue-lifetime-match-equivalence-7660 (Rust accepts it)
-self-field-consume-with-drop-type (Rust accepts it)
+rvalue-lifetime-match-equivalence-7660
+self-field-consume-with-drop-type
 slice-index-bounds-check-invalidation
-string-borrowing-pattern-matching-11869 (Rust accepts it)
-string-literal-match-patterns-11869 (Rust accepts it)
-struct-field-move-with-drop-borrow (Rust accepts it)
+string-borrowing-pattern-matching-11869
+string-literal-match-patterns-11869
+struct-field-move-with-drop-borrow
 suggest-local-var-double-mut
 suggest-local-var-imm-and-mut
 suggest-mut-iterator
@@ -195,16 +194,16 @@ suggest-ref-mut-issue-118596
 suggest-storing-local-var-for-vector
 suggestions/overloaded-index-not-mut-but-should-be-mut
 tainted-promoteds
-tuple-field-move-with-drop-borrow (Rust accepts it)
+tuple-field-move-with-drop-borrow
 two-phase-across-loop
 two-phase-activation-sharing-interference
 two-phase-allow-access-during-reservation
-two-phase-baseline (Rust accepts it)
+two-phase-baseline
 two-phase-cannot-nest-mut-self-calls
-two-phase-control-flow-split-before-activation (Rust accepts it)
-two-phase-method-receivers (Rust accepts it)
+two-phase-control-flow-split-before-activation
+two-phase-method-receivers
 two-phase-multi-mut
-two-phase-multiple-activations (Rust accepts it)
+two-phase-multiple-activations
 two-phase-nonrecv-autoref
 two-phase-reservation-sharing-interference-2
 two-phase-reservation-sharing-interference
@@ -212,74 +211,57 @@ two-phase-sneaky
 two-phase-surprise-no-conflict
 writing-to-immutable-vec
 
-== 90: traits (bounds, impl Trait, dyn, own operators)
-alias-liveness/alias-static-interface-lifetime-151861
-alias-liveness/closure-static-interface-lifetime-160979
+== 69: written in Kraken, in changed.txt, with something else in the place of what Kraken doesn't have
 alias-liveness/drop-liveness-invariance-issue-160670
-alias-liveness/escaping-bounds-2
-alias-liveness/escaping-bounds
-alias-liveness/gat-hide-lifetime-for-swap
-alias-liveness/gat-hide-lifetime-in-type-arg-for-swap
-alias-liveness/gat-outlives-env
-alias-liveness/gat-outlives-implied
-alias-liveness/gat-outlives
-alias-liveness/gat-static-unnormalized
-alias-liveness/gat-static
-alias-liveness/higher-ranked-outlives-for-capture
-alias-liveness/higher-ranked-use-bound
-alias-liveness/higher-ranked
 alias-liveness/marker-trait-blanket-151861
-alias-liveness/name-region
-alias-liveness/nested-rpit
-alias-liveness/opaque-capture
-alias-liveness/opaque-type-param
-alias-liveness/projection-hide-one-bound-153215
-alias-liveness/projection-hide-unrelated-bounds-163886
-alias-liveness/rpit-hidden-erased-unsoundness
-alias-liveness/rpit-hide-lifetime-for-swap
-alias-liveness/rpit-hide-lifetime-in-type-arg-for-swap
 alias-liveness/rpit-shorten-through-impl-161038
-alias-liveness/rpit-static-raw-ptr-160979
-alias-liveness/rpit-static-use-bound
-alias-liveness/rpit-static
-alias-liveness/rpitit-hide-lifetime-for-swap
-alias-liveness/rpitit-static
-alias-liveness/rtn-static
-alias-liveness/tait-hidden-erased-unsoundness-2
-alias-liveness/tait-hidden-erased-unsoundness
-alias-liveness/unrelated-bounds-liveness
-anonymous-region-in-apit
+assign_mutable_fields
+borrowck-and-init
 borrowck-borrow-mut-object-twice
+borrowck-break-uninit
+borrowck-break-uninit-2
 borrowck-consume-upcast-box
+borrowck-drop-from-guard
+borrowck-for-loop-uninitialized-binding
+borrowck-if-else-uninitialized
+borrowck-if-elseif-else-uninitialezed
+borrowck-if-no-else
+borrowck-if-with-else
+borrowck-init-in-fru
+borrowck-init-op-equal
+borrowck-init-plus-equal
 borrowck-loan-in-overloaded-op
 borrowck-loan-rcvr-overloaded-op
+borrowck-match-multiple-uninitialized
+borrowck-match-uninitialized
 borrowck-object-lifetime
+borrowck-or-init
 borrowck-overloaded-call
 borrowck-overloaded-index-and-overloaded-deref
 borrowck-overloaded-index-autoderef
 borrowck-overloaded-index-move-from-vec
 borrowck-overloaded-index-move-index
 borrowck-overloaded-index-ref-index
-borrowck-trait-lifetime
+borrowck-partial-reinit-4
+borrowck-return
+borrowck-storage-dead
+borrowck-struct-update-with-dtor
+borrowck-uninit
+borrowck-uninit-after-item
+borrowck-use-in-index-lvalue
+borrowck-while
+borrowck-while-break
+borrowck-while-cond
+branch-condition-flow-issue-156494
 cannot-borrow-index-output-mutably
-copy-overflow
 deref-and-mut-borrow-conflict
-deref-field-pattern-ref-suggestion-issue-146995
-deref-index-pattern-ref-suggestion
 derive-clone-implicit-bound
-fn-item-check-trait-ref
-fn-item-check-type-params
-implied-bound-from-impl-header
-implied-bound-from-normalized-arg
-index-mut-help-with-impl
-index-mut-help
-index-mut-help2
-issue-102209
-issue-103095
+disallow-possibly-uninitialized
 issue-115259-suggest-iter-mut
-issue-119915-bad-clone-suggestion
-issue-51301
-issue-71546
+issue-24267-flow-exit
+issue-31287-drop-in-guard
+issue-54499-field-mutation-marks-mut-as-used
+issue-54499-field-mutation-of-never-init
 issue-81365-1
 issue-81365-10
 issue-81365-11
@@ -291,18 +273,14 @@ issue-81365-6
 issue-81365-7
 issue-81365-8
 issue-81365-9
-issue-93078
+lazy-init
 mut-borrow-in-loop-2
-opaque-types-patterns-subtyping-ice-104779
-overwrite-anon-late-param-regions
+or-patterns
+ownership-struct-update-moved-error
 reborrow-sugg-move-then-borrow
-regions-bound-missing-bound-in-impl
-static-trait-bound-lost
-struct-with-reference-to-trait-5708
 suggestions/overloaded-index-without-indexmut
-trait-impl-argument-difference-ice
-trait-method-lifetime-substitution-5518
-two-phase-bin-ops
+uninitalized-in-match-arm-issue-126133
+use-moved-value-in-match-guard-drop
 
 == 70: closures that use variables from outside
 borrow-immutable-upvar-mutation-impl-trait
@@ -376,49 +354,68 @@ unconstrained-closure-lifetime-generic
 unconstrained-closure-lifetime-trait-object
 var-matching-lifetime-but-unused-not-mentioned
 
-== 38: a variable without a first value
-assign_mutable_fields
-borrowck-and-init
-borrowck-break-uninit-2
-borrowck-break-uninit
-borrowck-for-loop-uninitialized-binding
-borrowck-if-else-uninitialized
-borrowck-if-elseif-else-uninitialezed
-borrowck-if-no-else
-borrowck-if-with-else
-borrowck-init-in-fru
-borrowck-init-op-equal
-borrowck-init-plus-equal
-borrowck-match-multiple-uninitialized
-borrowck-match-uninitialized
-borrowck-or-init
-borrowck-partial-reinit-4
-borrowck-return
-borrowck-storage-dead
-borrowck-uninit-after-item
-borrowck-uninit-in-assignop
-borrowck-uninit-ref-chain
-borrowck-uninit
-borrowck-use-in-index-lvalue
-borrowck-while-break
-borrowck-while-cond
-borrowck-while
-branch-condition-flow-issue-156494
-disallow-possibly-uninitialized
-issue-24267-flow-exit
-issue-54499-field-mutation-marks-mut-as-used
-issue-54499-field-mutation-of-never-init
-issue-62107-match-arm-scopes
-lazy-init
-reassignment_immutable_fields
-reassignment_immutable_fields_overlapping
-reassignment_immutable_fields_twice
-suggest-assign-rvalue
-uninitalized-in-match-arm-issue-126133
+== 58: traits (bounds, impl Trait, dyn, own operators)
+alias-liveness/alias-static-interface-lifetime-151861
+alias-liveness/closure-static-interface-lifetime-160979
+alias-liveness/escaping-bounds-2
+alias-liveness/escaping-bounds
+alias-liveness/gat-hide-lifetime-for-swap
+alias-liveness/gat-hide-lifetime-in-type-arg-for-swap
+alias-liveness/gat-outlives-env
+alias-liveness/gat-outlives-implied
+alias-liveness/gat-outlives
+alias-liveness/gat-static-unnormalized
+alias-liveness/gat-static
+alias-liveness/higher-ranked-outlives-for-capture
+alias-liveness/higher-ranked-use-bound
+alias-liveness/higher-ranked
+alias-liveness/name-region
+alias-liveness/nested-rpit
+alias-liveness/opaque-capture
+alias-liveness/opaque-type-param
+alias-liveness/projection-hide-one-bound-153215
+alias-liveness/projection-hide-unrelated-bounds-163886
+alias-liveness/rpit-hidden-erased-unsoundness
+alias-liveness/rpit-hide-lifetime-for-swap
+alias-liveness/rpit-hide-lifetime-in-type-arg-for-swap
+alias-liveness/rpit-static-raw-ptr-160979
+alias-liveness/rpit-static-use-bound
+alias-liveness/rpit-static
+alias-liveness/rpitit-hide-lifetime-for-swap
+alias-liveness/rpitit-static
+alias-liveness/rtn-static
+alias-liveness/tait-hidden-erased-unsoundness-2
+alias-liveness/tait-hidden-erased-unsoundness
+alias-liveness/unrelated-bounds-liveness
+anonymous-region-in-apit
+borrowck-trait-lifetime
+copy-overflow
+deref-field-pattern-ref-suggestion-issue-146995
+deref-index-pattern-ref-suggestion
+fn-item-check-trait-ref
+fn-item-check-type-params
+implied-bound-from-impl-header
+implied-bound-from-normalized-arg
+index-mut-help-with-impl
+index-mut-help
+index-mut-help2
+issue-102209
+issue-103095
+issue-119915-bad-clone-suggestion
+issue-51301
+issue-71546
+issue-93078
+opaque-types-patterns-subtyping-ice-104779
+overwrite-anon-late-param-regions
+regions-bound-missing-bound-in-impl
+static-trait-bound-lost
+struct-with-reference-to-trait-5708
+trait-impl-argument-difference-ice
+trait-method-lifetime-substitution-5518
+two-phase-bin-ops
 
-== 24: patterns: slices, `@`, `|` with bindings, guards
+== 20: patterns: slices, `@`, `|` with bindings, guards
 bindings-after-at-or-patterns-slice-patterns-deref-patterns
-borrowck-drop-from-guard
 borrowck-move-out-from-array-match
 borrowck-move-out-from-array-no-overlap-match
 borrowck-move-out-from-array-no-overlap
@@ -435,12 +432,9 @@ borrowck-slice-pattern-element-loan-rpass
 borrowck-slice-pattern-element-loan-slice-no-overlap
 borrowck-slice-pattern-element-loan-slice
 dont-kill-shallow-borrows-on-child-writes
-issue-31287-drop-in-guard
 issue-51348-multi-ref-mut-in-guard
 issue-52967-edition-2018-needs-two-phase-borrows
 issue-55552-ascribe-wildcard-to-structured-pattern
-or-patterns
-use-moved-value-in-match-guard-drop
 
 == 19: raw pointers, unsafe, union
 borrow-raw-address-of-borrowed
@@ -504,6 +498,15 @@ issue-103624
 issue-104639-lifetime-order
 issue-93093
 
+== 7: a variable without a first value
+borrowck-uninit-in-assignop
+borrowck-uninit-ref-chain
+issue-62107-match-arm-scopes
+reassignment_immutable_fields
+reassignment_immutable_fields_overlapping
+reassignment_immutable_fields_twice
+suggest-assign-rvalue
+
 == 7: macros, no_core
 borrowck-describe-field-generic-param-owned-box
 borrowck-macro-interaction-issue-6304
@@ -513,8 +516,7 @@ move-error-snippets
 multiple-mutable-borrows-error-65131
 span-semicolon-issue-139049
 
-== 6: lifetimes that `from` can't say
-borrowck-reborrow-from-shorter-lived-andmut
+== 5: lifetimes that `from` can't say
 fn-ptr-lifetime-mismatch-with-impl-trait-arg
 ice-on-non-ref-sig-ty
 mut-borrow-in-loop
@@ -534,10 +536,8 @@ issue-23338-params-outlive-temps-of-body
 issue-36082
 refcell-borrow-comparison-12033
 
-== 3: struct update `..x`
-borrowck-struct-update-with-dtor
+== 1: struct update `..x`
 fsu-moves-and-copies
-ownership-struct-update-moved-error
 
 == 1: `super let`
 super-let-lifetime-and-drop

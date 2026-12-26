@@ -17,6 +17,7 @@ import KrakenProofs.Soundness
 import KrakenProofs.Auto
 import KrakenProofs.Closing
 import KrakenProofs.Order
+import KrakenProofs.Unnamed
 import KrakenProofs.MovedOut
 import KrakenProofs.MovedFields
 import KrakenProofs.FnValues

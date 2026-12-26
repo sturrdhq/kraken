@@ -4,6 +4,7 @@ that, it must run clean under AddressSanitizer. usage: flowfuzz.py <kraken> <out
 import sys,os,re,random,subprocess,concurrent.futures as cf
 from collections import Counter
 from ask import QUIET,ends,lost
+from jobs import JOBS
 K,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,N=int(sys.argv[3]),int(sys.argv[4]); os.makedirs(OUT,exist_ok=True)
 TR=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 def txt(s): return f'str("{s}-long-enough-to-live-on-the-heap")'
@@ -206,7 +207,7 @@ def safe(sd):
     try: return one(sd)
     except Exception as e: return sd,f'TOOL {type(e).__name__} {e}'
 if __name__=='__main__':
-    with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(safe,range(SEED,SEED+N)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs=list(ex.map(safe,range(SEED,SEED+N)))
     c=Counter(x for _,x in rs); print(sum(v for k,v in c.items() if k=='ran clean'),'ran clean,',c['refused'],'refused,',len(rs),'in all')
     seen=Counter()
     for sd,x in rs:
