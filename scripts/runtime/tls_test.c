@@ -2244,7 +2244,9 @@ typedef struct Taker {
     int fd;
     size_t step;   /* how much it reads before each pause */
     int pause_ms;
+    int room;      /* of the one who writes, or 0 */
     size_t all;
+    int64_t took_ms; /* how long the write took */
 } Taker;
 
 static void* takes(void* arg) {
@@ -2263,9 +2265,16 @@ static int write_to(Taker* taker, KrStrView first, KrStrView rest, size_t part, 
     KrTls* t = hand_start(&h, TLS1_3_VERSION);
     CHECK(fcntl(h.fd, F_SETFL, 0) == 0, "it waits");
     taker->fd = h.fd;
+    if (taker->room > 0) {
+        int small = 32768;
+        CHECK(setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &taker->room, sizeof(taker->room)) == 0, "room");
+        CHECK(setsockopt(h.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0, "room");
+    }
     pthread_t thread;
     CHECK(pthread_create(&thread, NULL, takes, taker) == 0, "thread");
+    int64_t from = kr_time_timer_ns();
     int err = kr_tls_write_parts(t, first, rest, part, timeout_ms);
+    taker->took_ms = ms_since(from);
     if (err != 0) IS(kr_tls_write_parts(t, lit("x"), lit("y"), 1, 20000), err, "nothing can follow");
     kr_tls_close(&t);
     CHECK(pthread_join(thread, NULL) == 0, "join");
@@ -2281,10 +2290,9 @@ static void slowly(KrStrView first, KrStrView rest, Taker how, size_t part, int6
         Taker taker = how;
         taker.pause_ms *= times;
         int64_t timeout_ms = limit_ms * times;
-        int64_t from = kr_time_timer_ns();
         err = write_to(&taker, first, rest, part, timeout_ms);
         CHECK(err == 0 || err == ETIMEDOUT, "write");
-        CHECK(ms_since(from) > timeout_ms, "longer than the limit");
+        CHECK(taker.took_ms >= timeout_ms, "longer than the limit");
         CHECK(err != 0 || taker.all > first.len + rest.len, "everything has arrived");
     }
     IS(err, 0, "slow, but fast enough");
@@ -2327,18 +2335,19 @@ static void parts(void) {
     /* All of it needs longer than the limit, but each part arrives in time. */
     KrStrView first = {much, 100};
     KrStrView rest = {much + 100, MOST - 100};
-    slowly(first, rest, (Taker){.step = 65536, .pause_ms = 25}, 65536, 500);
-    /* Now even the bytes that go out together need longer, and so does the first report of room on
-     * Linux. */
-    rest.len = 1000000;
-    slowly(first, rest, (Taker){.step = 16384, .pause_ms = 40}, 16384, 250);
+    slowly(first, rest, (Taker){.step = 65536, .pause_ms = 25, .room = 32768}, 65536, 500);
+#if defined(__linux__)
+    /* Linux only reports room when a third is free, which takes longer than the limit. So each time the
+     * last try finds the room, and often it sends all that is left of the bytes that go out together. */
+    rest.len = 1500000;
+    slowly(first, rest, (Taker){.step = 16384, .pause_ms = 40, .room = 400000}, 16384, 250);
     rest.len = MOST - 100;
+#endif
 
     /* Now it takes less than a part within the limit, but it never stops. */
     Taker taker = {.step = 1000, .pause_ms = 1};
-    int64_t from = kr_time_timer_ns();
     IS(write_to(&taker, first, rest, 1000000, 200), ETIMEDOUT, "too slow");
-    CHECK(ms_since(from) >= 200 && taker.all > 0 && taker.all < MOST, "after the limit");
+    CHECK(taker.took_ms >= 200 && taker.all > 0 && taker.all < MOST, "after the limit");
     meet_end();
 }
 

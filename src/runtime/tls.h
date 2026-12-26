@@ -1430,8 +1430,8 @@ KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
         if (rest == 0) t->out.len = t->out_used = 0;
         kr_sys_unlock(&t->lock);
         if (now->err != 0) return now->err;
+        kr_tls_sent(now, pace); /* also after the last bytes, because the caller looks at the limit too */
         if (rest == 0) return 0;
-        kr_tls_sent(now, pace);
         int err = full ? kr_tls_wait(t, now, pace->limit) : 0;
         if (err != 0) return err;
     }
