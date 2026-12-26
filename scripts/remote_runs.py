@@ -87,10 +87,15 @@ def usage():
     path = RUNS / "usage.json"
     known = json.loads(path.read_text()) if path.exists() else {}
     if time.time() - known.get("asked", 0) > USAGE_AGE:
-        first = datetime.date.today().replace(day=1).isoformat() + "T00:00:00Z"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        first = now.replace(day=1, hour=0, minute=0, second=0)
+        window = [f"{moment:%Y-%m-%dT%H:%M:%SZ}" for moment in (first, now)]
         try:
             shown = subprocess.run(
-                ["blacksmith", "usage", "--start-time", first], capture_output=True, text=True, timeout=8
+                ["blacksmith", "usage", "--start-time", window[0], "--end-time", window[1]],
+                capture_output=True,
+                text=True,
+                timeout=8,
             )
             summary = json.loads(shown.stdout)["summary"]
             known = {"minutes": summary["billing_minutes"], "dollars": summary["cost_usd"]}
