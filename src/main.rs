@@ -25,6 +25,7 @@ mod stdlib;
 mod test_runner;
 mod token;
 mod types;
+mod unused;
 
 use std::env;
 use std::fs;
@@ -503,7 +504,7 @@ fn run_ir(path: &str) {
 
 fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry) {
     let (program, registry) = check_program(path, format);
-    let module = ir::lower(&program, &registry);
+    let mut module = ir::lower(&program, &registry);
     if let Err(errs) = ir::verify(&module) {
         let failure = |e| Failure::new("internal-error", format!("internal IR error: {e}")).in_file(path);
         let errs = errs.iter().map(failure);
@@ -513,6 +514,7 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
         }
         process::exit(1);
     }
+    unused::remove_unused_std(&mut module);
     (module, registry)
 }
 
