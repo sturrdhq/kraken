@@ -50,4 +50,12 @@ if [ ! -f "$file" ]; then
     [ -n "$id" ] || { printf 'No machine: %s\n' "$started" >&2; exit 1; }
     printf '%s\n' "$id" > "$file"
 fi
-exec blacksmith testbox run --id "$(cat "$file")" "$(printf '%q ' "$@")"
+
+# Cargo goes by the time of a file, and the files arrive with the times they have here. The machine has already built main
+# by then, so an older file would count as built, and main would be tested instead. So every file that has changed since
+# the last command, or since main for the first one, gets a new time.
+renew='mkdir -p target && sums=$(mktemp target/sums.XXXXXX) &&
+{ git ls-files -co --exclude-standard -z | xargs -0 sha256sum 2>/dev/null | sort > "$sums"; } &&
+if [ -f target/sums ]; then comm -13 target/sums "$sums" | cut -c67- | tr "\n" "\0"; else git ls-files -mo --exclude-standard -z; fi |
+xargs -0 -r touch -c && mv "$sums" target/sums'
+exec blacksmith testbox run --id "$(cat "$file")" "$renew && $(printf '%q ' "$@")"
