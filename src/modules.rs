@@ -1387,6 +1387,17 @@ pub(crate) mod tests {
         );
     }
 
+    /// A running program never shows the full path of the computer that it was built on.
+    #[test]
+    fn a_running_program_shows_short_names_of_files() {
+        let project = project(&[("main.kr", "import \"std/json\"\nimport \"shop\"\n"), ("shop/cart.kr", "")]);
+        let shown = project.shown_sources();
+        let names: Vec<&str> = shown.iter().map(|(file, _)| file.name.as_str()).collect();
+        assert!(names.contains(&"main.kr") && names.contains(&"shop/cart.kr"), "{names:?}");
+        assert!(names.contains(&"std/json/parse.kr"), "{names:?}");
+        assert!(names.iter().all(|name| !name.contains("no-such-folder") && !name.contains('<')), "{names:?}");
+    }
+
     #[test]
     fn bundled_stdlib_virtual_paths_render_and_lint_cleanly() {
         let project = project(&[(

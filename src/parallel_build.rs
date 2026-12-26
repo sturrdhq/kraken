@@ -1107,11 +1107,19 @@ typedef struct KrAt {
     unsigned col;
 } KrAt;
 
+/* Ends the program with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
+   the messages of two threads don't mix. */
+#define KR_PANIC_SHOW(at, format, ...) do { \
+    fflush(stdout); \
+    if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
+    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
+    abort(); \
+} while (0)
+
 /* Runtime symbols defined once in cached runtime.o */
 extern KrHashKeys kr_hash_keys;
 
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic(const char* msg);
-KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_end(const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
@@ -1162,7 +1170,6 @@ extern void kr_rt_stack_guard_start(void);
 extern void kr_rt_stack_guard_end(void);
 
 #define kr_panic kr_rt_panic
-#define kr_panic_end kr_rt_panic_end
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
@@ -1513,7 +1520,6 @@ extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
 /// `PRINT_QUOTED_HELPERS`, and `KRAKEN_TEXT_H` once from `runtime.o`.
 const KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
-_Noreturn void kr_rt_panic_end(const KrAt* at) { kr_panic_end(at); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }

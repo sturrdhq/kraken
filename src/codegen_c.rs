@@ -1281,9 +1281,7 @@ impl<'a> CGenerator<'a> {
         if !self.lists.is_empty() {
             self.out.push_str(
                 "KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {\n\
-                 \x20   fflush(stdout);\n\
-                 \x20   fprintf(stderr, \"kraken panic: list part out of bounds: %zu..%zu, len %zu\\n\", from, to, len);\n\
-                 \x20   kr_panic_end(at);\n\
+                 \x20   KR_PANIC_SHOW(at, \"list part out of bounds: %zu..%zu, len %zu\", from, to, len);\n\
                  }\n",
             );
         }

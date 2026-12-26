@@ -75,28 +75,25 @@ typedef struct KrAt {
     unsigned col;
 } KrAt;
 
-/* The last part of a message about a failed check. `at` can be NULL. */
-KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_end(const KrAt* at) {
-    if (at != NULL) fprintf(stderr, "  --> %s:%u:%u\n", at->file, at->line, at->col);
-    abort();
-}
+/* Ends the program with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
+   the messages of two threads don't mix. */
+#define KR_PANIC_SHOW(at, format, ...) do { \
+    fflush(stdout); \
+    if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
+    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
+    abort(); \
+} while (0)
 
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_at(const char* msg, const KrAt* at) {
-    fflush(stdout);
-    fprintf(stderr, "kraken panic: %s\n", msg);
-    kr_panic_end(at);
+    KR_PANIC_SHOW(at, "%s", msg);
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_oob(size_t idx, size_t len, const KrAt* at) {
-    fflush(stdout);
-    fprintf(stderr, "kraken panic: list index out of bounds: index %zu, len %zu\n", idx, len);
-    kr_panic_end(at);
+    KR_PANIC_SHOW(at, "list index out of bounds: index %zu, len %zu", idx, len);
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
-    fflush(stdout);
-    fprintf(stderr, "kraken panic: array index out of bounds: index %zu, len %zu\n", idx, len);
-    kr_panic_end(at);
+    KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
 #if defined(KR_TASKS)
@@ -893,14 +890,8 @@ KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
 }
 
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_assert(KrStrView msg, const KrAt* at) {
-    fflush(stdout);
-    fputs("kraken panic: assertion failed", stderr);
-    if (msg.len > 0 && msg.ptr != NULL) {
-        fputs(": ", stderr);
-        fwrite(msg.ptr, 1, msg.len, stderr);
-    }
-    fputc('\n', stderr);
-    kr_panic_end(at);
+    int len = msg.ptr == NULL ? 0 : msg.len < INT_MAX ? (int)msg.len : INT_MAX;
+    KR_PANIC_SHOW(at, "assertion failed%s%.*s", len > 0 ? ": " : "", len, len > 0 ? (const char*)msg.ptr : "");
 }
 
 KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
