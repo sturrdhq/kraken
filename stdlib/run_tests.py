@@ -4884,12 +4884,13 @@ def unread_replies(program):
 def waiting_limit(program):
     """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
     after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything."""
-    size = 3_000_000
-    large, huge = (f"GET /large/{n} HTTP/1.0\r\n\r\n".encode() for n in (size, 30_000_000))
+    # The system takes smaller ones completely sometimes, although nobody reads, and then they don't wait.
+    size = 8_000_000
+    large, huge = (f"GET /large/{n} HTTP/1.0\r\n\r\n".encode() for n in (size, 60_000_000))
     normal, want, problem = b"GET /echo/b HTTP/1.0\r\n\r\n", some_bytes(size), None
-    server = RunningServer(program, waiting=20_000_000)
+    server = RunningServer(program, waiting=50_000_000)
     # One that is larger than the limit still goes out if no other waits.
-    if len(server.ask(huge).partition(b"\r\n\r\n")[2]) != 30_000_000:
+    if len(server.ask(huge).partition(b"\r\n\r\n")[2]) != 60_000_000:
         problem = "an answer that is larger than the limit didn't arrive, although no other waited"
 
     def ask_silently(count):
@@ -4915,7 +4916,8 @@ def waiting_limit(program):
                 problem = problem or f"somebody who reads got only {min(map(len, got))} bytes while others are silent"
     more, _ = ask_silently(6)
     # At least some of the first ones have lost their answers for these, and all others get theirs.
-    lost = sum(len(receive_until_closed_or_quiet(visitor)) < size for visitor in silent)
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        lost = sum(len(got) < size for got in pool.map(receive_until_closed_or_quiet, silent))
     if lost <= refused:
         problem = problem or "nobody who was silent has lost an answer"
     # When they leave, there is room again.
@@ -4939,7 +4941,8 @@ def waiting_limit(program):
     time.sleep(1)
     if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
         problem = "a wrong small answer while too many small ones wait"
-    whole = sum(len(receive_until_closed_or_quiet(visitor)) > 150 * 60_000 for visitor in visitors)
+    with concurrent.futures.ThreadPoolExecutor(40) as pool:
+        whole = sum(len(got) > 150 * 60_000 for got in pool.map(receive_until_closed_or_quiet, visitors))
     # Those who are read here stop waiting, and then others have room.
     if not 10 <= whole < 40:
         problem = problem or f"{whole} of 40 visitors who began to read late got all small answers"

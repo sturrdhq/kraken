@@ -414,6 +414,8 @@ struct Reading[A] {
     ends_at: int
     // How much had gone out when that was noticed the last time.
     from: usize
+    // The same for the limit for all answers together. This one also counts in the first moment.
+    shown: usize
     // In the first moment, the system takes more by itself, although nobody reads. So what goes out until the first
     // look after this proves nothing. A busy Mac sometimes takes up to 1 MB once more after 5 seconds, and then the
     // time starts again.
@@ -570,6 +572,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 ticket: ticket,
                 ends_at: now + limit_ms * 1000000,
                 from: from,
+                shown: from,
                 moves_until: now + moving_ms * 1000000,
                 is_moving: true,
             )
@@ -590,7 +593,6 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
     let limit_ms = reading.half.visitor.site.get().config.write_timeout_ms
     // If it isn't there any more, others needed the room.
     let mut unsent = reading.ticket.take() else { return }
-    let before = unsent.sent
     let mut is_done = false
     when reason {
         Ready | TimedOut { is_done = unsent.send_some(&mut stream) else _ { return } }
@@ -605,7 +607,10 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
     if !is_done {
         let now = clock.monotonic_ns()
         let sent = unsent.sent
-        reading.ticket.put_back(unsent, sent > before, now)
+        // The system can take a few KB more from time to time, although nobody reads.
+        let moved = sent - reading.shown >= PART_BYTES
+        if moved { reading.shown = sent }
+        reading.ticket.put_back(unsent, moved, now)
         if reading.is_moving {
             reading.from = sent
             reading.is_moving = now < reading.moves_until
