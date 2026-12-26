@@ -7,7 +7,8 @@ pointers, types that contain themselves, and other generic types of the library.
 Lines that the checker refuses are left out. What is left is tested in two ways:
 - Each function is a program of its own, which clang has to accept without a warning. This finds the most: in a larger
   program, a missing definition in C can come from another function.
-- All functions together are one program. It is built once with memory checks and once with `kraken build`, and both have to run.
+- All functions together are one program. It is built once with memory checks and once with `kraken build`. Both have to run,
+  give the right answers, and print the same.
 
 Usage: fillfuzz.py <kraken> <out> <seed> <count> [-v] [-1], with 40 functions for each of `count`. `-v` shows why lines were refused.
 `-1` leaves out the large programs."""
@@ -16,7 +17,8 @@ from ask import ask, run
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The warnings that `kraken build` asks for. The C code has none, so a new one counts as a mistake too.
-FLAGS = ['-std=c11', '-fwrapv', '-Wall', '-Wextra', '-Werror']
+# Only `x == x` in the program itself can lead to one.
+FLAGS = ['-std=c11', '-fwrapv', '-Wall', '-Wextra', '-Werror', '-Wno-tautological-compare']
 MODULES = [
     ('std/collections', ['BTreeMap', 'BTreeIter', 'Deque', 'DequeIter', 'Entry', 'Handle', 'Pool', 'PoolIter', 'Set', 'binary_search', 'is_sorted', 'sort', 'sort_by']),
     ('std/sync', ['Channel', 'Mutex', 'Shared']),
@@ -35,8 +37,10 @@ HELPERS = {
 
 class Ty:
     """A type. `make(f, k)` gives an expression for value number `k`, and adds the lines it needs to the function `f`. `of` has the types
-    that are inside it. `by_place` is true if `==` compares addresses somewhere in it, so two values with the same number can differ."""
-    def __init__(t, text, make, *of, card=99, by_place=False): t.text, t.make, t.card, t.by_place = text, make, card, by_place or any(x.by_place for x in of)
+    that are inside it. `by_place` is true if `==` compares addresses somewhere in it, so two values with the same number can differ.
+    `raw` is true if `print` shows an address."""
+    def __init__(t, text, make, *of, card=99, by_place=False, raw=False):
+        t.text, t.make, t.card, t.by_place, t.raw = text, make, card, by_place or raw or any(x.by_place for x in of), raw or any(x.raw for x in of)
     @property
     def opt(t): return f'({t.text})?' if t.text[0] == '&' or t.text.startswith('fn') or t.text[-1] == '?' else t.text + '?'
     @property
@@ -85,7 +89,7 @@ class Fn:
     # What to do with a value.
     def use(f, e, t, k, ref=False):
         """Uses the expression `e`, which is value `k` of type `t` or a pointer to it. `k` is None if it can be any value."""
-        way = f.r.choice(['drop', 'under', 'print', 'let', 'copy', 'keep'] + ['same', 'inline'] * 2 * (k is not None and not t.by_place)); f.look()
+        way = f.r.choice(['drop', 'under', 'print', 'let', 'copy', 'keep'] + ['same', 'inline'] * 2 * (k is not None and not t.by_place) + ['shown'] * 2 * (k is not None and not t.raw)); f.look()
         if way == 'drop': f.add(e)
         elif way == 'under': f.add(f'let _ = {e}')
         elif way == 'print': f.add(f'print({e})')
@@ -94,6 +98,7 @@ class Fn:
         elif way == 'keep': f.add(f'let {f.var()} = keep({e})')
         else:
             want, got = f.let(t.text, t.make(f, k)), f.var(); f.add(f'let {got} = {e}')
+            if way == 'shown': f.add('print("=")'); f.add(f'print({got})'); f.add(f'print({want})'); return   # `parts_of` compares the two lines
             f.add(f'if !same({"" if ref else "&"}{got}, &{want}) {{ wrong({f.i}) }}' if way == 'same' else f'if {"*" if ref else ""}{got} != {want} {{ wrong({f.i}) }}')
     def use_opt(f, e, t, k, ref=''):
         """The same for an optional. It has to be `none` if `k` is None. `ref` is '&' or '&mut ' if it has a pointer in it."""
@@ -149,6 +154,10 @@ class Fn:
             return f'{way}{v}' if t.text[0] != '[' or ';' in t.text or ':' in t.text or way != '&' or f.r.random() < .7 else f'{v}[..]'
         by_place = t is not STR and (t.text[0] != '[' or ';' in t.text or ':' in t.text) or way != '&'
         return Ty(way + t.held, make, t, by_place=by_place)
+    def ty_view(f, d, owned):
+        """A pointer to a list. In C, it is a struct with the address and the length."""
+        t = f.ty_list(d, owned)
+        return Ty('&' + t.text, lambda f, k: f'&{f.let(t.text, t.make(f, k))}', t)
     def ty_struct(f, d, owned):
         n = f.name(f.r.choice(['It', 'It', 'S_', 'L_a__b', 'O_str', 'int'])); fields = [f.ty(d, owned) for _ in range(f.r.choice([0, 1, 1, 2, 3]))]
         names = f.r.sample(['a', 'len', 'data', 'val', 'int', 'double', 'static', 'x', 'is_some', 'tag'], len(fields))
@@ -181,9 +190,9 @@ class Fn:
         inside = {'opt': '{}', 'list': '[{}]', 'opts': '[{}, none]', 'map': '[1: {}]', 'lists': '[[{}], none]', 'array': '[[], [{}]]'}.get(way)
         if f.r.random() < .5:
             f.top(f'struct {n} {{\n    v: {more.text}\n    up: {ty.format(n, n)}\n}}'); leaf = lambda f, k, up=empty: f'{n}(v: {more.make(f, k)}, up: {up})'
-            return Ty(n, lambda f, k: leaf(f, k, inside.format(leaf(f, k + 1))) if inside and k % 3 == 1 else leaf(f, k), by_place=by)
+            return Ty(n, lambda f, k: leaf(f, k, inside.format(leaf(f, k + 1))) if inside and k % 3 == 1 else leaf(f, k), raw=by)
         f.top(f'enum {n} {{\n    Up({ty.format(n, n)})\n    Leaf({more.text})\n}}'); leaf = lambda f, k: f'{n}.Leaf({more.make(f, k)})'
-        return Ty(n, lambda f, k: leaf(f, k) if k % 2 else f'{n}.Up({inside.format(leaf(f, k)) if inside and k % 4 == 0 else empty})', by_place=by)
+        return Ty(n, lambda f, k: leaf(f, k) if k % 2 else f'{n}.Up({inside.format(leaf(f, k)) if inside and k % 4 == 0 else empty})', raw=by)
     def ty_generic(f, d, owned):
         """A generic type of the program itself."""
         a, b = f.ty(d, owned), f.ty(d, owned); way = f.r.choice(['Pair', 'Either', 'Maybe', 'Many']); n = f.name(way)
@@ -208,11 +217,11 @@ class Fn:
         if way == 'BTreeMap': a = f.ordered(); a = STR if owned and a is TEXT else a; return Ty(f'BTreeMap[{a.text}, {t.text}]', lambda f, k: f.filled(f'BTreeMap[{a.text}, {t.text}]', 'insert', (a, k), (t, k), full=full), t)
         if way == 'Deque': return Ty(f'Deque[{t.text}]', lambda f, k: f.filled(f'Deque[{t.text}]', 'push_back', (t, k), full=full), t)
         if way == 'Pool': return Ty(f'Pool[{t.text}]', lambda f, k: f.filled(f'Pool[{t.text}]', 'insert', (t, k), full=full), t)
-        if way == 'Channel': return Ty(f'Channel[{t.text}]', lambda f, k: f.filled(f'Channel[{t.text}]', 'send', (t, k), new='2', full=full), by_place=True)
+        if way == 'Channel': return Ty(f'Channel[{t.text}]', lambda f, k: f.filled(f'Channel[{t.text}]', 'send', (t, k), new='2', full=full), raw=True)
         if way == 'DequeIter': return Ty(f'DequeIter[{t.text}]', lambda f, k: f.filled(f'Deque[{t.text}]', 'push_back', (t, k), full=full) + '.iter()', by_place=True)
         if way == 'Router': return Ty(f'Router[{t.text}]', lambda f, k: 'Router.new()', t)
         if way == 'Match': return Ty(f'Match[{t.text}]', lambda f, k: 'Match.NotFound')
-        return Ty(f'{way}[{t.text}]', lambda f, k: f'{way}[{t.text}].new({t.make(f, k)})', by_place=True)
+        return Ty(f'{way}[{t.text}]', lambda f, k: f'{way}[{t.text}].new({t.make(f, k)})', raw=True)
     def filled(f, ty, add, *values, new='', full):
         """A new `Deque` or something like it, with one item if it is `full`."""
         v = f.let(ty, f'{ty}.new({new})', True)
@@ -520,7 +529,7 @@ KEYS = ['int', 'number', 'bool', 'char', 'str', '&str']
 def firsts(use):
     if use in ('set', 'map key'): return KEYS
     if use in ('sort', 'btree key'): return [k for k in SIMPLE if k != 'bool']
-    pointers = ['&str', '&', '&mut ', 'DequeIter', 'Match'] if use not in ('channel', 'mutex', 'shared', 'spawn', 'park', 'server') else []
+    pointers = ['&str', '&', 'view', '&mut ', 'DequeIter', 'Match'] if use not in ('channel', 'mutex', 'shared', 'spawn', 'park', 'server') else []
     return [k for k in list(SIMPLE) + LIB if k not in ('&str', 'DequeIter', 'Match')] + ['list', 'array', 'map', 'opt', 'struct', 'enum', 'self', 'boxed', 'generic', 'fn'] + pointers
 # Every use with every kind of type. The seed says where to start, so a run with enough functions has them all.
 PAIRS = [(u, k) for u in USES for k in firsts(u)]; random.Random(1).shuffle(PAIRS)
@@ -580,8 +589,13 @@ def alone(K, D, seed, c, why):
     if x.returncode: return f'C ERROR {f} [{c.kind}] {" ".join(re.findall(r"error: (.*)", x.stderr)[:1] or [x.stderr])[:200]}'
     os.remove(f); os.remove(f[:-3] + '.c'); return ''
 
-def together(K, D, seed, cases, how):
-    """Tests all cases in one program. Gives what went wrong, and the number of the case if that is known."""
+def parts_of(out):
+    """What each function printed. Addresses are left out, because they are different each time. The order in a map is too, so texts are
+    compared without their order."""
+    p = re.split(r'^@(\d+)$', re.sub(r'\braw: \d+', 'raw', out), flags=re.M); return dict(zip(map(int, p[1::2]), p[2::2]))
+
+def together(K, D, seed, cases, how, printed=None):
+    """Tests all cases in one program. Gives what went wrong, and the number of the case if that is known. `printed` gets what each printed."""
     b = f'{D}{seed}_all'; text, _ = program(cases); f = write(b + '.kr', text)
     if how:
         try: q = subprocess.run([K, 'build', f, '-o', b, *how], capture_output=True, text=True, errors='replace', timeout=300, env={**os.environ, 'XDG_CACHE_HOME': os.path.abspath(D) + '/cache'})
@@ -597,6 +611,12 @@ def together(K, D, seed, cases, how):
     k = re.findall(r'^@(\d+)$', x.stdout, flags=re.M); last = int(k[-1]) if k else None; m = re.search(r'^WRONG (\d+)$', x.stdout, re.M)
     if x.returncode: return 'STOPPED ' + (' '.join(re.findall(r'(?:ERROR: |runtime error: |kraken panic: |panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}'), last
     if m: return 'WRONG answer', int(m.group(1))
+    parts = parts_of(x.stdout)
+    for i, text in parts.items():
+        lines = text.split('\n')
+        for l, got, want in zip(lines, lines[1:], lines[2:]):
+            if l == '=' and sorted(got) != sorted(want): return f'WRONG text: {got[:80]} instead of {want[:80]}', i
+    if printed is not None: printed.append(parts)
     # At the end, the runtime can still have a few blocks for connections that were parked. They aren't lost.
     return ('LEAK' if 'LEAKED' in x.stderr and not any(c.kind[:4] == 'park' for c in cases) else ''), None
 
@@ -610,11 +630,11 @@ def one(K, D, seed, only_alone):
         kept += len(c.groups); lines += c.size
         if w: bads.append(w)
         else: good.append(c)
-    accepted = len(good) + len(bads); whole = [c for c in good if not c.solo]
+    accepted = len(good) + len(bads); whole = [c for c in good if not c.solo]; printed = []
     for how in ([] if only_alone else [[], r.choice([['--debug'], ['--release'], ['--release', '--overflow=check']])]):
         cases = [c for c in whole if c.kind[:4] != 'park'] if not how and r.random() < .7 else whole
         while cases and len(bads) < 12:
-            w, k = together(K, D, seed, cases, how)
+            w, k = together(K, D, seed, cases, how, printed)
             if not w: break
             if k is None:   # Which function is it? This halves them until one is left.
                 q = cases
@@ -626,6 +646,10 @@ def one(K, D, seed, only_alone):
                 if len(q) > 1: bads.append(f'{w}, only with several functions: {write(f"{D}{seed}_several.kr", program(q)[0])}'); break
                 k = q[0].i
             c = next(c for c in cases if c.i == k); f = write(f'{D}{seed}_bad{k}.kr', program([c])[0]); bads.append(f'{w} {f} [{c.kind}] {" ".join(how)}'); cases = [x for x in cases if x is not c]; whole = [x for x in whole if x is not c]
+    if len(printed) == 2:   # Both builds have to print the same.
+        for c in good:
+            a, b = (p.get(c.i) for p in printed)
+            if a is not None and b is not None and sorted(a) != sorted(b): bads.append(f'NOT THE SAME TEXT in both builds {write(f"{D}{seed}_bad{c.i}.kr", program([c])[0])} [{c.kind}]')
     for e in ('.kr', '.c', ''):
         if os.path.exists(f'{D}{seed}_all{e}'): os.remove(f'{D}{seed}_all{e}')
     return seed, tried, accepted, kept, lines, bads, why

@@ -441,7 +441,7 @@ def main():
         ),
         (
             "fillfuzz",
-            [py, os.path.join(FUZZ_DIR, "fillfuzz.py"), kraken, os.path.join(tmp, "fill"), str(seed), str(cnt(12, 1))],
+            [py, os.path.join(FUZZ_DIR, "fillfuzz.py"), kraken, os.path.join(tmp, "fill"), str(seed), str(cnt(13, 1))],
             check_filled,
         ),
         (
