@@ -6,18 +6,32 @@
 ///
 /// A search always takes time in step with the length of the text, and no pattern can make it hang. Most other
 /// programs try one way through the pattern after the other, and a pattern such as `(a+)+$` can take them
-/// longer than anybody can wait. This follows all ways at the same time, as Ken Thompson described it in 1968.
+/// longer than anybody can wait. This follows all ways at the same time, as Ken Thompson described it in 1968, and
+/// keeps in a table what comes next, so most characters take only one look at the table.
 pub struct Regex {
     steps: [Step]
     sets: [CharSet]
     names: [str]
     start: Start
+    // The steps that read a match from its end to its start.
+    backward: [Step]
+    classes: Classes
+    tables: Tables
+    has_tables: bool
+    // Whether the tables have everything that any text can need.
+    is_complete: bool
+    needle: Needle
+    // Whether a search can jump to the next place where a match can start.
+    can_skip: bool
 
     /// Reads a pattern. It can have:
     ///
     /// - `.` for any character except `\n`, and sets such as `[a-z_]` and `[^,;]`
-    /// - `\d` for a digit, `\w` for a letter, digit or `_`, `\s` for a space, tab or line end, and `\D`, `\W`
-    ///   and `\S` for all others. These are only for ASCII, so `é` is a `\W`.
+    /// - `\w` for a letter, digit or `_`, in all languages. An accent that is a character of its own is one too, so
+    ///   `\w+` finds all of `Ọlá`, however it is written.
+    /// - `\d` for a digit from 0 to 9, and `\s` for a space, tab or line end. These are only for ASCII, because
+    ///   `parse_int` can't read the digits of other alphabets.
+    /// - `\W`, `\D` and `\S` for all characters that aren't in `\w`, `\d` and `\s`
     /// - `*`, `+`, `?`, `{2}`, `{2,}` and `{2,5}`, which take as much as they can. With a `?` after them, they
     ///   take as little as they can.
     /// - `|` between two parts. The first one that fits wins, also if the other one is longer.
@@ -26,61 +40,78 @@ pub struct Regex {
     /// - `(?i)` at the start to treat `a` and `A` as the same, `(?m)` to have `^` and `$` for each line, and `(?s)`
     ///   to have `.` for all characters. `(?i:...)` is only for this part. With `(?m)`, `\A` and `\z` are still for
     ///   the whole text.
+    ///   `(?i)` is for the letters of all languages, so `(?i)zoë` finds `ZOË`. It compares one character with one
+    ///   other, so `ß` doesn't find `SS`.
     /// - `\n`, `\t`, `\x41` and `\u{1F600}` for a character, and `\.` for a character that has a meaning
     ///
     /// Two things that some others have are refused, because they can take very long: `\1` and `(?=...)`.
     pub fn new(pattern: &str) -> Regex fails ParseError {
         let pattern = try read_pattern(pattern)
-        let mut compiler = Compiler(steps: [])
-        compiler.pattern(&pattern.node) else err { fail ParseError(message: err, column: 1) }
-        let start = start_of(&compiler.steps, &pattern.sets)
+        let steps = compile(&pattern.node, false) else err {
+            fail ParseError(message: err, column: 1)
+        }
+        let backward = compile(&pattern.node, true) else err {
+            fail ParseError(message: err, column: 1)
+        }
+        let start = start_of(&steps, &pattern.sets)
+        let found = classes_of(&steps, &pattern.sets)
+        let has_tables = found.is_some()
+        let classes = found else no_classes()
+        let mut tables = Tables(
+            forward: Table.new(classes.len(), steps.len(), false, start.is_fixed),
+            backward: Table.new(classes.len(), backward.len(), true, false),
+        )
+        let is_complete = has_tables &&
+            tables.forward.complete(&steps, &pattern.sets, &classes) &&
+            tables.backward.complete(&backward, &pattern.sets, &classes)
+        let needle = needle_of(&pattern.node, &pattern.sets)
+        let can_skip = !needle.text.is_empty() || start.is_rare
         return Regex(
-            steps: compiler.steps.copy(),
-            sets: pattern.sets.copy(),
-            names: pattern.names.copy(),
+            steps: steps,
+            sets: pattern.sets,
+            names: pattern.names,
             start: start,
+            backward: backward,
+            classes: classes,
+            tables: tables,
+            has_tables: has_tables,
+            is_complete: is_complete,
+            needle: needle,
+            can_skip: can_skip,
         )
     }
 
     /// Whether the pattern is anywhere in the text. Use `^` and `$` to check the whole text.
     pub fn is_match(&self, text: &str) -> bool {
-        let mut search = Search.new(self, text, 0)
-        return search.run(0).is_some()
+        let mut search = Search.new(self, text)
+        return search.has_match()
     }
 
     /// Finds the first match.
     pub fn find(&self, text: &str) -> Match? from self, text {
-        let mut search = Search.new(self, text, self.width())
-        let places = search.run(0) else { return none }
-        return self.match_at(text, places)
+        let mut search = Search.new(self, text)
+        let span = search.next() else { return none }
+        return self.match_at(text, &span, search.groups(&span))
     }
 
     /// Finds all matches. They don't overlap. One without any characters counts only if it doesn't come directly
     /// after another one, so `a*` is three times in `baac`: before the `b`, the `aa`, and at the end.
     pub fn find_all(&self, text: &str) -> [Match] from self, text {
         let mut out: [Match] = []
-        let mut search = Search.new(self, text, self.width())
-        let mut at = 0usize
-        let mut last: usize? = none
-        while at <= text.len() {
-            let places = search.run(at) else { break }
-            let end = places[1]
-            if places[0] == end && last.is_some() && (last else 0) == end {
-                at = end + size_of(char_at(text, end))
-                continue
-            }
-            at = end
-            last = end
-            out.push(self.match_at(text, places))
+        let mut search = Search.new(self, text)
+        while true {
+            let span = search.next() else { return out }
+            out.push(self.match_at(text, &span, search.groups(&span)))
         }
-        return out
     }
 
     /// Puts a text in the place of each match. It is used as it is, and `$1` has no meaning in it.
     pub fn replace_all(&self, text: &str, new: &str) -> str {
         let mut out = str("")
         let mut at = 0usize
-        for found in &self.find_all(text) {
+        let mut search = Search.new(self, text)
+        while true {
+            let found = search.next() else { break }
             out.push_str(text.slice(at, found.start) else "")
             out.push_str(new)
             at = found.end
@@ -97,9 +128,12 @@ pub struct Regex {
     pub fn replace_with(&self, text: &str, new: fn(&Match) -> str) -> str {
         let mut out = str("")
         let mut at = 0usize
-        for found in &self.find_all(text) {
+        let mut search = Search.new(self, text)
+        while true {
+            let span = search.next() else { break }
+            let found = self.match_at(text, &span, search.groups(&span))
             out.push_str(text.slice(at, found.start) else "")
-            out.push_str(&new(found))
+            out.push_str(&new(&found))
             at = found.end
         }
         out.push_str(text.slice(at, text.len()) else "")
@@ -110,7 +144,9 @@ pub struct Regex {
     pub fn split(&self, text: &str) -> [&str] from text {
         let mut out: [&str] = []
         let mut at = 0usize
-        for found in &self.find_all(text) {
+        let mut search = Search.new(self, text)
+        while true {
+            let found = search.next() else { break }
             out.push(text.slice(at, found.start) else "")
             at = found.end
         }
@@ -118,13 +154,10 @@ pub struct Regex {
         return out
     }
 
-    /// How many places a match has.
-    fn width(&self) -> usize { return self.names.len() * 2 + 2 }
-
-    fn match_at(&self, text: &str, places: [usize]) -> Match from self, text {
+    fn match_at(&self, text: &str, span: &Span, places: [usize]) -> Match from self, text {
         return Match(
-            start: places[0],
-            end: places[1],
+            start: span.start,
+            end: span.end,
             full_text: text,
             names: &self.names,
             places: places,
@@ -139,6 +172,7 @@ pub struct Match {
     pub end: usize
     full_text: &str
     names: &[str]
+    // The start and the end of the match and of each group. It is empty if the pattern has no groups.
     places: [usize]
 
     pub fn text(&self) -> &str { return self.full_text.slice(self.start, self.end) else "" }
@@ -147,6 +181,7 @@ pub struct Match {
     /// whole match. It is `none` if this group wasn't used, as one of the two in `(a)|(b)`, or if there is no
     /// group with this number. For a group that matched more than once, this is the last time.
     pub fn group(&self, number: usize) -> &str? {
+        if number == 0 { return self.text() }
         if number > self.names.len() { return none }
         let end = self.places[number * 2 + 1]
         if end == NOWHERE { return none }

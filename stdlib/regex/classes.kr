@@ -1,0 +1,221 @@
+import sort from "collections"
+
+/// With more classes than this, the tables would get too large to help.
+const MOST_CLASSES: usize = 250
+
+/// How many places of the pattern are looked at to find the classes, before that would take too long.
+const MOST_CUTS: usize = 1000000
+
+// What a character is for `^`, `$` and `\b`. The edge is the start or the end of the text.
+const EDGE: u8 = 0
+const LINE_END: u8 = 1
+const WORD_CHAR: u8 = 2
+const OTHER: u8 = 3
+
+/// Puts all characters into classes. For the pattern, two characters of the same class are the same. With
+/// `[a-z]+@`, for example, there are three: the small letters, `@`, and all others.
+struct Classes {
+    // The class of each ASCII character.
+    ascii: [u8; 128]
+    // The other characters in parts, by their first ones, and the class of each part.
+    firsts: [u32]
+    numbers: [u8]
+    // The class of each character before `NEAR`, so that the letters of most alphabets need no search in the parts.
+    // It is empty if all characters after ASCII have the same class.
+    near: [u8]
+    // One character of each class.
+    examples: [u32]
+    // What the characters of each class are, such as `LINE_END`. It is `OTHER` if the pattern doesn't ask for it.
+    kinds: [u8]
+    // Whether the pattern has a check such as `$` or `\b`. If not, it doesn't matter what is before or after a place.
+    has_checks: bool
+
+    fn len(&self) -> usize { return self.examples.len() }
+
+    /// Returns the class of a character.
+    fn of(&self, c: u32) -> usize {
+        if c < 0x80 { return self.ascii[c as usize] as usize }
+        if self.numbers.len() == 1 { return self.numbers[0] as usize }
+        if c < NEAR { return self.near[c as usize] as usize }
+        return self.search(c)
+    }
+
+    fn search(&self, c: u32) -> usize {
+        let mut start = 0usize
+        let mut end = self.firsts.len()
+        while end - start > 1 {
+            let middle = start + (end - start) / 2
+            if self.firsts[middle] <= c { start = middle } else { end = middle }
+        }
+        return self.numbers[start] as usize
+    }
+}
+
+/// These are the alphabets of Europe, Africa, India and the Middle East, with all their accents.
+const NEAR: u32 = 0x2000
+
+fn no_classes() -> Classes {
+    return Classes(
+        ascii: [0u8; 128],
+        firsts: [],
+        numbers: [],
+        near: [],
+        examples: [],
+        kinds: [],
+        has_checks: false,
+    )
+}
+
+/// Finds the classes of a pattern. It is `none` if there are too many.
+fn classes_of(steps: &[Step], sets: &[CharSet]) -> Classes? {
+    // The characters that stand for themselves.
+    let mut ones: [u32] = []
+    let mut has_lines = false
+    let mut has_words = false
+    let mut has_checks = false
+    for step in steps {
+        when step {
+            One(c) { ones.push(c) }
+            Check(check) {
+                has_checks = true
+                when check {
+                    LineStart { has_lines = true }
+                    LineEnd { has_lines = true }
+                    WordEdge { has_words = true }
+                    NoWordEdge { has_words = true }
+                    _ {}
+                }
+            }
+            _ {}
+        }
+    }
+    sort_once(&mut ones)
+    if ones.len() > MOST_CLASSES { return none }
+    let mut extra: [CharSet] = []
+    if has_lines { extra.push(CharSet.new([Range(low: 0x0A, high: 0x0A)])) }
+    if has_words { extra.push(CharSet.new(word_chars())) }
+
+    // Between two cuts, all characters are the same for the pattern.
+    let mut cuts = [0u32, 0x80]
+    for c in &ones {
+        cuts.push(c)
+        cuts.push(c + 1)
+    }
+    for set in sets { add_cuts(&mut cuts, set) }
+    for set in &extra { add_cuts(&mut cuts, set) }
+    sort_once(&mut cuts)
+    if cuts[cuts.len() - 1] > LAST_CHAR { cuts.pop() }
+    if cuts.len() * (sets.len() + 1) > MOST_CUTS { return none }
+
+    // All parts start in one class, and each set splits the ones that are only partly in it.
+    let mut numbers: [u32] = []
+    for _ in &cuts { numbers.push(0) }
+    let mut count = 1usize
+    for set in sets {
+        count = split_classes(&mut numbers, count, &cuts, set)
+        if count > MOST_CLASSES { return none }
+    }
+    for set in &extra { count = split_classes(&mut numbers, count, &cuts, set) }
+    let mut next = 0usize
+    for i in 0..cuts.len() {
+        if next < ones.len() && cuts[i] == ones[next] {
+            numbers[i] = (count + next) as u32
+            next += 1
+        }
+    }
+    let mut classes = make_classes(&cuts, &numbers, count + ones.len(), has_lines, has_words) else {
+        return none
+    }
+    classes.has_checks = has_checks
+    return classes
+}
+
+fn add_cuts(cuts: &mut [u32], set: &CharSet) {
+    for range in &set.ranges {
+        cuts.push(range.low)
+        cuts.push(range.high + 1)
+    }
+}
+
+/// Sorts the numbers and keeps each of them only once.
+fn sort_once(numbers: &mut [u32]) {
+    sort(numbers)
+    let mut kept = 0usize
+    for i in 0..numbers.len() {
+        if i > 0 && numbers[i] == numbers[kept - 1] { continue }
+        numbers[kept] = numbers[i]
+        kept += 1
+    }
+    numbers.truncate(kept)
+}
+
+/// Gives a new class to the parts that are in the set. Returns how many classes there are then.
+fn split_classes(numbers: &mut [u32], count: usize, cuts: &[u32], set: &CharSet) -> usize {
+    let mut new_numbers: [u32] = []
+    for _ in 0..count { new_numbers.push(u32.max) }
+    // Classes that are completely in the set would only get another number.
+    let mut is_split: [bool] = []
+    for _ in 0..count { is_split.push(false) }
+    let mut inside: [bool] = []
+    let mut at = 0usize
+    for i in 0..cuts.len() {
+        while at < set.ranges.len() && set.ranges[at].high < cuts[i] { at += 1 }
+        let is_inside = at < set.ranges.len() && set.ranges[at].low <= cuts[i]
+        inside.push(is_inside)
+        if !is_inside { is_split[numbers[i] as usize] = true }
+    }
+    let mut total = count
+    for i in 0..cuts.len() {
+        let old = numbers[i] as usize
+        if !inside[i] || !is_split[old] { continue }
+        if new_numbers[old] == u32.max {
+            new_numbers[old] = total as u32
+            total += 1
+        }
+        numbers[i] = new_numbers[old]
+    }
+    return total
+}
+
+/// Gives the classes new numbers without gaps, and makes the tables for them.
+fn make_classes(
+    cuts: &[u32],
+    old_numbers: &[u32],
+    old_count: usize,
+    has_lines: bool,
+    has_words: bool,
+) -> Classes? {
+    let mut classes = no_classes()
+    let mut new_numbers: [u32] = []
+    for _ in 0..old_count { new_numbers.push(u32.max) }
+    for i in 0..cuts.len() {
+        let old = old_numbers[i] as usize
+        if new_numbers[old] == u32.max {
+            if classes.len() == MOST_CLASSES { return none }
+            new_numbers[old] = classes.len() as u32
+            let c = cuts[i]
+            classes.examples.push(c)
+            let is_word = has_words && is_word_code(c)
+            classes.kinds.push(has_lines && c == 0x0A ? LINE_END : is_word ? WORD_CHAR : OTHER)
+        }
+        let number = new_numbers[old] as u8
+        let end = i + 1 < cuts.len() ? cuts[i + 1] : LAST_CHAR + 1
+        for c in cuts[i]..(end < 0x80 ? end : 0x80) { classes.ascii[c as usize] = number }
+        if cuts[i] < 0x80 { continue }
+        let last = classes.numbers.len()
+        if last > 0 && classes.numbers[last - 1] == number { continue }
+        classes.firsts.push(cuts[i])
+        classes.numbers.push(number)
+    }
+    if classes.numbers.len() > 1 {
+        // The ones for ASCII are never used, because they have their own table.
+        for _ in 0..0x80 { classes.near.push(0) }
+        for i in 0..classes.numbers.len() {
+            let end = i + 1 < classes.firsts.len() ? classes.firsts[i + 1] : NEAR
+            for _ in classes.firsts[i]..(end < NEAR ? end : NEAR) {
+                classes.near.push(classes.numbers[i])
+            }
+        }
+    }
+    return classes
+}

@@ -41,6 +41,19 @@ fn main() {
     show("(?s)a.b", "a\nb")
     show("(?m)\\A\\w+|\\w+\\z", "one\ntwo\nthree")
 
+    print("- other languages")
+    show("\\w+", "Ọlá and ZOË, 東京 + Ọ́ṣun")
+    // Here, the accents are characters of their own.
+    show("\\w+", "O\u{323}la\u{301}!")
+    show("\\bZOË\\b", "ZOËS ZOË")
+    show("(?i)zoë", "ZOË Zoë zoe")
+    show("(?i)[à-ý]+", "ÀÉ ñ x")
+    show("(?i)ọlá|σ", "ỌLÁ Σ ς")
+    show("(?i)k", "k K \u{212A}")
+    show("(?i)straße", "STRASSE STRAẞE")
+    show("\\d", "3 \u{663}")
+    print("\u{663}".parse_int().is_none())
+
     print("- new texts")
     let name = Regex.new("(\\w+), (\\w+)") else _ { return }
     print(name.replace_with("Lovelace, Ada; Hopper, Grace", swapped))
@@ -138,6 +151,17 @@ fn repeated(text: &str, count: int) -> str {
 //> (?m)^\w+$: [one] [four]
 //> (?s)a.b: [a\nb]
 //> (?m)\A\w+|\w+\z: [one] [three]
+//> - other languages
+//> \w+: [Ọlá] [and] [ZOË] [東京] [Ọ́ṣun]
+//> \w+: [Ọlá]
+//> \bZOË\b: [ZOË]
+//> (?i)zoë: [ZOË] [Zoë]
+//> (?i)[à-ý]+: [ÀÉ] [ñ]
+//> (?i)ọlá|σ: [ỌLÁ] [Σ] [ς]
+//> (?i)k: [k] [K] [K]
+//> (?i)straße: [STRAẞE]
+//> \d: [3]
+//> true
 //> - new texts
 //> Ada Lovelace; Grace Hopper
 //> [$1 a$1 b$1 ]
