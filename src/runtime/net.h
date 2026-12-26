@@ -565,8 +565,8 @@ KR_UNUSED static int kr_net_stop_reaches_all(void) {
     pthread_mutex_lock(&lock);
     if (!atomic_load(&done)) {
         int why = 0;
-        err = kr_poll_note(kr_stop_pipe[0], KR_TIME_NEVER, NULL, false, KR_NOTE_LOOKS, kr_net_stop_all,
-                           &why, sizeof(why));
+        err = kr_poll_note(kr_stop_pipe[0], KR_POLL_IN, KR_TIME_NEVER, NULL, false, KR_NOTE_LOOKS,
+                           kr_net_stop_all, &why, sizeof(why));
         atomic_store(&done, err == 0);
     }
     pthread_mutex_unlock(&lock);
@@ -585,7 +585,7 @@ KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
         /* At the end something can be there that has not been reported yet. */
         bool looks = stops || last || !kr_poll_is_empty(seen);
         if (looks) {
-            int there = kr_poll_peek(fd);
+            int there = kr_poll_peek(fd, KR_POLL_IN);
             if (there != 0) return there == KR_POLL_CLOSED ? EBADF : 0;
             if (stops) return KR_ERR_STOPPED;
             if (kr_time_left(limit) == 0) return ETIMEDOUT;
@@ -736,8 +736,11 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
  *   somebody who reads nothing.
  *
  * The bytes are counted from 0 when the time starts, and again after the early try. If nobody reads,
- * macOS still takes some KB about 5 seconds after the others. Together with earlier ones, they could
- * be enough for a part. */
+ * macOS still takes some more about 5 seconds after the others. Mostly that is less than 16 KB, but
+ * together with earlier ones it could be enough for a part. For a few connections it is about 1 MB at
+ * once. Then the time starts again, so on macOS somebody who reads nothing can stay about 5 seconds
+ * longer than the limit. A server in Rust gets these bytes too, and nothing tells them from those of
+ * somebody who reads. */
 typedef struct KrNetPace {
     int64_t timeout_ms;
     int64_t limit;
@@ -803,11 +806,27 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
     return sendmsg(fd, &message, flags);
 }
 
+/* Sends as much of both texts as there is room for, without waiting. `sent` is how many bytes that
+ * were. 0 means that there is no room, see `kr_net_park_to_write`. After an error the connection is
+ * of no more use. */
+KR_UNUSED static int kr_net_write_some(int fd, KrStrView first, KrStrView rest, size_t* sent) {
+    *sent = 0;
+    kr_net_left(&first, &rest, 0, KR_SYS_MOST);
+    if (first.len == 0 && rest.len == 0) return 0;
+    ssize_t n;
+    do n = kr_net_send(fd, first, rest);
+    while (n < 0 && errno == EINTR);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : errno;
+    *sent = (size_t)n;
+    return 0;
+}
+
 /* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
  * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
- * take at least `part` bytes within the limit. The system can report room late, after the other side
- * has read 1 to 2 MB, so the limit has to be long enough for that. After an error, some of it may
- * have been sent, so the connection is of no more use. */
+ * take at least `part` bytes within the limit. What goes out before the early try only counts if it is
+ * a whole part, see KrNetPace. The system can report room late, after the other side has read 1 to 2 MB,
+ * so the limit has to be long enough for that. After an error, some of it may have been sent, so the
+ * connection is of no more use. */
 KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     if (part == 0) return EINVAL;
     KrNetPace pace = kr_net_pace(part, timeout_ms);
@@ -848,7 +867,10 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
 }
 
 KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
-    bool more = kr_net_end_writing(*fd) == 0;
+    /* On macOS this is ENOTCONN if the program has ended writing before. The other side can still be
+     * there, and reading finds that out. */
+    int err = kr_net_end_writing(*fd);
+    bool more = err == 0 || err == ENOTCONN;
     while (more && kr_time_left(limit) > 0) {
         KrNetSeen seen = kr_net_seen(*fd, false);
         ssize_t n = kr_net_take(*fd, NULL, KR_NET_PART);
@@ -872,13 +894,13 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
 /* ---- Quiet visitors ---- */
 
 /* For `kr_net_park` below, and for tls.h. */
-KR_UNUSED static int kr_net_park_by(int fd, int64_t limit, KrNoteLooks looks, void (*run)(void* args),
-                                    const void* args, size_t size) {
+KR_UNUSED static int kr_net_park_by(int fd, unsigned what, int64_t limit, KrNoteLooks looks,
+                                    void (*run)(void* args), const void* args, size_t size) {
     _Static_assert(KR_NOTE_STOPPED == KR_ERR_STOPPED, "the same number for stopping");
     if (size < sizeof(int)) kr_fatal("the arguments have to start with a number");
     int err = kr_net_stop_reaches_all();
     if (err != 0) return err;
-    return kr_poll_note(fd, limit, &kr_stop_asked, true, looks, run, args, size);
+    return kr_poll_note(fd, what, limit, &kr_stop_asked, true, looks, run, args, size);
 }
 
 /* For a visitor who may say nothing for a long time. Until something arrives there is no
@@ -901,7 +923,17 @@ KR_UNUSED static int kr_net_park_by(int fd, int64_t limit, KrNoteLooks looks, vo
  * been read. */
 KR_UNUSED static int kr_net_park(int fd, int64_t timeout_ms, void (*run)(void* args), const void* args,
                                  size_t size) {
-    return kr_net_park_by(fd, kr_time_limit(timeout_ms), KR_NOTE_LOOKS, run, args, size);
+    return kr_net_park_by(fd, KR_POLL_IN, kr_time_limit(timeout_ms), KR_NOTE_LOOKS, run, args, size);
+}
+
+/* The same for a visitor who does not read, after `kr_net_write_some` found no more room. 0 means
+ * that there is room now, or an error. If the other side only says that it sends nothing more, that
+ * is no reason, because it can still read.
+ *
+ * Linux only reports room when a third of all is free. So after the limit, there can be room too. */
+KR_UNUSED static int kr_net_park_to_write(int fd, int64_t timeout_ms, void (*run)(void* args),
+                                          const void* args, size_t size) {
+    return kr_net_park_by(fd, KR_POLL_OUT, kr_time_limit(timeout_ms), KR_NOTE_LOOKS, run, args, size);
 }
 
 /* ---- Connections inside this computer ----

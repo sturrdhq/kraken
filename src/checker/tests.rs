@@ -115,7 +115,7 @@ fn values_moved_out_are_checked() {
 #[test]
 fn pointers_to_parts_of_one_value_are_checked() {
     let all = programs(include_str!("../../tests/programs/parts_refused.txt"));
-    assert!(all.len() > 68);
+    assert!(all.len() > 95);
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }
@@ -466,6 +466,43 @@ fn main() {{ let a = {}{middle}{} }}",
     };
     check_ok(&nest("id(B(v: ", "1", "))"));
     check_err(&nest("L.Cons(id(", "L.Nil", "))"), "cannot infer type parameter `T` for `L`");
+}
+
+/// With a limit that is far too low, a program either gets the same result as without it, or the error
+/// about the limit after some of its other errors. It never passes with less checked, and there are no
+/// errors that only follow from a version that is missing.
+#[test]
+fn a_program_over_the_limit_says_so() {
+    let mut all = programs(include_str!("../../tests/programs/generics_refused.txt"));
+    all.extend(programs(include_str!("../../tests/programs/methods_refused.txt")));
+    all.extend(programs(include_str!("../../tests/programs/closing_refused.txt")));
+    all.extend(programs(include_str!("../../tests/programs/generics_run.txt")));
+    let result = |src: &str, limit: Option<usize>| {
+        let tokens = lexer::lex(src).expect("the program lexes");
+        let program = parser::parse(&tokens).expect("the program parses");
+        let written = limit.map_or(0, |limit| generics::MAX_WRITTEN - limit);
+        let mut checker = ProgramChecker { written, ..ProgramChecker::default() };
+        checker.check_program(&program);
+        checker.diagnostics
+    };
+    let (mut same, mut stopped) = (0, 0);
+    for (name, src, _) in all {
+        let real = result(&src, None);
+        for limit in [0, 400, 700, 1000, 1500, 2000, 3000, 5000, 8000, 12000, 20000] {
+            let mut found = result(&src, Some(limit));
+            if found == real {
+                same += 1;
+                continue;
+            }
+            stopped += 1;
+            let last = found.pop().unwrap_or_else(|| panic!("{name}, {limit}: no error, but {real:?}"));
+            assert_eq!(last.message, "the program requires too many generic versions", "{name}, {limit}");
+            assert_ne!(last.span, Span::default(), "{name}, {limit}");
+            let new = found.iter().find(|d| !real.iter().any(|r| (r.span, &r.message) == (d.span, &d.message)));
+            assert!(new.is_none(), "{name}, {limit}: {new:?} is new, there were {real:?}");
+        }
+    }
+    assert!(same > 300 && stopped > 300, "{same} {stopped}");
 }
 
 #[test]

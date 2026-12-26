@@ -332,6 +332,144 @@ fn main() {
 }
 
 #[test]
+fn tls_sends_without_waiting() {
+    let dir = temp_dir("some");
+    let src = r#"
+import "std/fs"
+import { TcpListener, TcpStream, WakeReason } from "std/net"
+import "std/os"
+import "std/sync"
+import { Channel } from "std/sync"
+import { TlsCert, TlsServer, TlsStream, Trust } from "std/tls"
+
+struct Reply {
+    text: [u8]
+    /// How much of `text` is sent.
+    at: usize
+    timeout_ms: int
+    said: Channel[str]
+}
+
+/// More than the system keeps for a connection.
+fn large() -> [u8] {
+    let mut part: [u8] = []
+    for i in 0..251000 { part.push((i % 251) as u8) }
+    let mut text: [u8] = []
+    for _ in 0..64 { text.extend(&part) }
+    return text
+}
+
+fn answer(server: TlsServer, stream: TcpStream, reply: Reply) {
+    let tls = server.accept(stream, 5000) else err {
+        print("accept:", err)
+        return
+    }
+    send(tls, reply)
+}
+
+/// Sends what there is room for, and goes on in another task when there is more room.
+fn send(stream: TlsStream, reply: Reply) {
+    let mut stream = stream
+    let mut reply = reply
+    let said = reply.said.clone_handle()
+    while reply.at < reply.text.len() {
+        // The first 10 bytes are a text of their own, like the start of an answer from a web server.
+        let head = reply.at < 10 ? reply.text[reply.at..10] : reply.text[0..0]
+        let body = reply.at < 10 ? reply.text[10..] : reply.text[reply.at..]
+        let sent = stream.write_some(head, body) else _ {
+            let _ = said.send(str("the visitor is gone"))
+            return
+        }
+        if sent == 0 {
+            let timeout_ms = reply.timeout_ms
+            let _ = said.send(str("no room"))
+            stream.park_writing_with(timeout_ms, reply, go_on) else err {
+                let _ = said.send(f"not parked: {err}")
+                return
+            }
+            return
+        }
+        reply.at += sent
+    }
+    // The other way of writing can go on after it.
+    stream.write_parts("the ".bytes(), "end".bytes(), 100, 5000) else err {
+        let _ = said.send(f"the end: {err}")
+        return
+    }
+    let _ = said.send(str("all sent"))
+}
+
+fn go_on(stream: TlsStream, reply: Reply, reason: WakeReason) {
+    let is_ready = when reason { Ready { true } _ { false } }
+    if is_ready {
+        send(stream, reply)
+        return
+    }
+    let _ = reply.said.send(when reason { TimedOut { str("timed out") } _ { str("something else") } })
+}
+
+/// Waits until all tasks are done, and shows how it ended.
+fn show_end(said: &Channel[str]) {
+    let done = sync.wait_all(20000)
+    let mut last = str("no room")
+    while last == "no room" { last = said.try_recv() else str("nothing") }
+    print(last, done)
+}
+
+fn work(dir: &str) fails str {
+    let certs = [TlsCert(chain: try fs.read_file(&f"{dir}/one.pem"), key: try fs.read_file(&f"{dir}/one.key"))]
+    let server = try TlsServer.new(&certs, "")
+    let trust = try Trust.from_pem(&certs[0].chain)
+    let listener = try TcpListener.bind("127.0.0.1", 0)
+    let said = sync.channel[str](100000)
+    for timeout_ms in [10000, 100] {
+        let out = try TcpStream.connect("127.0.0.1", listener.port(), 5000)
+        let there = try listener.accept(5000)
+        let reply = Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.clone_handle())
+        sync.spawn3(answer, server.clone_handle(), there, reply)
+        let mut tls = try TlsStream.upgrade(out, "localhost", "", &trust, 5000)
+        print(said.recv_timeout(10000) else str("nothing"))
+        let mut got: [u8] = []
+        while timeout_ms > 100 && got.len() < 16064007 {
+            if (try tls.read(&mut got, 1000000, 10000)) == 0 { break }
+        }
+        show_end(&said)
+        if got.len() > 0 {
+            let text = large()
+            print(got[..16064000] == text[..], got[16064000..] == "the end".bytes())
+        }
+    }
+}
+
+fn main() {
+    let args = os.args()
+    work(&args[1]) else err {
+        print("failed:", err)
+        return
+    }
+}
+"#;
+    let built = kraken(&["build", "--release", "main.kr", "-o", "app"], src, &dir);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let certificates = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certificates");
+    let out = Command::new(dir.join("app"))
+        .arg(certificates)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "no room\nall sent true\ntrue true\nno room\ntimed out true\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_parked_connection_cannot_keep_a_borrow() {
     let dir = temp_dir("borrow");
     let src = r#"
@@ -344,6 +482,12 @@ fn leave(stream: TlsStream, name: &str) fails str {
     try stream.park_with(1000, name, woke)
 }
 
+fn go_on(stream: TlsStream, held: [&str], reason: WakeReason) {}
+
+fn send(stream: TlsStream, name: &str) fails str {
+    try stream.park_writing_with(1000, [name], go_on)
+}
+
 fn main() {}
 "#;
     let out = kraken(&["check", "main.kr"], src, &dir);
@@ -351,6 +495,10 @@ fn main() {}
     assert!(!out.status.success());
     assert!(
         text.contains("error: cannot send `&str` across tasks"),
+        "{text}"
+    );
+    assert!(
+        text.contains("error: cannot send `[&str]` across tasks"),
         "{text}"
     );
     let _ = fs::remove_dir_all(&dir);

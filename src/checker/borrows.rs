@@ -111,6 +111,12 @@ impl<'a> FnChecker<'a> {
         &self.vars[self.stand_ins.start + param].ty
     }
 
+    /// True if the data at `path` can change through the parameter, because every pointer on the way is
+    /// a `&mut`.
+    pub(super) fn can_change_through(&self, param: usize, path: &[String]) -> bool {
+        !self.registry.types_behind_mut(self.param_ty(param), path).is_empty()
+    }
+
     /// The types of the data at a borrow.
     pub(super) fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
         match self.stand_in_param(b.target) {
