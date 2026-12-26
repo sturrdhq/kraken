@@ -1540,13 +1540,20 @@ def core_prog(p, exact=False, sure=True, body=False, soon=False):
         o += [signature(f, exact, sure, body), 'scope ' + core(b, ids, ('',) + tuple(n for n, _ in f.params), (f, 1, 0, ways))]
     o += [signature(h, exact, sure) + ' stop' for h in p.types] + ['scope ' + core(p.main, ids)]
     return ' '.join([str(len(NAMES)), *map(core_ty, NAMES), str(len(now.pairs)), *(f'{f} {h}' for f, h in now.pairs)] + o)
+def ask(lean, lines):
+    """What the proven checker says about each line. It gets 20 seconds of computing time, and one more for each line. If that isn't
+    enough, each half gets its own run, until only the slow one is left."""
+    r = subprocess.run(['sh', '-c', 'ulimit -t "$0"; exec "$1"', str(20 + len(lines)), lean], input=''.join(l + '\n' for l in lines), capture_output=True, text=True)
+    if r.returncode not in (-24, -9): return r.stdout.split('\n')
+    if len(lines) == 1: return ['SLOW proof needs over 20 seconds of computing time']
+    return [l for part in (lines[:len(lines) // 2], lines[len(lines) // 2:]) for l in ask(lean, part)[:len(part)]]
 def prove(lean, progs):
     """What the proven checker says about each program. A function's signature is part of the program, so any that it accepts will do."""
     res = [''] * len(progs); left = list(range(len(progs))); hows = (True, True, False), (False, True, False), (True, False, False), (False, False, False), (True, True, True), (False, True, True)
     for how in [(*h, soon) for soon in (False, True) for h in hows]:
         if how == (*hows[0], True): left = [i for i in left if any(n[0] == 'let' and n[3][0] == 'part' for b in progs[i].bodies() for n in nodes(b))]
         if not left: break
-        out = subprocess.run([lean], input=''.join(core_prog(progs[i], *how) + '\n' for i in left), capture_output=True, text=True).stdout.split('\n')
+        out = ask(lean, [core_prog(progs[i], *how) for i in left])
         for i, l in zip(left, out):
             if not res[i] or l.startswith('accept'): res[i] = l
         left = [i for i in left if not res[i].startswith('accept')]

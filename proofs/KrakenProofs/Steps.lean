@@ -972,12 +972,15 @@ theorem Inv.extract {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ �
     · obtain ⟨r0, _, h3, _⟩ := origa π p h1; exact (bad (was h3)).elim
     · exact h1
 
-/-- Put the held value `v` in the place of `u`, and hold `u`. The type there can change, if `hwt` and `htgt` hold. -/
+/-- Put the held value `v` in the place of `u`, and hold `u`. The type there can change, if `hwt` and `htgt` hold. `hdep` is
+about the pointers that stay where they are. -/
 theorem Inv.swapTo {k : Nat} {Γ Γ' : Env} {s : St} {v : Val} {i : Info} (h : Inv k (Γ ++ [i]) (s.hold v))
     (hk : k ≤ Γ.length) (hgi : i.good = true) {j : Info} (henv : EnvOk 0 (Γ' ++ [j])) (hlen : Γ'.length = Γ.length)
     (hget : ∀ {b : Nat} {j : Info}, Γ'[b]? = some j → ∃ i : Info, Γ[b]? = some i ∧ i.good = j.good ∧
-      i.ok = j.ok ∧ i.lent = j.lent ∧ i.gone = j.gone ∧ Cov i.tgt j.tgt)
+      i.ok = j.ok ∧ i.lent = j.lent ∧ i.gone = j.gone)
     {l : Loc} {t : Ty} (hr : Room k (Γ ++ [i]) (s.hold v) l t) {u : Val}
+    (hdep : ∀ {b ρ i j w}, Γ[b]? = some i → Γ'[b]? = some j → ¬ (b = l.root ∧ l.path <+: ρ) → (s.vals b).get ρ = some w →
+      ∀ {thr x P nr m}, Ent i.tgt thr x P ρ nr m → Ent j.tgt thr x P ρ nr m)
     (hat : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp)) (hu : u.wt false j.ty) (hv : v ≠ .moved)
     (hwt : ∀ {b : Nat} {j : Info}, Γ'[b]? = some j → (s.write l v).vals b ≠ .moved → ((s.write l v).vals b).wt false j.ty)
     (htgt : ∀ {q b ρ}, Live (Γ ++ [i]) (s.hold v) q b ρ → Target s q → Target (s.write l v) q)
@@ -1050,7 +1053,7 @@ theorem Inv.swapTo {k : Nat} {Γ Γ' : Env} {s : St} {v : Val} {i : Info} (h : I
       exact hwt h2 hm
     · rw [hold_vals, ite_eq_left hn1.symm]; exact hu
   · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨rfl, rfl⟩
-    · obtain ⟨i', h3, _, _, _, h5, _⟩ := hget h2
+    · obtain ⟨i', h3, _, _, _, h5⟩ := hget h2
       have h4 := h.gone ((get_old (lookup_lt h3)).trans h3) (h5.trans hi)
       rw [hold_vals, ite_eq_right (by omega)] at h4
       rw [hold_vals, ite_eq_right (by have : (s.write l v).n = s.n := rfl; omega)]
@@ -1070,9 +1073,9 @@ theorem Inv.swapTo {k : Nat} {Γ Γ' : Env} {s : St} {v : Val} {i : Info} (h : I
     · refine ⟨b, ρ, .inr (.inr ⟨h1, h2, rfl, rfl⟩), h3, tgt h3, fun _ _ _ hd => (dep_old (by omega)).mpr ?_⟩
       obtain ⟨i', g1, g2⟩ := (dep_old h2).mp hd
       have g3 : Γ'[b]? = some Γ'[b] := List.getElem?_eq_getElem (by omega)
-      obtain ⟨i'', g4, _, _, _, _, g5⟩ := hget g3
-      rw [g1] at g4; cases g4
-      exact ⟨_, g3, g2.mono g5⟩
+      have g4 := h3.2
+      rw [hold_vals, ite_eq_right (by omega)] at g4
+      exact ⟨_, g3, hdep g1 g3 h1 g4 g2⟩
   · rcases h1 with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨h1, h3, rfl, rfl⟩ <;>
       rcases h2 with ⟨rfl, h5, h6⟩ | ⟨rfl, h5, h6⟩ | ⟨h2, h4, h5, h6⟩
     · exact ⟨rfl, h6.symm⟩
@@ -1108,7 +1111,9 @@ theorem Inv.swap {k : Nat} {Γ Γ' : Env} {s : St} {v : Val} {i : Info} (h : Inv
       Ent j.tgt thr x P r q.to.noRef q.mutable) :
     Inv k (Γ' ++ [j]) ((s.write l v).hold u) := by
   have hn : s.n = Γ.length := by simpa using h.len
-  refine h.swapTo hk hgi henv hlen (fun hb => let ⟨i, h1, _, h2⟩ := hget hb; ⟨i, h1, h2⟩) hr hat (hj ▸ hu) (wt_not_moved hv)
+  refine h.swapTo hk hgi henv hlen (fun hb => let ⟨i, h1, _, h2, h3, h4, h5, _⟩ := hget hb; ⟨i, h1, h2, h3, h4, h5⟩) hr
+    (fun hi hb _ _ _ _ _ _ _ he => by obtain ⟨_, h1, _, _, _, _, _, h2⟩ := hget hb; cases hi.symm.trans h1; exact he.mono h2)
+    hat (hj ▸ hu) (wt_not_moved hv)
     (fun {b j'} hb hm => ?_) (fun hq h1 => h1.write hat hu hv (hr.around hq)) hng dv du
   obtain ⟨i', h3, h5, _⟩ := hget hb
   have hb' := lookup_lt h3
