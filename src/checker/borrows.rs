@@ -1332,10 +1332,8 @@ fn use_in_expr(expr: &Expr, name: &str, skip: &[Span]) -> Option<Span> {
         }
         ExprKind::When { scrutinee, arms } => read(scrutinee).or_else(|| {
             arms.iter().find_map(|arm| {
-                let shadowed = match &arm.pattern {
-                    Pattern::Variant { bindings, .. } => bindings.iter().any(|b| b.name == name),
-                    _ => false,
-                };
+                let names = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == name));
+                let shadowed = arm.patterns().any(names);
                 block_reads(&arm.body).filter(|_| !shadowed)
             })
         }),

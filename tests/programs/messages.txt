@@ -882,3 +882,76 @@ pub fn make() -> User { return User(name: 1) }
 //> 1 | pub struct User { pub name: int }
 //>   |                       ---- defined here
 //>   = help: did you mean `name`?
+
+=== none and else
+fn main() {
+    let v = none else 3
+}
+//> error: this is always `none`
+//>  --> main.kr:2:13
+//>   |
+//> 2 |     let v = none else 3
+//>   |             ^^^^
+//>   = help: use only the part after `else`
+
+=== main with another error
+enum E { Bad }
+fn main() fails E { fail E.Bad }
+//> error: `main` can only fail with `str`, found `E`
+//>  --> main.kr:2:17
+//>   |
+//> 2 | fn main() fails E { fail E.Bad }
+//>   |                 ^
+//>   = help: write `fails str`, and turn other errors into text
+
+=== a name on one side of a pattern
+enum T { A(n: int, m: int), B(n: int, m: int), C }
+fn main() {
+    let t = T.A(1, 2)
+    when t {
+        A(n, _) | B(_, _) {}
+        C {}
+    }
+}
+//> error: `n` is missing from this side of the `|`
+//>  --> main.kr:5:19
+//>   |
+//> 5 |         A(n, _) | B(_, _) {}
+//>   |           -       ^^^^^^^
+//>   |           |
+//>   |           named here
+//>   = help: use the same names on every side, or `_` for a value that you don't need
+
+=== a name twice in a pattern
+enum T { A(n: int, m: int), B(n: int, m: int), C }
+fn main() {
+    let t = T.A(1, 2)
+    when t {
+        A(n, n) {}
+        _ {}
+    }
+}
+//> error: there are two variables called `n` in this pattern
+//>  --> main.kr:5:14
+//>   |
+//> 5 |         A(n, n) {}
+//>   |           -  ^
+//>   |           |
+//>   |           first one here
+
+=== a value twice
+fn main() {
+    let n = 3
+    when n {
+        1 | 2 { print("a") }
+        2 | 3 { print("b") }
+        _ {}
+    }
+}
+//> error: duplicate `when` arm for `2`
+//>  --> main.kr:5:9
+//>   |
+//> 4 |         1 | 2 { print("a") }
+//>   |             - first arm here
+//> 5 |         2 | 3 { print("b") }
+//>   |         ^

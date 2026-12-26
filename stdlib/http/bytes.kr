@@ -12,6 +12,16 @@ fn add_text(out: &mut [u8], text: &str) {
     for i in 0..text.len() { out.push(text.byte(i) else 0) }
 }
 
+/// Adds the digits of a number.
+fn add_number(out: &mut [u8], number: usize) {
+    let mut size = 1usize
+    while number / size >= 10 { size *= 10 }
+    while size > 0 {
+        out.push(0x30 + (number / size % 10) as u8)
+        size /= 10
+    }
+}
+
 /// Does the same as `to_text` for the bytes from `start` up to `end`.
 fn text_between(bytes: &[u8], start: usize, end: usize) -> str? {
     let mut out = str("")

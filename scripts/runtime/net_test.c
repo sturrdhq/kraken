@@ -27,6 +27,17 @@
 #include "text.h"
 #include "sys.h"
 #include "clock.h"
+#include <poll.h>
+
+/* How often the runtime asks `poll`, see `wait_asks`. */
+static atomic_int polls;
+
+static int counted_poll(struct pollfd* p, nfds_t n, int ms) {
+    atomic_fetch_add(&polls, 1);
+    return poll(p, n, ms);
+}
+#define poll(p, n, ms) counted_poll(p, n, ms)
+
 #include "sync.h"
 #include <netdb.h>
 #include <sys/resource.h>
@@ -1563,6 +1574,223 @@ static void share(void) {
     kr_net_close(&listener);
 }
 
+/* ---- wait ---- */
+
+#define WAITERS 200
+#define WAIT_ROUNDS 300
+static int wait_a[WAITERS];
+static int wait_b[WAITERS];
+static atomic_int wait_ended;
+static atomic_bool wait_over;
+
+/* A report without anything to read, as if somebody had just read it. */
+static void wait_reports(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    while (!atomic_load(&wait_over)) {
+        kr_poll_event(fd, KR_POLL_IN, 5, NULL);
+        kr_task_sleep_ms(1);
+    }
+}
+
+static void wait_writes(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    kr_task_sleep_ms(20);
+    CHECK(kr_net_write(fd, lit("x"), 1000) == 0, "write");
+}
+
+/* It says that there is something only if that is true, and always if it is. */
+static void wait_true(void* args) {
+    (void)args;
+    int a;
+    int b;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    pair(&a, &b);
+    CHECK(kr_net_wait(a, 0) == ETIMEDOUT && kr_net_wait(a, 20) == ETIMEDOUT, "nothing on a new one");
+    wait_once(a);
+    for (int i = 0; i < WAIT_ROUNDS; i++) {
+        if (i % 3 == 0) kr_poll_event(a, KR_POLL_IN, 5, NULL);
+        CHECK(kr_net_wait(a, i % 2) == ETIMEDOUT, "nothing is there");
+        CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+        struct pollfd p = {a, POLLIN, 0};
+        CHECK(poll(&p, 1, 20000) == 1, "it arrives");
+        CHECK(kr_net_wait(a, i % 2) == 0, "it is there, even if nobody has reported it");
+        CHECK(kr_net_read(a, &got, 100, 0, &n) == 0 && n == 1, "read");
+    }
+    atomic_store(&wait_over, false);
+    kr_spawn(wait_reports, &a, sizeof(a));
+    CHECK(kr_net_wait(a, 100) == ETIMEDOUT, "still nothing is there");
+    CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+    CHECK(kr_net_wait(a, -1) == 0 && kr_net_read(a, &got, 100, 0, &n) == 0 && n == 1, "now it is");
+    atomic_store(&wait_over, true);
+    kr_task_sleep_ms(50); /* until the other one does not use `a` any more */
+
+    /* The report comes later than the limit: here it never comes. */
+#if defined(__linux__)
+    struct epoll_event e = {0, {0}};
+    CHECK(epoll_ctl(atomic_load(&kr_poll_all.fd), EPOLL_CTL_DEL, a, &e) == 0, "no reports");
+#else
+    struct kevent e;
+    EV_SET(&e, a, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
+#endif
+    kr_spawn(wait_writes, &b, sizeof(b));
+    CHECK(kr_net_wait(a, 200) == 0, "it looks once more at the end");
+    kr_str_drop(&got);
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* Also the end, an error, and what is no connection. */
+static void wait_others(void* args) {
+    (void)args;
+    for (int i = 0; i < 40; i++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        if (i % 2 == 0) CHECK(kr_net_wait(a, 1) == ETIMEDOUT, "nothing yet");
+        if (i % 4 < 2) kr_net_close(&b);
+        else cut(&b);
+        CHECK(kr_net_wait(a, 20000) == 0 && kr_net_wait(a, 0) == 0, "the end counts, every time");
+        cut(&a);
+    }
+    uint16_t port;
+    int visitor;
+    int listener = listen_on("127.0.0.1", &port);
+    CHECK(kr_net_wait(listener, 0) == ETIMEDOUT && kr_net_wait(listener, 20) == ETIMEDOUT, "nobody");
+    CHECK(kr_net_connect(lit("127.0.0.1"), port, 20000, &visitor) == 0, "connect");
+    CHECK(kr_net_wait(listener, 20000) == 0, "a visitor");
+    kr_net_close(&visitor);
+    kr_net_close(&listener);
+
+    int udp;
+    KrNetAddress to;
+    CHECK(kr_net_udp_bind(lit("127.0.0.1"), 0, &udp) == 0 && kr_net_own_address(udp, &to) == 0, "udp");
+    CHECK(kr_net_wait(udp, 1) == ETIMEDOUT, "no message");
+    CHECK(kr_net_udp_send(udp, lit(""), &to, 1000) == 0, "send");
+    CHECK(kr_net_wait(udp, 20000) == 0, "an empty message is one too");
+    kr_net_close(&udp);
+}
+
+static void wait_answers(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    while (kr_net_wait(fd, 60000) == 0 && kr_net_read(fd, &got, 100, 20000, &n) == 0 && n > 0) {
+        CHECK(kr_net_write(fd, lit("answer"), 20000) == 0, "answer");
+    }
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+}
+
+/* A question to the system for each request would be a good part of the whole answer. */
+static void wait_asks(void* args) {
+    (void)args;
+    int a;
+    int b;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    pair(&a, &b);
+    int before = atomic_load(&polls);
+    kr_spawn(wait_answers, &a, sizeof(a));
+    for (int i = 0; i < WAIT_ROUNDS; i++) {
+        CHECK(kr_net_write(b, lit("question"), 20000) == 0, "ask");
+        CHECK(kr_net_read(b, &got, 100, 20000, &n) == 0 && n == 6, "the answer");
+    }
+    int asked = atomic_load(&polls) - before;
+#if defined(__linux__)
+    const int most = WAIT_ROUNDS + WAIT_ROUNDS / 10; /* there, `poll` is what looks at the end */
+#else
+    const int most = WAIT_ROUNDS / 10;
+#endif
+    if (asked > most) fprintf(stderr, "%d questions for %d requests\n", asked, WAIT_ROUNDS);
+    CHECK(asked <= most, "it only asks if it has to");
+    kr_str_drop(&got);
+    kr_net_close(&b);
+}
+
+static atomic_bool wait_stop;
+
+static void wait_for_stop(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    struct pollfd p = {fd, POLLIN, 0};
+    unsigned long long seen = kr_poll_state(fd);
+    int won = kr_poll_park(&p, 1, &seen, kr_time_limit(60000), &wait_stop);
+    CHECK(won == KR_POLL_STOPPED || won == KR_POLL_LOOK, "it hears that it should stop");
+    atomic_fetch_add(&wait_ended, 1);
+}
+
+static void wait_until_stopped(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    CHECK(kr_net_wait(fd, fd % 2 == 0 ? -1 : 60000) == KR_ERR_STOPPED, "it stops");
+    atomic_fetch_add(&wait_ended, 1);
+}
+
+static void wait_for_request(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    CHECK(kr_net_wait(fd, 0) == 0, "a request that is here comes first");
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(fd, &got, 100, 0, &n) == 0 && n == 4, "read");
+    CHECK(kr_net_wait(fd, -1) == KR_ERR_STOPPED, "and then it stops");
+    kr_str_drop(&got);
+    atomic_fetch_add(&wait_ended, 1);
+}
+
+static void waiting(void) {
+    kr_spawn(wait_true, NULL, 0);
+    kr_spawn(wait_others, NULL, 0);
+    CHECK(kr_tasks_wait(180000), "it ends");
+    kr_spawn(wait_asks, NULL, 0);
+    CHECK(kr_tasks_wait(180000), "it ends");
+
+    /* Some start to wait in the same moment. */
+    for (int i = 0; i < WAITERS; i++) pair(&wait_a[i], &wait_b[i]);
+    for (int round = 0; round < WAIT_ROUNDS; round++) {
+        atomic_store(&wait_stop, false);
+        atomic_store(&wait_ended, 0);
+        for (int i = 0; i < 20; i++) kr_spawn(wait_for_stop, &wait_a[i], sizeof(int));
+        if (round % 4 == 0) kr_time_sleep_ms(1);
+        atomic_store(&wait_stop, true);
+        kr_poll_stop_all();
+        CHECK(kr_tasks_wait(20000) && atomic_load(&wait_ended) == 20, "nobody is forgotten");
+    }
+
+    atomic_store(&wait_ended, 0);
+    for (int i = 0; i < WAITERS / 2; i++) kr_spawn(wait_until_stopped, &wait_a[i], sizeof(int));
+    for (int i = 0; i < WAITERS / 2; i++) {
+        int64_t start = kr_time_timer_ns();
+        while (waiting_for(wait_a[i]) == 0) {
+            CHECK(ms_since(start) < 20000, "it waits");
+            kr_time_sleep_ms(1);
+        }
+    }
+    CHECK(waiting_for(kr_stop_pipe[0]) == 1, "only one waits for the pipe");
+    CHECK(atomic_load(&wait_ended) == 0, "not yet");
+    CHECK(kr_net_stop() == 0, "stop");
+    for (int i = WAITERS / 2; i < WAITERS; i++) {
+        if (i % 2 == 0) {
+            kr_spawn(wait_until_stopped, &wait_a[i], sizeof(int));
+            continue;
+        }
+        CHECK(kr_net_write(wait_b[i], lit("last"), 1000) == 0, "write");
+        struct pollfd p = {wait_a[i], POLLIN, 0};
+        CHECK(poll(&p, 1, 20000) == 1, "it arrives");
+        kr_spawn(wait_for_request, &wait_a[i], sizeof(int));
+    }
+    CHECK(kr_tasks_wait(20000) && atomic_load(&wait_ended) == WAITERS, "everybody stops");
+    for (int i = 0; i < WAITERS; i++) {
+        cut(&wait_a[i]);
+        cut(&wait_b[i]);
+    }
+}
+
 #define BUSY 40
 static atomic_int busy_got;
 static atomic_bool busy_over;
@@ -2391,6 +2619,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();
+    else if (strcmp(mode, "wait") == 0) waiting();
     else if (strcmp(mode, "ends") == 0) ends();
     else if (strcmp(mode, "udp") == 0) udp();
     else if (strcmp(mode, "unix") == 0) unix_sockets();

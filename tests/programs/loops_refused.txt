@@ -1,4 +1,5 @@
 // Loops that must be refused, each with the message it must get after `//>`.
+
 === map_stores_its_own_key
 fn main() {
     let mut m: [str: [&str]] = [:]
@@ -348,3 +349,121 @@ fn f(n: int) -> int {
 
 fn main() {}
 //> `f` does not return a value on every path
+
+=== the_same_part_of_an_item_twice
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs {
+        kept.push(&mut x.s)
+        kept.push(&mut x.s)
+    }
+    print(kept.len())
+}
+//> cannot mutably borrow `x.s` while it is mutably borrowed
+
+=== an_item_that_is_still_borrowed
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs {
+        kept.push(&mut x.s)
+        x.s.push('b')
+    }
+    print(kept.len())
+}
+//> cannot mutably borrow `x.s` while it is mutably borrowed
+
+=== the_list_while_parts_of_its_items_are_kept
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs { kept.push(&mut x.s) }
+    xs = []
+    print(kept.len())
+}
+//> cannot reassign `xs` while it is mutably borrowed
+
+=== also_after_a_break
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs {
+        kept.push(&mut x.s)
+        break
+    }
+    xs = []
+    print(kept.len())
+}
+//> cannot reassign `xs` while it is mutably borrowed
+
+=== the_inner_list_while_parts_of_its_items_are_kept
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+struct Box2 { ys: [Item] }
+
+fn main() {
+    let mut xs = [Box2(ys: items())]
+    let mut kept: [&mut str] = []
+    for x in &mut xs {
+        for y in &mut x.ys { kept.push(&mut y.s) }
+        x.ys = []
+    }
+    print(kept.len())
+}
+//> cannot mutate `x.ys` while it is mutably borrowed
+
+=== an_iterator_that_can_give_the_same_item_twice
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+struct It {
+    s: Item
+    n: int
+
+    fn next(&mut self) -> (&mut Item)? {
+        self.n += 1
+        if self.n > 3 { return none }
+        return &mut self.s
+    }
+}
+
+fn main() {
+    let mut it = It(s: Item(s: str("a"), n: 1), n: 0)
+    let mut kept: [&mut str] = []
+    for x in &mut it { kept.push(&mut x.s) }
+    print(kept.len())
+}
+//> cannot mutably borrow the iterator of this loop while it is mutably borrowed
+
+=== one_item_in_an_inner_loop
+struct Item { s: str, n: int }
+
+fn items() -> [Item] { return [Item(s: str("a"), n: 1), Item(s: str("b"), n: 2)] }
+
+fn main() {
+    let mut xs = items()
+    let mut kept: [&mut str] = []
+    for x in &mut xs { for i in 0..2 { kept.push(&mut x.s) } }
+    print(kept.len())
+}
+//> cannot mutably borrow `x.s` while it is mutably borrowed
