@@ -498,8 +498,9 @@ fn main() {
     let out = sync.channel[str](1)
     for i in 0usize..4 {
         sync.spawn3(visitor, shared.clone_handle(), out.clone_handle(), i)
-        print(out.recv() else str("closed"))
+        // The task closes the rest after it sends.
         assert(sync.wait_all(60000))
+        print(out.recv() else str("closed"))
     }
 }
 "#;
