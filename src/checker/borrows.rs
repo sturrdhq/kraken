@@ -21,15 +21,58 @@ impl<'a> FnChecker<'a> {
 
     /// Keeps `entry` locked until `unlock_to` lets go of it.
     pub(super) fn lock(&mut self, entry: BorrowEntry, in_call: bool) {
-        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call });
+        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call, of_loop: None });
         self.next_lock += 1;
+    }
+
+    /// Locks what the `for` loop goes over that starts now.
+    pub(super) fn lock_for_loop(&mut self, entry: BorrowEntry) {
+        self.lock(entry, false);
+        self.scoped_locks.last_mut().unwrap().of_loop = Some(self.remaining_scopes.len());
     }
 
     fn active_locks(&self) -> impl Iterator<Item = &ScopedLock> {
         let has_ended = |lock: &ScopedLock| {
             self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
+                || lock.of_loop.is_some_and(|at| self.has_no_next_round(at))
         };
         self.scoped_locks.iter().filter(move |lock| !has_ended(lock))
+    }
+
+    /// True if the loop at `at` in `remaining_scopes` surely ends in this round, because the statements after this one
+    /// lead to a `break` or a `return`. Then nothing reads what it goes over any more.
+    fn has_no_next_round(&self, at: usize) -> bool {
+        let scopes = &self.remaining_scopes;
+        let mut i = scopes.len();
+        if i <= at {
+            return true; // A `break` is being checked.
+        }
+        while i > at + 1 {
+            i -= 1;
+            // Behind the end of an inner loop come the statements after it.
+            if scopes[i].loop_depth.is_some() {
+                continue;
+            }
+            // In a branch of an `if`, the other branches don't run any more.
+            let inside = scopes.get(i + 1).and_then(|inner| inner.remaining.first());
+            let is_over = |first: &Stmt| match (&first.kind, inside) {
+                (StmtKind::Expr { expr, .. }, Some(inside)) => is_in_branch(expr, inside.span.start),
+                _ => false,
+            };
+            let rest = match scopes[i].remaining {
+                [first, rest @ ..] if is_over(first) => rest,
+                all => all,
+            };
+            match way_out(rest) {
+                None => {}
+                Some(WayOut::Function) => return true,
+                Some(way) => match (at + 1..i).rev().find(|&at| scopes[at].loop_depth.is_some()) {
+                    Some(inner_loop) => i = inner_loop,
+                    None => return way == WayOut::Loop,
+                },
+            }
+        }
+        false
     }
 
     /// Ends the locks that went through the `&mut` in the variable `id`, because it gets another one.
@@ -1236,6 +1279,72 @@ enum NextUse {
 
 /// Looked up as a name, this finds any `break` or `continue` that leaves the statements.
 const JUMP: &str = "break";
+/// The same for `continue` alone.
+const NEXT_ROUND: &str = "continue";
+
+/// Where statements surely lead before they reach their end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WayOut {
+    /// Out of the function.
+    Function,
+    /// Out of the function or out of the loop.
+    Loop,
+    /// There is a `continue` on the way, so there can be another round.
+    Unsure,
+}
+
+fn way_out(stmts: &[Stmt]) -> Option<WayOut> {
+    stmts.iter().find_map(|stmt| {
+        if use_in_stmts(std::slice::from_ref(stmt), NEXT_ROUND, &[]).is_some() {
+            return Some(WayOut::Unsure);
+        }
+        match &stmt.kind {
+            StmtKind::Return(_) | StmtKind::Fail(_) => Some(WayOut::Function),
+            StmtKind::Break => Some(WayOut::Loop),
+            StmtKind::Expr { expr, .. } => way_out_of_all(expr),
+            _ => None,
+        }
+    })
+}
+
+/// The same for an `if` or a `when`, if each of its branches leads out.
+fn way_out_of_all(expr: &Expr) -> Option<WayOut> {
+    let both = |a: WayOut, b: WayOut| if a == b { a } else { WayOut::Loop };
+    match &expr.kind {
+        ExprKind::Block(block) => way_out(&block.stmts),
+        ExprKind::If { then_branch, else_branch, .. } => {
+            let other = match &**else_branch.as_ref()? {
+                ElseBranch::If(expr) => way_out_of_all(expr)?,
+                ElseBranch::Block(block) => way_out(&block.stmts)?,
+            };
+            Some(both(way_out(&then_branch.stmts)?, other))
+        }
+        ExprKind::When { arms, .. } => {
+            let mut ways = arms.iter().map(|arm| way_out(&arm.body.stmts));
+            let first = ways.next()??;
+            ways.try_fold(first, |all, way| Some(both(all, way?)))
+        }
+        _ => None,
+    }
+}
+
+/// True if the position `at` is in a branch of this `if` or `when`. Nothing of it runs after that branch.
+fn is_in_branch(expr: &Expr, at: usize) -> bool {
+    let is_in = |block: &Block| block.span.start <= at && at < block.span.end;
+    match &expr.kind {
+        ExprKind::Block(block) => is_in(block),
+        ExprKind::If { then_branch, else_branch, .. } => {
+            is_in(then_branch)
+                || match else_branch.as_deref() {
+                    Some(ElseBranch::If(expr)) => is_in_branch(expr, at),
+                    Some(ElseBranch::Block(block)) => is_in(block),
+                    None => false,
+                }
+        }
+        ExprKind::When { arms, .. } => arms.iter().any(|arm| is_in(&arm.body)),
+        _ => false,
+    }
+}
 
 /// What the statements do first with the value that `name` has now. Parts in `skip` are over already,
 /// or on another branch.
@@ -1264,14 +1373,15 @@ fn next_use(stmts: &[Stmt], name: &str, skip: &[Span]) -> NextUse {
             }
             StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => read(e),
             StmtKind::Return(None) => None,
-            StmtKind::Break | StmtKind::Continue => (name == JUMP).then_some(stmt.span),
+            StmtKind::Break => (name == JUMP).then_some(stmt.span),
+            StmtKind::Continue => (name == JUMP || name == NEXT_ROUND).then_some(stmt.span),
             // A `break` inside a loop only leaves that loop.
             StmtKind::While { cond, body } => {
-                read(cond).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP))
+                read(cond).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP && name != NEXT_ROUND))
             }
             StmtKind::For { binding, value, iter, body } => {
                 let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
-                read(iter).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP && !hidden))
+                read(iter).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP && name != NEXT_ROUND && !hidden))
             }
         };
         if let Some(span) = found {
