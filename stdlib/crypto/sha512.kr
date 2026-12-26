@@ -11,6 +11,7 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
 pub fn sha512_hex(data: &[u8]) -> str {
     let digest = sha512(data)
     let mut bytes: [u8] = []
+    bytes.reserve(64)
     for i in 0usize..64 { bytes.push(digest[i]) }
     return encode_hex(&bytes)
 }

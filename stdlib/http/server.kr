@@ -16,8 +16,9 @@ pub struct ServerConfig {
     // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
     // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
-    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for the
-    // longest time, but only after at least 2 seconds without any. Less than 64 KB isn't progress. If nobody is that
+    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at
+    // least 2 seconds. It begins with the size that needs the most memory together, for example many large responses,
+    // and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that
     // silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to
     // wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a
     // very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory

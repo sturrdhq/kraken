@@ -1131,6 +1131,9 @@ KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
+KR_CALM extern bool kr_rt_can_have(size_t bytes);
+KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
 
 /* None of the following crashes, or only in a way that ends the whole program. */
 KR_NOINLINE KR_COLD KR_CALM extern _Noreturn void kr_rt_fatal(const char* msg);
@@ -1192,6 +1195,9 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_panic_array_oob kr_rt_panic_array_oob
 #define kr_panic_assert kr_rt_panic_assert
 #define kr_panic_part kr_rt_panic_part
+#define kr_panic_room kr_rt_panic_room
+#define kr_can_have kr_rt_can_have
+#define kr_room kr_rt_room
 #define kr_fatal kr_rt_fatal
 #define kr_xmalloc kr_rt_xmalloc
 #define kr_xcalloc kr_rt_xcalloc
@@ -1481,7 +1487,14 @@ KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
     b->len += s.len;
 }
 KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
-    kr_text_reserve(b, 4u);
+    if (KR_LIKELY(c <= 0x7Fu)) {
+        size_t len = b->len;
+        if (KR_UNLIKELY(len == b->cap)) kr_text_reserve(b, 1u);
+        b->ptr[len] = (uint8_t)c;
+        b->len = len + 1u;
+        return;
+    }
+    kr_text_reserve(b, 2u + (c > 0x7FFu) + (c > 0xFFFFu));
     b->len += kr_utf8_encode(c, b->ptr + b->len);
 }
 KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
@@ -1546,6 +1559,9 @@ _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_pani
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at) { kr_panic_assert(msg, at); }
 _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at) { kr_panic_part(from, to, len, at); }
+_Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at) { kr_panic_room(more, one, many, at); }
+bool kr_rt_can_have(size_t bytes) { return kr_can_have(bytes); }
+size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) { return kr_room(len, cap, more, size, one, many, at); }
 _Noreturn void kr_rt_fatal(const char* msg) { kr_fatal(msg); }
 
 void* kr_rt_xmalloc(size_t size) { return kr_xmalloc(size); }

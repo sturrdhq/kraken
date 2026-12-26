@@ -80,6 +80,7 @@ pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], len: usize) -> [u8] fails
     let keyed = KeyedSha256.new(prk)
     let blocks = (len + 31) / 32
     let mut out: [u8] = []
+    out.reserve(len)
     let mut prev = [0u8; 32]
     for counter in 1usize..blocks + 1 {
         let mut text = keyed.inner.copy()
@@ -121,6 +122,7 @@ pub fn pbkdf2_hmac_sha256(
 
     let blocks = (out_len + 31) / 32
     let mut out: [u8] = []
+    out.reserve(out_len)
     for block_idx in 1usize..blocks + 1 {
         let bi = block_idx as u32
         let mut first = salted.copy()

@@ -363,6 +363,7 @@ fn argon2_h_prime_1024(seed72: &[u8; 72], out: &mut [u64; 128]) {
 /// Computes Argon2 H'(out_len, data1024) for arbitrary `out_len >= 4`.
 fn argon2_h_prime_bytes(data: &[u8; 1024], out_len: usize) -> [u8] {
     let mut out: [u8] = []
+    out.reserve(out_len)
     if out_len <= 64 {
         let mut h = Blake2b.new(out_len)
         h.update_le32(out_len as u32)

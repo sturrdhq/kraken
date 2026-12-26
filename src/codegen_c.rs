@@ -978,6 +978,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
             }
+            IrInst::Reserve { ty, .. } => self.register_type(ty),
             IrInst::ListJoin { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
                 self.register_type(&Type::Str);
@@ -1838,6 +1839,7 @@ impl<'a> CGenerator<'a> {
         for (op, elem) in &changes {
             self.emit_list_change(*op, elem);
         }
+        self.emit_reserve_helpers();
 
         let arrays = self.arrays.clone();
         for (elem, len) in &arrays {
@@ -1899,9 +1901,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_SPLIT_EXTERN);
         }
 
-        for key in self.map_key_kinds() {
-            self.emit_map_key_methods(&key);
-        }
+        self.emit_all_map_key_methods();
         let maps = self.maps.clone();
         for (k, v) in &maps {
             self.emit_map_methods(k, v);
@@ -1965,6 +1965,7 @@ impl<'a> CGenerator<'a> {
         for (op, elem) in &changes {
             self.emit_list_change(*op, elem);
         }
+        self.emit_reserve_helpers();
 
         // 1b. Monomorphized fixed-size Array methods
         let arrays = self.arrays.clone();
@@ -1993,9 +1994,7 @@ impl<'a> CGenerator<'a> {
         }
 
         // 2. Monomorphized Map methods
-        for key in self.map_key_kinds() {
-            self.emit_map_key_methods(&key);
-        }
+        self.emit_all_map_key_methods();
         let maps = self.maps.clone();
         for (k, v) in &maps {
             self.emit_map_lookups(k, v);
@@ -2537,6 +2536,41 @@ impl<'a> CGenerator<'a> {
         .unwrap();
     }
 
+    /// The lists, texts and maps that have a `.reserve(n)` in the program.
+    fn reserved_types(&self) -> Vec<Type> {
+        let mut types: Vec<Type> = Vec::new();
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+            if let IrInst::Reserve { ty, .. } = inst
+                && !types.contains(ty)
+            {
+                types.push(ty.clone());
+            }
+        }
+        types
+    }
+
+    /// `reserve` for lists and `str`. The one for maps is in `emit_map_key_methods`.
+    fn emit_reserve_helpers(&mut self) {
+        for ty in self.reserved_types() {
+            let (name, data, item, words) = match &ty {
+                Type::List(item) => (format!("kr_list_{}", self.mangle(item)), "data", self.c_type(item), r#""item", "items""#),
+                Type::Str => ("kr_str".to_string(), "ptr", "uint8_t".to_string(), r#""byte", "bytes""#),
+                _ => continue,
+            };
+            let object = self.c_type(&ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline void {name}_reserve({object}* l, size_t more, const KrAt* at) {{\n\
+                 \x20   if (more <= l->cap - l->len) return;\n\
+                 \x20   size_t cap = kr_room(l->len, l->cap, more, sizeof({item}), {words}, at);\n\
+                 \x20   l->{data} = ({item}*)kr_xrealloc(l->{data}, l->cap * sizeof({item}), cap * sizeof({item}));\n\
+                 \x20   l->cap = cap;\n\
+                 }}\n"
+            )
+            .unwrap();
+        }
+    }
+
     /// The function for one of the methods in `ListOp`. Only the ones that are used are written out.
     fn emit_list_change(&mut self, op: ListOp, elem: &Type) {
         let m = self.mangle(elem);
@@ -2684,19 +2718,28 @@ impl<'a> CGenerator<'a> {
         matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
     }
 
+    fn emit_all_map_key_methods(&mut self) {
+        let reserved = self.reserved_types();
+        for key in self.map_key_kinds() {
+            let reserve = reserved.iter().any(|ty| matches!(ty, Type::Map(k, _) if self.map_keys(k) == self.map_keys(&key)));
+            self.emit_map_key_methods(&key, reserve);
+        }
+    }
+
     fn emit_map_key_decls(&mut self, k: &Type) {
         let (keys, key) = (self.map_keys(k), self.c_type(k));
         let hash = if Self::hash_is_a_call(k) { "" } else { ", uint64_t hash" };
         writeln!(
             self.out,
             "extern KrMapPut {keys}_put(void* map, size_t entry, {key} key);\n\
+             extern void {keys}_reserve(void* map, size_t entry, size_t more, const KrAt* at);\n\
              extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
         )
         .unwrap();
     }
 
     /// The functions that only need the key and the size of an entry. In C they get a map as a `KrMapAny`.
-    fn emit_map_key_methods(&mut self, k: &Type) {
+    fn emit_map_key_methods(&mut self, k: &Type, reserve: bool) {
         let link = self.linkage();
         let (keys, key) = (self.map_keys(k), self.c_type(k));
         let hash = self.emit_hash_expr(k, "key", "salt");
@@ -2730,14 +2773,12 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        // `grow` is for a new key that has no place. It moves all entries to a new table and gives the slot of the key,
-        // which is already marked. The table has as many slots as before if that is enough: then only the removed slots
-        // go away.
+        // `grow` moves all entries to a new table. If there also is a new key, it gives the slot of the key, which is
+        // already marked.
         writeln!(
             self.out,
-            "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, {key} new_key) {{\n\
+            "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
-             \x20   size_t cap = kr_map_grown(m.cap, m.len);\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
              \x20   uint8_t* marks = entries + cap * entry;\n\
              \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
@@ -2746,19 +2787,22 @@ impl<'a> CGenerator<'a> {
              \x20   while (true) {{\n\
              \x20       bool more = kr_map_go(m.entries, entry, m.cap, &loop);\n\
              \x20       const uint8_t* from = NULL;\n\
+             \x20       size_t to = KR_MAP_NOWHERE;\n\
              \x20       {key} key = new_key;\n\
              \x20       if (more) {{\n\
              \x20           from = (const uint8_t*)m.entries + kr_map_at(loop) * entry;\n\
              \x20           memcpy(&key, from, sizeof(key));\n\
              \x20       }}\n\
-             \x20       uint64_t hash = {hash};\n\
-             \x20       size_t to = kr_map_place_next(marks, cap, hash, &counts);\n\
-             \x20       marks[to] = (uint8_t)(hash >> 57);\n\
+             \x20       if (more || add) {{\n\
+             \x20           uint64_t hash = {hash};\n\
+             \x20           to = kr_map_place_next(marks, cap, hash, &counts);\n\
+             \x20           marks[to] = (uint8_t)(hash >> 57);\n\
+             \x20       }}\n\
              \x20       if (!more) {{\n\
              \x20           kr_map_free(m.entries, m.cap, entry);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
-             \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + 1u);\n\
-             \x20           kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap) - m.len - 1u);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + add);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap) - m.len - add);\n\
              \x20           memcpy(map, &entries, sizeof(entries));\n\
              \x20           return to;\n\
              \x20       }}\n\
@@ -2780,10 +2824,23 @@ impl<'a> CGenerator<'a> {
              \x20           return (KrMapPut){{ i, false }};\n\
              \x20       }}\n\
              \x20   }}\n\
-             \x20   return (KrMapPut){{ {keys}_grow(map, entry, key), false }};\n\
+             \x20   return (KrMapPut){{ {keys}_grow(map, entry, kr_map_grown(m.cap, m.len), true, key), false }};\n\
              }}"
         )
         .unwrap();
+        if reserve {
+            writeln!(
+                self.out,
+                "KR_NOINLINE {link}void {keys}_reserve(void* map, size_t entry, size_t more, const KrAt* at) {{\n\
+                 \x20   KrMapAny m = kr_map_read(map);\n\
+                 \x20   if (more <= m.left) return;\n\
+                 \x20   {key} none;\n\
+                 \x20   memset(&none, 0, sizeof(none));\n\
+                 \x20   {keys}_grow(map, entry, kr_map_cap_for(&m, entry, more, at), false, none);\n\
+                 }}"
+            )
+            .unwrap();
+        }
     }
 
     fn emit_map_method_decls(&mut self, k: &Type, v: &Type) {
@@ -6994,6 +7051,19 @@ impl<'a> CGenerator<'a> {
                 let dst = dst.map_or(String::new(), |dst| format!("v{dst} = "));
                 writeln!(self.out, "    {dst}kr_list_{m}_{call};").unwrap();
             }
+            IrInst::Reserve { object, auto_deref, ty, more, at } => {
+                let object = self.emit_place_container_ptr(object, *auto_deref);
+                let more = count_to_size_t(self.local_type(*more), *more);
+                let at = self.at(*at);
+                let call = match ty {
+                    Type::List(item) => format!("kr_list_{}_reserve({object}, {more}, {at})", self.mangle(item)),
+                    Type::Map(k, v) => {
+                        format!("{}_reserve({object}, sizeof({}), {more}, {at})", self.map_keys(k), self.map_names(k, v).entry)
+                    }
+                    _ => format!("kr_str_reserve({object}, {more}, {at})"),
+                };
+                writeln!(self.out, "    {call};").unwrap();
+            }
             IrInst::ListLen {
                 dst, list, is_ref, ..
             } => {
@@ -10770,6 +10840,15 @@ fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
     }
 }
 
+/// How many items an integer stands for. A negative number is none, and one that is too large for `size_t` is the
+/// largest one, which is never possible.
+fn count_to_size_t(ty: &Type, id: LocalId) -> String {
+    match ty {
+        Type::Int(int) if int.is_signed() => format!("(v{id} < 0 ? (size_t)0 : {})", emit_index_to_size_t(ty, id)),
+        _ => emit_index_to_size_t(ty, id),
+    }
+}
+
 /// Returns `(same_width_unsigned, arith_unsigned)` C types for an integer type.
 /// Narrow types (`i8`, `i16`, `u8`, `u16`) use `unsigned int` for arithmetic so C integer
 /// promotion never promotes operands to signed `int` and risks signed-overflow UB.
@@ -11526,6 +11605,10 @@ fn classify_inst_for_hoist(
                 disq!(*a);
             }
         }
+        IrInst::Reserve { object, more, .. } => {
+            classify_place_for_hoist(object, true, shapes, alias_to_root, tracker);
+            disq!(*more);
+        }
         IrInst::ArraySwap { arr, i, j, .. } => {
             classify_place_for_hoist(arr, true, shapes, alias_to_root, tracker);
             disq!(*i);
@@ -11884,6 +11967,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
             }
         }
         IrInst::ListPush { .. }
+        | IrInst::Reserve { .. }
         | IrInst::ListSwap { .. }
         | IrInst::ArraySwap { .. }
         | IrInst::MapSet { .. }
@@ -13041,6 +13125,10 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             for a in args {
                 on_read(*a);
             }
+        }
+        IrInst::Reserve { object, more, .. } => {
+            visit_place_reads(object, on_read);
+            on_read(*more);
         }
         IrInst::ListLen { list, .. } => on_read(*list),
         IrInst::ListGet { list, index, .. } => {
