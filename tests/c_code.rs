@@ -3,9 +3,10 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 const HEADER: &str = include_str!("c_code/store.h");
 const LIBRARY: &str = include_str!("c_code/store.c");
@@ -49,9 +50,13 @@ impl Project {
     }
 
     fn kraken(&self, args: &[&str]) -> Output {
+        self.kraken_in(&self.0, args)
+    }
+
+    fn kraken_in(&self, folder: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_kraken"))
             .args(args)
-            .current_dir(&self.0)
+            .current_dir(folder)
             .env("XDG_CACHE_HOME", self.0.join("cache"))
             .output()
             .expect("kraken runs")
@@ -134,6 +139,116 @@ fn a_change_in_c_is_seen() {
     project.write("c/store.c", &LIBRARY.replace(old, new));
     let error = project.build_error(&[]);
     assert!(error.contains("C has `float`") && error.contains("write `fn half(x: f32) -> f64`"), "{error}");
+}
+
+/// The files that a build made for C, from the names in the cache.
+fn objects(project: &Project) -> Vec<String> {
+    let files = fs::read_dir(project.0.join("cache/kraken")).expect("the cache");
+    let names = files.map(|file| file.expect("a file").file_name().into_string().expect("a name"));
+    let mut found: Vec<String> = names.filter(|name| name.starts_with("c-") || name.starts_with("tmp_c_")).collect();
+    found.sort();
+    found
+}
+
+/// The project is inside the folder for temporary files, and the build starts there or at the top.
+#[test]
+fn a_file_is_compiled_again_only_after_a_change() {
+    let half = "extern \"C\" from \"store.h\" {\n    fn half(x: f64) -> f64\n}\nfn main() { print(half(3.0)) }\n";
+    for at_the_top in [false, true] {
+        let project = Project::with_library(half);
+        // A file that was saved just before a build is compiled again by the next one.
+        let saved = |path: &str, hours: u64| {
+            let file = fs::File::open(project.0.join(path)).expect("the file");
+            file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).expect("another time");
+        };
+        let run = || {
+            let main = project.0.join("src/main.kr");
+            let out = match at_the_top {
+                true => project.kraken_in(Path::new("/"), &["run", main.to_str().expect("UTF-8")]),
+                false => project.kraken(&["run"]),
+            };
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            text(&out.stdout)
+        };
+        saved("c/store.h", 9);
+        saved("c/store.c", 9);
+        assert_eq!(run(), "1.5\n");
+        let first = objects(&project);
+        assert_eq!(run(), "1.5\n");
+        assert_eq!(objects(&project), first, "nothing changed");
+        assert_eq!(first.len(), 4, "two objects and their lists: {first:?}");
+
+        project.write("c/store.c", &LIBRARY.replace("return x / 2;", "return x / 4;"));
+        saved("c/store.c", 8);
+        assert_eq!(run(), "0.75\n");
+        assert_eq!(objects(&project).len(), 5);
+        project.write("c/store.h", &format!("{HEADER}\n"));
+        saved("c/store.h", 8);
+        assert_eq!(run(), "0.75\n");
+        assert_eq!(objects(&project).len(), 7);
+    }
+}
+
+/// Tasks have a stack like the one of the main thread, and a C function that waits doesn't stop other tasks.
+#[test]
+fn c_works_in_tasks() {
+    let source = r#"#include "jobs.h"
+#include <string.h>
+#include <unistd.h>
+void wait_ms(int ms) { usleep((useconds_t)ms * 1000); }
+int large(int seed) {
+    unsigned char bytes[4 << 20];
+    memset(bytes, seed, sizeof bytes);
+    wait_ms(20);
+    int sum = 0;
+    for (size_t i = 0; i < sizeof bytes; i += 4096) sum += bytes[i];
+    return sum;
+}
+"#;
+    let program = r#"import "std/sync"
+
+extern "C" from "jobs.h" {
+    fn wait_ms(ms: i32)
+    fn large(seed: i32) -> i32
+}
+
+fn wait_long(done: sync.Channel[int]) {
+    wait_ms(2000)
+    done.send(1)
+}
+
+fn use_much(done: sync.Channel[int]) {
+    done.send(large(3) as int)
+}
+
+fn main() {
+    let slow = sync.Channel[int].new(100)
+    let quick = sync.Channel[int].new(100)
+    // More than most computers have processors.
+    for i in 0..32 { sync.spawn1(wait_long, slow.clone_handle()) }
+    for i in 0..64 { sync.spawn1(use_much, quick.clone_handle()) }
+    let mut sum = 0
+    for i in 0..64 { sum += quick.recv() else 0 }
+    let early = slow.try_recv() else 0
+    print("large", sum, early)
+    let mut ended = 0
+    for i in 0..32 { ended += slow.recv() else 0 }
+    print("slow", ended)
+}
+"#;
+    let manifest = MANIFEST.replace("store", "jobs");
+    let header = "void wait_ms(int ms);\nint large(int seed);\n";
+    let project = Project::new(&[("kraken.toml", &manifest), ("c/jobs.h", header), ("c/jobs.c", source), ("src/main.kr", program)]);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), "large 196608 0\nslow 32\n", "{mode}");
+    }
+    // The end of the stack of a task is noticed in C as well.
+    project.write("src/main.kr", &program.replace("large(3)", "larger(3)").replace("fn large(", "fn larger("));
+    project.write("c/jobs.h", &header.replace("large(", "larger("));
+    project.write("c/jobs.c", &source.replace("large(", "larger(").replace("4 << 20", "12 << 20"));
+    let out = project.kraken(&["run"]);
+    let error = text(&out.stderr);
+    assert!(!out.status.success() && error.contains("stack overflow"), "{error}");
 }
 
 #[test]

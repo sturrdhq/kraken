@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, process, thread};
 
 use crate::codegen_c::clang_version_string;
@@ -175,21 +175,23 @@ fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Pat
     flags.extend(level.iter().map(|flag| flag.to_string()));
     let shown = source.display().to_string();
     let object = Object::new(&flags, &shown)?;
-    if object.is_there() {
-        return Ok(object.path);
+    if let Some(path) = object.find() {
+        return Ok(path);
     }
     object.make(&flags, source)?.map_err(|errors| {
         let message = format!("could not build the C file `{shown}`:\n{}", errors.trim_end());
         Problem::Other(Failure::new("c-source", message).in_file(&shown))
-    })?;
-    Ok(object.path)
+    })
 }
 
-/// A compiled C file in the cache. Next to it is a list of all files that clang read for it, each with its size and
+/// How long before clang started a file must have changed last. Some systems only write down every other second.
+const SETTLED: Duration = Duration::from_secs(2);
+
+/// Where the cache keeps a compiled C file, and a list of all files that clang read for it, each with its size and
 /// time, because a header can change as well.
 struct Object {
-    path: PathBuf,
-    list: PathBuf,
+    /// How the names of both files start.
+    start: PathBuf,
 }
 
 impl Object {
@@ -202,30 +204,37 @@ impl Object {
             key.update(part.as_bytes());
             key.update(b"\0");
         }
-        let key = key.hex_digest();
-        let folder = cache::folder()?;
-        Ok(Object { path: folder.join(format!("c-{key}.o")), list: folder.join(format!("c-{key}.txt")) })
+        Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())) })
     }
 
-    fn is_there(&self) -> bool {
-        let is_same = |line: &str| {
-            let Some((about, path)) = line.split_once(' ') else {
-                return false;
-            };
-            about_file(Path::new(path)).is_some_and(|now| now == about)
-        };
-        cache::has(&self.path)
-            && cache::has(&self.list)
-            && fs::read_to_string(&self.list).is_ok_and(|list| list.lines().all(is_same))
+    fn list(&self) -> PathBuf {
+        self.start.with_extension("txt")
+    }
+
+    /// The object that was made from the files in `list`. The name has the list in it, so an object can't be taken
+    /// for another one, even if a build is stopped halfway or two builds run at once.
+    fn made_from(&self, list: &str) -> PathBuf {
+        let mut key = Sha256::new();
+        key.update(list.as_bytes());
+        PathBuf::from(format!("{}-{}.o", self.start.display(), key.hex_digest()))
+    }
+
+    /// The object of an earlier build, if no file has changed since.
+    fn find(&self) -> Option<PathBuf> {
+        let is_same = |line: &str| line.split_once(' ').is_some_and(|(about, file)| About::new(file).is_some_and(|now| now.text() == about));
+        let list = fs::read_to_string(self.list()).ok()?;
+        let object = self.made_from(&list);
+        (cache::has(&self.list()) && cache::has(&object) && list.lines().all(is_same)).then_some(object)
     }
 
     /// Compiles it. The inner error is what clang says about mistakes.
-    fn make(&self, flags: &[String], source: &Path) -> Result<Result<(), String>, String> {
+    fn make(&self, flags: &[String], source: &Path) -> Result<Result<PathBuf, String>, String> {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let name = format!("tmp_c_{}_{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        let [object, read] = ["o", "d"].map(|end| self.path.with_file_name(&name).with_extension(end));
+        let [object, read] = ["o", "d"].map(|end| self.start.with_file_name(&name).with_extension(end));
         let mut clang = Command::new("clang");
         clang.args(flags).args(["-fno-color-diagnostics", "-MD", "-MF"]).arg(&read);
+        let started = SystemTime::now();
         let done = clang.arg("-c").arg(source).arg("-o").arg(&object).output().map_err(|err| clang_not_run(&err));
         let clean_up = || [&object, &read].map(|file| drop(fs::remove_file(file)));
         match done {
@@ -239,30 +248,54 @@ impl Object {
                 return Err(err);
             }
         }
-        let files = files_read(&fs::read_to_string(&read).unwrap_or_default());
-        let about = |file: String| Some(format!("{} {file}\n", about_file(Path::new(&file))?));
-        let list: String = files.into_iter().filter(|file| Path::new(file) != source || !is_temporary(source)).filter_map(about).collect();
-        let kept = fs::write(&read, list)
-            .and_then(|()| fs::rename(&read, &self.list))
-            .and_then(|()| fs::rename(&object, &self.path));
-        kept.map_err(|err| {
+        let list = fs::read_to_string(&read).ok().and_then(|rule| self.list_of(&files_read(&rule), started));
+        let kept = match list {
+            Some(list) => {
+                let path = self.made_from(&list);
+                let kept = fs::rename(&object, &path).and_then(|()| fs::write(&read, list));
+                kept.and_then(|()| fs::rename(&read, self.list())).map(|()| path)
+            }
+            // Only for this build.
+            None => {
+                let path = PathBuf::from(format!("{}-{name}.o", self.start.display()));
+                let _ = fs::remove_file(&read);
+                fs::rename(&object, &path).map(|()| path)
+            }
+        };
+        let path = kept.map_err(|err| {
             clean_up();
-            not_written(&self.path, &err)
+            not_written(&self.start, &err)
         })?;
-        Ok(Ok(()))
+        Ok(Ok(path))
+    }
+
+    /// The list for the files that clang read. Nothing if clang may have read an older version of one of them.
+    fn list_of(&self, files: &[String], started: SystemTime) -> Option<String> {
+        // The files with the small functions are in the cache folder too, and only there while clang reads them.
+        let files = files.iter().filter(|file| Path::new(file).parent() != self.start.parent());
+        let line = |file: &String| {
+            let about = About::new(file)?;
+            (about.changed + SETTLED < started).then(|| format!("{} {file}\n", about.text()))
+        };
+        files.map(line).collect()
     }
 }
 
-/// The files with the small functions are only there while clang reads them.
-fn is_temporary(source: &Path) -> bool {
-    source.starts_with(env::temp_dir())
+/// What shows that a file has changed.
+struct About {
+    size: u64,
+    changed: SystemTime,
 }
 
-/// The size of a file and when it changed. Nothing if it is gone.
-fn about_file(file: &Path) -> Option<String> {
-    let about = fs::metadata(file).ok()?;
-    let changed = about.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default();
-    Some(format!("{}:{}", about.len(), changed.as_nanos()))
+impl About {
+    fn new(file: &str) -> Option<About> {
+        let about = fs::metadata(file).ok()?;
+        Some(About { size: about.len(), changed: about.modified().ok()? })
+    }
+
+    fn text(&self) -> String {
+        format!("{}:{}", self.size, self.changed.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())
+    }
 }
 
 /// The files in a rule for `make`, such as `x.o: a.c \` with ` b\ c.h` in the next line.
@@ -317,14 +350,15 @@ fn folder_with(header: &str) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-/// A file with this text for clang, which goes away with this value.
+/// A file with this text for clang, which goes away with this value. It is in the cache folder, because nobody else
+/// can put something there under the same name, or a header that clang would find first.
 struct Temporary(PathBuf);
 
 impl Temporary {
     fn new(text: &str) -> Result<Temporary, String> {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("kraken_c_{}_{count}.c", process::id()));
+        let path = cache::folder()?.join(format!("tmp_c_{}_{count}.c", process::id()));
         fs::write(&path, text).map_err(|err| not_written(&path, &err))?;
         Ok(Temporary(path))
     }
@@ -345,5 +379,23 @@ mod tests {
         let rule = "tmp_c_1.o: /tmp/a.c \\\n  my\\ folder/b.h /usr/include/zlib.h \\\n  x$$y.h\n";
         assert_eq!(files_read(rule), ["/tmp/a.c", "my folder/b.h", "/usr/include/zlib.h", "x$y.h"]);
         assert!(files_read("").is_empty());
+    }
+
+    #[test]
+    fn a_file_that_changes_during_a_build_is_not_in_a_list() {
+        let object = Object { start: PathBuf::from("/cache/c-1") };
+        let file = env::temp_dir().join(format!("kraken_c_list_{}.h", process::id()));
+        fs::write(&file, "int f(void);\n").unwrap();
+        let name = file.to_str().unwrap().to_string();
+        let now = SystemTime::now();
+        // A file of the build itself, the header, and one that is gone.
+        let files = ["/cache/tmp_c_1_0.c".to_string(), name.clone(), "/no/such/file.h".to_string()];
+        let after = |seconds| object.list_of(&files[..2], now + Duration::from_secs(seconds));
+        let list = after(60).expect("a list");
+        assert!(list.starts_with("13:") && list.ends_with(&format!(" {name}\n")) && list.lines().count() == 1, "{list}");
+        assert_eq!(after(0), None);
+        assert_eq!(object.list_of(&files, now + Duration::from_secs(60)), None);
+        assert_ne!(object.made_from(&list), object.made_from(""));
+        fs::remove_file(&file).unwrap();
     }
 }

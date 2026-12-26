@@ -140,15 +140,16 @@ impl CFile<'_> {
         let mut guesses = Guesses::default();
         let mut lines = self.lines(&guesses);
         let object = Object::new(&flags, &lines.text)?;
-        if object.is_there() {
-            return Ok(object.path);
+        if let Some(path) = object.find() {
+            return Ok(path);
         }
         // The message about the first guess is the one that fits what is written in Kraken.
         let first_messages = RefCell::new(HashMap::new());
         loop {
             let source = Temporary::new(&lines.text)?;
-            let Err(output) = object.make(&flags, &source.0)? else {
-                return Ok(object.path);
+            let output = match object.make(&flags, &source.0)? {
+                Ok(path) => return Ok(path),
+                Err(output) => output,
             };
             let errors = read_errors(&output, &source, &lines);
             for error in errors.iter().filter(|error| guesses.can_be_macro(error).is_none()) {
