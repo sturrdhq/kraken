@@ -278,7 +278,7 @@ pub(crate) const APART: &[&str] =
 /// `-fno-math-errno`: Kraken never reads C's `errno` after a math function, so clang can use single instructions for
 /// them (`fsqrt`, `frint*`).
 /// `-mno-outline`: for ARM, Apple's clang moves equal pieces of code into small functions of their own to save space,
-/// also out of loops, and each round then has two jumps more. All programs that were measured got smaller without it.
+/// also out of loops, and each round then has two jumps more. Without that, the code gets up to 1% bigger.
 pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
 
 /// For a program where a crash closes what its task owned.
