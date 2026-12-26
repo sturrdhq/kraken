@@ -735,8 +735,14 @@ impl<'a> FnChecker<'a> {
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();
             body_end.truncate(entry_len);
-            for b in &mut frame.break_states {
-                b.truncate(entry_len);
+            for state in frame.break_states.iter_mut().chain(&mut frame.continue_states) {
+                state.truncate(entry_len);
+            }
+            // The names stand for other items in the next round.
+            let items = entry_len - names.len()..entry_len;
+            let ends = std::iter::once(&mut body_end).chain(&mut frame.break_states);
+            for state in ends.chain(&mut frame.continue_states) {
+                self.leave_items(state, items.clone());
             }
             all_break_states.extend(frame.break_states);
 
@@ -746,8 +752,7 @@ impl<'a> FnChecker<'a> {
                 last_end_state = body_end;
             }
             for cont in &frame.continue_states {
-                let n = cont.len().min(entry_len);
-                merge_into_var_state(&mut next_entry, &cont[..n]);
+                merge_into_var_state(&mut next_entry, cont);
             }
 
             if var_states_equiv(&iter_entry, &next_entry) {
@@ -771,6 +776,39 @@ impl<'a> FnChecker<'a> {
         *self.scopes.last_mut().unwrap() = scope_snap;
         self.pop_scope();
         false
+    }
+
+    /// Makes every pointer into the `items` of a loop a pointer into what the loop goes over. That stays
+    /// locked, but the next items are other data than the last ones, so their names are free again.
+    fn leave_items(&self, state: &mut [VarInfo], items: std::ops::Range<VarId>) {
+        let (outside, inside) = state.split_at_mut(items.start);
+        let is_in_item = |b: &BorrowEntry| items.contains(&b.target) && !b.points_at_target();
+        // What the item points at, reached the same way as `b`.
+        let behind = |b: &BorrowEntry, item: &BorrowEntry| BorrowEntry {
+            from_mut_reborrow: b.from_mut_reborrow || item.from_mut_reborrow,
+            through: b.through || item.through,
+            ..self.sub_borrow(item, &b.fields, b.deep, b.flat, b.mutable, b.span)
+        };
+        let all_behind = |b: &BorrowEntry| {
+            let item = &inside[b.target - items.start];
+            item.holds_borrows.iter().map(|i| behind(b, i)).collect::<Vec<_>>()
+        };
+        for var in outside {
+            let (in_item, others) = std::mem::take(&mut var.holds_borrows).into_iter().partition(is_in_item);
+            var.holds_borrows = others;
+            let in_item: Vec<BorrowEntry> = in_item;
+            for b in in_item.iter().flat_map(all_behind) {
+                push_borrow_unique(&mut var.holds_borrows, b);
+            }
+            let (in_item, others) = std::mem::take(&mut var.stored).into_iter().partition(|s| is_in_item(&s.entry));
+            var.stored = others;
+            let in_item: Vec<Stored> = in_item;
+            for Stored { at, entry } in in_item {
+                for entry in all_behind(&entry) {
+                    push_stored_unique(&mut var.stored, &Stored { at: at.clone(), entry });
+                }
+            }
+        }
     }
 
     /// Works out what each name of a `for` loop holds, and what stays locked while the loop runs.

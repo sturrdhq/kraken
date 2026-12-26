@@ -9173,14 +9173,29 @@ impl<'a> CGenerator<'a> {
             );
             return;
         }
-        if self.module.functions.iter().any(|f| f.name == "main") {
-            if self.uses_std_os() {
-                self.out.push_str(
-                    "int main(int argc, char** argv) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n    kr_os_start(argc, argv);\n    kr_fn_main();\n    return 0;\n}\n",
-                );
-            } else {
-                self.out.push_str("int main(void) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n    kr_fn_main();\n    return 0;\n}\n");
-            }
+        if let Some(main) = self.module.functions.iter().find(|f| f.name == "main") {
+            let (params, start) = match self.uses_std_os() {
+                true => ("int argc, char** argv", "    kr_os_start(argc, argv);\n"),
+                false => ("void", ""),
+            };
+            let call = match &main.error_type {
+                Some(err) => {
+                    let (view, free) = match err {
+                        Type::Str => ("kr_str_as_view(&end.err)", "kr_str_drop(&end.err);\n    "),
+                        _ => ("end.err", ""),
+                    };
+                    let result = self.c_type(&Self::fn_ret_type(main));
+                    format!(
+                        "    {result} end = kr_fn_main();\n    if (end.is_ok) return 0;\n    \
+                         fflush(stdout);\n    KrStrView text = {view};\n    \
+                         fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
+                         {free}return 1;\n"
+                    )
+                }
+                None => "    kr_fn_main();\n    return 0;\n".to_string(),
+            };
+            let lines = "    setvbuf(stdout, NULL, _IOLBF, 0);\n";
+            write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
         }
     }
 }
@@ -12246,7 +12261,17 @@ mod tests {
 
     #[test]
     fn text_methods_run() {
-        run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+        run_programs(include_str!("../tests/programs/text_run.txt"), 10);
+    }
+
+    #[test]
+    fn pointers_to_optionals_run() {
+        run_programs(include_str!("../tests/programs/optional_run.txt"), 12);
+    }
+
+    #[test]
+    fn arms_with_several_values_run() {
+        run_programs(include_str!("../tests/programs/patterns_run.txt"), 18);
     }
 
     #[test]

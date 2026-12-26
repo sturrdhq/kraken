@@ -33,7 +33,8 @@ pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
         let (name, body): (&str, &str) = str::split_once(text, '\n').expect("a name");
         let (want, code): (Vec<&str>, Vec<&str>) =
             body.trim_end().lines().partition(|l| l.starts_with("//>"));
-        let want: Vec<&str> = want.iter().map(|l| l[3..].trim()).collect();
+        let line = |l: &&'_ str| l[3..].strip_prefix(' ').unwrap_or(&l[3..]).trim_end().to_string();
+        let want: Vec<String> = want.iter().map(line).collect();
         (name, code.join("\n"), want.join("\n"))
     };
     file.split("=== ").skip(1).map(program).collect()
@@ -147,6 +148,18 @@ fn parts_that_run_sometimes_or_later_are_checked() {
     assert!(all.len() > 109);
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
+fn arms_with_several_values_and_pointers_to_optionals_are_checked() {
+    let all = programs(include_str!("../../tests/programs/patterns_refused.txt"));
+    let pointers = programs(include_str!("../../tests/programs/optional_refused.txt"));
+    assert!(all.len() > 11 && pointers.len() > 7);
+    for (name, src, want) in all.into_iter().chain(pointers) {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
     }
 }
 
@@ -749,6 +762,7 @@ fn rejects_invalid_top_level_decls_void_mapkey_and_main_sig() {
     );
     check_err("fn main(x: int) {}", "`main` cannot take parameters");
     check_err("fn main() -> int { return 0 }", "`main` must return `void`");
+    check_err("fn main() fails int { fail 1 }", "`main` can only fail with `str`, found `i64`");
     check_err(
         "struct A { x: int }\nstruct A {}\nfn f() { let a = A(1) }\n",
         "duplicate type `A`",
@@ -3078,7 +3092,7 @@ fn mistakes_come_with_places_and_help() {
         let errors = project.check().2;
         let errors: Vec<String> = errors.iter().map(|error| project.render(error)).collect();
         let text = errors.join("\n\n").replace("/no-such-folder/", "");
-        let text: Vec<&str> = text.lines().map(str::trim).collect();
+        let text: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(text.join("\n"), want, "{name}");
     }
 }
