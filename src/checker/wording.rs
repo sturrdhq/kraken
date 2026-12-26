@@ -199,7 +199,11 @@ impl<'a> FnChecker<'a> {
             "recv" | "try_recv" => format!("`{channel}.receiver.{name}()`"),
             "recv_timeout" => format!("`{channel}.receiver.{name}(...)`"),
             "close_channel" => format!("`{channel}.sender.close()`"),
-            "clone_handle" | "close" => format!("`{channel}.sender.{name}()` or `{channel}.receiver.{name}()`"),
+            "close" => format!("`{channel}.sender.close()` or `{channel}.receiver.close()`"),
+            "clone_handle" => format!(
+                "give the task the one that it needs, `{channel}.sender` or `{channel}.receiver`. For more tasks, both \
+                 have `clone_handle()`, but a receiver waits until every sender is gone"
+            ),
             _ => return None,
         };
         Some(format!("a channel has two ends now: {form}"))
