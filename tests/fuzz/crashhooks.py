@@ -50,13 +50,16 @@ def hooked(c):
     return '\n'.join(lines), missed
 
 def counted(c, header=''):
-    """The C code, but it counts the structs of the program that close themselves, and knows if it is in a `close` that runs by itself."""
+    """The C code, but it counts the structs of the program that close themselves, and knows if a task is in a `close` that runs by itself, or has a lock."""
     kinds = {m.group(1): zlib.crc32(m.group(1).encode()) % KINDS for l in (header + '\n' + c).split('\n') if (m := CLOSE.match(l)) and 'std_F' not in m.group(1)}; types = {}; lines = c.split('\n')
     for i, l in enumerate(lines):
         if (m := CLOSE.match(l)) and l.endswith('{') and m.group(1) in kinds: lines[i] += f' kr_closed[{kinds[m.group(1)]}]++;'
         elif re.search(r'\bkr_\w+close\(\*v\);$', l): lines[i] = f'kr_closing++;\n{l}\nkr_closing--;'
-        elif l == '} KrCrashes;': lines[i] = '    int closing;\n} KrCrashes;'   # what the runtime keeps for each task
-        elif re.search(r'\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->off ? "where the program ends" : "outside");'
+        elif l == '} KrCrashes;': lines[i] = '    int closing, locks;\n} KrCrashes;'   # what the runtime keeps for each task
+        elif re.search(r'\bkr_crash\(void\) \{$', l): lines[i] = 'int* kr_closing_here(void) { return &kr_crashes_here()->closing; }\n' + l + ' fprintf(stderr, "CRASH %s\\n", kr_closing ? "in close" : kr_crashes_here()->locks ? "with a lock" : "outside");'
+        # This counts the locks itself. If the runtime counts them wrong, the test has to see that.
+        elif re.search(r'\bkr_mutex_lock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks++;'
+        elif re.search(r'\bkr_mutex_unlock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks--;'
         # The lists of the tasks that wait with a time limit stay until the program ends.
         elif 'size_t room = l->room == 0 ?' in l: lines[i] += ' if (!l->room) kr_live -= 2;'
         elif l == '}': types = {}

@@ -35,6 +35,11 @@ RUNS = {
     'catch': ('fn {0}_void(_n: [int]) {{ {0}() }}\n', CATCH),
     'catch a result': ('fn {0}_list(n: [int]) -> [int] {{\n    {0}()\n    return n\n}}\n', RESULT),
     'catch in a task': ('fn {0}_void(_n: [int]) {{ {0}() }}\nfn {0}_task(n: [int]) {{\n' + CATCH + '    print("the task goes on", n.len())\n}}\n', '    sync.spawn1({0}_task, [1, 2])\n    sync.wait_all(-1)\n'),
+    # A crash after `catch_panic` has to end the program here, as before it.
+    'catch in a close': ('fn {0}_void(_n: [int]) {{ {0}() }}\nstruct Late_{0} {{\n    a: [int]\n    b: int\n    auto fn close(self) {{\n        print("closes Late")\n    ' + CATCH + '        check(1)\n    }}\n}}\n'
+                         'fn {0}_task(n: [int]) {{\n    if n.len() > 0 {{\n        let late = Late_{0}(a: n, b: 1)\n        print(late.a.len())\n    }}\n    print("the task goes on")\n}}\n', '    sync.spawn1({0}_task, [1, 2])\n    sync.wait_all(-1)\n'),
+    'catch with a lock': ('fn {0}_void(_n: [int]) {{ {0}() }}\nfn {0}_held(list: &mut [int]) {{\n' + CATCH + '    check(1)\n    list.push(1)\n}}\n'
+                          'fn {0}_task(m: sync.Mutex[[int]]) {{\n    m.update({0}_held)\n    print("the task goes on")\n}}\n', '    let m_{0} = sync.mutex([1, 2])\n    sync.spawn1({0}_task, m_{0}.clone_handle())\n    sync.wait_all(-1)\n'),
     'catch in a catch': ('fn {0}_list(n: [int]) -> [int] {{\n    {0}()\n    return n\n}}\nfn {0}_outer(n: [int]) -> str {{\n' + RESULT + '    return str("outer")\n}}\n', '    when sync.catch_panic({0}_outer, [3]) {{ none {{ print("no result") }} _ {{ print("the outer one goes on") }} }}\n'),
 }
 BUILDS = {'whole': SANITIZE + ['-O1'], 'whole, fast': ['-O3'], 'pieces': ['--debug'], 'pieces, fast': ['--release']}
@@ -201,14 +206,14 @@ def judge(x, n, kind, way, count):
     if bad: return bad[0][:200]
     # `print` writes the line break after the text, so the lines of two threads can be mixed, but not the texts.
     says = x.stdout.count; on = 'main goes on' in x.stdout; crashed = x.stderr.count('kraken panic')
-    if re.search('CRASH (in close|where the program ends)', x.stderr): return 'main goes on after a crash in a close or with a lock' if on or not x.returncode else ''
+    if re.search('CRASH (in close|with a lock)', x.stderr): return 'main goes on after a crash in a close or with a lock' if on or not x.returncode else ''
     if not on: return f'main does not go on, exit {x.returncode} {x.stderr[:120]!r}'
     # Maps have a random order, so a run can have fewer checks than the first one.
     if n and not crashed and int(re.search(r'CHECKS (\d+)', x.stderr).group(1)) >= n: return 'the message is missing'
     if bool(crashed) != bool(x.returncode): return f'the exit code is {x.returncode}'
     caught = says('caught')   # in `waiting`, another task can crash
     if way.startswith('catch') and (caught + says('ended') != count or caught > crashed or caught < crashed and kind != waiting): return f'{crashed} of {count} crashed, but catch_panic says {caught}'
-    if way == 'catch in a task' and says('the task goes on') != count: return 'a task does not go on'
+    if 'the task goes on' in RUNS[way][0] and says('the task goes on') != count: return 'a task does not go on'
     if way == 'catch in a catch' and says('the outer one goes on') != count: return 'the outer catch_panic has no result'
     if 'WRONG' in x.stdout: return 'wrong answer'
     if not n and 'fewer\n' in x.stdout: return 'answers are missing'
