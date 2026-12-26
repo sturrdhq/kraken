@@ -29,12 +29,14 @@ pub struct Crashes<'a> {
     calm: HashSet<&'a str>,
 }
 
-/// True if the program can start a task, so that a crash doesn't have to end everything.
+/// True if the program can start a task or catch a crash, so that a crash doesn't have to end everything.
 pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
     let starts = |name: &str| {
         let template = template_of(registry, name);
         let in_net = template.starts_with("std/net::") || template.starts_with("std/tls::");
-        template.starts_with("std/sync::spawn") || in_net && (template.ends_with(".park") || template.ends_with(".park_with"))
+        template.starts_with("std/sync::spawn")
+            || template == "std/sync::catch_panic"
+            || in_net && (template.ends_with(".park") || template.ends_with(".park_with"))
     };
     let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
     functions.flat_map(|f| &f.blocks).flat_map(|block| &block.insts).any(|inst| match inst {

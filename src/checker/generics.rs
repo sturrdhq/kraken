@@ -1065,6 +1065,18 @@ impl<'p> ProgramChecker<'p> {
                     }
                 }
             }
+            // After a crash, the caller goes on, and it must not see something that is half changed.
+            "std/sync::catch_panic" => {
+                if let Some(ty) = args.first()
+                    && let Some(changed) = self.registry.mut_ref_inner_types(ty).first()
+                {
+                    let found = Diagnostic::error(format!("`{ty}` can't be changed inside `catch_panic`"), origin)
+                        .with_code("borrow-in-catch")
+                        .with_note(format!("after a panic, the `{changed}` behind the `&mut` could be half changed"))
+                        .with_help("move the value into the function, and return it together with the result");
+                    self.report(found);
+                }
+            }
             "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
                 if let Some(ret_ty) = args.last()
                     && !ret_ty.is_error()
