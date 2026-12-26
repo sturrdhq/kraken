@@ -89,7 +89,7 @@ fn tests(file: &str) -> Vec<Test<'_>> {
         let test = tests.last_mut().unwrap();
         if let Some(output) = text.strip_prefix("//> ") {
             test.output.push(output);
-        } else if !text.starts_with("# ") && !(text.is_empty() && test.lines.is_empty()) {
+        } else if !(text.starts_with("# ") || text.is_empty() && test.lines.is_empty()) {
             part += usize::from(text.is_empty());
             test.lines.push(line(part, text));
         }
