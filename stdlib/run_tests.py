@@ -5023,17 +5023,18 @@ def slow_uploads_stay(program):
 
 
 def slow_download_stays(program):
-    # The same the other way round: 250 small answers that nobody reads need more memory than this large one.
+    # The same the other way round: 62 smaller answers that nobody reads need more memory than this large one. With 250 of
+    # 60 KB, two of these tests at once fill the memory that macOS has for all connections.
     server = RunningServer(program, waiting=20_000_000)
     size, others = 8_000_000, []
     with server.connect() as slow:
         slow.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
         got = slow.recv(100_000)
         time.sleep(0.3)
-        for count in (250, 60):
+        for count in (62, 15):
             for _ in range(count):
                 others.append(server.connect())
-                others[-1].sendall(b"GET /large/60000 HTTP/1.1\r\nhost: a\r\n\r\n" * 150)
+                others[-1].sendall(b"GET /large/240000 HTTP/1.1\r\nhost: a\r\n\r\n" * 38)
             time.sleep(2.5)
         got += receive_all(slow)
     for visitor in others:
