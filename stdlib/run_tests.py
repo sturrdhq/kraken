@@ -4322,8 +4322,14 @@ class RunningServer:
         self.port = int(first)
 
     def connect(self):
+        visitor = socket.socket()
         # A computer that is busy with other things can take very long, and that is no mistake of the server.
-        return socket.create_connection(("127.0.0.1", self.port), timeout=100)
+        visitor.settimeout(100)
+        # All connections of the computer share the memory of the system. If it is full, those who read get nothing for 10
+        # seconds or more, from any server. macOS keeps up to 3.3 MB for somebody who doesn't read, and 0.7 MB with this.
+        visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        visitor.connect(("127.0.0.1", self.port))
+        return visitor
 
     def ask(self, request):
         """Sends all of this, and returns everything that comes back until the server ends the connection."""
@@ -4831,38 +4837,87 @@ def stuck_visitors(program):
 
 def unread_replies(program):
     """Visitors who don't read their answer must not keep the others out, and the server closes their connections after
-    about the limit. Others who only read late get everything, also if the server has to stop."""
-    # A busy Mac sometimes takes up to 1 MB more after 5 seconds, although nobody reads, and then the time starts again.
-    limit, size, want = 6, 8_000_000, some_bytes(8_000_000)
-    longest = limit + (8 if sys.platform == "darwin" else 2)
+    the limit. Others who only read late get everything, also if the server has to stop."""
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        parts = [pool.submit(part, program) for part in (nobody_reads, some_read_late)]
+        return next((part.result() for part in parts if part.result()), None)
+
+
+def nobody_reads(program):
+    limit, size, normal = 8, 8_000_000, b"GET /echo/b HTTP/1.0\r\n\r\n"
     server = RunningServer(program, write=limit * 1000, tasks=5)
-    large, normal = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode(), b"GET /echo/b HTTP/1.0\r\n\r\n"
-    start = time.monotonic()
-    silent, late = ([server.connect() for _ in range(count)] for count in (30, 8))
-    for visitor in silent + late:
+    start, problem = time.monotonic(), None
+    silent = [server.connect() for _ in range(30)]
+    for visitor in silent:
+        visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+    time.sleep(0.5)
+    try:
+        server.ask(normal)
+    except OSError as err:
+        problem = f"no answer while others don't read theirs: {err}"
+    if time.monotonic() - start > limit:
+        problem = "no answer while others don't read theirs"
+    if MAC:
+        problem = problem or closed_in_time(server, silent, limit + 4)
+    else:
+        # A connection that is closed by now gives only what the system has kept.
+        time.sleep(max(0, start + limit + 2 - time.monotonic()))
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if held:
+            problem = problem or f"after {limit + 2} seconds, {held} of 30 connections were still open, although nobody read"
+    for visitor in silent:
+        visitor.close()
+    server.process.send_signal(signal.SIGTERM)
+    return server.end() or problem
+
+
+def closed_in_time(server, visitors, limit):
+    """Waits until the server has closed all connections. As in the server, the time starts again for a connection if the
+    system takes 64 KB more. macOS sometimes takes 1 MB more after 6 seconds, although nobody reads."""
+    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
+    numbers = {visitor.getsockname()[1]: visitor for visitor in visitors}
+    taken = {}
+    while True:
+        found = subprocess.run(command, capture_output=True, text=True).stdout
+        # What the system still holds for the server, for each connection by the number of the visitor.
+        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
+        unsent = {int(port): int(size) for port, size in sizes if int(port) in numbers}
+        now = time.monotonic()
+        if not taken and len(unsent) != len(visitors):
+            return f"lsof shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
+        # The server still listens. Otherwise lsof has failed, and that doesn't mean that all are closed.
+        if f"n127.0.0.1:{server.port}\n" not in found:
+            return f"lsof doesn't show the server any more: {found[:300]}"
+        if not unsent:
+            return None
+        for port, size in unsent.items():
+            size += struct.unpack("i", fcntl.ioctl(numbers[port], termios.FIONREAD, bytes(4)))[0]
+            before, since = taken.setdefault(port, (size, now))
+            if size - before >= 65536:
+                taken[port] = size, now
+            elif now - since > limit:
+                return f"{len(unsent)} of 30 connections were still open {limit} seconds after the last 64 KB, although nobody read"
+        time.sleep(0.2)
+
+
+def some_read_late(program):
+    limit, size, want = 30, 8_000_000, some_bytes(8_000_000)
+    large = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode()
+    server = RunningServer(program, write=limit * 1000, tasks=5)
+    start, problem = time.monotonic(), None
+    late = [server.connect() for _ in range(8)]
+    for visitor in late:
         visitor.sendall(large)
-    problem = None
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        time.sleep(0.5)
-        try:
-            server.ask(normal)
-        except OSError as err:
-            problem = f"no answer while others don't read theirs: {err}"
-        if time.monotonic() - start > limit:
-            problem = "no answer while others don't read theirs"
-        time.sleep(max(0, start + 2 - time.monotonic()))
+        time.sleep(limit / 5)
         begin = time.monotonic()
-        got = list(pool.map(receive_all, late))
+        got = list(pool.map(receive_until_closed, late))
         # Otherwise this program was too slow itself.
         if begin - start < limit / 2 and any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
-            problem = problem or f"somebody who reads late got only {min(map(len, got))} bytes"
-        # A connection that is closed by now gives only what the system has kept.
-        time.sleep(max(0, start + longest - time.monotonic()))
-        held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
-        if held:
-            problem = problem or f"after {longest} seconds, {held} of 30 connections were still open, although nobody read"
+            problem = f"somebody who reads late got only {min(map(len, got))} bytes"
         # Now the server has to stop while some still have to read.
-        for visitor in silent + late:
+        for visitor in late:
             visitor.close()
         last = [server.connect() for _ in range(8)]
         for visitor in last:
@@ -4871,7 +4926,6 @@ def unread_replies(program):
         time.sleep(0.2)
         server.process.send_signal(signal.SIGTERM)
         time.sleep(0.5)
-        begin = time.monotonic()
         got = [first + rest for first, rest in zip(firsts, pool.map(receive_until_closed, last))]
         if any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
             problem = problem or f"at a stop, somebody got only {min(map(len, got))} bytes"
