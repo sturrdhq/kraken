@@ -958,6 +958,7 @@ fn files_clocks_and_other_programs_work() {
         "threads",
         "here",
         "more_files",
+        "starts",
     ];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
@@ -968,7 +969,7 @@ fn files_clocks_and_other_programs_work() {
                 dir,
                 "os_threads",
                 OS_TEST,
-                &["exec", "threads", "more_files"],
+                &["exec", "threads", "more_files", "starts"],
             )
         });
     });

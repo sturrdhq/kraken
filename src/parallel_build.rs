@@ -291,6 +291,11 @@ fn make_tls_library_once(
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
 
+/// What finds the way back through the functions after a crash. On Linux it is a library of its own, and the
+/// program has to work on a computer that doesn't have it.
+#[cfg(target_os = "linux")]
+pub(crate) const CLEANS_UP_LINK: &str = "-static-libgcc";
+
 /// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
 fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
@@ -993,6 +998,10 @@ fn compile_sharded(
         link.arg(tls).args(awslc::LINK);
     }
     link.arg("-lm");
+    #[cfg(target_os = "linux")]
+    if sharded.cleans_up {
+        link.arg(CLEANS_UP_LINK);
+    }
     #[cfg(target_os = "linux")]
     if sharded.uses_sqlite || sharded.uses_net || sharded.uses_tasks {
         link.arg("-lpthread");

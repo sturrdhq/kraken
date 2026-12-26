@@ -179,11 +179,11 @@ KR_UNUSED KR_NOINLINE static int kr_exec_become(const KrExecChild* c, int keep) 
     if (getrlimit(RLIMIT_NOFILE, &files) != 0) return errno;
     files.rlim_cur = c->files;
     if (setrlimit(RLIMIT_NOFILE, &files) != 0) return errno;
-    /* Until here all signals were blocked, so no handler of this program has run. */
-    struct sigaction normal;
-    memset(&normal, 0, sizeof(normal));
-    normal.sa_handler = SIG_DFL;
-    for (int i = 1; i < NSIG; i++) sigaction(i, &normal, NULL); /* some cannot be changed */
+    /* Until here all signals were blocked, so no handler of this program has run. `sigaction`
+     * takes a lock for SIGABRT, which another thread may have held. So this asks Linux itself.
+     * All zero is the normal setting, and Linux knows 64 signals. Some cannot be changed. */
+    static const uint64_t normal[8];
+    for (int i = 1; i <= 64; i++) syscall(SYS_rt_sigaction, i, normal, NULL, (size_t)8);
     sigset_t none;
     sigemptyset(&none);
     if (sigprocmask(SIG_SETMASK, &none, NULL) != 0) return errno;
