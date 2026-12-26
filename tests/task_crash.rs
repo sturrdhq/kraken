@@ -530,6 +530,24 @@ closed kept
     }
 }
 
+/// With only one use, clang can put more of the code for it together.
+#[test]
+fn a_crash_closes_everything_in_a_program_with_one_catch() {
+    let main = r#"fn work(n: usize) {
+    let here = note("work")
+    print(100 / n)
+}
+
+fn main() {
+    print(sync.catch_panic(work, os.args().len() - 1))
+}
+"#;
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = TempDir::new("one_catch").run(&format!("{START}{main}"), mode);
+        assert_eq!((code, out.as_str()), (Some(1), "closed work\nfalse\n"), "{mode}\n{err}");
+    }
+}
+
 /// The value in the `Mutex` can be half changed.
 #[test]
 fn a_crash_while_a_mutex_is_locked_ends_the_program() {
