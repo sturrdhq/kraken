@@ -304,14 +304,23 @@ typedef struct KrPollEvents {
     bool stop; /* one of them was from `kr_poll_stop_waiting` */
 } KrPollEvents;
 
-/* Gets what has arrived. With `wait` it waits for that, or for `kr_poll_stop_waiting`. */
-KR_UNUSED static void kr_poll_get(KrPollEvents* e, bool wait) {
+/* Gets what has arrived. It waits for that, or for `kr_poll_stop_waiting`, but at most for so long.
+ * With less than 0 there is no limit. */
+KR_UNUSED static void kr_poll_get(KrPollEvents* e, int ms) {
     int fd = atomic_load(&kr_poll_all.fd);
 #if defined(__linux__)
-    e->len = epoll_wait(fd, e->all, KR_POLL_EVENTS, wait ? -1 : 0);
+    e->len = epoll_wait(fd, e->all, KR_POLL_EVENTS, ms);
+    /* Take the call out before anything else. Whoever calls after this wakes up another poller. */
+    for (int i = 0; i < e->len; i++) {
+        uint64_t times;
+        if (e->all[i].data.fd != kr_poll_all.wake) continue;
+        ssize_t got = read(kr_poll_all.wake, &times, sizeof(times));
+        (void)got;
+        break;
+    }
 #else
-    const struct timespec now = {0, 0};
-    e->len = kevent(fd, NULL, 0, e->all, KR_POLL_EVENTS, wait ? NULL : &now);
+    const struct timespec most = {ms / 1000, ms % 1000 * 1000000};
+    e->len = kevent(fd, NULL, 0, e->all, KR_POLL_EVENTS, ms < 0 ? NULL : &most);
 #endif
     if (e->len < 0 && errno != EINTR) kr_fatal("could not wait for connections");
 }
@@ -324,9 +333,6 @@ KR_UNUSED static void kr_poll_handle(KrPollEvents* e) {
         int fd = e->all[i].data.fd;
         unsigned events = e->all[i].events;
         if (fd == kr_poll_all.wake) {
-            uint64_t times;
-            ssize_t got = read(fd, &times, sizeof(times));
-            (void)got;
             e->stop = true;
             continue;
         }
@@ -358,12 +364,12 @@ KR_UNUSED static int kr_poll_look(void) {
     if (atomic_load(&kr_tasks.polled) != KR_TIME_NEVER) {
         atomic_store(&kr_tasks.polled, kr_time_timer_ns());
     }
-    kr_poll_get(&e, false);
+    kr_poll_get(&e, 0);
     kr_poll_handle(&e);
     if (e.stop) {
-        /* That was for the poller, so tell it again. */
+        /* That was for a poller, so say it again. */
         kr_sys_lock(&kr_tasks.lock);
-        if (kr_tasks.poller != NULL && kr_tasks.poller->woken) kr_poll_stop_waiting();
+        if (kr_tasks.poll_calls > 0) kr_poll_stop_waiting();
         kr_sys_unlock(&kr_tasks.lock);
     }
     return e.len;
@@ -379,22 +385,47 @@ KR_UNUSED static void kr_poll_look_all(void) {
 KR_UNUSED static void kr_worker_poll(KrWorker* w) {
     KrTasks* p = &kr_tasks;
     KrPollEvents e;
-    p->poller = w;
-    w->woken = false;
-    kr_sys_unlock(&p->lock);
+    p->pollers++;
     atomic_store(&p->polled, KR_TIME_NEVER);
-    kr_poll_get(&e, true);
-    atomic_store(&p->polled, kr_time_timer_ns());
+    kr_sys_unlock(&p->lock);
+    kr_poll_get(&e, kr_stack_has_spare(w) ? KR_STACK_SPARE_MS : -1);
+    if (e.len == 0) {
+        kr_stack_rest(w);
+        kr_poll_get(&e, -1);
+    }
     kr_sys_lock(&p->lock);
-    p->poller = NULL;
-    if (!w->woken) { /* otherwise somebody else has already done this */
-        w->searching = true;
+    int64_t now = kr_time_timer_ns();
+    size_t looks = atomic_fetch_add(&p->polls, 1u) - p->polls_then;
+    p->polls_then += looks + 1u;
+    p->pollers--;
+    w->searching = true;
+    if (p->poll_calls > 0) {
+        /* Whoever has called has also counted it. */
+        p->poll_calls--;
+        /* This one can have heard the call for the other one too. */
+        if (p->poll_calls > 0) kr_poll_stop_waiting();
+    } else {
         atomic_fetch_add(&p->searching, 1u);
         atomic_fetch_add(&p->awake, 1u);
         if (kr_watcher_has_to_look()) kr_watcher_ask();
+        if (now - p->poll_stopped >= KR_TASKS_RUSH_NS) {
+            p->rush = 0;
+            if (looks <= 2 && ++p->poll_pauses >= KR_TASKS_PAUSES) atomic_store(&p->poll_calm, true);
+        } else if (++p->rush >= KR_TASKS_RUSH) {
+            p->poll_pauses = 0;
+            if (atomic_exchange(&p->poll_calm, false) && p->pollers > p->poll_calls) kr_tasks_call_poller();
+        }
+        p->poll_stopped = now;
     }
-    atomic_fetch_add(&p->polls, 1u);
-    if (!p->poll_watched) {
+    if (p->pollers == 0) {
+        atomic_store(&p->polled, now);
+        /* Another worker finds nothing to do, and becomes a poller. */
+        bool can = p->idle != NULL || p->threads < p->most_threads;
+        bool room = atomic_load(&p->awake) <= atomic_load(&p->allowed);
+        if (atomic_load(&p->poll_calm) && can && room) kr_tasks_wake_worker();
+    }
+    /* Somebody who has been called does not wait any more. */
+    if (p->pollers == p->poll_calls && !p->poll_watched) {
         p->poll_watched = true;
         kr_watcher_wake();
     }
