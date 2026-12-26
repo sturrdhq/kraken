@@ -2,6 +2,7 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
+//! `float_test.c` does the same for a lot of floats.
 //! `os_test.c`, `tasks_test.c`, `sync_test.c`, `crash_test.c`, `net_test.c`,
 //! `sqlite_test.c`, `compress_test.c`, `awslc_test.c` and `tls_test.c` mostly check
 //! themselves, because they need real files, programs, threads and connections.
@@ -22,6 +23,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
+const FLOAT_TEST: &str = include_str!("../../scripts/runtime/float_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
@@ -501,9 +503,9 @@ fn float_cases(cases: &mut Cases, random: &mut Random) {
     }
 }
 
-/// A second version of how `print` writes a float: the fewest digits that read
-/// back as the same number, and no `e` if the size is in `plain`.
-fn float_text(v: f64, most: usize, plain: Range<f64>, same: impl Fn(&str) -> bool) -> String {
+/// A second version of how `print` writes a float, with the digits that Rust finds: the fewest that read back
+/// as the same number, and no `e` if the size is in `plain`. `shortest` is what `{v:e}` gives.
+fn float_text(v: f64, shortest: &str, plain: Range<f64>, same: impl Fn(&str) -> bool) -> String {
     if v.is_nan() {
         return "nan".into();
     }
@@ -511,21 +513,23 @@ fn float_text(v: f64, most: usize, plain: Range<f64>, same: impl Fn(&str) -> boo
     if v.is_infinite() {
         return format!("{sign}inf");
     }
-    let mut count = (1..most)
-        .find(|n| same(&format!("{v:.*e}", n - 1)))
-        .unwrap_or(most);
     let size = v.abs();
-    let power = |count: usize| -> (String, i32) {
-        let text = format!("{size:.*e}", count - 1);
+    let split = |text: &str| -> (String, i32) {
         let (digits, power) = text.split_once('e').unwrap();
-        (digits.replace('.', ""), power.parse().unwrap())
+        (digits.replace(['.', '-'], ""), power.parse().unwrap())
     };
-    let (mut digits, exp) = power(count);
+    let nearest = |count: usize| format!("{size:.*e}", count - 1);
+    let (mut digits, mut exp) = split(shortest);
+    // If two are equally near, Rust takes the higher one, and Kraken the even one.
+    let even = nearest(digits.len());
+    if same(&format!("{sign}{even}")) {
+        (digits, exp) = split(&even);
+    }
+    let count = digits.len();
     let plain = (-4..count as i32).contains(&exp) || plain.contains(&size);
     if plain && exp >= count as i32 {
         // A whole number shows all its digits.
-        count = exp as usize + 1;
-        digits = power(count).0;
+        digits = split(&nearest(exp as usize + 1)).0;
     }
     let fraction = |digits: &str| match digits.trim_end_matches('0') {
         "" => String::new(),
@@ -546,6 +550,16 @@ fn float_text(v: f64, most: usize, plain: Range<f64>, same: impl Fn(&str) -> boo
     }
     let whole = exp as usize + 1;
     format!("{sign}{}{}", &digits[..whole], fraction(&digits[whole..]))
+}
+
+fn text_of_f64(v: f64) -> String {
+    float_text(v, &format!("{v:e}"), 1e-5..1e16, |t| t.parse() == Ok(v))
+}
+
+fn text_of_f32(v: f32) -> String {
+    float_text(v.into(), &format!("{v:e}"), 1e-5f32.into()..1e8, |t| {
+        t.parse() == Ok(v)
+    })
 }
 
 fn value_cases(cases: &mut Cases, random: &mut Random) {
@@ -572,6 +586,31 @@ fn value_cases(cases: &mut Cases, random: &mut Random) {
         0.1,
         33554432.0,
     ];
+    // All powers of two, where the float below is nearer than the one above, all powers of ten, and the
+    // smallest numbers, which have fewer bits. Also the floats next to each.
+    let near = |bits: u64| [bits.saturating_sub(1), bits, bits + 1];
+    let tens = (-323..309).map(|power| format!("1e{power}").parse::<f64>().unwrap().to_bits());
+    doubles.extend(
+        (0..2047)
+            .map(|e| e << 52)
+            .chain(tens)
+            .chain(1..200)
+            .flat_map(near)
+            .map(f64::from_bits),
+    );
+    let tens = (-45..39).map(|power| {
+        format!("1e{power}")
+            .parse::<f32>()
+            .unwrap()
+            .to_bits()
+            .into()
+    });
+    let singles = (0..255)
+        .map(|e| e << 23)
+        .chain(tens)
+        .chain(1..200)
+        .flat_map(near);
+    floats.extend(singles.map(|bits| f32::from_bits(bits as u32)));
     // Here the notation changes.
     for edge in [1e-5, 1e-4, 1.0, 1e8, 1e15, 1e16, 1e17] {
         for near in 0..60 {
@@ -594,11 +633,11 @@ fn value_cases(cases: &mut Cases, random: &mut Random) {
         floats.extend([f32::from_bits(bits as u32), short as f32]);
     }
     for v in doubles.iter().flat_map(|v| [*v, -*v]) {
-        let text = float_text(v, 17, 1e-5..1e16, |t| t.parse() == Ok(v));
+        let text = text_of_f64(v);
         add('d', &v.to_le_bytes(), text);
     }
     for v in floats.iter().flat_map(|v| [*v, -*v]) {
-        let text = float_text(v.into(), 9, 1e-5f32.into()..1e8, |t| t.parse() == Ok(v));
+        let text = text_of_f32(v);
         add('f', &v.to_le_bytes(), text);
     }
     let mut numbers = vec![
@@ -820,6 +859,140 @@ fn text_and_bytes_give_the_right_answers() {
             )),
             None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         });
+    });
+}
+
+/// Compares the lines that a program writes with the right ones.
+fn check_lines(bin: &PathBuf, args: &[String], right: impl Iterator<Item = String>) {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for right in right {
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("{args:?} ended before {right}"))
+            .unwrap();
+        assert_eq!(line, right, "{args:?}");
+    }
+    assert!(
+        lines.next().is_none() && child.wait().unwrap().success(),
+        "{args:?}"
+    );
+}
+
+/// `count` floats with the bits `from`, `from + step` and so on.
+fn check_f32(bin: &PathBuf, from: u32, step: u32, count: u32) {
+    let args = [
+        "f32".to_string(),
+        from.to_string(),
+        step.to_string(),
+        count.to_string(),
+    ];
+    let floats = (0..count).map(|i| f32::from_bits(from.wrapping_add(i.wrapping_mul(step))));
+    check_lines(bin, &args, floats.map(text_of_f32));
+}
+
+fn check_f64(bin: &PathBuf, count: u64) {
+    let mut random = Random::new();
+    let args = [
+        "f64".to_string(),
+        random.seed.to_string(),
+        count.to_string(),
+    ];
+    let floats = (1..=count).rev().map(|left| match random.next() {
+        bits if left % 2 == 0 => (bits >> (bits % 64)) as f64 / (1 + left % 1000 * 100) as f64,
+        bits => f64::from_bits(bits),
+    });
+    check_lines(bin, &args, floats.map(text_of_f64));
+}
+
+#[test]
+fn floats_have_the_shortest_text() {
+    let dir = &TempDir::new("floats");
+    std::thread::scope(|s| {
+        for (name, flags) in [("fast", &["-O3"][..]), ("checked", SANITIZE)] {
+            s.spawn(move || {
+                let bin = dir.build(name, FLOAT_TEST, flags);
+                check_f32(&bin, Random::new().next() as u32, 40_503, 100_000);
+                check_f64(&bin, 100_000);
+            });
+        }
+    });
+}
+
+/// `number` * 5^`power`, with the lowest part first.
+fn times_power_of_five(number: u128, power: u32) -> Vec<u32> {
+    let mut parts: Vec<u32> = (0..4).map(|i| (number >> (32 * i)) as u32).collect();
+    for _ in 0..power {
+        let mut carry = 0;
+        for part in &mut parts {
+            let product = u64::from(*part) * 5 + carry;
+            *part = product as u32;
+            carry = product >> 32;
+        }
+        if carry > 0 {
+            parts.push(carry as u32);
+        }
+    }
+    parts
+}
+
+/// The position of the highest bit of a number, counted from 1.
+fn count_bits(parts: &[u32]) -> i32 {
+    let highest = parts.iter().rposition(|p| *p != 0).unwrap();
+    32 * highest as i32 + parts[highest].ilog2() as i32 + 1
+}
+
+/// The highest 128 bits of a power of ten are the ones of a power of five.
+#[test]
+fn every_power_of_ten_is_right() {
+    let dir = &TempDir::new("powers");
+    let bin = dir.build("powers", FLOAT_TEST, SANITIZE);
+    let out = Command::new(&bin).arg("powers").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 667);
+    for (power, line) in (-342..).zip(text.lines()) {
+        let (bits, log2) = line.split_once(' ').unwrap();
+        let bits = u128::from_str_radix(bits, 16).unwrap();
+        assert_eq!(bits.leading_zeros(), 0, "10^{power}: {line}");
+        if power >= 0 {
+            let five = times_power_of_five(1, power as u32);
+            let count = count_bits(&five);
+            let is_one = |at: i32| at >= 0 && five[at as usize / 32] >> (at % 32) & 1 == 1;
+            let right = (1..=128).fold(0, |all, i| all << 1 | u128::from(is_one(count - i)));
+            assert_eq!(bits, right, "10^{power}");
+            assert_eq!(log2, (power + count - 1).to_string(), "10^{power}");
+        } else {
+            // bits / 2^s is just below 1 / 5^n, and (bits + 1) / 2^s is above it. So a power of two is between
+            // bits * 5^n and (bits + 1) * 5^n.
+            let below = count_bits(&times_power_of_five(bits, -power as u32));
+            let above = count_bits(&times_power_of_five(bits + 1, -power as u32));
+            assert_eq!(above, below + 1, "10^{power}: {line}");
+            let five = count_bits(&times_power_of_five(1, -power as u32));
+            assert_eq!(log2, (power - five).to_string(), "10^{power}");
+        }
+    }
+}
+
+/// Takes some minutes: cargo test --release every_f32 -- --ignored
+#[test]
+#[ignore]
+fn every_f32_and_many_f64_have_the_shortest_text() {
+    let dir = &TempDir::new("every_float");
+    let bin = &dir.build("fast", FLOAT_TEST, &["-O3"]);
+    std::thread::scope(|s| {
+        for part in 0..8 {
+            s.spawn(move || check_f32(bin, part << 29, 1, 1 << 29));
+        }
+    });
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(move || check_f64(bin, 50_000_000));
+        }
     });
 }
 

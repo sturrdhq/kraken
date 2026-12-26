@@ -1,0 +1,177 @@
+//! Mistakes in the standard library that come from a type of the user, as when `sort` compares items that have
+//! no order. Nobody can repair them there, so they are shown at the calls that lead to them.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use super::*;
+use super::decls::ProgramChecker;
+use crate::span::{Label, LabelStyle};
+
+/// How many calls one error shows. The rest is only counted.
+const MAX_SHOWN: usize = 10;
+
+/// The code of a comparison with types that have no order.
+const NO_ORDER: &str = "cannot-compare";
+
+/// A mistake in a version of something generic.
+#[derive(Clone)]
+pub(super) struct InVersion {
+    pub(super) found: Diagnostic,
+    /// The function it is in. A type has none.
+    pub(super) function: Option<Number>,
+}
+
+/// Stands for the name of a version. There can be very many, and long ones. Two versions with the same number
+/// would only add a call to an error.
+type Number = u64;
+
+pub(super) fn number(version: &str) -> Number {
+    let mut hasher = DefaultHasher::new();
+    version.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Which calls use a version of a generic function.
+#[derive(Default, Clone)]
+pub(super) struct Calls {
+    /// The version, and a call in ordinary code of the user.
+    by_user: Vec<(Number, Span)>,
+    /// The version, and another one that calls it.
+    inside: Vec<(Number, Number)>,
+}
+
+impl Calls {
+    /// Adds the calls in the ordinary function `caller`.
+    pub(super) fn add(&mut self, caller: &str, calls: &[(Span, String)]) {
+        if !caller.starts_with("std/") {
+            self.by_user.extend(calls.iter().map(|(span, version)| (number(version), *span)));
+        }
+    }
+
+    /// The same for a version of a generic function.
+    pub(super) fn add_inside<'v>(&mut self, caller: &str, versions: impl Iterator<Item = &'v str>) {
+        let caller = number(caller);
+        let mut called: Vec<Number> = versions.map(number).filter(|version| *version != caller).collect();
+        called.sort_unstable();
+        called.dedup();
+        self.inside.extend(called.into_iter().map(|version| (version, caller)));
+    }
+
+    /// Every call of the user that leads to `version`, in the order of the text. Both lists have to be sorted.
+    fn leading_to(&self, version: Number) -> Vec<Span> {
+        let mut found = Vec::new();
+        let (mut seen, mut waiting) = (HashSet::from([version]), vec![version]);
+        while let Some(at) = waiting.pop() {
+            found.extend(of(&self.by_user, at));
+            waiting.extend(of(&self.inside, at).filter(|caller| seen.insert(*caller)));
+        }
+        found.sort_by_key(|span| span.start);
+        found
+    }
+
+    fn sort(&mut self) {
+        self.by_user.sort_unstable_by_key(|(version, _)| *version);
+        self.inside.sort_unstable();
+    }
+}
+
+/// What the sorted list has for `version`.
+fn of<T: Copy>(sorted: &[(Number, T)], version: Number) -> impl Iterator<Item = T> {
+    let first = sorted.partition_point(|(number, _)| *number < version);
+    sorted[first..].iter().take_while(move |(number, _)| *number == version).map(|(_, what)| *what)
+}
+
+impl ProgramChecker<'_> {
+    /// Adds the mistakes in versions. In the user's code, that is only one for each place. In the library, it is one
+    /// for each message, with a mark at every call that leads to it.
+    pub(super) fn add_version_mistakes(
+        &self,
+        all: &mut Vec<Diagnostic>,
+        in_versions: Vec<InVersion>,
+        mut calls: Calls,
+    ) {
+        if in_versions.is_empty() {
+            return;
+        }
+        let of_library = self.templates.functions.iter().filter(|(name, _)| name.starts_with("std/"));
+        let library: Vec<Span> = of_library.map(|(_, template)| template.decl.span).collect();
+        let in_library = |span: Span| library.iter().any(|of| of.start <= span.start && span.end <= of.end);
+        let is_theirs = |d: &Diagnostic| in_library(d.span) && d.origin.is_some_and(|origin| !in_library(origin));
+        let (theirs, own): (Vec<InVersion>, Vec<InVersion>) = in_versions.into_iter().partition(|v| is_theirs(&v.found));
+
+        calls.sort();
+        let mut leading: HashMap<Number, Vec<Span>> = HashMap::new();
+        let mut shown: Vec<(Diagnostic, Vec<Span>)> = Vec::new();
+        let mut numbers: HashMap<String, usize> = HashMap::new();
+        // One call can give values to other tasks in many places. The first one says enough.
+        let mut sending: HashSet<Span> = all.iter().filter(|d| is_about_tasks(d)).map(|d| d.span).collect();
+        for InVersion { found, function } in theirs {
+            let of_function = |function| leading.entry(function).or_insert_with(|| calls.leading_to(function)).clone();
+            let mut at = function.map(of_function).unwrap_or_default();
+            if at.is_empty() {
+                at.extend(found.origin);
+            }
+            if is_about_tasks(&found) {
+                at.retain(|call| sending.insert(*call));
+            }
+            match numbers.get(&found.message) {
+                Some(&i) => {
+                    let calls: &mut Vec<Span> = &mut shown[i].1;
+                    at.retain(|call| !calls.contains(call));
+                    calls.extend(at);
+                }
+                None if at.is_empty() => {}
+                None => {
+                    numbers.insert(found.message.clone(), shown.len());
+                    shown.push((found, at));
+                }
+            }
+        }
+        for (found, mut at) in shown {
+            at.sort_by_key(|span| span.start);
+            let help = (found.code == Some(NO_ORDER)).then(|| self.takes_an_order(&calls, &at)).flatten();
+            let found = at_the_calls(found, &at);
+            all.push(if found.help.is_none() { found.with_some_help(help) } else { found });
+        }
+        for InVersion { found, .. } in own {
+            if !all.iter().any(|old| old.span == found.span) {
+                all.push(found);
+            }
+        }
+    }
+
+    /// For a call of `sort`: that `sort_by` takes the order from a function.
+    fn takes_an_order(&self, calls: &Calls, at: &[Span]) -> Option<String> {
+        let called = |(version, call): &(Number, Span)| at.contains(call).then_some(*version);
+        let called: HashSet<Number> = calls.by_user.iter().filter_map(called).collect();
+        let versions = self.registry.written_from.iter().filter(|(version, _)| called.contains(&number(version)));
+        let with_order = versions.map(|(_, template)| format!("{template}_by"));
+        let first = with_order.filter(|name| self.templates.functions.contains_key(name)).min()?;
+        Some(format!("`{}` takes a function that says which of two comes first", short(&first)))
+    }
+}
+
+fn is_about_tasks(d: &Diagnostic) -> bool {
+    matches!(d.code, Some("borrow-in-task" | "c-pointer-in-task"))
+}
+
+/// Shows a mistake in the library at the calls that lead to it.
+fn at_the_calls(mut d: Diagnostic, calls: &[Span]) -> Diagnostic {
+    let of_origin = d.labels.iter().position(|label| Some(label.span) == d.origin);
+    let word = of_origin.map(|i| d.labels.remove(i)).filter(|label| label.span == calls[0]);
+    for label in &mut d.labels {
+        label.style = LabelStyle::Secondary;
+    }
+    if !d.labels.iter().any(|label| label.span == d.span) {
+        d.labels.insert(0, Label { span: d.span, message: "needed here".into(), style: LabelStyle::Secondary });
+    }
+    if let Some(more) = calls.len().checked_sub(MAX_SHOWN).filter(|more| *more > 0) {
+        let calls = if more == 1 { "1 more call leads" } else { &format!("{more} more calls lead") };
+        // The last note says which version it is in.
+        d.notes.insert(d.notes.len().saturating_sub(1), format!("{calls} to this as well"));
+    }
+    d.span = calls[0];
+    d.origin = Some(calls[0]);
+    let d = d.with_primary_label(word.map_or("called here".into(), |label| label.message));
+    calls[1..].iter().take(MAX_SHOWN - 1).fold(d, |d, call| d.with_label(*call, "here too"))
+}

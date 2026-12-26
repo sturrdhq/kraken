@@ -20,6 +20,7 @@ mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod library;
 mod lists;
 mod stmts;
 mod temporary;
