@@ -1,6 +1,8 @@
 # Random functions with fixed-size arrays, pointers into them, nested blocks, loops and arenas.
 import random,subprocess,sys,os,re,concurrent.futures as cf
 from collections import Counter
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from ask import QUIET,lost
 K,out,seed,n=os.path.abspath(sys.argv[1]),os.path.abspath(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]); os.makedirs(out,exist_ok=True)
 TR=os.path.dirname(os.path.abspath(__file__))+'/track.h'
 PRE='''struct U {
@@ -180,14 +182,14 @@ def chk(sd):
     return sd,None,re.sub(r'`[^`]*`','`_`',(re.search('error: .*',c.stderr+c.stdout) or ['?'])[0])
 def run(b):
     name,fs=b; f=f'{out}/{name}.kr'
-    open(f,'w').write(PRE+''.join(x.replace('NAME',f't{sd}') for sd,x in fs)+'fn main() {\n'+''.join(f'    t{sd}()\n' for sd,_ in fs)+'}\n')
+    open(f,'w').write(PRE+''.join(x.replace('NAME',f't{sd}') for sd,x in fs)+'fn main() {\n'+''.join(f'    t{sd}()\n' for sd,_ in fs)+'    print("end")\n}\n')
     e=subprocess.run([K,'emit-c',f],capture_output=True,text=True)
     if e.returncode:return [f'{name} EMIT '+(e.stderr+e.stdout)[:200]]
     c=e.stdout
     for sd,_ in fs: c=re.sub(rf'^(\s+)(kr_fn_t{sd}\(\));',rf'\1if (atoi(getenv("T")) == {sd}) \2;',c,flags=re.M)
     open(f'{out}/{name}.c','w').write(c); B=f'{out}/{name}'
     for tag,fl in (('bin',['-include',TR,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined']),('o3',['-O3'])):
-        x=subprocess.run(['/usr/bin/clang','-std=c11','-fwrapv','-w','-include','stdlib.h',*fl,'-o',f'{B}.{tag}',f'{B}.c','-lm'],capture_output=True,text=True)
+        x=subprocess.run(['/usr/bin/clang','-std=c11','-fwrapv',*QUIET,'-include','stdlib.h',*fl,'-o',f'{B}.{tag}',f'{B}.c','-lm'],capture_output=True,text=True)
         if x.returncode:return [f'{name} CERR '+' | '.join(re.findall('error: .*',x.stderr)[:2])]
     res=[]
     for sd,_ in fs:
@@ -195,6 +197,7 @@ def run(b):
         a=subprocess.run([f'{B}.bin'],capture_output=True,text=True,errors='replace',timeout=30,env=env)
         if 'kraken panic' in a.stderr and 'AddressSan' not in a.stderr: res.append('panic'); continue
         m=re.search(r'AddressSanitizer: ([\w-]+)|runtime error.*|LEAKED.*',a.stderr)
+        if lost(a): res.append(f't{sd} '+lost(a)); continue
         o=subprocess.run([f'{B}.o3'],capture_output=True,text=True,errors='replace',timeout=30,env=env)
         res.append(f't{sd} {m[0]}' if m else (f't{sd} O3 DIFFERS' if o.stdout!=a.stdout else 'ran') if a.returncode==0 or m else f't{sd} exit {a.returncode} {a.stderr[:80]}')
     return res

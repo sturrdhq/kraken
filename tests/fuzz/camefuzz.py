@@ -3,7 +3,7 @@ other functions, and then given to a function that stores one of their pointers 
 the compiler accepts runs with memory checks. This tests what the compiler remembers about the type a pointer came in.
 Usage: camefuzz.py <kraken> <out> <seed> <count> [-v], with 60 functions for each of `count`."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
-from ask import ask,run
+from ask import QUIET,ask,lost,run
 LEAF={'L':'&mut [&str]','T':'&str','X':'&mut str','N':'&mut int','W':'&mut W','S':'&mut S'}
 HEAD='''struct S { n: int, m: int }
 struct W { l0: [&str], t0: str, n0: int }
@@ -132,7 +132,7 @@ class Prog:
         code='\n'.join(pre+['let mut g = h_of(3)','let mut out: [&str] = []','if yes() {']+body+['}']+ch+['change(&mut g)','show(&g)',f'show({"h" if form=="param" else "&"+whole})'])
         if form!='param': return str(i),f'fn go{i}() {{\n{code}\n}}\n',uses
         return str(i),f'fn in{i}(h: &mut H) {{\n{code}\n}}\nfn go{i}() {{\nlet mut h = h_of(1)\nin{i}(&mut h)\nchange(&mut h)\nshow(&h)\n}}\n',uses
-def main(ids): return 'fn main() {\n'+''.join(f'print("@{i}")\ngo{i}()\n' for i in ids)+'}\n'
+def main(ids): return 'fn main() {\n'+''.join(f'print("@{i}")\ngo{i}()\n' for i in ids)+'print("end")\n}\n'
 
 def one(seed):
     """Gives how many functions could be tried, how many were accepted, what is wrong, and the reasons for the refusals."""
@@ -157,10 +157,11 @@ def one(seed):
         gone={n for k,n in drop if k=='helper'}; gone|={u[0] for u in units if any(n+'(h)' in u[1] for n in gone)}
         units=[u for u in units if u[0] not in gone]; n=len(cases); cases=[c for c in cases if not c[2]&gone]; tried-=n-len(cases); cases=[c for c in cases if('case',c[0]) not in drop]
     while cases and len(bads)<6:
-        open(b+'.c','w').write(q.stdout); c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
+        open(b+'.c','w').write(q.stdout); c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
         if c.returncode: return seed,0,0,['CLANG '+c.stderr[:400]],why
         x,wrong=run(b)
         if wrong: return seed,0,0,[wrong],why
+        if lost(x): return seed,0,0,bads+[f'RUN {b}.kr '+lost(x)],why
         if x.returncode==0: break
         at=re.findall(r'^@(\d+)$',x.stdout,flags=re.M)
         if not at: return seed,0,0,bads+[f'RUN ended with {x.returncode} before the first function: {b}.kr {x.stderr[:200]}'],why
