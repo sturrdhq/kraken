@@ -764,17 +764,8 @@ impl<'a> FnChecker<'a> {
                 if info.ty.is_error() {
                     return ExprInfo::error();
                 }
-                if is_view(&info.ty)
-                    && matches!(&inner.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
-                {
-                    self.report(match mutable {
-                        true => Diagnostic::error(format!("this part is a `{}`, so it can only be read", info.ty), span)
-                            .with_code("read-only-part")
-                            .with_help("change the items through the list itself"),
-                        false => Diagnostic::error(format!("this part is already a `{}`", info.ty), span)
-                            .with_code("extra-ref")
-                            .with_help("leave out the `&`"),
-                    });
+                if inner.is_part() && (is_view(&info.ty) || mutable && info.ty == Type::StrView) {
+                    self.report(extra_ref(&info.ty, mutable, span));
                     return ExprInfo::error();
                 }
 

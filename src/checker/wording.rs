@@ -117,6 +117,21 @@ pub(super) enum OptionalUse<'n> {
     Itself(&'static str),
 }
 
+/// The error for `&xs[a..b]`: a part of the type `ty` is already a pointer.
+pub(super) fn extra_ref(ty: &Type, mutable: bool, span: Span) -> Diagnostic {
+    if !mutable {
+        return Diagnostic::error(format!("this part is already a `{ty}`"), span)
+            .with_code("extra-ref")
+            .with_help("leave out the `&`");
+    }
+    Diagnostic::error(format!("this part is a `{ty}`, so it can only be read"), span)
+        .with_code("read-only-part")
+        .with_help(match ty {
+            Type::StrView => "leave out the `&mut`",
+            _ => "change the items through the list itself",
+        })
+}
+
 /// Where it is written which type a value has to have.
 #[derive(Clone, Copy)]
 pub(super) enum Wanted<'n> {
@@ -415,6 +430,11 @@ impl<'a> FnChecker<'a> {
         if place != Span::default() {
             found = found.with_label(place, label).with_primary_label(types);
         }
+        let behind = value.and_then(Expr::behind_ref);
+        let behind = behind.filter(|_| actual.ty == Type::make_ref(false, expected.clone()));
+        if behind.is_some_and(Expr::is_part) {
+            return extra_ref(expected, false, span);
+        }
         if let (Type::Ref { mutable: true, inner: exp_in }, Type::Ref { inner: act_in, .. }) = (expected, &actual.ty)
             && let (Type::List(el), Type::Array(ae, len)) = (exp_in.as_ref(), act_in.as_ref())
             && el == ae
@@ -425,6 +445,9 @@ impl<'a> FnChecker<'a> {
         }
         if matches!((expected, &actual.ty), (Type::Fn(a), Type::Fn(b)) if a.types().eq(b.types())) {
             return found.with_note("this function can borrow or store more than the expected function type allows");
+        }
+        if behind.is_some() && matches!(expected, Type::StrView | Type::Ref { mutable: false, .. }) {
+            return found.with_help("leave out the `&`");
         }
         let help = self.conversion(expected, actual, value, wanted);
         found.with_some_help(help)

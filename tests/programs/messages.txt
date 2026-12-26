@@ -896,6 +896,47 @@ fn main() {
 //>   |               ^^^^^^^^
 //>   = help: leave out the `&`
 
+=== a part of a text with an extra ref
+fn show(t: &str) { print(t) }
+fn main() {
+    let s = "hello"
+    show(&s[1..])
+    let t = &s[..2]
+    show(&s)
+    let u = &mut s[1..]
+    print(&s[1..])
+}
+//> error: this part is already a `&str`
+//>  --> main.kr:4:10
+//>   |
+//> 4 |     show(&s[1..])
+//>   |          ^^^^^^^
+//>   = help: leave out the `&`
+//>
+//> error: this part is already a `&str`
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let t = &s[..2]
+//>   |             ^^^^^^^
+//>   = help: leave out the `&`
+//>
+//> error: type mismatch: expected `&str`, found `&&str`
+//>  --> main.kr:6:10
+//>   |
+//> 1 | fn show(t: &str) { print(t) }
+//>   |         ------- parameter takes `&str`
+//> ...
+//> 6 |     show(&s)
+//>   |          ^^ expected `&str`, found `&&str`
+//>   = help: leave out the `&`
+//>
+//> error: this part is a `&str`, so it can only be read
+//>  --> main.kr:7:13
+//>   |
+//> 7 |     let u = &mut s[1..]
+//>   |             ^^^^^^^^^^^
+//>   = help: leave out the `&mut`
+
 === changing a part
 fn main() {
     let mut xs = [1, 2]
