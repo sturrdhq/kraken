@@ -18,6 +18,7 @@ use crate::ir::{
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
     LocalId,
 };
+use crate::parallel_build;
 use crate::runtime::{
     KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
     KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H,
@@ -211,6 +212,11 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     } else {
         None
     };
+    let tls_library = if parallel_build::uses_tls(c_source) {
+        Some(parallel_build::cached_tls_library(&parallel_build::cache_root_dir())?)
+    } else {
+        None
+    };
 
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
@@ -251,6 +257,9 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     cmd.arg("-o").arg(out_bin).arg(&c_path);
     if let Some(obj) = &sqlite_obj {
         cmd.arg(obj);
+    }
+    if let Some(tls) = &tls_library {
+        cmd.arg(tls).args(crate::runtime::awslc::LINK);
     }
     cmd.arg("-lm");
     #[cfg(target_os = "linux")]
