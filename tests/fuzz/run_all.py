@@ -16,7 +16,7 @@ Each fuzzer works on 3 programs at the same time. KRAKEN_FUZZ_JOBS=N changes tha
 
 Usage:
     python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick]
-                                    [--proof PATH] [--keep-temp]
+                                    [--proof PATH] [--only NAME,NAME] [--keep-temp]
 """
 import argparse
 import ast
@@ -502,6 +502,7 @@ def main():
         help="Path to the `compare` binary of the Lean proof (proofs/.lake/build/bin/compare). closefuzz then "
         "also compares what each program closes with the proof, and fnfits compares which functions fit in which function types",
     )
+    ap.add_argument("--only", help="Run only these fuzzers, by the names that a whole run prints: --only newfuzz,libfuzz")
     ap.add_argument(
         "--keep-temp",
         action="store_true",
@@ -767,6 +768,15 @@ def main():
         ("loopfuzz", "loopfuzz.py", "run_noexp.py", cnt(60, 15), check_loopfuzz_runner),
         ("recfuzz", "recfuzz.py", "run_fast.py", cnt(50, 10), check_recfuzz_runner),
     ]
+
+    if args.only:
+        only = args.only.split(",")
+        names = [x[0] for x in suite + two_stage]
+        if wrong := [n for n in only if n not in names]:
+            os.rmdir(tmp)
+            ap.error(f"--only doesn't know `{', '.join(wrong)}`. The names are: {', '.join(names)}")
+        suite = [x for x in suite if x[0] in only]
+        two_stage = [x for x in two_stage if x[0] in only]
 
     failed = []
     try:
