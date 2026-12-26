@@ -692,6 +692,7 @@ KR_UNUSED static void kr_tls_server_drop(KrTlsServer** at) {
 typedef struct KrTlsTry {
     bool writes;
     size_t gathers; /* what AWS-LC writes waits for `kr_tls_flush`. About so many bytes, or 0. */
+    size_t sent;    /* bytes that the system has taken, for `kr_tls_sent` */
     bool must_ask;  /* do not rely on events.h */
     KrNetSeen seen; /* before AWS-LC used the connection */
     bool asked;     /* it was really tried, see `kr_tls_receive` */
@@ -798,6 +799,7 @@ KR_UNUSED static ssize_t kr_tls_send_some(KrTls* t, KrTlsTry* now, const void* d
     ssize_t n;
     do n = send(t->fd, data, len < KR_SYS_MOST ? len : KR_SYS_MOST, flags);
     while (n < 0 && errno == EINTR);
+    if (n > 0) now->sent += (size_t)n;
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) now->system = errno;
     return n;
 }
@@ -993,14 +995,14 @@ KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
         return kr_time_left(limit) == 0 ? ETIMEDOUT : 0;
     }
     bool reads = now->what == KR_SSL_ERROR_WANT_READ;
-    bool asked = !reads || now->asked;
     /* Look at the clock every time, so somebody who sends a little at a time cannot get past the
      * limit. */
-    int err = kr_time_left(limit) == 0
-                  ? ETIMEDOUT
-                  : kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, now->seen);
-    /* Something can have arrived that nobody has heard about yet, so try once more. */
-    if (err != 0 && (err != ETIMEDOUT || asked)) return err;
+    bool late = kr_time_left(limit) == 0;
+    int err = late ? ETIMEDOUT : kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, now->seen);
+    /* Something can have arrived that nobody has heard about yet, or there can be room, see
+     * `kr_net_write_parts`. So try once more. */
+    bool tried = reads ? now->asked : late;
+    if (err != 0 && (err != ETIMEDOUT || tried)) return err;
     now->must_ask = true;
     return 0;
 }
@@ -1400,18 +1402,26 @@ KR_UNUSED static void kr_tls_stop_writing(KrTls* t, int err) {
     kr_sys_unlock(&t->lock);
 }
 
+/* Encrypted bytes are a few more than the bytes themselves. That makes no difference here. */
+KR_UNUSED static void kr_tls_sent(KrTlsTry* now, KrNetPace* pace) {
+    kr_net_pace_sent(pace, now->sent);
+    now->sent = 0;
+}
+
 /* Sends everything that `kr_tls_send` has gathered. */
-KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, int64_t limit) {
+KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
     for (;;) {
         kr_sys_lock(&t->lock);
         now->system = 0;
         now->err = t->failed[1];
         ssize_t n = 0;
+        bool full = false;
         size_t rest = t->out.len - t->out_used;
         if (now->err == 0 && rest > 0) {
             n = kr_tls_send_some(t, now, t->out.ptr + t->out_used, rest);
             now->err = now->system;
             now->what = KR_SSL_ERROR_WANT_WRITE;
+            full = n < 0 || (size_t)n < (rest < KR_SYS_MOST ? rest : KR_SYS_MOST);
             if (n > 0) {
                 t->out_used += (size_t)n;
                 rest -= (size_t)n;
@@ -1421,31 +1431,39 @@ KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, int64_t limit) {
         kr_sys_unlock(&t->lock);
         if (now->err != 0) return now->err;
         if (rest == 0) return 0;
-        int err = n < 0 ? kr_tls_wait(t, now, limit) : 0;
+        kr_tls_sent(now, pace);
+        int err = full ? kr_tls_wait(t, now, pace->limit) : 0;
         if (err != 0) return err;
     }
 }
 
-KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
+KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest, KrNetPace* pace) {
     KrTlsTry now = {.writes = true};
-    if (data.len > KR_NET_PART) now.gathers = data.len < KR_TLS_GATHER ? data.len : KR_TLS_GATHER;
+    const size_t all = first.len + rest.len;
+    if (all > KR_NET_PART || (first.len > 0 && rest.len > 0)) {
+        now.gathers = all < KR_TLS_GATHER ? all : KR_TLS_GATHER;
+    }
     size_t done = 0;
     size_t flushed = 0;
-    while (done < data.len) {
-        size_t rest = data.len - done;
+    while (done < all) {
+        KrStrView a = first;
+        KrStrView b = rest;
+        kr_net_left(&a, &b, done, KR_NET_PART);
+        if (a.len == 0) a = b;
         int n = -1;
         int err = 0;
         if (kr_tls_start(t, &now)) {
-            n = SSL_write(t->ssl, data.ptr + done, rest < KR_NET_PART ? (int)rest : (int)KR_NET_PART);
+            n = SSL_write(t->ssl, a.ptr, (int)a.len);
             kr_tls_end(t, &now, n);
         }
+        kr_tls_sent(&now, pace);
         if (n > 0) done += (size_t)n;
-        else err = kr_tls_wait(t, &now, limit);
-        if (err == 0 && now.gathers > 0 && (done == data.len || done - flushed >= KR_TLS_GATHER)) {
-            err = kr_tls_flush(t, &now, limit);
+        else err = kr_tls_wait(t, &now, pace->limit);
+        if (err == 0 && now.gathers > 0 && (done == all || done - flushed >= KR_TLS_GATHER)) {
+            err = kr_tls_flush(t, &now, pace);
             flushed = done;
         }
-        if (err == 0 && done < data.len && n > 0 && kr_time_left(limit) == 0) err = ETIMEDOUT;
+        if (err == 0 && done < all && n > 0 && kr_time_left(pace->limit) == 0) err = ETIMEDOUT;
         if (err != 0) {
             /* A part of a message may be on its way, so nothing else can follow. */
             kr_tls_stop_writing(t, err);
@@ -1460,15 +1478,23 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
     return 0;
 }
 
-/* Like `kr_net_write`: writes everything. After an error nothing more can be written, but what
- * the other side has sent can still be read. If another task is writing, this first waits for
- * its end, and the limit starts after that. */
-KR_UNUSED static int kr_tls_write(KrTls* t, KrStrView data, int64_t timeout_ms) {
+/* Like `kr_net_write_parts`. After an error nothing more can be written, but what the other side
+ * has sent can still be read. If another task is writing, this first waits for its end, and the
+ * limit starts after that. */
+KR_UNUSED static int kr_tls_write_parts(KrTls* t, KrStrView first, KrStrView rest, size_t part,
+                                        int64_t timeout_ms) {
+    if (part == 0) return EINVAL;
     KrMutex turn = {&t->turn};
     kr_mutex_lock(turn);
-    int err = kr_tls_write_now(t, data, kr_time_limit(timeout_ms));
+    KrNetPace pace = kr_net_pace(part, timeout_ms);
+    int err = kr_tls_write_now(t, first, rest, &pace);
     kr_mutex_unlock(turn);
     return err;
+}
+
+/* The same for one text, and the limit is for all of it. */
+KR_UNUSED static int kr_tls_write(KrTls* t, KrStrView data, int64_t timeout_ms) {
+    return kr_tls_write_parts(t, data, (KrStrView){NULL, 0}, SIZE_MAX, timeout_ms);
 }
 
 KR_UNUSED static int kr_tls_goodbye(KrTls* t, int64_t limit) {

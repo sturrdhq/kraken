@@ -1153,6 +1153,7 @@ fn connections_work() {
     let all = &[
         "errors",
         "limits",
+        "parts",
         "closing",
         "stop",
         "echo",
@@ -1172,6 +1173,7 @@ fn connections_work() {
         // The same, but in a task, which waits in another way.
         "task_errors",
         "task_limits",
+        "task_parts",
         "task_closing",
         "task_udp",
         "task_unix",
@@ -1181,7 +1183,7 @@ fn connections_work() {
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "net_fast", NET_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "net_checked", NET_TEST, SANITIZE, all));
-        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..5]));
+        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
     // Alone, because on macOS it can reach other listeners with the same port.
@@ -1793,7 +1795,7 @@ fn encrypted_connections_work() {
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
     all.extend(["park_starts", "park_many", "park_stops", "files"]);
     all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
-    all.extend(["shared_keys", "gathers"]);
+    all.extend(["shared_keys", "gathers", "parts"]);
     if cfg!(target_os = "macos") {
         all.extend(["system_many", "system_late"]);
     } else {
