@@ -2056,3 +2056,601 @@ fn main() {
     print(hs[0].list[0])
 }
 //> cannot store a borrow of `hs` into `hs` itself
+
+=== lent_doc
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn put(h: &mut H) { take(FM(a: &mut h.a, b: &*h.b)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_doc_from_a_call
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_doc_read_after
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(h: &mut H) {
+    take(make(h))
+    print(h.a.len())
+}
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_pointer
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut (&mut str)
+}
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn put(h: &mut H) { take(FM(a: &mut h.a, b: &*h.b)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut p = &mut far
+    let mut hs = [H(a: [], b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_pointer_from_a_call
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut (&mut str)
+}
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut p = &mut far
+    let mut hs = [H(a: [], b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_list_of_pointers
+struct FM {
+    a: &mut [&str]
+    b: &[&mut str]
+}
+
+struct H {
+    a: [&str]
+    b: &mut [&mut str]
+}
+
+fn take(x: FM) { x.a.push(&*x.b[0]) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut ps = [&mut far]
+    let mut hs = [H(a: [], b: &mut ps)]
+    put(&mut hs[0])
+    *hs[0].b[0] = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_own_doc
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &h.b) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut hs = [H(a: [], b: Doc(text: &mut far))]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== doc_passed_on_as_mut
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &mut Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &mut *h.b) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `x` into `x` itself
+
+=== lent_pointer_as_two_arguments
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut (&mut str)
+}
+
+fn two(a: &mut [&str] from b, b: &(&mut str)) { a.push(&**b) }
+
+fn put(h: &mut H) { two(&mut h.a, &*h.b) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut p = &mut far
+    let mut hs = [H(a: [], b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_pointer_stored_directly
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut (&mut str)
+}
+
+fn put(h: &mut H) { h.a.push(&**h.b) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut p = &mut far
+    let mut hs = [H(a: [], b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_doc_of_an_item
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    take(make(&mut hs[0]))
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== lent_doc_of_a_variable
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = H(a: [], b: &mut d)
+    take(make(&mut hs))
+    *hs.b.text = str("another text that is also long enough")
+    print(hs.a[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== lent_doc_when_it_closes
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+struct Closes {
+    a: &mut [&str]
+    b: &Doc
+
+    auto fn close(self) { self.a.push(&*self.b.text) }
+}
+
+fn put(h: &mut H) {
+    if true { let x = Closes(a: &mut h.a, b: &*h.b) }
+}
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_doc_in_a_struct
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+struct Far { x: &mut FM }
+
+fn far(f: Far) { f.x.a.push(&*f.x.b.text) }
+
+fn put(h: &mut H) {
+    let mut x = FM(a: &mut h.a, b: &*h.b)
+    far(Far(x: &mut x))
+}
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_doc_two_pointers_further_in
+struct FM {
+    a: &mut [&str]
+    b: &Deep
+}
+
+struct H {
+    a: [&str]
+    b: &mut Deep
+}
+
+struct Doc { text: &mut str }
+
+struct Deep { d: &mut Doc }
+
+fn take(x: FM) { x.a.push(&*x.b.d.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut e = Deep(d: &mut d)
+    let mut hs = [H(a: [], b: &mut e)]
+    put(&mut hs[0])
+    *hs[0].b.d.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_behind_a_field
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut str
+}
+
+struct W { h: &mut H }
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &h.b) }
+
+fn put(w: &mut W) { take(make(&mut *w.h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut hs = [H(a: [], b: &mut far)]
+    let mut w = W(h: &mut hs[0])
+    put(&mut w)
+    *hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `w` into `w` itself
+
+=== lent_behind_a_value
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut str
+}
+
+struct W { h: &mut H }
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &h.b) }
+
+fn put(w: W) { take(make(w.h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut hs = [H(a: [], b: &mut far)]
+    put(W(h: &mut hs[0]))
+    *hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `w` into `w` itself
+
+=== lent_behind_two_pointers
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut str
+}
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &h.b) }
+
+fn put(h: &mut (&mut H)) { take(make(&mut **h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut hs = [H(a: [], b: &mut far)]
+    let mut p = &mut hs[0]
+    put(&mut p)
+    *hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_behind_an_item
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut str
+}
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &h.b) }
+
+fn put(all: &mut [&mut H]) { take(make(&mut *all[0])) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut hs = [H(a: [], b: &mut far)]
+    let mut ps = [&mut hs[0]]
+    put(&mut ps)
+    *hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `all` into `all` itself
+
+=== lent_in_a_method
+struct FM {
+    a: &mut [&str]
+    b: &(&mut str)
+}
+
+struct H {
+    a: [&str]
+    b: &mut str
+}
+
+struct W {
+    h: &mut H
+
+    fn go(&mut self) { take(make(&mut *self.h)) }
+}
+
+fn take(x: FM) { x.a.push(&**x.b) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &h.b) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut hs = [H(a: [], b: &mut far)]
+    let mut w = W(h: &mut hs[0])
+    w.go()
+    *hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `self` into `self` itself
+
+=== lent_doc_behind_a_field
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+struct W { h: &mut H }
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(w: &mut W) { take(make(&mut *w.h)) }
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut d = Doc(text: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    let mut w = W(h: &mut hs[0])
+    put(&mut w)
+    *hs[0].b.text = str("another text that is also long enough")
+    print(hs[0].a[0])
+}
+//> cannot store a borrow of `w` into `w` itself
