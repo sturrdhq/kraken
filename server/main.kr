@@ -13,7 +13,7 @@ fn main() {
         print(usage())
         return
     }
-    let mut server = Server.start(&cfg) else err {
+    let server = Server.start(&cfg) else err {
         os.eprint(&f"startup error: {err}")
         os.exit(1)
         return

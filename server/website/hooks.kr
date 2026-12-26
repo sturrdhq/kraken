@@ -1,23 +1,24 @@
 /// What the website needs from the server around it. All functions get the same `state`, which holds
-/// shared server resources such as the SQLite database, filesystem roots, and playground runner.
+/// shared server resources such as the SQLite database, filesystem roots, and playground runner. Many
+/// requests are answered at the same time, so whatever changes in it needs a lock.
 ///
 /// The `visitor` is what `Website.handle` was called with, such as a client IP address.
 pub struct Hooks[S] {
     /// Returns the bytes of a file, or `none` if it does not exist or is outside allowed roots.
     /// Paths are relative like `site/css/site.css` or `docs/tour.md`, never containing `..`.
-    pub read_file: fn(state: &mut S, path: &str) -> [u8]?
+    pub read_file: fn(state: &S, path: &str) -> [u8]?
     /// Compiles and runs a playground program with strict limits on time and output.
-    pub run: fn(state: &mut S, program: &Program, visitor: &str) -> Ran fails Trouble
+    pub run: fn(state: &S, program: &Program, visitor: &str) -> Ran fails Trouble
     /// Formats a playground program with `kraken fmt --stdin`.
-    pub format: fn(state: &mut S, program: &Program, visitor: &str) -> Formatted fails Trouble
+    pub format: fn(state: &S, program: &Program, visitor: &str) -> Formatted fails Trouble
     /// Full-text searches the docs. Best results come first.
-    pub search: fn(state: &mut S, words: &str, visitor: &str) -> [Found] fails Trouble
+    pub search: fn(state: &S, words: &str, visitor: &str) -> [Found] fails Trouble
     /// Persists a temporary snippet until `snippet.expires` and returns an unguessable ID.
-    pub save: fn(state: &mut S, snippet: &Snippet, visitor: &str) -> str fails Trouble
+    pub save: fn(state: &S, snippet: &Snippet, visitor: &str) -> str fails Trouble
     /// Loads a temporary snippet by ID, or `none` if missing or expired.
-    pub load: fn(state: &mut S, id: &str) -> Snippet? fails Trouble
+    pub load: fn(state: &S, id: &str) -> Snippet? fails Trouble
     /// Current Unix time in seconds.
-    pub now: fn(state: &mut S) -> int
+    pub now: fn(state: &S) -> int
 }
 
 /// A program submitted by a visitor. `file` is a validated basename ending in `.kr`, and `code` is at
