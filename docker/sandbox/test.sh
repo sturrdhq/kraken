@@ -71,32 +71,10 @@ c_test() {
 
 new_job other <<<'fn main() {}'
 
-# ---- programs that must work ----
-kraken_test hello 0 "^hello 42" <<'K'
-fn main() { print("hello", 42) }
-K
-kraken_test maps_and_memory 0 "^100000 99999" <<'K'
-fn main() {
-    let mut m: [int: str] = [:]
-    let mut i = 0
-    while i < 100000 {
-        m[i] = str("some text that needs memory")
-        i += 1
-    }
-    let last = i - 1
-    print(m.len(), last)
-}
-K
-kraken_test panic 134 "index out of bounds" <<'K'
-fn main() {
-    let xs = [1, 2, 3]
-    let mut i: usize = 0
-    while i < 10 {
-        print(xs[i])
-        i += 1
-    }
-}
-K
+# ---- programs that take the longest to compile ----
+# They run first, and two at a time. The server never has more jobs than that.
+at_once=${AT_ONCE:-100}
+[ "$at_once" -lt 2 ] || AT_ONCE=2
 
 # The compiler builds a program with many functions in parts, with folders for them.
 kraken_test many_functions 0 "^500500" < <(awk 'BEGIN {
@@ -128,6 +106,35 @@ fn main() {
         return
     }
     print("connected to", tls.peer_ip)
+}
+K
+wait
+AT_ONCE=$at_once
+
+# ---- programs that must work ----
+kraken_test hello 0 "^hello 42" <<'K'
+fn main() { print("hello", 42) }
+K
+kraken_test maps_and_memory 0 "^100000 99999" <<'K'
+fn main() {
+    let mut m: [int: str] = [:]
+    let mut i = 0
+    while i < 100000 {
+        m[i] = str("some text that needs memory")
+        i += 1
+    }
+    let last = i - 1
+    print(m.len(), last)
+}
+K
+kraken_test panic 134 "index out of bounds" <<'K'
+fn main() {
+    let xs = [1, 2, 3]
+    let mut i: usize = 0
+    while i < 10 {
+        print(xs[i])
+        i += 1
+    }
 }
 K
 
