@@ -419,6 +419,9 @@ static void limits(void) {
     start = kr_time_timer_ns();
     CHECK(kr_net_write(a, view(&large), 80) == ETIMEDOUT, "nobody reads");
     CHECK(ms_since(start) >= 80, "write waited");
+    /* One large call can go on for as long as the other side reads, and only then looks at the clock. */
+    size_t usual = atomic_load(&sys_most);
+    if (usual > 65536) atomic_store(&sys_most, 65536);
     for (int slow = 0; slow < 2; slow++) {
         Reader reader;
         reader.fd = b;
@@ -434,6 +437,7 @@ static void limits(void) {
         atomic_store(&reader.stop, true);
         pthread_join(thread, NULL);
     }
+    atomic_store(&sys_most, usual);
     kr_str_drop(&large);
     kr_sys_close(&a);
     kr_sys_close(&b);
