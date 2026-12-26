@@ -5,7 +5,7 @@ from collections import Counter
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','proofs','compare','compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
 from padfuzz import run
-KRAKEN,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,COUNT=int(sys.argv[3]),int(sys.argv[4]); RUN='-r' in sys.argv; os.makedirs(OUT,exist_ok=True); try_slices(KRAKEN,OUT)
+KRAKEN,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,COUNT=int(sys.argv[3]),int(sys.argv[4]); RUN='-r' in sys.argv; os.makedirs(OUT,exist_ok=True)
 def base(t): return t[1] if t[0]=='p' else t[1][1] if t[0] in 'rm' and t[1]!=I and t[1][0]=='p' else None
 class Two(Kr):
     """methods=False prints `f(&mut x, y)`; methods=True prints `x.f(y)` with f inside its struct."""
