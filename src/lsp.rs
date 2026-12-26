@@ -4364,7 +4364,7 @@ impl Doc {
             let can_copy = |ty: &Ty| self.analysis.can_copy(ty);
             let can_run = |m: &&Method| match m.name {
                 _ if value.is_shared && m.changes => false,
-                "copy" => !is_mut && can_copy(ty.copied()),
+                "copy" => !is_mut && can_copy(&ty.copied()),
                 "extend" => can_copy(ty.target()),
                 _ => true,
             };

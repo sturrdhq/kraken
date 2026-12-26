@@ -17,7 +17,8 @@ impl<'a> FnChecker<'a> {
             return self.check_extend(item, (object, recv), args, span);
         }
         let name = op.name();
-        if !place.as_ref().is_some_and(|p| p.mutable && !p.through_immutable_ref) {
+        let is_new = op == ListOp::Remove && place.as_ref().is_none_or(PlaceInfo::is_temporary);
+        if !is_new && !place.as_ref().is_some_and(|p| p.mutable && !p.through_immutable_ref) {
             let found = self.cannot_change(Change::Call(name), place.as_ref(), object.span);
             self.report(found.with_code("read-only-borrow"));
         }

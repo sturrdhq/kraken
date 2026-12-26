@@ -623,7 +623,7 @@ fn main() {
     let b = make().bytes()
     print(b)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `b` still needs it
 
 === text moves while its bytes are used
 fn main() {

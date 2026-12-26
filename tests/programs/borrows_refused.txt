@@ -578,7 +578,7 @@ fn main() {
     let r = U.mk().get()
     print(r)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `r` still needs it
 
 === from_other_types__method_temp_store
 struct U {
