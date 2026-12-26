@@ -164,6 +164,7 @@ impl<'a> Crashes<'a> {
             | IrInst::Clamp { .. }
             | IrInst::ListSwap { .. }
             | IrInst::ArraySwap { .. }
+            | IrInst::Reserve { .. }
             | IrInst::StrSlice { checked_opt: false, .. }
             | IrInst::ListSlice { checked_opt: false, .. } => true,
             IrInst::Unary { op, val, .. } => self.check_overflow && *op == UnaryOp::Neg && matches!(ty(val), Type::Int(_)),

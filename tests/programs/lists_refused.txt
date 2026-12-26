@@ -526,3 +526,96 @@ fn main() {
     print(out[0])
 }
 //> cannot store a borrow of `f` into `f` itself
+
+=== reserve_with_a_pointer_to_an_item
+fn main() {
+    let mut xs = [str("a")]
+    let p = &xs[0]
+    xs.reserve(5)
+    print(p)
+}
+//> cannot make room in `xs` while it is borrowed
+
+=== reserve_with_a_part_of_the_text
+fn main() {
+    let mut s = str("abc")
+    let p = s.trim()
+    s.reserve(5)
+    print(p)
+}
+//> cannot make room in `s` while it is borrowed
+
+=== reserve_with_a_value_of_the_map
+fn main() {
+    let mut m = [1: str("a")]
+    let p = m.get(1)
+    m.reserve(5)
+    print(p.is_some())
+}
+//> cannot make room in `m` while it is borrowed
+
+=== reserve_through_a_read_only_pointer
+fn f(xs: &[int]) { xs.reserve(5) }
+
+fn main() { f(&[1]) }
+//> cannot call `.reserve()` through a read-only `&` borrow
+
+=== reserve_without_mut
+fn main() {
+    let xs = [1]
+    xs.reserve(3)
+}
+//> cannot call `.reserve()` on `xs` because it is not mutable
+
+=== reserve_in_a_loop_over_the_same_list
+fn main() {
+    let mut xs = [1]
+    for x in &xs { xs.reserve(x) }
+}
+//> cannot make room in `xs` while it is borrowed
+
+=== reserve_in_a_loop_over_the_same_map
+fn main() {
+    let mut m = [1: 2]
+    for _, v in &m { m.reserve(v) }
+}
+//> cannot make room in `m` while it is borrowed
+
+=== reserve_with_a_number_that_changes_the_map
+fn grow(m: &mut [int: int]) -> int {
+    m[5] = 5
+    return 3
+}
+
+fn main() {
+    let mut m = [1: 2]
+    m.reserve(grow(&mut m))
+}
+//> cannot mutably borrow `m` while it is borrowed
+
+=== reserve_on_a_new_value
+fn make() -> [int] { return [1] }
+
+fn main() { make().reserve(3) }
+//> cannot call `.reserve()` on a temporary value
+
+=== reserve_without_a_number
+fn main() {
+    let mut xs = [1]
+    xs.reserve("a")
+}
+//> `n` must be an integer, found `&str`
+
+=== reserve_with_two_numbers
+fn main() {
+    let mut xs = [1]
+    xs.reserve(1, 2)
+}
+//> `.reserve(n)` expects 1 positional argument
+
+=== reserve_on_a_part_of_a_text
+fn main() {
+    let mut s = "a"
+    s.reserve(1)
+}
+//> `&str` has no method `reserve`
