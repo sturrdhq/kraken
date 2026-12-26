@@ -1,7 +1,7 @@
 """The answer of the compiler for a function can't depend on how many parameters it has, or on variables that nobody uses.
 
-This takes the programs of other tests, right and wrong ones: storefuzz, deepfuzz, forfuzz, newfuzz and libfuzz. Then it writes them again,
-with things in between that change nothing:
+This takes the programs of other tests, right and wrong ones: storefuzz, deepfuzz, forfuzz, newfuzz and libfuzz. It also has some of its own,
+in which a value closes after or before the one that it points into. Then it writes them again, with things in between that change nothing:
 - 0 to 4 more parameters in front of each function, which get a 1 in each call,
 - 0 to 3 unused variables after each `let`,
 - an unused pointer to the new variable after each `let`,
@@ -9,7 +9,7 @@ with things in between that change nothing:
 The compiler numbers all of these. If it takes one number for another, an error comes or goes, but only at certain distances. So all versions
 of a program need the same errors in the same lines. This needs no answer from Rust, and no model of what is right.
 
-Usage: shiftfuzz.py <kraken> <out> <seed> <count> [-v], with about 390 functions in eight versions for each of `count`. With `-v`, it says
+Usage: shiftfuzz.py <kraken> <out> <seed> <count> [-v], with 480 functions in eight versions for each of `count`. With `-v`, it says
 which versions had another answer."""
 import collections, concurrent.futures as cf, os, random, re, sys
 
@@ -36,7 +36,52 @@ def of_choices(module):
     return module.SHARED, make
 
 
-SOURCES = {'store': of_pairs(storefuzz), 'deep': of_pairs(deepfuzz), 'for': of_choices(forfuzz), 'new': of_choices(newfuzz), 'lib': of_choices(libfuzz)}
+CLOSING = '''struct Keeps {
+    p: &str
+
+    auto fn close(self) { print("close", self.p) }
+}
+struct Fills {
+    p: &mut [str]
+
+    auto fn close(self) { self.p.push(str("one more text that goes to the heap")) }
+}
+struct Both {
+    s: str
+    p: &mut Keeps
+
+    auto fn close(self) { print("both", self.s, self.p.p) }
+}
+struct Holds[T] { v: T, n: int }
+enum Either[T] {
+    Has(v: T)
+    Nil
+}
+fn keep(k: &mut Keeps from p, p: &str) { k.p = p }
+fn fill(k: &mut Fills from p, p: &mut [str]) { k.p = p }
+fn give[T](k: &mut T from v, v: T) { *k = v }
+'''
+# How the closing value is stored, from an early pointer on: its first value, the new one, and its use at the end. `K` makes one.
+IN = [('K(A)', '{ x.p = B }', 'x.p.len()'), ('K(A)', 'x = K(B)', 'x.p.len()'), ('K(A)', 'set(&mut x, B)', 'x.p.len()'), ('K(A)', '{ let q = &mut x; q.p = B }', 'x.p.len()'), ('K(A)', 'give(&mut x, K(B))', 'x.p.len()'),
+      ('[K(A)]', 'x.push(K(B))', 'x.len()'), ('[K(A)]', 'x[0].p = B', 'x.len()'), ('Holds(v: K(A), n: 1)', 'x.v.p = B', 'x.n'), ('Holds(v: [K(A)], n: 1)', 'x.v.push(K(B))', 'x.n'), ('[1: K(A)]', 'x[2] = K(B)', 'x.len()'),
+      ('Either.Has(K(A))', 'x = Either.Has(K(B))', '1'), ('[Holds(v: K(A), n: 2)]', 'for h in &mut x { h.v = K(B); break }', 'x.len()'), ('[K(A)]', 'if m > 0 { x.push(K(B)) }', 'x.len()'), ('[K(A)]', '{ let _ = replace(&mut x[0], K(B)) }', 'x.len()')]
+
+
+def closing(r, i):
+    """A value that closes after the one that it points into, and one that closes before it."""
+    if r.random() < .15:
+        # A pointer to its own data, behind a pointer to another value.
+        head = ['let early = str("early text on the heap")', 'let mut k = Keeps(p: &early)', 'let mut other = str("other text on the heap")', 'let mut x = Both(s: str("own text on the heap"), p: &mut k)']
+        return [f'fn go_{n}() {{\n' + ''.join(f'    {l}\n' for l in head[:1 + (n == i)] + (head[2:3] + head[1:2] + head[3:] if n > i else head[2:]) + [f'x.p.p = &{"other" if n > i else "x.s"}', 'print(x.s)']) + '}\n' for n in (i, i + 1)]
+    first, store, use = r.choice(IN); kind, end = r.choice([('Keeps', '&'), ('Keeps', '&'), ('Fills', '&mut ')]); value = 'str("text on the heap")' if kind == 'Keeps' else '[str("text on the heap")]'
+    fill = lambda s: re.sub(r'\bset\b', 'keep' if kind == 'Keeps' else 'fill', re.sub(r'\b[AB]\b', lambda m: end + {'A': 'early', 'B': 'late'}[m[0]], re.sub(r'\bK\(', f'{kind}(p: ', s)))
+    gap = [f'let mut g{k} = {r.choice(["str(\"gap\")", "[1, 2]", str(k)])}' for k in range(r.choice([0, 0, 1, 2]))]; late = [f'let mut late = {value}']; x = [f'let mut x = {fill(first)}']; before = r.random() < .5; out = []
+    for n in (i, i + 1):
+        lines = [f'let mut early = {value}', 'let mut m = 1'] + (late + gap + x if n > i else x + gap + late) + (['if m > 5 { return }'] if before else []) + [fill(store), f'print({use})']; out.append(f'fn go_{n}() {{\n' + ''.join(f'    {l}\n' for l in lines) + '}\n')
+    return out
+
+
+SOURCES = {'store': of_pairs(storefuzz), 'deep': of_pairs(deepfuzz), 'for': of_choices(forfuzz), 'new': of_choices(newfuzz), 'lib': of_choices(libfuzz), 'closing': (CLOSING, closing)}
 
 
 def can_shift(text):

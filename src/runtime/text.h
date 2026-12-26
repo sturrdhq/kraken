@@ -57,19 +57,38 @@ KR_UNUSED static size_t kr_text_cut(KrStrView needle, bool reversed, size_t* per
     return cut;
 }
 
-/* Where `needle` first starts in `s`, at offset `from` or later. An empty needle
- * is found at `from`. */
-KR_UNUSED static size_t kr_text_find(KrStrView s, KrStrView needle, size_t from) {
-    if (from > s.len || needle.len > s.len - from) return KR_NOT_FOUND;
-    if (needle.len == 0) return from;
+/* A bit for every one of the eight bytes at `at` that is `byte`. Bytes behind the first one can have a bit too much. */
+KR_UNUSED static inline uint64_t kr_text_near(const uint8_t* at, uint8_t byte) {
+    uint64_t word;
+    memcpy(&word, at, 8);
+    word ^= 0x0101010101010101u * byte;
+    return (word - 0x0101010101010101u) & ~word & 0x8080808080808080u;
+}
+
+/* `kr_text_find` for a needle of at least two bytes that fits into `s` after `from`. */
+KR_UNUSED KR_NOINLINE static size_t kr_text_find_long(KrStrView s, KrStrView needle, size_t from) {
     const uint8_t* x = needle.ptr;
     const uint8_t* y = s.ptr + from;
     size_t m = needle.len;
     size_t last = s.len - from - m; /* the last place where it could start */
-
-    if (m == 1) {
-        const uint8_t* at = (const uint8_t*)memchr(y, x[0], last + 1u);
-        return at == NULL ? KR_NOT_FOUND : (size_t)(at - s.ptr);
+    size_t j = 0;
+    /* Often it is near, as in a text with short parts. Then the preparation below takes longer than a look at the first
+     * bytes. */
+    for (; m <= 16u && j < 32u && j + 8u <= last + 1u; j += 8u) {
+        for (uint64_t near = kr_text_near(y + j, x[0]); near != 0; near &= near - 1u) {
+            size_t at = j + ((size_t)__builtin_ctzll(near) >> 3);
+            size_t i = 0;
+            while (i < m && x[i] == y[at + i]) i++;
+            if (i == m) return from + at;
+        }
+    }
+    if (m <= 16u && last + 1u - j < 8u) {
+        for (; j <= last; j++) {
+            size_t i = 0;
+            while (i < m && x[i] == y[j + i]) i++;
+            if (i == m) return from + j;
+        }
+        return KR_NOT_FOUND;
     }
 
     size_t period;
@@ -83,7 +102,6 @@ KR_UNUSED static size_t kr_text_find(KrStrView s, KrStrView needle, size_t from)
     bool repeats = memcmp(x, x + period, cut) == 0;
     if (!repeats) period = (cut > m - cut ? cut : m - cut) + 1u;
 
-    size_t j = 0;
     size_t known = 0; /* this many bytes at the start already match */
     while (j <= last) {
         if (known == 0) {
@@ -107,6 +125,34 @@ KR_UNUSED static size_t kr_text_find(KrStrView s, KrStrView needle, size_t from)
     }
     return KR_NOT_FOUND;
 }
+
+/* `kr_text_find` where it is called. For one byte it only looks at the first bytes here: a call of `memchr` takes longer. */
+KR_UNUSED static inline size_t kr_text_find_here(KrStrView s, KrStrView needle, size_t from) {
+    if (from > s.len || needle.len > s.len - from) return KR_NOT_FOUND;
+    if (needle.len == 0) return from;
+    if (needle.len > 1) return kr_text_find_long(s, needle, from);
+    const uint8_t* y = s.ptr + from;
+    size_t len = s.len - from;
+    size_t j = 0;
+    uint64_t near = 0;
+    for (; near == 0 && j < 32u && j + 8u <= len; j += 8u) near = kr_text_near(y + j, needle.ptr[0]);
+    if (near == 0 && len - j >= 8u) {
+        const uint8_t* at = (const uint8_t*)memchr(y + j, needle.ptr[0], len - j);
+        return at == NULL ? KR_NOT_FOUND : (size_t)(at - s.ptr);
+    }
+    if (near == 0 && len >= 8u) {
+        /* The last eight bytes. The ones that were looked at already are not equal. */
+        j = len;
+        near = kr_text_near(y + len - 8u, needle.ptr[0]);
+    }
+    if (near != 0) return from + j - 8u + ((size_t)__builtin_ctzll(near) >> 3);
+    while (j < len && y[j] != needle.ptr[0]) j++;
+    return j < len ? from + j : KR_NOT_FOUND;
+}
+
+/* Where `needle` first starts in `s`, at offset `from` or later. An empty needle
+ * is found at `from`. */
+KR_UNUSED KR_NOINLINE static size_t kr_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find_here(s, needle, from); }
 
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
@@ -144,7 +190,7 @@ KR_UNUSED static inline KrSplit kr_text_split(KrStrView s, KrStrView separator) 
 KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
     if (it->done) return false;
     size_t end = KR_NOT_FOUND;
-    if (it->separator.len > 0) end = kr_text_find(it->text, it->separator, it->at);
+    if (it->separator.len > 0) end = kr_text_find_here(it->text, it->separator, it->at);
     if (end == KR_NOT_FOUND) {
         it->done = true;
         end = it->text.len;
@@ -153,6 +199,15 @@ KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
     part->ptr = it->at == 0 ? it->text.ptr : it->text.ptr + it->at;
     part->len = end - it->at;
     it->at = end + it->separator.len;
+    return true;
+}
+
+/* The same without a `KrSplit`: `*at` is where the next part starts. After the last one it is `KR_NOT_FOUND`. */
+KR_UNUSED static bool kr_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) {
+    if (*at == KR_NOT_FOUND) return false;
+    KrSplit it = {.text = s, .separator = separator, .at = *at, .done = false};
+    kr_split_next(&it, part);
+    *at = it.done ? KR_NOT_FOUND : it.at;
     return true;
 }
 
