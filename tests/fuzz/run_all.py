@@ -229,6 +229,30 @@ def check_stored(out, least=0.5):
     return problems
 
 
+def check_rust(out):
+    """For rustfuzz.py, where every program is right in Rust too, so nearly all of them have to be accepted and print the same."""
+    m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    same, all_, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
+    if same < all_ and not problems or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_jumps(out):
+    """For jumpfuzz.py. About half of its programs are right, and one in a hundred right ones is refused only by Kraken."""
+    m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust, (\d+) are refused by both, (\d+) only by Kraken; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    same, all_, both, only, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
+    if same < all_ * 0.3 or both < all_ * 0.1 or only > all_ * 0.05 or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
 def check_deep(out):
     """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
     return check_stored(out, least=0.3)
@@ -499,6 +523,16 @@ def main():
             "newfuzz",
             [py, os.path.join(FUZZ_DIR, "newfuzz.py"), kraken, os.path.join(tmp, "new"), str(seed), str(cnt(15, 2))],
             check_stored,
+        ),
+        (
+            "jumpfuzz",
+            [py, os.path.join(FUZZ_DIR, "jumpfuzz.py"), kraken, os.path.join(tmp, "jump"), str(seed), str(cnt(12, 2))],
+            check_jumps,
+        ),
+        (
+            "rustfuzz",
+            [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
+            check_rust,
         ),
         (
             "callfuzz",

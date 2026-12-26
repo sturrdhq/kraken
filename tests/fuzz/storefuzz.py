@@ -223,6 +223,18 @@ def build_and_run(K, f):
     if x.returncode: return x.stdout, 'STOPPED ' + (' '.join(re.findall(r'(?:ERROR: |runtime error: |panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}')
     return x.stdout, 'LEAK ' + x.stderr[:100] if 'LEAKED' in x.stderr else ''
 
+def build_as_users_do(K, f, how='--release'):
+    """The same for a program that `kraken build` makes, without the address checker. The output keeps its `\\r`."""
+    b = f[:-3] + how
+    try: q = subprocess.run([K, 'build', how, '-o', b, f], capture_output=True, text=True, errors='replace', timeout=300)
+    except subprocess.TimeoutExpired: return '', f'BUILD {how} gave no answer in 300 s'
+    if q.returncode: return '', f'BUILD {how} fails: {q.stderr[:300]}'
+    try: x = subprocess.run([b], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired: return '', f'RUN {how} did not end in 60 s'
+    finally: os.remove(b)
+    return x.stdout.decode(errors='replace'), f'STOPPED {how} with {x.returncode}: {x.stderr.decode(errors="replace")[:200]}' if x.returncode else ''
+
+
 def is_sure(c, kind):
     """Does the compiler have to accept this safe program? It is stricter than it has to be for the others, and may accept them later."""
     points, two, part = DATA[c['data']][2][c['way']][1], c['use'] == 'two parameters', c['where'] == 'part'

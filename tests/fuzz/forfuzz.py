@@ -23,7 +23,7 @@ Each choice gives a wrong program, which the compiler has to refuse, and up to t
 Usage: forfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for each of `count`. `-v` shows why safe programs were refused.
 `-s` makes each wrong program that was accepted as small as it can, and shows each form once."""
 import collections, concurrent.futures as cf, os, random, re, sys
-from storefuzz import build_and_run, errors, write
+from storefuzz import build_and_run, build_as_users_do, errors, write
 
 CHOICES = 40
 SHARED = '''import { Deque, Pool, BTreeMap, Set } from "std/collections"
@@ -393,10 +393,12 @@ def one(K, D, seed, shared, pick, programs, smaller, shrink):
     if wrong: bad.append(f'{seed} {wrong}'); left = {}
     n['good'] = len(left)
     if left:
-        out, wrong = build_and_run(K, f); parts = dict(p.split('\n', 1) for p in out.split('@')[1:] if '\n' in p)
-        if wrong: bad.append(f'{seed} {wrong} in {f}')
-        elif 'end' not in parts: bad.append(f'{seed} NOTHING PRINTED at the end of {f}')
-        else: bad += [f'{seed} WRONG answer in {i} of {f}: {w}' for i in left if (w := safe[i][4](parts.get(str(i), '')))]
+        # With the address checker, and every third time also as a release build.
+        for how in [build_and_run] + [build_as_users_do] * (seed % 3 == 0):
+            out, wrong = how(K, f); parts = dict(p.split('\n', 1) for p in out.split('@')[1:] if '\n' in p)
+            if wrong: bad.append(f'{seed} {wrong} in {f}')
+            elif 'end' not in parts: bad.append(f'{seed} NOTHING PRINTED at the end of {f}')
+            else: bad += [f'{seed} WRONG answer in {i} of {f}: {w}' for i in left if (w := safe[i][4](parts.get(str(i), '')))]
     # Each of the wrong ones needs an error of its own. One without can be hidden by another error, so it is checked again by itself.
     all_ = {10 * i: text(10 * i) for i, (_, text, _, _) in enumerate(cs)}; f, starts = all_of(D, f'{seed}_wrong', shared, all_); found, wrong, _ = errors(K, f, starts)
     if wrong: bad.append(f'{seed} {wrong}')
