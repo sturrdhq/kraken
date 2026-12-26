@@ -305,6 +305,108 @@ fn main() {
     );
 }
 
+/// Files of more than 64 MiB, and files in pieces.
+#[test]
+fn std_fs_large_files_and_pieces() {
+    let dir = temp_dir("pieces");
+    fs::write(dir.join("words.txt"), "one two three").unwrap();
+    fs::write(dir.join("empty.txt"), "").unwrap();
+    // It takes no place on the disk.
+    let large = fs::File::create(dir.join("large.bin")).unwrap();
+    large.set_len(70 << 20).unwrap();
+    let src = r#"
+import "std/fs"
+import { File } from "std/fs"
+
+fn size(path: &str, max: usize) -> usize fails str {
+    let mut file = try fs.open(path)
+    let mut part: [u8] = []
+    let mut all = 0usize
+    while (try file.read(&mut part, max)) > 0 {
+        all += part.len()
+        part.clear()
+    }
+    return all
+}
+
+fn rest(file: File, start: [u8]) -> [u8] fails str {
+    let mut file = file
+    let mut all = start
+    while (try file.read(&mut all, 5)) > 0 {}
+    return all
+}
+
+fn words() fails str {
+    let mut file = try fs.open("words.txt")
+    let mut start: [u8] = [62u8]
+    print(try file.read(&mut start, 4), start.len())
+    let none_yet = file.read(&mut start, 0) else err {
+        print("max 0:", err)
+        let all = try rest(file, start)
+        print(str.from_utf8(&all))
+        return
+    }
+    print("read", none_yet)
+}
+
+fn refused(path: &str) {
+    let file = fs.open(path) else err {
+        print(path, err)
+        return
+    }
+    file.close()
+    print("opened", path)
+}
+
+fn main() {
+    words() else err {
+        print("failed:", err)
+        return
+    }
+    print(size("words.txt", 1), size("words.txt", 1 << 40), size("empty.txt", 9))
+    print(size("large.bin", 1 << 20), size("large.bin", 1 << 40))
+    let whole = fs.read_bytes("large.bin") else []
+    let text = fs.read_file("large.bin") else str("")
+    print(whole.len(), text.len())
+    refused("missing.txt")
+    refused(".")
+    // Each one is closed again, because only a few can be open.
+    for i in 0..500 {
+        let file = fs.open("words.txt") else err {
+            print("at", i, err)
+            return
+        }
+        if i == 499 { file.close() }
+    }
+    print("done")
+}
+"#;
+    let want = "4 5\nmax 0: Invalid argument\n>one two three\n13 13 0\n73400320 73400320\n73400320 73400320\n\
+        missing.txt No such file or directory\n. Is a directory\ndone\n";
+    let run = |program: &Path| {
+        let few = format!("ulimit -n 64; exec '{}'", program.display());
+        let out = Command::new("sh").args(["-c", &few]).current_dir(&dir).output().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {errors}", program.display());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    };
+    run(&build_program(&dir, src));
+
+    // Nothing is read or written outside its place, and each block has the size that it was made with.
+    fs::write(dir.join("app.c"), emit_c_output(&dir, src)).unwrap();
+    for flags in [
+        &["-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"][..],
+        &["-DKR_CHECK_ALLOC_SIZE"],
+    ] {
+        let mut clang = Command::new("clang");
+        clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm", "-o", "checked"]);
+        let out = clang.args(flags).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        run(&dir.join("checked"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn std_os_environment_folder_machine_and_whole_input() {
     let dir = temp_dir("os_more");

@@ -232,3 +232,26 @@ fn a_large_program_with_every_kind_of_item() {
         s.spawn(|| build_and_run("large_release", &src, &want, &["--release"]));
     });
 }
+
+/// Pointers to lists that a function gets together with the value in a lock.
+#[test]
+fn lists_as_the_other_argument_of_a_lock() {
+    let src = r#"import "std/sync"
+
+fn add_all(all: &mut [int], more: &[int]) { all.extend(more) }
+fn count(all: &mut [int], names: &[str]) -> usize { return all.len() * 10 + names.len() }
+fn add_name(all: &mut [int], name: &str) { all.push(name.len() as int) }
+
+fn main() {
+    let lock = sync.mutex([1])
+    let more = [2, 3, 4]
+    let shared = sync.shared([5, 6])
+    lock.update_with(&more, add_all)
+    lock.update_with(more[1..], add_all)
+    lock.update_with(shared.get(), add_all)
+    lock.update_with("ada", add_name)
+    print(lock.with_lock_with(&[str("a"), str("b")], count), lock.swap([]))
+}
+"#;
+    build_and_run("arguments", src, "92 [1, 2, 3, 4, 3, 4, 5, 6, 3]\n", &[]);
+}
