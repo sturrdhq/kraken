@@ -1291,10 +1291,13 @@ impl<'a> FnChecker<'a> {
                 _ => false,
             });
             if moves_non_copy {
-                // A `_` arm takes nothing out of the value, so all of it closes after the arm.
+                // A `_` arm takes nothing out of the value, so all of it closes after the arm. A variant that only a
+                // later arm names gets to `_` too.
+                let is_rest = |arm: &WhenArm| arm.patterns().any(|p| matches!(p, Pattern::Wildcard(_)));
+                let before = arms.iter().position(is_rest).map_or(arms, |rest| &arms[..=rest]);
                 let named = |variant: &str| {
                     let is_it = |p: &Pattern| matches!(p, Pattern::Variant { name, .. } if name.name == variant);
-                    arms.iter().flat_map(WhenArm::patterns).any(is_it)
+                    before.iter().flat_map(WhenArm::patterns).any(is_it)
                 };
                 let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
                 left_to_close = self.that_use_pointers_to_close(left.map(|(_, ty, _)| ty));
