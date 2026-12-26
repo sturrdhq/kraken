@@ -60,13 +60,18 @@ def counted(c, header=''):
         # This counts the locks itself. If the runtime counts them wrong, the test has to see that.
         elif re.search(r'\bkr_mutex_lock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks++;'
         elif re.search(r'\bkr_mutex_unlock\(KrMutex m\) \{$', l): lines[i] += ' kr_crashes_here()->locks--;'
+        # A `catch_panic` counts from 0, whatever the runtime does with what it keeps for the task.
+        elif l == '        run(arg);': lines[i] = '        here->closing = here->locks = 0;\n' + l
         # The lists of the tasks that wait with a time limit stay until the program ends.
         elif 'size_t room = l->room == 0 ?' in l: lines[i] += ' if (!l->room) kr_live -= 2;'
         elif l == '}': types = {}
         elif m := re.match(r'\s+KR_UNUSED (\w+) (v\d+=.*);', l): types |= {v: m.group(1) for v in re.findall(r'v\d+', m.group(2))}
         # Each struct of the programs that are counted has the fields `a` and `b`.
         elif (m := re.match(r'\s+(v\d+)\.f_b = .*;$', l)) and types.get(m.group(1)) in kinds: lines[i] += f' kr_made[{kinds[types[m.group(1)]]}]++;'
-    return '\n'.join(lines)
+    c = '\n'.join(lines)
+    for x in ('int closing, locks;', 'fprintf(stderr, "CRASH', '->locks++;', '->locks--;', 'here->closing = here->locks = 0;'):
+        assert c.count(x) == ('KrCrashes;' in c), f'crashhooks.py has to change with the runtime: {x}'
+    return c
 
 def compile_whole(c, b, how):
     """Compile a program in one file. Gives what went wrong."""
