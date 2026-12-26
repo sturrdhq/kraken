@@ -29,7 +29,8 @@ partial def ty : P Ty := do
   | "f" => return .fn (← nat)
   | "x" => return .cell (← ty)
   | "h" => return .shared (← ty)
-  | "c" => return .chan (← ty)
+  | "cs" => return .chan .sender (← ty)
+  | "cr" => return .chan .receiver (← ty)
   | _ => failure
 
 def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
@@ -84,9 +85,9 @@ def rhs : P Rhs := do
   | "shared" => return .shared (← ty) (← nat)
   | "share" => return .share (← place)
   | "chan" => return .chan (← ty) (← nat)
-  | "send" => return .send (← wait) (← place) (← nat)
+  | "send" => return .send (← wait) (← ty) (← place) (← nat)
   | "recv" => return .recv (← wait) (← ty) (← place)
-  | "shut" => return .shut (← place)
+  | "ended" => return .ended (← place)
   | "waitall" => return .waitAll (← wait)
   | _ => failure
 
@@ -172,7 +173,7 @@ def result (fns : List Fn) (p : Stmt) : String :=
   | .stop => "stop"
   | .fault => "fault"
   | .timeout => "timeout"
-  | .ask _ _ => "waits"
+  | .ask _ _ _ => "waits"
 
 partial def loop (h : IO.FS.Stream) : IO Unit := do
   let l ← h.getLine
