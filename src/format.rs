@@ -944,7 +944,11 @@ impl<'a> Printer<'a> {
             text(" "),
         ]);
         // There is an empty line around each function with a body.
-        let first = t.functions.iter().position(FnDecl::has_body).unwrap_or(t.functions.len());
+        let first = t
+            .functions
+            .iter()
+            .position(FnDecl::has_body)
+            .unwrap_or(t.functions.len());
         let (signatures, rest) = t.functions.split_at(first);
         let one_line = t.functions.len() == 1 && rest.is_empty();
         concat(vec![

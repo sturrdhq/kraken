@@ -1502,7 +1502,8 @@ impl Analysis {
     /// Reads the files of a program. `paths` are the modules, as they are written in an import. Lints
     /// are only about the first file.
     fn of(files: &[File], paths: &[&str]) -> Analysis {
-        let without_self: Vec<Option<Program>> = files.iter().map(|f| without_self(f.program)).collect();
+        let without_self: Vec<Option<Program>> =
+            files.iter().map(|f| without_self(f.program)).collect();
         let programs = files.iter().zip(&without_self);
         let files = programs.map(|(file, new)| File {
             program: new.as_ref().unwrap_or(file.program),
@@ -2658,7 +2659,12 @@ impl Walker {
             return;
         }
         if let Item::Trait(t) = item {
-            let of_self = self.add(&self_param(t), Kind::TypeParam, t.name.span, Ty::named(SELF));
+            let of_self = self.add(
+                &self_param(t),
+                Kind::TypeParam,
+                t.name.span,
+                Ty::named(SELF),
+            );
             self.symbols[of_self].parent = Some(id);
             self.symbols[of_self].visible = t.span;
             self.symbols[of_self].limits = vec![id];

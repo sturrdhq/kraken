@@ -352,7 +352,8 @@ impl Rewrite for ReplaceSelf<'_> {
         match &mut expr.kind {
             ExprKind::Ident(name) if name == SELF => *expr = type_as_expr(&self.written_at(expr.span)),
             ExprKind::When { arms, .. } => {
-                for pattern in arms.iter_mut().flat_map(|arm| std::iter::once(&mut arm.pattern).chain(&mut arm.others)) {
+                for pattern in arms.iter_mut().flat_map(|arm| std::iter::once(&mut arm.pattern).chain(&mut arm.others))
+                {
                     if let Pattern::Variant { qualifier: Some(name), module, .. } = pattern
                         && name.name == SELF
                     {

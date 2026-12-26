@@ -1010,7 +1010,16 @@ impl<'a> Parser<'a> {
         let is_self = |token: &Token| matches!(&token.kind, TokenKind::Ident(name) if name == SELF);
         let has_self_type = self.tokens[start..self.pos].iter().any(is_self);
         let module = String::new();
-        let mut found = ImplDecl { of_trait, ty, type_params, type_limits, functions, has_self_type, module, span };
+        let mut found = ImplDecl {
+            of_trait,
+            ty,
+            type_params,
+            type_limits,
+            functions,
+            has_self_type,
+            module,
+            span,
+        };
         found.set_self_type();
         Ok(found)
     }

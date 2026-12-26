@@ -20,8 +20,8 @@ use crate::analysis::{
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
-    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
-    ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
+    Import, ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
     TypeLimits,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
@@ -2926,7 +2926,10 @@ impl Doc {
             return refuse("`self` always has this name".to_string());
         }
         let is_self_type = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == SELF);
-        let mut here = self.tokens.iter().filter(|t| t.span.start <= pos && pos <= t.span.end);
+        let mut here = self
+            .tokens
+            .iter()
+            .filter(|t| t.span.start <= pos && pos <= t.span.end);
         if here.any(is_self_type) {
             return refuse("`Self` always has this name".to_string());
         }
@@ -6423,8 +6426,17 @@ fn main() {
     #[test]
     fn the_editor_knows_what_self_is() {
         let found = labels(&RECORDS.replace("self.day() <", "self.| <"));
-        for (name, wanted) in [("day", true), ("is_before", true), ("at", false), ("round", false)] {
-            assert_eq!(found.contains(&name.to_string()), wanted, "{name}: {found:?}");
+        for (name, wanted) in [
+            ("day", true),
+            ("is_before", true),
+            ("at", false),
+            ("round", false),
+        ] {
+            assert_eq!(
+                found.contains(&name.to_string()),
+                wanted,
+                "{name}: {found:?}"
+            );
         }
         let found = labels(&RECORDS.replace("[Self.parse(line),", "[Self.|,"));
         assert!(found.contains(&"parse".to_string()), "{found:?}");
@@ -6443,17 +6455,31 @@ fn main() {
             start.get("line").as_usize()
         };
         // In an `impl` it leads to the type, and in a trait to the trait.
-        assert_eq!(defined(&RECORDS.replace("return Self(at", "return Se|lf(at")), Some(6));
-        assert_eq!(defined(&RECORDS.replace("&Self) -> bool", "&Se|lf) -> bool")), Some(0));
+        assert_eq!(
+            defined(&RECORDS.replace("return Self(at", "return Se|lf(at")),
+            Some(6)
+        );
+        assert_eq!(
+            defined(&RECORDS.replace("&Self) -> bool", "&Se|lf) -> bool")),
+            Some(0)
+        );
         let is_before = RECORDS.replace("a.is_before", "a.is_be|fore");
         assert_eq!(defined(&is_before), Some(3));
         let text = hover(&is_before);
-        assert!(text.contains("is_before(&self, other: &Self) -> bool"), "{text}");
+        assert!(
+            text.contains("is_before(&self, other: &Self) -> bool"),
+            "{text}"
+        );
     }
 
     #[test]
     fn self_stays_when_a_type_gets_another_name() {
-        for (name, new) in [("Entry", "Item"), ("Record", "Line"), ("day", "date"), ("is_before", "comes_first")] {
+        for (name, new) in [
+            ("Entry", "Item"),
+            ("Record", "Line"),
+            ("day", "date"),
+            ("is_before", "comes_first"),
+        ] {
             let want = RECORDS.replace(name, new);
             for (at, _) in RECORDS.match_indices(name) {
                 let marked = format!("{}|{}", &RECORDS[..at], &RECORDS[at..]);
@@ -6462,9 +6488,17 @@ fn main() {
                 assert_eq!(edited(&marked, &changes), want, "{marked}");
             }
         }
-        for marked in [RECORDS.replace("return Self(", "return Se|lf("), RECORDS.replace("&Self)", "&Se|lf)")] {
+        for marked in [
+            RECORDS.replace("return Self(", "return Se|lf("),
+            RECORDS.replace("&Self)", "&Se|lf)"),
+        ] {
             let reply = ask(&marked, "rename", vec![("newName", "Other".into())]);
-            let text = reply.get("error").get("message").as_str().unwrap_or_default().to_string();
+            let text = reply
+                .get("error")
+                .get("message")
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             assert_eq!(text, "`Self` always has this name");
         }
     }

@@ -399,11 +399,7 @@ impl<'p> ProgramChecker<'p> {
         } else if key == "main" {
             self.error("`main` cannot have type parameters", f.name.span);
         } else {
-            let template = Template {
-                decl: f,
-                owner_params,
-                origin: TemplateOrigin::Declared,
-            };
+            let template = Template { decl: f, owner_params, origin: TemplateOrigin::Declared };
             self.templates.functions.insert(key, template);
         }
     }
