@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
+use crate::cache;
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
@@ -21,7 +22,7 @@ use crate::ir::{
 use crate::parallel_build;
 use crate::runtime::{
     KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
-    KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H,
+    KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::types::{is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
 
@@ -64,6 +65,7 @@ pub(crate) struct ShardedC {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uses_net: bool,
     pub uses_sqlite: bool,
+    pub uses_tls: bool,
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
@@ -91,6 +93,7 @@ pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
         || name.starts_with("std/net::")
         || name.starts_with("std/sqlite::")
         || name.starts_with("std/sync::")
+        || name.starts_with("std/tls::")
 }
 
 fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
@@ -143,18 +146,11 @@ pub(crate) fn cached_sqlite_object(
         fnv1a_128_update(&mut h, &[0]);
     }
 
-    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    let cache_dir = cache::folder()?;
     let obj_path = cache_dir.join(format!("sqlite3-{h:032x}.o"));
-    if obj_path.is_file() {
+    if cache::has(&obj_path) {
         return Ok(obj_path);
     }
-
-    fs::create_dir_all(&cache_dir).map_err(|e| {
-        format!(
-            "failed to create cache directory `{}`: {e}",
-            cache_dir.display()
-        )
-    })?;
 
     let pid = std::process::id();
     let seq = SQLITE_TMP_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +209,7 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
         None
     };
     let tls_library = if parallel_build::uses_tls(c_source) {
-        Some(parallel_build::cached_tls_library(&parallel_build::cache_root_dir())?)
+        Some(parallel_build::cached_tls_library(&cache::folder()?)?)
     } else {
         None
     };
@@ -506,6 +502,10 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sqlite::")
     }
 
+    fn uses_std_tls(&self) -> bool {
+        self.uses_std_module("std/tls::")
+    }
+
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::")
     }
@@ -538,7 +538,8 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_net = self.uses_std_net();
+        let uses_tls = self.uses_std_tls();
+        let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
@@ -595,6 +596,9 @@ impl<'a> CGenerator<'a> {
             }
             if uses_net {
                 self.out.push_str(KRAKEN_NET_H);
+            }
+            if uses_tls {
+                self.out.push_str(KRAKEN_TLS_H);
             }
             if uses_sqlite {
                 self.out.push_str(KRAKEN_SQLITE_H);
@@ -685,6 +689,7 @@ impl<'a> CGenerator<'a> {
             uses_tasks: uses_sync,
             uses_net,
             uses_sqlite,
+            uses_tls,
         }
     }
 
@@ -695,7 +700,8 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_net = self.uses_std_net();
+        let uses_tls = self.uses_std_tls();
+        let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
@@ -713,7 +719,9 @@ impl<'a> CGenerator<'a> {
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
-            IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
+            IrInst::Call { callee: IrCallee::Text(op), .. } => {
+                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8)
+            }
             _ => false,
         };
         if uses_sys || insts.any(uses_text_inst) {
@@ -739,6 +747,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_net {
             self.out.push_str(KRAKEN_NET_H);
+        }
+        if uses_tls {
+            self.out.push_str(KRAKEN_TLS_H);
         }
         if uses_sqlite {
             self.out.push_str(KRAKEN_SQLITE_H);
@@ -1703,10 +1714,10 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(LINES_NEXT);
         }
         for elem in &list_contains {
-            self.emit_list_contains(elem);
+            self.emit_list_find(elem);
         }
         for (elem, len) in &array_contains {
-            self.emit_array_contains(elem, *len);
+            self.emit_array_find(elem, *len);
         }
 
         let maps = self.maps.clone();
@@ -1883,10 +1894,10 @@ impl<'a> CGenerator<'a> {
             }
         }
         for elem in &list_contains {
-            self.emit_list_contains(elem);
+            self.emit_list_find(elem);
         }
         for (elem, len) in &array_contains {
-            self.emit_array_contains(elem, *len);
+            self.emit_array_find(elem, *len);
         }
         for elem in &list_joins {
             self.emit_list_join(elem);
@@ -1894,110 +1905,59 @@ impl<'a> CGenerator<'a> {
         self.out.push('\n');
     }
 
-    fn emit_list_contains(&mut self, elem: &Type) {
+    fn emit_list_find(&mut self, elem: &Type) {
         let m = self.mangle(elem);
-        let list_ct = format!("KrList_{m}");
-        if *elem == Type::Str {
-            writeln!(
-                self.out,
-                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
-                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-                 \x20       if (kr_strview_eq(kr_str_as_view(&l->data[i]), val)) return true;\n\
-                 \x20   }}\n\
-                 \x20   return false;\n\
-                 }}\n"
-            )
-            .unwrap();
-        } else if *elem == Type::StrView {
-            writeln!(
-                self.out,
-                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
-                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-                 \x20       if (kr_strview_eq(l->data[i], val)) return true;\n\
-                 \x20   }}\n\
-                 \x20   return false;\n\
-                 }}\n"
-            )
-            .unwrap();
-        } else {
-            let ct = self.c_type(elem);
-            let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
-                format!("kr_eq_{m}(&l->data[i], val)")
-            } else {
-                self.emit_eq_expr(elem, "l->data[i]", "(*val)")
-            };
-            writeln!(
-                self.out,
-                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, {ct} const* val) {{\n\
-                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-                 \x20       if ({eq}) return true;\n\
-                 \x20   }}\n\
-                 \x20   return false;\n\
-                 }}\n"
-            )
-            .unwrap();
-        }
+        self.emit_find(&format!("kr_list_{m}_find"), &format!("KrList_{m}"), elem, "xs->len");
     }
 
-    fn emit_array_contains(&mut self, elem: &Type, len: usize) {
-        let arr_ty = Type::Array(Box::new(elem.clone()), len);
-        let m = self.mangle(&arr_ty);
-        let arr_ct = self.c_type(&arr_ty);
-        let em = self.mangle(elem);
-        if *elem == Type::Str || *elem == Type::StrView {
-            if len == 0 {
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
-                     \x20   (void)a; (void)val; return false;\n\
-                     }}\n"
-                )
-                .unwrap();
-            } else {
-                let cmp = if *elem == Type::Str {
-                    "kr_strview_eq(kr_str_as_view(&a->data[i]), val)"
-                } else {
-                    "kr_strview_eq(a->data[i], val)"
-                };
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
-                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
-                     \x20       if ({cmp}) return true;\n\
-                     \x20   }}\n\
-                     \x20   return false;\n\
-                     }}\n"
-                )
-                .unwrap();
+    fn emit_array_find(&mut self, elem: &Type, len: usize) {
+        let array = Type::Array(Box::new(elem.clone()), len);
+        let (m, ct) = (self.mangle(&array), self.c_type(&array));
+        self.emit_find(&format!("kr_arr_{m}_find"), &ct, elem, &format!("{len}ULL"));
+    }
+
+    /// The function behind `contains` and `index_of`: the position of the first item of `xs` that equals
+    /// `val`, or `SIZE_MAX`.
+    fn emit_find(&mut self, name: &str, holder: &str, elem: &Type, len: &str) {
+        let val = match elem {
+            Type::Str | Type::StrView => "KrStrView val".to_string(),
+            _ => format!("{} const* val", self.c_type(elem)),
+        };
+        let equal = match elem {
+            Type::Str => "kr_strview_eq(kr_str_as_view(&xs->data[i]), val)".to_string(),
+            Type::StrView => "kr_strview_eq(xs->data[i], val)".to_string(),
+            _ if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) => {
+                format!("kr_eq_{}(&xs->data[i], val)", self.mangle(elem))
             }
+            _ => self.emit_eq_expr(elem, "xs->data[i]", "(*val)"),
+        };
+        let code = match elem {
+            _ if len == "0ULL" => "    (void)xs; (void)val;\n    return SIZE_MAX;".to_string(),
+            Type::Int(IntType::U8 | IntType::I8) => format!(
+                "    if ({len} == 0) return SIZE_MAX;\n\
+                 \x20   void const* at = memchr(xs->data, (unsigned char)*val, {len});\n\
+                 \x20   return at == NULL ? SIZE_MAX : (size_t)((uint8_t const*)at - (uint8_t const*)xs->data);"
+            ),
+            _ => format!(
+                "    for (size_t i = 0; i < {len}; i++) {{\n\
+                 \x20       if ({equal}) return i;\n\
+                 \x20   }}\n\
+                 \x20   return SIZE_MAX;"
+            ),
+        };
+        writeln!(self.out, "KR_UNUSED static inline size_t {name}({holder} const* xs, {val}) {{\n{code}\n}}\n")
+            .unwrap();
+    }
+
+    /// Writes what `contains` or `index_of` gives. `found` is a call of a function from `emit_find`.
+    fn emit_found(&mut self, dst: LocalId, position: bool, found: &str) {
+        let code = if position {
+            let ty = self.c_type(&Type::Optional(Box::new(Type::Int(IntType::Usize))));
+            format!("{{ size_t at = {found}; v{dst} = at != SIZE_MAX ? ({ty}){{true, at}} : ({ty}){{false, 0}}; }}")
         } else {
-            let ct = self.c_type(elem);
-            if len == 0 {
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
-                     \x20   (void)a; (void)val; return false;\n\
-                     }}\n"
-                )
-                .unwrap();
-            } else {
-                let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
-                    format!("kr_eq_{em}(&a->data[i], val)")
-                } else {
-                    self.emit_eq_expr(elem, "a->data[i]", "(*val)")
-                };
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
-                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
-                     \x20       if ({eq}) return true;\n\
-                     \x20   }}\n\
-                     \x20   return false;\n\
-                     }}\n"
-                )
-                .unwrap();
-            }
-        }
+            format!("v{dst} = {found} != SIZE_MAX;")
+        };
+        writeln!(self.out, "    {code}").unwrap();
     }
 
     fn emit_list_join(&mut self, elem: &Type) {
@@ -2380,6 +2340,17 @@ impl<'a> CGenerator<'a> {
         let ct = self.c_type(elem);
         let list = format!("KrList_{m}");
         let opt = self.c_type(&Type::Optional(Box::new(elem.clone())));
+        // Makes room for the items of `other`.
+        let grow = format!(
+            "\x20   if (other.len > SIZE_MAX - l->len) kr_panic(\"out of memory\");\n\
+             \x20   size_t len = l->len + other.len;\n\
+             \x20   if (len > l->cap) {{\n\
+             \x20       size_t ncap = len > l->cap * 2u ? len : l->cap * 2u;\n\
+             \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
+             \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
+             \x20       l->cap = ncap;\n\
+             \x20   }}\n"
+        );
         let code = match op {
             ListOp::Insert => format!(
                 "void kr_list_{m}_insert({list}* l, size_t i, {ct} val) {{\n\
@@ -2402,18 +2373,28 @@ impl<'a> CGenerator<'a> {
             ),
             ListOp::Append => format!(
                 "void kr_list_{m}_append({list}* l, {list} other) {{\n\
-                 \x20   size_t len = l->len + other.len;\n\
-                 \x20   if (len > l->cap) {{\n\
-                 \x20       size_t ncap = len > l->cap * 2u ? len : l->cap * 2u;\n\
-                 \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
-                 \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
-                 \x20       l->cap = ncap;\n\
-                 \x20   }}\n\
+                 {grow}\
                  \x20   if (other.len != 0) memcpy(&l->data[l->len], other.data, other.len * sizeof({ct}));\n\
                  \x20   l->len = len;\n\
                  \x20   if (other.data != NULL) kr_free(other.data, other.cap * sizeof({ct}));\n\
                  }}"
             ),
+            // The other list stays as it is, so items with memory of their own are copied one by one.
+            ListOp::Extend => {
+                let copy = if self.needs_drop(elem) {
+                    let item = self.emit_clone_expr(elem, "other.data[i]");
+                    format!("for (size_t i = 0; i < other.len; i++) l->data[l->len + i] = {item};")
+                } else {
+                    format!("if (other.len != 0) memcpy(&l->data[l->len], other.data, other.len * sizeof({ct}));")
+                };
+                format!(
+                    "void kr_list_{m}_extend({list}* l, KrView_{m} other) {{\n\
+                     {grow}\
+                     \x20   {copy}\n\
+                     \x20   l->len = len;\n\
+                     }}"
+                )
+            }
             // The list is short already when the items go away, from the first one to the last.
             ListOp::Truncate | ListOp::Clear => {
                 let drop = self.emit_drop_call(elem, "&l->data[i]");
@@ -6261,6 +6242,10 @@ impl<'a> CGenerator<'a> {
             TextOp::CharFrom => format!(
                 "v{dst} = {args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu) ? ({ty}){{true, {args}}} : ({ty}){{false, 0}};"
             ),
+            TextOp::Bytes => format!("v{dst} = ({ty}){{ {args}.ptr, {args}.len }};"),
+            TextOp::FromUtf8 => format!(
+                "{{ KrStrView text = {{ {args}.data, {args}.len }}; v{dst}.is_some = kr_utf8_valid(text); if (v{dst}.is_some) v{dst}.val = kr_str_from_view(text); }}"
+            ),
             TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
         };
         writeln!(self.out, "    {code}").unwrap();
@@ -6386,6 +6371,10 @@ impl<'a> CGenerator<'a> {
                 let p = match (self.local_type(*dst), place) {
                     (view, IrPlace::Deref(id)) if is_view(view) && is_view(self.local_type(*id)) => format!("v{id}"),
                     (view, _) if is_view(view) => self.ref_to(behind_refs(view), &self.emit_place(place, *mutable)),
+                    // A `&mut` parameter is `restrict` in C, and a pointer to it isn't.
+                    (to, IrPlace::Local(id)) if matches!(self.local_type(*id), Type::Ref { mutable: true, .. }) => {
+                        format!("({})&({})", self.c_type(to), self.emit_place(place, *mutable))
+                    }
                     _ => format!("&({})", self.emit_place(place, *mutable)),
                 };
                 writeln!(self.out, "    v{dst} = {p};").unwrap();
@@ -6688,6 +6677,7 @@ impl<'a> CGenerator<'a> {
                     ListOp::Insert => format!("insert({lp}, {}, v{})", position(0), args[1]),
                     ListOp::Remove => format!("remove({lp}, {})", position(0)),
                     ListOp::Append => format!("append({lp}, v{})", args[0]),
+                    ListOp::Extend => format!("extend({lp}, v{})", args[0]),
                     ListOp::Truncate => format!("truncate({lp}, {})", position(0)),
                     ListOp::Clear => format!("truncate({lp}, 0)"),
                     ListOp::Reverse => format!("reverse({lp})"),
@@ -6732,6 +6722,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::ListContains {
                 dst,
+                position,
                 list,
                 val,
                 elem_ty,
@@ -6741,7 +6732,7 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 let lp = self.list_pointer(*list, *is_ref);
                 let vp = self.looked_for(*val, elem_ty, *val_is_ref);
-                writeln!(self.out, "    v{dst} = kr_list_{m}_contains({lp}, {vp});").unwrap();
+                self.emit_found(*dst, *position, &format!("kr_list_{m}_find({lp}, {vp})"));
             }
             IrInst::ListJoin {
                 dst,
@@ -6850,6 +6841,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::ArrayContains {
                 dst,
+                position,
                 arr_ptr,
                 val,
                 elem_ty,
@@ -6858,11 +6850,7 @@ impl<'a> CGenerator<'a> {
             } => {
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
                 let vp = self.looked_for(*val, elem_ty, *val_is_ref);
-                writeln!(
-                    self.out,
-                    "    v{dst} = kr_arr_{m}_contains(v{arr_ptr}, {vp});"
-                )
-                .unwrap();
+                self.emit_found(*dst, *position, &format!("kr_arr_{m}_find(v{arr_ptr}, {vp})"));
             }
             IrInst::ArraySwap {
                 arr,
@@ -7963,7 +7951,7 @@ impl<'a> CGenerator<'a> {
 
     /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`. Before it comes the
     /// function that starts the new task, which gives everything to the handler.
-    fn emit_park(&mut self, f: &IrFunction) {
+    fn emit_park(&mut self, f: &IrFunction, tls: bool) {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let cname = c_fn_name(&f.name);
         let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
@@ -7987,6 +7975,14 @@ impl<'a> CGenerator<'a> {
                 drops = format!("{drops};\n        {drop}");
             }
         }
+        let (closed, start, keep) = if tls {
+            // The handle in the arguments is still an owner, also when somebody has closed the connection.
+            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
+        } else {
+            let keep = "    /* Its number can already belong to something else, so the stream must not close it again. */\n    \
+                        if (_reason.tag == 3) _a.stream.f_fd = -1;\n";
+            (format!("v{stream}.f_fd < 0"), format!("kr_net_park((int)v{stream}.f_fd"), keep)
+        };
         writeln!(
             self.out,
             "\
@@ -8000,14 +7996,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     memcpy(&_a, _raw, sizeof(_a));
     {reason_ct} _reason;
     _reason.tag = _a.why == 0 ? 0 : _a.why == ETIMEDOUT ? 1 : _a.why == KR_ERR_STOPPED ? 2 : 3;
-    /* Its number can already belong to something else, so the stream must not close it again. */
-    if (_reason.tag == 3) _a.stream.f_fd = -1;
-    _a.handler(_a.stream, {arg}_reason);
+{keep}    _a.handler(_a.stream, {arg}_reason);
 }}
 {sig} {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
-    int _err = v{stream}.f_fd < 0 ? EBADF
-                                  : kr_net_park((int)v{stream}.f_fd, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
+    int _err = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
     if (_err != 0) {{
         {drops};
     }}
@@ -8097,8 +8090,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 | "std/net::TcpStream.park_with"
                 | "std/net::UnixStream.park"
                 | "std/net::UnixStream.park_with"
+                | "std/tls::TlsStream.park"
+                | "std/tls::TlsStream.park_with"
         ) {
-            self.emit_park(f);
+            self.emit_park(f, template.starts_with("std/tls::"));
             return true;
         }
 
@@ -8880,6 +8875,16 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             ),
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
 
+            // ---- std/tls ----
+            name if name.starts_with("std/tls::") => {
+                let body = std_tls_body(&name["std/tls::".len()..], &ret_ct, &p);
+                let Some(body) = body else {
+                    return false;
+                };
+                // It has more errors than the other modules.
+                body.replace("kr_err_text(", "kr_tls_err_text(")
+            }
+
             // ---- std/sqlite ----
             "std/sqlite::Db.open" | "std/sqlite::Db.open_readonly" => {
                 let open_fn = if f.name == "std/sqlite::Db.open" {
@@ -9644,6 +9649,189 @@ fn escape(name: &str) -> String {
 /// item of another module, such as `net/http::Client`.
 fn needs_escape(name: &str) -> bool {
     name.contains(['[', ':'])
+}
+
+/// The body of a function of `std/tls`. `p` gives the number of a parameter in C.
+fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
+    let handle = |call: &str| {
+        format!(
+            "\
+    {ret_ct} _res;
+    {call}
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok.f_raw = (size_t)(uintptr_t)_h;
+    else _res.u.err = kr_err_text(_err);
+    return _res;"
+        )
+    };
+    if name == "Trust.system" {
+        // The only one without parameters.
+        return Some(handle("KrTlsTrust* _h = NULL;\n    int _err = kr_tls_trust_system(&_h);"));
+    }
+    // The handles are numbers in Kraken. 0 is one that `close_now` has closed.
+    let own = |kind: &str| format!("({kind}*)(uintptr_t)v{}->f_raw", p(0));
+    let closed = format!("v{}->f_raw == 0", p(0));
+    // For the functions that return a connection. `call` writes it to `_t`.
+    let connection = |before: &str, call: &str, peer: &str| {
+        format!(
+            "\
+    {ret_ct} _res;
+    KrTls* _t = NULL;
+{before}    int _err = {call};
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+{peer}
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_raw = (size_t)(uintptr_t)_t;"
+        )
+    };
+    let connect = |protocol: &str, trust: &str, timeout: usize| {
+        let call = format!("kr_tls_connect(v{}, v{}, {protocol}, {trust}, v{timeout}, &_t)", p(0), p(1));
+        connection("", &call, "")
+            + "
+    struct sockaddr_storage _ss;
+    socklen_t _len = sizeof(_ss);
+    memset(&_ss, 0, sizeof(_ss));
+    if (getpeername(_t->fd, (struct sockaddr*)&_ss, &_len) != 0) memset(&_ss, 0, sizeof(_ss));
+    KrNetAddress _peer = kr_net_address(&_ss);
+    _res.u.ok.f_peer_ip = kr_net_ip_text(_peer);
+    _res.u.ok.f_peer_port = _peer.port;
+    return _res;"
+    };
+    // For the functions that take a `TcpStream`. Its socket now belongs to TLS, or is closed after an error.
+    let over = |stream: usize, call: &str| {
+        connection(
+            &format!("    int _fd = (int)v{stream}.f_fd;\n"),
+            &format!("_fd < 0 ? EBADF : {call}"),
+            &format!("        if (_fd >= 0) kr_net_close(&_fd);\n        kr_str_drop(&v{stream}.f_peer_ip);"),
+        ) + &format!(
+            "
+    _res.u.ok.f_peer_ip = v{stream}.f_peer_ip;
+    _res.u.ok.f_peer_port = v{stream}.f_peer_port;
+    return _res;"
+        )
+    };
+    let with_certs = |certs: usize, rest: &str| {
+        format!(
+            "\
+    size_t _count = v{certs}.len;
+    KrTlsCert* _certs = (KrTlsCert*)kr_xmalloc((_count + 1u) * sizeof(KrTlsCert));
+    for (size_t _i = 0; _i < _count; _i++) {{
+        _certs[_i].chain = kr_str_as_view(&v{certs}.data[_i].f_chain);
+        _certs[_i].key = kr_str_as_view(&v{certs}.data[_i].f_key);
+    }}
+{rest}"
+        )
+    };
+    let free_certs = "    kr_free(_certs, (_count + 1u) * sizeof(KrTlsCert));\n";
+    let another = |kind: &str, share: &str| {
+        format!(
+            "\
+    {kind}* _h = {};
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    if (_h != NULL) _out.f_raw = (size_t)(uintptr_t){share}(_h);
+",
+            own(kind)
+        )
+    };
+    let write = |data: &str| {
+        fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_write({}, {data}, v{})", own("KrTls"), p(2)))
+    };
+
+    Some(match name {
+        "Trust.from_pem" => handle(&format!("KrTlsTrust* _h = NULL;\n    int _err = kr_tls_trust(v{}, &_h);", p(0))),
+        "Trust.clone_handle" => another("KrTlsTrust", "kr_tls_trust_share") + "    return _out;",
+        "Trust.close" => format!(
+            "    KrTlsTrust* _h = (KrTlsTrust*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_trust_drop(&_h);",
+            p(0)
+        ),
+        "TlsServer.new" => with_certs(
+            p(0),
+            &handle(&format!(
+                "KrTlsServer* _h = NULL;\n    int _err = kr_tls_server(_certs, _count, v{}, &_h);\n{free_certs}",
+                p(1)
+            )),
+        ),
+        "TlsServer.set_certs" => with_certs(
+            p(1),
+            &format!(
+                "    int _changed = {closed} ? EBADF : kr_tls_server_change({}, _certs, _count);\n{free_certs}{}",
+                own("KrTlsServer"),
+                fallible_unit(ret_ct, "_changed")
+            ),
+        ),
+        "TlsServer.accept" => over(
+            p(1),
+            &format!("{closed} ? EBADF : kr_tls_accept({}, &_fd, v{}, &_t)", own("KrTlsServer"), p(2)),
+        ),
+        "TlsServer.clone_handle" => another("KrTlsServer", "kr_tls_server_share") + "    return _out;",
+        "TlsServer.close" => format!(
+            "    KrTlsServer* _h = (KrTlsServer*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_server_drop(&_h);",
+            p(0)
+        ),
+        "TlsStream.connect" => connect("(KrStrView){ NULL, 0 }", "NULL", p(2)),
+        "TlsStream.connect_with" => {
+            connect(&format!("v{}", p(2)), &format!("(KrTlsTrust*)(uintptr_t)v{}->f_raw", p(3)), p(4))
+        }
+        "TlsStream.upgrade" => over(
+            p(0),
+            &format!(
+                "kr_tls_client(&_fd, v{}, v{}, (KrTlsTrust*)(uintptr_t)v{}->f_raw, v{}, &_t)",
+                p(1),
+                p(2),
+                p(3),
+                p(4)
+            ),
+        ),
+        "TlsStream.protocol" => {
+            format!("    return {closed} ? (KrStr){{ NULL, 0, 0 }} : kr_tls_alpn({});", own("KrTls"))
+        }
+        "TlsStream.read" => format!(
+            "\
+    {ret_ct} _res;
+    KrStr _tmp = {{ v{1}->data, v{1}->len, v{1}->cap }};
+    size_t _got = 0;
+    int _err = {closed} ? EBADF : kr_tls_read({0}, &_tmp, v{2}, v{3}, &_got);
+    v{1}->data = _tmp.ptr;
+    v{1}->len = _tmp.len;
+    v{1}->cap = _tmp.cap;
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok = _got;
+    else _res.u.err = kr_err_text(_err);
+    return _res;",
+            own("KrTls"),
+            p(1),
+            p(2),
+            p(3)
+        ),
+        "TlsStream.write_all" => write(&format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))),
+        "TlsStream.write_str" => write(&format!("v{}", p(1))),
+        "TlsStream.shutdown_write" => {
+            fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_end_writing({}, v{})", own("KrTls"), p(1)))
+        }
+        "TlsStream.clone_handle" => {
+            another("KrTls", "kr_tls_share")
+                + &format!(
+                    "    _out.f_peer_ip = kr_str_clone(v{0}->f_peer_ip);\n    _out.f_peer_port = v{0}->f_peer_port;\n    return _out;",
+                    p(0)
+                )
+        }
+        "TlsStream.close_now" => format!(
+            "    KrTls* _t = {};\n    v{}->f_raw = 0;\n    if (_t != NULL) kr_tls_finish(&_t, v{});",
+            own("KrTls"),
+            p(0),
+            p(1)
+        ),
+        "TlsStream.close" => format!(
+            "    KrTls* _t = (KrTls*)(uintptr_t)v{0}.f_raw;\n    if (_t != NULL) kr_tls_finish(&_t, 0);\n    kr_str_drop(&v{0}.f_peer_ip);",
+            p(0)
+        ),
+        _ => return None,
+    })
 }
 
 /// The body of a runtime function that `fails str` and returns nothing. `call` is a C function that returns an
@@ -12821,6 +13009,11 @@ mod tests {
     #[test]
     fn slices_run() {
         run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
+    }
+
+    #[test]
+    fn bytes_run() {
+        run_programs(include_str!("../tests/programs/bytes_run.txt"), 10);
     }
 
     #[test]

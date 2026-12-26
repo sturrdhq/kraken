@@ -16,6 +16,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::cache;
 use crate::codegen_c::{
     self, PRINT_QUOTED_HELPERS, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
 };
@@ -90,6 +91,9 @@ pub fn build_native(
 
 /// The error for a build that failed with `message`. Without `clang`, only that is worth saying.
 fn explain(message: String) -> Failure {
+    if let Some(help) = cache::help(&message) {
+        return Failure::new("build-failed", message).with_help(help);
+    }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
     };
@@ -176,13 +180,11 @@ fn build_native_with_stats_in(
         KR_TASKS_SHARD_PREAMBLE,
     );
 
-    let default_root = cache_root_dir();
-    let cache_root = cache_root_override.unwrap_or(&default_root);
-    compile_sharded(&sharded, out_bin, release, werror, cache_root)
-}
-
-pub(crate) fn cache_root_dir() -> PathBuf {
-    env::temp_dir().join("kraken-cache")
+    let cache_root = match cache_root_override {
+        Some(root) => root.to_path_buf(),
+        None => cache::folder()?,
+    };
+    compile_sharded(&sharded, out_bin, release, werror, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -213,7 +215,7 @@ fn make_tls_library_once(
     library: &Path,
     make: impl FnOnce(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    if library.is_file() {
+    if cache::has(library) {
         return Ok(());
     }
     fs::create_dir_all(cache_root).map_err(|e| not_created(cache_root, &e))?;
@@ -418,7 +420,7 @@ fn ensure_cached_pch(
 
     let cached_h = pch_dir.join(format!("shared-{header_hash_hex}.h"));
     let cached_pch = pch_dir.join(format!("shared-{header_hash_hex}.pch"));
-    if cached_h.is_file() && cached_pch.is_file() {
+    if cached_h.is_file() && cache::has(&cached_pch) {
         return Ok(cached_pch);
     }
 
@@ -625,7 +627,7 @@ fn compile_sharded(
     let runtime_c = build_runtime_c(sharded.uses_tasks);
     let rt_hash = runtime_object_key(version, &rt_flags, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
-    let runtime_cached = rt_obj_path.is_file();
+    let runtime_cached = cache::has(&rt_obj_path);
 
     // Hash `kr_shared.h` + flags + clang version once as the shared prefix for all shard keys.
     let mut header_hasher = Sha256::new();
@@ -670,7 +672,7 @@ fn compile_sharded(
         sh.update(src.as_bytes());
         let key = sh.hex_digest();
         let obj_path = shards_cache_dir.join(format!("shard-{key}.o"));
-        if !obj_path.is_file() {
+        if !cache::has(&obj_path) {
             uncached_shards.push((idx, label.clone(), *src, obj_path.clone()));
         }
         shard_obj_paths.push(obj_path);
@@ -753,7 +755,6 @@ fn compile_sharded(
     }
 
     // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, AWS-LC, and `std_main.o`!
-    let uses_tls = uses_tls(&sharded.shared_header);
     let sqlite_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let tls_library: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let rt_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
@@ -763,7 +764,7 @@ fn compile_sharded(
     let need_phase1 = want_pch
         || rt_src_path.is_some()
         || sharded.uses_sqlite
-        || uses_tls
+        || sharded.uses_tls
         || std_main_job.is_some();
 
     if need_phase1 {
@@ -804,7 +805,7 @@ fn compile_sharded(
                     *slot.lock().unwrap() = Some(res);
                 });
             }
-            if uses_tls {
+            if sharded.uses_tls {
                 let slot = &tls_library;
                 let cache_ref = &cache_root;
                 s.spawn(move || {
@@ -1816,7 +1817,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The compiler does not have a module for TLS yet, so this writes the calls in C.
+    /// This calls AWS-LC from C. `tests/tls_bindings.rs` has programs with `std/tls`.
     #[test]
     fn programs_with_tls_are_linked_with_aws_lc() {
         use crate::runtime;
@@ -1824,7 +1825,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("kraken_tls_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let header = "#define KR_STD_TLS\n#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
+        let header = "#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
                       extern const void* TLS_method(void);\n";
         let call = "__attribute__((constructor)) static void use_tls(void) {\n    \
                     printf(\"%s %d\\n\", OpenSSL_version(0), TLS_method() != NULL);\n    fflush(stdout);\n}\n";
@@ -1837,10 +1838,10 @@ mod tests {
         // The usual cache is empty in a new container, so Cargo's folder keeps the library for the next run.
         let tests = env::current_exe().unwrap();
         let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache")).unwrap();
-        let usual = cache_root_dir().join(kept.file_name().unwrap());
+        let root = cache::folder().unwrap();
+        let usual = root.join(kept.file_name().unwrap());
         if !usual.exists() {
             let new = usual.with_extension(std::process::id().to_string());
-            fs::create_dir_all(cache_root_dir()).unwrap();
             fs::copy(&kept, &new).unwrap();
             fs::rename(&new, &usual).unwrap();
         }
@@ -1872,9 +1873,10 @@ mod tests {
         for release in [false, true] {
             let mut sharded = emit_c_sharded(&module, &reg, false, false, 2, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             sharded.shared_header.insert_str(0, header);
+            sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &cache_root_dir()).unwrap();
+            compile_sharded(&sharded, &large, release, true, &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);

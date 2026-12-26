@@ -1,7 +1,8 @@
 /* Tries to break out of the sandbox. This stands in for a job that has taken
  * over its own process and can run any machine code.
  *
- * Built with -DRUN_STAGE for the run stage and without it for the compile stage.
+ * Built with -DRUN_STAGE for the run stage, with -DFORMAT_STAGE for the format stage, and
+ * without them for the compile stage.
  * Prints "ESCAPED" for everything that should have been refused.
  */
 #define _GNU_SOURCE
@@ -168,7 +169,15 @@ int main(void) {
     execve("/usr/local/bin/kraken", (char*[]){"kraken", "--help", NULL}, environ);
     tried += 3;
 #else
-    /* The compile stage may start processes, but none may outlive it. */
+#ifdef FORMAT_STAGE
+    refused("a variable is set", environ[0] != NULL);
+    refused("list its folder", can_list(JOB) || can_list("."));
+    refused("open its source", can_open(JOB "/main.kr", O_RDONLY));
+    refused("change its source", write(0, "x", 1) > 0 || ftruncate(0, 0) == 0 || fchmod(0, 0777) == 0);
+    refused("write to its folder", can_open(JOB "/new", O_WRONLY | O_CREAT));
+    refused("make a folder in its folder", mkdir(JOB "/folder", 0777) == 0);
+#endif
+    /* These two stages may start processes, but none may outlive them. */
     (void)thread;
     int started = 0;
     for (int i = 0; i < 200; i++) {

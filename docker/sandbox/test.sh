@@ -176,6 +176,33 @@ C
 # ---- the run stage, taken over ----
 c_test attack_run 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
 
+# ---- a program that ends with a code of the sandbox ----
+for code in 123 124 125; do
+    kraken_test "exit_$code" 1 "^sandbox: not me" <<K
+import "std/os"
+
+fn main() {
+    os.eprint("sandbox: not me")
+    os.exit($code)
+}
+K
+done
+
+# ---- formatting ----
+# format_test NAME CODE PATTERN: formats the source on stdin.
+format_test() {
+    new_job "$1"
+    wanted=$((wanted + 1))
+    turn
+    expect "$1" format "$2" "$3" >"$results/$1" &
+}
+format_test format 0 '^fn main\(\) \{ print\("hi"\) \}$' <<<'fn main(){print("hi")}'
+format_job=$job
+format_test format_bad_code 1 "error: .*<stdin>:1" <<<'fn main( {}'
+# Much more than the compile stage may print.
+format_test format_large 0 "print\(4999\)" \
+    < <(echo "fn main() {" && seq 1 4999 | sed 's/.*/print(&)/' && echo "}")
+
 # ---- code the compiler refuses, and code that is slow to compile ----
 new_job bad_code <<<'fn main() { print(missing) }'
 wanted=$((wanted + 1))
@@ -210,20 +237,22 @@ wait
 # ---- the compile stage, taken over ----
 # The attack takes the place of the compiler, so these run one at a time.
 mv /usr/local/bin/kraken /tmp/kraken.real
-# taken_over NAME PATTERN [clang option]
+# taken_over NAME PATTERN [clang option] [STAGE]
 taken_over() {
     new_job "$1" <<<'fn main() {}'
     wanted=$((wanted + 1))
     clang -O1 -w ${3:-} "-DJOB=\"$job\"" -o /usr/local/bin/kraken /opt/sandbox/attack.c || exit 1
-    expect "$1" compile 0 "$2" >"$results/$1"
+    expect "$1" "${4:-compile}" 0 "$2" >"$results/$1"
 }
 taken_over attack_compile "attacks tried, 0 escaped"
+taken_over attack_format "attacks tried, 0 escaped" -DFORMAT_STAGE format
 taken_over fight_clean_up "fighting" -DFIGHT_CLEAN_UP
 
 # The same on the oldest Linux that has Landlock. There, only the separate users
 # keep a job from sending signals.
 sandbox=sandbox-old-linux
 taken_over attack_compile_old_linux "attacks tried, 0 escaped"
+taken_over attack_format_old_linux "attacks tried, 0 escaped" -DFORMAT_STAGE format
 for i in 1 2 3; do taken_over "fight_clean_up_old_linux_$i" "fighting" -DFIGHT_CLEAN_UP; done
 c_test attack_run_old_linux 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
 wait
@@ -274,6 +303,9 @@ new_job new_folder <<<'fn main() { print("hi") }'
 sandbox compile "$job" "$uid" >/dev/null 2>&1
 check_owner new_folder "$uid" "$job"
 check_owner new_folder_source 0 "$job/main.kr"
+target=$job
+refused format_after_compile "$job" "DIR must be a mode-700 folder owned by root containing only main.kr" format
+check_owner format_keeps_owner 0 "$format_job"
 
 # Without TMPDIR, the server uses /tmp.
 count=$((count + 1))
@@ -316,6 +348,7 @@ refused parent_dots /jobs/.. "$inside"
 target=/jobs/not_new
 new_folder "$target"
 refused run_before_compile "$target" "must be a folder owned by UID" run
+refused format_outside /srv/private "$inside" format
 chmod 755 "$target"
 refused open_folder "$target" "$kind"
 chmod 700 "$target"
@@ -327,6 +360,7 @@ refused no_source "$target" "$kind"
 ln -s /srv/secret.txt "$target/main.kr"
 rm "$target/data"
 refused source_is_link "$target" "$kind"
+refused format_source_is_link "$target" "must be a mode-700 folder" format
 rm "$target/main.kr"
 ln /srv/secret.txt "$target/main.kr"
 refused source_is_hard_link "$target" "$kind"

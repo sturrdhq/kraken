@@ -171,9 +171,14 @@ struct Tree {
   | `xs.insert(i, item)` | Puts an item at position `i` and moves the ones after it up. `i` can be `xs.len()`. A bigger one stops the program, like `xs[i]`. |
   | `xs.remove(i) -> T?` | Takes the item at position `i` out and moves the ones after it down. `none` if there is no such item. |
   | `xs.append(others)` | Moves all items of the list `others` to the end of `xs`. |
+  | `xs.extend(&others)` | Adds a copy of each item of a `&[T]`, so it also takes a part, such as `others[1..]`. |
   | `xs.truncate(n)` | Keeps the first `n` items. |
   | `xs.clear()` | Removes all items. |
   | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
+  | `xs.contains(item)`, `xs.index_of(item) -> usize?` | Whether an item is there, and the position of the first one. They also work on a `[T; N]` and a `&[T]`. |
+
+  - `extend` is checked like `fn extend[T](xs: &mut [T] from others, others: &[T])`, so a list can't be added to itself: write `xs.extend(&xs.copy())`. Items that close by themselves can't be copied, so for those there is only `append`.
+  - For items without memory of their own, `extend` and `copy` copy all of them at once. For a list of bytes, `index_of` and `contains` use the fast search of the C library.
 
 - **Fixed-size arrays**: Type is `[T; N]`. Stack-allocated (or stored inline inside structs/enums) with compile-time length `N`, zero heap allocation, and no `.push()` or `.pop()`.
   ```kraken
@@ -250,6 +255,8 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |
 | `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New text. The last two only change `a` to `z` and `A` to `Z`. |
 | `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. |
+| `s.bytes() -> &[u8]` | The bytes of the text, without copying them. |
+| `str.from_utf8(bytes: &[u8]) -> str?` | New text with these bytes, or `none` if they aren't valid UTF-8. |
 | `char.from(n: u32) -> char?` | The character with that number, or `none` if there isn't one (0xD800 to 0xDFFF, and above 0x10FFFF). |
 
 ```kraken
@@ -265,6 +272,7 @@ let at = "a=1".find("=") else 0           // 1
 ```
 
 - **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
+- **Bytes point into the text:** `s.bytes()` keeps `s` locked, like any other pointer to it. So wherever a rule asks what a `&[u8]` or a `&u8` can point at, the answer includes text: `fn tail(s: &str) -> &[u8]` borrows from `s`.
 - **Text can't be added to itself:** `out.push_str(&out)` and `out.push_str(out[0..3])` are errors, because `out` can move to a larger place in memory while it grows. Write `out.push_str(&out.copy())`.
 - **Empty text is found at once:** `"abc".contains("")` is `true`, and `"abc".find("")` is 0. `split("")` gives the whole text as one part, and `replace("", x)` changes nothing.
 
@@ -319,7 +327,7 @@ let label = find_name(42) else "anonymous"
 ### Function Signatures
 Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.take()`, and those of lists, maps and text (Section 3).
 
-The built-in functions are `print`, `str`, `read_file`, `char.from`, `assert` and `replace` (Section 5.1). An `assert` or `replace` that you declare or import yourself is used instead of the built-in one.
+The built-in functions are `print`, `str`, `read_file`, `char.from`, `str.from_utf8`, `assert` and `replace` (Section 5.1). An `assert` or `replace` that you declare or import yourself is used instead of the built-in one.
 
 ```kraken
 fn add(a: int, b: int) -> int {
@@ -1105,5 +1113,6 @@ These features are agreed on and scheduled in implementation order:
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
+- Done: between text and bytes without a loop: `bytes`, `str.from_utf8`, `extend` and `index_of` (Section 3).
 - Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
 - Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).

@@ -1054,7 +1054,8 @@ impl<'p> ProgramChecker<'p> {
             | "std/sync::spawn_os2"
             | "std/sync::spawn_os3"
             | "std/net::TcpStream.park_with"
-            | "std/net::UnixStream.park_with" => {
+            | "std/net::UnixStream.park_with"
+            | "std/tls::TlsStream.park_with" => {
                 for arg in args {
                     if !arg.is_error()
                         && !self.registry.mentions_stand_in(arg)

@@ -67,12 +67,17 @@ impl<'a> FnChecker<'a> {
                     None => ExprInfo::error(),
                 };
             }
-            // 2. `char.from(n)`
-            if matches!(&object.kind, ExprKind::Ident(name) if name == "char" && self.lookup_var(name).is_none()) {
-                if field.name == "from" && types.is_none() {
-                    return self.check_user_fn_call(&TextOp::CharFrom.sig(), None, args, span);
+            // 2. `char.from(n)` and `str.from_utf8(bytes)`
+            if let ExprKind::Ident(name) = &object.kind
+                && let Some(op) = TextOp::of_type(name)
+                && self.lookup_var(name).is_none()
+            {
+                let sig = op.sig();
+                if sig.name == format!("{name}.{}", field.name) && types.is_none() {
+                    return self.check_user_fn_call(&sig, None, args, span);
                 }
-                self.error("`char` only has the function `char.from(n)`", field.span);
+                let message = format!("`{name}` only has the function `{}({})`", sig.name, sig.params[0].0);
+                self.error(message, field.span);
                 self.check_args(args);
                 return ExprInfo::error();
             }
@@ -1907,13 +1912,8 @@ impl<'a> FnChecker<'a> {
                 other => other.clone(),
             };
             if !self.registry.can_explicit_copy(&out_ty) {
-                let found = match self.registry.closers(&out_ty).first() {
-                    Some(name) => Diagnostic::error(format!("cannot copy `{}`", recv.ty), span).with_note(format!(
-                        "`{name}` has `auto fn close(self)`, so copying it would close it twice"
-                    )),
-                    None => Diagnostic::error(format!("cannot copy exclusive borrow `{}`", recv.ty), span),
-                };
-                self.report(found.with_code("cannot-copy"));
+                let found = self.cannot_copy(&out_ty, &recv.ty, span);
+                self.report(found);
                 return ExprInfo::error();
             }
 
@@ -1921,42 +1921,17 @@ impl<'a> FnChecker<'a> {
                 self.check_place_not_locked(p, false, "copy", object.span);
             }
 
-            // If the copied output type STILL contains borrows (e.g. `UserView` or `[&str]`),
-            // `.copy()` only clones the wrapper — the inner borrows STILL point to `recv`'s target!
-            let (final_depth, final_borrows) = if self.registry.contains_borrow(&out_ty) {
-                if matches!(recv.ty, Type::Ref { mutable: false, .. }) && !is_whole {
-                    let (_, deref_p) = self.auto_deref_place(&recv, object.span);
-                    if let Some(dp) = &deref_p {
-                        if dp.place_depth > self.block_depth {
-                            (recv.value_depth, recv.borrowed_vars.clone())
-                        } else {
-                            let (cb, cd, _) =
-                                self.collect_content_borrows(&dp.ref_targets, Some(dp), false);
-                            let d = if cb.is_empty() && dp.ref_targets.is_empty() {
-                                recv.value_depth
-                            } else {
-                                cd
-                            };
-                            (d, cb)
-                        }
-                    } else {
-                        (recv.value_depth, recv.borrowed_vars.clone())
-                    }
-                } else {
-                    let mut val = recv.clone();
-                    self.materialize_place_value(&mut val);
-                    (val.value_depth, val.borrowed_vars)
-                }
+            if matches!(recv.ty, Type::Ref { mutable: false, .. }) && !is_whole {
+                return self.copy_of_target(&recv, out_ty, object.span);
+            }
+            let (value_depth, borrowed_vars) = if self.registry.contains_borrow(&out_ty) {
+                let mut val = recv.clone();
+                self.materialize_place_value(&mut val);
+                (val.value_depth, val.borrowed_vars)
             } else {
                 (0, Vec::new())
             };
-
-            return ExprInfo {
-                ty: out_ty,
-                value_depth: final_depth,
-                borrowed_vars: final_borrows,
-                ..ExprInfo::error()
-            };
+            return ExprInfo { ty: out_ty, value_depth, borrowed_vars, ..ExprInfo::error() };
         }
 
         if recv.ty.behind_pointers().is_text()
@@ -2205,7 +2180,8 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
-                "contains" => self.check_seq_contains(
+                "contains" | "index_of" => self.check_search(
+                    &method.name,
                     &elem_ty,
                     None,
                     (object, &recv),
@@ -2360,7 +2336,8 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
-                "contains" => self.check_seq_contains(
+                "contains" | "index_of" => self.check_search(
+                    &method.name,
                     &elem_ty,
                     Some(len),
                     (object, &recv),
@@ -2519,8 +2496,10 @@ impl<'a> FnChecker<'a> {
 
     /// Checks `[T].contains(value)` and `[T; N].contains(value)`.
     /// Does not consume the argument; accepts `T` or `&T` (and `&str` / `str` for `[str]` / `[&str]`).
-    fn check_seq_contains(
+    #[allow(clippy::too_many_arguments)]
+    fn check_search(
         &mut self,
+        name: &str,
         elem_ty: &Type,
         array_len: Option<usize>,
         (object, recv): (&Expr, &ExprInfo),
@@ -2529,7 +2508,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         if args.len() != 1 || args[0].name.is_some() {
-            self.error("`.contains(value)` expects 1 positional argument", span);
+            self.error(format!("`.{name}(value)` expects 1 positional argument"), span);
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -2545,7 +2524,7 @@ impl<'a> FnChecker<'a> {
                 };
                 self.error(
                     format!(
-                        "cannot call `.contains()` on `{seq_label}` because functions cannot be compared"
+                        "cannot call `.{name}()` on `{seq_label}` because functions cannot be compared"
                     ),
                     span,
                 );
@@ -2582,7 +2561,39 @@ impl<'a> FnChecker<'a> {
             }
         }
         self.unlock_to(lock_start);
-        ExprInfo::primitive(Type::Bool)
+        ExprInfo::primitive(match name {
+            "contains" => Type::Bool,
+            _ => Type::Optional(Box::new(Type::Int(IntType::Usize))),
+        })
+    }
+
+    /// The error for copying a value of the type `ty`. `shown` is how the message names it.
+    pub(super) fn cannot_copy(&self, ty: &Type, shown: &Type, span: Span) -> Diagnostic {
+        match self.registry.closers(ty).first() {
+            Some(name) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
+                .with_note(format!("`{name}` has `auto fn close(self)`, so copying it would close it twice")),
+            None => Diagnostic::error(format!("cannot copy exclusive borrow `{shown}`"), span),
+        }
+        .with_code("cannot-copy")
+    }
+
+    /// The copy, of the type `ty`, of what the pointer `from` leads to. The pointers in it still lead to
+    /// the same data as those in the original (`UserView` or `[&str]`), but it doesn't point at the
+    /// original.
+    pub(super) fn copy_of_target(&mut self, from: &ExprInfo, ty: Type, at: Span) -> ExprInfo {
+        let mut found = (0, Vec::new());
+        if self.registry.contains_borrow(&ty) {
+            found = (from.value_depth, from.borrowed_vars.clone());
+            let (_, target) = self.auto_deref_place(from, at);
+            if let Some(p) = target.filter(|p| p.place_depth <= self.block_depth) {
+                let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(&p), false);
+                if !borrows.is_empty() || !p.ref_targets.is_empty() {
+                    found.0 = depth;
+                }
+                found.1 = borrows;
+            }
+        }
+        ExprInfo { ty, value_depth: found.0, borrowed_vars: found.1, ..ExprInfo::error() }
     }
 }
 
