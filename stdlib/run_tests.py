@@ -4901,10 +4901,9 @@ def waiting_limit(program):
 
     start = time.monotonic()
     silent, refused = ask_silently(20)
-    # 6 have room. A task that is still sending its answer for the first time isn't counted yet, so it can be more.
-    is_soon = time.monotonic() - start < 1.5
-    if is_soon and not 1 <= refused <= 14:
-        problem = problem or f"{refused} of 20 large answers were refused instead of about 14"
+    # 6 have room. If this program is so slow that the first ones have been silent for long enough, more get in.
+    if time.monotonic() - start < 1.9 and refused != 14:
+        problem = problem or f"{refused} of 20 large answers were refused instead of 14"
     if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
         problem = problem or "a wrong small answer while too many large ones wait"
     time.sleep(max(0, start + 3 - time.monotonic()))

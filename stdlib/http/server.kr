@@ -427,7 +427,8 @@ enum Next {
     Request(quiet_ms: int)
     RestOfRequest
     // There is no room for the rest of an answer, because the visitor hasn't read enough yet.
-    RestOfAnswer(unsent: Unsent)
+    // A large answer has its ticket already.
+    RestOfAnswer(unsent: Unsent, ticket: Ticket?)
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -557,11 +558,13 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 return
             }
         }
-        RestOfAnswer(unsent) {
+        RestOfAnswer(unsent, ticket) {
             let limit_ms = half.visitor.site.get().config.write_timeout_ms
             let moving_ms = limit_ms < 4 * MOVING_MS ? limit_ms / 4 : MOVING_MS
             let from = unsent.sent
-            let ticket = keep_waiting(&half.visitor.site.get().waiting, unsent, now) else { return }
+            let waiting = &half.visitor.site.get().waiting
+            let mut ticket = ticket else reserve(waiting, unsent.own_size()) else { return }
+            ticket.put_back(unsent, true, now)
             let reading = Reading(
                 half: half,
                 ticket: ticket,
@@ -684,7 +687,7 @@ fn answer_all[A](
             let response = Response.error(err.status.copy())
             let start = response.start(false, date.text_for(&response, config))
             let left = send(stream, start, response, false, false) else _ { return Next.Nothing }
-            return Next.RestOfAnswer(left else { return Next.End })
+            return Next.RestOfAnswer(left else { return Next.End }, none)
         }
         let mut request = when found {
             Whole(request) { request }
@@ -700,15 +703,17 @@ fn answer_all[A](
         ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
         half.visitor.count += 1
         let mut response = answer.response
-        if !is_head && response.is_large() && is_too_much(&site.waiting, response.body.len()) {
-            response = Response.error(Status.ServiceUnavailable)
+        let mut ticket: Ticket? = none
+        if !is_head && response.is_large() {
+            ticket = reserve(&site.waiting, response.body.len())
+            if ticket.is_none() { response = Response.error(Status.ServiceUnavailable) }
         }
         let keep_open = answer.keep_open &&
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
         let start = response.start(keep_open, date.text_for(&response, config))
         let left = send(stream, start, response, is_head, keep_open) else _ { return Next.Nothing }
-        if left.is_some() { return Next.RestOfAnswer(left else { return Next.Nothing }) }
+        if left.is_some() { return Next.RestOfAnswer(left else { return Next.Nothing }, ticket) }
         if !keep_open || net.stopping() { return Next.End }
         if !half.reader.has_started() {
             if !is_busy { return Next.Request(0) }

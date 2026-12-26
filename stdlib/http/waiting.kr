@@ -83,35 +83,22 @@ struct Ticket {
     }
 }
 
-/// Keeps an answer that has to wait. If there is no room for it, it returns `none`, and the answer is gone.
-fn keep_waiting(waiting: &Mutex[Waiting], unsent: Unsent, now: int) -> Ticket? {
-    let kept = Kept(size: unsent.own_size(), unsent: unsent, moved_at: now)
-    let entered = waiting.with_lock_with(kept, enter)
-    let number = entered.number else { return none }
-    return Ticket(waiting: waiting.clone_handle(), number: number)
+/// Makes room for an answer of this size. If there isn't enough, it returns `none`.
+fn reserve(waiting: &Mutex[Waiting], size: usize) -> Ticket? {
+    let entered = waiting.with_lock_with(Wish(size: size, now: clock.monotonic_ns()), enter)
+    return Ticket(waiting: waiting.clone_handle(), number: entered.number else { return none })
 }
 
-/// Whether there is no room for one more answer of this size, also after dropping silent ones.
-fn is_too_much(waiting: &Mutex[Waiting], size: usize) -> bool {
-    let room = waiting.with_lock_with(Wish(size: size, now: clock.monotonic_ns()), look_for_room)
-    return !room.is_there
-}
-
-// What the functions below get and return. `dropped` is only freed after the lock.
+// What the functions below get and return.
 struct Wish {
     size: usize
     now: int
 }
 
-struct Room {
-    is_there: bool
-    dropped: [Unsent]
-}
-
 struct Entered {
     number: int?
+    // They are only freed after the lock, so that others don't wait for that.
     dropped: [Unsent]
-    refused: Kept?
 }
 
 struct Back {
@@ -121,18 +108,13 @@ struct Back {
     now: int
 }
 
-fn look_for_room(waiting: &mut Waiting, wish: Wish) -> Room {
+fn enter(waiting: &mut Waiting, wish: Wish) -> Entered {
     let mut dropped: [Unsent] = []
-    let is_there = waiting.make_room(wish.size, wish.now, &mut dropped)
-    return Room(is_there: is_there, dropped: dropped)
-}
-
-fn enter(waiting: &mut Waiting, kept: Kept) -> Entered {
-    let mut dropped: [Unsent] = []
-    if !waiting.make_room(kept.size, kept.moved_at, &mut dropped) {
-        return Entered(number: none, dropped: dropped, refused: kept)
+    if !waiting.make_room(wish.size, wish.now, &mut dropped) {
+        return Entered(number: none, dropped: dropped)
     }
-    return Entered(number: waiting.add(kept), dropped: dropped, refused: none)
+    let number = waiting.add(Kept(unsent: none, size: wish.size, moved_at: wish.now))
+    return Entered(number: number, dropped: dropped)
 }
 
 fn take_out(waiting: &mut Waiting, number: int) -> Unsent? {
