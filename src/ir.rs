@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
+use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, wants_view};
 use crate::names::without_modules;
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
@@ -5020,13 +5020,9 @@ impl<'a> FnLowerer<'a> {
         };
         let (then, other, merge_bb) = if let ExprKind::Let { name, ty, value, .. } = &cond.kind {
             let mut of_else = None;
-            // In `if let x = o { .. }`, `o` only moves if there is something in it. If not, it can get a new value.
-            let kept = match &value.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).and_then(|(_, flag)| flag),
-                _ => None,
-            };
+            let empty = self.flag_of_variable(value, |_| true);
             let found = self.lower_or_else(value, None, true, |me| {
-                if let Some(flag) = kept {
+                if let Some(flag) = empty {
                     me.emit(IrInst::SetFlag { flag, active: true });
                 }
                 me.push_scope();
@@ -5126,27 +5122,15 @@ impl<'a> FnLowerer<'a> {
         expected: Option<&Type>,
         in_value_pos: bool,
     ) -> Option<LocalId> {
-        let scr_moves_non_copy = if let ExprKind::Ident(name) = &scrutinee.kind
-            && let Some((id, _)) = self.lookup_var(name)
-            && let Type::Enum(ename) = &self.locals[id].ty
-            && let Some(edef) = self.registry.enums.get(ename)
-        {
-            arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
-                Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
-                    .variants
-                    .iter()
-                    .find(|v| v.name == name.name)
-                    .is_some_and(|v| {
-                        v.fields
-                            .iter()
-                            .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
-                    }),
-                _ => false,
-            })
-        } else {
-            false
+        let variable = match &scrutinee.kind {
+            ExprKind::Ident(name) => self.lookup_var(name),
+            _ => None,
         };
-        let scr_id = if scr_moves_non_copy {
+        let scr_moves = variable.is_some_and(|(id, _)| match &self.locals[id].ty {
+            Type::Enum(ename) => arms.iter().any(|arm| self.takes(arm, ename)),
+            _ => false,
+        });
+        let scr_id = if scr_moves {
             self.lower_expr_move(scrutinee, None)?
         } else {
             self.lower_expr(scrutinee, None)?
@@ -5163,6 +5147,14 @@ impl<'a> FnLowerer<'a> {
             },
             _ => (None, false, false),
         };
+
+        // An arm that takes nothing out of a variable or a field leaves the value there.
+        let mut come_back = None;
+        if scr_moves {
+            come_back = variable.and_then(|(_, flag)| flag).map(|flag| (flag, true));
+        } else if let Some((local, path)) = self.moved_field(scrutinee) {
+            come_back = self.moved_parts.known_flag(local, &path).map(|flag| (flag, false));
+        }
 
         // Enum or integer switch uses `SwitchTag`; float/string/optional uses sequential `if` chain.
         let use_switch = enum_name.is_some() || scr_ty.is_int() || scr_ty == Type::Bool || scr_ty == Type::Char;
@@ -5295,6 +5287,7 @@ impl<'a> FnLowerer<'a> {
         let mut arm_results: Vec<(BlockId, Option<LocalId>, bool)> = Vec::new();
         for ((arm, &bb), entries) in arms.iter().zip(&arm_bbs).zip(&entries) {
             self.push_scope();
+            let leaves = !is_ref && enum_name.as_ref().is_some_and(|name| !self.takes(arm, name));
 
             // The names in `A(n) | B(n)` are the same variables, filled in differently for each side. A
             // `_` only stands for a value in one of them, so its flag is off when another one matches.
@@ -5305,6 +5298,9 @@ impl<'a> FnLowerer<'a> {
                 let Some(variant) = edef.variants.iter().position(|v| v.name == name.name) else { continue };
                 let mut bound = Vec::new();
                 for (field, (b, (_, ty, _))) in bindings.iter().zip(&edef.variants[variant].fields).enumerate() {
+                    if leaves && b.name == "_" {
+                        continue;
+                    }
                     let is_borrowed = is_ref && (is_mut_ref || !self.registry.copies_item(ty, b.span));
                     let known = self.scopes.last().unwrap().vars.get(&b.name).filter(|_| b.name != "_" && !fields.is_empty());
                     let (local, flag) = known.copied().unwrap_or_else(|| {
@@ -5341,6 +5337,10 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             self.switch_to(bb);
+            if leaves && let Some((flag, active)) = come_back {
+                self.consume_temp(scr_id);
+                self.emit(IrInst::SetFlag { flag, active });
+            }
 
             let val = self.lower_block_stmts(&arm.body, expected, in_value_pos);
             let ended_term = self.terminated;
@@ -5382,6 +5382,31 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(merge_bb);
             None
         }
+    }
+
+    /// True if `arm` takes something out of a value of the enum `name`.
+    fn takes(&self, arm: &WhenArm, name: &str) -> bool {
+        let variants = self.registry.enums.get(name).map_or(&[][..], |def| &def.variants);
+        arm.takes(|variant, i| {
+            let field = variants.iter().find(|v| v.name == variant).and_then(|v| v.fields.get(i));
+            field.is_some_and(|(_, ty, _)| !self.registry.is_auto_copy(ty))
+        })
+    }
+
+    /// Where the field `expr` is, if it is moved out of its variable.
+    fn moved_field(&self, expr: &Expr) -> Option<(LocalId, Vec<String>)> {
+        if !self.registry.moved_fields.get(&self.key)?.contains(&expr.span) {
+            return None;
+        }
+        let (mut expr, mut path) = (expr, Vec::new());
+        while let ExprKind::Field { object, field } = &expr.kind {
+            path.insert(0, field.name.clone());
+            expr = object;
+        }
+        let ExprKind::Ident(name) = &expr.kind else {
+            return None;
+        };
+        Some((self.lookup_var(name)?.0, path))
     }
 
     /// The optional that `id` points at. It is only looked at, so nothing frees this copy.
@@ -7426,6 +7451,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
+        let empty = self.flag_of_variable(inner, |name| reads(fallback, name));
         let found = self.lower_before_else(inner)?;
         if let BeforeElse::Place(place, pty) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
@@ -7597,6 +7623,9 @@ impl<'a> FnLowerer<'a> {
         self.switch_to(fb_bb);
         // Drop any owned error payload inside `scr_id` before evaluating `fallback`.
         self.drop_temp_now(scr_id);
+        if let Some(flag) = empty {
+            self.emit(IrInst::SetFlag { flag, active: true });
+        }
         if let Some(fb_id) = self.lower_expr_move(fallback, Some(&out_ty)) {
             let fc = self.coerce_if_needed(fb_id, &out_ty);
             self.consume_temp(fc);
@@ -7626,6 +7655,17 @@ impl<'a> FnLowerer<'a> {
         self.scopes.last_mut().unwrap().drops.extend(closed);
     }
 
+    /// The flag that says if `value` has to be freed, if it is a variable and `is_used` is true for its name.
+    ///
+    /// In `if let x = o { .. }` and `o else ..`, `o` only moves if there is something in it. After the `else`, it is still
+    /// there and can get a new value.
+    fn flag_of_variable(&self, value: &Expr, is_used: impl Fn(&str) -> bool) -> Option<LocalId> {
+        match &value.kind {
+            ExprKind::Ident(name) if is_used(name) => self.lookup_var(name)?.1,
+            _ => None,
+        }
+    }
+
     fn lower_else_block(
         &mut self,
         inner: &Expr,
@@ -7633,7 +7673,11 @@ impl<'a> FnLowerer<'a> {
         block: &Block,
     ) -> Option<LocalId> {
         let closes = self.let_else == Some(block.span);
+        let empty = self.flag_of_variable(inner, |name| block_reads(block, name));
         self.lower_or_else(inner, binding, closes, |me| {
+            if let Some(flag) = empty {
+                me.emit(IrInst::SetFlag { flag, active: true });
+            }
             me.lower_block_stmts(block, None, false);
             if !me.terminated {
                 me.terminate(IrTerm::Unreachable);

@@ -168,7 +168,11 @@ impl<'a> FnChecker<'a> {
 
                 self.consume_value(&val_info, value.span);
 
-                if val_info.value_depth > self.block_depth {
+                // `let d = &mut dice()` has an error already.
+                let is_reported = |d: &Diagnostic| {
+                    d.code == Some(CHANGED_TEMPORARY) && value.span.start <= d.span.start && d.span.end <= value.span.end
+                };
+                if val_info.value_depth > self.block_depth && !self.diagnostics.iter().any(is_reported) {
                     let found = if matches!(value.kind, ExprKind::Format(_)) {
                         Diagnostic::error("cannot bind formatted text to `&str`", value.span)
                             .with_code("text-in-view")
@@ -321,6 +325,13 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// The error for an assignment to `target`, a part of a new value.
+    fn cannot_assign_to_new(&mut self, target: &'a Expr, place: Option<&PlaceInfo>) {
+        let found = self.cannot_change(Change::Assign, place, target.span);
+        let help = self.name_it_first(target, |name| format!("assign to `{name}`"));
+        self.report(found.with_some_help(help));
+    }
+
     pub(super) fn check_assign_stmt(
         &mut self,
         target: &'a Expr,
@@ -342,10 +353,12 @@ impl<'a> FnChecker<'a> {
             let (cur_ty, map_place) = self.auto_deref_place(&obj, object.span);
             if let Type::Map(k_ty, v_ty) = cur_ty {
                 let Some(place) = map_place else {
-                    self.error("cannot assign to a temporary value", target.span);
+                    self.cannot_assign_to_new(target, None);
                     return false;
                 };
-                if !place.mutable {
+                if place.is_temporary() {
+                    self.cannot_assign_to_new(target, Some(&place));
+                } else if !place.mutable {
                     let found = self.cannot_change(Change::Mutate, Some(&place), target.span);
                     let is_variable = place.root.is_some() && !place.through_immutable_ref;
                     self.report(found.with_code(if is_variable { "not-mutable" } else { "read-only-borrow" }));
@@ -438,13 +451,15 @@ impl<'a> FnChecker<'a> {
         }
 
         let Some(place) = target_info.place.clone() else {
-            self.error("cannot assign to a temporary value", target.span);
+            self.cannot_assign_to_new(target, None);
             let _ = self.check_expr(value, Some(&target_info.ty));
             return false;
         };
 
         // Check mutability of target.
-        if !place.mutable {
+        if place.is_temporary() {
+            self.cannot_assign_to_new(target, Some(&place));
+        } else if !place.mutable {
             let found = self.cannot_change(Change::Assign, Some(&place), target.span);
             self.report(found);
         }
@@ -653,7 +668,10 @@ impl<'a> FnChecker<'a> {
             last_cond_state = cond_end;
 
             self.start_round();
+            // Only the next round uses the condition and the body again, and that is looked at separately.
+            self.skip_spans.extend([cond.span, body.span]);
             let (_, body_div) = self.check_block(body, None, false);
+            self.skip_spans.truncate(self.skip_spans.len() - 2);
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();
             body_end.truncate(entry_len);
@@ -745,7 +763,7 @@ impl<'a> FnChecker<'a> {
             loop_stmts: Some(&body.stmts),
             loop_cond: None,
         });
-        self.skip_spans.push(body.span);
+        self.skip_spans.extend([iter.span, body.span]);
 
         let mut last_end_state = entry_snap.clone();
         for round in 0.. {
@@ -813,7 +831,7 @@ impl<'a> FnChecker<'a> {
         }
         self.settled_loops.insert(body.span.start, iter_entry.clone());
 
-        self.skip_spans.pop();
+        self.skip_spans.truncate(self.skip_spans.len() - 2);
         self.remaining_scopes.pop();
 
         let mut post = entry_snap;
