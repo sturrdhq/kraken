@@ -106,9 +106,7 @@ pub struct Response {
 
     fn write(&self, is_head: bool, keep_open: bool) -> [u8] {
         let mut out = self.start(keep_open, "")
-        if self.has_body() && !is_head {
-            for byte in &self.body { out.push(byte) }
-        }
+        if self.has_body() && !is_head { out.extend(&self.body) }
         return out
     }
 

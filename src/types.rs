@@ -575,6 +575,8 @@ impl ListOp {
 
 /// The name of the built-in `replace` where a declared function could have the same one.
 pub const REPLACE: &str = "::replace";
+/// The name of `xs.extend(&items)` in its signature.
+const EXTEND: &str = "list.extend";
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
@@ -635,7 +637,7 @@ impl FnSig {
     /// that `self` could keep.
     pub fn extend(list: Type, keeps_pointers: bool) -> Self {
         let params = [("self", Type::make_ref(true, list.clone())), ("items", Type::make_ref(false, list))];
-        let mut sig = Self::built_in("list.extend", params, Type::Void);
+        let mut sig = Self::built_in(EXTEND, params, Type::Void);
         if keeps_pointers {
             sig.param_from[0].push(FromSource { param: 1, fields: Vec::new() });
         }
@@ -2123,6 +2125,10 @@ impl TypeRegistry {
     pub fn is_taken_out(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
         if sig.name == REPLACE {
             return what == Gives::Result;
+        }
+        // It copies whole items, so it only passes on the pointers that are in them.
+        if sig.name == EXTEND {
+            return true;
         }
         if let Some(template) = self.written_from.get(&sig.name) {
             return self.taken_out.contains(&(template.clone(), what, source.clone()));

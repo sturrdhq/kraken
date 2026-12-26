@@ -7159,6 +7159,8 @@ impl<'a> CGenerator<'a> {
                     (FloatMathUnary::Ceil, FloatType::F64) => "ceil",
                     (FloatMathUnary::Round, FloatType::F32) => "roundf",
                     (FloatMathUnary::Round, FloatType::F64) => "round",
+                    (FloatMathUnary::Trunc, FloatType::F32) => "truncf",
+                    (FloatMathUnary::Trunc, FloatType::F64) => "trunc",
                 };
                 writeln!(self.out, "    v{dst} = {func}(v{val});").unwrap();
             }
@@ -7176,6 +7178,15 @@ impl<'a> CGenerator<'a> {
                     (FloatMathBinary::Max, FloatType::F64) => "fmax",
                 };
                 writeln!(self.out, "    v{dst} = {func}(v{left}, v{right});").unwrap();
+            }
+            // Written like this, a `nan` stays a `nan`, and one as `low` or `high` is refused.
+            IrInst::Clamp { dst, val, low, high } => {
+                writeln!(
+                    self.out,
+                    "    if (KR_UNLIKELY(!(v{low} <= v{high}))) kr_panic(\"`low` is above `high` in `.clamp(low, high)`\");\n    \
+                     v{dst} = v{val} < v{low} ? v{low} : v{val} > v{high} ? v{high} : v{val};"
+                )
+                .unwrap();
             }
             IrInst::IntAbs { dst, val, ty } => {
                 let ct = self.c_type(&Type::Int(*ty));
@@ -10910,6 +10921,12 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*val);
         }
+        IrInst::Clamp { dst, val, low, high } => {
+            disq!(*dst);
+            disq!(*val);
+            disq!(*low);
+            disq!(*high);
+        }
         IrInst::Binary {
             dst, left, right, ..
         }
@@ -11200,6 +11217,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::FloatMathUnary { dst, .. }
         | IrInst::FloatMathBinary { dst, .. }
         | IrInst::IntAbs { dst, .. }
+        | IrInst::Clamp { dst, .. }
         | IrInst::IntMath { dst, .. }
         | IrInst::Format { dst, .. } => on_def(*dst),
         IrInst::SetFlag { flag, .. } => on_def(*flag),
@@ -12343,6 +12361,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         | IrInst::FloatPred { val, .. }
         | IrInst::FloatMathUnary { val, .. }
         | IrInst::IntAbs { val, .. } => on_read(*val),
+        IrInst::Clamp { val, low, high, .. } => [val, low, high].into_iter().for_each(|id| on_read(*id)),
         IrInst::Binary { left, right, .. }
         | IrInst::EqBehind { left, right, .. }
         | IrInst::FloatMathBinary { left, right, .. }
@@ -13240,6 +13259,16 @@ fn main() {
             stderr.contains("list index out of bounds"),
             "expected bounds panic message, got: {stderr}"
         );
+    }
+
+    #[test]
+    fn clamp_panics_without_a_range() {
+        for value in ["5.clamp(3, 1)", "1.0.clamp(2.0, 1.0)", "1.0.clamp(0.0, f64.nan)"] {
+            let out = build_and_run(&format!("fn main() {{ print({value}) }}"), None);
+            assert!(!out.status.success(), "{value}");
+            let panic = "`low` is above `high` in `.clamp(low, high)`";
+            assert!(String::from_utf8_lossy(&out.stderr).contains(panic), "{value}: {out:?}");
+        }
     }
 
     #[test]

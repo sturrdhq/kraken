@@ -129,6 +129,7 @@ pub enum FloatMathUnary {
     Floor,
     Ceil,
     Round,
+    Trunc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +640,13 @@ pub enum IrInst {
         op: FloatMathBinary,
         ty: FloatType,
     },
+    /// `val`, or the end of `low..high` that is closest to it. Panics if `low` is above `high`.
+    Clamp {
+        dst: LocalId,
+        val: LocalId,
+        low: LocalId,
+        high: LocalId,
+    },
     IntAbs {
         dst: LocalId,
         val: LocalId,
@@ -941,6 +949,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*dst, "dst", &mut errors);
                         check_local(*left, "left", &mut errors);
                         check_local(*right, "right", &mut errors);
+                    }
+                    IrInst::Clamp { dst, val, low, high } => {
+                        check_local(*dst, "dst", &mut errors);
+                        for (id, name) in [(val, "val"), (low, "low"), (high, "high")] {
+                            check_local(*id, name, &mut errors);
+                        }
                     }
                     IrInst::AssertFail { msg } => {
                         if let Some(m) = msg {
@@ -1522,6 +1536,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             ..
         } => format!("%{dst} = {op:?}(%{left}, %{right})"),
         IrInst::IntAbs { dst, val, .. } => format!("%{dst} = iabs(%{val})"),
+        IrInst::Clamp { dst, val, low, high } => format!("%{dst} = clamp(%{val}, %{low}, %{high})"),
         IrInst::IntMath {
             dst,
             left,
@@ -6185,12 +6200,13 @@ impl<'a> FnLowerer<'a> {
                         });
                         Some(dst)
                     }
-                    "abs" | "sqrt" | "floor" | "ceil" | "round" => {
+                    "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" => {
                         let op = match method.name.as_str() {
                             "abs" => FloatMathUnary::Abs,
                             "sqrt" => FloatMathUnary::Sqrt,
                             "floor" => FloatMathUnary::Floor,
                             "ceil" => FloatMathUnary::Ceil,
+                            "trunc" => FloatMathUnary::Trunc,
                             _ => FloatMathUnary::Round,
                         };
                         let dst = self.new_local("_fmath", Type::Float(ft));
@@ -6202,6 +6218,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         Some(dst)
                     }
+                    "clamp" => self.lower_clamp(recv, &Type::Float(ft), args),
                     "min" | "max" => {
                         let op = if method.name == "min" {
                             FloatMathBinary::Min
@@ -6241,6 +6258,9 @@ impl<'a> FnLowerer<'a> {
                         ty: it,
                     });
                     return Some(dst);
+                }
+                if method.name == "clamp" {
+                    return self.lower_clamp(recv, &Type::Int(it), args);
                 }
                 let op = match method.name.as_str() {
                     "min" => IntMathOp::Min,
@@ -7123,6 +7143,15 @@ impl<'a> FnLowerer<'a> {
             let Type::Ref { inner, .. } = ty else { unreachable!("only a pointer points at something") };
             found = BeforeElse::Place(IrPlace::Deref(pointer), *inner);
         }
+    }
+
+    /// `val.clamp(low, high)`, for numbers of the type `ty`.
+    fn lower_clamp(&mut self, val: LocalId, ty: &Type, args: &[CallArg]) -> Option<LocalId> {
+        let low = self.lower_expr(&args[0].value, Some(ty))?;
+        let high = self.lower_expr(&args[1].value, Some(ty))?;
+        let dst = self.new_local("_clamp", ty.clone());
+        self.emit(IrInst::Clamp { dst, val, low, high });
+        Some(dst)
     }
 
     fn lower_else_value(

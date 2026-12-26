@@ -173,26 +173,26 @@ pub struct RequestReader {
     fn next_line(&mut self, most: usize, too_long: Status) -> Place? fails RequestError {
         let input = &self.input
         let start = self.at
-        let mut i = start + self.checked
-        while i < input.len() {
-            let byte = input[i]
-            if byte == 0x0D {
-                if i + 1 == input.len() { break }
-                if input[i + 1] != 0x0A { fail wrong_line_end() }
-                self.at = i + 2
-                self.checked = 0
-                return Place(start: start, end: i)
-            }
-            if byte == 0x0A { fail wrong_line_end() }
-            i += 1
-            if i - start > most { fail refused(too_long, "a line is too long") }
+        let is_too_long = input.len() - start > most
+        // The end of a line can come right after `most` bytes.
+        let last = is_too_long ? start + most + 1 : input.len()
+        let new = input[start + self.checked..last]
+        let size = new.index_of(0x0D) else new.len()
+        if new[0..size].contains(0x0A) { fail wrong_line_end() }
+        let end = start + self.checked + size
+        if size < new.len() && end + 1 < input.len() {
+            if input[end + 1] != 0x0A { fail wrong_line_end() }
+            self.at = end + 2
+            self.checked = 0
+            return Place(start: start, end: end)
         }
-        self.checked = i - start
+        if size == new.len() && is_too_long { fail refused(too_long, "a line is too long") }
+        self.checked = end - start
         return none
     }
 
     fn text_of(&self, place: &Place) -> str fails RequestError {
-        return text_between(&self.input, place.start, place.end) else {
+        return str.from_utf8(self.input[place.start..place.end]) else {
             fail bad_request("a line isn't valid UTF-8")
         }
     }
@@ -276,8 +276,7 @@ pub struct RequestReader {
             request.body.append(replace(&mut self.input, []))
             return
         }
-        let input = &self.input
-        for i in self.at..self.at + size { request.body.push(input[i]) }
+        request.body.extend(self.input[self.at..self.at + size])
         self.at += size
     }
 
@@ -356,15 +355,14 @@ fn wrong_line_end() -> RequestError { return bad_request("a line has to end with
 fn read_header(headers: &mut Headers, input: &[u8], place: &Place) fails RequestError {
     let first = input[place.start]
     if first == 0x20 || first == 0x09 { fail bad_request("a header can't go on in the next line") }
-    let mut colon = place.start
-    while colon < place.end && input[colon] != 0x3A { colon += 1 }
-    if colon == place.end { fail bad_request("a header has no `:`") }
-    let name = text_between(input, place.start, colon) else { fail wrong_text() }
+    let line = input[place.start..place.end]
+    let colon = line.index_of(0x3A) else { fail bad_request("a header has no `:`") }
+    let name = str.from_utf8(line[0..colon]) else { fail wrong_text() }
     let mut start = colon + 1
-    let mut end = place.end
-    while start < end && is_space(input[start]) { start += 1 }
-    while start < end && is_space(input[end - 1]) { end -= 1 }
-    let value = text_between(input, start, end) else { fail wrong_text() }
+    let mut end = line.len()
+    while start < end && is_space(line[start]) { start += 1 }
+    while start < end && is_space(line[end - 1]) { end -= 1 }
+    let value = str.from_utf8(line[start..end]) else { fail wrong_text() }
     if !is_token(&name) || has_control(&value) { fail wrong_header() }
     headers.items.push(Header(name: name.to_lower(), value: value))
 }

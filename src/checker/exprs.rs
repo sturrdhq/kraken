@@ -177,7 +177,7 @@ impl<'a> FnChecker<'a> {
                 let after_else = self.snapshot_vars();
 
                 self.merge_two_branches(base_len, after_then, t.diverges, after_else, e.diverges);
-                self.merge_branch_expr_infos(t, e, expr.span).leave_branch(base_len)
+                self.merge_branch_expr_infos(t, e, expected, expr.span).leave_branch(base_len)
             }
 
             ExprKind::If {
@@ -1143,7 +1143,7 @@ impl<'a> FnChecker<'a> {
         if !expect_value {
             return ExprInfo::void();
         }
-        self.merge_branch_expr_infos(then_info, else_info, span)
+        self.merge_branch_expr_infos(then_info, else_info, expected, span)
             .leave_branch(base_len)
     }
 
@@ -1517,7 +1517,7 @@ impl<'a> FnChecker<'a> {
             if expect_value && !arm_div {
                 merged_info = Some(match merged_info {
                     None => arm_info,
-                    Some(prev) => self.merge_branch_expr_infos(prev, arm_info, arm.span),
+                    Some(prev) => self.merge_branch_expr_infos(prev, arm_info, expected, arm.span),
                 });
             }
         }
@@ -2212,7 +2212,7 @@ impl<'a> FnChecker<'a> {
             fb
         });
 
-        self.merge_branch_expr_infos(unwrapped, fb, span)
+        self.merge_branch_expr_infos(unwrapped, fb, expected, span)
     }
 
     /// Checks something that doesn't always run: the right side of `&&` and `||`, and the value after
