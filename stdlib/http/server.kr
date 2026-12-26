@@ -386,9 +386,11 @@ struct Reading[A] {
     ends_at: int
     // How much had gone out when that was noticed the last time.
     from: usize
-    // In the first moment, the system takes more by itself, although nobody reads. So what goes out before this proves
-    // nothing. A busy Mac sometimes takes up to 1 MB once more after 5 seconds, and then the time starts again.
+    // In the first moment, the system takes more by itself, although nobody reads. So what goes out until the first
+    // look after this proves nothing. A busy Mac sometimes takes up to 1 MB once more after 5 seconds, and then the
+    // time starts again.
     moves_until: int
+    is_moving: bool
 }
 
 /// What a connection waits for when its task ends.
@@ -533,6 +535,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
                 ends_at: now + limit_ms * 1000000,
                 from: from,
                 moves_until: now + moving_ms * 1000000,
+                is_moving: true,
             )
             stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
         }
@@ -562,13 +565,16 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
     if !is_done {
         let now = clock.monotonic_ns()
         let sent = reading.unsent.sent
-        if sent - reading.from >= PART_BYTES {
+        if reading.is_moving {
             reading.from = sent
-            if now >= reading.moves_until { reading.ends_at = now + limit_ms * 1000000 }
+            reading.is_moving = now < reading.moves_until
+        } else if sent - reading.from >= PART_BYTES {
+            reading.from = sent
+            reading.ends_at = now + limit_ms * 1000000
         }
         if now >= reading.ends_at { return }
         // Linux only reports when there is much room. So this also looks at the end of both times.
-        let until = now < reading.moves_until ? reading.moves_until : reading.ends_at
+        let until = reading.is_moving ? reading.moves_until : reading.ends_at
         stream.park_writing_with(ms_until(until, now), reading, go_on_with_answer[A]) else _ {
             return
         }
