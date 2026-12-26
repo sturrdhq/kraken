@@ -1894,6 +1894,9 @@ mod tests {
 
     /// The header for the parts of a large program is written by hand. It needs each function of the runtime that
     /// the generated code can call, and its copies have to do the same as the ones in small programs.
+    ///
+    /// This doesn't see a function that is made by another macro than `KR_MIN_MAX`, a new `#define` that the generated
+    /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {
         let runtime = c_functions(&[KRAKEN_RUNTIME_H, PRINT_QUOTED_HELPERS, KRAKEN_TEXT_H].concat());
@@ -1901,6 +1904,12 @@ mod tests {
         assert!(runtime.len() > 160 && copies.len() > 60, "{} {}", runtime.len(), copies.len());
         let different: Vec<_> = copies.keys().filter(|name| runtime.get(*name) != copies.get(*name)).collect();
         assert!(different.is_empty(), "not the same as in the runtime: {different:?}");
+        let min_and_max = |c: &'static str| {
+            let start = c.find("#if defined(__aarch64__)\n#define KR_KNOWS_ZEROS").expect("the start of the macro");
+            let end = c[start..].find("\nKR_MIN_MAX(").expect("its first use");
+            &c[start..start + end]
+        };
+        assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
 
         // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
         let mut writers = vec![
