@@ -28,7 +28,9 @@ use crate::runtime::{
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
-use crate::types::{is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
+use crate::types::{
+    is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
+};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -216,6 +218,23 @@ pub(crate) fn cached_sqlite_object(
     Ok(obj_path)
 }
 
+/// The first flags for the C code of every program, also for its parts and the runtime.
+pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
+    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
+    flags.extend_from_slice(if werror {
+        &["-Werror"]
+    } else {
+        // With a pointer of the wrong type, the program reads the wrong memory. That is a mistake of this compiler,
+        // so it stops the build. For clang, a missing `const` belongs to the same group, but it does no harm.
+        &[
+            "-Werror=incompatible-pointer-types",
+            "-Wno-error=incompatible-pointer-types-discards-qualifiers",
+            "-Werror=int-conversion",
+        ]
+    });
+    flags
+}
+
 /// Compiles generated C11 source into a native executable using `clang`.
 pub fn compile_c(
     c_source: &str,
@@ -254,13 +273,7 @@ pub fn compile_c(
         .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
 
     let mut cmd = Command::new("clang");
-    cmd.arg("-std=c11")
-        .arg("-fwrapv")
-        .arg("-Wall")
-        .arg("-Wextra");
-    if werror {
-        cmd.arg("-Werror");
-    }
+    cmd.args(c_flags(werror));
     if release {
         // `-fno-math-errno`: Kraken never inspects C `errno` after libm calls, so Clang can emit
         // single hardware instructions (`fsqrt`, `frint*`).
@@ -1015,7 +1028,7 @@ impl<'a> CGenerator<'a> {
             }
             Type::Optional(inner) => {
                 self.register_type(inner);
-                if !is_opt_npo(ty) && self.opt_set.insert((**inner).clone()) {
+                if !is_nullable_pointer(ty) && self.opt_set.insert((**inner).clone()) {
                     self.optionals.push((**inner).clone());
                 }
             }
@@ -1060,7 +1073,7 @@ impl<'a> CGenerator<'a> {
             Type::Array(i, len) => format!("A{len}_{}", self.mangle(i)),
             Type::Map(k, v) => format!("M_{}__{}", self.mangle(k), self.mangle(v)),
             Type::Optional(i) => {
-                if is_opt_npo(ty) {
+                if is_nullable_pointer(ty) {
                     format!("ON_{}", self.mangle(i))
                 } else {
                     format!("O_{}", self.mangle(i))
@@ -1112,7 +1125,7 @@ impl<'a> CGenerator<'a> {
             // The code of the program never looks behind it, and it doesn't know the header.
             Type::CPtr { .. } => "void*".into(),
             Type::Optional(inner) => {
-                if is_opt_npo(ty) {
+                if is_nullable_pointer(ty) {
                     self.c_type(inner)
                 } else if **inner == Type::StrView {
                     "KrOpt_strview".into()
@@ -1497,7 +1510,7 @@ impl<'a> CGenerator<'a> {
             Type::Enum(n) => out.push(ValueDefKey::Enum(n.clone())),
             Type::Array(inner, len) => out.push(ValueDefKey::Array((**inner).clone(), *len)),
             Type::Optional(inner)
-                if !is_opt_npo(ty)
+                if !is_nullable_pointer(ty)
                     && !self.registry.is_boxed_optional(inner)
                     && **inner != Type::StrView =>
             {
@@ -2288,11 +2301,11 @@ impl<'a> CGenerator<'a> {
         let list_ct = format!("KrList_{m}");
         let opt_elem_ty = Type::Optional(Box::new(elem.clone()));
         let opt_elem_ct = self.c_type(&opt_elem_ty);
-        let opt_elem_npo = is_opt_npo(&opt_elem_ty);
+        let opt_elem_npo = is_nullable_pointer(&opt_elem_ty);
         let opt_elem_boxed = self.is_opt_boxed(&opt_elem_ty);
         let get_ref_ty = Type::make_ref(false, elem.clone());
         let opt_get_ct = self.c_type(&Type::Optional(Box::new(get_ref_ty.clone())));
-        let opt_get_npo = is_opt_npo(&Type::Optional(Box::new(get_ref_ty)));
+        let opt_get_npo = is_nullable_pointer(&Type::Optional(Box::new(get_ref_ty)));
 
         // new
         writeln!(
@@ -2731,7 +2744,7 @@ impl<'a> CGenerator<'a> {
         // get
         let get_ref_ty = Type::make_ref(false, v.clone());
         let opt_get_ct = self.c_type(&Type::Optional(Box::new(get_ref_ty.clone())));
-        let opt_get_npo = is_opt_npo(&Type::Optional(Box::new(get_ref_ty)));
+        let opt_get_npo = is_nullable_pointer(&Type::Optional(Box::new(get_ref_ty)));
         if *v == Type::Str {
             writeln!(
                 self.out,
@@ -2789,7 +2802,7 @@ impl<'a> CGenerator<'a> {
         // remove
         let opt_val_ty = Type::Optional(Box::new(v.clone()));
         let opt_val_ct = self.c_type(&opt_val_ty);
-        let opt_val_npo = is_opt_npo(&opt_val_ty);
+        let opt_val_npo = is_nullable_pointer(&opt_val_ty);
         let opt_val_boxed = self.is_opt_boxed(&opt_val_ty);
         if opt_val_npo {
             writeln!(
@@ -5080,7 +5093,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    return out;").unwrap();
             }
             Type::Optional(inner) => {
-                if is_opt_npo(ty) {
+                if is_nullable_pointer(ty) {
                     writeln!(self.out, "    return v;").unwrap();
                 } else if self.is_opt_boxed(ty) {
                     let ict = self.c_type(inner);
@@ -5265,7 +5278,7 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Optional(inner) => {
-                if is_opt_npo(ty) {
+                if is_nullable_pointer(ty) {
                     writeln!(self.out, "    return a == b;").unwrap();
                 } else if self.is_opt_boxed(ty) {
                     let eq = self.emit_eq_expr(inner, &format!("(*{a})"), &format!("(*{b})"));
@@ -6735,7 +6748,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::MakeSome { dst, val, opt_ty } => {
                 let ve = self.val_expr(*val);
-                if is_opt_npo(opt_ty) {
+                if is_nullable_pointer(opt_ty) {
                     writeln!(self.out, "    v{dst} = {ve};").unwrap();
                 } else if self.is_opt_boxed(opt_ty) {
                     let Type::Optional(inner) = opt_ty else {
@@ -6753,21 +6766,21 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::MakeNone { dst, opt_ty } => {
-                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = NULL;").unwrap();
                 } else {
                     writeln!(self.out, "    v{dst}.is_some = false;").unwrap();
                 }
             }
             IrInst::IsSome { dst, opt, opt_ty } => {
-                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = (v{opt} != NULL);").unwrap();
                 } else {
                     writeln!(self.out, "    v{dst} = v{opt}.is_some;").unwrap();
                 }
             }
             IrInst::UnwrapSome { dst, opt, opt_ty } => {
-                if is_opt_npo(opt_ty) {
+                if is_nullable_pointer(opt_ty) {
                     writeln!(self.out, "    v{dst} = v{opt};").unwrap();
                 } else if self.is_opt_boxed(opt_ty) {
                     let Type::Optional(inner) = opt_ty else {
@@ -6790,7 +6803,7 @@ impl<'a> CGenerator<'a> {
                 mutable,
             } => {
                 let p = self.emit_place(place, *mutable);
-                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = {p};").unwrap();
                 } else {
                     let value = format!("({p}).val");
@@ -6803,7 +6816,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::TakeOptional { dst, place, opt_ty } => {
                 let p = self.emit_place(place, true);
-                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                if is_nullable_pointer(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = {p}; {p} = NULL;").unwrap();
                 } else {
                     writeln!(self.out, "    v{dst} = {p}; ({p}).is_some = false;").unwrap();
@@ -7917,7 +7930,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "        }}\n    }}\n    fputc('}}', stdout);").unwrap();
             }
             Type::Optional(inner) => {
-                if is_opt_npo(ty) {
+                if is_nullable_pointer(ty) {
                     writeln!(
                         self.out,
                         "    if (*v == NULL) {{ fputs(\"none\", stdout); return; }}"
@@ -8364,12 +8377,33 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         }
 
         // The function gets its value, and leaves its result, in a struct.
+        if template == "std/sync::catch_panic_only" {
+            let cname = c_fn_name(&f.name);
+            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
+            writeln!(
+                self.out,
+                "typedef struct {{ {fn_ct} fn; {value_ct} value; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->fn(_c->value);
+}}
+{} {{
+    _KrCatch_{cname} _c = {{ v{}, v{} }};
+    return !kr_crash_catch(_kr_catch_{cname}, &_c);
+}}\n",
+                self.fn_sig_string(f),
+                p(0),
+                p(1),
+            )
+            .unwrap();
+            return true;
+        }
         if template == "std/sync::catch_panic" {
             let Type::Optional(result) = &ret_ty else { unreachable!() };
             let cname = c_fn_name(&f.name);
             let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
             let result_ct = self.c_type(result);
-            let (none, some) = if is_opt_npo(&ret_ty) {
+            let (none, some) = if is_nullable_pointer(&ret_ty) {
                 ("return NULL;", "return _c.result;".to_string())
             } else if self.is_opt_boxed(&ret_ty) {
                 let some = format!(
@@ -8586,7 +8620,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 "\
     {ret_ct} _res;
     KrStr _out = {{ NULL, 0, 0 }};
-    int _err = kr_fs_read_text(v{}, (size_t)64u << 20, &_out);
+    int _err = kr_fs_read_text(v{}, SIZE_MAX, &_out);
     if (_err != 0) {{
         kr_str_drop(&_out);
         _res.is_ok = false;
@@ -8602,7 +8636,7 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 "\
     {ret_ct} _res;
     KrStr _out = {{ NULL, 0, 0 }};
-    int _err = kr_fs_read(v{}, (size_t)64u << 20, &_out);
+    int _err = kr_fs_read(v{}, SIZE_MAX, &_out);
     if (_err != 0) {{
         kr_str_drop(&_out);
         _res.is_ok = false;
@@ -8614,6 +8648,12 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/fs::open" => fallible_fd(&ret_ct, &format!("kr_fs_open_read(v{}, &_fd)", p(0))),
+            "std/fs::File.read" => {
+                let call = format!("kr_fs_read_next((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
+                read_piece(&ret_ct, p(0), p(1), &call)
+            }
+            "std/fs::File.close" => format!("    int _fd = (int)v{}.f_fd;\n    kr_sys_close(&_fd);", p(0)),
             "std/fs::write_file" => format!(
                 "\
     {ret_ct} _res;
@@ -8996,33 +9036,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 p(0),
                 p(1)
             ),
-            "std/net::TcpStream.read" | "std/net::UnixStream.read" => format!(
-                "\
-    {ret_ct} _res;
-    if (v{0}->f_fd < 0) {{
-        _res.is_ok = false;
-        _res.u.err = kr_err_text(EBADF);
-        return _res;
-    }}
-    KrStr _tmp = {{ v{1}->data, v{1}->len, v{1}->cap }};
-    size_t _got = 0;
-    int _err = kr_net_read((int)v{0}->f_fd, &_tmp, v{2}, v{3}, &_got);
-    v{1}->data = _tmp.ptr;
-    v{1}->len = _tmp.len;
-    v{1}->cap = _tmp.cap;
-    if (_err != 0) {{
-        _res.is_ok = false;
-        _res.u.err = kr_err_text(_err);
-        return _res;
-    }}
-    _res.is_ok = true;
-    _res.u.ok = _got;
-    return _res;",
-                p(0),
-                p(1),
-                p(2),
-                p(3)
-            ),
+            "std/net::TcpStream.read" | "std/net::UnixStream.read" => {
+                let call = format!("kr_net_read((int)v{}->f_fd, &_tmp, v{}, v{}, &_got)", p(0), p(2), p(3));
+                read_piece(&ret_ct, p(0), p(1), &call)
+            }
             "std/net::TcpStream.write_all" | "std/net::UnixStream.write_all" => format!(
                 "\
     {ret_ct} _res;
@@ -10249,7 +10266,7 @@ fn fallible_bytes(ret_ct: &str, call: &str) -> String {
     fallible_out(ret_ct, call, "(KrList_u8){ _out.ptr, _out.len, _out.cap }")
 }
 
-/// The same for one that returns a struct with only a socket, which `call` writes to `_fd`.
+/// The same for one that returns a struct with only the number of an open file, which `call` writes to `_fd`.
 fn fallible_fd(ret_ct: &str, call: &str) -> String {
     format!(
         "\
@@ -10259,6 +10276,34 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     _res.is_ok = _err == 0;
     if (_err == 0) _res.u.ok.f_fd = _fd;
     else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// Reads from the open file or connection `v{from}` to the end of the list `v{to}`: `call` adds the bytes to `_tmp` and
+/// writes their number to `_got`.
+fn read_piece(ret_ct: &str, from: usize, to: usize, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    if (v{from}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    KrStr _tmp = {{ v{to}->data, v{to}->len, v{to}->cap }};
+    size_t _got = 0;
+    int _err = {call};
+    v{to}->data = _tmp.ptr;
+    v{to}->len = _tmp.len;
+    v{to}->cap = _tmp.cap;
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _got;
     return _res;"
     )
 }
@@ -10601,11 +10646,6 @@ fn item_of(ty: &Type) -> &Type {
     }
 }
 
-/// True for an optional pointer, which is `NULL` for `none`.
-fn is_opt_npo(ty: &Type) -> bool {
-    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. } | Type::CPtr { .. }) && !is_view(inner))
-}
-
 fn is_scalar_copy(ty: &Type) -> bool {
     matches!(
         ty,
@@ -10630,7 +10670,7 @@ fn needs_eq_helper(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
-    ) || matches!(ty, Type::Optional(_) if !is_opt_npo(ty))
+    ) || matches!(ty, Type::Optional(_) if !is_nullable_pointer(ty))
 }
 
 fn needs_print_helper(ty: &Type) -> bool {

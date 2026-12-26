@@ -198,7 +198,22 @@ impl<'a> FnChecker<'a> {
 
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
-            let name = Ident::new(fname.clone(), callee.span);
+            let mut fname = fname.as_str();
+            if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
+                match self.results_of(&function.value) {
+                    (_, true) => {
+                        let found = Diagnostic::error("`catch_panic` can't take a function that can fail", function.span)
+                            .with_code("fails-in-catch")
+                            .with_help("call it in another function that handles the failure, and catch the panics of that one");
+                        self.report(found);
+                        self.check_args(args);
+                        return ExprInfo::error();
+                    }
+                    (false, false) => fname = generics::CATCH_PANIC_ONLY,
+                    (true, false) => {}
+                }
+            }
+            let name = Ident::new(fname, callee.span);
             let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name);
             let Some(sig) = sig else {
                 return ExprInfo::error();
@@ -220,6 +235,20 @@ impl<'a> FnChecker<'a> {
         self.report(found);
         self.check_args(args);
         ExprInfo::error()
+    }
+
+    /// Whether a function that is given as a value has a result, and whether it can fail.
+    fn results_of(&mut self, function: &'a Expr) -> (bool, bool) {
+        if let ExprKind::Ident(name) = &function.kind
+            && self.lookup_var(name).is_none()
+            && let Some(t) = self.templates.functions.get(name)
+        {
+            return (t.decl.return_type.is_some(), t.decl.error_type.is_some());
+        }
+        match self.type_of(function).0 {
+            Type::Fn(f) => (f.return_type != Type::Void, f.error_type.is_some()),
+            _ => (true, false),
+        }
     }
 
     /// Checks built-in `assert(cond: bool)` and `assert(cond: bool, msg: &str)`.

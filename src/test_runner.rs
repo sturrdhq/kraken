@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::diagnostics::{ColorMode, Failure, why};
-use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option};
+use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option, unused};
 
 struct Options {
     paths: Vec<String>,
@@ -107,6 +107,7 @@ pub fn run(args: &[String]) {
             compile_errors += 1;
             continue;
         }
+        unused::remove_unused_std(&mut module);
 
         let check_overflow = !opts.release;
         let c_parts = match c_code::build(&project, &registry, &module, opts.release) {

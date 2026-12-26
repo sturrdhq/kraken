@@ -188,14 +188,52 @@ pub struct FileInfo {
     pub is_symlink: bool
 }
 
-/// Reads an entire UTF-8 text file (up to 64 MiB).
+/// Reads an entire UTF-8 text file.
+/// A file of more than 64 MiB can be at most half as large as the memory of the computer (or container).
+/// To read a larger one, use `open`. A pipe or device can have up to 64 MiB.
 pub fn read_file(path: &str) -> str fails str {
     return str("")
 }
 
-/// Reads an entire file as raw bytes (up to 64 MiB).
+/// Reads an entire file as raw bytes, with the same limits as `read_file`.
 pub fn read_bytes(path: &str) -> [u8] fails str {
     return []
+}
+
+/// A file that is open for reading. Closed automatically when it goes out of scope.
+pub struct File {
+    fd: int
+
+    /// Adds the next bytes of the file to the end of `buf`, at most `max`. Returns how many there were.
+    /// That can be fewer than `max` before the end of the file as well. Only at the end, it returns `0`.
+    pub fn read(&mut self, buf: &mut [u8], max: usize) -> usize fails str {
+        return 0
+    }
+
+    /// Closes the file (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// Opens the file at `path` to read it in pieces. This works for files of any size:
+///
+/// ```kraken
+/// import "std/fs"
+///
+/// fn count_lines(path: &str) -> int fails str {
+///     let mut file = try fs.open(path)
+///     let mut part: [u8] = []
+///     let mut lines = 0
+///     while (try file.read(&mut part, 65536)) > 0 {
+///         for byte in part {
+///             if byte == 10 { lines += 1 }
+///         }
+///         part.clear()
+///     }
+///     return lines
+/// }
+/// ```
+pub fn open(path: &str) -> File fails str {
+    return File(fd: -1)
 }
 
 /// Creates or replaces the file at `path` with `text`.
@@ -729,12 +767,18 @@ pub fn spawn_os2[A, B](f: fn(A, B), a: A, b: B) {}
 pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 
 /// Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large.
+/// If `f` has no result, this returns a `bool` instead: `true` if there was no panic.
 ///
 /// The message of the panic is still written. Everything that `f` owned is closed, and then the program goes on
 /// after this call. In the end, its exit code is 1. A panic while a `Mutex` is locked still ends the program,
 /// because the value in it can be half changed.
 pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
     return none
+}
+
+/// `catch_panic` for a function without a result.
+fn catch_panic_only[T](f: fn(T), value: T) -> bool {
+    return false
 }
 
 /// Cooperatively yields the current task so other ready tasks can run.

@@ -142,7 +142,7 @@ pub struct Website[S] {
     fn save(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
         let json = read_json(request) else answer { return answer }
         let program = read_program(&json) else answer { return answer }
-        let default = Json.Num(10800.0)
+        let default = Json.Int(10800)
         let ttl = (json.get("ttl") else &default).as_int() else 0
         if ttl < 1 || ttl > 86400 {
             return api_error(
@@ -157,7 +157,7 @@ pub struct Website[S] {
             Status.Created,
             [
                 Member.new("id", Json.Str(id)),
-                Member.new("expires", Json.Num(snippet.expires as float)),
+                Member.new("expires", Json.Int(snippet.expires)),
             ],
         )
     }
@@ -174,7 +174,7 @@ pub struct Website[S] {
             [
                 Member.new("file", Json.Str(snippet.program.file.copy())),
                 Member.new("code", Json.Str(snippet.program.code.copy())),
-                Member.new("expires", Json.Num(snippet.expires as float)),
+                Member.new("expires", Json.Int(snippet.expires)),
             ],
         )
     }

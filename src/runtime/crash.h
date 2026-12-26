@@ -63,7 +63,8 @@ KR_CRASH_LINK KR_NOINLINE KR_COLD _Noreturn void kr_crash(void) {
 }
 
 /* Runs the function, and returns whether it has crashed. If so, everything that it owned is
- * closed. Only the calls of `kr_crash_off` in the function itself count for it. */
+ * closed. Only the calls of `kr_crash_off` in the function itself count for it. So it has to
+ * release every lock that it takes. */
 KR_UNUSED KR_NOINLINE static bool kr_crash_catch(void (*run)(void* arg), void* arg) {
     KrCrashes* here = kr_crashes_here();
     const KrCrashes before = *here;
@@ -76,6 +77,9 @@ KR_UNUSED KR_NOINLINE static bool kr_crash_catch(void (*run)(void* arg), void* a
     bool crashed = _setjmp(c.back) != 0;
     if (!crashed) {
         *here = (KrCrashes){&c, 0};
+        /* If clang knew the function, it could make it a part of this one. Then the walk would end
+         * before the cleaning code of the function. */
+        __asm__("" : "+r"(run));
         run(arg);
     }
     *kr_crashes_here() = before; /* a task can be on another thread now, but its data is the same */
