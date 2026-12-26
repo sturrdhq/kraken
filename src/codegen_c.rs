@@ -60,8 +60,13 @@ pub fn emit_c_tests(
     cg.out
 }
 
-/// At the start of a program where a crash closes what its task owned.
-pub(crate) const CLEANS_UP: &str = "#define KR_CLEANS_UP 1\n";
+/// At the start of a program where a crash closes what its task owned. Without `-fexceptions`, a crash would close
+/// nothing and say nothing about it, so such a build of the C code from `kraken emit-c` has to fail.
+pub(crate) const CLEANS_UP: &str = "#define KR_CLEANS_UP 1
+#if !defined(__EXCEPTIONS)
+#error \"this program needs the flag -fexceptions, so that a panic in a task closes what the task owned\"
+#endif
+";
 
 /// Sharded C11 translation units produced for parallel compilation.
 pub(crate) struct ShardedC {
