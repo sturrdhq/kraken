@@ -954,3 +954,101 @@ fn main() {
 //> true false
 //> true
 //> true false
+
+=== choice_of_parts
+enum E {
+    A
+    B
+    C
+}
+
+struct P { part: &[int] }
+
+fn sum(xs: &[int]) -> int {
+    let mut total = 0
+    for x in xs { total += x }
+    return total
+}
+
+fn yes() -> bool { return true }
+
+fn no() -> bool { return false }
+
+fn pick(v: &[int], e: &E) {
+    let three: [int; 3] = [1, 2, 3]
+    let two: [int; 2] = [4, 5]
+    let mut list = [6]
+    let a: &[int] = yes() ? &three : v
+    let b: &[int] = no() ? &three : v
+    let c: &[int] = no() ? &three : &two
+    let d: &[int] = if yes() { &three } else { &list }
+    let e: &[int] = when e {
+        E.A { v }
+        E.B { &two }
+        E.C { list[..] }
+    }
+    let f = yes() ? v : &three
+    print(a, b, c, d, e, f)
+    print(sum(yes() ? &two : v), P(part: no() ? v : &two).part)
+    let all: [&[int]] = [yes() ? &two : v, no() ? &two : v]
+    print(all)
+    let g: &[int] = yes() ? &mut list : v
+    print(g)
+    list.push(7)
+    print(list)
+}
+
+fn main() { pick(&[10, 20], &E.B) }
+//> [1, 2, 3] [10, 20] [4, 5] [1, 2, 3] [4, 5] [10, 20]
+//> 9 [4, 5]
+//> [[4, 5], [10, 20]]
+//> [6]
+//> [6, 7]
+
+=== choice_with_none
+fn yes() -> bool { return true }
+
+fn no() -> bool { return false }
+
+fn first(xs: &[&[int]]) -> &[int]? { return xs.is_empty() ? none : xs[0] }
+
+fn pick(v: &[int]?) {
+    let fixed: [int; 2] = [1, 2]
+    let a: &[int]? = yes() ? &fixed : none
+    let b: &[int]? = no() ? &fixed : v
+    let c = v else &fixed
+    print(a, b, c)
+}
+
+fn main() {
+    let xs = [3]
+    pick(&xs)
+    pick(first(&[]))
+}
+//> [1, 2] [3] [3]
+//> [1, 2] none [1, 2]
+
+=== choice_of_pointers
+fn yes() -> bool { return true }
+
+fn no() -> bool { return false }
+
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn right(a: &str, b: &str) -> &str from b { return b }
+
+fn show(n: &mut int, m: &int, s: &mut str, t: &str) {
+    let x: &int = no() ? n : m
+    let y = yes() ? s : t
+    print(*x, y)
+}
+
+fn main() {
+    let mut n = 1
+    let mut s = str("one")
+    show(&mut n, &2, &mut s, "two")
+    let f: fn(a: &str, b: &str) -> &str from a, b = no() ? left : right
+    print(f("a", "b"))
+}
+//> 2 one
+//> b

@@ -59,6 +59,10 @@ let ratio: f64 = 0.5
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
   - `.inf`, `-.inf`, `.nan` on `f32` and `f64` / `float`
   - Float helpers: `x.is_nan()`, `x.is_inf()`, `x.is_finite()`
+- **Number methods**, which give the type of the number itself:
+  - Every number: `x.min(other)`, `x.max(other)`, `x.clamp(low, high)`. `clamp` panics if `low` is above `high`. A `nan` stays a `nan`.
+  - Floats and signed integers: `x.abs()`
+  - Floats: `x.sqrt()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`
 
 ### Operators
 - Arithmetic: `+`, `-`, `*`, `/`, `%`
@@ -203,6 +207,7 @@ struct Tree {
   - It works for a `[T]`, a `[T; N]` and another `&[T]`. The ends can have any integer type. The result is already a pointer, so there is no `&` before it.
   - A `&[T]` is a pointer to the first item and a length. Making one costs nothing, and a loop over it is as fast as over the list.
   - The list stays borrowed for as long as the part is in use, so it can't grow or change in between.
+  - The branches of `?`, `if` and `when` can point at different things, if one type fits all of them: `let w: &[int] = found ? &fixed : list[1..]`, or a `&mut T` in one branch and a `&T` in the other.
   - A part can only be read. There is no `&mut xs[a..b]` for now.
   - A range outside the list stops the program: `kraken panic: list part out of bounds: 2..9, len 4`. `xs.slice(a, b) -> &[T]?` gives `none` instead.
 - **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t tombstones; }`).
