@@ -40,7 +40,7 @@ use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
-    listed, or_similar, short, takes_no_self, takes_self,
+    is_built_in_member, listed, or_similar, short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.

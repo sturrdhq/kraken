@@ -99,7 +99,8 @@ impl<'a> FnChecker<'a> {
                 };
             }
             // `int.name()`, from an `impl` for a built-in type
-            if let Some(owner) = self.built_in_named(object) {
+            let owner = self.built_in_named(object).filter(|owner| !is_built_in_member(owner, &field.name));
+            if let Some(owner) = owner {
                 match self.by_trait(&owner, field) {
                     Ok(Some(_)) => {
                         self.findings.names.insert(object.span, owner.clone());
@@ -1973,7 +1974,7 @@ impl<'a> FnChecker<'a> {
             let owner = owner.to_string();
             if !self.templates.functions[&template].decl.has_self {
                 let name = &method.name;
-                self.report(takes_no_self(name, &owner, method.span));
+                self.report(self.not_on_a_value(name, &owner, method.span));
                 self.check_args(args);
                 return ExprInfo::error();
             }
@@ -1995,7 +1996,7 @@ impl<'a> FnChecker<'a> {
                 return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
             }
             let owner = sig.name.rsplit_once('.').map_or("", |(owner, _)| owner);
-            self.report(takes_no_self(&method.name, owner, method.span));
+            self.report(self.not_on_a_value(&method.name, owner, method.span));
             return ExprInfo::error();
         }
 

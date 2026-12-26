@@ -560,11 +560,35 @@ impl<'a> FnChecker<'a> {
         if built_in_methods(ty).any(|method| method == name.name) {
             return Ok(None);
         }
-        self.by_trait(owner, name)
+        self.of_impls(owner, name)
     }
 
-    /// The same for `Type.name`, where `owner` is the full name of the type.
+    /// The same for `Type.name`, where `owner` is the full name of the type. `Shape.Circle(3.0)` is the variant, also if
+    /// a trait has a function with that name.
     pub(super) fn by_trait(&self, owner: &str, name: &Ident) -> Result<Option<ByTrait>, Option<Diagnostic>> {
+        if self.is_variant(owner, &name.name) {
+            return Ok(None);
+        }
+        self.of_impls(owner, name)
+    }
+
+    fn is_variant(&self, owner: &str, name: &str) -> bool {
+        let def = self.registry.enums.get(owner);
+        def.is_some_and(|def| def.variants.iter().any(|variant| variant.name == name))
+    }
+
+    /// The error for `value.create()`, where the function doesn't take `self`. If a trait asks for it, `Type.create` can
+    /// be something else.
+    pub(super) fn not_on_a_value(&self, name: &str, owner: &str, at: Span) -> Diagnostic {
+        let mut found = takes_no_self(name, owner, at);
+        let written = crate::names::without_impl(name);
+        if self.is_variant(owner, written) || is_built_in_member(owner, written) {
+            found.help = None;
+        }
+        found
+    }
+
+    fn of_impls(&self, owner: &str, name: &Ident) -> Result<Option<ByTrait>, Option<Diagnostic>> {
         let registry = self.registry;
         let Some(all) = registry.impls.get(registry.declared_name(owner)) else {
             return Ok(None);
@@ -574,15 +598,9 @@ impl<'a> FnChecker<'a> {
         if is_own && !registry.is_private(&self.fn_name, owner, &name.name, true) {
             return Ok(None);
         }
-        // `Shape.Circle(3.0)` is the variant, also if a trait has a function with that name.
-        let def = registry.enums.get(owner);
-        let is_variant = def.is_some_and(|def| def.variants.iter().any(|v| v.name == name.name));
-        let can_be_it =
-            |t: &TraitDef| !is_variant || t.functions.iter().any(|f| f.name.name == name.name && f.has_self);
         let with_it: Vec<(&ImplDef, &TraitDef, &String)> = all
             .iter()
             .filter_map(|i| Some((i, registry.traits.get(&i.of_trait)?, i.functions.get(&name.name)?)))
-            .filter(|(_, t, _)| can_be_it(t))
             .collect();
         let seen: Vec<_> = with_it.iter().filter(|(_, t, _)| t.is_seen_at(name.span)).collect();
         match seen.as_slice() {
