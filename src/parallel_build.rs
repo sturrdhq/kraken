@@ -183,13 +183,14 @@ fn cache_root_dir() -> PathBuf {
     env::temp_dir().join("kraken-cache")
 }
 
+/// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
 fn common_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
     let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
     if werror {
         flags.push("-Werror");
     }
     if release {
-        flags.push("-O3");
+        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
     } else {
         flags.push("-O0");
         flags.push("-g");
@@ -205,7 +206,7 @@ fn runtime_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
         flags.push("-Werror");
     }
     if release {
-        flags.push("-O3");
+        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
