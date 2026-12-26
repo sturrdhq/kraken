@@ -281,6 +281,76 @@ fn bytes_of_texts_are_checked() {
     }
 }
 
+/// Rewrites a program so that it uses the bytes of texts where it had a `&str`, and checks it. `None` if
+/// adding `.bytes()` where a `&[u8]` is missing isn't enough for that.
+fn with_bytes(src: &str) -> Option<(String, Vec<Diagnostic>)> {
+    let mut src = src.replace("&str", "&[u8]");
+    // Every round adds one.
+    for _ in 0..40 {
+        let tokens = lexer::lex(&src).ok()?;
+        let errs = check(&parser::parse(&tokens).ok()?).err().unwrap_or_default();
+        // An error about borrowing never names the type.
+        let Some(wrong) = errs.iter().find(|d| d.message.contains("[u8]")) else {
+            return src.contains(".bytes()").then_some((src, errs));
+        };
+        let found = wrong.message.strip_prefix("type mismatch: expected `&[u8]")?.trim_start_matches('?');
+        if !["`, found `str`", "`, found `&str`", "`, found `&mut str`"].contains(&found) {
+            return None;
+        }
+        let (start, end) = (wrong.span.start, wrong.span.end);
+        let text = &src[start..end];
+        let text = text.strip_prefix("&*").or(text.strip_prefix('&')).unwrap_or(text);
+        src = format!("{}({text}).bytes(){}", &src[..start], &src[end..]);
+    }
+    None
+}
+
+/// The bytes of a text are a pointer into it, just like a `&str`. So a program that is refused with a `&str`
+/// must also be refused with a `&[u8]`, and one that is fine must stay fine.
+#[test]
+fn bytes_follow_the_rules_of_text() {
+    let refused = [
+        include_str!("../../tests/programs/borrows_refused.txt"),
+        include_str!("../../tests/programs/closing_refused.txt"),
+        include_str!("../../tests/programs/fields_refused.txt"),
+        include_str!("../../tests/programs/functions_refused.txt"),
+        include_str!("../../tests/programs/generics_refused.txt"),
+        include_str!("../../tests/programs/lists_refused.txt"),
+        include_str!("../../tests/programs/loops_refused.txt"),
+        include_str!("../../tests/programs/methods_refused.txt"),
+        include_str!("../../tests/programs/order_refused.txt"),
+        include_str!("../../tests/programs/parts_refused.txt"),
+        include_str!("../../tests/programs/slices_refused.txt"),
+        include_str!("../../tests/programs/taken_refused.txt"),
+    ];
+    let fine = [
+        include_str!("../../tests/programs/closing_run.txt"),
+        include_str!("../../tests/programs/fields_run.txt"),
+        include_str!("../../tests/programs/functions_run.txt"),
+        include_str!("../../tests/programs/generics_run.txt"),
+        include_str!("../../tests/programs/lists_run.txt"),
+        include_str!("../../tests/programs/loops_run.txt"),
+        include_str!("../../tests/programs/methods_run.txt"),
+        include_str!("../../tests/programs/order_run.txt"),
+        include_str!("../../tests/programs/parts_run.txt"),
+        include_str!("../../tests/programs/taken_run.txt"),
+    ];
+    let translated = |files: &[&'static str]| -> Vec<_> {
+        let all = files.iter().flat_map(|file| programs(file)).filter(|(_, src, _)| src.contains("&str"));
+        all.filter_map(|(name, src, _)| Some((name, with_bytes(&src)?))).collect()
+    };
+    let refused = translated(&refused);
+    assert!(refused.len() > 300, "{}", refused.len());
+    for (name, (src, errs)) in refused {
+        assert!(!errs.is_empty(), "{name}: this program must be refused:\n{src}");
+    }
+    let fine = translated(&fine);
+    assert!(fine.len() > 80, "{}", fine.len());
+    for (name, (src, errs)) in fine {
+        assert!(errs.is_empty(), "{name}: {errs:?}\n{src}");
+    }
+}
+
 /// Loops over maps, text and types with their own `next`.
 #[test]
 fn loops_are_checked() {

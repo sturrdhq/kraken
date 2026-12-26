@@ -2038,7 +2038,7 @@ impl TypeRegistry {
         let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
         let (mut waiting, mut seen, mut parts) = (vec![param.clone()], Vec::new(), Vec::new());
         while let Some(ty) = waiting.pop() {
-            for (mutable, to) in self.aims(&ty) {
+            for (mutable, to) in self.direct_pointees(&ty) {
                 if only_mut && !mutable || seen.contains(&to) {
                     continue;
                 }
