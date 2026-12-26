@@ -807,6 +807,17 @@ impl Report {
     }
 }
 
+/// Puts the invisible characters in a file right, and returns how many there were. This comes before `run`,
+/// for all files, because a file can't be checked as long as another one that it uses can't be read.
+pub fn put_characters_right(path: &str) -> usize {
+    let Ok(src) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let fixed = lexer::put_right(&src, &lexer::lex_with_recovery(&src).1);
+    // If the file can't be written, `run` says so.
+    fixed.filter(|(text, _)| fs::write(path, text).is_ok()).map_or(0, |(_, count)| count)
+}
+
 /// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
 /// is only about this file, because every other file gets its own.
 pub fn run(path: &str, fix: bool, style: &Style) -> Report {
@@ -823,9 +834,7 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     if fix {
         let src = &project.files[0].source.src;
         let errors = lexer::lex_with_recovery(src).1;
-        let edits: Vec<_> = invisible(src, &errors).flat_map(|(_, fix)| fix.edits).collect();
-        let count = edits.len();
-        let src = apply(src, edits);
+        let (src, count) = lexer::put_right(src, &errors).unwrap_or((src.clone(), 0));
         let fixed = fix_all(&src, |text| {
             let unsaved = Unsaved::from([(PathBuf::from(path), text.to_string())]);
             match modules::load(Path::new(path), &unsaved) {

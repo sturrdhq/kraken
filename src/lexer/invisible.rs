@@ -1,6 +1,11 @@
 //! Characters in code that nobody can see, or that look like a normal space. They come with code that is
 //! copied from a web page or a chat.
 
+use std::collections::HashSet;
+
+use super::lex_with_recovery;
+use crate::lint;
+use crate::parser;
 use crate::span::{Diagnostic, Span};
 
 /// The code of the error about them.
@@ -50,7 +55,11 @@ fn known(c: char) -> Option<(&'static str, Instead)> {
         '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
             ("a text direction mark", Nothing)
         }
-        '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' => ("a variation selector", Nothing),
+        '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{180B}'..='\u{180D}' | '\u{180F}' => {
+            ("a variation selector", Nothing)
+        }
+        '\u{34F}' => ("a combining grapheme joiner", Nothing),
+        '\u{1D173}'..='\u{1D17A}' => ("a musical format character", Nothing),
         '\u{180E}' | '\u{2061}'..='\u{2065}' | '\u{206A}'..='\u{206F}' | '\u{FFF9}'..='\u{FFFB}' => {
             ("a format character", Nothing)
         }
@@ -108,27 +117,69 @@ pub fn made_visible(src: &str, error: &Diagnostic) -> Option<(String, Vec<(Span,
     Some((format!("{verb} the {}{many}", without_article(name)), edits))
 }
 
-/// Keeps only the first of these errors, and says how many more there are. A program that is copied from a
-/// web page can have hundreds, and all of them have the same answer.
-pub fn first_invisible(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let is_invisible = |error: &Diagnostic| error.code == Some(INVISIBLE);
-    let more = found.iter().filter(|e| is_invisible(e)).count().saturating_sub(1);
+/// The file `src` with all its invisible characters put right, and how many there were. `errors` are the
+/// mistakes that the lexer found in it.
+///
+/// None if there is nothing to do, or if the syntax is still wrong after it. If a quote is missing, a part of
+/// a text looks like code, and nothing may change in a text. `"he said "hi" to me"` looks fine to the lexer,
+/// but not to the parser.
+pub fn put_right(src: &str, errors: &[Diagnostic]) -> Option<(String, usize)> {
+    if errors.is_empty() || !errors.iter().all(is_invisible) {
+        return None;
+    }
+    let fixes = errors.iter().filter_map(|error| made_visible(src, error));
+    let edits: Vec<_> = fixes.flat_map(|(_, edits)| edits).collect();
+    let count = edits.len();
+    let new = lint::apply(src, edits);
+    let (tokens, errors) = lex_with_recovery(&new);
+    let is_right = errors.is_empty() && parser::parse(&tokens).is_ok();
+    is_right.then_some((new, count))
+}
+
+fn is_invisible(error: &Diagnostic) -> bool {
+    error.code == Some(INVISIBLE)
+}
+
+/// Leaves out what the parser found right behind an invisible character. `us|er` with one at the `|` is two
+/// names for the parser, but only one mistake.
+pub fn without_cuts(errors: &[Diagnostic], wrong: &mut Vec<Diagnostic>) {
+    let cuts: HashSet<usize> = errors.iter().filter(|e| is_invisible(e)).map(|e| e.span.end).collect();
+    wrong.retain(|error| !cuts.contains(&error.span.start));
+}
+
+/// The mistakes in the syntax of a file that the terminal shows: `errors` of the lexer and `wrong` of the
+/// parser. `can_be_put_right` says whether `put_right` gives something for this file.
+///
+/// Only the first invisible character is shown, with the number of the others. A program that is copied from
+/// a web page can have hundreds, and all of them have the same answer.
+pub fn to_show(mut errors: Vec<Diagnostic>, mut wrong: Vec<Diagnostic>, can_be_put_right: bool) -> Vec<Diagnostic> {
+    // A character that can't be read makes the parser stumble too, and says more by itself. But if only
+    // invisible ones are wrong, and it doesn't help to put them right, then there is another mistake.
+    if !can_be_put_right && errors.iter().all(is_invisible) {
+        without_cuts(&errors, &mut wrong);
+        errors.append(&mut wrong);
+    }
+    let more = errors.iter().filter(|e| is_invisible(e)).count().saturating_sub(1);
     let mut is_first = true;
-    found.retain(|error| !is_invisible(error) || std::mem::take(&mut is_first));
+    errors.retain(|error| !is_invisible(error) || std::mem::take(&mut is_first));
     if more > 0
-        && let Some(first) = found.iter_mut().find(|e| is_invisible(e))
+        && let Some(first) = errors.iter_mut().find(|e| is_invisible(e))
     {
         let places = if more == 1 { "1 more place".to_string() } else { format!("{more} more places") };
         first.notes.push(format!("there are invisible characters in {places} in this file"));
-        first.help = Some("`kraken lint --fix` puts them all right".to_string());
+        let help = match can_be_put_right {
+            true => "`kraken lint --fix` puts them all right",
+            false => "repair the other mistakes in this file first, then `kraken lint --fix` puts all of these right",
+        };
+        first.help = Some(help.to_string());
     }
-    found
+    errors
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lexer::{lex, lex_with_recovery};
+    use crate::lexer::lex;
 
     /// Every error in `src`: the marked text, the message and the help.
     fn errors(src: &str) -> Vec<(&str, String, String)> {
@@ -175,12 +226,37 @@ mod tests {
         // Two kinds are two mistakes, and so are two places.
         assert_eq!(errors("a\u{A0}\u{200B}b\u{A0}c").len(), 3);
 
-        let first = lex("a\u{A0}b\u{A0}c\u{200B}d @").expect_err("four mistakes");
-        assert_eq!(first.len(), 2);
+        let first = lex("const\u{A0}X:\u{A0}int = 1\u{200B}").expect_err("three mistakes");
+        assert_eq!(first.len(), 1);
         assert_eq!(first[0].notes, ["there are invisible characters in 2 more places in this file"]);
         assert_eq!(first[0].help.as_deref(), Some("`kraken lint --fix` puts them all right"));
-        assert_eq!(first[1].message, "unexpected character `@`");
-        let only = lex("a\u{A0}b").expect_err("one mistake");
+        let only = lex("const\u{A0}X: int = 1").expect_err("one mistake");
         assert_eq!((only[0].notes.len(), only[0].help.as_deref()), (0, Some("replace it with a normal space")));
+    }
+
+    /// If a quote is missing or too much, a part of a text looks like code. It has to stay as it is.
+    #[test]
+    fn only_in_a_file_without_other_mistakes() {
+        const LATER: &str = "repair the other mistakes in this file first, then `kraken lint --fix` puts all of these right";
+        let fixed = |src: &str| put_right(src, &lex_with_recovery(src).1);
+        let right = "const X: int = 1\nconst Y: &str = \"a\u{A0}b\"\n";
+        let copied = "const\u{A0}X: int = \u{200B}1\u{2028}const Y: &str = \"a\u{A0}b\"\n";
+        assert_eq!(fixed(copied), Some((right.to_string(), 3)));
+        assert_eq!(fixed(right), None);
+        for (src, others) in [
+            ("const A: &str = \"x\nconst B: &str = \"10\u{A0}km\u{A0}far\"\n", 1),
+            ("const A: &str = \"\"\"\n    one\nconst B: &str = \"\"\"\n    10\u{A0}km\u{A0}far\n    \"\"\"\n", 2),
+            ("const A: &str = “10\u{A0}km\u{A0}far”\n", 2),
+            ("const A: &str = '10\u{A0}km\u{A0}far'\n", 1),
+            // Only the parser sees these.
+            ("const A: &str = \"it is \"10\u{A0}km\u{A0}far\" away\"\n", 1),
+            ("const\u{A0}A: int\u{A0}=\n", 1),
+        ] {
+            assert_eq!(fixed(src), None, "{src}");
+            let shown = lex(src).expect_err(src);
+            let hidden: Vec<_> = shown.iter().filter(|e| is_invisible(e)).collect();
+            assert!(hidden.iter().all(|e| e.help.as_deref() == Some(LATER)), "{shown:?}");
+            assert_eq!(shown.len() - hidden.len(), others, "{src}: {shown:?}");
+        }
     }
 }

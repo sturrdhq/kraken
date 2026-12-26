@@ -25,7 +25,7 @@ use crate::ast::{
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
-use crate::lexer::{self, INVISIBLE};
+use crate::lexer;
 use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
@@ -1486,22 +1486,22 @@ impl Doc {
         doc
     }
 
-    /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors
-    /// that are about characters, and not about words.
+    /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors that
+    /// the loader has for it. It says less about invisible characters.
     fn parsed(uri: &str, src: String) -> (Doc, usize) {
         let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
-        let unreadable = lexer::first_invisible(syntax_errors.clone()).len();
         let (mut program, mut errors) = parser::parse_with_recovery(&tokens);
-        // `us|er` with something invisible at the `|` is two names for the parser, but only one mistake.
-        let hidden = syntax_errors.iter().filter(|e| e.code == Some(INVISIBLE));
-        let cuts: HashSet<usize> = hidden.map(|e| e.span.end).collect();
-        errors.retain(|error| !cuts.contains(&error.span.start));
+        let can_be_put_right = lexer::put_right(&src, &syntax_errors).is_some();
+        let of_loader = lexer::to_show(syntax_errors.clone(), errors.clone(), can_be_put_right).len();
+        lexer::without_cuts(&syntax_errors, &mut errors);
         let text = Text::new(uri.to_string(), src, 0);
         if !errors.is_empty() {
             // The imports have to be the ones that the loader found.
             program.items = without_mistakes(&text, &tokens).0.items;
         }
-        syntax_errors.extend(errors);
+        if !can_be_put_right {
+            syntax_errors.extend(errors);
+        }
         let doc = Doc {
             text,
             tokens,
@@ -1517,7 +1517,7 @@ impl Doc {
             others: Vec::new(),
             reach: Reach::Module,
         };
-        (doc, unreadable)
+        (doc, of_loader)
     }
 
     /// Reads a file with the other files of its program.
@@ -1530,7 +1530,7 @@ impl Doc {
         let Some(mut project) = project else {
             return Doc::new(uri, src);
         };
-        let (mut doc, unreadable) = Doc::parsed(uri, src);
+        let (mut doc, syntax) = Doc::parsed(uri, src);
         // Someone can leave a file unfinished, and go on in one that uses it.
         for file in project.files[1..].iter_mut().filter(|f| lint::is_broken(f)) {
             let text = Text::new(String::new(), file.source.src.clone(), 0);
@@ -1541,11 +1541,7 @@ impl Doc {
             }
             file.program.items = parser::parse_with_recovery(&tokens).0.items;
         }
-        // The loader starts with the same syntax errors, and then adds its own.
-        let syntax = match unreadable {
-            0 => doc.syntax_errors.len(),
-            _ => unreadable,
-        };
+        // The loader starts with the syntax errors, and then adds its own.
         doc.import_errors = project.files[0]
             .errors
             .iter()
@@ -1827,13 +1823,16 @@ impl Doc {
         if is_open || asks_for(QUICK_FIX) {
             let mut all = Vec::new();
             let mut titles = HashSet::new();
-            for (span, fix) in lint::invisible(&self.text.src, &self.syntax_errors) {
+            let (src, errors) = (&self.text.src, lexer::lex_with_recovery(&self.text.src).1);
+            for (span, fix) in lint::invisible(src, &errors) {
                 all.extend(fix.edits.iter().cloned());
                 if span.start <= end && start <= span.end && titles.insert(fix.title.clone()) {
                     actions.push(action(&fix.title, here(fix.edits), true));
                 }
             }
-            if !titles.is_empty() && all.len() > 1 {
+            // In a file with other mistakes, everybody has to look at each place. With a quote missing, a text
+            // looks like code.
+            if !titles.is_empty() && all.len() > 1 && lexer::put_right(src, &errors).is_some() {
                 let title = format!("Put all {} invisible characters in this file right", all.len());
                 actions.push(action(&title, here(all), false));
             }
@@ -6367,6 +6366,11 @@ fn return_it() {}
         let all = "fn main() {\n    let user_name = \"a\u{A0}b\"\n    print(user_name)\n}\n";
         assert_eq!(offers[4].2, all);
         assert_eq!(messages(all), [""; 0]);
+        // A missing quote makes code of a text, so there is no answer for the whole file.
+        let open = "fn main() {\n    print(\"it is \"10\u{A0}km\u{200B}far\" away\")\n}\n";
+        let offers = offered(open, &["quickfix"]);
+        let titles: Vec<&str> = offers.iter().map(|o| &o.0[..]).collect();
+        assert_eq!(titles, ["Replace the no-break space", "Delete the zero-width space"]);
         // With only one, there is only one answer. Other mistakes are still shown.
         let one = "fn main() {\n    let\u{A0}x = \n}\n";
         assert_eq!(offered(one, &["quickfix"]).len(), 1);

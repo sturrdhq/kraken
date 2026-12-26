@@ -158,7 +158,8 @@ fn unknown_options() {
 #[test]
 fn invisible_characters() {
     let copied = "fn main() {\n\u{A0} \u{A0} let x\u{A0}= 1\n    print(\u{200B}x, \"a\u{A0}b\")\n}\n";
-    let folder = Folder::with(&[("app.kr", copied), ("half.kr", "fn main() {\n    let\u{A0}x =\n}\n")]);
+    let half = "fn main() {\n    let\u{A0}x =\n}\n";
+    let folder = Folder::with(&[("app.kr", copied), ("half.kr", half)]);
     let error = "error: these are no-break spaces (U+00A0), not normal spaces\n --> app.kr:2:1\n  |\n2 | \u{A0} \u{A0} let x\u{A0}= 1\n  | ^^^\n  = note: there are invisible characters in 2 more places in this file\n  = help: `kraken lint --fix` puts them all right\n";
     for command in ["check", "run", "fmt"] {
         assert_eq!(kraken(&folder.0, &[command, "app.kr"]), refused(error), "{command}");
@@ -168,10 +169,15 @@ fn invisible_characters() {
     assert_eq!(said, (Some(0), "fixed 4 problems\n1 file checked, no problems\n".to_string(), String::new()));
     // The one in the text stays.
     assert_eq!(file("app.kr"), "fn main() {\n    let x = 1\n    print(x, \"a\u{A0}b\")\n}\n");
-    // They also go if something else is wrong.
+    // They stay if something else is wrong. With a missing quote, a text would look like code.
     let (code, said, _) = kraken(&folder.0, &["lint", "--fix", "half.kr"]);
-    assert!(code == Some(1) && said.ends_with("fixed 1 problem\n1 error, 0 warnings\n"), "{said}");
-    assert_eq!(file("half.kr"), "fn main() {\n    let x =\n}\n");
+    assert!(code == Some(1) && said.ends_with("\n2 errors, 0 warnings\n"), "{said}");
+    assert_eq!(file("half.kr"), half);
+    // A file that uses a repaired one is checked after the repair.
+    let two = "pub fn two() -> int {\n\u{A0}\u{A0}\u{A0}\u{A0}return\u{A0}2\n}\n";
+    let folder = Folder::with(&[("app.kr", "import \"parts\"\n\nfn main() { print(parts.two()) }\n"), ("parts/two.kr", two)]);
+    let said = kraken(&folder.0, &["lint", "--fix", "."]);
+    assert_eq!(said, (Some(0), "fixed 5 problems\n2 files checked, no problems\n".to_string(), String::new()));
 }
 
 #[test]

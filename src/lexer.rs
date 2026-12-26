@@ -1,17 +1,19 @@
+use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix, Token, TokenKind};
 
 mod invisible;
 
-pub use invisible::{INVISIBLE, first_invisible, made_visible};
+pub use invisible::{made_visible, put_right, to_show, without_cuts};
 
-/// Tokenizes Kraken source text, returning all tokens on success or the lex diagnostics on failure.
+/// Tokenizes Kraken source text, returning all tokens on success or the diagnostics to show on failure.
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let (tokens, diagnostics) = lex_with_recovery(src);
     if diagnostics.is_empty() {
         Ok(tokens)
     } else {
-        Err(first_invisible(diagnostics))
+        let can_be_put_right = put_right(src, &diagnostics).is_some();
+        Err(to_show(diagnostics, parser::parse_with_recovery(&tokens).1, can_be_put_right))
     }
 }
 
