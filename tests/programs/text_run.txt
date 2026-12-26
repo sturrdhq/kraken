@@ -550,11 +550,14 @@ fn main() {
     }
     let p = &page
     for a in p.text.split(".") {
-        for b in p.by.split("q") { print(a, b) }
+        for b in p.by.split("q") { print(a, b.len()) }
     }
     print(first("one two", " "), first(&page.text, &page.by))
     print(sum("1+2++3") else -1, total("1+2;3;stop;x") else -1)
-    let failed = total("1;2+x;3") else err { print(err); return }
+    let failed = total("1;2+x;3") else err {
+        print(err)
+        return
+    }
     print(failed)
 }
 //> ["a", "b", "", "c"]
@@ -584,18 +587,18 @@ fn main() {
 //> p
 //> q
 //> r
-//> p .
-//> p 
-//> p 
-//> p 
-//> q .
-//> q 
-//> q 
-//> q 
-//> r .
-//> r 
-//> r 
-//> r 
+//> p 1
+//> p 0
+//> p 0
+//> p 0
+//> q 1
+//> q 0
+//> q 0
+//> q 0
+//> r 1
+//> r 0
+//> r 0
+//> r 0
 //> one p.q.r
 //> 6 6
 //> not a number: x
