@@ -736,8 +736,11 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
  *   somebody who reads nothing.
  *
  * The bytes are counted from 0 when the time starts, and again after the early try. If nobody reads,
- * macOS still takes some KB about 5 seconds after the others. Together with earlier ones, they could
- * be enough for a part. */
+ * macOS still takes some more about 5 seconds after the others. Mostly that is less than 16 KB, but
+ * together with earlier ones it could be enough for a part. For a few connections it is about 1 MB at
+ * once. Then the time starts again, so on macOS somebody who reads nothing can stay about 5 seconds
+ * longer than the limit. A server in Rust gets these bytes too, and nothing tells them from those of
+ * somebody who reads. */
 typedef struct KrNetPace {
     int64_t timeout_ms;
     int64_t limit;
