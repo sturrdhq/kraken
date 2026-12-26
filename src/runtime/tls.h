@@ -691,6 +691,7 @@ KR_UNUSED static void kr_tls_server_drop(KrTlsServer** at) {
 /* One use of AWS-LC, and what happened. */
 typedef struct KrTlsTry {
     bool writes;
+    bool gathers;   /* what AWS-LC writes waits for `kr_tls_flush` */
     bool must_ask;  /* do not rely on events.h */
     KrNetSeen seen; /* before AWS-LC used the connection */
     bool asked;     /* it was really tried, see `kr_tls_receive` */
@@ -720,6 +721,8 @@ typedef struct KrTls {
      * was too much here. An idle connection has nothing here. */
     KrStr ahead;
     size_t ahead_used;
+    KrStr out; /* messages that still have to be sent, only while somebody writes */
+    size_t out_used;
 
     KrStr host;  /* ends in a zero byte */
     int checked; /* what macOS says: 0, an error, or KR_TLS_NOT_CHECKED */
@@ -780,32 +783,49 @@ KR_UNUSED static int kr_tls_receive(BIO* bio, char* to, int most) {
     return (int)n;
 }
 
-/* AWS-LC calls this to write. */
-KR_UNUSED static int kr_tls_send(BIO* bio, const char* data, int len) {
+/* Large answers go to the system in parts of this size, and not one message (16 KB) at a time. */
+#define KR_TLS_GATHER ((size_t)65536)
+
+/* Returns how much the system has taken. -1 means that there is no room now, or an error in
+ * `now->system`. */
+KR_UNUSED static ssize_t kr_tls_send_some(KrTls* t, KrTlsTry* now, const void* data, size_t len) {
 #if defined(__linux__)
     const int flags = MSG_NOSIGNAL;
 #else
     const int flags = 0;
 #endif
+    now->seen = kr_net_seen(t->fd, t->stops);
+    ssize_t n;
+    do n = send(t->fd, data, len < KR_SYS_MOST ? len : KR_SYS_MOST, flags);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) now->system = errno;
+    return n;
+}
+
+/* AWS-LC calls this to write. */
+KR_UNUSED static int kr_tls_send(BIO* bio, const char* data, int len) {
     KrTls* t = (KrTls*)BIO_get_data(bio);
     BIO_clear_retry_flags(bio);
     if (len <= 0) return 0;
-    size_t most = (size_t)len < KR_SYS_MOST ? (size_t)len : KR_SYS_MOST;
-    t->now->seen = kr_net_seen(t->fd, t->stops);
-    ssize_t n;
-    do n = send(t->fd, data, most, flags);
-    while (n < 0 && errno == EINTR);
-    if (n >= 0) return (int)n;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) BIO_set_retry_write(bio);
-    else t->now->system = errno;
-    return -1;
+    /* Half a message may have been sent, so nothing can follow it. */
+    if (t->failed[1] != 0) return len;
+    /* The order has to stay the same. A task that reads can have something to send too. */
+    if (t->now->gathers || t->out.len > 0) {
+        /* A little more than the bytes themselves, because each message also has a head and an end. */
+        if (t->out.cap == 0) kr_text_reserve(&t->out, KR_TLS_GATHER + 1000);
+        kr_text_add(&t->out, (KrStrView){(const uint8_t*)data, (size_t)len});
+        return len;
+    }
+    ssize_t n = kr_tls_send_some(t, t->now, data, (size_t)len);
+    if (n < 0 && t->now->system == 0) BIO_set_retry_write(bio);
+    return (int)n;
 }
 
 KR_UNUSED static long kr_tls_control(BIO* bio, int what, long number, void* pointer) {
     (void)bio;
     (void)number;
     (void)pointer;
-    return what == KR_BIO_CTRL_FLUSH ? 1 : 0; /* nothing is kept back */
+    return what == KR_BIO_CTRL_FLUSH ? 1 : 0; /* `kr_tls_flush` does that */
 }
 
 static BIO_METHOD* kr_tls_method;
@@ -855,6 +875,7 @@ KR_UNUSED static void kr_tls_free(KrTls* t) {
     kr_tls_trust_drop(&t->trust);
     kr_tls_certs_drop(t->certs);
     kr_str_drop(&t->ahead);
+    kr_str_drop(&t->out);
     kr_str_drop(&t->host);
     pthread_mutex_destroy(&t->turn.lock);
     pthread_mutex_destroy(&t->lock);
@@ -1364,16 +1385,51 @@ KR_UNUSED static int kr_tls_read(KrTls* t, KrStr* to, size_t most, int64_t timeo
     }
 }
 
+/* The caller has the lock. */
+KR_UNUSED static void kr_tls_out_drop(KrTls* t) {
+    kr_str_drop(&t->out);
+    t->out = (KrStr){NULL, 0, 0};
+    t->out_used = 0;
+}
+
 /* Nothing can be written any more, but reading still works. The caller has the turn. */
 KR_UNUSED static void kr_tls_stop_writing(KrTls* t, int err) {
     kr_sys_lock(&t->lock);
     if (t->failed[1] == 0) t->failed[1] = err;
+    kr_tls_out_drop(t);
     kr_sys_unlock(&t->lock);
 }
 
+/* Sends everything that `kr_tls_send` has gathered. */
+KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, int64_t limit) {
+    for (;;) {
+        kr_sys_lock(&t->lock);
+        now->system = 0;
+        now->err = t->failed[1];
+        ssize_t n = 0;
+        size_t rest = t->out.len - t->out_used;
+        if (now->err == 0 && rest > 0) {
+            n = kr_tls_send_some(t, now, t->out.ptr + t->out_used, rest);
+            now->err = now->system;
+            now->what = KR_SSL_ERROR_WANT_WRITE;
+            if (n > 0) {
+                t->out_used += (size_t)n;
+                rest -= (size_t)n;
+            }
+        }
+        if (rest == 0) t->out.len = t->out_used = 0;
+        kr_sys_unlock(&t->lock);
+        if (now->err != 0) return now->err;
+        if (rest == 0) return 0;
+        int err = n < 0 ? kr_tls_wait(t, now, limit) : 0;
+        if (err != 0) return err;
+    }
+}
+
 KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
-    KrTlsTry now = {.writes = true};
+    KrTlsTry now = {.writes = true, .gathers = data.len > KR_NET_PART};
     size_t done = 0;
+    size_t flushed = 0;
     while (done < data.len) {
         size_t rest = data.len - done;
         int n = -1;
@@ -1384,12 +1440,21 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
         }
         if (n > 0) done += (size_t)n;
         else err = kr_tls_wait(t, &now, limit);
+        if (err == 0 && now.gathers && (done == data.len || done - flushed >= KR_TLS_GATHER)) {
+            err = kr_tls_flush(t, &now, limit);
+            flushed = done;
+        }
         if (err == 0 && done < data.len && n > 0 && kr_time_left(limit) == 0) err = ETIMEDOUT;
         if (err != 0) {
             /* A part of a message may be on its way, so nothing else can follow. */
             kr_tls_stop_writing(t, err);
             return err;
         }
+    }
+    if (now.gathers) {
+        kr_sys_lock(&t->lock);
+        kr_tls_out_drop(t);
+        kr_sys_unlock(&t->lock);
     }
     return 0;
 }
@@ -1481,7 +1546,7 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
          *
          * If the system has no room for that, `run` starts now and reading waits instead. */
         if (kr_time_left(n->limit) == 0) why = ETIMEDOUT;
-        else if (kr_net_park_by(t->fd, n->limit, false, kr_tls_wakes, n, sizeof(*n) + n->size) == 0) return;
+        else if (kr_net_park_by(t->fd, n->limit, KR_NOTE_TRIES, kr_tls_wakes, n, sizeof(*n) + n->size) == 0) return;
     }
     /* Whoever parked it is still an owner. If not, `run` may not use it any more. */
     if (atomic_fetch_sub(&t->users, 1) == 1) {
@@ -1511,7 +1576,8 @@ KR_UNUSED static int kr_tls_park(KrTls* t, int64_t timeout_ms, void (*run)(void*
     n->size = size;
     memcpy(n->args, args, size);
     /* AWS-LC can already have something that the system does not know about any more. */
-    int err = kr_net_park_by(t->fd, n->limit, kr_tls_has(t), kr_tls_wakes, n, all);
+    KrNoteLooks looks = kr_tls_has(t) ? KR_NOTE_SURE : KR_NOTE_TRIES;
+    int err = kr_net_park_by(t->fd, n->limit, looks, kr_tls_wakes, n, all);
     if (err != 0) atomic_fetch_sub(&t->users, 1); /* the caller still has one */
     kr_free(n, all);
     return err;
