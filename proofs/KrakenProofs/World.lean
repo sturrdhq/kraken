@@ -4,7 +4,7 @@ import KrakenProofs.Lang
 
 `exec` runs one task. This file runs all of them, in any order, and answers what they ask for. Each task has its
 own variables and its own memory. A mutex that several tasks can reach isn't in any of them: what is in it belongs to
-the `World`, until a task locks it.
+the `World`, until a task locks it. What is in a channel belongs to the `World` too, until a task takes it out.
 -/
 
 namespace Kraken
@@ -18,14 +18,45 @@ def St.args : List Val → St → St
 def startTask (fns : List Stmt) (fuel f : Nat) (vs : List Val) : Out St :=
   (exec fns fuel (.call f (List.range vs.length)) (St.args vs .init)).done.bind (St.leave 0)
 
+structure Chan where
+  /-- How many values it has room for. -/
+  cap : Nat
+  /-- What is in it now, the oldest value first. -/
+  queue : List Val := []
+  /-- Nothing can be put in any more. -/
+  shut : Bool := false
+  /-- All values that were ever put in, and all that were taken out, the oldest first. Nothing depends on these two. They
+  are here to say what a channel does. -/
+  sent : List Val := []
+  got : List Val := []
+
+def Chan.put (c : Chan) (v : Val) : Chan := { c with queue := c.queue ++ [v], sent := c.sent ++ [v] }
+
 structure World where
   /-- The mutexes with a value of each type in them. `none` means that it is locked. -/
   cells : Ty → List (Option Val)
+  /-- The channels for values of each type. -/
+  chans : Ty → List Chan
   /-- The rest of what each task will do. -/
   tasks : List (Out St)
 
 def World.put (W : World) (t : Ty) (l : List (Option Val)) : World :=
   { W with cells := fun u => if u = t then l else W.cells u }
+
+def World.putChans (W : World) (t : Ty) (l : List Chan) : World :=
+  { W with chans := fun u => if u = t then l else W.chans u }
+
+/-- Channel `k` is `c` now. -/
+def World.setChan (W : World) (t : Ty) (k : Nat) (c : Chan) : World := W.putChans t ((W.chans t).set k c)
+
+/-- This task has finished, or it has stopped. -/
+def _root_.Kraken.Out.over {α} : Out α → Bool
+  | .ask _ _ => false
+  | _ => true
+
+/-- All tasks but `i` are over. -/
+def World.alone (W : World) (i : Nat) : Bool :=
+  (List.range W.tasks.length).all fun j => j == i || (W.tasks[j]?.map Out.over).getD true
 
 /-- Task `i` gets the answer `a`. -/
 def World.answer (W : World) (i : Nat) (a : Val) (go : Val → Out St) : World :=
@@ -43,13 +74,58 @@ def World.step (fns : List Stmt) (fuel : Nat) (W : World) (i : Nat) : World :=
   | some (.ask (.spawn f vs) go) =>
     let W := W.answer i (.int 0) go
     { W with tasks := W.tasks ++ [startTask fns fuel f vs] }
+  | some (.ask (.chan t cap) go) => (W.putChans t (W.chans t ++ [{ cap }])).answer i (.chan t (W.chans t).length) go
+  | some (.ask (.send t k v w) go) =>
+    match (W.chans t)[k]? with
+    | some c =>
+      if c.shut then W.answer i (.int 0) go
+      else if c.queue.length < c.cap then (W.setChan t k (c.put v)).answer i (.int 1) go
+      else if w = .no then W.answer i (.int 0) go
+      else W
+    | none => W
+  | some (.ask (.recv t k u w) go) =>
+    match (W.chans t)[k]? with
+    | some c =>
+      match c.queue with
+      | v :: q => (W.setChan t k { c with queue := q, got := c.got ++ [v] }).answer i (.inr .int v) go
+      | [] => if c.shut ∨ w = .no then W.answer i (.inl u (.int 0)) go else W
+    | none => W
+  | some (.ask (.shut t k) go) =>
+    match (W.chans t)[k]? with
+    | some c => (W.setChan t k { c with shut := true }).answer i (.int 0) go
+    | none => W
+  -- Only the main program can wait for all tasks. Another task that tries it stops.
+  | some (.ask (.waitAll w) go) =>
+    if i ≠ 0 then { W with tasks := W.tasks.set i .stop } else
+    if W.alone i then W.answer i (.int 1) go else if w = .no then W.answer i (.int 0) go else W
   | _ => W
 
-/-- Run the tasks in the order of this list. -/
-def World.steps (fns : List Stmt) (fuel : Nat) (W : World) (order : List Nat) : World :=
-  order.foldl (World.step fns fuel) W
+/-- If task `i` waits with a time limit, the limit is over now, and the task goes on. -/
+def World.late (W : World) (i : Nat) : World :=
+  match W.tasks[i]? with
+  | some (.ask (.send _ _ _ .limit) go) => W.answer i (.int 0) go
+  -- Another task doesn't get an answer here either. It stops with its next step.
+  | some (.ask (.waitAll .limit) go) => if i ≠ 0 then W else W.answer i (.int 0) go
+  | some (.ask (.recv _ _ u .limit) go) => W.answer i (.inl u (.int 0)) go
+  | _ => W
 
-/-- The start of a program: no mutexes, and one task that runs `p`. -/
-def World.start (fns : List Stmt) (fuel : Nat) (p : Stmt) : World := ⟨fun _ => [], [run fns fuel p]⟩
+/-- What happens next: a task can go on, or its time limit is over. -/
+inductive Turn
+  | run (i : Nat)
+  | late (i : Nat)
+  deriving DecidableEq, Repr
+
+instance (i : Nat) : OfNat Turn i := ⟨.run i⟩
+
+def World.turn (fns : List Stmt) (fuel : Nat) (W : World) : Turn → World
+  | .run i => W.step fns fuel i
+  | .late i => W.late i
+
+/-- Run the tasks in the order of this list. -/
+def World.steps (fns : List Stmt) (fuel : Nat) (W : World) (order : List Turn) : World :=
+  order.foldl (World.turn fns fuel) W
+
+/-- The start of a program: no mutexes, no channels, and one task that runs `p`. -/
+def World.start (fns : List Stmt) (fuel : Nat) (p : Stmt) : World := ⟨fun _ => [], fun _ => [], [run fns fuel p]⟩
 
 end Kraken
