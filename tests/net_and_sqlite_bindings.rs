@@ -800,8 +800,10 @@ fn go_on(stream: TcpStream, reply: Reply, reason: WakeReason) {
 
 /// More than the system keeps for a connection.
 fn large() -> [u8] {
+    let mut part: [u8] = []
+    for i in 0..251000 { part.push((i % 251) as u8) }
     let mut text: [u8] = []
-    for i in 0..16000000 { text.push((i % 251) as u8) }
+    for _ in 0..64 { text.extend(&part) }
     return text
 }
 
@@ -831,6 +833,7 @@ fn refused(stream: &mut TcpStream) {
 
 fn closed(listener: &TcpListener, said: &Channel[str]) fails str {
     let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    let there = try listener.accept(1000)
     print("nothing to send:", try out.write_some(&[], &[]))
     out.close_now(0)
     refused(&mut out)
@@ -849,7 +852,7 @@ fn work() fails str {
     let mut slow = try visitor(&listener, &said, 10000)
     print(said.recv() else str("nothing"))
     let mut got: [u8] = []
-    while got.len() < 16000000 {
+    while got.len() < 16064000 {
         if (try slow.read(&mut got, 1000000, 10000)) == 0 { break }
     }
     show_end(&said)

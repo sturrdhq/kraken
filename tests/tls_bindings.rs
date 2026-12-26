@@ -352,8 +352,10 @@ struct Reply {
 
 /// More than the system keeps for a connection.
 fn large() -> [u8] {
+    let mut part: [u8] = []
+    for i in 0..251000 { part.push((i % 251) as u8) }
     let mut text: [u8] = []
-    for i in 0..16000000 { text.push((i % 251) as u8) }
+    for _ in 0..64 { text.extend(&part) }
     return text
 }
 
@@ -428,13 +430,13 @@ fn work(dir: &str) fails str {
         let mut tls = try TlsStream.upgrade(out, "localhost", "", &trust, 5000)
         print(said.recv_timeout(10000) else str("nothing"))
         let mut got: [u8] = []
-        while timeout_ms > 100 && got.len() < 16000007 {
+        while timeout_ms > 100 && got.len() < 16064007 {
             if (try tls.read(&mut got, 1000000, 10000)) == 0 { break }
         }
         show_end(&said)
         if got.len() > 0 {
             let text = large()
-            print(got[..16000000] == text[..], got[16000000..] == "the end".bytes())
+            print(got[..16064000] == text[..], got[16064000..] == "the end".bytes())
         }
     }
 }
