@@ -4,10 +4,10 @@ itself, or what a function makes of it. After the loop, the list changes, or wha
 The compiler refuses some of the functions. The others run with memory checks and a count of what was never freed, each in a process of its own.
 Usage: keepfuzz.py <kraken> <out> <seed> <count>, with 40 functions for each of `count`."""
 import concurrent.futures as cf,os,random,re,subprocess,sys
-from ask import ask,run
+from ask import ask,run, QUIET
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=40
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
-CC=['clang','-std=gnu11','-fwrapv','-w','-O1','-include','stdlib.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all']
+CC=['clang','-std=gnu11','-fwrapv',*QUIET,'-O1','-include','stdlib.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all']
 TOP='''struct In { t: str, k: int }
 struct Item { s: str, n: int, ys: [int], ins: [In], o: str?, r: &mut [int] }
 fn long(k: int) -> str { return f"a text that is long enough for the heap {k}" }

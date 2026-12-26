@@ -1,5 +1,6 @@
 mod analysis;
 mod ast;
+mod c_code;
 mod cache;
 mod checker;
 mod codegen_c;
@@ -494,7 +495,7 @@ fn run_check(args: &[String]) {
 }
 
 fn run_ir(path: &str) {
-    let (module, _) = compile_to_ir(path, ErrorFormat::Human);
+    let (module, ..) = compile_to_ir(path, ErrorFormat::Human);
     let mut out = io::stdout().lock();
     for line in module.format_ir().lines() {
         if !write_stdout_line(&mut out, line) {
@@ -503,7 +504,7 @@ fn run_ir(path: &str) {
     }
 }
 
-fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry) {
+fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
     let (program, registry, project) = check_program(path, format);
     let mut module = ir::lower(&program, &registry);
     module.sources = project.shown_sources();
@@ -517,11 +518,30 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
         process::exit(1);
     }
     unused::remove_unused_std(&mut module);
-    (module, registry)
+    (module, registry, project)
+}
+
+/// Builds the C code that a program uses. Prints the mistakes and stops if there are any.
+fn build_c(
+    project: &modules::Project,
+    registry: &types::TypeRegistry,
+    module: &ir::IrModule,
+    release: bool,
+    format: ErrorFormat,
+) -> c_code::CParts {
+    c_code::build(project, registry, module, release).unwrap_or_else(|problem| {
+        match format {
+            ErrorFormat::Human => {
+                eprint!("{}", problem.render(project, &ColorMode::Auto.style(io::stderr().is_terminal())));
+            }
+            ErrorFormat::Json => print_json(problem.to_json(project)),
+        }
+        process::exit(1);
+    })
 }
 
 fn run_emit_c(path: &str) {
-    let (module, registry) = compile_to_ir(path, ErrorFormat::Human);
+    let (module, registry, _) = compile_to_ir(path, ErrorFormat::Human);
     let c_src = codegen_c::emit_c(&module, &registry);
     let mut out = io::stdout().lock();
     let _ = out.write_all(c_src.as_bytes());
@@ -579,7 +599,7 @@ fn run_build(args: &[String]) {
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
-    let (module, registry) = compile_to_ir(&path, format);
+    let (module, registry, source) = compile_to_ir(&path, format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, no_main(&path));
     }
@@ -611,6 +631,7 @@ fn run_build(args: &[String]) {
     if let Some(problem) = output_problem(&out_bin) {
         fail(format, problem.in_file(&path));
     }
+    let c_parts = build_c(&source, &registry, &module, release, format);
     if let Err(err) = parallel_build::build_native(
         &module,
         &registry,
@@ -619,6 +640,7 @@ fn run_build(args: &[String]) {
         overflow.should_check(release),
         false,
         false,
+        &c_parts,
     ) {
         fail(format, err.in_file(&path));
     }
@@ -692,10 +714,11 @@ fn run_exec(args: &[String], for_program: &[String]) {
         project.insert(open_project("run", ErrorFormat::Human)).entry.display().to_string()
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
-    let (module, registry) = compile_to_ir(&path, ErrorFormat::Human);
+    let (module, registry, source) = compile_to_ir(&path, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         stop(no_main(&path));
     }
+    let c_parts = build_c(&source, &registry, &module, release, ErrorFormat::Human);
     let pid = process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -710,6 +733,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
         overflow.should_check(release),
         false,
         false,
+        &c_parts,
     ) {
         stop(err);
     }

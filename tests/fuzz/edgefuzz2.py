@@ -3,6 +3,7 @@ and kept only if the compiler still accepts the program. Each result runs under 
 Usage: edgefuzz.py <kraken> <out> <seed> <count> [seconds]"""
 import sys,os,re,random,subprocess,time
 from concurrent.futures import ThreadPoolExecutor
+from ask import QUIET,ends,lost
 print('',end='')
 K,OUT,SEED,N=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); LIMIT=float(sys.argv[5]) if len(sys.argv)>5 else 50
 os.makedirs(OUT,exist_ok=True); T0=time.time()
@@ -236,10 +237,10 @@ def build(seed):
         if x and check(path,whole(body+[f'for z in &{x} {{ print(z) }}']))[0]==0: body.append(f'for z in &{x} {{ print(z) }}')
     src=whole(body); rc,err=check(path,src)
     if rc: return seed,'GEN2',err[:300]
-    c=subprocess.run([K,'emit-c',path],capture_output=True,text=True)
+    open(path,'w').write(ends(src)); c=subprocess.run([K,'emit-c',path],capture_output=True,text=True)
     if c.returncode: return seed,'EMIT FAIL',(c.stderr or c.stdout)[:200]
     open(path+'.c','w').write(c.stdout)
-    q=subprocess.run(['clang','-w','-std=c11','-fwrapv','-O1','-fsanitize=address,undefined',path+'.c','-o',path[:-3],'-lm'],capture_output=True,text=True)
+    q=subprocess.run(['clang',*QUIET,'-std=c11','-fwrapv','-O1','-fsanitize=address,undefined',path+'.c','-o',path[:-3],'-lm'],capture_output=True,text=True)
     if q.returncode: return seed,'C ERROR',q.stderr[:300]
     try: x=subprocess.run([path[:-3]],capture_output=True,text=True,timeout=10)
     except subprocess.TimeoutExpired: return seed,'SLOW',''
@@ -247,6 +248,7 @@ def build(seed):
     m=re.search(r'AddressSanitizer: (\S+)|runtime error: (.*)',x.stderr)
     if m: return seed,'MEMORY BUG',m[0]
     if x.returncode: return seed,'panic' if 'kraken panic' in x.stderr else 'EXIT',f'{x.returncode} '+x.stderr[:80]
+    if lost(x): return seed,'EXIT',lost(x)
     return seed,'ok',len(body)+done.count('\n')
 with ThreadPoolExecutor(9) as ex: rs=[x for x in ex.map(one,range(SEED,SEED+N)) if x]
 from collections import Counter

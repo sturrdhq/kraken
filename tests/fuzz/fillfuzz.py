@@ -13,7 +13,7 @@ Lines that the checker refuses are left out. What is left is tested in two ways:
 Usage: fillfuzz.py <kraken> <out> <seed> <count> [-v] [-1], with 40 functions for each of `count`. `-v` shows why lines were refused.
 `-1` leaves out the large programs."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
-from ask import ask, run
+from ask import ask, run, QUIET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The warnings that `kraken build` asks for. The C code has none, so a new one counts as a mistake too.
@@ -604,14 +604,15 @@ def together(K, D, seed, cases, how, printed=None):
     else:
         q, wrong = ask(K, 'emit-c', f)
         if wrong or q.returncode: return wrong or f'EMIT FAIL {q.stderr[:300]}', None
-        x = clang(['-std=c11', '-fwrapv', '-fexceptions', '-w', '-O1', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', write(b + '.c', q.stdout), '-o', b, '-lm'])
+        x = clang(['-std=c11', '-fwrapv', '-fexceptions', *QUIET, '-O1', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', write(b + '.c', q.stdout), '-o', b, '-lm'])
         if x.returncode: return f'C ERROR {" ".join(re.findall(r"error: .*", x.stderr))[:300]}', None
     x, wrong = run(b, 120)
     if wrong: return wrong, None
     k = re.findall(r'^@(\d+)$', x.stdout, flags=re.M); last = int(k[-1]) if k else None; m = re.search(r'^WRONG (\d+)$', x.stdout, re.M)
     if x.returncode: return 'STOPPED ' + (' '.join(re.findall(r'(?:ERROR: |runtime error: |kraken panic: |panic: ).*', x.stderr))[:200] or f'EXIT {x.returncode} {x.stderr[:200]}'), last
     if m: return 'WRONG answer', int(m.group(1))
-    parts = parts_of(x.stdout)
+    parts = parts_of(x.stdout); lost = [c.i for c in cases if c.i not in parts]
+    if lost: return 'NOTHING PRINTED', lost[0]
     for i, text in parts.items():
         lines = text.split('\n')
         for l, got, want in zip(lines, lines[1:], lines[2:]):

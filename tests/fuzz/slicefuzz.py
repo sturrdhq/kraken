@@ -7,10 +7,10 @@ Most functions have a twin that uses a part after its list has changed, moved or
 item is in use. The compiler has to refuse every twin.
 Usage: slicefuzz.py <kraken> <out> <seed> <count>, with 14 functions for each of `count`."""
 import concurrent.futures as cf,os,random,re,subprocess,sys
-from ask import ask,run
+from ask import ask,run, QUIET
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=14
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
-CC=['clang','-std=c11','-fwrapv','-w']; WAYS=[('',['-include','stdlib.h','-include',TRACK,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']),('_fast',['-O3'])]
+CC=['clang','-std=c11','-fwrapv',*QUIET]; WAYS=[('',['-include','stdlib.h','-include',TRACK,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']),('_fast',['-O3'])]
 TOP='''struct Item { n: int, s: str, xs: [int] }
 struct Eq { n: int, t: str
     fn equals(&self, o: &Eq) -> bool { return self.n == o.n } }
