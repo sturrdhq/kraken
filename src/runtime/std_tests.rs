@@ -1675,6 +1675,8 @@ fn encrypted_connections_work() {
     let dir = &TempDir::new("tls");
     let mut all = vec!["talks", "refuses", "limits", "pieces", "task_pieces"];
     all.extend(["many", "system", "texts"]);
+    all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
+    all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
     if cfg!(target_os = "macos") {
         all.extend(["system_many", "system_late"]);
     } else {
@@ -1693,7 +1695,7 @@ fn encrypted_connections_work() {
         "tls_steps",
         TLS_TEST,
         &flags,
-        &["refuses", "limits", "many"],
+        &["refuses", "limits", "many", "serve_refuses", "serve_stops"],
     );
 }
 

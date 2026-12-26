@@ -187,8 +187,32 @@ static void* serve(void* arg) {
     return NULL;
 }
 
-/* A new connection. `a` is for tls.h. `b` is an ordinary one, where only the thread waits. */
+/* A new connection. `a` is for tls.h. `b` is an ordinary one, where only the thread waits.
+ *
+ * A Mac has about 16,000 ports, and each one is blocked for 30 seconds after its use. So most
+ * connections do not need one. */
 static void pair(int* a, int* b) {
+    static atomic_uint count;
+    if (atomic_fetch_add(&count, 1) % 4 != 0) {
+        int both[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, both) == 0, "a pair");
+        *a = both[0];
+        *b = both[1];
+        for (int i = 0; i < 2; i++) {
+            /* As much room as TCP has, or both sides of `echo` can wait for each other. */
+            int room = 200000;
+            CHECK(setsockopt(both[i], SOL_SOCKET, SO_SNDBUF, &room, sizeof(room)) == 0, "room");
+            CHECK(setsockopt(both[i], SOL_SOCKET, SO_RCVBUF, &room, sizeof(room)) == 0, "room");
+#if defined(__APPLE__)
+            /* On macOS, blocking SIGPIPE in one thread is not enough. */
+            int yes = 1;
+            CHECK(setsockopt(*b, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) == 0, "no signal");
+#endif
+        }
+        CHECK(fcntl(*a, F_SETFL, O_NONBLOCK) == 0, "only the task waits");
+        CHECK(kr_net_prepare(*a, AF_UNIX) == 0, "for tls.h");
+        return;
+    }
     int listener;
     KrNetAddress at;
     CHECK(kr_net_listen(lit("127.0.0.1"), 0, &listener) == 0 && kr_net_own_address(listener, &at) == 0, "listen");
@@ -753,10 +777,701 @@ static void list(const char* mode) {
 }
 #endif
 
+/* ---- Our server ----
+ *
+ * The visitors use AWS-LC directly, on threads of their own. */
+
+typedef struct Visitor {
+    int fd;
+    const char* host;   /* whom it wants, or NULL */
+    const char* offers; /* for ALPN, or NULL */
+    int version;        /* the newest that it knows, or 0 */
+    X509* knows;        /* whom it trusts */
+    size_t sends;
+    bool leaves;        /* without a goodbye */
+    /* What happened. */
+    bool welcome;
+    char owner[40];     /* of the certificate */
+    char inside[40];    /* what the server has chosen from `offers` */
+    int reason;
+    bool goodbye;       /* the server has said that */
+    pthread_t thread;
+} Visitor;
+
+static void* visit(void* arg) {
+    Visitor* v = arg;
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_only, NULL);
+    SSL_CTX* c = SSL_CTX_new(TLS_client_method());
+    CHECK(c != NULL && X509_STORE_add_cert(SSL_CTX_get_cert_store(c), v->knows) == 1, "visitor");
+    SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
+    if (v->version != 0) {
+        CHECK(SSL_CTX_set_min_proto_version(c, TLS1_VERSION) == 1, "version");
+        CHECK(SSL_CTX_set_max_proto_version(c, (uint16_t)v->version) == 1, "version");
+    }
+    SSL* s = SSL_new(c);
+    CHECK(s != NULL && SSL_set_fd(s, v->fd) == 1, "visitor");
+    if (v->host != NULL) CHECK(SSL_set_tlsext_host_name(s, v->host) == 1, "host");
+    if (v->offers != NULL) {
+        CHECK(SSL_set_alpn_protos(s, (const uint8_t*)v->offers, strlen(v->offers)) == 0, "offers");
+    }
+    v->welcome = SSL_connect(s) == 1;
+    v->reason = v->welcome ? 0 : (int)ERR_GET_REASON(ERR_peek_error());
+    if (v->welcome) {
+        X509_NAME* n = X509_get_subject_name(SSL_get0_peer_certificate(s));
+        CHECK(X509_NAME_get_text_by_NID(n, NID_commonName, v->owner, sizeof(v->owner)) > 0, "owner");
+        const uint8_t* name;
+        unsigned len;
+        SSL_get0_alpn_selected(s, &name, &len);
+        snprintf(v->inside, sizeof(v->inside), "%.*s", (int)len, (const char*)name);
+        static _Thread_local uint8_t out[16000];
+        static _Thread_local uint8_t in[16000];
+        for (size_t done = 0; done < v->sends && v->reason == 0;) {
+            size_t part = v->sends - done < sizeof(out) ? v->sends - done : sizeof(out);
+            RAND_bytes(out, part);
+            if (SSL_write(s, out, (int)part) != (int)part) v->reason = -1;
+            for (size_t k = 0; k < part && v->reason == 0;) {
+                int n2 = SSL_read(s, in + k, (int)(part - k));
+                if (n2 <= 0) v->reason = -2;
+                else k += (size_t)n2;
+            }
+            if (v->reason == 0 && memcmp(in, out, part) != 0) v->reason = -3;
+            done += part;
+        }
+        if (!v->leaves) {
+            SSL_shutdown(s);
+            uint8_t one;
+            int n3 = SSL_read(s, &one, 1);
+            v->goodbye = n3 == 0 && SSL_get_error(s, n3) == SSL_ERROR_ZERO_RETURN;
+        }
+    }
+    ERR_clear_error();
+    SSL_free(s);
+    SSL_CTX_free(c);
+    close(v->fd);
+    return NULL;
+}
+
+/* Returns the end for our server. */
+static int arrives(Visitor* v) {
+    int fd;
+    pair(&fd, &v->fd);
+    if (v->knows == NULL) v->knows = root;
+    CHECK(pthread_create(&v->thread, NULL, visit, v) == 0, "thread");
+    return fd;
+}
+
+static void gone(Visitor* v) { CHECK(pthread_join(v->thread, NULL) == 0, "join"); }
+
+/* Sends everything back until the visitor says goodbye. */
+static int serve_echo(KrTls* t) {
+    KrStr got = {NULL, 0, 0};
+    int err;
+    for (;;) {
+        size_t n;
+        got.len = 0;
+        err = kr_tls_read(t, &got, 100000, 20000, &n);
+        if (err != 0 || n == 0) break;
+        err = kr_tls_write(t, view(&got), 20000);
+        if (err != 0) break;
+    }
+    kr_str_drop(&got);
+    return err;
+}
+
+/* One visitor from the start to the end. Returns what `kr_tls_accept` says. */
+static int serve_one(KrTlsServer* s, Visitor* v) {
+    KrTls* t;
+    int fd = arrives(v);
+    int err = kr_tls_accept(s, &fd, 20000, &t);
+    CHECK(fd == -1 && (err == 0) == (t != NULL), "it is not ours any more");
+    if (err == 0) IS(serve_echo(t), v->leaves ? KR_ERR_TLS_CUT : 0, "talk");
+    kr_tls_finish(&t, 20000);
+    gone(v);
+    kr_tls_enter();
+    CHECK(ERR_peek_error() == 0, "no error stays behind");
+    kr_tls_leave();
+    if (err == 0) {
+        CHECK(v->welcome && v->reason == 0, "the visitor is happy too");
+        CHECK(v->leaves || v->goodbye, "it knows that it was everything");
+    }
+    return err;
+}
+
+/* The text of a certificate and its key. */
+typedef struct Pem {
+    KrStr chain;
+    KrStr key;
+    X509* cert;
+    EVP_PKEY* own;
+} Pem;
+
+static KrStr key_pem(EVP_PKEY* key, const char* password) {
+    BIO* b = BIO_new(BIO_s_mem());
+    const uint8_t* bytes;
+    size_t len;
+    const EVP_CIPHER* how = password != NULL ? EVP_aes_256_cbc() : NULL;
+    int n = password != NULL ? (int)strlen(password) : 0;
+    CHECK(PEM_write_bio_PKCS8PrivateKey(b, key, how, password, n, NULL, NULL) == 1, "key");
+    CHECK(BIO_mem_contents(b, &bytes, &len) == 1, "key");
+    KrStr out = {NULL, 0, 0};
+    kr_text_add(&out, (KrStrView){bytes, len});
+    BIO_free(b);
+    return out;
+}
+
+static Pem make_by(const char* owner, const char* hosts, bool rsa, X509* by, EVP_PKEY* by_key) {
+    Pem p;
+    p.own = new_key(rsa);
+    p.cert = new_cert(owner, hosts, 10, p.own, by, by_key);
+    p.chain = pem_of(p.cert);
+    p.key = key_pem(p.own, NULL);
+    return p;
+}
+
+static Pem make(const char* owner, const char* hosts) { return make_by(owner, hosts, false, root, root_key); }
+static KrTlsCert as_cert(const Pem* p) { return (KrTlsCert){view(&p->chain), view(&p->key)}; }
+
+static void drop_pem(Pem* p) {
+    kr_str_drop(&p->chain);
+    kr_str_drop(&p->key);
+    X509_free(p->cert);
+    EVP_PKEY_free(p->own);
+}
+
+static void serve_talks(void) {
+    /* The root has signed the one in the middle, and that one the server. */
+    Pem middle = make("Middle", NULL);
+    Pem p[2] = {make_by("ec", HOSTS, false, middle.cert, middle.own), make_by("rsa", HOSTS, true, root, root_key)};
+    kr_text_add(&p[0].chain, view(&middle.chain));
+    for (int kind = 0; kind < 2; kind++) {
+        KrTlsCert cert = as_cert(&p[kind]);
+        KrTlsServer* s;
+        IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+        for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+            static const size_t sizes[] = {0, 1, 5000, 16000, 300000};
+            for (size_t i = 0; i < 5; i++) {
+                Visitor v = {.host = "kraken.test", .version = version, .sends = sizes[i]};
+                IS(serve_one(s, &v), 0, "a visitor");
+                CHECK(strcmp(v.owner, kind == 0 ? "ec" : "rsa") == 0, "the certificate");
+            }
+            Visitor cuts = {.host = "kraken.test", .version = version, .sends = 100, .leaves = true};
+            IS(serve_one(s, &cuts), 0, "a visitor that leaves without a goodbye");
+        }
+
+        /* A connection that is closed already. */
+        int a;
+        int b;
+        KrTls* t;
+        pair(&a, &b);
+        kr_net_close(&a);
+        close(b);
+        IS(kr_tls_accept(s, &a, 20000, &t), EBADF, "a closed connection");
+        kr_tls_server_drop(&s);
+        CHECK(s == NULL, "it is gone");
+        kr_tls_server_drop(&s);
+    }
+    drop_pem(&p[0]);
+    drop_pem(&p[1]);
+    drop_pem(&middle);
+}
+
+static void serve_hosts(void) {
+    /* The name of the owner is no host. */
+    Pem p[4] = {make("first", "DNS:kraken.test"), make("stars", "DNS:*.kraken.test"),
+                make("api", "DNS:api.kraken.test,DNS:kraken.example"), make("other.example", "IP:127.0.0.1")};
+    KrTlsCert all[4] = {as_cert(&p[0]), as_cert(&p[1]), as_cert(&p[2]), as_cert(&p[3])};
+    static const char* const wants[][2] = {
+        {"kraken.test", "first"},    {"KRAKEN.Test", "first"},    {"a.kraken.test", "stars"},
+        {"A.Kraken.TEST", "stars"},  {"api.kraken.test", "api"},  {"Api.KRAKEN.test", "api"},
+        {"a.b.kraken.test", "first"}, {"kraken.example", "api"},  {"other.example", "first"},
+        {NULL, "first"},             {"kraken.tes", "first"},     {"xkraken.test", "first"},
+        {"first", "first"},          {"api", "first"},            {"*.kraken.test", "stars"},
+        {".kraken.test", "first"},   {"test", "first"},           {"z.example", "first"},
+    };
+    KrTlsServer* s;
+    IS(kr_tls_server(all, 4, lit("http/1.1"), &s), 0, "server");
+    for (size_t i = 0; i < sizeof(wants) / sizeof(wants[0]); i++) {
+        for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+            Visitor v = {.host = wants[i][0], .version = version, .sends = 10, .offers = "\x08http/1.1"};
+            IS(serve_one(s, &v), 0, "a visitor");
+            if (strcmp(v.owner, wants[i][1]) != 0) fprintf(stderr, "%s: %s\n", v.host, v.owner);
+            CHECK(strcmp(v.owner, wants[i][1]) == 0, "the certificate for this host");
+            CHECK(strcmp(v.inside, "http/1.1") == 0, "the same for all certificates");
+        }
+    }
+    kr_tls_server_drop(&s);
+
+    /* The first of two certificates for the same host, among many. */
+    enum { LOTS = 60 };
+    static Pem lots[LOTS];
+    static KrTlsCert certs[LOTS];
+    for (int i = 0; i < LOTS; i++) {
+        char owner[20];
+        char hosts[80];
+        snprintf(owner, sizeof(owner), "n%d", i);
+        snprintf(hosts, sizeof(hosts), "DNS:H%d.example,DNS:*.h%d.example,IP:::1,DNS:same.example", i, i);
+        lots[i] = make(owner, hosts);
+        certs[i] = as_cert(&lots[i]);
+    }
+    IS(kr_tls_server(certs, LOTS, lit(""), &s), 0, "server");
+    CHECK(s->now->names_len == 3 * LOTS, "all hosts");
+    for (int i = 0; i < LOTS; i++) {
+        char host[40];
+        snprintf(host, sizeof(host), i % 2 == 0 ? "h%d.example" : "www.h%d.example", i);
+        Visitor v = {.host = host, .sends = 1};
+        IS(serve_one(s, &v), 0, "a visitor");
+        CHECK(v.owner[0] == 'n' && atoi(v.owner + 1) == i, "the right one");
+    }
+    Visitor v = {.host = "same.example", .sends = 1};
+    IS(serve_one(s, &v), 0, "a visitor");
+    CHECK(strcmp(v.owner, "n0") == 0, "the first one");
+    kr_tls_server_drop(&s);
+    for (int i = 0; i < LOTS; i++) drop_pem(&lots[i]);
+    for (int i = 0; i < 4; i++) drop_pem(&p[i]);
+}
+
+/* Our own client, on a thread. */
+typedef struct Dials {
+    int fd;
+    const char* alpn;
+    KrTls* t;
+    int err;
+    pthread_t thread;
+} Dials;
+
+static void* dial(void* arg) {
+    Dials* d = arg;
+    d->err = kr_tls_client(&d->fd, lit("kraken.test"), lit(d->alpn), trust, 60000, &d->t);
+    return NULL;
+}
+
+/* Returns the end for our server. */
+static int dials(Dials* d, const char* alpn) {
+    int fd;
+    d->alpn = alpn;
+    pair(&fd, &d->fd);
+    CHECK(kr_net_prepare(d->fd, AF_INET) == 0, "for our client");
+    CHECK(pthread_create(&d->thread, NULL, dial, d) == 0, "thread");
+    return fd;
+}
+
+static void serve_alpn(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    static const struct {
+        const char* ours;
+        const char* offers;
+        const char* chosen; /* NULL if the visitor is refused */
+    } all[] = {
+        {"http/1.1", "\x02h2\x08http/1.1", "http/1.1"}, {"http/1.1", NULL, ""},
+        {"http/1.1", "\x02h2", NULL},                   {"http/1.1", "\x08http/1.0", NULL},
+        {"http/1.1", "\x09http/1.1x\x03h2c", NULL},     {"h2", "\x08http/1.1\x02h2", "h2"},
+        {"", "\x02h2\x08http/1.1", ""},                 {"", NULL, ""},
+    };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        KrTlsServer* s;
+        IS(kr_tls_server(&cert, 1, lit(all[i].ours), &s), 0, "server");
+        Visitor v = {.host = "kraken.test", .offers = all[i].offers, .sends = 10};
+        IS(serve_one(s, &v), all[i].chosen != NULL ? 0 : KR_ERR_TLS_PROTOCOL, "what is spoken inside");
+        CHECK(strcmp(v.inside, all[i].chosen != NULL ? all[i].chosen : "") == 0, "the visitor knows it");
+        if (all[i].chosen == NULL) CHECK(v.reason == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL, "why");
+
+        /* The server knows it too. */
+        KrTls* t;
+        Visitor again = {.host = "kraken.test", .offers = all[i].offers};
+        int fd = arrives(&again);
+        int err = kr_tls_accept(s, &fd, 20000, &t);
+        if (err == 0) {
+            KrStr name = kr_tls_alpn(t);
+            size_t len = strlen(all[i].chosen);
+            CHECK(name.len == len && (len == 0 || memcmp(name.ptr, all[i].chosen, len) == 0), "the name");
+            kr_str_drop(&name);
+        }
+        kr_tls_finish(&t, 20000);
+        gone(&again);
+        kr_tls_server_drop(&s);
+    }
+    /* Our own client. */
+    KrTlsServer* s;
+    IS(kr_tls_server(&cert, 1, lit("http/1.1"), &s), 0, "server");
+    for (int i = 0; i < 2; i++) {
+        Dials d;
+        KrTls* t;
+        int fd = dials(&d, i == 0 ? "h2" : "http/1.1");
+        int want = i == 0 ? KR_ERR_TLS_PROTOCOL : 0;
+        IS(kr_tls_accept(s, &fd, 20000, &t), want, "the server");
+        CHECK(pthread_join(d.thread, NULL) == 0, "join");
+        IS(d.err, want, "and the client");
+        kr_tls_close(&t);
+        kr_tls_close(&d.t);
+    }
+    kr_tls_server_drop(&s);
+
+    char many[256];
+    memset(many, 'a', sizeof(many));
+    IS(kr_tls_server(&cert, 1, (KrStrView){(uint8_t*)many, 256}, &s), EINVAL, "too long");
+    IS(kr_tls_server(&cert, 1, (KrStrView){(uint8_t*)many, 255}, &s), 0, "just right");
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
+/* Certificates and keys that a server may not start with. */
+static void serve_certs(void) {
+    Pem p = make("first", HOSTS);
+    Pem other = make("other", HOSTS);
+    Pem rsa = make_by("rsa", HOSTS, true, root, root_key);
+    KrStrView chain = view(&p.chain);
+    KrStrView key = view(&p.key);
+    KrStr locked = key_pem(p.own, "secret");
+    KrStr wrong_order = pem_of(root);
+    kr_text_add(&wrong_order, chain);
+    KrStr half = pem_of(p.cert);
+    kr_text_add(&half, (KrStrView){other.chain.ptr, other.chain.len / 2});
+    /* What `openssl ecparam` writes before the key, and the certificate in the same file. */
+    KrStr together = {NULL, 0, 0};
+    kr_text_add(&together, lit("-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"));
+    kr_text_add(&together, key);
+    kr_text_add(&together, chain);
+    const struct {
+        KrTlsCert cert;
+        int want;
+        const char* what;
+    } all[] = {
+        {{chain, key}, 0, "good"},
+        {{view(&together), view(&together)}, 0, "both in one file"},
+        {{lit(""), key}, KR_ERR_TLS_BAD_CERT, "no certificate"},
+        {{lit("hello"), key}, KR_ERR_TLS_BAD_CERT, "no certificate"},
+        {{key, key}, KR_ERR_TLS_BAD_CERT, "a key is no certificate"},
+        {{(KrStrView){chain.ptr, chain.len - 40}, key}, KR_ERR_TLS_BAD_CERT, "half of one"},
+        {{view(&half), key}, KR_ERR_TLS_BAD_CERT, "the second one is damaged"},
+        {{chain, lit("")}, KR_ERR_TLS_BAD_KEY, "no key"},
+        {{chain, lit("hello")}, KR_ERR_TLS_BAD_KEY, "no key"},
+        {{chain, chain}, KR_ERR_TLS_BAD_KEY, "a certificate is no key"},
+        {{chain, (KrStrView){key.ptr, key.len - 40}}, KR_ERR_TLS_BAD_KEY, "half of one"},
+        {{chain, view(&locked)}, KR_ERR_TLS_BAD_KEY, "with a password"},
+        {{chain, view(&other.key)}, KR_ERR_TLS_OTHER_KEY, "the key of another one"},
+        {{chain, view(&rsa.key)}, KR_ERR_TLS_OTHER_KEY, "another kind of key"},
+        {{view(&wrong_order), key}, KR_ERR_TLS_OTHER_KEY, "the wrong one is first"},
+    };
+    KrTlsServer* s;
+    KrTlsServer* runs;
+    IS(kr_tls_server(&all[0].cert, 1, lit(""), &runs), 0, "server");
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        IS(kr_tls_server(&all[i].cert, 1, lit(""), &s), all[i].want, all[i].what);
+        CHECK((s != NULL) == (all[i].want == 0), "one of both");
+        kr_tls_server_drop(&s);
+        /* One that is not good spoils the others, wherever it is. */
+        for (int at = 0; at < 2; at++) {
+            KrTlsCert two[2] = {all[0].cert, all[0].cert};
+            two[at] = all[i].cert;
+            IS(kr_tls_server_change(runs, two, 2), all[i].want, all[i].what);
+        }
+        Visitor v = {.host = "kraken.test", .sends = 10};
+        IS(serve_one(runs, &v), 0, "it still runs");
+        CHECK(strcmp(v.owner, "first") == 0, "with the good one");
+    }
+    IS(kr_tls_server(NULL, 0, lit(""), &s), EINVAL, "none at all");
+    IS(kr_tls_server_change(runs, NULL, 0), EINVAL, "none at all");
+
+    /* Open connections keep the old one, even without the server. */
+    KrTls* t[2];
+    Visitor v[2] = {{.host = "kraken.test", .sends = 300000}, {.host = "kraken.test", .sends = 300000}};
+    KrTlsCert next = as_cert(&other);
+    for (int i = 0; i < 2; i++) {
+        int fd = arrives(&v[i]);
+        IS(kr_tls_accept(runs, &fd, 20000, &t[i]), 0, "a visitor");
+        if (i == 0) IS(kr_tls_server_change(runs, &next, 1), 0, "a new one");
+    }
+    KrTlsServer* shared = kr_tls_server_share(runs);
+    kr_tls_server_drop(&runs);
+    kr_tls_server_drop(&shared);
+    for (int i = 0; i < 2; i++) {
+        IS(serve_echo(t[i]), 0, "it goes on");
+        kr_tls_finish(&t[i], 20000);
+        gone(&v[i]);
+        CHECK(v[i].reason == 0 && v[i].goodbye, "the visitor is happy too");
+        CHECK(strcmp(v[i].owner, i == 0 ? "first" : "other") == 0, "the old one, then the new one");
+    }
+    kr_str_drop(&locked);
+    kr_str_drop(&wrong_order);
+    kr_str_drop(&half);
+    kr_str_drop(&together);
+    drop_pem(&p);
+    drop_pem(&other);
+    drop_pem(&rsa);
+}
+
+/* Somebody who does not speak TLS, or breaks its rules, or does not like the server. */
+static void serve_refuses(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* s;
+    KrTls* t;
+    int fd;
+    int visitor;
+    IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+    Visitor old = {.host = "kraken.test", .version = TLS1_1_VERSION};
+    IS(serve_one(s, &old), KR_ERR_TLS_VERSION, "TLS 1.1");
+    CHECK(old.reason == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION, "it hears why");
+    X509* stranger = new_cert("Stranger", NULL, 10, p.own, NULL, NULL);
+    for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+        Visitor strict = {.host = "kraken.test", .version = version, .knows = stranger};
+        int err = serve_one(s, &strict);
+        /* It can close while we still send. */
+        if (err != EPIPE && err != ECONNRESET) IS(err, KR_ERR_TLS_BROKEN, "it does not trust us");
+        CHECK(strict.reason == SSL_R_CERTIFICATE_VERIFY_FAILED, "that was the reason");
+    }
+    X509_free(stranger);
+
+    static const char* const texts[] = {"GET / HTTP/1.1\r\n\r\n", "CONNECT a:443 HTTP/1.1\r\n\r\n", "hello, hello"};
+    for (int i = 0; i < 3; i++) {
+        pair(&fd, &visitor);
+        ssize_t len = (ssize_t)strlen(texts[i]);
+        CHECK(write(visitor, texts[i], (size_t)len) == len, "text");
+        IS(kr_tls_accept(s, &fd, 20000, &t), KR_ERR_TLS_NOT_TLS, texts[i]);
+        close(visitor);
+    }
+    pair(&fd, &visitor);
+    close(visitor);
+    IS(kr_tls_accept(s, &fd, 20000, &t), KR_ERR_TLS_CUT, "it says nothing and leaves");
+    for (int i = 0; i < 60; i++) {
+        uint8_t noise[600];
+        kr_tls_enter();
+        RAND_bytes(noise, sizeof(noise));
+        kr_tls_leave();
+        /* Sometimes it starts like TLS. */
+        static const uint8_t begins[] = {22, 3, 1, 2, 0, 1, 0, 1, 0xfc, 3, 3};
+        memcpy(noise, begins, (size_t)i % 12);
+        pair(&fd, &visitor);
+        CHECK(write(visitor, noise, sizeof(noise)) == sizeof(noise), "noise");
+        shutdown(visitor, SHUT_WR);
+        CHECK(kr_tls_accept(s, &fd, 20000, &t) != 0 && t == NULL && fd == -1, "noise");
+        close(visitor);
+    }
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
+/* A visitor, our server, and one relay in each direction. The server hears at most `most`. */
+static int arrives_with_relay(Visitor* v, Relay r[2], size_t step, size_t most, int ms) {
+    int ours;
+    int near;
+    int visitor;
+    int far;
+    pair(&ours, &near);
+    pair(&visitor, &far);
+    plain(visitor);
+    v->fd = visitor;
+    v->knows = root;
+    r[0] = (Relay){.from = near, .to = far, .step = step, .most = SIZE_MAX};
+    r[1] = (Relay){.from = far, .to = near, .step = step, .most = most, .pause_ms = ms};
+    for (int i = 0; i < 2; i++) CHECK(pthread_create(&r[i].thread, NULL, relay, &r[i]) == 0, "thread");
+    CHECK(pthread_create(&v->thread, NULL, visit, v) == 0, "thread");
+    return ours;
+}
+
+static void gone_with_relay(Visitor* v, Relay r[2]) {
+    for (int i = 0; i < 2; i++) pthread_join(r[i].thread, NULL);
+    gone(v);
+    close(r[0].from);
+    close(r[0].to);
+}
+
+static void serve_pieces(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* s;
+    KrTls* t;
+    Relay r[2];
+    IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+    for (int version = TLS1_3_VERSION; version >= TLS1_2_VERSION; version--) {
+        size_t all = 0;
+        for (size_t step = 1; step < 4000; step = step * 5 + 1) {
+            Visitor v = {.host = "kraken.test", .version = version, .sends = step < 10 ? 3000 : 60000};
+            int fd = arrives_with_relay(&v, r, step, SIZE_MAX, 0);
+            IS(kr_tls_accept(s, &fd, 60000, &t), 0, "in pieces");
+            IS(serve_echo(t), 0, "talk");
+            kr_tls_finish(&t, 20000);
+            gone_with_relay(&v, r);
+            CHECK(v.reason == 0 && v.goodbye, "the visitor is happy too");
+            all = r[1].passed;
+        }
+        CHECK(all > 60000, "everything");
+
+        /* Cut at every place. The server never takes a part for the whole. */
+        Visitor whole = {.host = "kraken.test", .version = version, .sends = 100};
+        int fd = arrives_with_relay(&whole, r, 4096, SIZE_MAX, 0);
+        IS(kr_tls_accept(s, &fd, 20000, &t), 0, "a visitor");
+        IS(serve_echo(t), 0, "talk");
+        kr_tls_finish(&t, 20000);
+        gone_with_relay(&whole, r);
+        all = r[1].passed;
+        for (size_t most = 0; most < all - 10; most += most > all - 60 ? 3 : 41) {
+            Visitor v = {.host = "kraken.test", .version = version, .sends = 100};
+            fd = arrives_with_relay(&v, r, 4096, most, 0);
+            int err = kr_tls_accept(s, &fd, 20000, &t);
+            if (err == 0) err = serve_echo(t);
+            CHECK(err == KR_ERR_TLS_CUT || err == ECONNRESET || err == EPIPE, "it was cut");
+            kr_tls_close(&t);
+            gone_with_relay(&v, r);
+        }
+
+        /* One byte at a time does not get past the limit. */
+        Visitor slow = {.host = "kraken.test", .version = version};
+        fd = arrives_with_relay(&slow, r, 1, SIZE_MAX, 5);
+        int64_t from = kr_time_timer_ns();
+        IS(kr_tls_accept(s, &fd, 300, &t), ETIMEDOUT, "too slow");
+        CHECK(ms_since(from) >= 299 && ms_since(from) < 15000, "after the limit");
+        gone_with_relay(&slow, r);
+    }
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
+/* `kr_net_stop` ends handshakes, but not connections. */
+static KrTlsServer* stop_server;
+static atomic_int stop_waits;
+static atomic_int stop_done;
+
+static void stop_silent(void* args) {
+    int fd;
+    KrTls* t;
+    memcpy(&fd, args, sizeof(fd));
+    atomic_fetch_add(&stop_waits, 1);
+    IS(kr_tls_accept(stop_server, &fd, 60000, &t), KR_ERR_STOPPED, "the handshake ends");
+    atomic_fetch_add(&stop_done, 1);
+}
+
+static void* stop_silent_thread(void* args) {
+    stop_silent(args);
+    return NULL;
+}
+
+static void stop_open(void* args) {
+    KrTls* t;
+    memcpy(&t, args, sizeof(t));
+    atomic_fetch_add(&stop_waits, 1);
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    IS(kr_tls_read(t, &got, 100, 60000, &n), 0, "it goes on");
+    CHECK(n == 5 && memcmp(got.ptr, "hello", 5) == 0, "what came after the stop");
+    IS(kr_tls_write(t, view(&got), 20000), 0, "the answer");
+    kr_str_drop(&got);
+    IS(serve_echo(t), 0, "the goodbye");
+    kr_tls_finish(&t, 20000);
+    atomic_fetch_add(&stop_done, 1);
+}
+
+static void serve_stops(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    IS(kr_tls_server(&cert, 1, lit(""), &stop_server), 0, "server");
+    int visitors[21];
+    int fds[21];
+    for (int i = 0; i < 21; i++) {
+        pair(&fds[i], &visitors[i]);
+        /* Some have sent the start of a message. */
+        if (i % 2 == 0) CHECK(write(visitors[i], "\x16\x03\x01\x02", 4) == 4, "a start");
+        if (i > 0) kr_spawn(stop_silent, &fds[i], sizeof(fds[i]));
+    }
+    pthread_t alone;
+    CHECK(pthread_create(&alone, NULL, stop_silent_thread, &fds[0]) == 0, "thread");
+    KrTls* t;
+    int fd;
+    int late;
+    int late_visitor;
+    pair(&late, &late_visitor);
+    Dials client;
+    fd = dials(&client, "");
+    IS(kr_tls_accept(stop_server, &fd, 60000, &t), 0, "a connection");
+    CHECK(pthread_join(client.thread, NULL) == 0, "join");
+    IS(client.err, 0, "connect");
+    kr_spawn(stop_open, &t, sizeof(t));
+    while (atomic_load(&stop_waits) < 22) kr_time_sleep_ms(1);
+    kr_time_sleep_ms(30);
+    IS(kr_net_stop(), 0, "stop");
+    int64_t from = kr_time_timer_ns();
+    CHECK(pthread_join(alone, NULL) == 0, "join");
+    while (atomic_load(&stop_done) < 21) {
+        CHECK(ms_since(from) < 15000, "at once, not after the limit");
+        kr_time_sleep_ms(1);
+    }
+    IS(kr_tls_write(client.t, lit("hello"), 20000), 0, "after the stop");
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    IS(kr_tls_read(client.t, &got, 100, 20000, &n), 0, "the answer");
+    CHECK(n == 5, "all of it");
+    kr_tls_finish(&client.t, 20000);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&stop_done) == 22, "all of them");
+    kr_str_drop(&got);
+    /* A new one does not even start to wait. */
+    IS(kr_tls_accept(stop_server, &late, 60000, &t), KR_ERR_STOPPED, "too late");
+    close(late_visitor);
+    for (int i = 0; i < 21; i++) close(visitors[i]);
+    kr_tls_server_drop(&stop_server);
+    drop_pem(&p);
+}
+
+/* Many visitors at once, while the certificates change all the time. */
+static KrTlsServer* many_server;
+static Pem many_pems[2];
+static atomic_bool many_over;
+
+static void many_serve(void* args) {
+    int fd;
+    KrTls* t;
+    memcpy(&fd, args, sizeof(fd));
+    IS(kr_tls_accept(many_server, &fd, 60000, &t), 0, "a visitor");
+    IS(serve_echo(t), 0, "talk");
+    kr_tls_finish(&t, 20000);
+    atomic_fetch_add(&many_done, 1);
+}
+
+static void many_change(void* args) {
+    int first;
+    memcpy(&first, args, sizeof(first));
+    while (!atomic_load(&many_over)) {
+        KrTlsCert all[2] = {as_cert(&many_pems[first]), as_cert(&many_pems[1 - first])};
+        IS(kr_tls_server_change(many_server, all, 2), 0, "other ones");
+        kr_task_sleep_ms(1);
+    }
+}
+
+static void serve_many(void) {
+    static Visitor all[MANY];
+    many_pems[0] = make("zero", HOSTS);
+    many_pems[1] = make("one", HOSTS);
+    KrTlsCert cert = as_cert(&many_pems[0]);
+    IS(kr_tls_server(&cert, 1, lit("http/1.1"), &many_server), 0, "server");
+    for (int i = 0; i < 2; i++) kr_spawn(many_change, &i, sizeof(i));
+    for (int i = 0; i < MANY; i++) {
+        all[i] = (Visitor){.host = "kraken.test", .sends = (size_t)i * 1000, .offers = "\x08http/1.1"};
+        int fd = arrives(&all[i]);
+        kr_spawn(many_serve, &fd, sizeof(fd));
+    }
+    int64_t from = kr_time_timer_ns();
+    while (atomic_load(&many_done) < MANY) {
+        CHECK(ms_since(from) < 120000, "all of them");
+        kr_time_sleep_ms(1);
+    }
+    atomic_store(&many_over, true);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+    for (int i = 0; i < MANY; i++) {
+        gone(&all[i]);
+        CHECK(all[i].reason == 0 && all[i].goodbye && strcmp(all[i].inside, "http/1.1") == 0, "a happy visitor");
+    }
+    kr_tls_server_drop(&many_server);
+    drop_pem(&many_pems[0]);
+    drop_pem(&many_pems[1]);
+}
+
 /* ---- texts ---- */
 
 static void texts(void) {
-    for (int err = KR_ERR_TLS_BROKEN; err <= KR_ERR_TLS_CUT; err++) {
+    for (int err = KR_ERR_TLS_OTHER_KEY; err <= KR_ERR_TLS_CUT; err++) {
         KrStr text = kr_tls_err_text(err);
         KrStr other = kr_err_text(-899);
         CHECK(text.len > 10 && (text.len != other.len || memcmp(text.ptr, other.ptr, text.len) != 0), "a text");
@@ -805,6 +1520,14 @@ int main(int argc, char** argv) {
         CHECK(kr_tasks_wait(180000), "the task ends");
     } else if (strcmp(mode, "many") == 0) many();
     else if (strcmp(mode, "system") == 0) both(system_refuses);
+    else if (strcmp(mode, "serve_talks") == 0) both(serve_talks);
+    else if (strcmp(mode, "serve_hosts") == 0) both(serve_hosts);
+    else if (strcmp(mode, "serve_alpn") == 0) both(serve_alpn);
+    else if (strcmp(mode, "serve_certs") == 0) both(serve_certs);
+    else if (strcmp(mode, "serve_refuses") == 0) both(serve_refuses);
+    else if (strcmp(mode, "serve_pieces") == 0) both(serve_pieces);
+    else if (strcmp(mode, "serve_stops") == 0) serve_stops();
+    else if (strcmp(mode, "serve_many") == 0) serve_many();
     else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
     else if (strcmp(mode, "system_many") == 0) system_many();
