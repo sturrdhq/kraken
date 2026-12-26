@@ -1285,24 +1285,7 @@ impl<'a> Printer<'a> {
         match &stmt.kind {
             StmtKind::Let {
                 mutable, ty, value, ..
-            } => {
-                let mut docs = vec![self.tok(), text(" ")];
-                if *mutable {
-                    docs.push(self.tok());
-                    docs.push(text(" "));
-                }
-                docs.push(self.tok());
-                if let Some(ty) = ty {
-                    docs.push(self.tok());
-                    docs.push(text(" "));
-                    docs.push(self.type_expr(ty));
-                }
-                docs.push(text(" "));
-                docs.push(self.tok());
-                docs.push(text(" "));
-                docs.push(self.expr(value));
-                concat(docs)
-            }
+            } => self.let_value(*mutable, ty.as_ref(), value),
             StmtKind::Assign { target, value, .. } => concat(vec![
                 self.expr(target),
                 text(" "),
@@ -1338,6 +1321,26 @@ impl<'a> Printer<'a> {
             }
             StmtKind::Expr { expr, .. } => self.expr(expr),
         }
+    }
+
+    /// Prints `let x = value`.
+    fn let_value(&mut self, mutable: bool, ty: Option<&TypeExpr>, value: &Expr) -> Doc {
+        let mut docs = vec![self.tok(), text(" ")];
+        if mutable {
+            docs.push(self.tok());
+            docs.push(text(" "));
+        }
+        docs.push(self.tok());
+        if let Some(ty) = ty {
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.type_expr(ty));
+        }
+        docs.push(text(" "));
+        docs.push(self.tok());
+        docs.push(text(" "));
+        docs.push(self.expr(value));
+        concat(docs)
     }
 
     /// Prints the expression before a `{`. A run of operators that needs several lines pushes the
@@ -1453,6 +1456,9 @@ impl<'a> Printer<'a> {
                 group(concat(vec![cond, indent(concat(rest))]))
             }
             ExprKind::If { .. } => self.whole_if(None, expr),
+            ExprKind::Let {
+                mutable, ty, value, ..
+            } => self.let_value(*mutable, ty.as_deref(), value),
             ExprKind::When { scrutinee, arms } => {
                 let word = self.tok();
                 let head = self.header(scrutinee);
@@ -2278,6 +2284,19 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             "if a {\n    x()\n} else if b {\n    y()\n} else {\n    z()\n}"
         );
         assert_eq!(body("if a { return }"), "if a { return }");
+        // An `if` that asks if there is a value.
+        let short = "if let x = f(1) { print(x) } else { print(0) }";
+        assert_eq!(body("if let   x=f( 1 )\n{print(x)}else{print(0)}"), short);
+        assert_eq!(
+            body("if let mut x : u8=f(1){\nx+=1\n}else if let y=&g{print(y)}"),
+            "if let mut x: u8 = f(1) {\n    x += 1\n} else if let y = &g {\n    print(y)\n}"
+        );
+        assert_eq!(
+            body(
+                "if let user = find_the_user_account(first_name_value, last_name_value, email_address_value, 12) { go() }"
+            ),
+            "if let user = find_the_user_account(\n    first_name_value,\n    last_name_value,\n    email_address_value,\n    12,\n) {\n    go()\n}"
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// Wrong uses of `if let x = f(); x < 50 { ... }`. Each must be refused, with the error after `//>` first.
+// Wrong uses of `if let x = f(); x < 50 { ... }` and of `if let x = f() { ... }`. Each must be refused, with the error after `//>` first.
 === gone_after_the_last_brace
 fn main() {
     if let x = 3; x < 50 { print(x) } else { print(x + 1) }
@@ -100,3 +100,126 @@ fn main() {
     if let x = load(); x > 1 { print(x) }
 }
 //> unhandled error from `load`
+=== a_value_that_is_never_none
+fn main() {
+    if let x = 3 { print(x) }
+}
+//> this `if` needs a condition, because `i64` is never `none`
+=== a_value_that_is_always_none
+fn main() {
+    if let x = none { print(1) }
+}
+//> this is always `none`
+=== not_there_in_else
+fn half(n: int) -> int? { return n % 2 == 0 ? n / 2 : none }
+
+fn main() {
+    if let x = half(3) { print(x) } else { print(x) }
+}
+//> cannot find variable `x`
+=== not_there_in_the_next_if
+fn half(n: int) -> int? { return n % 2 == 0 ? n / 2 : none }
+
+fn main() {
+    if let x = half(3) { print(x) } else if x > 3 { print(1) }
+}
+//> cannot find variable `x`
+=== an_error_with_an_optional
+fn load() -> int? fails str { return 3 }
+
+fn main() {
+    if let x = load() { print(x) }
+}
+//> unhandled error from `load`
+=== a_value_of_another_type
+fn main() {
+    let o: int? = 5
+    if let x: str = o { print(x) }
+}
+//> type mismatch: expected `str`, found `i64`
+=== a_value_without_else_for_none
+fn main() {
+    let o: int? = 5
+    let k = if let x = o { x }
+    print(k)
+}
+//> `if` expression used as a value must have an `else` branch
+=== cannot_change_what_is_inside
+fn main() {
+    let o: int? = 5
+    if let x = o { x += 1 }
+}
+//> cannot assign to `x` because it is not mutable
+=== moved_into_the_block
+fn main() {
+    let o: str? = str("abc")
+    if let x = o { print(x) } else { print("none") }
+    print(o)
+}
+//> `o` may have already been moved
+=== moved_in_the_round_before
+fn main() {
+    let o: str? = str("abc")
+    for _ in 0..2 { if let x = o { print(x) } }
+}
+//> `o` may have already been moved
+=== changed_while_x_points_into_it
+fn main() {
+    let mut o: str? = str("abc")
+    if let x = &o { o = none; print(x) }
+}
+//> cannot reassign `o` while it is borrowed
+=== a_map_that_changes_while_x_points_into_it
+fn main() {
+    let mut m: [int: str] = [1: str("a")]
+    if let x = m.get(1) { m[2] = str("b"); print(x) }
+}
+//> cannot mutate `m` while it is borrowed
+=== a_pointer_into_the_new_value_as_the_result
+fn text(n: int) -> str? { return n > 0 ? str("abc") : none }
+
+fn main() {
+    let p: &str = if let x = text(1) { &x } else { "" }
+    print(p)
+}
+//> block result borrows data that is dropped at the end of this block
+=== a_pointer_into_the_new_value_as_an_argument
+fn text(n: int) -> str? { return n > 0 ? str("abc") : none }
+
+fn main() { print(if let x = text(1) { &x } else { "" }) }
+//> block result borrows data that is dropped at the end of this block
+=== a_pointer_into_a_list_that_nothing_keeps
+fn names() -> [str] { return [str("abc")] }
+
+fn main() {
+    let mut p = ""
+    if let x = names().get(0) { p = x }
+    print(p)
+}
+//> cannot assign a shorter-lived borrow into `p`
+=== a_pointer_in_a_new_value_that_is_given_back
+struct View { text: &str }
+
+fn view(text: &str) -> View? { return View(text: text) }
+
+fn get(n: int) -> &str {
+    if let v = view(&f"new{n}") { return v.text }
+    return ""
+}
+
+fn main() { print(get(1)) }
+//> cannot return a borrow of a local variable
+=== used_while_a_new_value_can_change_it
+struct Pen {
+    out: &mut [int]
+
+    auto fn close(self) { self.out.push(9) }
+}
+
+fn pen(out: &mut [int]) -> Pen? { return Pen(out: out) }
+
+fn main() {
+    let mut out = [1]
+    if let x = pen(&mut out) { print(out) }
+}
+//> cannot use `out` while it is mutably borrowed

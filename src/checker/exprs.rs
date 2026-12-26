@@ -252,6 +252,8 @@ impl<'a> FnChecker<'a> {
                 let (info, _) = self.check_block(block, expected, in_value_pos);
                 info
             }
+
+            ExprKind::Let { .. } => unreachable!("`check_if_expr` checks the `let` of an `if`"),
         };
 
         let branches = match expr.kind {
@@ -1102,25 +1104,44 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let open = self.temp_count;
-        let mut c = self.check_expr(cond, Some(&Type::Bool));
-        self.needs_value(&mut c, cond);
-        self.close_temps(open);
-        if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-            self.report(Diagnostic::error(
-                format!("`if` condition must be `bool`, found `{}`", c.ty),
-                cond.span,
-            ).with_code("condition-type"));
+        let kept = self.if_let_variable(cond);
+        // In `if let x = o { .. }`, `o` only moves if there is something in it.
+        let moved = kept.as_ref().and_then(|kept| kept.moved.clone());
+        if kept.is_none() {
+            let mut c = self.check_expr(cond, Some(&Type::Bool));
+            self.needs_value(&mut c, cond);
+            self.close_temps(open);
+            if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
+                self.report(Diagnostic::error(
+                    format!("`if` condition must be `bool`, found `{}`", c.ty),
+                    cond.span,
+                ).with_code("condition-type"));
+            }
         }
 
-        let snap = self.snapshot_vars();
+        let mut snap = self.snapshot_vars();
         let base_len = snap.len();
         // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
         self.skip_spans.push(span);
-        let (then_info, then_div) = self.check_block(then_branch, expected, expect_value);
+        let (then_info, then_div) = match kept {
+            None => self.check_block(then_branch, expected, expect_value),
+            Some(kept) => {
+                let temps = self.open_temps.clone();
+                let found = self.check_block_with(kept, then_branch, expected, expect_value);
+                self.close_temps(open);
+                // The new values made for `value` close before `else`.
+                self.open_temps = temps;
+                found
+            }
+        };
         self.skip_spans.pop();
         let after_then = self.snapshot_vars();
 
+        if let Some((id, var)) = moved {
+            snap[id] = var;
+        }
         self.restore_vars(snap);
+        self.close_temps(open);
         let (else_info, else_div) = match else_branch {
             Some(ElseBranch::Block(b)) => {
                 let branch_exp = if expect_value && !then_div {
@@ -1166,6 +1187,60 @@ impl<'a> FnChecker<'a> {
         }
         self.merge_branch_expr_infos(then_info, else_info, expected, span)
             .leave_branch(base_len)
+    }
+
+    /// The variable of `if let x = value { .. }`, if that is the condition. It gets what `x` gets in
+    /// `let x = value else { .. }`.
+    fn if_let_variable(&mut self, cond: &'a Expr) -> Option<IfLet<'a>> {
+        let ExprKind::Let { mutable, name, ty, value } = &cond.kind else {
+            return None;
+        };
+        let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+        let before = match &value.kind {
+            ExprKind::Ident(name) => self.lookup_var(name).map(|id| (id, self.vars[id].clone())),
+            _ => None,
+        };
+        let (mut info, _, is_right) = self.unwrap_else_scrutinee_with_err(value, Unwrap::If(name), annotated.as_ref(), cond.span);
+        let ty = match &annotated {
+            Some(wanted) if is_right => self.check_assignable_type(wanted, &mut info, value.span),
+            Some(wanted) => wanted.clone(),
+            None if is_right => self.finalize_inferred_type(&info.ty, value.span),
+            None => Type::Error,
+        };
+        self.consume_value(&info, value.span);
+        Some(IfLet { name, mutable: *mutable, ty, value, info, moved: before })
+    }
+
+    /// Checks the first block of `if let x = value { .. }`, with `x` in it.
+    fn check_block_with(
+        &mut self,
+        kept: IfLet<'a>,
+        block: &'a Block,
+        expected: Option<&Type>,
+        expect_value: bool,
+    ) -> (ExprInfo, bool) {
+        let IfLet { name, mutable, ty, value, info, .. } = kept;
+        self.push_scope();
+        let first_var = self.vars.len();
+        let write_depth = match self.registry.mut_ref_inner_types(&ty).is_empty() {
+            true => self.block_depth,
+            false => info.write_depth.min(self.block_depth),
+        };
+        let depth = info.value_depth;
+        let mut holds = self.pointers_in(info);
+        dedup_borrows(&mut holds);
+        self.define_var(name, ty, mutable, depth, write_depth, holds);
+        self.first_values.insert(name.span, value);
+
+        let (info, diverges) = self.check_block(block, expected, expect_value);
+        if !diverges {
+            if expect_value {
+                self.check_block_result(&info, block.span);
+            }
+            self.leave(first_var, &info.borrowed_vars, Way::End, block.span);
+        }
+        self.pop_scope();
+        (info, diverges)
     }
 
     pub(super) fn check_when_expr(
@@ -2214,7 +2289,7 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, false, expected, span);
+        let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: false }, expected, span);
         if !unwrap_ok {
             let _ = self.check_expr(fallback, expected);
             return ExprInfo::error();
@@ -2257,7 +2332,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let has_binding = binding.is_some();
         let (unwrapped, err_meta, ok) =
-            self.unwrap_else_scrutinee_with_err(inner, has_binding, expected, span);
+            self.unwrap_else_scrutinee_with_err(inner, Unwrap::Else { has_name: has_binding }, expected, span);
         if !ok {
             self.push_scope();
             if let Some(b) = binding {
@@ -2347,10 +2422,11 @@ impl<'a> FnChecker<'a> {
     pub(super) fn unwrap_else_scrutinee_with_err(
         &mut self,
         inner: &'a Expr,
-        has_err_binding: bool,
+        way: Unwrap,
         expected: Option<&Type>,
         span: Span,
     ) -> (ExprInfo, Option<ErrMeta>, bool) {
+        let has_err_binding = matches!(way, Unwrap::Else { has_name: true });
         // Special form: `&mut n1.next else { ... }` borrows `&mut Node` when `n1.next: Node?` (or `&mut Node?`).
         if let ExprKind::Unary {
             op: UnaryOp::RefMut,
@@ -2421,14 +2497,22 @@ impl<'a> FnChecker<'a> {
             info = self.behind_pointers(&info, inner.span);
         }
         if matches!(&info.ty, Type::Optional(item) if **item == Type::Unknown) {
+            let help = match way {
+                Unwrap::Else { .. } => "use only the part after `else`",
+                Unwrap::If(_) => "leave out this block, because it never runs",
+            };
             self.report(
                 Diagnostic::error("this is always `none`", inner.span)
                     .with_code("always-none")
-                    .with_help("use only the part after `else`"),
+                    .with_help(help),
             );
             return (ExprInfo::error(), None, false);
         }
         match info.ty.clone() {
+            ty @ Type::Fallible { .. } if matches!(way, Unwrap::If(_)) => {
+                self.reject_unhandled_fallible(&ty, inner);
+                (ExprInfo::error(), None, false)
+            }
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {
                     let can_try = self.error_type.as_ref() == Some(&*err);
@@ -2535,16 +2619,47 @@ impl<'a> FnChecker<'a> {
                 )
             }
             other => {
-                self.report(Diagnostic::error(
-                    format!(
-                        "`else` requires an optional (`T?`) or `fails` expression, found `{other}`"
-                    ),
-                    span,
-                ).with_code("wrong-else"));
+                let found = match way {
+                    Unwrap::Else { .. } => Diagnostic::error(
+                        format!("`else` requires an optional (`T?`) or `fails` expression, found `{other}`"),
+                        span,
+                    )
+                    .with_code("wrong-else"),
+                    Unwrap::If(_) if other == Type::Void => self.gives_nothing(inner),
+                    Unwrap::If(_) if other.is_never() => {
+                        Diagnostic::error("this never gives a value", inner.span).with_code("condition-type")
+                    }
+                    Unwrap::If(Ident { name, .. }) => {
+                        let message = format!("this `if` needs a condition, because `{other}` is never `none`");
+                        let help = format!("write the condition after a `;`, as in `if let {name} = ...; {name} < 50 {{ ... }}`");
+                        Diagnostic::error(message, inner.span).with_code("condition-type").with_help(help)
+                    }
+                };
+                self.report(found);
                 (ExprInfo::error(), None, false)
             }
         }
     }
+}
+
+/// What takes the value out of a `T?`.
+#[derive(Clone, Copy)]
+pub(super) enum Unwrap<'e> {
+    /// `value else ..`, or `value else name { .. }`.
+    Else { has_name: bool },
+    /// `if let name = value { .. }`.
+    If(&'e Ident),
+}
+
+/// The variable of `if let x = value { .. }`, before the block.
+struct IfLet<'a> {
+    name: &'a Ident,
+    mutable: bool,
+    ty: Type,
+    value: &'a Expr,
+    info: ExprInfo,
+    /// If `value` is a variable: that variable as it was before.
+    moved: Option<(VarId, VarInfo)>,
 }
 
 /// False if working out `expr`, which gives a `bool`, only reads variables.

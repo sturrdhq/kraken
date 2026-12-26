@@ -749,17 +749,16 @@ impl<'a> Repair<'a> {
         }
         // `let all = &xs`, or `for x in &xs`.
         let (mut source, mut written) = (None, None);
+        let in_front_of_else = |value: &'a Expr| match &value.kind {
+            ExprKind::ElseBlock { expr, .. } | ExprKind::ElseValue { expr, .. } => &**expr,
+            _ => value,
+        };
         self.each_around(at, &mut |node| match node {
             Node::Stmt(stmt) => match &stmt.kind {
                 StmtKind::Let {
                     name, ty, value, ..
                 } if name.span == symbol.span => {
-                    source = Some(match &value.kind {
-                        ExprKind::ElseBlock { expr, .. } | ExprKind::ElseValue { expr, .. } => {
-                            &**expr
-                        }
-                        _ => value,
-                    });
+                    source = Some(in_front_of_else(value));
                     written = ty.as_ref();
                 }
                 // Nothing can change the keys of a map.
@@ -773,7 +772,15 @@ impl<'a> Repair<'a> {
                 }
                 _ => {}
             },
-            Node::Expr(_) => {}
+            Node::Expr(expr) => match &expr.kind {
+                ExprKind::Let {
+                    name, ty, value, ..
+                } if name.span == symbol.span => {
+                    source = Some(in_front_of_else(value));
+                    written = ty.as_deref();
+                }
+                _ => {}
+            },
         });
         let source = source?;
         let place = source.behind_ref()?;
@@ -1005,6 +1012,7 @@ fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::TypeArgs { object: inner, .. }
         | ExprKind::Field { object: inner, .. }
+        | ExprKind::Let { value: inner, .. }
         | ExprKind::Try(inner) => all(&[inner]),
         ExprKind::Binary { left, right, .. } => all(&[left, right]),
         ExprKind::Index { object, index } => all(&[object, index]),
@@ -1736,6 +1744,11 @@ mod tests {
                 "fn main() { let mut o: [int]? = [1]; let xs = &o else { return }; xs.push(1) }",
                 "Write `&mut o`",
                 "fn main() { let mut o: [int]? = [1]; let xs = &mut o else { return }; xs.push(1) }",
+            ),
+            (
+                "fn main() { let mut o: [int]? = [1]; if let xs = &o { xs.push(1) } }",
+                "Write `&mut o`",
+                "fn main() { let mut o: [int]? = [1]; if let xs = &mut o { xs.push(1) } }",
             ),
             // `r` itself stays the same.
             (

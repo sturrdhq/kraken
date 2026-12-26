@@ -5400,6 +5400,10 @@ impl Around<'_> {
                 self.expr(then_expr);
                 self.expr(else_expr);
             }
+            ExprKind::Let { ty, value, .. } => {
+                ty.iter().for_each(|ty| self.ty(ty));
+                self.expr(value);
+            }
             ExprKind::If {
                 cond,
                 then_branch,
@@ -5921,6 +5925,38 @@ fn return_it() {}
             assert_eq!(found.iter().any(|name| name == "user"), is_there, "{line}");
         }
         let used = "if let user = &us[0]; us|er.age > 1 { print(user.age) } else if user.age > 0 { print(user.name) }";
+        assert_eq!(hover(&program(used)), "```kraken\nlet user: &User\n```");
+        let renamed = used.replace("us|er", "user").replace("user", "first");
+        let reply = ask(&program(used), "rename", vec![("newName", "first".into())]);
+        let edits = reply.get("result").get("changes").get(URI);
+        assert_eq!(edited(&program(used), edits), program(&renamed));
+    }
+
+    /// `if let x = f() { .. }`, where `x` is only there in the first block.
+    #[test]
+    fn if_there_is_a_value() {
+        let program = |body: &str| format!("{TYPES}fn main(us: [User]) {{\n    {body}\n}}\n");
+        for line in [
+            "if let u = us.get(0) { u.| }",
+            "if let u = us.get(0) { u.",
+            "if let u = us.get(0) { print(u.|) }",
+            "if let a = us.get(1) { print(1) } else if let u = us.get(0) { u.| }",
+            "let a = if let u = us.get(0) { u.| } else { 1 }",
+        ] {
+            let line = if line.contains('|') { line.to_string() } else { format!("{line}|") };
+            assert_eq!(labels(&program(&line)), ["name", "age", "copy"], "{line}");
+        }
+        for (line, is_there) in [
+            ("if let user = us.get(0) { u| }", true),
+            ("if let user = u|", false),
+            ("if let user = us.get(0) { print(1) } else if u|", false),
+            ("if let user = us.get(0) { print(1) } else { u| }", false),
+            ("if let user = us.get(0) { print(1) }\n    u|", false),
+        ] {
+            let found = labels(&program(line));
+            assert_eq!(found.iter().any(|name| name == "user"), is_there, "{line}");
+        }
+        let used = "if let user = us.get(0) { print(us|er.age, user.name) } else { print(us.len()) }";
         assert_eq!(hover(&program(used)), "```kraken\nlet user: &User\n```");
         let renamed = used.replace("us|er", "user").replace("user", "first");
         let reply = ask(&program(used), "rename", vec![("newName", "first".into())]);
