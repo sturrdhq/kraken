@@ -1764,6 +1764,13 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        // `int.area`, from an `impl` for a built-in type
+        if let Some(owner) = self.built_in_named(object).filter(|owner| !is_built_in_member(owner, &field.name))
+            && let Some(function) = self.check_member_value(&owner, field, None, expected)
+        {
+            self.findings.names.insert(object.span, owner);
+            return function;
+        }
         // 1. Numeric type constants & unit enum variants
         let type_name = match (self.named_type(object), &object.kind) {
             (Some(Named::Type(name)), _) => Some(name),
@@ -1789,11 +1796,11 @@ impl<'a> FnChecker<'a> {
         if let Some(type_name) = &type_name {
             if let Some(it) = IntType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" => ExprInfo::primitive(Type::Int(it)),
+                    name if IntType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Int(it)),
                     _ => {
                         let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max"].map(|name| (name, Span::default()));
+                        let known = IntType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -1801,11 +1808,11 @@ impl<'a> FnChecker<'a> {
             }
             if let Some(ft) = FloatType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" | "inf" | "nan" => ExprInfo::primitive(Type::Float(ft)),
+                    name if FloatType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Float(ft)),
                     _ => {
                         let message = format!("float type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                        let known = FloatType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
