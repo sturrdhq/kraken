@@ -557,23 +557,41 @@ static void parts_pace(void) {
     kr_time_sleep_ms(2);
     kr_net_pace_sent(&p, 99);
     CHECK(p.limit == second, "the next part has just started");
-    kr_net_pace_sent(&p, 251); /* 450 in all */
+    kr_net_pace_sent(&p, 251);
     CHECK(p.limit > second, "more than one part at once");
     int64_t third = p.limit;
     kr_time_sleep_ms(2);
-    kr_net_pace_sent(&p, 49);
-    CHECK(p.limit == third, "499");
+    kr_net_pace_sent(&p, 99);
+    CHECK(p.limit == third, "what was too much does not count for the next part");
     kr_net_pace_sent(&p, 1);
-    CHECK(p.limit > third, "500");
+    CHECK(p.limit > third, "100 bytes are enough again");
 
     p = kr_net_pace(SIZE_MAX, 60000);
     first = p.limit;
     kr_time_sleep_ms(2);
     kr_net_pace_sent(&p, SIZE_MAX / 2);
     CHECK(p.limit == first, "one limit for everything");
+    CHECK(p.early == KR_TIME_NEVER && kr_net_pace_next(&p) == first, "no early try, the time never starts again");
     p = kr_net_pace(1, -1);
     kr_net_pace_sent(&p, 5);
-    CHECK(p.limit == KR_TIME_NEVER, "no limit");
+    CHECK(p.limit == KR_TIME_NEVER && kr_net_pace_next(&p) == KR_TIME_NEVER, "no limit");
+
+    /* The early try comes once for each start. */
+    p = kr_net_pace(100, 60000);
+    CHECK(p.limit - p.early >= 58900 * 1000000ll && p.limit - p.early <= 59000 * 1000000ll, "after a second");
+    p = kr_net_pace(100, 200);
+    for (int i = 0; i < 2; i++) {
+        int64_t next = kr_net_pace_next(&p);
+        CHECK(next == p.early || kr_time_left(p.early) == 0 || p.early == KR_TIME_NEVER, "first the early try");
+        kr_time_sleep_ms(21); /* a tenth, and a little more */
+        kr_net_pace_sent(&p, 99);
+        CHECK(kr_net_pace_next(&p) == p.limit, "then only the last one");
+        first = p.limit;
+        kr_net_pace_sent(&p, 99);
+        CHECK(p.limit == first && kr_net_pace_next(&p) == first, "what came before the early try does not count");
+        kr_net_pace_sent(&p, 1);
+        CHECK(p.limit > first && p.early < p.limit, "again after a part");
+    }
 }
 
 static int write_to(Taker* t, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
@@ -606,6 +624,25 @@ static void slowly(KrStrView first, KrStrView rest, Taker how, size_t part, int6
         kr_str_drop(&t.got);
     }
     CHECK(err == 0, "slow, but fast enough");
+}
+
+/* Nobody reads anything. The time may not start again because the system has moved bytes on by itself.
+ * On a busy computer it can take longer, so it can try again. */
+static void parts_nobody_reads(KrStrView much) {
+    enum { LIMIT_MS = 1000 };
+    int64_t took_ms = LONG_MAX;
+    for (int i = 0; i < 4 && took_ms > LIMIT_MS * 8 / 5; i++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        int64_t start = kr_time_timer_ns();
+        CHECK(kr_net_write_parts(a, lit("x"), much, 65536, LIMIT_MS) == ETIMEDOUT, "nobody reads");
+        took_ms = ms_since(start);
+        CHECK(took_ms >= LIMIT_MS, "not before the limit");
+        kr_sys_close(&a);
+        kr_sys_close(&b);
+    }
+    CHECK(took_ms <= LIMIT_MS * 8 / 5, "the limit counts twice");
 }
 
 static void parts_large(void) {
@@ -644,6 +681,8 @@ static void parts_large(void) {
     CHECK(write_to(&t, view(&first), view(&rest), 1000000, 200) == ETIMEDOUT, "too slow");
     CHECK(t.took_ms >= 200 && t.got.len > 0 && t.got.len < 5000000, "after the limit");
     kr_str_drop(&t.got);
+
+    parts_nobody_reads(view(&rest));
 
     /* The reader leaves in the middle. */
     int a;

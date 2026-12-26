@@ -196,9 +196,11 @@ static void* serve(void* arg) {
  *
  * A Mac has about 16,000 ports, and each one is blocked for 30 seconds after its use. So most
  * connections do not need one. */
+static atomic_bool only_tcp;
+
 static void pair(int* a, int* b) {
     static atomic_uint count;
-    if (atomic_fetch_add(&count, 1) % 4 != 0) {
+    if (!atomic_load(&only_tcp) && atomic_fetch_add(&count, 1) % 4 != 0) {
         int both[2];
         CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, both) == 0, "a pair");
         *a = both[0];
@@ -2298,6 +2300,30 @@ static void slowly(KrStrView first, KrStrView rest, Taker how, size_t part, int6
     IS(err, 0, "slow, but fast enough");
 }
 
+/* Nobody reads anything. The time may not start again because the system has moved bytes on by itself.
+ * That only happens with TCP. On a busy computer it can take longer, so it can try again. */
+static void parts_nobody_reads(void) {
+    enum { LIMIT_MS = 1000, MUCH = 20000000 };
+    uint8_t* much = calloc(1, MUCH);
+    CHECK(much != NULL, "memory");
+    int64_t took_ms = INT64_MAX;
+    atomic_store(&only_tcp, true);
+    for (int i = 0; i < 4 && took_ms > LIMIT_MS * 8 / 5; i++) {
+        KrTls* ours;
+        KrTls* theirs;
+        meet(&ours, &theirs);
+        int64_t from = kr_time_timer_ns();
+        IS(kr_tls_write_parts(ours, lit("x"), (KrStrView){much, MUCH}, 1000, LIMIT_MS), ETIMEDOUT, "nobody reads");
+        took_ms = ms_since(from);
+        CHECK(took_ms >= LIMIT_MS, "not before the limit");
+        kr_tls_close(&ours);
+        kr_tls_close(&theirs);
+    }
+    atomic_store(&only_tcp, false);
+    CHECK(took_ms <= LIMIT_MS * 8 / 5, "the limit counts twice");
+    free(much);
+}
+
 /* Two texts at once, with a limit for each part. */
 static void parts(void) {
     enum { MOST = 3000000 };
@@ -2342,12 +2368,15 @@ static void parts(void) {
     rest.len = 1500000;
     slowly(first, rest, (Taker){.step = 16384, .pause_ms = 40, .room = 400000}, 16384, 250);
     rest.len = MOST - 100;
+    /* Now what is left of them is less than a part, so the last try has to send more than that. */
+    slowly(first, rest, (Taker){.step = 32768, .pause_ms = 30, .room = 800000}, 140000, 250);
 #endif
 
     /* Now it takes less than a part within the limit, but it never stops. */
     Taker taker = {.step = 1000, .pause_ms = 1, .room = 32768};
     IS(write_to(&taker, first, rest, 1000000, 200), ETIMEDOUT, "too slow");
     CHECK(taker.took_ms >= 200 && taker.all > 0 && taker.all < MOST, "after the limit");
+    parts_nobody_reads();
     meet_end();
 }
 

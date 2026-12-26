@@ -726,24 +726,55 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     }
 }
 
-/* How long a write may take. The time starts again whenever the bytes that were sent pass the next
- * multiple of `part`. */
+/* How long a write may take. The time starts again after `part` bytes.
+ *
+ * Linux only reports room when a third of all is free. Until the other side has taken so much, the
+ * limit can be over. So a write also tries when nothing was reported:
+ * - At the end of the limit, for somebody who has taken enough by then.
+ * - Once early. After the first bytes, the system still moves some of them on to the other side by
+ *   itself. If the last try were the first to find that room, the time would start again for
+ *   somebody who reads nothing.
+ *
+ * The bytes are counted from 0 when the time starts, and again after the early try. If nobody reads,
+ * macOS still takes some KB about 5 seconds after the others. Together with earlier ones, they could
+ * be enough for a part. */
 typedef struct KrNetPace {
     int64_t timeout_ms;
     int64_t limit;
+    int64_t early; /* when to try early, or KR_TIME_NEVER */
     size_t part;
-    size_t since; /* bytes since the last multiple */
+    size_t since; /* bytes that count for the next part */
 } KrNetPace;
 
+#define KR_NET_EARLY_MS 1000 /* or a tenth of the limit, if that is less */
+
+KR_UNUSED static void kr_net_pace_start(KrNetPace* pace) {
+    int64_t tenth = pace->timeout_ms / 10;
+    bool starts_again = pace->timeout_ms > 0 && pace->part < SIZE_MAX;
+    pace->limit = kr_time_limit(pace->timeout_ms);
+    pace->early = starts_again ? kr_time_limit(tenth < KR_NET_EARLY_MS ? tenth : KR_NET_EARLY_MS) : KR_TIME_NEVER;
+}
+
 KR_UNUSED static KrNetPace kr_net_pace(size_t part, int64_t timeout_ms) {
-    return (KrNetPace){timeout_ms, kr_time_limit(timeout_ms), part, 0};
+    KrNetPace pace = {.timeout_ms = timeout_ms, .part = part};
+    kr_net_pace_start(&pace);
+    return pace;
 }
 
 KR_UNUSED static void kr_net_pace_sent(KrNetPace* pace, size_t len) {
     pace->since += len;
     if (pace->since < pace->part) return;
-    pace->since %= pace->part;
-    pace->limit = kr_time_limit(pace->timeout_ms);
+    pace->since = 0;
+    kr_net_pace_start(pace);
+}
+
+/* Until when to wait for room before the next try. */
+KR_UNUSED static int64_t kr_net_pace_next(KrNetPace* pace) {
+    if (kr_time_left(pace->early) == 0) {
+        pace->early = KR_TIME_NEVER;
+        pace->since = 0;
+    }
+    return pace->early < pace->limit ? pace->early : pace->limit;
 }
 
 /* What is left of two texts after their first `done` bytes, the part in `first` and the part in
@@ -774,8 +805,9 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
 
 /* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
  * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
- * take at least `part` bytes within the limit. After an error, some of it may have been sent, so
- * the connection is of no more use. */
+ * take at least `part` bytes within the limit. The system can report room late, after the other side
+ * has read 1 to 2 MB, so the limit has to be long enough for that. After an error, some of it may
+ * have been sent, so the connection is of no more use. */
 KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     if (part == 0) return EINVAL;
     KrNetPace pace = kr_net_pace(part, timeout_ms);
@@ -799,10 +831,8 @@ KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest,
         if (kr_time_left(pace.limit) == 0) return ETIMEDOUT;
         /* If the system took less than it got, there is no more room. */
         if (failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
-        int err = kr_net_again(fd, POLLOUT, pace.limit, false, seen);
-        /* Linux only reports room when a third of all is free. That can take longer than the limit,
-         * although the other side has taken enough. So this tries once more at the end. */
-        if (err != 0 && err != ETIMEDOUT) return err;
+        int err = kr_net_again(fd, POLLOUT, kr_net_pace_next(&pace), false, seen);
+        if (err != 0 && err != ETIMEDOUT) return err; /* after the time it tries, see KrNetPace */
     }
     return 0;
 }

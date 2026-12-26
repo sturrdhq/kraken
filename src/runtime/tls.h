@@ -1000,7 +1000,7 @@ KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
     bool late = kr_time_left(limit) == 0;
     int err = late ? ETIMEDOUT : kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, now->seen);
     /* Something can have arrived that nobody has heard about yet, or there can be room, see
-     * `kr_net_write_parts`. So try once more. */
+     * KrNetPace. So try once more. */
     bool tried = reads ? now->asked : late;
     if (err != 0 && (err != ETIMEDOUT || tried)) return err;
     now->must_ask = true;
@@ -1402,6 +1402,15 @@ KR_UNUSED static void kr_tls_stop_writing(KrTls* t, int err) {
     kr_sys_unlock(&t->lock);
 }
 
+/* `kr_tls_wait` for a write. It also returns 0 when it is time for the early try, see KrNetPace. */
+KR_UNUSED static int kr_tls_wait_to_write(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
+    int64_t until = kr_net_pace_next(pace);
+    int err = kr_tls_wait(t, now, until);
+    if (err != ETIMEDOUT || until == pace->limit) return err;
+    now->must_ask = true;
+    return 0;
+}
+
 /* Encrypted bytes are a few more than the bytes themselves. That makes no difference here. */
 KR_UNUSED static void kr_tls_sent(KrTlsTry* now, KrNetPace* pace) {
     kr_net_pace_sent(pace, now->sent);
@@ -1432,7 +1441,7 @@ KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
         if (now->err != 0) return now->err;
         kr_tls_sent(now, pace); /* also after the last bytes, because the caller looks at the limit too */
         if (rest == 0) return 0;
-        int err = full ? kr_tls_wait(t, now, pace->limit) : 0;
+        int err = full ? kr_tls_wait_to_write(t, now, pace) : 0;
         if (err != 0) return err;
     }
 }
@@ -1458,12 +1467,14 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest,
         }
         kr_tls_sent(&now, pace);
         if (n > 0) done += (size_t)n;
-        else err = kr_tls_wait(t, &now, pace->limit);
+        else err = kr_tls_wait_to_write(t, &now, pace);
         if (err == 0 && now.gathers > 0 && (done == all || done - flushed >= KR_TLS_GATHER)) {
             err = kr_tls_flush(t, &now, pace);
             flushed = done;
         }
-        if (err == 0 && done < all && n > 0 && kr_time_left(pace->limit) == 0) err = ETIMEDOUT;
+        /* The last try goes on until there is no more room, or it would only send what was left of the
+         * bytes before. A limit for everything has no such try. */
+        if (err == 0 && done < all && pace->part == SIZE_MAX && kr_time_left(pace->limit) == 0) err = ETIMEDOUT;
         if (err != 0) {
             /* A part of a message may be on its way, so nothing else can follow. */
             kr_tls_stop_writing(t, err);
