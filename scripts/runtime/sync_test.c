@@ -303,6 +303,10 @@ static Part part_new(int64_t number, KrChannel* sender) {
 
 static void side_free(KrChannel* c) {
     atomic_fetch_add(&channels_freed, 1);
+    /* Not a fair change while others look at it, so this is only right for the last. The checker on a Mac
+     * does not see a race with `free`, but it sees one with this. */
+    c->first++;
+    c->len++;
     kr_channel_free(c);
 }
 
