@@ -1126,8 +1126,12 @@ impl<'a> FnChecker<'a> {
                     let found = self.borrows_through(&ty, &through, &[], span);
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
+                        let before = self.vars[t.target].known_pointers();
                         self.store_borrows_in(t, holders, depth, &borrows, true, from);
-                        through.forget(t.target);
+                        // Most stores in a loop add nothing new after its first rounds.
+                        if self.vars[t.target].known_pointers() != before {
+                            through.forget(t.target);
+                        }
                     }
                 }
             }

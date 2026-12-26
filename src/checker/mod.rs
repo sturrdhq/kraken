@@ -434,6 +434,15 @@ impl VarInfo {
         self.closing != Closing::Nothing && !self.gone && !matches!(self.move_state, MoveState::Moved(_))
     }
 
+    /// Changes whenever something is added to the pointers in this variable, or to what is known about
+    /// them. Nothing is ever taken away while a call is checked, so equal counts mean equal pointers.
+    fn known_pointers(&self) -> (usize, usize, usize, usize) {
+        let entries = || self.holds_borrows.iter().chain(self.stored.iter().map(|s| &s.entry));
+        let several = entries().filter(|b| b.several).count();
+        let mixed = entries().filter(|b| b.came_in.is_none()).count();
+        (self.value_depth, entries().count(), several, mixed)
+    }
+
     /// True if closing this variable can change data that pointers made through it lead to.
     fn closing_changes(&self) -> bool {
         self.closing.changes() && self.still_closes()
