@@ -1,6 +1,6 @@
 // The examples from RFC 6234 and RFC 4231, and bytes that come in pieces.
-import encode_hex from "encoding"
-import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "hash"
+import encode_hex from "std/encoding"
+import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "std/hash"
 import to_bytes from "http"
 
 fn list(array: &[u8; 32]) -> [u8] {

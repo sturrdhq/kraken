@@ -2,7 +2,7 @@
 // connection. It prints the bytes of all answers. `run_tests.py` checks them in Python.
 //
 // The state records what the website asks for, so the tests can see that too.
-import { decode_hex, encode_hex } from "encoding"
+import { decode_hex, encode_hex } from "std/encoding"
 import { Limits, RequestReader, to_text } from "http"
 import { Formatted, Found, Hooks, Outcome, Program, Ran, Snippet, Trouble, Website } from "website"
 

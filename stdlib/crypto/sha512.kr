@@ -1,4 +1,4 @@
-import encode_hex from "encoding"
+import encode_hex from "std/encoding"
 
 /// Computes the FIPS 180-4 SHA-512 digest of `data`.
 pub fn sha512(data: &[u8]) -> [u8; 64] {
