@@ -93,9 +93,6 @@ fn run() fails str {
     try server.listen_on(listener)
 }
 
-fn main() {
-    run() else err {
-        os.eprint(&err)
-        os.exit(1)
-    }
+fn main() fails str {
+    try run()
 }
