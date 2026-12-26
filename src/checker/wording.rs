@@ -466,6 +466,9 @@ impl<'a> FnChecker<'a> {
             let change = if can_edit { format!(", or change `{name}` to `&str`") } else { String::new() };
             return Some(format!("pass an owned string with `str({text})`{change}"));
         }
+        if let Some(help) = self.c_conversion(expected, &actual.ty) {
+            return Some(help);
+        }
         if expected.is_numeric() && actual.ty.is_numeric() {
             return Some(format!("convert explicitly with `as {expected}`"));
         }

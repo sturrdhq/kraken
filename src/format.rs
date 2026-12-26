@@ -621,6 +621,7 @@ impl<'a> Printer<'a> {
                 Item::Fn(f) => self.fn_decl(f),
                 Item::Const(c) => self.const_decl(c),
                 Item::Test(t) => self.test_decl(t),
+                Item::Extern(block) => self.extern_decl(block),
             });
         }
         docs.push(self.drop_separators());
@@ -728,6 +729,20 @@ impl<'a> Printer<'a> {
         concat(vec![head, self.block(&t.body, BlockStyle::Auto)])
     }
 
+    /// Prints `extern "C" from "math.h" { ... }`.
+    fn extern_decl(&mut self, block: &ExternDecl) -> Doc {
+        let mut docs = Vec::new();
+        for _ in 0..4 {
+            docs.push(self.tok());
+            docs.push(text(" "));
+        }
+        docs.push(self.fields_in_braces(block.items.len(), &[], |p, i| match &block.items[i] {
+            Item::Fn(f) => p.fn_head(f),
+            _ => concat(vec![p.tok(), text(" "), p.tok()]),
+        }));
+        concat(docs)
+    }
+
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
         let head = concat(vec![
             self.public(s.is_pub),
@@ -817,6 +832,11 @@ impl<'a> Printer<'a> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
+        concat(vec![self.fn_head(f), text(" "), self.block(&f.body, BlockStyle::Auto)])
+    }
+
+    /// Prints a function up to its body.
+    fn fn_head(&mut self, f: &FnDecl) -> Doc {
         let mut docs = vec![self.fn_words(f)];
         docs.push(self.tok());
         docs.push(text(" "));
@@ -845,8 +865,6 @@ impl<'a> Printer<'a> {
             docs.push(self.type_expr(ty));
             docs.push(self.sources(from));
         }
-        docs.push(text(" "));
-        docs.push(self.block(&f.body, BlockStyle::Auto));
         concat(docs)
     }
 
@@ -937,6 +955,15 @@ impl<'a> Printer<'a> {
                     docs.push(self.tok());
                     docs.push(text(" "));
                 } else if matches!(self.toks[self.cur].kind, TokenKind::Amp | TokenKind::AmpAmp) {
+                    docs.push(text(" "));
+                }
+                docs.push(self.type_expr(inner));
+                concat(docs)
+            }
+            TypeKind::CPtr { mutable, inner } => {
+                let mut docs = vec![self.tok()];
+                if *mutable {
+                    docs.push(self.tok());
                     docs.push(text(" "));
                 }
                 docs.push(self.type_expr(inner));

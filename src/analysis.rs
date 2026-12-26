@@ -756,6 +756,8 @@ impl Ty {
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
+            // It has no parts and no methods, so its name is enough.
+            TypeKind::CPtr { .. } => Ty::Named(fmt_type(ty)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
             TypeKind::Fn(f) => {
                 let param = |p: &FnTypeParam| {
@@ -956,7 +958,7 @@ impl Ty {
     /// isn't known. This follows `is_assignable` in the checker.
     fn accepts(&self, actual: &Ty) -> bool {
         let actual = &actual.settled();
-        if self == actual || !self.is_known() || !actual.is_known() {
+        if self == actual || !self.is_known() || !actual.is_known() || self.is_c_pointer() {
             return true;
         }
         let shared = |wanted: &Ty| match (wanted, actual) {
@@ -976,6 +978,15 @@ impl Ty {
         match self {
             Ty::Opt(inner) => **inner == *actual || shared(inner),
             _ => shared(self),
+        }
+    }
+
+    /// True for `*T`, `*mut T` and those with a `?`. In a call to C, many types fit them.
+    fn is_c_pointer(&self) -> bool {
+        match self {
+            Ty::Named(name) => name.starts_with('*'),
+            Ty::Opt(inner) => inner.is_c_pointer(),
+            _ => false,
         }
     }
 
@@ -1047,7 +1058,7 @@ impl Ty {
             Ty::Ref { mutable, .. } => !mutable,
             Ty::Opt(inner) | Ty::Array(inner, _) => inner.copies(),
             Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) | Ty::Fn(_) => true,
-            other => other.is_primitive(),
+            other => other.is_primitive() || other.is_c_pointer(),
         }
     }
 
@@ -2214,11 +2225,7 @@ impl Walker {
         let mut ids = Vec::new();
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                let items = file
-                    .program
-                    .items
-                    .iter()
-                    .filter(|item| !matches!(item, Item::Test(_)));
+                let items = with_c_items(&file.program.items).filter(|item| !matches!(item, Item::Test(_)));
                 ids.extend(items.map(|item| walker.declare_name(item)));
             });
         }
@@ -2245,11 +2252,7 @@ impl Walker {
         let mut ids_iter = ids.into_iter();
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                let items = file
-                    .program
-                    .items
-                    .iter()
-                    .filter(|item| !matches!(item, Item::Test(_)));
+                let items = with_c_items(&file.program.items).filter(|item| !matches!(item, Item::Test(_)));
                 for (item, id) in items.zip(ids_iter.by_ref()) {
                     walker.declare_parts(item, id);
                     if let Item::Const(c) = item
@@ -2367,13 +2370,18 @@ impl Walker {
             Item::Enum(e) => (&e.name, Kind::Enum, e.span, e.is_pub),
             Item::Fn(f) => (&f.name, Kind::Fn, f.span, f.is_pub),
             Item::Const(c) => (&c.name, Kind::Const, c.span, c.is_pub),
-            Item::Test(_) => unreachable!("tests are skipped in declare"),
+            Item::Test(_) | Item::Extern(_) => unreachable!("skipped in declare"),
+        };
+        let is_c = match item {
+            Item::Struct(s) => s.is_c,
+            Item::Fn(f) => f.is_c,
+            _ => false,
         };
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
         let items = &mut self.modules[self.module];
         items.entry(name.name.clone()).or_insert(id);
-        if kind != Kind::Const {
+        if kind != Kind::Const && !is_c {
             self.check_case(id, kind != Kind::Fn);
         }
         id
@@ -2391,7 +2399,7 @@ impl Walker {
             Item::Struct(s) => (&s.type_params, s.span),
             Item::Enum(e) => (&e.type_params, e.span),
             Item::Fn(f) => (&f.type_params, f.span),
-            Item::Const(_) | Item::Test(_) => unreachable!(),
+            Item::Const(_) | Item::Test(_) | Item::Extern(_) => unreachable!(),
         };
         self.declare_type_params(params, full, id);
         self.declare_members(item, id);
@@ -2721,7 +2729,7 @@ impl Walker {
                     }
                 }
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
         }
     }
 
@@ -2763,6 +2771,7 @@ impl Walker {
             }
             // A test in another file of the module can use what is private here.
             Item::Test(t) => return self.test_body(t),
+            Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
         };
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
@@ -2775,7 +2784,7 @@ impl Walker {
                     self.type_expr(&field.ty);
                 }
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
     }
@@ -2824,6 +2833,8 @@ impl Walker {
                 && let Some(scope) = self.scopes.last_mut()
             {
                 scope.insert(param.name.name.clone(), id);
+                // Only C knows what happens to it.
+                self.symbols[id].reads += usize::from(f.is_c);
             }
         }
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
@@ -2973,6 +2984,7 @@ impl Walker {
             TypeKind::List(inner)
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Optional(inner)
+            | TypeKind::CPtr { inner, .. }
             | TypeKind::Ref { inner, .. } => {
                 self.type_expr(inner);
             }

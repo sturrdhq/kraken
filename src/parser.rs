@@ -677,6 +677,11 @@ impl<'a> Parser<'a> {
         let header = match self.peek().clone() {
             Token { kind: TokenKind::Str(header), span } => {
                 self.bump();
+                let is_odd = |c: char| c.is_control() || matches!(c, '"' | '\\' | '<' | '>');
+                if header.is_empty() || header.starts_with('/') || header.contains(is_odd) {
+                    let help = "write only its name, such as `\"sqlite3.h\"`, and add its folder to `include` in `[c]` inside `kraken.toml`";
+                    self.error_with_help("this can't be the name of a C header", span, help);
+                }
                 Ident::new(header, span)
             }
             other => {
@@ -689,7 +694,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
         let mut items = Vec::new();
-        if self.parse_c_items(&header, &mut items).is_err() {
+        if self.parse_c_items(&mut items).is_err() {
             // The rest of the block isn't Kraken code.
             while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
                 self.bump();
@@ -701,14 +706,14 @@ impl<'a> Parser<'a> {
         Ok(ExternDecl { header, items, span: start.merge(end) })
     }
 
-    fn parse_c_items(&mut self, header: &Ident, items: &mut Vec<Item>) -> Result<(), ()> {
+    fn parse_c_items(&mut self, items: &mut Vec<Item>) -> Result<(), ()> {
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             if let Some(public) = self.parse_pub() {
                 self.c_is_private(public);
             }
             items.push(match self.peek_kind() {
                 TokenKind::Struct => Item::Struct(self.parse_c_struct()?),
-                TokenKind::Fn => Item::Fn(self.parse_c_fn(header)?),
+                TokenKind::Fn => Item::Fn(self.parse_c_fn()?),
                 other => {
                     let message = format!("expected `struct` or `fn`, found {}", other.describe());
                     let place = self.peek().span;
@@ -755,7 +760,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `fn sqlite3_open(path: *u8, db: *mut (*mut sqlite3?)) -> i32`.
-    fn parse_c_fn(&mut self, header: &Ident) -> Result<FnDecl, ()> {
+    fn parse_c_fn(&mut self) -> Result<FnDecl, ()> {
         let mut f = self.parse_signature(None, None, None)?;
         for (what, place) in [
             ("no type parameters", f.type_params.first().map(|param| param.span)),
@@ -772,7 +777,7 @@ impl<'a> Parser<'a> {
             self.error("a function of C has no body here", place);
             return Err(());
         }
-        (f.error_type, f.c_header) = (None, Some(header.clone()));
+        (f.error_type, f.is_c) = (None, true);
         Ok(f)
     }
 
@@ -1130,7 +1135,7 @@ impl<'a> Parser<'a> {
             error_type,
             error_from,
             body: Block { stmts: Vec::new(), span: Span::new(end.end, end.end) },
-            c_header: None,
+            is_c: false,
             span: start.merge(end),
         })
     }

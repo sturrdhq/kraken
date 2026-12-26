@@ -55,11 +55,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
                 continue;
             }
             // After this, C functions and structs are ordinary items with a name of their own.
-            let parts = match item {
-                Item::Extern(block) => &block.items[..],
-                other => std::slice::from_ref(other),
-            };
-            for part in parts {
+            for part in with_c_items(std::slice::from_ref(item)) {
                 let mut part = part.clone();
                 names.item(&mut part);
                 if item_name(&part).is_none_or(|name| name.name != REPORTED) {
@@ -187,7 +183,7 @@ fn item_name(item: &Item) -> Option<&Ident> {
 }
 
 /// The full name of a C function or struct, which only exists in one file: `__c2::sqlite3_open`.
-fn c_name(file: usize, name: &str) -> String {
+pub fn c_name(file: usize, name: &str) -> String {
     format!("__c{file}::{name}")
 }
 
@@ -592,7 +588,7 @@ impl Names<'_> {
             Item::Fn(f) => {
                 self.function(f);
                 let name = &f.name.name;
-                f.name.name = if f.c_header.is_some() { self.c_full(name) } else { self.full(self.module, name) };
+                f.name.name = if f.is_c { self.c_full(name) } else { self.full(self.module, name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {

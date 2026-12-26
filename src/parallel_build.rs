@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
+use crate::c_code::CParts;
 use crate::codegen_c::{
     self, PRINT_QUOTED_HELPERS, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
 };
@@ -65,8 +66,9 @@ pub fn shard_count_for(fn_count: usize) -> usize {
     cores.min(desired).clamp(2, 16)
 }
 
-/// Builds `module` into a native executable at `out_bin`, selecting either the single-file fast
+/// Builds `module` into a native executable at `out_bin`, with the parts that are written in C, selecting either the single-file fast
 /// path (small programs) or the parallel sharded build with runtime + shard object caching.
+#[allow(clippy::too_many_arguments)]
 pub fn build_native(
     module: &IrModule,
     registry: &TypeRegistry,
@@ -75,22 +77,15 @@ pub fn build_native(
     check_overflow: bool,
     test_mode: bool,
     werror: bool,
+    c_parts: &CParts,
 ) -> Result<(), Failure> {
-    build_native_with_stats(
-        module,
-        registry,
-        out_bin,
-        release,
-        check_overflow,
-        test_mode,
-        werror,
-    )
-    .map(|_| ())
-    .map_err(explain)
+    build_native_with_stats(module, registry, out_bin, release, check_overflow, test_mode, werror, c_parts, None)
+        .map(|_| ())
+        .map_err(|message| c_parts.explain(&message).unwrap_or_else(|| explain(message)))
 }
 
 /// The error for a build that failed with `message`. Without `clang`, only that is worth saying.
-fn explain(message: String) -> Failure {
+pub(crate) fn explain(message: String) -> Failure {
     if let Some(help) = cache::help(&message) {
         return Failure::new("build-failed", message).with_help(help);
     }
@@ -104,14 +99,14 @@ fn explain(message: String) -> Failure {
     Failure::new("no-clang", clang_not_run(&err)).with_help(help)
 }
 
-fn clang_not_run(err: &io::Error) -> String {
+pub(crate) fn clang_not_run(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::NotFound => "could not run `clang`: command not found".to_string(),
         _ => format!("could not run `clang`: {}", why(err)),
     }
 }
 
-fn not_written(path: &Path, err: &io::Error) -> String {
+pub(crate) fn not_written(path: &Path, err: &io::Error) -> String {
     format!("could not write `{}`: {}", path.display(), why(err))
 }
 
@@ -119,30 +114,9 @@ fn not_created(path: &Path, err: &io::Error) -> String {
     format!("could not create `{}`: {}", path.display(), why(err))
 }
 
-/// Same as `build_native`, returning build statistics for diagnostics and tests.
-pub fn build_native_with_stats(
-    module: &IrModule,
-    registry: &TypeRegistry,
-    out_bin: &Path,
-    release: bool,
-    check_overflow: bool,
-    test_mode: bool,
-    werror: bool,
-) -> Result<BuildStats, String> {
-    build_native_with_stats_in(
-        module,
-        registry,
-        out_bin,
-        release,
-        check_overflow,
-        test_mode,
-        werror,
-        None,
-    )
-}
-
+/// Same as `build_native`, returning build statistics for tests.
 #[allow(clippy::too_many_arguments)]
-fn build_native_with_stats_in(
+fn build_native_with_stats(
     module: &IrModule,
     registry: &TypeRegistry,
     out_bin: &Path,
@@ -150,6 +124,7 @@ fn build_native_with_stats_in(
     check_overflow: bool,
     test_mode: bool,
     werror: bool,
+    c_parts: &CParts,
     cache_root_override: Option<&Path>,
 ) -> Result<BuildStats, String> {
     if !should_shard(module) {
@@ -158,7 +133,7 @@ fn build_native_with_stats_in(
         } else {
             codegen_c::emit_c_with_overflow(module, registry, check_overflow)
         };
-        codegen_c::compile_c(&c_src, out_bin, release, werror)?;
+        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts)?;
         return Ok(BuildStats {
             sharded: false,
             total_shards: 1,
@@ -184,7 +159,7 @@ fn build_native_with_stats_in(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, out_bin, release, werror, &cache_root)
+    compile_sharded(&sharded, out_bin, release, werror, c_parts, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -676,6 +651,7 @@ fn compile_sharded(
     out_bin: &Path,
     release: bool,
     werror: bool,
+    c_parts: &CParts,
     cache_root: &Path,
 ) -> Result<BuildStats, String> {
     static BUILD_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -997,6 +973,7 @@ fn compile_sharded(
         // After the files that use it, because the linker only takes what is missing at that moment.
         link.arg(tls).args(awslc::LINK);
     }
+    c_parts.link(&mut link);
     link.arg("-lm");
     #[cfg(target_os = "linux")]
     if sharded.cleans_up {
@@ -1609,7 +1586,7 @@ void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high) { kr_stack_guard_own
 // Minimal Zero-Dependency FIPS 180-4 SHA-256 for Content-Addressed Caching
 // =============================================================================
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -1630,7 +1607,7 @@ impl Sha256 {
         0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
@@ -1694,7 +1671,7 @@ impl Sha256 {
         state[7] = state[7].wrapping_add(h);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -1742,7 +1719,7 @@ impl Sha256 {
         out
     }
 
-    fn hex_digest(self) -> String {
+    pub(crate) fn hex_digest(self) -> String {
         bytes_to_hex(&self.finalize())
     }
 }
@@ -1871,7 +1848,7 @@ mod tests {
     fn build_and_run(src: &str, out_bin: &Path, release: bool, cache: &Path) -> (BuildStats, String) {
         let (module, reg) = lowered(src);
         let stats =
-            build_native_with_stats_in(&module, &reg, out_bin, release, true, false, true, Some(cache)).unwrap();
+            build_native_with_stats(&module, &reg, out_bin, release, true, false, true, &CParts::default(), Some(cache)).unwrap();
         let out = Command::new(out_bin).output().unwrap();
         assert!(out.status.success());
         (stats, String::from_utf8(out.stdout).unwrap())
@@ -1973,7 +1950,7 @@ mod tests {
         ];
         for release in [false, true] {
             let small = dir.join(format!("small_{release}"));
-            codegen_c::compile_c(&small_c.concat(), &small, release, true).unwrap();
+            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default()).unwrap();
             assert_eq!(run(&small), "asked\n");
         }
 
@@ -1988,7 +1965,7 @@ mod tests {
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &root).unwrap();
+            compile_sharded(&sharded, &large, release, true, &CParts::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);

@@ -205,7 +205,10 @@ impl<'a> FnChecker<'a> {
             };
             return self.check_user_fn_call(&sig, None, args, span);
         }
-        if let Some(sig) = self.registry.functions.get(fname).cloned() {
+        if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
+            if self.registry.c_functions.contains(fname) && sig.params.len() == args.len() {
+                sig = self.c_call(&sig, args);
+            }
             return self.check_user_fn_call(&sig, None, args, span);
         }
 

@@ -58,7 +58,10 @@ fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
 impl<'a> Crashes<'a> {
     pub fn new(module: &'a IrModule, registry: &'a TypeRegistry, check_overflow: bool) -> Self {
         let functions = module.functions.iter().filter(|f| !is_in_c(registry, &f.name));
-        let mut found = Self { registry, check_overflow, calm: functions.map(|f| f.name.as_str()).collect() };
+        // A mistake in a C function isn't a crash that anything could be done about.
+        let in_c = registry.c_functions.iter().map(String::as_str);
+        let calm = functions.map(|f| f.name.as_str()).chain(in_c).collect();
+        let mut found = Self { registry, check_overflow, calm };
         // Every function is calm until something in it can crash, and then the ones that call it aren't either.
         let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut open = Vec::new();
@@ -157,6 +160,7 @@ impl<'a> Crashes<'a> {
                 IrCallee::Text(_) => false,
             },
             IrInst::AssertFail { .. }
+            | IrInst::NullFail { .. }
             | IrInst::Clamp { .. }
             | IrInst::ListSwap { .. }
             | IrInst::ArraySwap { .. }

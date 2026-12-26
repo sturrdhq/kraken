@@ -2016,7 +2016,7 @@ mod tests {
         let dir = TempDir::new("clash");
         for release in [true, false] {
             let bin = dir.0.join(format!("clash_{release}"));
-            crate::codegen_c::compile_c(&source, &bin, release, true).unwrap();
+            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default()).unwrap();
             let got = run_crash(&bin, &["clash"], 8192);
             assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "release: {release}");
         }

@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
+use crate::c_code::CParts;
 use crate::cache;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
@@ -216,7 +217,13 @@ pub(crate) fn cached_sqlite_object(
 }
 
 /// Compiles generated C11 source into a native executable using `clang`.
-pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) -> Result<(), String> {
+pub fn compile_c(
+    c_source: &str,
+    out_bin: &Path,
+    release: bool,
+    werror: bool,
+    c_parts: &CParts,
+) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
     let sqlite_obj = if uses_sqlite {
@@ -282,6 +289,7 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     if let Some(tls) = &tls_library {
         cmd.arg(tls).args(crate::runtime::awslc::LINK);
     }
+    c_parts.link(&mut cmd);
     cmd.arg("-lm");
     #[cfg(target_os = "linux")]
     if c_source.contains(CLEANS_UP) {
@@ -1060,6 +1068,8 @@ impl<'a> CGenerator<'a> {
             }
             Type::Ref { mutable: true, inner } => format!("Rm_{}", self.mangle(inner)),
             Type::Ref { mutable: false, inner } => format!("Rc_{}", self.mangle(inner)),
+            Type::CPtr { mutable: true, inner } => format!("Cm_{}", self.mangle(inner)),
+            Type::CPtr { mutable: false, inner } => format!("Cc_{}", self.mangle(inner)),
             Type::Fallible { ok, err } => format!("R_{}__{}", self.mangle(ok), self.mangle(err)),
             Type::Fn(f) => {
                 let name = escape(&f.to_string());
@@ -1099,6 +1109,8 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => self.view_type(view),
             // East-const ensures `&(&mut T)` is `T* const*`, compatible with `T**` without warnings.
             Type::Ref { mutable: false, inner } => format!("{} const*", self.c_type(inner)),
+            // The code of the program never looks behind it, and it doesn't know the header.
+            Type::CPtr { .. } => "void*".into(),
             Type::Optional(inner) => {
                 if is_opt_npo(ty) {
                     self.c_type(inner)
@@ -1123,6 +1135,19 @@ impl<'a> CGenerator<'a> {
     /// The C type of a `&[T]`.
     fn view_type(&self, view: &Type) -> String {
         format!("KrView_{}", self.mangle(item_of(behind_refs(view))))
+    }
+
+    /// The value `v{id}` as an argument for a C function. A pointer to a list leads to its first item.
+    fn c_argument(&self, id: LocalId) -> String {
+        let value = self.val_expr(id);
+        let ty = self.local_type(id);
+        match ty {
+            // Some functions in C take no null, also if there are no items.
+            view if is_view(view) => format!("kr_c_items(({value}).data)"),
+            Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
+            Type::Ref { .. } => format!("(void*)({value})"),
+            _ => value,
+        }
     }
 
     /// The type of `v{id}`.
@@ -5311,7 +5336,24 @@ impl<'a> CGenerator<'a> {
         format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
     }
 
+    /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
+    fn emit_c_fn_decls(&mut self) {
+        let mut names: Vec<&String> = self.registry.c_functions.iter().collect();
+        if names.is_empty() {
+            return;
+        }
+        names.sort();
+        self.out.push_str(C_ITEMS);
+        for sig in names.into_iter().filter_map(|name| self.registry.functions.get(name)) {
+            let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| self.c_type(ty)).collect();
+            let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
+            let result = self.c_type(&sig.return_type);
+            writeln!(self.out, "KR_CALM {result} {}({types});", c_fn_name(&sig.name)).unwrap();
+        }
+    }
+
     fn emit_fn_decls(&mut self) {
+        self.emit_c_fn_decls();
         self.out.push_str("/* Forward function declarations */\n");
         for f in self.all_functions() {
             writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
@@ -7472,9 +7514,16 @@ impl<'a> CGenerator<'a> {
                 (Some(m), at) => writeln!(self.out, "    kr_panic_assert(v{m}, {at});").unwrap(),
                 (None, at) => writeln!(self.out, "    kr_panic_at(\"assertion failed\", {at});").unwrap(),
             },
+            IrInst::NullFail { function, at } => {
+                let message = format!("the C function `{function}` gave null, but its type has no `?`");
+                let at = self.at(*at);
+                writeln!(self.out, "    kr_panic_at(\"{message}\", {at});").unwrap();
+            }
             IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
-                let parts: Vec<String> = args.iter().map(|a| self.val_expr(*a)).collect();
+                let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
+                let parts: Vec<String> = args.iter().map(value).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Value(f) => format!("v{f}"),
@@ -8473,6 +8522,27 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 p(0)
             ),
             "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
+
+            // ---- std/c ----
+            "std/c::read_text" => format!(
+                "\
+    KrStrView _text = {{ v{p}, strlen((const char*)v{p}) }};
+    {ret_ct} _res;
+    memset(&_res, 0, sizeof(_res));
+    if (kr_utf8_valid(_text)) {{
+        _res.is_some = true;
+        _res.val = kr_str_from_view(_text);
+    }}
+    return _res;",
+                p = p(0)
+            ),
+            "std/c::read_bytes" => format!(
+                "\
+    KrStr _out = kr_str_from_view((KrStrView){{ v{}, v{} }});
+    return (KrList_u8){{ _out.ptr, _out.len, _out.cap }};",
+                p(0),
+                p(1)
+            ),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -10395,7 +10465,14 @@ const TEXT_SPLIT_EXTERN: &str = "KrList_strview kr_strview_split(KrStrView s, Kr
 
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
-fn c_fn_name(name: &str) -> String {
+/// The place of the first item, for C. Some functions there take no null, also if there are no items.
+const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* items) {
+    static _Alignas(16) char none[16];
+    return items ? (void*)items : none;
+}
+";
+
+pub(crate) fn c_fn_name(name: &str) -> String {
     if let Some(idx) = name.strip_prefix("test#") {
         return format!("kr_test_{idx}");
     }
@@ -10526,7 +10603,7 @@ fn item_of(ty: &Type) -> &Type {
 
 /// True for an optional pointer, which is `NULL` for `none`.
 fn is_opt_npo(ty: &Type) -> bool {
-    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }) && !is_view(inner))
+    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. } | Type::CPtr { .. }) && !is_view(inner))
 }
 
 fn is_scalar_copy(ty: &Type) -> bool {
@@ -10539,6 +10616,7 @@ fn is_scalar_copy(ty: &Type) -> bool {
             | Type::Void
             | Type::Never
             | Type::Ref { .. }
+            | Type::CPtr { .. }
             | Type::Fn(_)
     )
 }
@@ -11377,6 +11455,7 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*src);
         }
+        IrInst::NullFail { .. } => {}
         IrInst::AssertFail { msg, .. } => {
             if let Some(m) = msg {
                 disq!(*m);
@@ -11570,6 +11649,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ArraySwap { .. }
         | IrInst::MapSet { .. }
         | IrInst::AssertFail { .. }
+        | IrInst::NullFail { .. }
         | IrInst::Print { .. }
         | IrInst::DropPlace { .. } => {}
     }
@@ -12805,6 +12885,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*end);
         }
         IrInst::ReadFile { path, .. } => on_read(*path),
+        IrInst::NullFail { .. } => {}
         IrInst::AssertFail { msg, .. } => {
             if let Some(m) = msg {
                 on_read(*m);
@@ -13242,7 +13323,7 @@ pub(crate) mod tests {
             "kraken_test_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, true, true)
+        compile_c(&c_src, &bin, true, true, &CParts::default())
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let mut cmd = Command::new(&bin);
@@ -15003,7 +15084,7 @@ beta-long-str gamma-long-str alpha-long-str\n\
             "kraken_ovf_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, release, true)
+        compile_c(&c_src, &bin, release, true, &CParts::default())
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let out = Command::new(&bin).output().expect("failed to execute native Kraken binary");

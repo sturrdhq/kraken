@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::diagnostics::{ColorMode, Failure, why};
-use crate::{ir, lexer, modules, parallel_build, parser, print_usage, unknown_option};
+use crate::{c_code, ir, lexer, modules, parallel_build, parser, print_usage, unknown_option};
 
 struct Options {
     paths: Vec<String>,
@@ -109,6 +109,14 @@ pub fn run(args: &[String]) {
         }
 
         let check_overflow = !opts.release;
+        let c_parts = match c_code::build(&project, &registry, &module, opts.release) {
+            Ok(c_parts) => c_parts,
+            Err(problem) => {
+                eprint!("{}", problem.render(&project, &err_style));
+                compile_errors += 1;
+                continue;
+            }
+        };
         let tmp_bin = temp_binary_path();
         if let Err(mut err) = parallel_build::build_native(
             &module,
@@ -118,6 +126,7 @@ pub fn run(args: &[String]) {
             check_overflow,
             true,
             false,
+            &c_parts,
         ) {
             err.message = format!("could not compile tests in `{path}`: {}", err.message);
             eprint!("{}", err.render());

@@ -107,7 +107,7 @@ impl TestDecl {
             error_type: None,
             error_from: Vec::new(),
             body: self.body.clone(),
-            c_header: None,
+            is_c: false,
             span: self.span,
         }
     }
@@ -190,8 +190,8 @@ pub struct FnDecl {
     /// `fails &str from a`: the parameters the error may borrow from.
     pub error_from: Vec<FromPath>,
     pub body: Block,
-    /// The header of a C function, which has no body here.
-    pub c_header: Option<Ident>,
+    /// It is written in C, and has no body here.
+    pub is_c: bool,
     pub span: Span,
 }
 
@@ -796,13 +796,21 @@ impl Program {
     }
 }
 
+/// The items of a file, and in place of each `extern "C"` block the ones in it.
+pub fn with_c_items(items: &[Item]) -> impl Iterator<Item = &Item> {
+    items.iter().flat_map(|item| match item {
+        Item::Extern(block) => &block.items[..],
+        other => std::slice::from_ref(other),
+    })
+}
+
 fn pad(out: &mut String, indent: usize) {
     for _ in 0..indent {
         out.push_str("  ");
     }
 }
 
-fn fmt_type(ty: &TypeExpr) -> String {
+pub fn fmt_type(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeKind::Named(name) => name.clone(),
         TypeKind::Generic { name, args } => {
@@ -815,6 +823,13 @@ fn fmt_type(ty: &TypeExpr) -> String {
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
         TypeKind::Ref { mutable, inner } => {
             let prefix = if *mutable { "&mut " } else { "&" };
+            match inner.kind {
+                TypeKind::Optional(_) => format!("{prefix}({})", fmt_type(inner)),
+                _ => format!("{prefix}{}", fmt_type(inner)),
+            }
+        }
+        TypeKind::CPtr { mutable, inner } => {
+            let prefix = if *mutable { "*mut " } else { "*" };
             match inner.kind {
                 TypeKind::Optional(_) => format!("{prefix}({})", fmt_type(inner)),
                 _ => format!("{prefix}{}", fmt_type(inner)),
@@ -904,6 +919,12 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
         Item::Fn(f) => fmt_fn(out, f, indent),
         Item::Const(c) => fmt_const(out, c, indent),
         Item::Test(t) => fmt_test(out, t, indent),
+        Item::Extern(block) => {
+            writeln!(out, "Extern {:?}", block.header.name).unwrap();
+            for item in &block.items {
+                fmt_item(out, item, indent + 1);
+            }
+        }
     }
 }
 
