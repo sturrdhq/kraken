@@ -553,7 +553,7 @@ fn fix_extra_ref(tokens: &[Token], lint: &Lint) -> Option<Fix> {
     }
     // In `(&xs[1..])`, the place of the mistake starts at the parenthesis.
     let from = tokens.partition_point(|t| t.span.start < lint.span.start);
-    let is_open = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::Newline);
+    let is_open = |t: &&Token| t.kind == TokenKind::LParen;
     let first = tokens[from..].iter().find(|t| !is_open(t))?;
     (first.kind == TokenKind::Amp).then(|| Fix {
         title: "Remove the `&`".to_string(),

@@ -7174,6 +7174,8 @@ fn return_it() {}
             "for i in us[0].|..",
             "print(f\"{xs[us[0].|..",
             "print(us[0].tags, xs[us[n].|..",
+            "let p = xs[us[0].|.. + n * (xs[n..2].len()",
+            "f(xs[n..2], xs[us[0].|.., xs[n..], fixed",
             "xs[(us[0]).|.. // the start",
         ] {
             assert_eq!(labels(&main(line)), ["name", "tags", "copy"], "{line}");
