@@ -627,10 +627,9 @@ impl<'a> FnChecker<'a> {
             .filter_map(|i| Some((i, registry.traits.get(&i.of_trait)?, i.functions.get(&name.name)?)))
             .collect();
         let is_seen = |t: &TraitDef| is_param || t.is_seen_at(name.span);
-        let (seen, lacking): (Vec<_>, Vec<_>) = with_it
-            .iter()
-            .filter(|(_, t, _)| is_seen(t))
-            .partition(|(i, ..)| !matches!(registry.fits_impl(owner, i, self.limits), HasTrait::No { .. }));
+        let lacks = |i: &ImplDef| matches!(registry.fits_impl(owner, i, self.limits), HasTrait::No { .. });
+        let seen = with_it.iter().filter(|(_, t, _)| is_seen(t));
+        let (lacking, seen): (Vec<_>, Vec<&(&ImplDef, &TraitDef, &String)>) = seen.partition(|(i, ..)| lacks(i));
         match seen.as_slice() {
             [(i, ..)] if i.wrong.contains(&name.name) => Err(None),
             [(i, _, stored)] => {

@@ -1008,6 +1008,7 @@ impl<'p> ProgramChecker<'p> {
                     is_pub: s.is_pub,
                     name: Ident::new(name.clone(), s.name.span),
                     type_params: Vec::new(),
+                    type_limits: Vec::new(),
                     fields,
                     methods: Vec::new(),
                     is_c: s.is_c,
@@ -1033,6 +1034,7 @@ impl<'p> ProgramChecker<'p> {
                     is_pub: e.is_pub,
                     name: Ident::new(name.clone(), e.name.span),
                     type_params: Vec::new(),
+                    type_limits: Vec::new(),
                     variants,
                     methods: Vec::new(),
                     span: e.span,
@@ -1074,6 +1076,7 @@ impl<'p> ProgramChecker<'p> {
 
         let mut decl = t.decl.clone();
         decl.type_params = Vec::new();
+        decl.type_limits = Vec::new();
         decl.name.name = version_name(&t.decl.name.name, &args);
         decl.owner = owner;
         let key = decl.key();

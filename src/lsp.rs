@@ -22,6 +22,7 @@ use crate::analysis::{
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
     ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    TypeLimits,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
