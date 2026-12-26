@@ -1165,7 +1165,7 @@ class Gen:
         if muts: ps += [SM, SM, mut(SM), span(M)]; rets += [SM]
         if close: ps += [P, R, NP, OP, KR, mut(NP), mut(R), mut(OP), Q]; rets += [P, R, NP, OP, R]
         if now.tasks:
-            ok = lambda l: [t for t in l if not closing(('h', t))]
+            ok = lambda l: [t for t in l if not closing(('h', t[1] if t[0] in 'rm' and sync(t[1]) else t))]
             ps += ok([chan(L), chan(L), ref(chan(L)), ref(chan(L)), mut(chan(L)), ref(mutex(L)), ref(mutex(L)), mutex(L), shared(P), ref(shared(P)), ref(shared(P)), CL, ref(CL), mut(CL), CS, ref(CS), CM, ref(CM)]) * 2 + ok(LEAKY) * now.leaky
             rets += ok([chan(L), shared(P), ref(P), ref(P), opt(L), opt(L), CL, CS])
         for t in [('p', n) for n in now.closers]:
