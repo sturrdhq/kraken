@@ -67,9 +67,19 @@ regions-variance-contravariant-use-contravariant
 regions-variance-contravariant-use-covariant-in-second-position
 regions-variance-contravariant-use-covariant
 
-== 78: traits (bounds, impl Trait, dyn, own operators)
-closure-in-projection-issue-97405
+== 9: written in Kraken, in changed.txt, with something else in the place of what Kraken doesn't have
 do-not-suggest-adding-bound-to-opaque-type
+region-object-lifetime-2
+region-object-lifetime-4
+region-object-lifetime-5
+regions-close-object-into-object-1
+regions-close-object-into-object-2
+regions-close-object-into-object-3
+regions-early-bound-error
+regions-early-bound-error-method
+
+== 69: traits (bounds, impl Trait, dyn, own operators)
+closure-in-projection-issue-97405
 explicit-static-bound-on-trait
 impl-trait-lifetime-conflict-hashmap-keys
 issue-11612
@@ -86,10 +96,7 @@ rcvr-borrowed-to-region
 region-bound-same-bounds-in-trait-and-impl
 region-bounds-on-objects-and-type-parameters
 region-object-lifetime-1
-region-object-lifetime-2
 region-object-lifetime-3
-region-object-lifetime-4
-region-object-lifetime-5
 region-object-lifetime-in-coercion
 regions-assoc-type-in-supertrait-outlives-container
 regions-assoc-type-region-bound-in-trait-not-met
@@ -102,9 +109,6 @@ regions-bounded-by-trait-requiring-static
 regions-bounded-method-type-parameters-cross-crate
 regions-bounded-method-type-parameters-trait-bound
 regions-close-associated-type-into-object
-regions-close-object-into-object-1
-regions-close-object-into-object-2
-regions-close-object-into-object-3
 regions-close-object-into-object-4
 regions-close-object-into-object-5
 regions-close-over-type-parameter-1
@@ -112,8 +116,6 @@ regions-close-over-type-parameter-multiple
 regions-close-over-type-parameter-successfully
 regions-close-param-into-object
 regions-debruijn-of-object
-regions-early-bound-error-method
-regions-early-bound-error
 regions-early-bound-lifetime-in-assoc-fn
 regions-early-bound-trait-param
 regions-early-bound-used-in-bound-method

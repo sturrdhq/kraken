@@ -5,6 +5,17 @@ The programs in `borrowck.txt`, `moves.txt`, `nll.txt` and `regions.txt` come fr
 They were written again in Kraken, and changed where Kraken has no equal. Copyright (c) The Rust Project Contributors,
 under MIT or Apache-2.0: see `LICENSE-MIT` and `LICENSE-APACHE`.
 
+`changed.txt` has programs from all four folders. Their originals use something that Kraken doesn't have, and the program
+has something else in its place that asks the same of the borrow checker:
+
+| In the original | In Kraken |
+| :--- | :--- |
+| a variable without a first value | a variable that was moved away |
+| an own operator, `Deref`, a value that can be called | a method |
+| a trait object, `impl Trait` | a struct |
+| an arm of `match` with a condition | an `if` with the same condition |
+| `..start` | each field written out |
+
 `cargo test --test rust_borrowck` checks them all. `cargo test --test rust_borrowck -- --ignored` also runs the programs
 without a mistake and compares what they print.
 
@@ -65,5 +76,7 @@ accepts.
 ## What is left out
 
 The files with `_sorted` in their names have the names of all originals (509, 65, 375 and 222), with the reason for
-those that can't be written in Kraken. Many in `regions` are about names of lifetimes, such as `'a`. Kraken has `from`
+those that can't be written in Kraken. The largest group is about traits themselves, such as their bounds. The next one is about
+closures that use variables from outside. For the borrow checker, such a closure is a struct with pointers to these variables, and
+there are many programs with such structs here. Many in `regions` are about names of lifetimes, such as `'a`. Kraken has `from`
 instead: it says which parameter a pointer comes from.

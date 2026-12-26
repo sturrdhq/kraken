@@ -109,7 +109,14 @@ return_from_loop
 self-assign-ref-mut
 sugg-mut-for-binding-issue-137486
 
-== 115: traits (bounds, impl Trait, dyn, own operators)
+== 5: written in Kraken, in changed.txt, with something else in the place of what Kraken doesn't have
+issue-52663-trait-object
+issue-54556-niconii
+polonius/filtering-lending-iterator-issue-92985
+polonius/lending-iterator-sanity-checks
+polonius/opaque-multiple-defining-uses-160669
+
+== 111: traits (bounds, impl Trait, dyn, own operators)
 closure-malformed-projection-input-issue-102800
 closure-requirements/propagate-from-trait-match
 closure-requirements/type-test-subject-non-trivial-region
@@ -131,7 +138,6 @@ issue-50716
 issue-51770
 issue-52057
 issue-52078
-issue-52663-trait-object
 issue-52992
 issue-53119
 issue-53123-raw-pointer-cast
@@ -166,11 +172,8 @@ mir_check_cast_unsize
 normalization-bounds-error
 normalization-bounds
 polonius/allow-backward-incompatible-drop-hint
-polonius/filtering-lending-iterator-issue-92985
 polonius/flow-sensitive-invariance
-polonius/lending-iterator-sanity-checks
 polonius/location-insensitive-scopes-issue-116657
-polonius/opaque-multiple-defining-uses-160669
 polonius/storagedead-kills-loans
 projection-return
 relate_tys/impl-fn-ignore-binder-via-bottom
@@ -390,9 +393,8 @@ issue-45696-no-variant-box-recur
 polonius/array-literal-index-oob-2024
 promoted-liveness
 
-== 2: a loop or an `if let` as a value
+== 1: a loop or an `if let` as a value
 assign-while-to-immutable
-issue-54556-niconii
 
 == 1: macros, no_core
 decl-macro-illegal-copy

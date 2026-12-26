@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::thread;
 
 /// The files with the programs, and how many programs, mistakes and lines with an error each of them has.
-const FILES: [(&str, &str, [usize; 3]); 4] = [
+const FILES: [(&str, &str, [usize; 3]); 5] = [
     (
         "borrowck",
         include_str!("rust_borrowck/borrowck.txt"),
@@ -27,6 +27,11 @@ const FILES: [(&str, &str, [usize; 3]); 4] = [
         "regions",
         include_str!("rust_borrowck/regions.txt"),
         [58, 32, 32],
+    ),
+    (
+        "changed",
+        include_str!("rust_borrowck/changed.txt"),
+        [34, 99, 101],
     ),
 ];
 

@@ -42,23 +42,16 @@ use-correct-generic-args-in-borrow-suggest
 use_of_moved_value_clone_suggestions
 use_of_moved_value_copy_suggestions
 
-== 8: traits (bounds, impl Trait, dyn, own operators)
-issue-22536-copy-mustnt-zero
+== 9: written in Kraken, in changed.txt, with something else in the place of what Kraken doesn't have
 move-deref-coercion
-moved-value-on-as-ref-arg
-needs-clone-through-deref
-region-var-in-moved-ty-issue-133118
-suggest-borrow-for-generic-arg
-suggest-clone-when-some-obligation-is-unmet
-unconstrained-impl-param-clone-suggestion
-
-== 6: patterns: slices, `@`, `|` with bindings, guards
-assign-value-after-at-pattern-issue-145564
 move-guard-same-consts
 move-in-guard-1
 move-in-guard-2
-move-out-of-slice-1
-move-out-of-slice-2
+move-into-dead-array-1
+moved-value-on-as-ref-arg
+moves-sru-moved-field
+region-var-in-moved-ty-issue-133118
+suggest-borrow-for-generic-arg
 
 == 5: closures that use variables from outside
 borrow-closures-instead-of-move
@@ -67,19 +60,26 @@ issue-75904-move-closure-loop
 moves-based-on-type-move-out-of-closure-env-issue-1965
 moves-based-on-type-no-recursive-stack-closure
 
-== 2: a variable without a first value
-move-into-dead-array-1
-move-of-addr-of-mut
+== 4: traits (bounds, impl Trait, dyn, own operators)
+issue-22536-copy-mustnt-zero
+needs-clone-through-deref
+suggest-clone-when-some-obligation-is-unmet
+unconstrained-impl-param-clone-suggestion
+
+== 3: patterns: slices, `@`, `|` with bindings, guards
+assign-value-after-at-pattern-issue-145564
+move-out-of-slice-1
+move-out-of-slice-2
 
 == 2: Pin
 pin-mut-reborrow-infer-var-issue-107419
 pin-mut-reborrow
+
+== 1: a variable without a first value
+move-of-addr-of-mut
 
 == 1: tests only the wording of a message
 assignment-of-clone-call-on-ref-due-to-missing-bound
 
 == 1: macros, no_core
 issue-46099-move-in-macro
-
-== 1: struct update `..x`
-moves-sru-moved-field
