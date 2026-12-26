@@ -618,6 +618,21 @@ let user = maybe else default_user     // unwraps `User?` -> `User`
 
 **Performance**: `fails` is not exception unwinding. It compiles to a compact stack tagged union `{ bool ok; union { T value; E error; }; }`, matching the speed and layout of Rust's `Result<T, E>`.
 
+### Panics
+
+Some mistakes stop the program at once, because it can't go on in a sensible way. This is a panic. The message says what went wrong and where:
+
+```
+kraken panic: list index out of bounds: index 5, len 2
+  --> src/main.kr:14:9
+```
+
+- **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-` or `*` whose result is too large panics too. With `--release` it wraps.
+- **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
+- **Before the message**, everything that the program has printed comes out. A panic closes nothing and can't be caught.
+- **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it.
+- Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
+
 ### Modules (`import` and `pub`)
 
 A program can be split over files and folders. Each part is a module, and nothing in it is visible outside until it is marked `pub`.
