@@ -288,14 +288,29 @@ KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
     return true;
 }
 
-/* The same without a `KrSplit`: `*at` is where the next part starts. After the last one it is `KR_NOT_FOUND`. */
+/* The same without a `KrSplit`: `*at` is where the next part starts. After the last one it is `KR_NOT_FOUND`. `*part` has to
+ * be the part before, except for the first one. */
 KR_UNUSED static inline bool kr_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) {
     size_t from = *at;
     if (from == KR_NOT_FOUND) return false;
+    size_t last = from == 0 ? 0 : part->len;
     size_t end = separator.len > 0 ? kr_text_find_here(s, separator, from) : KR_NOT_FOUND;
-    *at = end == KR_NOT_FOUND ? end : end + separator.len;
     part->ptr = from == 0 ? s.ptr : s.ptr + from;
-    part->len = (end == KR_NOT_FOUND ? s.len : end) - from;
+    if (end == KR_NOT_FOUND) {
+        *at = end;
+        part->len = s.len - from;
+        return true;
+    }
+    size_t len = end - from;
+    /* This changes no result, only the speed. Parts often have the same length. The processor guesses that it is so here, and
+     * can start with the next part before it knows where this one ends. Without the empty `asm` the compiler would leave the
+     * `if` out. */
+    if (len == last) {
+        __asm__("" : "+r"(last));
+        len = last;
+    }
+    part->len = len;
+    *at = from + len + separator.len;
     return true;
 }
 
