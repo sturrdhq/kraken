@@ -41,6 +41,9 @@ inductive Rhs
   | item (m : Bool) (t : Ty) (pl : Place) (i : Nat)
   /-- A new list with a pointer to each item of the list at `pl`. `for x in &mut pl` takes them out one by one. -/
   | all (m : Bool) (t : Ty) (pl : Place)
+  /-- Keep the items from `i` up to `j` of a list of pointers. A Kraken `&[T]` is such a list here, with a `&` to each item
+  of the part. After `all`, this is `xs[i..j]`, and after `clone`, it is a part of a part. -/
+  | slice (y i j : Nat)
   /-- `.pop()`. -/
   | pop (pl : Place)
   /-- Take item `i` out. The items after it move up. -/
@@ -89,6 +92,7 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .borrow m t pl => .borrow m t (pl.shift k)
   | .item m t pl i => .item m t (pl.shift k) (k + i)
   | .all m t pl => .all m t (pl.shift k)
+  | .slice y i j => .slice (k + y) (k + i) (k + j)
   | .pop pl => .pop (pl.shift k)
   | .pull pl i => .pull (pl.shift k) (k + i)
   | .take t pl => .take t (pl.shift k)
@@ -352,6 +356,18 @@ def Val.pull : Val → Nat → Option (Val × Val)
   | .cons a b, i + 1 => (b.pull i).map fun r => (r.1, .cons a r.2)
   | _, _ => none
 
+/-- The items from item `i` on, and at most `n` of them. -/
+def Val.slice : Val → Nat → Nat → Val
+  | .cons _ b, i + 1, n => b.slice i n
+  | .cons a b, 0, n + 1 => .cons a (b.slice 0 n)
+  | _, _, _ => .nil
+
+/-- Every item is a pointer, so nothing has to be freed if some of them go away. -/
+def Val.onlyPtrs : Val → Bool
+  | .cons (.ptr _) b => b.onlyPtrs
+  | .nil => true
+  | _ => false
+
 def Val.count : Val → Nat
   | .cons _ b => b.count + 1
   | _ => 0
@@ -436,6 +452,13 @@ def eval : Rhs → St → Out (Val × St)
       let to (i k : Nat) : Ptr := ⟨m, b.loc.root, b.loc.path ++ .inn :: itemPath i, b.c, t, k, b.via.on (.inn :: itemPath i)⟩
       let r := b.items.points to 0 (s.next + 1)
       .ok (.own s.next (.ref m t) r.1, { s with mem := s.mem.set s.next true, next := r.2 })
+  | .slice y i j, s =>
+    (need (s.loadInt i)).bind fun i => (need (s.loadInt j)).bind fun j => (need (s.take y)).bind fun a =>
+      match a.1 with
+      | .own c t xs => if s.mem c && xs.onlyPtrs then
+          if 0 ≤ i ∧ i ≤ j ∧ j ≤ xs.count then .ok (.own c t (xs.slice i.toNat (j - i).toNat), a.2) else .stop
+        else .fault
+      | _ => .fault
   | .pop pl, s =>
     (need (s.loadBuf true pl)).bind fun b =>
       match b.items.pull (b.items.count - 1) with

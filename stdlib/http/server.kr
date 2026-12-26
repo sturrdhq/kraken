@@ -57,7 +57,6 @@ fn check_time(name: &str, value: int, least: int) fails str {
 ///         serve("127.0.0.1", 8080u16, hello) else err {
 ///             os.eprint(&err)
 ///             os.exit(1)
-///             return
 ///         }
 ///     }
 ///

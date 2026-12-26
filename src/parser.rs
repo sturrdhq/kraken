@@ -2525,12 +2525,35 @@ impl<'a> Parser<'a> {
 
     fn parse_when_arm(&mut self) -> Result<WhenArm, ()> {
         let pattern = self.parse_pattern()?;
-        let pat_span = pattern_span(&pattern);
+        let start = pattern.span();
+        let mut others = Vec::new();
         self.skip_newlines();
+        loop {
+            let sign = self.peek().clone();
+            match sign.kind {
+                TokenKind::Pipe => {}
+                TokenKind::PipePipe | TokenKind::Comma => {
+                    let message = format!("expected `|` or `{{`, found {}", sign.kind.describe());
+                    self.error_with_help(message, sign.span, "put `|` between the values of a `when` arm");
+                }
+                _ => break,
+            }
+            self.bump();
+            self.skip_newlines();
+            others.push(self.parse_pattern()?);
+            self.skip_newlines();
+        }
+        if !others.is_empty()
+            && let Some(Pattern::Wildcard(span)) = std::iter::once(&pattern).chain(&others).find(|p| matches!(p, Pattern::Wildcard(_)))
+        {
+            let help = "`_` matches every value, so leave out the others";
+            self.error_with_help("`_` cannot be used with `|`", *span, help);
+        }
         let body = self.parse_block()?;
-        let arm_span = pat_span.merge(body.span);
+        let arm_span = start.merge(body.span);
         Ok(WhenArm {
             pattern,
+            others,
             body,
             span: arm_span,
         })
@@ -2700,14 +2723,6 @@ fn item_head(item: &Item) -> Span {
         Item::Fn(f) => head(f.span, &f.name),
         Item::Const(c) => head(c.span, &c.name),
         Item::Test(t) => head(t.span, &t.name),
-    }
-}
-
-fn pattern_span(pat: &Pattern) -> Span {
-    match pat {
-        Pattern::Wildcard(s)
-        | Pattern::Literal { span: s, .. }
-        | Pattern::Variant { span: s, .. } => *s,
     }
 }
 
@@ -3065,6 +3080,11 @@ fn build() -> [int] {
             ("print((a b))", "expected `)`, found `b`"),
             ("let x = [(a), b c]", "expected `,` or `]`, found `c`"),
             ("print(f\"{a b}\")", "expected `}`, found `b`"),
+            ("when a { 1 | _ {} }", "`_` cannot be used with `|`"),
+            ("when a { _ | 1 {} }", "`_` cannot be used with `|`"),
+            ("when a { 1 || 2 {} _ {} }", "expected `|` or `{`, found `||`"),
+            ("when a { 1, 2 {} _ {} }", "expected `|` or `{`, found `,`"),
+            ("when a { 1 | {} _ {} }", "expected pattern in `when` arm, found `{`"),
             // The brackets after it have their own ends, and `}` ends the whole block.
             ("print((a)", "unclosed `(`"),
             ("let x = [(a), b\n    print([a])", "unclosed `[`"),

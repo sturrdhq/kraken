@@ -1252,7 +1252,7 @@ impl<'a> Printer<'a> {
                 for (i, arm) in arms.iter().enumerate() {
                     docs.push(self.drop_separators());
                     self.start_line(i == 0, &mut docs);
-                    docs.push(self.pattern(&arm.pattern));
+                    docs.push(self.arm_patterns(arm));
                     docs.push(text(" "));
                     docs.push(self.block(&arm.body, BlockStyle::Auto));
                 }
@@ -1292,6 +1292,28 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Block(block) => self.block(block, BlockStyle::Auto),
         }
+    }
+
+    /// Prints `1 | 2 | 3`. As many values as possible share a line.
+    fn arm_patterns(&mut self, arm: &WhenArm) -> Doc {
+        // After a `//` comment, the next value needs a line of its own.
+        let starts: Vec<usize> = arm.patterns().map(|p| p.span().start).collect();
+        let ends_line = |t: &Tok| t.trail.iter().any(|c| c.is_line);
+        let mut toks = self.toks[self.cur..].iter().peekable();
+        let mut new_lines = Vec::new();
+        for start in &starts[1..] {
+            let mut before = std::iter::from_fn(|| toks.next_if(|t| t.span.start < *start));
+            new_lines.push(before.by_ref().filter(|t| ends_line(t)).count() > 0);
+        }
+        let first = self.pattern(&arm.pattern);
+        let mut rest = Vec::new();
+        for (other, new_line) in arm.others.iter().zip(new_lines) {
+            rest.push(text(" "));
+            rest.push(self.tok());
+            let other = self.pattern(other);
+            rest.push(group_with(concat(vec![Doc::Line, other]), new_line));
+        }
+        concat(vec![first, indent(concat(rest))])
     }
 
     fn pattern(&mut self, pattern: &Pattern) -> Doc {
@@ -1872,6 +1894,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2050,6 +2074,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<String> = files
@@ -2120,6 +2146,53 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         );
     }
 
+    #[test]
+    fn several_values_in_an_arm() {
+        let arm = |src: &str| {
+            let out = body(&format!("when x {{ {src} {{}} }}"));
+            let out = out
+                .strip_prefix("when x {\n")
+                .and_then(|s| s.strip_suffix("\n}"));
+            out.expect("an arm").to_string()
+        };
+        assert_eq!(arm("1|2  |-3"), "    1 | 2 | -3 {}");
+        assert_eq!(arm("1\n|\n2 |\n3"), "    1 | 2 | 3 {}");
+        assert_eq!(
+            arm("A( n )|http.E.B(n,_)|C"),
+            "    A(n) | http.E.B(n, _) | C {}"
+        );
+        assert_eq!(arm("1 /* a */ | /* b */ 2"), "    1 /* a */ | /* b */ 2 {}");
+        assert_eq!(
+            arm("1 | // a\n2 // b\n| 3"),
+            "    1 | // a\n        2 | // b\n        3 {}"
+        );
+        // The values fill each line.
+        let many = (100..160)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("|");
+        let out = arm(&many);
+        assert!(
+            out.lines().all(|l| l.chars().count() <= WIDTH - INDENT),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 5, "{out}");
+        assert!(
+            out.lines().skip(1).all(|l| l.starts_with("        1")),
+            "{out}"
+        );
+    }
+
+    /// What is inside of a text over several lines is part of the program, so it stays.
+    #[test]
+    fn text_over_several_lines() {
+        let messy = "fn f() {\nlet a = \"\"\"\n  x\n    y  \n\n  \"\"\"\n    g(  f\"\"\"\n{a+1}  {b}\n\"\"\",1 )\n}";
+        let clean = "fn f() {\n    let a = \"\"\"\n  x\n    y  \n\n  \"\"\"\n    g(f\"\"\"\n{a + 1}  {b}\n\"\"\", 1)\n}\n";
+        assert_eq!(fmt(messy), clean);
+        let when = "fn f(s: &str) {\n    when s {\n        \"\"\"\n    a\n    \"\"\" | \"b\" {}\n    }\n}\n";
+        assert_eq!(fmt(when), when);
+    }
+
     /// Two comments, each between any two words that are close together.
     #[test]
     fn pairs_of_comments() {
@@ -2129,7 +2202,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         let imports = "import \"a\"\nimport \"b/c\" as d;\nimport A from \"a\"\nimport A as B from \"a\"\n\
             import { C } from \"a\"; import { D, E as F, } from \"a\"\n\
             pub struct S { pub a: a.A, b: [d.B[int]] }\npub enum E { A\n    pub fn f() {} }\n\
-            pub fn f(x: &a.A) -> d.B? fails a.E {\n    when x { a.E.A(b) {} E.A {} }\n}\n";
+            pub fn f(x: &a.A) -> d.B? fails a.E {\n    when x { a.E.A(b) | E.C(b) {} E.A {} }\n}\n";
         for src in [small, imports] {
             pairs_in(src);
         }

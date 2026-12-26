@@ -36,6 +36,8 @@ module.exports = grammar({
     $.block_comment,
     $.string_content,
     $._format_content,
+    $._long_content,
+    $._long_format_content,
   ],
 
   extras: ($) => [/\s/, $._line_goes_on, $.line_comment, $.block_comment],
@@ -450,7 +452,13 @@ module.exports = grammar({
     when: ($) =>
       seq("when", field("value", $._expression), "{", repeat(choice($.arm, $._separator)), "}"),
 
-    arm: ($) => seq(field("pattern", $._pattern), field("body", $.block)),
+    // `1 | 2 | 3 { ... }` has several patterns.
+    arm: ($) =>
+      seq(
+        field("pattern", $._pattern),
+        repeat(seq("|", field("pattern", $._pattern))),
+        field("body", $.block),
+      ),
 
     // --- patterns ---
 
@@ -483,21 +491,37 @@ module.exports = grammar({
 
     none: () => "none",
 
-    string: ($) => seq('"', repeat(choice($.string_content, $.escape_sequence)), token.immediate('"')),
-
-    // `f"{name} is {age}"`
-    format_string: ($) =>
-      seq(
-        'f"',
-        repeat(
-          choice(
-            alias($._format_content, $.string_content),
-            $.escape_sequence,
-            alias(token.immediate(choice("{{", "}}")), $.escape_sequence),
-            $.format_value,
-          ),
+    // `"text"`, or text over several lines between two `"""`.
+    string: ($) =>
+      choice(
+        seq('"', repeat(choice($.string_content, $.escape_sequence)), token.immediate('"')),
+        seq(
+          '"""',
+          repeat(choice(alias($._long_content, $.string_content), $.escape_sequence)),
+          token.immediate('"""'),
         ),
-        token.immediate('"'),
+      ),
+
+    // `f"{name} is {age}"`, which can also have three quotes.
+    format_string: ($) =>
+      choice(
+        seq(
+          'f"',
+          repeat(choice(alias($._format_content, $.string_content), $._format_part)),
+          token.immediate('"'),
+        ),
+        seq(
+          'f"""',
+          repeat(choice(alias($._long_format_content, $.string_content), $._format_part)),
+          token.immediate('"""'),
+        ),
+      ),
+
+    _format_part: ($) =>
+      choice(
+        $.escape_sequence,
+        alias(token.immediate(choice("{{", "}}")), $.escape_sequence),
+        $.format_value,
       ),
 
     format_value: ($) => seq(token.immediate("{"), $._expression, optional($.format_option), "}"),

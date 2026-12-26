@@ -109,6 +109,24 @@ fn describe(s: &Shape) -> &str {
 }
 ```
 
+An arm can have several values, with `|` between them:
+
+```kraken
+let size = when n {
+    0 { "none" }
+    1 | 2 | 3 { "few" }
+    _ { "many" }
+}
+let id = when event {
+    Opened(n) | Closed(n) { n }
+    Idle { 0 }
+}
+```
+
+- It works for numbers, text, characters, `bool` and enums, also with a line break around the `|`.
+- If one side names a field, every side needs the same names with the same types.
+- The same value can't be there twice, and `_` stands alone, because it matches everything.
+
 ### Automatic Recursive Types (No `Box[T]` Needed)
 Recursive structs and enums work directly without manual pointer wrappers:
 
@@ -185,6 +203,21 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, slices `s[0..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
+### Text Over Several Lines (`"""`)
+```kraken
+let page = """
+    <p>
+      Hello "you"
+    </p>
+    """                                   // "<p>\n  Hello \"you\"\n</p>"
+```
+
+- The text starts on the line after the first `"""`. The closing `"""` is on a line of its own.
+- **The spaces and tabs before the closing `"""` are taken off every line.** A line that doesn't start with the same ones is an error, except an empty line.
+- The last line break isn't part of the text. For one at the end, leave an empty line there. A line break is always `\n`, also in a file with Windows line ends.
+- `"` needs no `\`. All the escapes of short text work, and `\"""` writes three quotes.
+- `f"""` works the same way, with values between braces.
+
 ### Text Methods
 Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `push_str` change the text, so they need a `str` that can change.
 
@@ -254,6 +287,8 @@ print(user.name)            // safe: `user` has type `User`
 
 let label = find_name(42) else "anonymous"
 ```
+
+`else` and `when` also work on a pointer to an optional. With `o: &(User?)`, `o else { return }` gives a `&User`, and a copy for types such as `int`. A `&mut (User?)` gives a `&User` too. For a `&mut User`, write `&mut *o else { return }`.
 
 `o.is_some()` and `o.is_none()` read an optional, and `o.take()` moves the value out and leaves `none` behind. They also work through pointers: with `p: &mut (User?)`, write `p.take()`. A `take()` through a `&` is an error.
 
@@ -538,6 +573,10 @@ Three ways to handle a call that can fail:
    ```kraken
    let c = try area(&s)
    ```
+
+**`main` can fail with text:** `fn main() fails str`. The program then writes `error: ` and the text to the error output, and ends with code 1. So `main` can use `try`, too.
+
+**`os.exit(code)` ends the program,** so it can stand where a `return` would: `let n = load() else err { os.eprint(&err); os.exit(2) }`.
 
 **Combining `T?` with `fails E`**: When a function returns both (`fn find_user(id: int) -> User? fails &str`), `fails` always unwraps first (`try` or `else err { ... }`), producing `User?`, and then `else` unwraps `none`. The compiler rejects a bare `else fallback` directly on `T? fails E` so a real error cannot be mistaken for `none`:
 
@@ -832,7 +871,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for x in walk`, `for x in &mut walk` | what `walk.next()` gives, until that is `none` |
 
 - **The collection stays locked while the loop runs.** Nothing can be added to a map or removed from it inside its own loop.
-- **The items of a `&mut` loop can be kept.** Each round gives a pointer to another item, so `for x in &mut xs { kept.push(x) }` is fine, and `xs` stays locked for as long as `kept` is used. Within one round, `x` can only be kept once.
+- **The items of a `&mut` loop can be kept.** Each round gives a pointer to another item, so `for x in &mut xs { kept.push(x) }` is fine, and `xs` stays locked for as long as `kept` is used. A part of each item works too: `kept.push(&mut x.name)`. Within one round, `x` or the same part of it can only be kept once.
 - **Map entries come in random order,** see Section 3.
 - **Keys can't be changed,** so `for k in &mut map` is an error. So is `for c in &mut text`, because characters take up different amounts of space.
 - **`_` leaves a name out:** `for _, v in &map`.
@@ -1049,3 +1088,4 @@ These features are agreed on and scheduled in implementation order:
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
 - Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
+- Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).

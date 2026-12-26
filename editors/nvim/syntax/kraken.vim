@@ -29,16 +29,19 @@ syntax match krakenEscape /\\\([nrt0\\"']\|u{\x\{1,6}}\)/ contained
 syntax region krakenString start=/"/ skip=/\\./ end=/"/ oneline contains=krakenEscape
 syntax region krakenBraces start=/{/ end=/}/ oneline transparent contains=TOP
 " The end can have an option, like `:.2` in `f"{price:.2}"`.
-syntax region krakenValue matchgroup=krakenEscape start=/{/ end=/\(:\(\.\d\+\|0\d\+[xX]\?\|[xX]\)\)\?}/ contained oneline contains=TOP
+syntax region krakenValue matchgroup=krakenEscape start=/{/ end=/\(:\(\.\d\+\|0\d\+[xX]\?\|[xX]\)\)\?}/ contained oneline contains=TOP,krakenLongText
 syntax match krakenDoubled /{{\|}}/ contained
 syntax region krakenString matchgroup=krakenString start=/\<f"/ skip=/\\./ end=/"/ oneline contains=krakenEscape,krakenDoubled,krakenValue
+" Text over several lines. A value in formatted text ends on its line, so there is none in it.
+syntax region krakenLongText start=/"""/ skip=/\\./ end=/"""/ contains=krakenEscape
+syntax region krakenLongText matchgroup=krakenLongText start=/\<f"""/ skip=/\\./ end=/"""/ contains=krakenEscape,krakenDoubled,krakenValue
 syntax match krakenChar /'\(\\u{\x\{1,6}}\|\\.\|[^'\\]\)'/ contains=krakenEscape
 syntax match krakenComment /\/\/.*$/ contains=@Spell
 syntax match krakenDocComment /\/\/\/.*$/ contains=@Spell
 syntax region krakenComment start=/\/\*/ end=/\*\// contains=krakenComment,@Spell
 
-" A long comment can start above the screen.
-syntax sync minlines=200
+" A long comment or text can start above the screen, and a text ends with the same `"""`.
+syntax sync fromstart
 
 highlight default link krakenConditional Conditional
 highlight default link krakenRepeat Repeat
@@ -61,6 +64,7 @@ highlight default link krakenNumber Number
 highlight default link krakenEscape SpecialChar
 highlight default link krakenDoubled SpecialChar
 highlight default link krakenString String
+highlight default link krakenLongText String
 highlight default link krakenChar Character
 highlight default link krakenComment Comment
 highlight default link krakenDocComment SpecialComment

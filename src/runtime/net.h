@@ -509,11 +509,8 @@ KR_UNUSED static int kr_net_connect_to(const struct sockaddr* a, socklen_t len, 
     return err;
 }
 
-/* Connects to a name or an address. The limit is for everything together: finding
- * the name and trying each of its addresses. */
-KR_UNUSED static int kr_net_connect(KrStrView host, uint16_t port, int64_t timeout_ms, int* out) {
+KR_UNUSED static int kr_net_connect_by(KrStrView host, uint16_t port, int64_t limit, int* out) {
     *out = -1;
-    int64_t limit = kr_time_limit(timeout_ms);
     struct addrinfo* found;
     int err = kr_net_find(host, limit, &found);
     if (err != 0) return err;
@@ -539,6 +536,12 @@ KR_UNUSED static int kr_net_connect(KrStrView host, uint16_t port, int64_t timeo
     }
     freeaddrinfo(found);
     return err;
+}
+
+/* Connects to a name or an address. The limit is for everything together: finding
+ * the name and trying each of its addresses. */
+KR_UNUSED static int kr_net_connect(KrStrView host, uint16_t port, int64_t timeout_ms, int* out) {
+    return kr_net_connect_by(host, port, kr_time_limit(timeout_ms), out);
 }
 
 /* ---- Using a connection ---- */
@@ -755,12 +758,7 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
     return shutdown(fd, SHUT_WR) == 0 ? 0 : errno;
 }
 
-/* Closes a connection so that the other side can still read all that was written. If
- * something it sent has not been read, a plain `kr_net_close` makes the system throw
- * away what is still on its way to them. So this first reads until they are done, but
- * not longer than the limit. */
-KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
-    int64_t limit = kr_time_limit(timeout_ms);
+KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
     bool more = kr_net_end_writing(*fd) == 0;
     while (more && kr_time_left(limit) > 0) {
         KrNetSeen seen = kr_net_seen(*fd, false);
@@ -772,6 +770,14 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
         }
     }
     kr_net_close(fd);
+}
+
+/* Closes a connection so that the other side can still read all that was written. If
+ * something it sent has not been read, a plain `kr_net_close` makes the system throw
+ * away what is still on its way to them. So this first reads until they are done, but
+ * not longer than the limit. */
+KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
+    kr_net_finish_by(fd, kr_time_limit(timeout_ms));
 }
 
 /* ---- Quiet visitors ---- */

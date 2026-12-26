@@ -1,0 +1,189 @@
+// `when` arms that are wrong. Each must be refused, with the error after `//>` first.
+=== a_name_on_one_side
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) {
+    when e {
+        A(n) | B(m) { print(n) }
+        _ {}
+    }
+}
+
+fn main() {}
+//> `n` is missing from this side of the `|`
+=== a_name_on_the_other_side
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) {
+    when e {
+        C | B(m) { print(m) }
+        _ {}
+    }
+}
+
+fn main() {}
+//> `m` is missing from this side of the `|`
+=== two_types
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) {
+    when e {
+        A(n) | D(_, n) { print(n) }
+        _ {}
+    }
+}
+
+fn main() {}
+//> `n` is `i64` before the `|` and `str` here
+=== a_number_twice
+fn main() {
+    when 1 {
+        1 | 2 {}
+        3 | 1 {}
+        _ {}
+    }
+}
+//> duplicate `when` arm for `1`
+=== a_text_twice
+fn main() {
+    when "a" {
+        "a" | "a" {}
+        _ {}
+    }
+}
+//> duplicate `when` arm for `"a"`
+=== a_variant_twice
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: &E) {
+    when e {
+        A(n) | A(n) {}
+        _ {}
+    }
+}
+
+fn main() {}
+//> duplicate `when` arm for `A`
+=== a_missing_variant
+enum T { X, Y, Z }
+
+fn main() {
+    when T.X {
+        X | Y {}
+    }
+}
+//> `when` does not cover every variant of `T`
+=== a_name_twice
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) {
+    when e {
+        D(n, n) {}
+        _ {}
+    }
+}
+
+fn main() {}
+//> there are two variables called `n` in this pattern
+=== another_type
+fn main() {
+    when 1 {
+        1 | "a" {}
+        _ {}
+    }
+}
+//> pattern type `&str` does not match `when` scrutinee `i64`
+=== used_after_it_moved
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) {
+    when e {
+        G(l) | H(_, l) { print(l.name) }
+        _ {}
+    }
+    when e {
+        _ {}
+    }
+}
+
+fn main() {}
+//> `e` was already moved
+=== kept_for_too_long
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn main() {
+    let mut k: [&str] = []
+    let a = str("a")
+    {
+        let b = str("b")
+        let e = E.Q(&b, 1)
+        when e {
+            P(s) | Q(s, _) { k.push(s) }
+            _ {}
+        }
+    }
+    print(k.len(), a)
+}
+//> cannot push a shorter-lived borrow into `k`
+=== changed_while_it_is_matched
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn main() {
+    let mut a = E.D(1, str("abc"))
+    when &a {
+        D(_, s) | F(s, _) {
+            a = E.C
+            print(s)
+        }
+        _ {}
+    }
+}
+//> cannot reassign `a` while it is borrowed

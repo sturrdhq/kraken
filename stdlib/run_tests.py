@@ -4559,7 +4559,7 @@ def stopping_server(program, quick):
         server.wait_for_function(before)
         server.process.send_signal(signal.SIGTERM)
         out, err = server.process.communicate(timeout=40)
-    if server.process.returncode != 1 or err != "the server has stopped, but 200 ms weren't enough for all visitors\n":
+    if server.process.returncode != 1 or err != "error: the server has stopped, but 200 ms weren't enough for all visitors\n":
         bad.append(f"exit {server.process.returncode}, {err}")
     return problem or ("\n".join(bad)[:3000] if bad else None)
 

@@ -20,7 +20,7 @@ use crate::analysis::{
 };
 use crate::ast::{
     Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
-    ImportKind, Item, Pattern, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
 use crate::format::{self, Comment, block_comment_end, format_source};
 use crate::json::Json;
@@ -40,6 +40,9 @@ const KEYWORDS: [&str; 23] = [
 
 /// Words that start a declaration, but can be names everywhere else.
 const DECLARES: [&str; 2] = ["const", "test"];
+
+/// Around text over several lines.
+const QUOTES: &str = "\"\"\"";
 
 /// What the protocol calls a field in a list of completions.
 const FIELD: usize = 5;
@@ -2326,8 +2329,7 @@ impl Doc {
             };
             let text = text.unwrap_or_else(|| self.text_at(project.files[*file].start));
             let name = text.uri.rsplit('/').next().unwrap_or_default();
-            // Without the quotes.
-            let path = Span::new(import.path.span.start + 1, import.path.span.end - 1);
+            let path = between_quotes(&self.text.src, import.path.span);
             Some(Json::obj([
                 ("range", self.range(path)),
                 ("target", text.uri.as_str().into()),
@@ -2605,8 +2607,7 @@ impl Doc {
             around.add(token.span);
             text = match token.kind {
                 TokenKind::Str(_) | TokenKind::Char(_) => {
-                    let inside = Span::new(token.span.start + 1, token.span.end.saturating_sub(1));
-                    Some(inside).filter(|s| s.start <= s.end && touches(*s))
+                    Some(between_quotes(src, token.span)).filter(|s| touches(*s))
                 }
                 TokenKind::FText(_) => Some(token.span),
                 _ => None,
@@ -3162,7 +3163,8 @@ impl Doc {
         pairs
     }
 
-    /// The lines that can be folded: brackets, comments of more than one line, and the imports.
+    /// The lines that can be folded: brackets, texts and comments of more than one line, and the
+    /// imports.
     fn folds(&self) -> Json {
         // Where each one ends, by the line it starts in. A line can only have one, so that's the
         // largest.
@@ -3177,6 +3179,15 @@ impl Doc {
         for (open, close) in self.brackets() {
             // The line with the closing bracket stays.
             add(line(open.start), line(close.start).saturating_sub(1), "");
+        }
+        for token in &self.tokens {
+            if matches!(token.kind, TokenKind::Str(_)) {
+                add(
+                    line(token.span.start),
+                    line(token.span.end).saturating_sub(1),
+                    "",
+                );
+            }
         }
         let is_first = |pos: usize| {
             let start = self.text.line_starts[line(pos)];
@@ -3477,15 +3488,48 @@ impl Doc {
     /// The same with only the value from `value` to `end` on its line, because the line isn't
     /// finished yet, as in `if user.`. `dot` is what is missing between the value and the name.
     fn probe_alone(&self, value: usize, end: usize, dot: &str) -> Option<Probe> {
-        let (line, _) = self.line_column(value);
         let line_end = self.text.src[end..]
             .find('\n')
             .map_or(self.text.src.len(), |n| end + n);
         // Leaves out a comment behind the dot, which would hide the name.
         let mut words = self.tokens.iter().filter(|t| is_before(t, end));
         let last = words.rfind(|t| t.kind != TokenKind::Newline)?;
-        let middle = format!("{}{dot}", &self.text.src[value..last.span.end]);
-        self.probe(self.text.line_starts[line], &middle, line_end)
+        let value_text = &self.text.src[value..last.span.end];
+        let (start, open, close) = self.place_for(value);
+        let (before, after) = (&self.text.src[..start], &self.text.src[line_end..]);
+        let probed = format!("{before}{open}{value_text}{dot}{PROBE}{close}{after}");
+        self.type_at_probe(&probed)
+    }
+
+    /// Where this value can stand without the rest of its line, and what has to be around it there. That
+    /// is where its line starts, unless text over several lines goes on there.
+    fn place_for(&self, value: usize) -> (usize, &'static str, &'static str) {
+        let (line, _) = self.line_column(value);
+        let is_above = |t: &Token| self.text.line(t.span.start) < line;
+        let mut place = (self.text.line_starts[line], "", "");
+        let mut open: Vec<&Token> = Vec::new();
+        for t in self.tokens.iter().take_while(|t| is_before(t, value)) {
+            let first = match t.kind {
+                TokenKind::FStart | TokenKind::LBrace => {
+                    open.push(t);
+                    None
+                }
+                TokenKind::FEnd | TokenKind::RBrace => open.pop(),
+                TokenKind::Str(_) => Some(t),
+                _ => None,
+            };
+            // `""" + if user.`, where the text needs its end.
+            let is_text = t.kind != TokenKind::RBrace;
+            if is_text && first.is_some_and(is_above) && self.text.line(t.span.end) == line {
+                place = (t.span.end, "\n", "");
+            }
+        }
+        let is_long = |t: &&Token| t.kind == TokenKind::FStart && is_above(t);
+        let text = open.iter().position(is_long);
+        match text.and_then(|text| open.get(text + 1)) {
+            Some(brace) => (brace.span.end, "", "}"),
+            _ => place,
+        }
     }
 
     /// The enum before the dot in a pattern, such as `http.Status.Ok`, or the module before it. A
@@ -3620,6 +3664,13 @@ impl Doc {
             }
             if pos < t.span.end {
                 return matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_));
+            }
+            // A `"""` without its end takes the rest of the file. The one that ends `f"""` is a word of
+            // its own.
+            let word = &self.text.src[t.span.start..t.span.end];
+            let is_text = matches!(t.kind, TokenKind::Str(_));
+            if is_text && word.starts_with(QUOTES) && !has_end(word) {
+                return true;
             }
             at = t.span.end;
         }
@@ -4818,6 +4869,31 @@ fn trimmed(src: &str, span: Span) -> Span {
     Span::new(start, start + text.trim().len())
 }
 
+/// True for text over several lines with quotes at its end. The ones in `\"""` are a part of it.
+fn has_end(word: &str) -> bool {
+    let inside = word.strip_prefix(QUOTES);
+    let inside = inside.and_then(|word| word.strip_suffix(QUOTES));
+    inside.is_some_and(|text| {
+        let slashes = text.len() - text.trim_end_matches('\\').len();
+        slashes % 2 == 0
+    })
+}
+
+/// The text of a string or a character without its quotes, also if the last one is missing. For text
+/// over several lines, this starts and ends with something that isn't a space.
+fn between_quotes(src: &str, span: Span) -> Span {
+    let text = &src[span.start..span.end];
+    let quote = &text[..if text.starts_with(QUOTES) { 3 } else { 1 }];
+    let inside = &text[quote.len()..];
+    let inside = inside.strip_suffix(quote).unwrap_or(inside);
+    let start = span.start + quote.len();
+    let inside = Span::new(start, start + inside.len());
+    match quote {
+        QUOTES => trimmed(src, inside),
+        _ => inside,
+    }
+}
+
 /// An import, for sorting.
 struct Listed<'a> {
     path: &'a str,
@@ -5155,10 +5231,11 @@ impl Around<'_> {
                 self.expr(scrutinee);
                 for arm in arms {
                     self.add(arm.span);
-                    let (Pattern::Wildcard(span)
-                    | Pattern::Literal { span, .. }
-                    | Pattern::Variant { span, .. }) = &arm.pattern;
-                    self.add(*span);
+                    let last = arm.others.last().unwrap_or(&arm.pattern);
+                    self.add(arm.pattern.span().merge(last.span()));
+                    for pattern in arm.patterns() {
+                        self.add(pattern.span());
+                    }
                     self.block(&arm.body);
                 }
             }
@@ -6066,6 +6143,17 @@ fn return_it() {}
                 "fn f() { g(a, |b }",
                 &["b", "g(a, b", "{ g(a, b }", "fn f() { g(a, b }"],
             ),
+            // Text over several lines has three quotes on each side.
+            (
+                "let a = \"\"\"\n    one t|wo\n    three\n    \"\"\"",
+                &[
+                    "two",
+                    "one two\n    three",
+                    "\"\"\"\n    one two\n    three\n    \"\"\"",
+                    "let a = \"\"\"\n    one two\n    three\n    \"\"\"",
+                ],
+            ),
+            ("let a = |\"\"", &["\"\"", "let a = \"\""]),
             (
                 "fn f( { (a |b) }",
                 &["b", "a b", "(a b)", "{ (a b) }", "fn f( { (a b) }"],
@@ -6499,6 +6587,11 @@ fn return_it() {}
                 "fn a() {\n    f(\n    if b {\n        c)\n        d\n    }\n}",
                 &[(1, 6, ""), (3, 5, "")],
             ),
+            // The line with the last quotes stays, like one with a bracket.
+            (
+                "let a = \"\"\"\n    b\n    c\n    \"\"\"\nlet d = f\"\"\"\n    b\n    \"\"\"",
+                &[(1, 3, ""), (5, 6, "")],
+            ),
             ("", &[]),
         ] {
             assert_eq!(folded(src), own(want), "{src}");
@@ -6648,6 +6741,8 @@ fn return_it() {}
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
@@ -7398,43 +7493,46 @@ fn return_it() {}
         assert_eq!(calls(true), calls(false));
     }
 
+    /// Asks for everything that an editor asks for while someone types here.
+    fn ask_everything(doc: &Doc, at: usize) {
+        doc.problems();
+        doc.completion(at, true);
+        doc.signature_help(at);
+        doc.hover(at);
+        doc.selection(at);
+        doc.outline();
+        doc.folds();
+        doc.type_hints(&Json::Null, true);
+        doc.semantic_tokens();
+        every_call(doc);
+    }
+
     #[test]
     fn unfinished_files_never_crash() {
-        let src = include_str!("../examples/showcase.kr");
-        for end in (0..src.len())
-            .step_by(7)
-            .filter(|&i| src.is_char_boundary(i))
-        {
-            let doc = read(src[..end].to_string());
-            doc.problems();
-            doc.completion(end, true);
-            doc.signature_help(end);
-            doc.hover(end);
-            doc.outline();
-            doc.folds();
-            doc.type_hints(&Json::Null, true);
-            doc.semantic_tokens();
-            every_call(&doc);
-        }
+        let ask_up_to = |src: &str, step: usize| {
+            let ends = (0..=src.len()).step_by(step);
+            for end in ends.filter(|&i| src.is_char_boundary(i)) {
+                ask_everything(&read(src[..end].to_string()), end);
+            }
+        };
+        let long = "enum E { A(int), B(int), C }\n\nfn f(e: E, s: &str) {\n    let a = \"\"\"\n        é \"b\" \\n\n        \"\"\"\n    print(a, f\"\"\"\n        {a.len():x}: {s else \"\"}\n        \"\"\")\n    when e { A(n) | B(n) { print(n) } C {} }\n    when s { \"\"\"\n        a\n        \"\"\" | \"b\" {} _ {} }\n}\n";
+        std::thread::scope(|scope| {
+            scope.spawn(|| ask_up_to(long, 1));
+            ask_up_to(include_str!("../examples/showcase.kr"), 7);
+        });
         // The same with one word missing, which is what a file looks like while it's being changed.
-        for token in lexer::lex(METHODS_SRC).expect("lexes") {
-            let (start, end) = (token.span.start, token.span.end);
-            let doc = read(format!("{}{}", &METHODS_SRC[..start], &METHODS_SRC[end..]));
-            doc.problems();
-            doc.completion(start, true);
-            doc.signature_help(start);
-            doc.hover(start);
-            doc.outline();
-            doc.folds();
-            doc.type_hints(&Json::Null, true);
-            doc.semantic_tokens();
-            every_call(&doc);
-            _ = doc.rename(start, "zzz", &OpenFiles::default());
-            doc.code_actions(
-                &doc.range(Span::new(0, doc.text.src.len())),
-                &Json::Null,
-                &OpenFiles::default(),
-            );
+        for src in [METHODS_SRC, long] {
+            for token in lexer::lex(src).expect("lexes") {
+                let (start, end) = (token.span.start, token.span.end);
+                let doc = read(format!("{}{}", &src[..start], &src[end..]));
+                ask_everything(&doc, start);
+                _ = doc.rename(start, "zzz", &OpenFiles::default());
+                doc.code_actions(
+                    &doc.range(Span::new(0, doc.text.src.len())),
+                    &Json::Null,
+                    &OpenFiles::default(),
+                );
+            }
         }
     }
 
@@ -7494,6 +7592,8 @@ fn return_it() {}
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
@@ -7704,6 +7804,96 @@ fn return_it() {}
             ),
             "fn main() {\n    let b = 1\n    print((b /* a */))\n}"
         );
+    }
+
+    /// Below text over several lines, everything is offered as usual.
+    #[test]
+    fn completion_below_text_over_several_lines() {
+        for text in [
+            "\"\"\"\n    a\n    \"\"\"",
+            "f\"\"\"\n    a\n    \"\"\"",
+            "f\"\"\"\n    {n}\n    \"\"\"",
+        ] {
+            let src = format!("fn f(n: int) {{\n    let s = {text}\n    |\n}}\n");
+            let found = labels(&src);
+            assert!(found.contains(&"s".to_string()), "{text}: {found:?}");
+        }
+    }
+
+    /// The members of a value in text over several lines, while the rest of its line isn't there yet.
+    #[test]
+    fn members_in_text_over_several_lines() {
+        let user = "struct User {\n    name: str\n    age: int\n}\n";
+        let function = "fn f(user: &User, users: &[User]) {\n    let s = ";
+        for (text, after) in [
+            ("f\"hi {user.|}\"", "\n}\n"),
+            ("f\"hi {if user.|\"", "\n}\n"),
+            ("f\"\"\"\n    hi {user.|}\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {user.|\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {if user.|\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {if user.|}\n    \"\"\"", "\n}\n"),
+            (
+                "f\"\"\"\n    a {user.age} hi {if user.| and more\n    {user.age}\n    \"\"\"",
+                "\n}\n",
+            ),
+            (
+                "f\"\"\"\n    hi {print(1, if users[0].|\n    \"\"\"",
+                "\n}\n",
+            ),
+            ("f\"\"\"\n    hi {f\"a {if user.|\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {if user.|", ""),
+            ("f\"\"\"\n    a\n    \"\"\" + if user.|", "\n}\n"),
+            ("\"\"\"\n    a\n    \"\"\" + if user.|", "\n}\n"),
+            (
+                "f\"\"\"\n    {user.age}\n    \"\"\" + f\"{if user.|",
+                "\n}\n",
+            ),
+        ] {
+            let want = ["name", "age", "copy"];
+            let src = format!("{user}\n{function}{text}{after}");
+            assert_eq!(labels(&src), want, "{text}");
+            // What is below still counts.
+            if !after.is_empty() {
+                let src = format!("{function}{text}{after}\n{user}");
+                assert_eq!(labels(&src), want, "{text}, with the struct below");
+            }
+        }
+    }
+
+    /// In `A(n) | B(n)`, both are the same variable.
+    #[test]
+    fn one_variable_in_several_patterns() {
+        let main =
+            "enum E { A(int), B(int) }\nfn f(e: E) {\n    when e { A(n) | B(n) { print(n) } }\n}\n";
+        let files = [("main.kr", main)];
+        let want = main.replace("(n)", "(count)");
+        for after in ["e { A(", "| B(", "print("] {
+            let new = renamed(&files, "main.kr", (after, "n"), "count").expect("a new name");
+            assert_eq!(new[0].1, want, "{after}");
+            let at = (after, "n)");
+            let reply = ask_in(&mut opened(&files), "main.kr", at, "definition", &[]);
+            let start = reply.get("result").get("range").get("start").clone();
+            let doc = read(main.to_string());
+            assert_eq!(doc.byte(&start), main.find("A(n)").expect("there") + 2);
+        }
+        // A step for each pattern, and one for all of them.
+        let doc = read(main.to_string());
+        let at = main.find("| B(").expect("there") + 4;
+        let mut step = &doc.selection(at);
+        let mut steps = Vec::new();
+        while !step.is_null() {
+            let range = step.get("range");
+            steps.push(&main[doc.byte(range.get("start"))..doc.byte(range.get("end"))]);
+            step = step.get("parent");
+        }
+        let want = [
+            "n",
+            "(n)",
+            "B(n)",
+            "A(n) | B(n)",
+            "A(n) | B(n) { print(n) }",
+        ];
+        assert_eq!(steps[..5], want);
     }
 
     /// The methods of text, and `char.from`, which is the only function of a built-in type.
@@ -9137,6 +9327,22 @@ test \"second\" {
             assert_eq!(server.unchecked.len(), 1);
             assert!(server.check_next().is_some());
         }
+        // Saving asks for them again too, but only if there is something new about the project.
+        let saved = |server: &mut Server| {
+            let document = Json::obj([("uri", address.as_str().into())]);
+            let params = Json::obj([("textDocument", document)]);
+            let sent = server.handle(&notification("textDocument/didSave", params));
+            let methods = sent.iter().filter_map(|m| m.get("method").as_str());
+            methods.map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(saved(&mut server), [""; 0]);
+        fs::remove_file(shop.join("app/server.kr")).expect("removed");
+        let news = [
+            "textDocument/publishDiagnostics",
+            "workspace/codeLens/refresh",
+        ];
+        assert_eq!(saved(&mut server), news);
+        assert_eq!(saved(&mut server), [""; 0]);
         // Not every editor knows how to ask for the buttons again.
         server.refreshes_buttons = false;
         assert!(changed(&mut server, shop.join("kraken.toml")).is_empty());
@@ -12087,14 +12293,16 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let grammar = include_str!("../editors/zed/tree-sitter-kraken/grammar.js");
         let parser = include_str!("../editors/zed/tree-sitter-kraken/src/parser.c");
         let colours = include_str!("../editors/zed/languages/kraken/highlights.scm");
-        // How formatted text starts.
+        // How formatted text and text over several lines start.
         assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
+        assert!(vscode.contains(r#"\\bf\"\"\""#) && nvim.contains(r#"start=/\<f"""/"#));
         let words = KEYWORDS.iter().chain(&["from", "self", "auto"]);
         for word in words.chain(&DECLARES) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
             assert!(parser.contains(&quoted), "Zed's parser: {word}");
         }
+        assert!(grammar.contains(r#"'f"""'"#) && parser.contains(r#""f\"\"\"""#));
         assert!(grammar.contains(r#"'f"'"#) && has(colours, "format_value"));
         for word in KEYWORDS
             .iter()
@@ -12584,10 +12792,33 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = f\"{man:.2|}\"",
             "let s = f\"{man:0|4x}\"",
             "let s = f\"{man:|\"",
+            "let s = \"\"\"\n    ma|\n    \"\"\"",
+            "let s = \"\"\"\n    \"a\" ma|\n    \"\"\"",
+            "let s = \"\"\"\n    ma|",
+            "let s = \"\"\"\n    a\n    \"ma|",
+            "let s = f\"\"\"\n    ma|\n    \"\"\"",
+            "let s = f\"\"\"\n    ma|",
+            "let s = f\"\"\"\n    {man} ma|\n    \"\"\"",
+            "let s = f\"\"\"\n    {man}\n    \"ma|\" {man}\n    \"\"\"",
             "let s = f\"{man:.|",
         ] {
             assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
         }
+        // Also with nothing after the cursor.
+        let at_the_end = |text: &str| labels(&format!("fn main() {{\n    {text}|"));
+        assert!(!at_the_end("ma").is_empty());
+        for text in [
+            "let s = \"ma",
+            "let s = \"\"\"\n    ma",
+            "let s = \"\"\"\n    \"a\" ma",
+            "let s = \"\"\"\n    ma\"\"",
+            "let s = f\"\"\"\n    ma",
+            "let s = \"\"\"\n    \\\"\"\"",
+            "let s = \"\"\"\n    \\\\\\\"\"\"",
+        ] {
+            assert_eq!(at_the_end(text), [""; 0], "{text}");
+        }
+        assert!(!at_the_end("let s = \"\"\"\n    \\\\\"\"\"").is_empty());
         for body in [
             "/* a */ ma|",
             "/* a */|",
@@ -12599,6 +12830,9 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = \"// a\" + ma|",
             "let x = 6 / ma|",
             "let s = f\"{ma|}\"",
+            "let s = \"\"\"\n    a\n    \"\"\" + ma|",
+            "let s = f\"\"\"\n    a {ma|}\n    \"\"\"",
+            "let s = f\"\"\"\n    a {ma|\n    \"\"\"",
             "let s = f\"{ma|\"",
             "let s = f\"{ma|",
             "let s = f\"{|}\"",

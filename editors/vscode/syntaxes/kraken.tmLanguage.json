@@ -91,6 +91,9 @@
           "include": "#braces"
         },
         {
+          "include": "#line-strings"
+        },
+        {
           "include": "$self"
         }
       ]
@@ -108,6 +111,40 @@
       ]
     },
     "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.formatted.kraken",
+          "begin": "\\bf\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "name": "constant.character.escape.kraken",
+              "match": "\\{\\{|\\}\\}"
+            },
+            {
+              "include": "#formatted-value"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.triple.kraken",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            }
+          ]
+        },
+        {
+          "include": "#line-strings"
+        }
+      ]
+    },
+    "line-strings": {
       "patterns": [
         {
           "name": "string.quoted.double.formatted.kraken",

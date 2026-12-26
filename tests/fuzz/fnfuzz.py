@@ -49,15 +49,15 @@ def make(sd):
         same += 1; calls = b.k
         if not ea:
             s = run(KRAKEN, fb, 3)[0] if RUN and calls else 'ok'
-            if s in ('ok', 'ran', 'panic', 'endless loop'): os.remove(fa); os.remove(fb)
+            if s in ('ok', 'ran', 'panic', 'endless loop', 'known'): os.remove(fa); os.remove(fb)
             return sd, s, same, calls
         ast = repair(ast, ea, k)
     return sd, 'not finished', same, calls
 
 if __name__ == '__main__':
     KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); RUN = '-r' in sys.argv
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True); try_slices(KRAKEN, OUT)
     with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(SEED, SEED + COUNT)))
     print(dict(Counter(r[1].split('\n')[0][:12] for r in rs)), '|', sum(r[2] for r in rs), 'pairs compared,', sum(r[3] for r in rs), 'calls by value in the final programs')
     for r in rs:
-        if r[1] not in ('ok', 'ran', 'panic', 'endless loop', 'not finished'): print(r[0], r[1])
+        if r[1] not in ('ok', 'ran', 'panic', 'endless loop', 'known', 'not finished'): print(r[0], r[1])

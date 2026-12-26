@@ -1,0 +1,383 @@
+// `when` arms with several values, such as `1 | 2 { ... }`, each program with what it prints after `//>`.
+=== numbers
+fn f(n: int) -> str {
+    return when n {
+        1 | 2 | -3 { str("few") }
+        4 { str("four") }
+        _ { str("many") }
+    }
+}
+
+fn main() { print(f(1), f(2), f(-3), f(3), f(4)) }
+//> few few few many four
+=== characters
+fn f(c: char) -> int {
+    return when c {
+        'a' | 'e' | 'i' { 1 }
+        '0' | '1' { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() { print(f('e'), f('1'), f('x')) }
+//> 1 2 3
+=== texts
+fn f(s: &str) -> int {
+    return when s {
+        "a" | "bc" { 1 }
+        "d" { 2 }
+        _ { 3 }
+    }
+}
+
+fn main() { print(f("a"), f("bc"), f("d"), f("")) }
+//> 1 1 2 3
+=== optionals
+fn f(o: int?) -> int {
+    return when o {
+        none | 0 { 0 }
+        1 | 2 { 1 }
+        _ { 9 }
+    }
+}
+
+fn main() { print(f(none), f(0), f(2), f(5)) }
+//> 0 0 1 9
+=== numbers_with_a_fraction
+fn main() {
+    for x in [0.5, 1.5, 2.5] {
+        when x {
+            0.5 | 1.5 { print("y") }
+            _ { print("n") }
+        }
+    }
+}
+//> y
+//> y
+//> n
+=== true_or_false
+fn main() {
+    when true {
+        true | false { print("any") }
+    }
+}
+//> any
+=== names_in_another_order
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) -> int {
+    return when e {
+        A(n) | B(n) { n }
+        C { 0 }
+        D(n, s) | F(s, n) { n + s.len() as int }
+        _ { 7 }
+    }
+}
+
+fn main() {
+    print(
+        f(E.A(3)),
+        f(E.B(4)),
+        f(E.C),
+        f(E.D(5, str("ab"))),
+        f(E.F(str("abc"), 6)),
+        f(E.G(Log(name: str("x")))),
+    )
+}
+//> close x
+//> 3 4 0 7 9 7
+=== values_without_a_name
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) -> int {
+    return when e {
+        A(n) | D(n, _) | F(_, n) | H(n, _) { n }
+        _ { 7 }
+    }
+}
+
+fn main() {
+    print(f(E.A(3)))
+    print(f(E.D(5, str("ab"))))
+    print(f(E.H(8, Log(name: str("h")))))
+    print(f(E.G(Log(name: str("g")))))
+}
+//> 3
+//> 5
+//> close h
+//> 8
+//> close g
+//> 7
+=== values_that_close
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) {
+    when e {
+        G(l) | H(_, l) { print("has", l.name) }
+        _ { print("no") }
+    }
+    print("end")
+}
+
+fn main() {
+    f(E.G(Log(name: str("g"))))
+    f(E.H(1, Log(name: str("h"))))
+    f(E.C)
+}
+//> has g
+//> close g
+//> end
+//> has h
+//> close h
+//> end
+//> no
+//> end
+=== values_that_move_on
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E, l: &mut [Log]) {
+    when e {
+        G(x) | H(_, x) {
+            l.push(x)
+            print("kept")
+        }
+        _ {}
+    }
+}
+
+fn main() {
+    let mut l: [Log] = []
+    f(E.G(Log(name: str("g"))), &mut l)
+    f(E.H(1, Log(name: str("h"))), &mut l)
+    print(l.len())
+}
+//> kept
+//> kept
+//> 2
+//> close g
+//> close h
+=== values_that_move_on_sometimes
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E, l: &mut [Log], k: bool) {
+    when e {
+        G(x) | H(_, x) {
+            if k { l.push(x) }
+            print("x")
+        }
+        _ {}
+    }
+}
+
+fn main() {
+    let mut l: [Log] = []
+    f(E.G(Log(name: str("g"))), &mut l, false)
+    f(E.H(1, Log(name: str("h"))), &mut l, true)
+    print(l.len())
+}
+//> x
+//> close g
+//> x
+//> 1
+//> close h
+=== through_a_pointer
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: &E) -> int {
+    return when e {
+        D(n, s) | F(s, n) { n + s.len() as int }
+        A(n) | B(n) { n }
+        _ { 0 }
+    }
+}
+
+fn main() {
+    let a = E.D(1, str("abc"))
+    let b = E.F(str("x"), 5)
+    let c = E.B(9)
+    print(f(&a), f(&b), f(&c))
+}
+//> 4 6 9
+=== through_a_pointer_that_can_write
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: &mut E) {
+    when e {
+        D(n, s) | F(s, n) {
+            *n += 10
+            s.push('!')
+        }
+        _ {}
+    }
+}
+
+fn main() {
+    let mut a = E.D(1, str("abc"))
+    let mut b = E.F(str("x"), 5)
+    f(&mut a)
+    f(&mut b)
+    for e in [&a, &b] {
+        when e {
+            D(n, s) | F(s, n) { print(n, s) }
+            _ {}
+        }
+    }
+}
+//> 11 abc!
+//> 15 x!
+=== pointers_inside
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn f(e: E) -> &str {
+    return when e {
+        P(s) | Q(s, _) { s }
+        _ { "-" }
+    }
+}
+
+fn main() {
+    let a = str("one")
+    let b = str("two")
+    print(f(E.P(&a)), f(E.Q(&b, 1)), f(E.C))
+}
+//> one two -
+=== over_several_lines
+fn f(n: int) -> int {
+    return when n {
+        1 | 2 { 5 }
+        3 | 4 { 6 }
+        _ { 7 }
+    }
+}
+
+fn main() { print(f(2), f(4), f(5)) }
+//> 5 6 7
+=== one_inside_another
+fn main() {
+    let mut t = 0
+    for i in 0..6 {
+        when i {
+            0 | 1 {
+                when i {
+                    0 { t += 1 }
+                    _ { t += 10 }
+                }
+            }
+            2 | 3 {
+                if i == 3 { break }
+                t += 100
+            }
+            _ { t += 1000 }
+        }
+    }
+    print(t)
+}
+//> 111
+=== the_whole_value_is_a_variable
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn main() {
+    let e = E.H(2, Log(name: str("h")))
+    let n = when e {
+        A(n) | B(n) | H(n, _) { n }
+        _ { 0 }
+    }
+    print(n)
+}
+//> close h
+//> 2
+=== a_name_that_is_used_outside_too
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum E { A(int), B(int), C, D(int, str), F(str, int), G(Log), H(int, Log), P(&str), Q(&str, int) }
+
+fn main() {
+    let n = 5
+    let e = E.B(2)
+    when &e {
+        A(n) | B(n) { print(n) }
+        _ {}
+    }
+    print(n)
+}
+//> 2
+//> 5
+=== an_arm_after_everything_never_runs
+enum T { X, Y }
+
+fn main() {
+    when 1 {
+        _ { print("any number") }
+        1 { print("one") }
+    }
+    when "a" {
+        _ { print("any text") }
+        "a" { print("a") }
+    }
+    when T.Y {
+        X { print("x") }
+        _ { print("any T") }
+        Y { print("y") }
+    }
+}
+//> any number
+//> any text
+//> any T

@@ -1754,7 +1754,15 @@ pub const KRAKEN_NET_H: &str = include_str!("runtime/net.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
 
+/// `std/tls`. Needs `KRAKEN_NET_H` and what that needs, and the program has to be linked with
+/// what `awslc::build` makes.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
+
 pub mod sqlite;
+
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub mod awslc;
 
 #[cfg(test)]
 mod std_tests;
@@ -1795,6 +1803,7 @@ mod tests {
                 ("sync.h", KRAKEN_SYNC_H),
                 ("net.h", KRAKEN_NET_H),
                 ("sqlite.h", KRAKEN_SQLITE_H),
+                ("tls.h", KRAKEN_TLS_H),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
@@ -1808,10 +1817,10 @@ mod tests {
             fs::write(&c_path, source).unwrap();
             let out = Command::new("clang")
                 .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror"])
-                .args(flags)
                 .arg("-o")
                 .arg(&bin)
                 .arg(&c_path)
+                .args(flags) // on Linux, a library has to come after what needs it
                 .arg("-lm")
                 .output()
                 .expect("clang failed to start");
