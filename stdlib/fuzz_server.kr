@@ -131,6 +131,7 @@ fn run() fails str {
     config.write_timeout_ms = args[2].parse_int() else 0
     config.shutdown_timeout_ms = args[3].parse_int() else 0
     config.max_requests_per_conn = args[4].parse_int() else 0
+    if args.len() > 5 { sync.set_task_limit((args[5].parse_int() else 0) as usize) }
     let mut server = ServerWith.with_config(
         App(visits: sync.mutex(0), content: sync.shared(some_bytes(3000000))),
         config,
