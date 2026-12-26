@@ -129,6 +129,7 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
             program: Program {
                 imports: Vec::new(),
                 items: Vec::new(),
+                lengths: Vec::new(),
             },
             imports: Vec::new(),
             errors: Vec::new(),

@@ -1175,6 +1175,43 @@ KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
 
+/* How many bytes the white space at `p` has if it isn't ASCII, or 0 if something else is there.
+ * These are the characters that Unicode calls White_Space, the same ones as in Rust and Go. */
+KR_UNUSED static inline size_t kr_wide_space(const uint8_t* p, size_t len) {
+    /* U+0085 and U+00A0, the no-break space */
+    if (p[0] == 0xC2u) return len >= 2 && (p[1] == 0x85u || p[1] == 0xA0u) ? 2 : 0;
+    if (p[0] < 0xE1u || p[0] > 0xE3u || len < 3) return 0;
+    uint32_t code = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    bool is_space = (code >= 0xE28080u && code <= 0xE2808Au) /* U+2000 to U+200A */
+        || code == 0xE280A8u || code == 0xE280A9u || code == 0xE280AFu /* U+2028, U+2029, U+202F */
+        || code == 0xE19A80u || code == 0xE2819Fu || code == 0xE38080u; /* U+1680, U+205F, U+3000 */
+    return is_space ? 3 : 0;
+}
+
+/* `trim` for a text with a character at one of its ends that isn't ASCII. */
+KR_UNUSED KR_NOINLINE static KrStrView kr_strview_trim_wide(KrStrView s) {
+    while (s.len > 0) {
+        size_t n = s.ptr[0] < 0x80u ? kr_is_ascii_space(s.ptr[0]) : kr_wide_space(s.ptr, s.len);
+        if (n == 0) break;
+        s.ptr += n;
+        s.len -= n;
+    }
+    while (s.len > 0) {
+        const uint8_t* end = s.ptr + s.len;
+        size_t n = 0;
+        if (end[-1] < 0x80u) {
+            n = kr_is_ascii_space(end[-1]);
+        } else if (s.len >= 2 && end[-2] == 0xC2u) {
+            n = kr_wide_space(end - 2, 2);
+        } else if (s.len >= 3 && end[-3] >= 0xE1u) {
+            n = kr_wide_space(end - 3, 3);
+        }
+        if (n == 0) break;
+        s.len -= n;
+    }
+    return s;
+}
+
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     size_t start = 0;
     size_t end = s.len;
@@ -1183,6 +1220,7 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     KrStrView out;
     out.ptr = s.ptr + start;
     out.len = end - start;
+    if (start < end && (s.ptr[start] >= 0x80u || s.ptr[end - 1] >= 0x80u)) return kr_strview_trim_wide(out);
     return out;
 }
 

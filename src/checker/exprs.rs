@@ -116,7 +116,7 @@ impl<'a> FnChecker<'a> {
                 {
                     function
                 } else {
-                    if name != REPORTED {
+                    if name != REPORTED && !self.registry.wrong_consts.contains(name) {
                         let found = self.unknown_variable(name, expr.span, false);
                         self.report(found);
                     }
@@ -126,7 +126,7 @@ impl<'a> FnChecker<'a> {
 
             ExprKind::List(elems) => self.check_list_literal(elems, expected, expr.span),
             ExprKind::ArrayRepeat { value, len } => {
-                self.check_array_repeat(value, *len, expected, expr.span)
+                self.check_array_repeat(value, len.get(), expected, expr.span)
             }
             ExprKind::Map(entries) => self.check_map_literal(entries, expected, expr.span),
 
@@ -533,7 +533,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_array_repeat(
         &mut self,
         value: &'a Expr,
-        len: usize,
+        len: Option<usize>,
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
@@ -551,6 +551,10 @@ impl<'a> FnChecker<'a> {
         if let Some(et) = exp_elem {
             self.check_assignable_type(et, &mut info, value.span);
         }
+        // A length with a mistake was reported.
+        let Some(len) = len else {
+            return ExprInfo::error();
+        };
 
         let elem_ty = if let Some(et) = exp_elem {
             et.clone()

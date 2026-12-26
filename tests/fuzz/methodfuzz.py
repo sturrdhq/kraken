@@ -57,7 +57,7 @@ class Two(Kr):
             else: place=kr_place(r[3],r[4],True)+f'[{r[5]}]'; free=s.rhs(let[2],r)
             if r[0]=='move' and t=='m': free='&mut *'+free
         return f"{place}.{f.name}({', '.join(rest)})" if s.m else f"{f.name}({', '.join([free]+rest)})"
-    def full(s): return '\n'.join(s.lines)+'\n'
+    def full(s): return '\n'.join(IMPORTS+s.lines)+'\n'   # some of the structs have a channel in them
 def check(k,f):
     open(f,'w').write(k.full())
     try: c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
@@ -65,7 +65,7 @@ def check(k,f):
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH',c.stderr
     es=list(messages(c.stderr))
     if c.returncode and not es: return 'CRASH','refused without an error '+c.stderr
-    return [(m,k.at.get(int(l))) for m,l in es],c.stderr
+    return [(m,k.at.get(int(l)-len(IMPORTS))) for m,l in es],c.stderr
 def make(sd):
     ast=Gen.whole(sd); same=0; meth=0; fa,fb=f'{OUT}/{sd}_a.kr',f'{OUT}/{sd}_b.kr'
     rfrom={(f.name,how):[n for n,u in f.params] for f in ast.fns for how in('->','fails')}

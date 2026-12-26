@@ -573,3 +573,32 @@ fn main() { print(replace(2)) }
 --- own.kr
 pub fn replace(n: int) -> int { return n * 100 }
 //> 200
+
+=== lengths_the_same_type
+--- main.kr
+import "sizes"
+import { SIZE as S } from "sizes"
+
+const OWN: int = 3
+
+struct Row[T] { items: [T; OWN] }
+
+fn sum(xs: [int; 3]) -> int { return xs[0] + xs[1] + xs[2] }
+
+fn main() {
+    let a: [int; sizes.SIZE] = [1, 2, 3]
+    let b: [int; OWN] = a
+    let c: [int; S] = b
+    let mut row: Row[int] = Row(items: [0; 3])
+    row = Row(items: c)
+    let rows: [[int; 2 + 1]] = [a, sizes.made(), row.items]
+    print(sum(row.items), sizes.sum(&a), a == sizes.made(), rows)
+}
+--- sizes.kr
+pub const SIZE: usize = HALF + 1
+const HALF: usize = 2
+
+pub fn made() -> [int; SIZE] { return [4; HALF + 1] }
+
+pub fn sum(xs: &[int; HALF + 1]) -> int { return xs[0] + xs[1] + xs[2] }
+//> 6 6 false [[1, 2, 3], [4, 4, 4], [1, 2, 3]]

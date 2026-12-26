@@ -1,0 +1,112 @@
+// Constants whose calculation has no result, each with its errors after `//>`. Rust refuses all of them too.
+
+=== add
+--- main.kr
+const A: u8 = 200
+const C: u8 = A + 100
+fn main() { print(C) }
+//> main.kr:2:15 integer overflow in a constant: `200 + 100` does not fit in `u8`
+
+=== sub
+--- main.kr
+const C: usize = 3 - 5
+fn main() { print(C) }
+//> main.kr:1:18 integer overflow in a constant: `3 - 5` does not fit in `usize`
+
+=== mul
+--- main.kr
+const A: u8 = 200
+const C: u8 = A * 2
+fn main() { print(C) }
+//> main.kr:2:15 integer overflow in a constant: `200 * 2` does not fit in `u8`
+
+=== mul_128
+--- main.kr
+const A: i128 = i128.max
+const C: i128 = A * 2
+fn main() { print(C) }
+//> main.kr:2:17 integer overflow in a constant: `170141183460469231731687303715884105727 * 2` does not fit in `i128`
+
+=== sub_128
+--- main.kr
+const C: u128 = 1 - 2
+fn main() { print(C) }
+//> main.kr:1:17 integer overflow in a constant: `1 - 2` does not fit in `u128`
+
+=== add_signed
+--- main.kr
+const A: i64 = i64.max
+const C: i64 = 1 + A
+fn main() { print(C) }
+//> main.kr:2:16 integer overflow in a constant: `1 + 9223372036854775807` does not fit in `i64`
+
+=== smallest_negated
+--- main.kr
+const A: i8 = -128
+const C: i8 = -A
+fn main() { print(C) }
+//> main.kr:2:15 integer overflow in a constant: `-(-128)` does not fit in `i8`
+
+=== smallest_divided
+--- main.kr
+const A: i8 = -128
+const C: i8 = A / -1
+fn main() { print(C) }
+//> main.kr:2:15 integer overflow in a constant: `-128 / -1` does not fit in `i8`
+
+=== smallest_remainder
+--- main.kr
+const A: i8 = -128
+const C: i8 = A % -1
+fn main() { print(C) }
+//> main.kr:2:15 integer overflow in a constant: `-128 % -1` does not fit in `i8`
+
+=== shift_too_far
+--- main.kr
+const A: u8 = 200
+const C: u8 = A << 8
+fn main() { print(C) }
+//> main.kr:2:15 cannot shift a `u8` by 8 bits
+
+=== shift_right_too_far
+--- main.kr
+const C: i64 = 1 >> 64
+fn main() { print(C) }
+//> main.kr:1:16 cannot shift an `i64` by 64 bits
+
+=== shift_by_a_negative
+--- main.kr
+const N: i8 = -1
+const C: i8 = 1 << N
+fn main() { print(C) }
+//> main.kr:2:15 cannot shift an `i8` by -1 bits
+
+=== remainder_by_zero
+--- main.kr
+const Z: int = 0
+const C: int = 5 % Z
+fn main() { print(C) }
+//> main.kr:2:16 remainder by zero in constant expression
+
+=== in_a_length
+--- main.kr
+const N: u8 = 200
+const C: [int; N * 2] = [0; N * 2]
+fn main() { print(C) }
+//> main.kr:2:16 integer overflow in a constant: `200 * 2` does not fit in `u8`
+//> main.kr:2:29 integer overflow in a constant: `200 * 2` does not fit in `u8`
+
+=== in_the_part_that_counts
+--- main.kr
+const N: usize = 3
+const C: usize = N < 5 ? N - 5 : 0
+fn main() { print(C) }
+//> main.kr:2:26 integer overflow in a constant: `3 - 5` does not fit in `usize`
+
+=== behind_a_skipped_part
+--- main.kr
+const N: usize = 3
+const W: usize = N - 5
+const C: usize = true ? 1 : W
+fn main() { print(C) }
+//> main.kr:2:18 integer overflow in a constant: `3 - 5` does not fit in `usize`

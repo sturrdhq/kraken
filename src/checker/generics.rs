@@ -535,7 +535,7 @@ fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
         Type::List(t) => TypeKind::List(inner(t)),
         Type::Array(t, len) => TypeKind::Array {
             elem: inner(t),
-            len: *len,
+            len: ArrayLen::Number(*len),
         },
         Type::Map(k, v) => TypeKind::Map(inner(k), inner(v)),
         Type::Optional(t) => TypeKind::Optional(inner(t)),
@@ -637,7 +637,7 @@ fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
         ExprKind::List(items) if items.len() == 1 => TypeKind::List(inner(&items[0])?),
         ExprKind::ArrayRepeat { value, len } => TypeKind::Array {
             elem: inner(value)?,
-            len: *len,
+            len: len.clone(),
         },
         ExprKind::Map(entries) if entries.len() == 1 => {
             TypeKind::Map(inner(&entries[0].0)?, inner(&entries[0].1)?)
@@ -874,8 +874,13 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn write_out_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
             TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
+            TypeKind::Array { elem, len } => {
+                self.write_out_types_in(elem);
+                if let ArrayLen::Constant(len) = len {
+                    self.work_out_length(len);
+                }
+            }
             TypeKind::List(t)
-            | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
             | TypeKind::CPtr { inner: t, .. }
             | TypeKind::Optional(t) => self.write_out_types_in(t),
@@ -1369,6 +1374,7 @@ impl<'p> ProgramChecker<'p> {
         self.registry.expanded = Some(Program {
             imports: Vec::new(),
             items,
+            lengths: Vec::new(),
         });
     }
 
@@ -1859,7 +1865,7 @@ impl<'a> FnChecker<'a> {
                 return (!ty.is_error()).then_some(ty);
             }
             TypeKind::List(t) => Type::List(part(t)?),
-            TypeKind::Array { elem, len } => Type::Array(part(elem)?, *len),
+            TypeKind::Array { elem, len } => Type::Array(part(elem)?, len.get()?),
             TypeKind::Optional(t) => Type::Optional(part(t)?),
             TypeKind::Ref { mutable, inner } => Type::make_ref(*mutable, *part(inner)?),
             TypeKind::CPtr { mutable, inner } => Type::CPtr { mutable: *mutable, inner: part(inner)? },
