@@ -638,6 +638,8 @@ struct FnChecker<'a> {
     block_depth: usize,
     /// Recorded `break` and `continue` states for active loops.
     loop_frames: Vec<LoopFrame>,
+    /// How many loops are around the `while` whose condition is being checked. A `break` can't leave one of them there.
+    condition_at: Option<usize>,
     /// Temporary locks held by `for` loops, multi-arg calls, and two-phase mutations.
     scoped_locks: Vec<ScopedLock>,
     next_lock: usize,
@@ -655,6 +657,8 @@ struct FnChecker<'a> {
     pinned: Vec<VarId>,
     /// Set for the `p.a` of `p.a.b`: only the whole path has to be there, not everything in `p.a`.
     path_goes_on: bool,
+    /// The name in the call that is being checked, if it stands right before `try` or `else`.
+    call_before_else: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -732,6 +736,7 @@ impl<'a> FnChecker<'a> {
             held_outside: Vec::new(),
             block_depth: 1,
             loop_frames: Vec::new(),
+            condition_at: None,
             scoped_locks: Vec::new(),
             next_lock: 0,
             open_temps: Vec::new(),
@@ -740,6 +745,7 @@ impl<'a> FnChecker<'a> {
             waiting: Vec::new(),
             pinned: Vec::new(),
             path_goes_on: false,
+            call_before_else: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
             body: None,
