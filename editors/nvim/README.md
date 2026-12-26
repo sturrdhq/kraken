@@ -38,8 +38,9 @@ vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagn
 ```
 
 To run `main` or a test, put the cursor on it and call `vim.lsp.codelens.run()`, which is `grx` in
-Neovim 0.12 or newer. It saves the file and runs it in a terminal. For a test, it runs every test in the
-file whose name contains the name of that test. To show the buttons for this:
+Neovim 0.12 or newer. It saves the file and runs it in a terminal. If the file is the program of a
+project with a `kraken.toml`, this is the same as `kraken run` in the folder of the project. To show the
+buttons for this:
 
 ```lua
 -- Neovim 0.12 or newer:

@@ -429,16 +429,27 @@ KR_UNUSED static int kr_fs_empty(int fd) {
             const char* name = (const char*)folders->data[folders->len - 1u].ptr;
             err = kr_fs_open_in(fd, name, &next);
             if (err == 0) {
-                close(fd);
-                fd = next;
-                err = kr_fs_enter(fd, &levels);
-                continue;
+                err = kr_fs_enter(next, &levels);
+                KrFsLevel* level = &levels.data[levels.len - 1u];
+                if (err == 0 && level->folders.len > 0) {
+                    close(fd);
+                    fd = next;
+                    continue;
+                }
+                close(next);
+                if (err != 0) break;
+                /* It is empty now, so there is no need to go in and find the way back. The
+                 * rights of the folder may not even allow that. */
+                kr_strs_drop(&level->folders);
+                folders = &levels.data[--levels.len - 1u].folders;
+                err = kr_fs_unlink_in(fd, name, true);
+            } else if (err == ENOENT) {
+                err = 0; /* in the meantime, it has gone */
+            } else if (err == ENOTDIR || err == ELOOP) {
+                err = kr_fs_unlink_in(fd, name, false); /* or something else has its name */
+            } else if (err == EACCES && kr_fs_unlink_in(fd, name, true) == 0) {
+                err = 0; /* nobody may look into it, but it was empty */
             }
-            /* In the meantime, it has gone, or something else has its name. */
-            if (err == ENOENT) err = 0;
-            else if (err == ENOTDIR || err == ELOOP) err = kr_fs_unlink_in(fd, name, false);
-            /* Nobody may look into it, but it can still be deleted if it is empty. */
-            else if (err == EACCES && kr_fs_unlink_in(fd, name, true) == 0) err = 0;
         } else {
             if (levels.len == 1) break;
             err = kr_fs_open_in(fd, "..", &next);
@@ -466,6 +477,7 @@ KR_UNUSED static int kr_fs_empty(int fd) {
  * system would follow a link. */
 KR_UNUSED static int kr_fs_may_remove_all(KrStrView* path) {
     if (path->len == 0) return ENOENT;
+    if (memchr(path->ptr, 0, path->len) != NULL) return KR_ERR_ZERO_BYTE;
     while (path->len > 0 && path->ptr[path->len - 1u] == '/') path->len--;
     size_t last = path->len;
     while (last > 0 && path->ptr[last - 1u] != '/') last--;
