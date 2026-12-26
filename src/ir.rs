@@ -4013,7 +4013,7 @@ impl<'a> FnLowerer<'a> {
             }
 
             ExprKind::List(elems) => self.lower_list_literal(elems, expected),
-            ExprKind::ArrayRepeat { value, len } => self.lower_array_repeat(value, *len, expected),
+            ExprKind::ArrayRepeat { value, len } => self.lower_array_repeat(value, len.checked(), expected),
             ExprKind::Map(entries) => self.lower_map_literal(entries, expected),
 
             ExprKind::Unary { op, expr: inner } => self.lower_unary(*op, inner, expected, expr.span),
@@ -9316,7 +9316,7 @@ fn resolve_type_for_ir(
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),
         TypeKind::Array { elem, len } => Type::Array(
             Box::new(resolve_type_for_ir(registry, elem, _diags)),
-            *len,
+            len.checked(),
         ),
         TypeKind::Map(k, v) => Type::Map(
             Box::new(resolve_type_for_ir(registry, k, _diags)),

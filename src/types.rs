@@ -1062,6 +1062,8 @@ pub struct TypeRegistry {
     pub enums: HashMap<String, EnumDef>,
     pub functions: HashMap<String, FnSig>,
     pub consts: HashMap<String, ConstDef>,
+    /// Constants with a mistake. That was reported, so using them isn't another one.
+    pub wrong_consts: HashSet<String>,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,

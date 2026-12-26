@@ -205,6 +205,40 @@ fn main() {
 //> x 1
 //> y 2
 
+=== white space at the ends
+fn main() {
+    // All that Unicode calls white space, and nothing else.
+    let mut found: [str] = []
+    let mut wrong = 0
+    for code in 0u32..0x110000 {
+        let c = char.from(code) else { continue }
+        let text = f"{c}"
+        let is_space = text.trim().is_empty()
+        if is_space { found.push(f"{code}") }
+        // The last bytes of these two are the ones of U+0085 and U+00A0.
+        for middle in ["a", "\u{105}", "\u{120}"] {
+            let want = is_space ? middle.len() : middle.len() + text.len()
+            if f"{c}{middle}".trim().len() != want || f"{middle}{c}".trim().len() != want {
+                wrong += 1
+            }
+        }
+    }
+    print(found.join(" "), wrong)
+
+    // Many of them, in any order, but only at the ends.
+    let copied = "\u{a0}\t \u{3000}one\u{a0}\u{2003} two\u{2028}\r\n\u{85} "
+    print(copied.trim() == "one\u{a0}\u{2003} two", copied.trim().len(), copied.len())
+    print("\u{3000}\u{a0} ".trim().is_empty(), "".trim().is_empty(), " \n".trim().is_empty())
+    // No white space: a space without width, the mark at the start of a file, and a joiner.
+    print("\u{200b}a".trim().len(), "\u{feff}a".trim().len(), "a\u{2060}".trim().len())
+    print("\u{a0}42\u{a0}".trim().parse_int() else 0, "\u{a0}42".parse_int().is_none())
+}
+//> 9 10 11 12 13 32 133 160 5760 8192 8193 8194 8195 8196 8197 8198 8199 8200 8201 8202 8232 8233 8239 8287 12288 0
+//> true 12 27
+//> true true true
+//> 4 4 4
+//> 42 true
+
 === on every kind of object
 struct Name { text: str, view: &str }
 

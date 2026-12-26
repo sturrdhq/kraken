@@ -685,6 +685,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     .enumerate()
                     .filter_map(item)
                     .collect(),
+                lengths: Vec::new(),
             },
             imports: file.imports.clone(),
             errors: Vec::new(),
@@ -778,12 +779,14 @@ pub fn again[T](x: T) -> int { return x.more() }
             include_str!("../../tests/programs/generics_run.txt"),
             include_str!("../../tests/programs/functions_run.txt"),
             include_str!("../../tests/programs/closing_run.txt"),
+            include_str!("../../tests/programs/lengths_run.txt"),
             include_str!("../../tests/programs/methods_refused.txt"),
             include_str!("../../tests/programs/generics_refused.txt"),
         ];
         let more = [
             include_str!("../../tests/programs/modules_run.txt"),
             include_str!("../../tests/programs/modules_refused.txt"),
+            include_str!("../../tests/programs/lengths_refused.txt"),
             include_str!("../../tests/programs/loops_modules_run.txt"),
             CALLS_BACK,
         ];
