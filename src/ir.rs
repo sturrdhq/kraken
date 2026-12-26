@@ -7,7 +7,7 @@ use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
-    has_unknown_ty, is_view, item_expected, pointee_expected, version_name,
+    has_unknown_ty, is_nullable_pointer, is_view, item_expected, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -4687,8 +4687,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Points `dst` at the value inside the optional at `place`, which isn't `none`.
     fn point_at_some(&mut self, dst: LocalId, place: IrPlace, opt_ty: Type, mutable: bool) {
-        let is_pointer = matches!(&opt_ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }));
-        self.emit(if is_pointer {
+        self.emit(if is_nullable_pointer(&opt_ty) {
             // The optional is the pointer itself, so its own address is the one to use.
             IrInst::AddrOf { dst, place, mutable }
         } else {

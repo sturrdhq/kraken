@@ -202,6 +202,12 @@ pub fn is_view(ty: &Type) -> bool {
     matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
 }
 
+/// True for an optional that is a single pointer in C, which is `NULL` for `none`. A `&[T]` has two parts, so a
+/// `(&[T])?` is a struct like other optionals.
+pub fn is_nullable_pointer(ty: &Type) -> bool {
+    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }) && !is_view(inner))
+}
+
 /// True for the data of a `&[u8]` or a `&u8`. Because of `text.bytes()`, such a pointer can also lead into
 /// a text.
 fn can_be_text(mutable: bool, data: &Type) -> bool {
@@ -2586,7 +2592,7 @@ impl TypeRegistry {
             Type::Map(_, _) => Some(32),
             Type::Void | Type::Never | Type::Unknown | Type::Error => Some(1),
             Type::Optional(inner) => {
-                if (matches!(**inner, Type::Ref { .. }) && !is_view(inner)) || self.is_boxed_optional(inner) {
+                if is_nullable_pointer(ty) || self.is_boxed_optional(inner) {
                     Some(8)
                 } else {
                     self.estimated_type_size_inner(inner, visiting, memo)?
