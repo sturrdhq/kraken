@@ -106,6 +106,13 @@ pub struct RequestReader {
         return !self.input.is_empty() || self.request.is_some()
     }
 
+    /// About how much memory it needs for what has arrived.
+    fn size(&self) -> usize {
+        let head = self.input.len() + self.header_bytes
+        let request = &self.request else { return head }
+        return head + request.body.len()
+    }
+
     /// Some programs wait before they send a large body, until the server says that it wants it. This
     /// returns what to send to them, once. Call it when `read` gives `none`.
     pub fn go_ahead(&mut self) -> &str? {

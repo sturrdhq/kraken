@@ -152,6 +152,7 @@ pub(crate) fn cached_sqlite_object(
     extra_flags: &[&str],
 ) -> Result<PathBuf, String> {
     static SQLITE_TMP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let extra_flags = [if release { parallel_build::APART } else { &[] }, extra_flags].concat();
     let version = clang_version_string()?;
     let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
     fnv1a_128_update(&mut h, crate::runtime::sqlite::SOURCE);
@@ -163,7 +164,7 @@ pub(crate) fn cached_sqlite_object(
     fnv1a_128_update(&mut h, &[0xFE]);
     fnv1a_128_update(&mut h, version.as_bytes());
     fnv1a_128_update(&mut h, &[u8::from(release)]);
-    for flag in extra_flags {
+    for flag in &extra_flags {
         fnv1a_128_update(&mut h, flag.as_bytes());
         fnv1a_128_update(&mut h, &[0]);
     }
@@ -195,7 +196,7 @@ pub(crate) fn cached_sqlite_object(
     if !release {
         cmd.arg("-g");
     }
-    cmd.args(extra_flags)
+    cmd.args(&extra_flags)
         .arg("-c")
         .arg(&src_path)
         .arg("-o")
@@ -227,7 +228,9 @@ pub(crate) fn cached_sqlite_object(
 
 /// The first flags for the C code of every program, also for its parts and the runtime.
 pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
-    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
+    // `-ffp-contract=off`: by default, clang makes one instruction out of `a * b + c` on ARM and rounds only
+    // once. That gives another number than on x86-64, and than in Rust.
+    let mut flags = vec!["-std=c11", "-fwrapv", "-ffp-contract=off", "-Wall", "-Wextra"];
     flags.extend_from_slice(if werror {
         &["-Werror"]
     } else {
@@ -284,12 +287,7 @@ pub fn compile_c(
     if release {
         // `-fno-math-errno`: Kraken never inspects C `errno` after libm calls, so Clang can emit
         // single hardware instructions (`fsqrt`, `frint*`).
-        // `-ffp-contract=on`: standard C11 expression-level FMA contraction (`fmadd`/`fnmsub`/`fmla`),
-        // matching C/C++ Clang defaults now that single-use scalar expressions are folded before C
-        // emission, while preserving full IEEE-754 NaN/Inf/signed-zero semantics.
-        cmd.arg("-O3")
-            .arg("-fno-math-errno")
-            .arg("-ffp-contract=on");
+        cmd.arg("-O3").arg("-fno-math-errno");
     } else {
         cmd.arg("-O0").arg("-g");
     }
@@ -301,6 +299,9 @@ pub fn compile_c(
     // thread's data. On macOS clang always checks.
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
+    if release {
+        cmd.arg(parallel_build::DROP_UNUSED);
+    }
     cmd.arg("-o").arg(out_bin).arg(&c_path);
     if let Some(obj) = &sqlite_obj {
         cmd.arg(obj);
@@ -2708,6 +2709,11 @@ impl<'a> CGenerator<'a> {
     }
 
     /// True if each search calls a function anyway, for the hash. Then all of the search is in there.
+    ///
+    /// For other keys, the program looks at the first 8 marks in place, at each `m[key]`. That makes reading faster: 2.7 ns,
+    /// and 3.3 ns if all of it is in the function. The price is 76 to 155 bytes of machine code for each place, measured in
+    /// two programs with 300 of them: 64,320 and not 41,516 bytes, with 10 functions that read and add entries, and 77,328
+    /// and not 30,912, with all of them in `main`.
     fn hash_is_a_call(k: &Type) -> bool {
         matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
     }
@@ -7543,10 +7549,10 @@ impl<'a> CGenerator<'a> {
                 ty,
             } => {
                 let func = match (op, ty) {
-                    (FloatMathBinary::Min, FloatType::F32) => "fminf",
-                    (FloatMathBinary::Min, FloatType::F64) => "fmin",
-                    (FloatMathBinary::Max, FloatType::F32) => "fmaxf",
-                    (FloatMathBinary::Max, FloatType::F64) => "fmax",
+                    (FloatMathBinary::Min, FloatType::F32) => "kr_min_f32",
+                    (FloatMathBinary::Min, FloatType::F64) => "kr_min_f64",
+                    (FloatMathBinary::Max, FloatType::F32) => "kr_max_f32",
+                    (FloatMathBinary::Max, FloatType::F64) => "kr_max_f64",
                 };
                 writeln!(self.out, "    v{dst} = {func}(v{left}, v{right});").unwrap();
             }
@@ -13308,8 +13314,7 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
 
 /// Identifies single-use pure scalar instructions within each basic block (plus immutable
 /// function-wide scalar `Const` locals) that can be safely folded into their consumer C
-/// expressions (enabling standard `-ffp-contract=on` FMA contraction and much smaller C output
-/// without reordering any observable side effects).
+/// expressions (much smaller C output, without reordering any observable side effects).
 fn analyze_fn_folding(
     f: &IrFunction,
     targeted_bbs: &HashSet<BlockId>,
