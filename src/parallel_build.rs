@@ -1182,6 +1182,7 @@ KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
 KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
+KR_CALM extern bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part);
 KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
 KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
 KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
@@ -1233,6 +1234,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_split_next kr_rt_split_next
+#define kr_split_part kr_rt_split_part
 #define kr_text_replace kr_rt_text_replace
 #define kr_text_to_lower kr_rt_text_to_lower
 #define kr_text_to_upper kr_rt_text_to_upper
@@ -1632,6 +1634,7 @@ void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
 KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
+bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
 KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }

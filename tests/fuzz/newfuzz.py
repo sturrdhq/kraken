@@ -255,7 +255,7 @@ def pick(r):
         core = r.choice(['&str', '&str', 'At', 'Edit'] if use in ('named', 'statement', 'function') else ['&str', 'At'])
         if core == 'Edit': layers = ['struct' if l == 'closes' else l for l in layers]
         for _ in range(1 if core == 'Edit' and use == 'function' else r.choice([1, 1, 1, 2])):   # a function can give its `&mut` only once
-            j = r.choice([j for j in range(len(JOINS)) if not (use == 'statement' and not in_braces(j) or 'tries' in JOINS[j] and layers[:1] == ['optional'])]); n = len(arms(j))
+            j = r.choice([j for j in range(len(JOINS)) if not (use == 'statement' and not in_braces(j) or 'tries' in JOINS[j] and layers[:1] == ['optional'] or core == 'Edit' and JOINS[j].count('gives(') > 1)]); n = len(arms(j))   # there, one `&mut` would go to two
             joins.append((j, r.randrange(n), [r.choice(['text', 'text', 'other', 'other', 'return'] if in_braces(j) and use != 'function' else ['text', 'other']) for _ in range(n)], r.choice([None, None, *range(n)])))
         return {'when': 'join', 'layers': layers, 'core': core, 'joins': joins, 'use': use, 'place': r.choice(list(PLACES)), 'change': r.choice(CHANGES), 'read': r.choice(READS), 'kept': r.choice(list(KEPT))}
     if r.random() < .15:

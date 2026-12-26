@@ -94,15 +94,23 @@ class Program(jumpfuzz.Program):
 
     def either(self, make, d):
         """`if let`, `else` and `when` as values, too."""
-        r = self.r
-        if r.random() < .5:
-            self.lets += 1
-            k, s, new, back = self.look_at(d); a, b = self.new_ones(new, back, lambda: self.changed(make, d)); gone, self.gone = self.gone, set(self.gone) - back; c, e = self.changed(make, d, back); self.gone |= gone
-            return f'(if let {new[0]} = {k} {{ {a} }} else {{ {c} }})', f'(if let Some({new[0]}) = {s} {{ {b} }} else {{ {e} }})'
+        if self.r.random() < .5: k, s = self.steps(make, d, True); return f'({k})', f'({s})'
         return super().either(make, d)
+
+    def steps(self, make, d, first=False):
+        """An `if let` with a value, or an `if`. Its `else` can have the next one, also without a block around it."""
+        r = self.r
+        if first or r.random() < .7:
+            self.lets += 1; k, s, new, back = self.look_at(d); k, s = f'if let {new[0]} = {k}', f'if let Some({new[0]}) = {s}'
+            a, b = self.new_ones(new, back, lambda: self.changed(make, d)); gone, self.gone = self.gone, set(self.gone) - back
+        else: k, s = self.bool(d - 1); k, s, back, before = f'if {k}', f'if {s}', (), set(self.gone); a, b = self.changed(make, d); gone, self.gone = self.gone, before
+        if r.random() < .5: c, e = self.steps(make, d)
+        else: c, e = self.changed(make, d, back); c, e = f'{{ {c} }}', f'{{ {e} }}'
+        self.gone |= gone; return f'{k} {{ {a} }} else {c}', f'{s} {{ {b} }} else {e}'
 
     def note(self, d):
         if d > 0 and self.r.random() < .12: k, s = self.opt(d, False); (a, b) = self.branches(lambda: None, lambda: self.note(d - 1))[1]; a = f'({a})' if a[0] == '{' else a; return f'({k} else {a})', f'(match {s} {{ Some(x) => x, None => {b} }})'
+        if d > 0 and self.r.random() < (.4 if self.small else .1): k, s = self.steps(lambda: self.note(d - 1), d, True); return f'({k})', f'({s})'
         return super().note(d)
 
     def changed(self, make, d, back=()):

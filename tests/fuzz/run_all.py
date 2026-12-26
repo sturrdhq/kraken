@@ -128,7 +128,7 @@ USUAL = {
     "libfuzz": (SOME, 80, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
-    "shiftfuzz": (SOME, 400, 0.3),
+    "shiftfuzz": (SOME, 480, 0.3),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
