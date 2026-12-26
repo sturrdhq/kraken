@@ -212,7 +212,9 @@ fn is_reported(item: &Item) -> bool {
 /// type has: `shapes/Shape@app::area` for the trait `shapes::Shape` and an `impl` in the module `app`.
 /// After that, they are found like the methods of the type, and `module_of` says what they can use.
 pub fn name_functions(i: &mut ImplDecl) {
-    let (Some(of_trait), Some(owner)) = (i.trait_name(), i.type_name()) else { return };
+    let (Some(of_trait), Some(owner)) = (i.trait_name(), i.type_name()) else {
+        return;
+    };
     let before = format!("{}{IN_MODULE}{}::", of_trait.replace("::", "/"), i.module);
     let owner = one_name(owner).to_string();
     for f in &mut i.functions {
@@ -715,7 +717,8 @@ impl Names<'_> {
                 let outer = self.type_params.len();
                 for param in &i.type_params {
                     // The checker reports the name of a type here, as in `impl Shape for Box1[int]`.
-                    let is_item = self.items[self.module].contains_key(&param.name) || self.imports.contains_key(&param.name);
+                    let is_item =
+                        self.items[self.module].contains_key(&param.name) || self.imports.contains_key(&param.name);
                     if !is_item && !is_builtin_type(&param.name) {
                         self.type_params.push(param.name.clone());
                     }
@@ -1329,7 +1332,8 @@ mod tests {
         let mut all = programs(include_str!("../tests/programs/modules_refused.txt"));
         all.extend(programs(include_str!("../tests/programs/lengths_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/constants_refused.txt")));
-        assert!(all.len() > 60);
+        all.extend(programs(include_str!("../tests/programs/traits_refused.txt")));
+        assert!(all.len() > 120);
         for (name, src, want) in all {
             let project = project_in(&src);
             let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();

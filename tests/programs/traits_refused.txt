@@ -641,7 +641,6 @@ fn main() {
     print(n.all)
 }
 //> main.kr:8:13 `keep` doesn't fit the trait `Keep`: it can store `x` in `self`, but the trait doesn't say that
-//> main.kr:15:16 `Names.keep` may store a shorter-lived borrow into `n`
 
 === store_bad
 --- main.kr
@@ -880,7 +879,6 @@ trait Hidden {
     fn hidden(&self) -> int
 }
 //> main.kr:5:1 `hidden` of the trait `Hidden` is missing in this `impl`
-//> main.kr:7:30 method `hidden` of `geo.Rect` is private
 
 === private_trait
 --- main.kr
@@ -993,7 +991,7 @@ pub trait Shape {
 trait Hidden {
     fn hidden(&self) -> int
 }
-//> geo.kr:3:1 there are two `impl shapes.Shape for Rect`
+//> main.kr:4:1 there are two `impl shapes.Shape for geo.Rect`
 
 === one_module_twice
 --- main.kr
@@ -1317,3 +1315,94 @@ impl Act for Log {
 
 fn main() {}
 //> main.kr:8:8 the trait `Act` has no function `atc`
+
+=== calls_after_a_mistake
+--- main.kr
+trait Foo {
+    fn foo(&self)
+
+    fn two(&self, x: int) -> bool
+
+    fn three(&mut self) -> &str
+}
+
+struct Bar {}
+
+impl Foo for Bar {
+    fn foo() {}
+
+    fn two(&self) -> bool { return true }
+}
+
+struct Pair[T] { a: T }
+
+impl Foo for Pair[X] {
+    fn two(&self, x: str) -> bool { return true }
+
+    fn three(&mut self) -> &str { return "a" }
+}
+
+struct Own {
+    fn foo(&self) {}
+
+    fn two(&self, x: int) -> int { return x }
+
+    fn three(&mut self) -> &str { return "a" }
+}
+
+impl Foo for Own {}
+
+impl Foo for int {
+    fn foo(&self) {}
+
+    fn two(&self, x: int) -> bool { return true }
+
+    fn three(&mut self) -> &str { return "a" }
+}
+
+fn use_it[T](x: &mut T) -> int {
+    x.foo()
+    return x.three().len() as int
+}
+
+fn main() {
+    let mut b = Bar()
+    b.foo()
+    if b.two(1) { print(b.three().len()) }
+    Foo.foo(&b)
+    let mut p = Pair(a: 1)
+    p.foo()
+    print(p.two(4), p.three(), Foo.two(&p, 3), use_it(&mut p), use_it(&mut b))
+    let f = Bar.two
+    let o = Own()
+    print(o.two(1), Foo.two(&o, 1), f(&b, 2))
+    print(5.two(1, 2))
+}
+//> main.kr:11:1 `three` of the trait `Foo` is missing in this `impl`
+//> main.kr:19:1 `foo` of the trait `Foo` is missing in this `impl`
+//> main.kr:12:8 `foo` doesn't fit the trait `Foo`: it has no `self`, but the trait says `&self`
+//> main.kr:14:8 `two` doesn't fit the trait `Foo`: it takes 0 arguments, but the trait says 1
+//> main.kr:33:1 `Own` has a function `two`, but it doesn't fit the trait `Foo`
+//> main.kr:20:19 `two` doesn't fit the trait `Foo`: `x` is `str`, but the trait says `i64`
+//> main.kr:59:11 `i64.two` takes 1 argument, found 2
+
+=== a_mistake_after_from
+--- main.kr
+struct Edit { t: &mut str }
+
+trait Makes { fn made(&mut self, o: &str) -> [Edit] from o }
+
+impl Makes for str {
+    fn made(&mut self, o: &str) -> [Edit] from o { return [Edit(t: self)] }
+}
+
+struct Pair[T] { a: T }
+
+impl Makes for Pair[X] {
+    fn made(&mut self, o: &str) -> [Edit] from o { return [] }
+}
+
+fn main() {}
+//> main.kr:6:48 a returned `[Edit]` cannot hold a borrow from `o`
+//> main.kr:3:58 a returned `[Edit]` cannot hold a borrow from `o`
+//> main.kr:12:48 a returned `[Edit]` cannot hold a borrow from `o`

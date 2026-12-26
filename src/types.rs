@@ -1165,6 +1165,9 @@ pub struct ImplDef {
     /// The functions of the trait, each with the name that the type has it under. That is the same one if the type
     /// itself has the function.
     pub functions: HashMap<String, String>,
+    /// The functions of the trait that are missing in the `impl` or that don't fit. That is reported at the `impl`,
+    /// so calls of them report nothing more.
+    pub wrong: HashSet<String>,
 }
 
 /// See `TypeRegistry::compared`.
@@ -2565,6 +2568,12 @@ impl TypeRegistry {
     /// The method `name` of the type `ty`, looking through pointers.
     pub fn method(&self, ty: &Type, name: &str) -> Option<&FnSig> {
         self.functions.get(&format!("{}.{name}", Self::owner_name(ty)?))
+    }
+
+    /// True if this function of the trait has a mistake in the `impl` for `owner`.
+    pub fn is_wrong_impl(&self, owner: &str, of_trait: &str, name: &str) -> bool {
+        let mut all = self.impls.get(self.declared_name(owner)).into_iter().flatten();
+        all.any(|i| i.of_trait == of_trait && i.wrong.contains(name))
     }
 
     /// The name that the type `owner` has the function `name` of a trait under, if it has the trait.

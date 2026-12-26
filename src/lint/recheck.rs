@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::ast::{
-    Block, EnumDecl, Expr, ExprKind, FnDecl, ImplDecl, ImportKind, Item, Literal, Program, Stmt, StmtKind,
-    StructDecl, TestDecl,
+    Block, EnumDecl, Expr, ExprKind, FnDecl, ImplDecl, ImportKind, Item, Literal, Program, Stmt,
+    StmtKind, StructDecl, TestDecl,
 };
 use crate::lexer;
 use crate::modules::{LoadedFile, Module, Project};

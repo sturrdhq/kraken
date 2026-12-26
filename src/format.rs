@@ -936,9 +936,20 @@ impl<'a> Printer<'a> {
     }
 
     fn trait_decl(&mut self, t: &TraitDecl) -> Doc {
-        let head = concat(vec![self.public(t.is_pub), self.tok(), text(" "), self.tok(), text(" ")]);
+        let head = concat(vec![
+            self.public(t.is_pub),
+            self.tok(),
+            text(" "),
+            self.tok(),
+            text(" "),
+        ]);
         let one_line = t.functions.len() == 1;
-        concat(vec![head, self.lines_in_braces(t.functions.len(), one_line, &[], |p, i| p.fn_head(&t.functions[i]))])
+        concat(vec![
+            head,
+            self.lines_in_braces(t.functions.len(), one_line, &[], |p, i| {
+                p.fn_head(&t.functions[i])
+            }),
+        ])
     }
 
     fn impl_decl(&mut self, i: &ImplDecl) -> Doc {

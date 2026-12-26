@@ -119,6 +119,11 @@ pub fn check_again(
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
         && elsewhere.iter().all(|e| body_with(items(), e).is_some());
     let mut lints = with_errors(src, &file.program, analysis, here, is_known);
+    lints.extend(
+        elsewhere
+            .iter()
+            .filter_map(|error| two_impls(project, error)),
+    );
     // This file can also use generic code of another one with types that don't fit.
     for mut error in elsewhere {
         let Some(origin) = error.origin.take().filter(|origin| is_here(*origin)) else {
@@ -170,10 +175,15 @@ fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
 
 /// True if a module is the one of the opened file, or needs it.
 pub fn leads_back(project: &Project, module: usize) -> bool {
+    leads_to(project, module, 0)
+}
+
+/// True if a module is this other one, or needs it.
+fn leads_to(project: &Project, module: usize, other: usize) -> bool {
     let mut seen = vec![false; project.modules.len()];
     let mut left = vec![module];
     while let Some(module) = left.pop() {
-        if module == 0 {
+        if module == other {
             return true;
         }
         if !std::mem::replace(&mut seen[module], true) {
@@ -201,6 +211,34 @@ fn circles(project: &Project) -> Vec<Lint> {
     circles
         .map(|(import, _)| lint(&import.path.name, import.span))
         .collect()
+}
+
+/// Two `impl`s for the same trait and type can be in modules that don't know each other, so that neither file shows
+/// it. The first file that needs both of them does, at its import.
+fn two_impls(project: &Project, error: &Diagnostic) -> Option<Lint> {
+    if error.code != Some("duplicate-impl") {
+        return None;
+    }
+    let module = |span: Span| project.file_at(span.start).module;
+    let first = error.labels.iter().find(|l| l.span != error.span)?;
+    let (one, other) = (module(error.span), module(first.span));
+    let file = &project.files[0];
+    let needs = |import: usize, module: usize| leads_to(project, import, module);
+    if file
+        .imports
+        .iter()
+        .flatten()
+        .any(|&m| needs(m, one) && needs(m, other))
+    {
+        return None;
+    }
+    let mut imports = file.program.imports.iter().zip(&file.imports);
+    let (import, _) = imports.find(|(_, m)| m.is_some_and(|m| needs(m, one)))?;
+    let mut shown = error
+        .clone()
+        .with_label(error.span, "the second one is here");
+    shown.span = import.path.span;
+    Some(Lint::error("error", shown))
 }
 
 /// The types and functions of the opened file that another file of its module has too. The project
@@ -1593,6 +1631,42 @@ fn all() -> int fails str {
         }
         let not_used = found("const N: int = 2\nfn main() { print([0; 2]) }");
         assert_eq!(not_used, [("unused-constant", "N".to_string())]);
+    }
+
+    /// A call that needs the trait uses its import, even if the name of the trait is nowhere else.
+    #[test]
+    fn a_call_uses_the_import_of_its_trait() {
+        const SHAPES: &str = "pub trait Shape { fn area(&self) -> int }\n\nimpl Shape for int { fn area(&self) -> int { return 1 } }\n\npub trait Other { fn other(&self) -> int }";
+        for (main, want) in [
+            (
+                "import Shape from \"shapes\"\nfn main() { print(5.area()) }",
+                None,
+            ),
+            ("import \"shapes\"\nfn main() { print(5.area()) }", None),
+            (
+                "import \"shapes\"\nfn main() { print(shapes.Shape.area(&5)) }",
+                None,
+            ),
+            (
+                "import Shape as Form from \"shapes\"\nfn f[T](x: T) -> int { return x.area() }\nfn main() { print(f(5)) }",
+                None,
+            ),
+            (
+                "import { Shape, Other } from \"shapes\"\nfn main() { print(5.area()) }",
+                Some("`Other` is never used"),
+            ),
+        ] {
+            let (_, lints) = lints_in_first(&[("main.kr", main), ("shapes.kr", SHAPES)]);
+            let found: Vec<&str> = lints.iter().map(|l| l.message.as_str()).collect();
+            assert_eq!(found, want.into_iter().collect::<Vec<_>>(), "{main}");
+        }
+    }
+
+    #[test]
+    fn unused_functions_and_parameters_of_traits() {
+        // What a trait asks for has to be there. An `impl` that doesn't need a parameter says so with `_`.
+        let src = "trait Shape { fn area(&self, by: int) -> int }\nimpl Shape for int { fn area(&self, by: int) -> int { return 1 } }\nstruct Own { fn area(&self, by: int) -> int { return by } }\nimpl Shape for Own {}\nstruct Pair[T] { a: T }\nimpl Shape for Pair[X] { fn area(&self, by: int) -> int { return by } }\nfn main() { print(Own()) }";
+        assert_eq!(found(src), [("unused-parameter", "by".to_string())]);
     }
 
     #[test]

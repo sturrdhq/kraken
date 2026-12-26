@@ -5797,7 +5797,7 @@ impl<'a> FnLowerer<'a> {
             let text = self.lower_text(op.changes(), place, ty);
             return self.lower_text_op(op, Some(text), args);
         }
-        if (!is_place_expr(object) || self.is_variant(object)) && self.may_be_a_call(&method.name) {
+        if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
             if let Some(op) = TextOp::method(&method.name)
@@ -5815,12 +5815,16 @@ impl<'a> FnLowerer<'a> {
         self.lower_builtin_method(object, None, method, args)
     }
 
-    /// True for `Light.Red`, which is a new value and not a field.
-    fn is_variant(&self, expr: &Expr) -> bool {
+    /// True for something with a dot that isn't in memory: `Light.Red`, a variant without fields, and `int.max`.
+    fn is_value_of_type(&self, expr: &Expr) -> bool {
         let ExprKind::Field { object, field } = &expr.kind else { return false };
         let ExprKind::Ident(name) = &object.kind else { return false };
-        let def = self.registry.enums.get(name).filter(|_| self.lookup_var(name).is_none());
-        def.is_some_and(|def| def.variants.iter().any(|variant| variant.name == field.name))
+        if self.lookup_var(name).is_some() {
+            return false;
+        }
+        let is_number = IntType::from_name(name).is_some() || FloatType::from_name(name).is_some();
+        let def = self.registry.enums.get(name);
+        is_number || def.is_some_and(|def| def.variants.iter().any(|variant| variant.name == field.name))
     }
 
     /// True if a method with this name can be a call of a function, declared or for text.
@@ -5936,7 +5940,7 @@ impl<'a> FnLowerer<'a> {
         }
         let Type::Ref { mutable, .. } = self_ty else {
             return match place {
-                IrPlace::Local(id) if !is_place_expr(object) || self.is_variant(object) => Some(id),
+                IrPlace::Local(id) if !is_place_expr(object) || self.is_value_of_type(object) => Some(id),
                 _ => self.lower_expr_move(object, Some(&self_ty)),
             };
         };

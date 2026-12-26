@@ -809,7 +809,9 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => return false,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {
+                return false;
+            }
         };
         let is_it = self
             .templates
@@ -1416,6 +1418,8 @@ impl<'p> ProgramChecker<'p> {
         }
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
         self.registry.taken_out = with_borrow.registry.taken_out;
+        // Calls in ordinary code have to know which `impl`s for generic types have a mistake.
+        self.registry.impls = with_borrow.registry.impls;
         let mut plain = self.check_alone(false);
         if self.stopped_with(&mut plain) {
             return;
@@ -1503,11 +1507,9 @@ impl<'p> ProgramChecker<'p> {
             alone.write_out_function(name, owner, own, origin, Impossible::RefuseIfCertain);
         }
         alone.settle_new_types();
-        if holds_borrow {
-            let before = alone.diagnostics.len();
-            alone.check_impls();
-            alone.in_impls = alone.diagnostics.split_off(before);
-        }
+        let before = alone.diagnostics.len();
+        alone.check_impls();
+        alone.in_impls = alone.diagnostics.split_off(before);
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
         if holds_borrow {
@@ -2467,7 +2469,7 @@ impl<'a> FnChecker<'a> {
         let by_trait = match self.by_trait(owner, member) {
             Ok(found) => found,
             Err(problem) => {
-                self.report(problem);
+                problem.into_iter().for_each(|found| self.report(found));
                 return Some(ExprInfo::error());
             }
         };

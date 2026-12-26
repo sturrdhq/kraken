@@ -107,6 +107,9 @@ fn main() {
     let n = 7
     print(n.name(), Named.name(&3), "text".name(), str("owned").name())
     print(Light.Red.after(), Light.first(), bool.first(), true.after())
+    print(int.max.name(), int.min.name(), Named.name(&int.max))
+    let name = int.name
+    print(name(&4), name(&int.max))
     let f = Circle.area
     print(f(&c))
     let names = [str("a"), str("bb")]
@@ -118,6 +121,8 @@ fn main() {
 //> 2 1
 //> large small text owned
 //> Green Red Green Red
+//> large small large
+//> small large
 //> 48
 //> a
 //> bb

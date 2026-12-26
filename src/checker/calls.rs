@@ -35,7 +35,9 @@ impl FnChecker<'_> {
     /// The name in `TypeRegistry::impls` of the built-in type that this names: `i64` for `int`, or for a `T` that is
     /// an `int` here. None if no `impl` gives it any functions.
     pub(super) fn built_in_named(&self, object: &Expr) -> Option<String> {
-        let ExprKind::Ident(name) = &object.kind else { return None };
+        let ExprKind::Ident(name) = &object.kind else {
+            return None;
+        };
         let owner = match self.env.get(name) {
             _ if self.registry.impls.is_empty() || self.lookup_var(name).is_some() => None,
             Some(Type::Struct(_) | Type::Enum(_) | Type::Ref { .. } | Type::StrView) => None,
@@ -105,7 +107,7 @@ impl<'a> FnChecker<'a> {
                     }
                     Ok(None) => {}
                     Err(problem) => {
-                        self.report(problem);
+                        problem.into_iter().for_each(|found| self.report(found));
                         self.check_args(args);
                         return ExprInfo::error();
                     }
@@ -596,7 +598,7 @@ impl<'a> FnChecker<'a> {
         let by_trait = match self.by_trait(name, member) {
             Ok(found) => found,
             Err(problem) => {
-                self.report(problem);
+                problem.into_iter().for_each(|found| self.report(found));
                 self.check_args(args);
                 return ExprInfo::error();
             }
@@ -1948,7 +1950,7 @@ impl<'a> FnChecker<'a> {
         let by_trait = match self.method_by_trait(&recv.ty, method) {
             Ok(found) => found,
             Err(problem) => {
-                self.report(problem);
+                problem.into_iter().for_each(|found| self.report(found));
                 self.check_args(args);
                 return ExprInfo::error();
             }

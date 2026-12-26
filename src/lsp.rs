@@ -1136,7 +1136,9 @@ fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Decla
             Item::Struct(s) => all.extend(s.fields.iter().map(|f| (&f.name, 8, parent))),
             Item::Enum(e) => all.extend(e.variants.iter().map(|v| (&v.name, 22, parent))),
             Item::Trait(t) => all.extend(t.functions.iter().map(|f| (&f.name, 6, parent))),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return all,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Impl(_) => {
+                return all;
+            }
         }
         all.extend(item.functions().iter().map(|f| (&f.name, 6, parent)));
         all
@@ -2073,11 +2075,14 @@ impl Doc {
     /// For a name that this file doesn't know: every way to import it from another module of the
     /// program, or to write it the way that it is already imported.
     fn ways_to_import(&self, lint: &Lint, open: &OpenFiles) -> Vec<(String, Vec<(Span, String)>)> {
+        if lint.code == Some("trait-not-imported") {
+            return self.ways_to_import_trait(lint).unwrap_or_default();
+        }
         let mut ways = Vec::new();
         // In a type such as `http.Client`, the first name can only be a module. In a pattern such as
         // `Status.Ok`, it can only be an enum.
         let (is_module, is_enum) = match lint.rule {
-            "unknown-name" | "unknown-type" => (false, false),
+            "unknown-name" | "unknown-type" | "unknown-trait" => (false, false),
             "unknown-module" => (true, false),
             "unknown-enum" => (false, true),
             _ => return ways,
@@ -2106,18 +2111,25 @@ impl Doc {
             return ways;
         };
         let is_type = is_dotted || lint.rule == "unknown-type";
+        // `impl Shape for`, or `Shape.area(&circle)`
+        let is_trait = lint.rule == "unknown-trait";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
             let mut items = programs.iter().flat_map(|program| &program.items);
             items.any(|item| {
+                if let Item::Trait(t) = item {
+                    let can_be_it = is_trait || is_dotted && !is_enum;
+                    return can_be_it && t.is_pub && t.name.name == name;
+                }
                 let (item, is_pub) = match item {
                     Item::Struct(s) => (&s.name, s.is_pub && !is_enum),
                     Item::Enum(e) => (&e.name, e.is_pub),
                     Item::Fn(f) => (&f.name, f.is_pub && !is_type),
                     Item::Const(c) => (&c.name, c.is_pub && !is_type),
-                    Item::Trait(t) => (&t.name, t.is_pub && !is_type),
-                    Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return false,
+                    Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {
+                        return false;
+                    }
                 };
-                is_pub && item.name == name
+                is_pub && item.name == name && !is_trait
             })
         };
         // Each module with its place in the project and its files. A module of the standard library that
@@ -2169,6 +2181,18 @@ impl Doc {
             }
         }
         ways
+    }
+
+    /// For `circle.area()`, where `area` is from a trait that this file doesn't import.
+    fn ways_to_import_trait(&self, lint: &Lint) -> Option<Vec<(String, Vec<(Span, String)>)>> {
+        // `area` is a function of the trait `Shape`
+        let name = lint.message.split('`').nth(3)?;
+        let project = self.project.as_ref()?;
+        let declared = lint.labels.iter().find(|l| l.span != lint.span)?;
+        let module = project.file_at(declared.span.start).module;
+        let mut ways = Vec::new();
+        self.import_item(&project.modules[module].path, name, lint.span, &mut ways);
+        Some(ways)
     }
 
     /// The ways to use this item of a module where `span` is.
@@ -3580,9 +3604,8 @@ impl Doc {
                     let is_here = i.span.start <= s.full.start && s.full.end <= i.span.end;
                     s.file == 0 && s.kind == Kind::Method && is_here
                 });
-                let functions = functions.map(|s| {
-                    entry(s, 6, format!("({})", params_text(&s.params)), Vec::new())
-                });
+                let functions = functions
+                    .map(|s| entry(s, 6, format!("({})", params_text(&s.params)), Vec::new()));
                 items.push(Json::obj([
                     ("name", self.text.at(i.head()).into()),
                     ("detail", "".into()),
@@ -5323,7 +5346,8 @@ impl Around<'_> {
                     self.ty(&i.of_trait);
                     self.ty(&i.ty);
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => {
+                }
             }
             methods.iter().for_each(|f| self.function(f));
         }
@@ -6100,6 +6124,140 @@ fn return_it() {}
             let reply = ask(src, "rename", vec![("newName", bad.into())]);
             assert!(!reply.get("error").is_null(), "{bad}");
         }
+    }
+
+    /// A trait with an `impl` for a struct, for a type that has the function itself, and for `int`.
+    const SHAPES: &str = "\
+trait Shape {
+    /// How large it is.
+    fn area(&self, by: int) -> int
+    fn grow(&mut self)
+}
+struct Circle { r: int }
+impl Shape for Circle {
+    fn area(&self, by: int) -> int { return self.r * by }
+    fn grow(&mut self) { self.r += 1 }
+}
+struct Pair[T] {
+    a: T
+    fn area(&self, by: int) -> int { return by }
+}
+impl Shape for Pair[X] {
+    fn grow(&mut self) {}
+}
+impl Shape for int {
+    fn area(&self, by: int) -> int { return *self * by }
+    fn grow(&mut self) { *self += 1 }
+}
+struct Other { fn area(&self) -> int { return 1 } }
+fn main() {
+    let mut c = Circle(r: 1)
+    c.grow()
+    let p = Pair(a: 1)
+    let n = 5
+    print(c.area(2), Shape.area(&c, 3), p.area(4), n.area(by: 5), Other().area(), 5.area(1))
+}
+";
+
+    #[test]
+    fn a_function_of_a_trait_has_one_name() {
+        let places = SHAPES.match_indices("area(").map(|(at, _)| at);
+        let of_other =
+            |at: usize| SHAPES[..at].ends_with("Other { fn ") || SHAPES[..at].ends_with("Other().");
+        let (others, all): (Vec<usize>, Vec<usize>) = places.partition(|&at| of_other(at));
+        let renamed = |chosen: &[usize]| {
+            let mut new = SHAPES.to_string();
+            chosen
+                .iter()
+                .rev()
+                .for_each(|&at| new.replace_range(at..at + 4, "size"));
+            new
+        };
+        for (places, chosen) in [(&all, &all), (&others, &others)] {
+            for &at in places {
+                let marked = format!("{}|{}", &SHAPES[..at], &SHAPES[at..]);
+                let reply = ask(&marked, "rename", vec![("newName", "size".into())]);
+                let changes = reply.get("result").get("changes").get(URI).clone();
+                assert_eq!(edited(&marked, &changes), renamed(chosen), "{marked}");
+            }
+        }
+        // `Circle` has a `grow` already, so its two functions would get the same name.
+        let marked = SHAPES.replacen("area", "|area", 1);
+        let reply = ask(&marked, "rename", vec![("newName", "grow".into())]);
+        assert!(!reply.get("error").is_null());
+    }
+
+    #[test]
+    fn a_type_has_the_functions_of_its_traits() {
+        let shown = |line: &str| {
+            labels(&SHAPES.replace("    print(c", &format!("    {line}\n    print(c")))
+        };
+        for line in ["c.|", "p.|", "n.|", "5.|"] {
+            let found = shown(line);
+            let count = |name: &str| found.iter().filter(|label| *label == name).count();
+            assert_eq!((count("area"), count("copy")), (1, 1), "{line}: {found:?}");
+        }
+        assert!(shown("c.|").contains(&"grow".to_string()));
+        // `n` can't change through a `&`.
+        assert!(!shown("(&n).|").contains(&"grow".to_string()));
+        assert!(!shown("\"a\".|").contains(&"area".to_string()));
+
+        let text = hover(&SHAPES.replace("c.area(2)", "c.ar|ea(2)"));
+        assert!(
+            text.contains("fn Circle.area(&self, by: int) -> int"),
+            "{text}"
+        );
+        let text = hover(&SHAPES.replace("n.area(", "n.ar|ea("));
+        assert!(
+            text.contains("fn int.area(&self, by: int) -> int"),
+            "{text}"
+        );
+        let text = hover(&SHAPES.replace("Shape.area", "Sh|ape.area"));
+        assert!(text.contains("trait Shape"), "{text}");
+
+        let defined = |marked: &str| {
+            let reply = ask(marked, "definition", Vec::new());
+            let line = reply
+                .get("result")
+                .get("range")
+                .get("start")
+                .get("line")
+                .as_usize();
+            SHAPES
+                .lines()
+                .nth(line.expect("a place"))
+                .expect("a line")
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            defined(&SHAPES.replace("c.area(2)", "c.ar|ea(2)")),
+            "fn area(&self, by: int) -> int { return self.r * by }"
+        );
+        assert_eq!(
+            defined(&SHAPES.replace("impl Shape for int", "impl Sha|pe for int")),
+            "trait Shape {"
+        );
+        assert_eq!(
+            defined(&SHAPES.replace("impl Shape for Circle", "impl Shape for Cir|cle")),
+            "struct Circle { r: int }"
+        );
+    }
+
+    #[test]
+    fn traits_in_the_outline() {
+        let doc = read(SHAPES.to_string());
+        let found = outlined(&doc);
+        for name in [
+            "Shape",
+            "Shape.area",
+            "impl Shape for int",
+            "impl Shape for int.grow",
+            "Pair.area",
+        ] {
+            assert!(found.contains(&name.to_string()), "{name}: {found:?}");
+        }
+        assert!(!found.contains(&"Circle.area".to_string()), "{found:?}");
     }
 
     /// The length of an array can be made of constants.
@@ -12061,8 +12219,11 @@ fn main() {
 
     #[test]
     fn errors_are_the_same_as_the_compilers() {
-        let all = programs_in(include_str!("../tests/programs/modules_refused.txt"));
-        assert!(all.len() > 12);
+        let mut all = programs_in(include_str!("../tests/programs/modules_refused.txt"));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/traits_refused.txt"
+        )));
+        assert!(all.len() > 80);
         for (name, files, want) in all {
             let server = open_all(&files);
             let main = errors_in(&server, &files[0].0);
@@ -12267,6 +12428,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                         let doc = more.as_ref().unwrap_or(doc);
                         let reply = match doc.rename(pos, new, &server.open) {
                             Ok(reply) => reply,
+                            Err((_, e)) if e.contains("is part of the standard library") => {
+                                continue;
+                            }
                             Err((_, e)) => {
                                 // Changing the places that are known has to break something.
                                 let is_right = [
@@ -12447,6 +12611,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                     .iter()
                     .any(|n| n.alias.is_some() || is_built_in(&n.name)),
             };
+            // `repair` leaves out the standard library.
+            let is_lost = |import: &Import| is_lost(import) || import.path.name.starts_with("std/");
             let imports = doc.program.imports.iter().filter(|import| !is_lost(import));
             imports.map(|import| import.span).collect()
         };

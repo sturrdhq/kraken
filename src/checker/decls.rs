@@ -475,17 +475,22 @@ impl<'p> ProgramChecker<'p> {
         if sig.span != f.span {
             return;
         }
-        self.resolve_from_in(f, &mut sig);
+        // With stand-ins for type parameters, not every mistake is reported.
+        if !self.resolve_from_in(f, &mut sig) && !self.alone {
+            self.traits.wrong_from.insert(key.clone());
+        }
         self.registry.functions.insert(key, sig);
     }
 
-    /// The same for a signature that isn't stored.
-    pub(super) fn resolve_from_in(&mut self, f: &FnDecl, sig: &mut FnSig) {
+    /// The same for a signature that isn't stored. False if there is a mistake in them.
+    pub(super) fn resolve_from_in(&mut self, f: &FnDecl, sig: &mut FnSig) -> bool {
         let place = sig.name.clone();
         let mut check = FromCheck::new(&self.registry, self.impossible, &place);
         let params: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
         check.resolve(sig, &params, &f.return_from, &f.error_from);
+        let is_right = check.found.is_empty();
         self.diagnostics.extend(check.found);
+        is_right
     }
 
     /// Reports wrong `from`s in the function types that a function has in its signature.
