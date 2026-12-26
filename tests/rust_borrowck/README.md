@@ -1,9 +1,9 @@
 # Tests of Rust's borrow checker, written in Kraken
 
-The programs in `borrowck.txt`, `moves.txt` and `nll.txt` come from the folders with these names in `tests/ui` of
-[rust-lang/rust](https://github.com/rust-lang/rust), commit `4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25`. They were
-written again in Kraken, and changed where Kraken has no equal. Copyright (c) The Rust Project Contributors, under MIT
-or Apache-2.0: see `LICENSE-MIT` and `LICENSE-APACHE`.
+The programs in `borrowck.txt`, `moves.txt`, `nll.txt` and `regions.txt` come from the folders with these names in
+`tests/ui` of [rust-lang/rust](https://github.com/rust-lang/rust), commit `4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25`.
+They were written again in Kraken, and changed where Kraken has no equal. Copyright (c) The Rust Project Contributors,
+under MIT or Apache-2.0: see `LICENSE-MIT` and `LICENSE-APACHE`.
 
 `cargo test --test rust_borrowck` checks them all. `cargo test --test rust_borrowck -- --ignored` also runs the programs
 without a mistake and compares what they print.
@@ -43,7 +43,11 @@ for a `Vec`. The one program with `OK` in `borrowck.txt` compares with an array.
 - `OK` in `nll.txt`: safe programs that Kraken refuses. Most are a loop that goes from one linked item to the next and
   keeps a pointer into each. The repaired program shows the way that Kraken accepts: a new variable for each item.
 
+- `OK` in `regions.txt`: a pointer to a value in a block is stored in a variable outside, and nobody reads that variable
+  after the block. Rust accepts it, and Kraken wants the value to live as long as the variable.
+
 ## What is left out
 
-`borrowck_sorted.txt`, `moves_sorted.txt` and `nll_sorted.txt` have the names of all 509, 65 and 375 originals, with the
-reason for those that can't be written in Kraken.
+The files with `_sorted` in their names have the names of all originals (509, 65, 375 and 222), with the reason for
+those that can't be written in Kraken. Many in `regions` are about names of lifetimes, such as `'a`. Kraken has `from`
+instead: it says which parameter a pointer comes from.

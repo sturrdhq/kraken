@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::thread;
 
 /// The files with the programs, and how many programs, mistakes and lines with an error each of them has.
-const FILES: [(&str, &str, [usize; 3]); 3] = [
+const FILES: [(&str, &str, [usize; 3]); 4] = [
     (
         "borrowck",
         include_str!("rust_borrowck/borrowck.txt"),
@@ -19,6 +19,11 @@ const FILES: [(&str, &str, [usize; 3]); 3] = [
         [38, 52, 52],
     ),
     ("nll", include_str!("rust_borrowck/nll.txt"), [98, 110, 125]),
+    (
+        "regions",
+        include_str!("rust_borrowck/regions.txt"),
+        [58, 32, 32],
+    ),
 ];
 
 struct Folder(PathBuf);
