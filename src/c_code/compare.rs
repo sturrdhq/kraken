@@ -634,7 +634,8 @@ struct CSignature {
 
 impl CSignature {
     fn read(text: &str) -> Option<CSignature> {
-        let text = without_attributes(text);
+        // On x86-64, clang shows a `va_list` parameter as what it is inside.
+        let text = without_attributes(text).replace("struct __va_list_tag *", "va_list");
         let inside = text.trim().strip_suffix(')')?;
         let mut depth = 0;
         let open = inside.rfind(|c| {
