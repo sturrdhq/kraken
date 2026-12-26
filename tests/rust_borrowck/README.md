@@ -26,6 +26,10 @@ The code is the one that `rustc` 1.93.0 gives for the original, and the text is 
 code means that Rust accepts the line. Marks belong together if there is no empty line between them. If there are
 several mistakes without an empty line between them, the marks have a number, such as `//!2`.
 
+`[T; n]` stands for an array and `[T]` for a `Vec`. This matters for `OK`: Rust knows more about the items of an array or
+a slice than about those of a `Vec`. It accepts `&mut v[0].a` next to `&mut v[0].b` for the first two and refuses it for
+a `Vec`. The one program with `OK` compares with an array.
+
 ## What is left out
 
 `borrowck_sorted.txt` has the names of all 509 originals, with the reason for those that can't be written in Kraken.

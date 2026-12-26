@@ -95,7 +95,8 @@ fn main() {
 //> 33 33
 
 === array-disjoint-borrows-issue-135671.rs
-# Rust accepts all three. In Kraken a list counts as one place, so two parts of the same item are refused.
+# Rust accepts all three, because they use an array or a slice of one. In Kraken an array counts as one place, so two
+# parts of the same item are refused. For a list, `Vec` in Rust, both refuse all three.
 struct Test { a: int, b: int }
 struct Two { a: &mut int, b: &mut int }
 
@@ -106,7 +107,7 @@ fn swap(a: &mut int, b: &mut int) {
 }
 
 fn one() {
-    let mut inputs = [Test(a: 0, b: 0)]
+    let mut inputs: [Test; 1] = [Test(a: 0, b: 0)]
     let a = &mut inputs[0].a
     let b = &mut inputs[0].b        //! OK cannot mutably borrow `inputs` while it is mutably borrowed
     let b = &mut inputs[0]          //+
@@ -118,14 +119,14 @@ fn one() {
 }
 
 fn two() {
-    let mut slice = [Test(a: 1, b: 2)]
+    let mut slice: [Test; 1] = [Test(a: 1, b: 2)]
     swap(&mut slice[0].a, &mut slice[0].b)      //! OK cannot borrow `slice` more than once in the same call when one borrow is `&mut`
     let first = &mut slice[0]                   //+
     swap(&mut first.a, &mut first.b)            //+
     print(slice[0].a, slice[0].b)
 }
 
-fn three(a: &mut [Test], i: int, j: int) -> Two {
+fn three(a: &mut [Test; 1], i: int, j: int) -> Two {
     return Two(a: &mut a[i].a, b: &mut a[j].b)      //! OK cannot borrow `a` more than once in the same call when one borrow is `&mut`
     assert(i == j)                                  //+
     let t = &mut a[i]                               //+
@@ -135,8 +136,8 @@ fn three(a: &mut [Test], i: int, j: int) -> Two {
 fn main() {
     one()
     two()
-    let mut list = [Test(a: 1, b: 2)]
-    let t = three(&mut list, 0, 0)
+    let mut array: [Test; 1] = [Test(a: 1, b: 2)]
+    let t = three(&mut array, 0, 0)
     print(*t.a, *t.b)
 }
 //> 1 2
