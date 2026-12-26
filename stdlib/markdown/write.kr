@@ -47,10 +47,10 @@ struct Writer {
                     self.start_line()
                     self.add("<p>")
                 }
-                self.write_text(text.trim())
+                self.write_text(without_spaces(text))
                 if !tight { self.add("</p>\n") }
             }
-            Heading(level) { self.write_heading(level, text.trim()) }
+            Heading(level) { self.write_heading(level, without_spaces(text)) }
             Rule {
                 self.start_line()
                 self.add("<hr>\n")

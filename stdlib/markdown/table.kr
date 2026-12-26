@@ -8,7 +8,7 @@ fn read_sides(line: &str) -> [Side]? {
     let mut sides: [Side] = []
     let parts = split_cells(line)
     for i in 0..parts.len() {
-        let part = parts[i].trim()
+        let part = without_spaces(&parts[i])
         if part.is_empty() {
             // There can be a `|` before the first column and after the last one.
             if i == 0 || i == parts.len() - 1 { continue }
@@ -29,12 +29,12 @@ fn read_sides(line: &str) -> [Side]? {
 
 /// Returns the text in each cell of a row. The first and last `|` can be left out.
 fn read_cells(line: &str) -> [str] {
-    let parts = split_cells(line.trim())
+    let parts = split_cells(without_spaces(line))
     let first: usize = parts[0].is_empty() ? 1 : 0
     let mut end = parts.len()
     if end > first && parts[end - 1].is_empty() { end -= 1 }
     let mut cells: [str] = []
-    for i in first..end { cells.push(parts[i].trim().copy()) }
+    for i in first..end { cells.push(without_spaces(&parts[i]).copy()) }
     return cells
 }
 

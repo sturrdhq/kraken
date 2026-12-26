@@ -257,7 +257,8 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `out.push(c: char)`, `out.push_str(text: &str)` | Nothing. They add to the end of `out`. |
 | `s.len() -> usize`, `s.is_empty() -> bool` | The length in bytes, and whether that is 0. |
 | `s.byte(i) -> u8?` | One byte, or `none` after the end. `i` can have any integer type. |
-| `s.slice(a, b) -> &str?`, `s.trim() -> &str` | A part of the text, without copying. |
+| `s.slice(a, b) -> &str?` | A part of the text, without copying. |
+| `s.trim() -> &str` | The text without the white space at both ends, without copying. White space is what Unicode says, as in Rust, so also a no-break space. |
 | `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | All parts, without copying the text. `lines` leaves out each `\n` and one `\r` before it. It also leaves out one `\r` at the very end of the text, where no `\n` follows. |
 | `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
 | `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |

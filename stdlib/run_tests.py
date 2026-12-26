@@ -958,7 +958,7 @@ def write_json_texts(folder, texts):
 # ----------------------------------------------------------------------------------------------
 
 
-SIGNS = {"·": " ", "→": "\t", "␍": "\r", "␀": "\0"}
+SIGNS = {"·": " ", "→": "\t", "␍": "\r", "␀": "\0", "⍽": "\xa0"}
 MARKDOWN = [
     *["*", "**", "***", "_", "__", "`", "``", "[", "](", "](/a)", '](/a "', "](<", ")", "![", "!", "<", ">", "\\", "|", ":"],
     *["\n", "\n", "\n\n", "\n    ", "\n\t", "  \n", "\\\n", "\r\n", " ", "  ", "é", "“", "日", "😀", "\xa0", "\0", "\x01", "\x7f"],
@@ -3518,7 +3518,8 @@ ROOT = os.path.join(HERE, "..")
 GITHUB = "https://a.example/kraken?a=1&b=\"2\""
 VISITOR = "203.0.113.7"
 STATIC = ["css", "js", "fonts", "img", "examples"]
-SPACES = " \t\n\v\f\r"
+# What `trim` removes. Python's `strip()` also takes U+001C to U+001F.
+SPACES = "\t\n\v\f\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
 SAFETY = [
     (
         "content-security-policy",
@@ -3757,7 +3758,7 @@ class WebsiteInPython:
     def program(self):
         """Returns the values in the JSON of a request, or the answer that refuses it."""
         kinds = [value for name, value in self.headers if name == "content-type"]
-        if len(kinds) != 1 or kinds[0].split(b";")[0].strip(SPACES.encode()).lower() != b"application/json":
+        if len(kinds) != 1 or kinds[0].decode(errors="replace").split(";")[0].strip(SPACES).lower() != "application/json":
             return None, self.error(415, "the content type has to be application/json")
         try:
             text = self.body.decode()
@@ -3890,6 +3891,7 @@ NAMES = [
 WORDS = [
     *("<script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "' onfocus='x", "&lt;b&gt;", "{{body}}", "{{title}}", "a\0b"),
     *("nothing", "too many", "busy", "broken", " ", "", "\u2028", "é" * 200, "é" * 201, " " * 300 + "a", "\U0001f419", "{{", "</title>"),
+    *("\u3000nothing\xa0", "\x85busy\u2003", "\u205f\u202f \u1680", "\u200b", "\u3000" * 300 + "a"),
 ]
 TIMES = [*range(-1, 3), 86399, 86400, 86401, 1.5, 60.0, 1e300, True, None, "60", [], {}, -0.0, 2**63, 2**64 + 1]
 BROKEN_JSON = [
@@ -3901,7 +3903,7 @@ BROKEN_JSON = [
 JSON_KINDS = [
     *("Application/JSON", "application/json; charset=utf-8", "application/json;", " application/json ", "text/plain", "application/jsonp"),
     *("application/x-www-form-urlencoded", "multipart/form-data", "", None, "application/json, text/plain", "text/plain; application/json"),
-    "application/json\r\nContent-Type: text/plain",
+    *("application/json\r\nContent-Type: text/plain", "\xa0application/json\u3000", "\u200bapplication/json"),
 ]
 
 
@@ -3989,12 +3991,12 @@ def random_connection(rng, files, tags, count):
         headers = ["Connection: close"] if rng.random() < 0.05 else []
         if rng.random() < 0.3:
             some = [rng.choice([*tags, "*", '""', "W/" + rng.choice(tags), "x"]) for _ in range(rng.choice([1, 2, 20]))]
-            headers.append("If-None-Match: " + rng.choice([", ", ",", " ,\t"]).join(some))
+            headers.append("If-None-Match: " + rng.choice([", ", ",", " ,\t", "\xa0,\u3000"]).join(some))
         target = random_target(rng, files, count)
         if rng.random() < 0.4:
             values = {"file": rng.choice(["main.kr", "main.kr", "moved.kr", rng.choice(NAMES)])}
             words = ["wrong", "crash", "slow", "long text", *TROUBLE, "wrong id", "fn main() {}", rng.choice(WORDS)]
-            values["code"] = rng.choice(words) + rng.choice(["", "\n", "\n\n"])
+            values["code"] = rng.choice(words) + rng.choice(["", "\n", "\n\n", "\xa0\n"])
             if rng.random() < 0.5:
                 values["ttl"] = rng.choice([1, 60, 600, 86400, rng.choice(TIMES)])
             body = json.dumps(values, ensure_ascii=rng.random() < 0.5)

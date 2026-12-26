@@ -114,7 +114,7 @@ pub const METHODS: &[Method] = &[
         "trim",
         "trim() -> &str",
         false,
-        "The text without spaces at both ends.",
+        "The text without the white space at both ends: spaces, tabs, line ends and all others that Unicode has.",
     ),
     method(
         On::Text,
