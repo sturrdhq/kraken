@@ -863,7 +863,10 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
 }
 
 KR_UNUSED static void kr_net_finish_by(int* fd, int64_t limit) {
-    bool more = kr_net_end_writing(*fd) == 0;
+    /* On macOS this is ENOTCONN if the program has ended writing before. The other side can still be
+     * there, and reading finds that out. */
+    int err = kr_net_end_writing(*fd);
+    bool more = err == 0 || err == ENOTCONN;
     while (more && kr_time_left(limit) > 0) {
         KrNetSeen seen = kr_net_seen(*fd, false);
         ssize_t n = kr_net_take(*fd, NULL, KR_NET_PART);

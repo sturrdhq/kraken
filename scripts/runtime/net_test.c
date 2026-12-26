@@ -791,6 +791,8 @@ static void closing(void) {
         pthread_t sender;
         CHECK(pthread_create(&sender, NULL, send_a_lot, &a) == 0, "thread");
         CHECK(kr_net_write(b, lit("too large"), 10000) == 0, "answer early");
+        /* It can have said before that nothing more will come. */
+        if (i % 2 == 1) CHECK(kr_net_end_writing(b) == 0, "end");
         kr_net_finish(&b, 10000);
         CHECK(b == -1, "closed");
         pthread_join(sender, NULL);
