@@ -471,12 +471,14 @@ def write_steps(folder, seed):
     return want
 
 
-def fuzz(programs, seed, write=write_steps, file="ops.txt"):
-    """Runs one file of random steps with each program, and compares it with Python."""
+def fuzz(programs, seed, write=write_steps, file="ops.txt", seconds=None):
+    """Runs one file of random steps with each program, and compares it with Python. With `seconds`, a program can't use
+    more processor time than that. This isn't the same as the time that passes, which is longer on a busy computer."""
     with tempfile.TemporaryDirectory() as folder:
         want = write(folder, seed)
         for program in programs:
-            code, got, err = run([program], cwd=folder)
+            command = ["sh", "-c", f'ulimit -t {seconds}; exec "$0"', program] if seconds else [program]
+            code, got, err = run(command, cwd=folder)
             problem = difference(want, got.split("\n")[:-1])
             if code != 0 or problem:
                 keep = os.path.join(tempfile.gettempdir(), f"kraken-{getattr(seed, "__name__", seed)}-{file}")
@@ -2627,6 +2629,8 @@ def hard_regexes():
     """Patterns and long texts that take other programs very long. Here, trying one way after the other would need
     more time than the test has."""
     many = 200_000
+    rng = random.Random(1)
+    letters = "".join(rng.choices("ab", k=500)) + "a" + "".join(rng.choices("ab", k=4 * many))
     for pattern, text, places in [
         ("(a+)+$", "a" * many + "!", []),
         ("(a*)*b", "a" * many, []),
@@ -2642,11 +2646,31 @@ def hard_regexes():
         (r"(?:\w+ )*!|\w+", "a " * (many // 2), [(i, i + 1) for i in range(0, many, 2)]),
         # This one is so large that there is only room for the dead ends of a part of the text.
         ("a[^b]*b|a|(?:c{100}){90}", "a" * many, [(i, i + 1) for i in range(many)]),
+        # The text that is in every match is long, and almost everywhere.
+        ("@" * 9990 + "#", "@" * 20 * many, []),
+        ("@" * 1000 + "#", "@" * 20_000 + "#x" + "@" * 1000 + "#", [(19_000, 20_001), (20_002, 21_003)]),
+        ("z" * 9990 + "a", "z" * 20 * many, []),
+        ("[bc]" + "@" * 9990, "x" * 80 * many + "@" * 10 * many, []),
+        # To find the end is easy. On the way back to the start, almost every character needs a new state.
+        ("c[ab]{500}a[ab]*", "c" + letters, [(0, 1 + len(letters))]),
     ]:
         groups = re.compile(pattern).groups
         assert not groups or not places
         lines = [f"{start} {end}{' -' * 11}" for start, end in places]
         yield f"find {pattern.encode().hex()} {text.encode().hex()}", [f"found {len(places)}", *lines]
+
+
+def slow_regexes(program):
+    """Each of the hard patterns may use 3 seconds of the processor. All of them need less than one."""
+    for step in hard_regexes():
+
+        def hard_regex():
+            return [step]
+
+        problem = fuzz([program], hard_regex, write_regex, "regex.txt", 3)
+        if problem:
+            return f"{bytes.fromhex(step[0].split()[1])[:50]}: {problem}"
+    return None
 
 
 def random_regexes(rng):
@@ -4694,8 +4718,7 @@ def main():
         jobs["all short regexes"] = pool.submit(fuzz, tested["regex"], short_regexes, write_regex, "regex.txt")
         jobs["all characters in regexes"] = pool.submit(fuzz, regexes, unicode_regexes, write_regex, "regex.txt")
         # The other builds are slower, and here only the time matters.
-        hard = [programs["regex-fast"]]
-        jobs["hard regexes"] = pool.submit(fuzz, hard, hard_regexes, write_regex, "regex.txt")
+        jobs["hard regexes"] = pool.submit(slow_regexes, programs["regex-fast"])
         jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
         for program in tested["markdown"]:
             jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)

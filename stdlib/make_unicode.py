@@ -12,7 +12,7 @@ LAST = 0x10FFFF
 
 # Letters that aren't in a category for letters: the ones in circles and squares. The last two join letters, such as in Persian.
 EXTRA_WORD = [*range(0x24B6, 0x24EA), *range(0x1F130, 0x1F14A), *range(0x1F150, 0x1F16A), *range(0x1F170, 0x1F18A), 0x200C, 0x200D]
-# Each of these two is the same as the other, but they have no capital or small letter in common that is one character.
+# The two letters of each pair are the same, but they have no capital or small letter in common that is one character.
 EXTRA_PAIRS = [(0x390, 0x1FD3), (0x3B0, 0x1FE3), (0xFB05, 0xFB06)]
 
 

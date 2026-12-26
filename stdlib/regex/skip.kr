@@ -141,23 +141,24 @@ struct Skipper {
     needle_at: usize
     first: usize
     is_known: bool
-    // How often it was used, and how many bytes it has jumped over.
-    uses: usize
+    // How many bytes it has jumped over, and how much work that was. The table reads about one byte in the time for
+    // a work of 1.
     jumped: usize
+    work: usize
 
     fn new() -> Skipper {
-        return Skipper(needle_at: 0, first: 0, is_known: false, uses: 0, jumped: 0)
+        return Skipper(needle_at: 0, first: 0, is_known: false, jumped: 0, work: 0)
     }
 
     /// Whether the jumps are long enough to be faster than the table.
-    fn is_useful(&self) -> bool { return self.uses < 50 || self.jumped / self.uses >= 8 }
+    fn is_useful(&self) -> bool { return self.work <= self.jumped + 400 }
 
     /// Returns the first place from `at` on where a match can start, or `none` if there is none in the text.
     fn next(&mut self, regex: &Regex, text: &str, at: usize) -> usize? {
         let place = (regex.needle.text.is_empty() ?
             next_start(&regex.start, text, at) :
             self.before_needle(&regex.needle, text, at)) else { return none }
-        self.uses += 1
+        self.work += 8
         self.jumped += place - at
         return place
     }
@@ -165,7 +166,8 @@ struct Skipper {
     fn before_needle(&mut self, needle: &Needle, text: &str, at: usize) -> usize? {
         // Each part of the text is searched only once, however often this is used.
         if !self.is_known || self.needle_at < at {
-            self.needle_at = find_needle(needle, text, at) else { return none }
+            let next = self.find_needle(needle, text, at) else { return none }
+            self.needle_at = next
             self.is_known = true
             // What is between the start of a match and its needle can only have some bytes, so the match can't start
             // before the last other one.
@@ -176,18 +178,29 @@ struct Skipper {
         }
         return self.first > at ? self.first : at
     }
-}
 
-fn find_needle(needle: &Needle, text: &str, from: usize) -> usize? {
-    let mut at = from
-    while true {
-        let rest = text.slice(at, text.len()) else { return none }
-        let found = at + (rest.find(&needle.rare) else { return none })
-        at = found + needle.rare.len()
-        if found < from + needle.rare_at { continue }
-        let start = found - needle.rare_at
-        let part = text.slice(start, start + needle.text.len()) else ""
-        if part == needle.text { return start }
+    fn find_needle(&mut self, needle: &Needle, text: &str, from: usize) -> usize? {
+        // To compare 16 bytes takes about as long as one step in the table.
+        let work = 1 + needle.text.len() / 16
+        let mut compared = 0usize
+        let mut at = from
+        while true {
+            // If the rarest character isn't rare in this text, a long needle would be compared again and again. `find`
+            // reads each byte only a few times, but it takes longer to start.
+            if compared > at - from + 100 {
+                let rest = text.slice(from, text.len()) else { return none }
+                return from + (rest.find(&needle.text) else { return none })
+            }
+            let rest = text.slice(at, text.len()) else { return none }
+            let found = at + (rest.find(&needle.rare) else { return none })
+            at = found + needle.rare.len()
+            if found < from + needle.rare_at { continue }
+            compared += work
+            self.work += work
+            let start = found - needle.rare_at
+            let part = text.slice(start, start + needle.text.len()) else ""
+            if part == needle.text { return start }
+        }
     }
 }
 

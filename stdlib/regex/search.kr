@@ -16,6 +16,20 @@ struct Span {
     end: usize
 }
 
+/// How often a table was full, and how many bytes had been read when that happened last.
+struct Restarts {
+    count: usize
+    last: usize
+
+    /// Counts one more. Returns whether it is still worth it to have a table with so many states.
+    fn add(&mut self, read: usize, states: usize) -> bool {
+        let new = read > self.last ? read - self.last : 0
+        self.count += 1
+        self.last = read
+        return self.count <= MOST_RESTARTS || new >= states * 10
+    }
+}
+
 /// Finds the matches in one text, one after the other.
 struct Search {
     regex: &Regex
@@ -26,9 +40,10 @@ struct Search {
     skipper: Skipper
     // How many bytes were read after the end of a match to know that it is the best one.
     extra: usize
-    // How often the table was full, and where the search was when that happened last.
-    restarts: usize
-    restarted_at: usize
+    forward: Restarts
+    backward: Restarts
+    // How many bytes all walks backwards have read, except for the current one.
+    read_back: usize
     ways: Ways?
     trace: Trace
     // The places of the groups, if `ways` has found the last match.
@@ -48,8 +63,9 @@ struct Search {
             own: own,
             skipper: Skipper.new(),
             extra: 0,
-            restarts: 0,
-            restarted_at: 0,
+            forward: Restarts(count: 0, last: 0),
+            backward: Restarts(count: 0, last: 0),
+            read_back: 0,
             ways: none,
             trace: Trace.new(),
             places: [],
@@ -80,13 +96,15 @@ struct Search {
             let walk = self.find_end(from, false)
             if self.has_tables {
                 if walk.found == NOWHERE { return none }
-                // With `a[^b]*b|a` and a text of only `a`, each search reads up to the end. `Ways` remembers what it has
-                // read, so all searches together still take time in step with the length of the text.
-                self.extra += walk.at - walk.found
-                if self.extra > self.text.len() { self.has_tables = false }
                 let is_simple = self.regex.is_complete && self.regex.tables.forward.is_simple
                 let start = is_simple ? walk.rest : self.find_start(from, walk.found)
-                return Span(start: start, end: walk.found)
+                if start != NOWHERE {
+                    // With `a[^b]*b|a` and a text of only `a`, each search reads up to the end. `Ways` remembers what
+                    // it has read, so all searches together still take time in step with the length of the text.
+                    self.extra += walk.at - walk.found
+                    if self.extra > self.text.len() { self.has_tables = false }
+                    return Span(start: start, end: walk.found)
+                }
             }
         }
         let places = self.needed_ways().run(from) else { return none }
@@ -136,7 +154,7 @@ struct Search {
                 End {
                     let entry = self.entry(false, walk.state, regex.classes.len())
                     if entry == UNKNOWN {
-                        walk.state = self.fill(false, &walk, regex.classes.len())
+                        walk.state = self.fill(false, &walk, regex.classes.len(), walk.at)
                         continue
                     }
                     if entry & MATCH != 0 { walk.found = text.len() }
@@ -144,7 +162,7 @@ struct Search {
                 }
                 Unknown {
                     let class = regex.classes.of(char_at(text, walk.at))
-                    walk.state = self.fill(false, &walk, class)
+                    walk.state = self.fill(false, &walk, class, walk.at)
                     if !self.has_tables { return walk }
                 }
                 Rest {
@@ -163,7 +181,8 @@ struct Search {
     }
 
     /// Finds where the match with this end starts. There can be more than one place, and the first one is right,
-    /// because no match starts before it.
+    /// because no match starts before it. If the tables turn out to be of no use, it is `NOWHERE`, and `has_tables` is
+    /// `false` afterwards.
     fn find_start(&mut self, from: usize, end: usize) -> usize {
         let regex = self.regex
         let text = self.text
@@ -176,17 +195,21 @@ struct Search {
                 Dead { true }
                 _ { false }
             }
-            if is_done { return walk.found }
+            if is_done { break }
             let class = walk.at == 0 ?
                 regex.classes.len() :
                 regex.classes.of(char_at(text, start_of_char(text, walk.at)))
             let entry = self.entry(true, walk.state, class)
             if entry == UNKNOWN {
-                walk.state = self.fill(true, &walk, class)
+                walk.state = self.fill(true, &walk, class, self.read_back + end - walk.at)
+                if !self.has_tables { return NOWHERE }
                 continue
             }
-            return entry & MATCH != 0 ? walk.at : walk.found
+            if entry & MATCH != 0 { walk.found = walk.at }
+            break
         }
+        self.read_back += end - walk.at
+        return walk.found
     }
 
     /// Returns what the character after this place is, such as `LINE_END`.
@@ -228,22 +251,17 @@ struct Search {
     }
 
     /// Writes the entry that a walk needs into the table. Returns the state of the walk, which has another number if
-    /// the table was full.
-    fn fill(&mut self, is_backward: bool, walk: &Walk, class: usize) -> u32 {
+    /// the table was full. `read` says how many bytes all walks in this direction have read.
+    fn fill(&mut self, is_backward: bool, walk: &Walk, class: usize, read: usize) -> u32 {
         let regex = self.regex
         let own = &mut self.own else { return walk.state }
         let table = is_backward ? &mut own.backward : &mut own.forward
         let steps = is_backward ? &regex.backward : &regex.steps
         let mut state = walk.state
         if table.is_full() {
-            let states = table.marks.len()
+            let restarts = is_backward ? &mut self.backward : &mut self.forward
+            if !restarts.add(read, table.marks.len()) { self.has_tables = false }
             state = table.empty(state)
-            if !is_backward {
-                self.restarts += 1
-                let read = walk.at > self.restarted_at ? walk.at - self.restarted_at : 0
-                self.restarted_at = walk.at
-                if self.restarts > MOST_RESTARTS && read < states * 10 { self.has_tables = false }
-            }
         }
         table.fill(steps, &regex.sets, &regex.classes, state, class)
         return state

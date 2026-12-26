@@ -310,7 +310,9 @@ struct Table {
         self.steps.clear()
         self.bounds.truncate(1)
         self.marks.clear()
-        for i in 0..self.places.len() { self.places[i] = 0 }
+        // It gets larger again if it has to. Otherwise a few large states would take as long to forget as many small ones.
+        self.places.truncate(64)
+        for i in 0..64 { self.places[i] = 0 }
         self.starts = [UNKNOWN; 4]
         self.list = steps
         return self.state_of(mark)
