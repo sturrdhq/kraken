@@ -4707,6 +4707,88 @@ def crowded_server(program):
     return None
 
 
+def resident_bytes(pid):
+    if sys.platform == "linux":
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout) * 1024
+
+
+def memory_after_crashes(program):
+    """What a function owned has to be given back after a crash, also when the program is optimized."""
+    server = RunningServer(program)
+    body = b"a" * 200_000
+
+    def crash(way):
+        got = server.ask(f"POST /crash/{way} HTTP/1.1\r\nhost: a\r\ncontent-length: {len(body)}\r\n\r\n".encode() + body)
+        return None if got.startswith(b"HTTP/1.1 500 ") else f"{way} got {got}"
+
+    def crash_all(count):
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            return [problem for problem in pool.map(crash, ["index", "text", "deep", "later"] * count) if problem]
+
+    # The first ones also need memory that is used again.
+    bad = crash_all(10)
+    before = resident_bytes(server.process.pid)
+    bad += crash_all(100)
+    more = resident_bytes(server.process.pid) - before
+    if more > 20_000_000:
+        bad.append(f"400 crashes, each with a request of {len(body)} bytes, need {more} bytes")
+    server.ask(b"POST /stop HTTP/1.0\r\n\r\n")
+    server.process.communicate(timeout=310)
+    return "\n".join(bad)[:3000] or None
+
+
+def crashing_pages(program):
+    """Functions with a mistake that the program notices. Only their own visitors get to know, and the server goes on."""
+    server = RunningServer(program)
+    bad = []
+    error = server_answer("500 Internal Server Error", b"500 Internal Server Error\n", False)
+    # The message of each, and how many visitors see it.
+    ways = {"index": "index 3, len 3", "zero": "by zero", "text": "slice out of bounds", "assert": "a wrong count", "later": "index 3, len 3", "deep": "slice out of bounds"}
+
+    def ask(way, method):
+        body = b"" if method == "GET" else b"content-length: 0\r\n"
+        request = f"{method} /crash/{way}?a=1 HTTP/1.1\r\nhost: a\r\n".encode() + body + b"\r\n"
+        # What comes after a crash on the same connection is not answered.
+        got = DATE.sub(b"DATE\r\n", server.ask(request + b"GET /echo/a HTTP/1.0\r\n\r\n"))
+        want = error if method != "HEAD" else error.partition(b"\r\n\r\n")[0] + b"\r\n\r\n"
+        if got != want:
+            bad.append(f"{method} {way} got {got}")
+
+    def others(name):
+        got = server.ask(f"GET /echo/{name} HTTP/1.1\r\nhost: a\r\n\r\nGET /slow/20 HTTP/1.0\r\n\r\n".encode())
+        if f"GET {name}  127.0.0.1 0".encode() not in got or not got.endswith(b"finished\n"):
+            bad.append(f"somebody else got {got}")
+
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        jobs = [pool.submit(ask, way, method) for way in ways for method in ("GET", "HEAD", "POST") for _ in range(5)]
+        jobs += [pool.submit(others, f"a{i}") for i in range(60)]
+        for job in jobs:
+            job.result()
+    # A function can also catch a panic itself. Then its visitor gets a normal answer.
+    if not server.ask(b"GET /crash/caught HTTP/1.0\r\n\r\n").endswith(b"\r\n\r\ntrue"):
+        bad.append("a function can't catch a panic itself")
+    before = server.count()
+    if server.count() != before + 1:
+        bad.append("the server doesn't count any more")
+    server.ask(b"POST /stop HTTP/1.0\r\n\r\n")
+    _, err = server.process.communicate(timeout=310)
+    if server.process.returncode != 1:
+        bad.append(f"the exit code is {server.process.returncode} after a crash")
+    # 15 visitors for each way, and the one that was caught.
+    if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 1:
+        bad.append(f"{count} messages say where it was: {err[-1500:]}")
+    bad += [f"no message has {text!r}: {err[-1500:]}" for text in ways.values() if text not in err]
+    # While a `Mutex` is locked, what is in it can be half changed. So this ends the program.
+    server = RunningServer(program)
+    got = server.ask(b"GET /crash/locked HTTP/1.0\r\n\r\n")
+    server.process.communicate(timeout=310)
+    if got or server.process.returncode == 0:
+        bad.append(f"after a crash with a locked mutex it goes on: {got}, {server.process.returncode}")
+    return "\n".join(bad)[:3000] or None
+
+
 def stopping_server(program, quick):
     """A server that is asked to stop while visitors are connected."""
     server = RunningServer(program)
@@ -4906,6 +4988,10 @@ def main():
                 jobs[f"random visitors {i + 1} ({kind})"] = pool.submit(random_visits, program, args.seed + i)
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
+            if kind == "fast":
+                # The others keep memory for some time to find mistakes.
+                jobs["memory after crashes"] = pool.submit(memory_after_crashes, program)
+            jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)
             jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
             jobs[f"rude visitors ({kind})"] = pool.submit(rude_visitors, program, args.seed)
             jobs[f"stopping server ({kind})"] = pool.submit(stopping_server, program, programs["server-fast"])

@@ -93,8 +93,12 @@ pub fn serve_with(
 /// they share, such as a database, use `ServerWith`.
 ///
 /// Many requests are answered at the same time. A function that has to wait, such as for another server, doesn't
-/// hold up the others. But a panic, such as for a wrong index of a list, ends the whole program. So use `else`
-/// for everything that can go wrong with what a visitor sends, and let the system start the program again.
+/// hold up the others.
+///
+/// If a function has a panic, such as for a wrong index of a list, its visitor gets `500 Internal Server Error` and
+/// the server goes on. The message is in the error output, and when the server stops, the exit code is 1. Only a
+/// panic while a `Mutex` is locked still ends the whole program. So use `else` for everything that can go wrong
+/// with what a visitor sends, and let the system start the program again.
 pub struct Server {
     config: ServerConfig
     router: Router[fn(&Request) -> Response]
@@ -140,7 +144,8 @@ pub struct Server {
     /// Sets what answers if there is no such page. The status should still be `NotFound`.
     pub fn not_found(&mut self, handler: fn(&Request) -> Response) { self.missing = handler }
 
-    /// Answers one request without a connection, which is useful for tests. See `Request.new`.
+    /// Answers one request without a connection, which is useful for tests. See `Request.new`. A panic isn't
+    /// caught here, so a test can't miss it.
     pub fn handle(&self, request: &mut Request) -> Response {
         return when self.router.find(request) {
             Route(handler, params) {
@@ -391,14 +396,19 @@ fn answer_all[A](
         let mut request = next else { return none }
         let is_head = request.method == Method.Head
         request.peer_ip = stream.peer_ip.copy()
-        let mut response = (site.answer)(&site.app, &mut request)
+        // If the function has a panic, only this visitor notices.
+        let answer = sync.catch_panic(
+            answer_one[A],
+            Turn(site: site, request: request),
+        ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
         *count += 1
-        if *count == config.max_requests_per_conn || net.stopping() { response.close = true }
-        let keep_open = response.keeps_open(&request)
-        // Sending can take long, and nobody needs this any more.
-        request.body = []
-        let start = response.start(keep_open, date.text_for(&response, config))
-        send(stream, start, &response, is_head, config.write_timeout_ms) else _ { return none }
+        let keep_open = answer.keep_open &&
+            *count != config.max_requests_per_conn &&
+            !net.stopping()
+        let start = answer.response.start(keep_open, date.text_for(&answer.response, config))
+        send(stream, start, &answer.response, is_head, config.write_timeout_ms) else _ {
+            return none
+        }
         if !keep_open || net.stopping() { break }
         if !reader.has_started() {
             if !is_busy { return 0 }
@@ -409,6 +419,26 @@ fn answer_all[A](
     }
     stream.close_now(LAST_MS)
     return none
+}
+
+/// What `answer_one` needs, because `sync.catch_panic` takes only one value.
+struct Turn[A] {
+    site: &Site[A]
+    request: Request
+}
+
+struct Answer {
+    response: Response
+    keep_open: bool
+}
+
+/// Lets the function for the address answer. The request ends here, because sending can take long, and nobody
+/// needs it any more.
+fn answer_one[A](turn: Turn[A]) -> Answer {
+    let mut turn = turn
+    let response = (turn.site.answer)(&turn.site.app, &mut turn.request)
+    let keep_open = response.keeps_open(&turn.request)
+    return Answer(response: response, keep_open: keep_open)
 }
 
 /// The text for the header `Date`. It is the same for a whole second, so it isn't made again for each response.
