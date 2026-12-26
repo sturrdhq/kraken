@@ -3,6 +3,7 @@
  *   net_test addresses    where to listen, and who connects
  *   net_test errors       what can go wrong
  *   net_test limits       time limits
+ *   net_test parts        writing two texts at once, with a limit for each part
  *   net_test closing      ending connections, from both sides
  *   net_test stop         asking the program to stop
  *   net_test echo         many connections at once, one task for each
@@ -25,6 +26,16 @@
 #define KR_TASKS 1
 #include "kraken_rt.h"
 #include "text.h"
+#include <stdatomic.h>
+
+/* How much the system gets at once. `parts` changes it. */
+#if !defined(KR_SYS_MOST)
+#define KR_SYS_MOST ((size_t)1 << 30)
+#endif
+static atomic_size_t sys_most = KR_SYS_MOST;
+#undef KR_SYS_MOST
+#define KR_SYS_MOST atomic_load(&sys_most)
+
 #include "sys.h"
 #include "clock.h"
 #include <poll.h>
@@ -61,8 +72,16 @@ static void place_pause(int where) {
 static int test_getaddrinfo(const char* host, const char* port, const struct addrinfo* want,
                             struct addrinfo** out);
 #define getaddrinfo test_getaddrinfo
+
+/* How often the runtime sends. */
+static atomic_int sends;
+#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), send(fd, data, len, flags))
+#define sendmsg(fd, message, flags) (atomic_fetch_add(&sends, 1), sendmsg(fd, message, flags))
+
 #include "net.h"
 #undef getaddrinfo
+#undef send
+#undef sendmsg
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -119,11 +138,19 @@ static int test_getaddrinfo(const char* host, const char* port, const struct add
     return getaddrinfo(host, port, want, out);
 }
 
+/* How much the system keeps of what nobody has read yet, for new connections, or 0. It has to be set
+ * before they start, because the other side may use what it was offered once. */
+static int room_to_read;
+
 static int listen_on(const char* host, uint16_t* port) {
     int fd;
     KrNetAddress a;
     int err = kr_net_listen(lit(host), 0, &fd);
     CHECK(err == 0, "listen");
+    if (room_to_read > 0) {
+        err = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room_to_read, sizeof(room_to_read));
+        CHECK(err == 0, "room");
+    }
     CHECK(kr_net_own_address(fd, &a) == 0 && a.port != 0, "own address");
     *port = a.port;
     return fd;
@@ -392,6 +419,9 @@ static void limits(void) {
     start = kr_time_timer_ns();
     CHECK(kr_net_write(a, view(&large), 80) == ETIMEDOUT, "nobody reads");
     CHECK(ms_since(start) >= 80, "write waited");
+    /* One large call can go on for as long as the other side reads, and only then looks at the clock. */
+    size_t usual = atomic_load(&sys_most);
+    if (usual > 65536) atomic_store(&sys_most, 65536);
     for (int slow = 0; slow < 2; slow++) {
         Reader reader;
         reader.fd = b;
@@ -407,6 +437,7 @@ static void limits(void) {
         atomic_store(&reader.stop, true);
         pthread_join(thread, NULL);
     }
+    atomic_store(&sys_most, usual);
     kr_str_drop(&large);
     kr_sys_close(&a);
     kr_sys_close(&b);
@@ -433,6 +464,236 @@ static void limits(void) {
     int err = kr_net_connect(lit("192.0.2.1"), 80, 100, &fd);
     CHECK(err != 0 && fd == -1 && ms_since(start) < 20000, "nobody answers");
     CHECK(err != ETIMEDOUT || ms_since(start) >= 100, "connect waited");
+}
+
+/* ---- parts ---- */
+
+static void fill(KrStr* s, size_t len, size_t start) {
+    kr_text_reserve(s, len + 1);
+    for (size_t i = 0; i < len; i++) s->ptr[i] = (uint8_t)((start + i) * 31 + ((start + i) >> 8));
+    s->len = len;
+}
+
+typedef struct Taker {
+    int fd;
+    size_t step;   /* how much it reads before each pause */
+    int pause_ms;  /* 0 is no pause */
+    int room;      /* of the one who writes, or 0 */
+    int64_t took_ms; /* how long the write took */
+    KrStr got;
+    atomic_size_t all; /* `got.len`, for others */
+} Taker;
+
+static void* takes(void* arg) {
+    Taker* t = (Taker*)arg;
+    size_t n = 1;
+    while (n > 0) {
+        for (size_t left = t->step; left > 0 && n > 0; left -= n) {
+            int err = kr_net_read(t->fd, &t->got, left, 60000, &n);
+            CHECK(err == 0 || err == ECONNRESET, "read");
+            if (err != 0) n = 0;
+            atomic_fetch_add(&t->all, n);
+        }
+        if (t->pause_ms > 0) kr_time_sleep_ms(t->pause_ms);
+    }
+    return NULL;
+}
+
+/* A connection where the system keeps only a little of what nobody has read. */
+static void small_pair(int* a, int* b, int room_to_write) {
+    room_to_read = 32768;
+    pair(a, b);
+    room_to_read = 0;
+    CHECK(setsockopt(*a, SOL_SOCKET, SO_SNDBUF, &room_to_write, sizeof(room_to_write)) == 0, "room");
+}
+
+/* Every way to cut 20 bytes, so also inside the first text, between them and inside the second. */
+static void parts_cut(void) {
+    int a;
+    int b;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    pair(&a, &b);
+    size_t usual = atomic_load(&sys_most);
+    for (int most = 1; most <= 21; most++) {
+        atomic_store(&sys_most, (size_t)most);
+        for (int len = 0; len <= 20; len++) {
+            const char* text = "0123456789abcdefghij";
+            KrStrView first = {(const uint8_t*)text, (size_t)len};
+            KrStrView rest = {(const uint8_t*)text + len, (size_t)(20 - len)};
+            if (len == 0) first.ptr = NULL;
+            if (len == 20) rest.ptr = NULL;
+            atomic_store(&sends, 0);
+            CHECK(kr_net_write_parts(a, first, rest, 7, 60000) == 0, "write");
+            CHECK(atomic_load(&sends) == (20 + most - 1) / most, "as few system calls as possible");
+            got.len = 0;
+            while (got.len < 20) CHECK(kr_net_read(b, &got, 100, 60000, &n) == 0 && n > 0, "read");
+            CHECK(got.len == 20 && memcmp(got.ptr, text, 20) == 0, "both texts in this order");
+        }
+    }
+    atomic_store(&sys_most, usual);
+
+    atomic_store(&sends, 0);
+    CHECK(kr_net_write_parts(a, (KrStrView){NULL, 0}, (KrStrView){NULL, 0}, 1, 0) == 0, "nothing at all");
+    CHECK(kr_net_write_parts(a, lit("x"), lit("y"), 0, 60000) == EINVAL, "parts of 0 bytes");
+    CHECK(atomic_load(&sends) == 0, "nothing was sent");
+    CHECK(kr_net_read(b, &got, 100, 0, &n) == ETIMEDOUT, "nothing has come");
+    kr_str_drop(&got);
+    kr_sys_close(&a);
+    kr_sys_close(&b);
+}
+
+/* When the time starts again. */
+static void parts_pace(void) {
+    KrNetPace p = kr_net_pace(100, 60000);
+    int64_t first = p.limit;
+    kr_time_sleep_ms(2);
+    kr_net_pace_sent(&p, 0);
+    kr_net_pace_sent(&p, 60);
+    kr_net_pace_sent(&p, 39);
+    CHECK(p.limit == first, "99 bytes are not enough");
+    kr_net_pace_sent(&p, 1);
+    CHECK(p.limit > first, "100 bytes are");
+    int64_t second = p.limit;
+    kr_time_sleep_ms(2);
+    kr_net_pace_sent(&p, 99);
+    CHECK(p.limit == second, "the next part has just started");
+    kr_net_pace_sent(&p, 251); /* 450 in all */
+    CHECK(p.limit > second, "more than one part at once");
+    int64_t third = p.limit;
+    kr_time_sleep_ms(2);
+    kr_net_pace_sent(&p, 49);
+    CHECK(p.limit == third, "499");
+    kr_net_pace_sent(&p, 1);
+    CHECK(p.limit > third, "500");
+
+    p = kr_net_pace(SIZE_MAX, 60000);
+    first = p.limit;
+    kr_time_sleep_ms(2);
+    kr_net_pace_sent(&p, SIZE_MAX / 2);
+    CHECK(p.limit == first, "one limit for everything");
+    p = kr_net_pace(1, -1);
+    kr_net_pace_sent(&p, 5);
+    CHECK(p.limit == KR_TIME_NEVER, "no limit");
+}
+
+static int write_to(Taker* t, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
+    int a;
+    pthread_t thread;
+    if (t->room > 0) small_pair(&a, &t->fd, t->room);
+    else pair(&a, &t->fd);
+    CHECK(pthread_create(&thread, NULL, takes, t) == 0, "thread");
+    int64_t start = kr_time_timer_ns();
+    int err = kr_net_write_parts(a, first, rest, part, timeout_ms);
+    t->took_ms = ms_since(start);
+    kr_sys_close(&a);
+    pthread_join(thread, NULL);
+    kr_sys_close(&t->fd);
+    return err;
+}
+
+/* Somebody who reads slowly, but fast enough. A busy computer can stop one of the two threads for
+ * longer than the limit. So if it fails, it tries again with more time for each step. */
+static void slowly(KrStrView first, KrStrView rest, Taker how, size_t part, int64_t limit_ms) {
+    int err = ETIMEDOUT;
+    for (int times = 1; times <= 8 && err != 0; times++) {
+        Taker t = how;
+        t.pause_ms *= times;
+        int64_t timeout_ms = limit_ms * times;
+        err = write_to(&t, first, rest, part, timeout_ms);
+        CHECK(err == 0 || err == ETIMEDOUT, "write");
+        CHECK(t.took_ms >= timeout_ms, "longer than the limit");
+        CHECK(err != 0 || t.got.len == first.len + rest.len, "everything has arrived");
+        kr_str_drop(&t.got);
+    }
+    CHECK(err == 0, "slow, but fast enough");
+}
+
+static void parts_large(void) {
+    KrStr first = {NULL, 0, 0};
+    KrStr rest = {NULL, 0, 0};
+    static const size_t lens[][2] = {{200, 1000000}, {3000000, 3000000}, {1000000, 1}, {0, 3000000}, {3000000, 0}};
+    for (int i = 0; i < 5; i++) {
+        Taker t = {.step = SIZE_MAX};
+        fill(&first, lens[i][0], 0);
+        fill(&rest, lens[i][1], lens[i][0]);
+        CHECK(write_to(&t, view(&first), view(&rest), 65536, 60000) == 0, "a large text");
+        KrStr all = {NULL, 0, 0};
+        fill(&all, lens[i][0] + lens[i][1], 0);
+        CHECK(t.got.len == all.len && memcmp(t.got.ptr, all.ptr, all.len) == 0, "every byte in its place");
+        kr_str_drop(&all);
+        kr_str_drop(&t.got);
+    }
+
+    /* All of it needs longer than the limit, but each part arrives in time. With tiny steps, the
+     * system's own notes about each one fill its room, so that would say nothing. */
+    fill(&first, 100, 0);
+    fill(&rest, 3000000, 100);
+    if (KR_SYS_MOST > 65536) {
+        slowly(view(&first), view(&rest), (Taker){.step = 65536, .pause_ms = 25, .room = 32768}, 65536, 500);
+#if defined(__linux__)
+        /* Linux makes this room twice as large, and only reports it when a third is free. That takes
+         * longer than the limit. */
+        rest.len = 1500000;
+        slowly(view(&first), view(&rest), (Taker){.step = 16384, .pause_ms = 40, .room = 400000}, 16384, 250);
+#endif
+    }
+
+    /* Now it takes less than a part within the limit, but it never stops. */
+    fill(&rest, 30000000, 100);
+    Taker t = {.step = 1000, .pause_ms = 1, .room = 32768};
+    CHECK(write_to(&t, view(&first), view(&rest), 1000000, 200) == ETIMEDOUT, "too slow");
+    CHECK(t.took_ms >= 200 && t.got.len > 0 && t.got.len < 5000000, "after the limit");
+    kr_str_drop(&t.got);
+
+    /* The reader leaves in the middle. */
+    int a;
+    int b;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    pair(&a, &b);
+    CHECK(kr_net_write_parts(a, view(&first), view(&rest), rest.len, 50) == ETIMEDOUT, "nobody reads");
+    CHECK(kr_net_read(b, &got, 1000, 60000, &n) == 0 && n > 0, "read a little");
+    kr_sys_close(&b);
+    int err = kr_net_write_parts(a, view(&first), view(&rest), 65536, 60000);
+    CHECK(err == EPIPE || err == ECONNRESET, "nobody is there any more");
+    kr_sys_close(&a);
+    kr_str_drop(&got);
+    kr_str_drop(&first);
+    kr_str_drop(&rest);
+}
+
+/* After the end of a write, nobody has to hear that the other side goes on reading. */
+static void parts_reports(void* unused) {
+    (void)unused;
+    enum { ALL = 600000 };
+    int a;
+    pthread_t thread;
+    KrStr text = {NULL, 0, 0};
+    Taker t = {.step = 4096, .pause_ms = 1};
+    fill(&text, ALL, 0);
+    small_pair(&a, &t.fd, 200000);
+    CHECK(pthread_create(&thread, NULL, takes, &t) == 0, "thread");
+    CHECK(kr_net_write(a, view(&text), 60000) == 0, "write");
+    CHECK(atomic_load(&t.all) < ALL, "the reader still has something to do");
+    unsigned long long before = kr_poll_state(a) / KR_POLL_CHANGE;
+    CHECK(before > 0, "the write had to wait");
+    while (atomic_load(&t.all) < ALL) kr_task_sleep_ms(1);
+    kr_task_sleep_ms(20);
+    unsigned long long after = kr_poll_state(a) / KR_POLL_CHANGE;
+    CHECK(after - before <= 1, "no reports that nobody has asked for");
+    kr_net_close(&a);
+    pthread_join(thread, NULL);
+    kr_sys_close(&t.fd);
+    kr_str_drop(&t.got);
+    kr_str_drop(&text);
+}
+
+static void parts(void) {
+    parts_cut();
+    parts_pace();
+    parts_large();
+    if (kr_task_here() != NULL) parts_reports(NULL);
 }
 
 /* ---- closing ---- */
@@ -2700,6 +2961,7 @@ static bool run_mode(const char* mode) {
     if (strcmp(mode, "addresses") == 0) addresses();
     else if (strcmp(mode, "errors") == 0) errors();
     else if (strcmp(mode, "limits") == 0) limits();
+    else if (strcmp(mode, "parts") == 0) parts();
     else if (strcmp(mode, "closing") == 0) closing();
     else if (strcmp(mode, "stop") == 0) stop();
     else if (strcmp(mode, "echo") == 0) echo();
