@@ -407,35 +407,35 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     let config = &visitor.site.get().config
     let reader = RequestReader.new(config.limits.copy())
     let ends_at = now + config.read_timeout_ms * 1000000
-    go_on_with(stream, Half(visitor: visitor, reader: reader, ends_at: ends_at), is_busy)
+    go_on_with(stream, Half(visitor: visitor, reader: reader, ends_at: ends_at), true, is_busy)
 }
 
 /// Starts when the rest of a request arrives, or when it took too long.
 fn go_on_with_half[A](stream: net.TcpStream, half: Half[A], reason: WakeReason) {
     let mut half = half
-    // After only an empty line, the request itself starts now.
-    let has_started = half.reader.has_started()
+    let mut is_ready = false
     when reason {
-        Ready {
-            if !has_started {
-                let read_timeout_ms = half.visitor.site.get().config.read_timeout_ms
-                half.ends_at = clock.monotonic_ns() + read_timeout_ms * 1000000
-            }
-        }
+        Ready { is_ready = true }
         TimedOut {}
-        Stopped {
-            if !has_started { stream.wait(0) else _ { return } }
-        }
+        Stopped {}
         _ { return }
     }
-    go_on_with(stream, half, false)
+    if !half.reader.has_started() {
+        // There was only an empty line, so the request itself starts now, or never.
+        stream.wait(0) else _ { return }
+        is_ready = true
+        let read_timeout_ms = half.visitor.site.get().config.read_timeout_ms
+        half.ends_at = clock.monotonic_ns() + read_timeout_ms * 1000000
+    }
+    go_on_with(stream, half, is_ready, false)
 }
 
-/// Answers what is there, and then lets the connection wait without a task.
-fn go_on_with[A](stream: net.TcpStream, half: Half[A], is_busy: bool) {
+/// Answers what is there, and then lets the connection wait without a task. `is_ready` says if it is known that the
+/// connection has something to read.
+fn go_on_with[A](stream: net.TcpStream, half: Half[A], is_ready: bool, is_busy: bool) {
     let mut stream = stream
     let mut half = half
-    let next = answer_all(&mut stream, &mut half, is_busy)
+    let next = answer_all(&mut stream, &mut half, is_ready, is_busy)
     let now = clock.monotonic_ns()
     when next {
         Request(quiet_ms) {
@@ -490,12 +490,24 @@ fn ms_until(end: int, now: int) -> int { return end > now ? (end - now + 999999)
 
 /// Answers all requests that are there, and if the visitor is busy, also the ones that come soon. Returns what the
 /// connection waits for then.
-fn answer_all[A](stream: &mut net.TcpStream, half: &mut Half[A], is_busy: bool) -> Next {
+fn answer_all[A](
+    stream: &mut net.TcpStream,
+    half: &mut Half[A],
+    is_ready: bool,
+    is_busy: bool,
+) -> Next {
+    let mut is_ready = is_ready
     let site = half.visitor.site.get()
     let config = &site.config
     let mut date = Date(second: -1, text: str(""))
     while true {
-        let found = read_request(stream, &mut half.reader, &mut half.ends_at, config) else err {
+        let found = read_request(
+            stream,
+            &mut half.reader,
+            is_ready,
+            &mut half.ends_at,
+            config,
+        ) else err {
             let response = Response.error(err.status.copy())
             let start = response.start(false, date.text_for(&response, config))
             send(stream, start, &response, false, config.write_timeout_ms) else _ {
@@ -534,6 +546,7 @@ fn answer_all[A](stream: &mut net.TcpStream, half: &mut Half[A], is_busy: bool) 
             }
             if size == 0 { return Next.Nothing }
         }
+        is_ready = false
         half.ends_at = clock.monotonic_ns() + config.read_timeout_ms * 1000000
     }
 }
@@ -608,34 +621,36 @@ enum Found {
     Left
 }
 
-/// Returns the next request if it arrives soon. Something has to be there to read, from the connection or in the
-/// reader. The whole request has to arrive before `ends_at`.
+/// Returns the next request if all of it is there. It has to arrive before `ends_at`. `is_ready` says if it is known
+/// that the connection has something to read.
 fn read_request(
     stream: &mut net.TcpStream,
     reader: &mut RequestReader,
+    is_ready: bool,
     ends_at: &mut int,
     config: &ServerConfig,
 ) -> Found fails RequestError {
-    // Only the first time, it is known that the connection has something.
-    let mut is_ready = !reader.has_started()
+    let mut is_ready = is_ready
     while true {
         let next = try reader.read()
         if next.is_some() { return Found.Whole(next else { return Found.Left }) }
         let now = clock.monotonic_ns()
         // There was only an empty line, which some programs send before a request.
         if !is_ready && !reader.has_started() { *ends_at = now + config.read_timeout_ms * 1000000 }
-        is_ready = false
         let go_ahead = reader.go_ahead()
         if go_ahead.is_some() {
             stream.write_str(go_ahead else "", config.write_timeout_ms) else _ { return Found.Left }
         }
         let left_ms = ms_until(*ends_at, now)
-        // After this, the visitor waits without a task. That isn't possible any more when the server has to stop, and
-        // then it only waits for requests that have started.
-        let most_ms = !net.stopping() ? BUSY_MS : reader.has_started() ? left_ms : 0
+        // This never waits for the visitor. Many who send slowly could take all tasks, so they wait without one. Only
+        // when the server has to stop, that isn't possible any more.
+        let is_last = net.stopping() && reader.has_started()
+        let most_ms = is_ready ? BUSY_MS : is_last ? left_ms : 0
         let wait_ms = left_ms < most_ms ? left_ms : most_ms
+        is_ready = false
         let size = stream.read(&mut reader.input, 16384, wait_ms) else _ {
             let then = clock.monotonic_ns()
+            // The connection is broken. If it didn't wait, that shows the next time, because then something is there.
             if then - now < wait_ms * 1000000 { return Found.Left }
             if then < *ends_at { return Found.Part }
             if !reader.has_started() { return Found.Left }

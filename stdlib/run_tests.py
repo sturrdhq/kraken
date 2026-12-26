@@ -79,6 +79,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import tomllib
 import unicodedata
@@ -4773,6 +4774,32 @@ def stuck_visitors(program):
         if problem:
             server.process.kill()
             return problem
+    # Visitors who send one byte after the other must not keep a task either. If they did, a longer pause of this program
+    # would still free some tasks. So 50 others want an answer, which takes 3 seconds, and would take 35.
+    dripping, is_over = [server.connect() for _ in range(100)], threading.Event()
+    for visitor in dripping:
+        visitor.sendall(head + b"content-length: 1000000\r\n\r\n")
+
+    def drip():
+        end = time.monotonic() + 20
+        while not is_over.is_set() and time.monotonic() < end:
+            for visitor in dripping:
+                visitor.sendall(b"x")
+            time.sleep(0.0005)
+        is_over.set()
+
+    dripper = threading.Thread(target=drip)
+    dripper.start()
+    for _ in range(50):
+        time.sleep(0.05)
+        if not is_over.is_set():
+            server.ask(normal)
+    if is_over.is_set():
+        problem = "no answer while others send one byte after the other"
+    is_over.set()
+    dripper.join()
+    for visitor in dripping:
+        visitor.close()
     # The rest arrives in two pieces with a pause, so each of them has to wait twice.
     for _, rest, visitor in stuck:
         visitor.sendall(rest[:1])
