@@ -430,6 +430,15 @@ impl Expr {
         matches!(&self.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
     }
 
+    /// The block of `let x = value else { .. }`, if this is what comes after the `=`. New values made for `value` are
+    /// closed before it. With `else e { .. }`, `e` can point into them, so they stay until the block is done.
+    pub fn let_else_block(&self) -> Option<&Block> {
+        match &self.kind {
+            ExprKind::ElseBlock { binding: None, block, .. } => Some(block),
+            _ => None,
+        }
+    }
+
     /// The `x` of `&x`.
     pub fn behind_ref(&self) -> Option<&Expr> {
         match &self.kind {
