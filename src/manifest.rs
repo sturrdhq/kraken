@@ -214,7 +214,12 @@ impl<'a> Reader<'a> {
                 self.wrong("missing-key", format!("missing `{required}` in `[package]`"), package.key);
             }
         }
-        self.string(package, "version");
+        if let Some((version, span)) = self.string(package, "version")
+            && let Err((message, help)) = check_version(version)
+        {
+            let mistake = Diagnostic::error(message, span).with_code("invalid-version");
+            self.mistakes.push(mistake.with_some_help(help));
+        }
         if let Some((edition, span)) = self.string(package, "edition")
             && edition != "2026"
         {
@@ -312,6 +317,52 @@ impl<'a> Reader<'a> {
         let help = similar.map(|similar| format!("did you mean `{similar}`?"));
         self.mistakes.push(Diagnostic::error(what, span).with_code("unknown-key").with_some_help(help));
     }
+}
+
+/// Checks the rules of Semantic Versioning 2.0.0. Returns what is wrong, and what to write instead.
+fn check_version(version: &str) -> Result<(), (String, Option<String>)> {
+    let help = |text: &str| Some(text.to_string());
+    if version.is_empty() {
+        return Err(("package version cannot be empty".to_string(), help(VERSION_FORM)));
+    }
+    let wrong = |why: &str| format!("invalid package version `{}`: {why}", version.escape_debug());
+    if let Some(rest) = version.strip_prefix(['v', 'V']) {
+        let better = match check_version(rest) {
+            Ok(()) => Some(format!("write `\"{rest}\"`")),
+            Err(_) => help(VERSION_FORM),
+        };
+        return Err((wrong("do not start with `v`"), better));
+    }
+
+    let (rest, build) = split_at_first(version, '+');
+    let (numbers, pre_release) = split_at_first(rest, '-');
+    let numbers: Vec<&str> = numbers.split('.').collect();
+    let is_number = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if numbers.len() != 3 || !numbers.iter().all(is_number) {
+        let better = "use semantic versioning, such as `0.1.0` or `1.0.0-beta.1`";
+        return Err((wrong("expected `major.minor.patch`"), help(better)));
+    }
+    let has_zero = |part: &&str| part.len() > 1 && part.starts_with('0');
+    let zeroes = || (wrong("numeric parts cannot have leading zeroes"), None);
+    if numbers.iter().any(has_zero) {
+        return Err(zeroes());
+    }
+    let is_word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if ![pre_release, build].into_iter().flatten().all(|words| words.split('.').all(is_word)) {
+        let better = "pre-release and build parts use only ASCII letters, digits, `-`, and `.`";
+        return Err((wrong("invalid pre-release or build metadata"), help(better)));
+    }
+    // A build part such as `+001` is only a text, so it can start with a zero.
+    if pre_release.is_some_and(|words| words.split('.').any(|part| is_number(&part) && has_zero(&part))) {
+        return Err(zeroes());
+    }
+    Ok(())
+}
+
+const VERSION_FORM: &str = "use `major.minor.patch`, such as `0.1.0`";
+
+fn split_at_first(text: &str, mark: char) -> (&str, Option<&str>) {
+    text.split_once(mark).map_or((text, None), |(before, after)| (before, Some(after)))
 }
 
 // --- TOML ---
@@ -1079,16 +1130,16 @@ mod tests {
                 "`name` must be a string >1<\n`version` must be a string >2.0<",
             ),
             (
-                "[package]\nversion = \"\"\nname = \"\"\nedition = 2026",
+                "[package]\nversion = \"0.1.0\"\nname = \"\"\nedition = 2026",
                 "package name cannot be empty >\"\"<\n`edition` must be a string >2026<",
             ),
             (
-                "[package]\nversion = \"\"\nname = 'a/b'\nedition = '2027'",
+                "[package]\nversion = \"0.1.0\"\nname = 'a/b'\nedition = '2027'",
                 "invalid package name `a/b`: must be a single name, not a path >'a/b'<
 unsupported edition `2027` (expected `2026`) >'2027'<",
             ),
             (
-                "[package]\nversion = \"\"\nname = 'a b'",
+                "[package]\nversion = \"0.1.0\"\nname = 'a b'",
                 "invalid package name `a b`: use only ASCII letters, digits, `_`, and `-` >'a b'<",
             ),
             (
@@ -1124,6 +1175,82 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
         ] {
             assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
         }
+    }
+
+    #[test]
+    fn versions() {
+        for version in [
+            "0.0.0",
+            "0.1.0",
+            "1.2.3",
+            "10.20.30",
+            "99999999999999999999999.999999999999999999.99999999999999999",
+            "1.0.0-alpha",
+            "1.0.0-beta.1",
+            "1.0.0-0",
+            "1.0.0-0a.00b",
+            "1.0.0--",
+            "1.0.0-x-y-z.--",
+            "1.0.0+001",
+            "1.0.0+20130313144700",
+            "1.0.0-rc.1+build-7.01",
+            "1.0.0+a-b",
+        ] {
+            assert_eq!(check_version(version), Ok(()), "{version}");
+        }
+
+        let form = "(use `major.minor.patch`, such as `0.1.0`)";
+        let semantic = "(use semantic versioning, such as `0.1.0` or `1.0.0-beta.1`)";
+        let words = "(pre-release and build parts use only ASCII letters, digits, `-`, and `.`)";
+        let v = "do not start with `v`";
+        let parts = "expected `major.minor.patch`";
+        let zeroes = "numeric parts cannot have leading zeroes";
+        let extra = "invalid pre-release or build metadata";
+        for (version, why, help) in [
+            ("v0.1.0", v, "(write `\"0.1.0\"`)"),
+            ("V1.0.0-rc.1", v, "(write `\"1.0.0-rc.1\"`)"),
+            ("v1", v, form),
+            ("v01.0.0", v, form),
+            ("vv1.0.0", v, form),
+            ("v", v, form),
+            ("one", parts, semantic),
+            ("1", parts, semantic),
+            ("0.1", parts, semantic),
+            ("1.2.3.4", parts, semantic),
+            ("1.2.", parts, semantic),
+            ("1..2", parts, semantic),
+            ("01.0", parts, semantic),
+            ("1.2.x", parts, semantic),
+            ("1.2-rc.3", parts, semantic),
+            (" 1.2.3", parts, semantic),
+            ("1.2.3 ", parts, semantic),
+            ("-1.2.3", parts, semantic),
+            ("+1.2.3", parts, semantic),
+            ("1,2,3", parts, semantic),
+            ("\u{661}.0.0", parts, semantic),
+            ("01.0.0", zeroes, ""),
+            ("0.00.0", zeroes, ""),
+            ("1.0.010-a_b", zeroes, ""),
+            ("1.0.0-01", zeroes, ""),
+            ("1.0.0-rc.007", zeroes, ""),
+            ("1.0.0-", extra, words),
+            ("1.0.0+", extra, words),
+            ("1.0.0-a_b", extra, words),
+            ("1.0.0-a..b", extra, words),
+            ("1.0.0-a.", extra, words),
+            ("1.0.0-01.a_b", extra, words),
+            ("1.0.0+a+b", extra, words),
+            ("1.0.0-\u{e9}", extra, words),
+        ] {
+            let help = if help.is_empty() { String::new() } else { format!(" {help}") };
+            let expected = format!("invalid package version `{version}`: {why} >\"{version}\"<{help}");
+            assert_eq!(mistakes(&format!("[package]\nname = \"a\"\nversion = \"{version}\"")), expected);
+        }
+        let empty = format!("package version cannot be empty >\"\"< {form}");
+        assert_eq!(mistakes("[package]\nname = \"a\"\nversion = \"\""), empty);
+        // A line break would tear the message apart.
+        let (message, _) = check_version("1.0\n").expect_err("has a line break");
+        assert_eq!(message, format!("invalid package version `1.0\\n`: {parts}"));
     }
 
     #[test]
