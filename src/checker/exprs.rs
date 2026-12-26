@@ -1764,6 +1764,13 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        // `int.area`, from an `impl` for a built-in type
+        if let Some(owner) = self.built_in_named(object)
+            && let Some(function) = self.check_member_value(&owner, field, None, expected)
+        {
+            self.findings.names.insert(object.span, owner);
+            return function;
+        }
         // 1. Numeric type constants & unit enum variants
         let type_name = match (self.named_type(object), &object.kind) {
             (Some(Named::Type(name)), _) => Some(name),

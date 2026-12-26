@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::ast::{
-    Block, EnumDecl, Expr, ExprKind, FnDecl, ImportKind, Item, Literal, Program, Stmt, StmtKind,
+    Block, EnumDecl, Expr, ExprKind, FnDecl, ImplDecl, ImportKind, Item, Literal, Program, Stmt, StmtKind,
     StructDecl, TestDecl,
 };
 use crate::lexer;
@@ -668,7 +668,15 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     body: empty(t.body.span),
                     span: t.span,
                 }),
-                Item::Test(_) | Item::Const(_) | Item::Extern(_) => item.clone(),
+                Item::Impl(i) => Item::Impl(ImplDecl {
+                    of_trait: i.of_trait.clone(),
+                    ty: i.ty.clone(),
+                    type_params: i.type_params.clone(),
+                    functions: methods(),
+                    module: i.module.clone(),
+                    span: i.span,
+                }),
+                Item::Test(_) | Item::Const(_) | Item::Extern(_) | Item::Trait(_) => item.clone(),
             })
         };
         LoadedFile {
@@ -788,6 +796,7 @@ pub fn again[T](x: T) -> int { return x.more() }
             include_str!("../../tests/programs/modules_refused.txt"),
             include_str!("../../tests/programs/lengths_refused.txt"),
             include_str!("../../tests/programs/loops_modules_run.txt"),
+            include_str!("../../tests/programs/traits_modules_run.txt"),
             CALLS_BACK,
         ];
         let one = one.into_iter().flat_map(crate::checker::tests::programs);

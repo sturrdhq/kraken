@@ -4,8 +4,8 @@
 use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
-use crate::names::module_of;
-use crate::types::SigPlaces;
+use crate::names::{IN_MODULE, module_of};
+use crate::types::{SigPlaces, TraitDef};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -81,7 +81,7 @@ pub(super) fn takes_no_self(name: &str, owner: &str, span: Span) -> Diagnostic {
 }
 
 /// The names of the built-in methods of a type.
-fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> {
+pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> {
     let on: &[On] = match ty.behind_pointers() {
         Type::Str | Type::StrView => &[On::Text],
         Type::List(item) if item.is_text() => &[On::List, On::TextList],
@@ -169,7 +169,7 @@ impl<'a> FnChecker<'a> {
         let generic = self.templates.functions.iter().filter(|(_, t)| t.decl.has_self == on_value);
         let generic =
             generic.filter_map(|(key, t)| Some((key.strip_prefix(template)?.strip_prefix('.')?, t.decl.name.span)));
-        let can_use = |name: &str| !name.contains('[') && !self.registry.is_private(&self.fn_name, owner, name, true);
+        let can_use = |name: &str| !name.contains(['[', IN_MODULE]) && !self.registry.is_private(&self.fn_name, owner, name, true);
         ordinary.chain(generic).filter(|(name, _)| can_use(name)).collect()
     }
 
@@ -182,9 +182,25 @@ impl<'a> FnChecker<'a> {
         if owner.is_some_and(|owner| self.is_only_a_field(owner, name)) {
             return found.with_help(format!("`{name}` is a field; access it without `()`"));
         }
-        let own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
+        let mut own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
+        if let Some(owner) = TypeRegistry::owner_name(ty) {
+            own.extend(self.functions_by_traits(owner, true, method.span));
+        }
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
-        or_similar(found, name, built_in.chain(own), "defined here")
+        let found = or_similar(found, name, built_in.chain(own), "defined here");
+        self.with_trait_for(found, ty, method)
+    }
+
+    /// Adds which `impl` is missing, if a trait that can be used here has a function with this name.
+    fn with_trait_for(&self, found: Diagnostic, ty: &Type, method: &Ident) -> Diagnostic {
+        let Some(owner) = TypeRegistry::owner_name(ty).filter(|_| found.help.is_none()) else { return found };
+        let traits = self.registry.traits.iter().filter(|(_, t)| t.is_seen_at(method.span));
+        let has_it = |t: &TraitDef| t.functions.iter().any(|f| f.name.name == method.name && f.has_self);
+        let Some((name, def)) = traits.filter(|(_, t)| has_it(t)).min_by_key(|(name, _)| *name) else {
+            return found;
+        };
+        let help = format!("the trait `{name}` has it, but there is no `impl {} for {}`", short(name), short(owner));
+        found.with_label(def.span, "the trait is defined here").with_help(help)
     }
 
     /// The help for programs from before a channel had two ends, where `c.send(1)` was right.
@@ -214,7 +230,9 @@ impl<'a> FnChecker<'a> {
         let name = &member.name;
         let found =
             Diagnostic::error(format!("`{owner}` has no method `{name}`"), member.span).with_code("no-such-member");
-        or_similar(found, name, self.known_methods(owner, false), "defined here")
+        let mut known = self.known_methods(owner, false);
+        known.extend(self.functions_by_traits(owner, false, member.span));
+        or_similar(found, name, known, "defined here")
     }
 
     /// `value.field`, where the type of the value has no such field.
@@ -253,8 +271,17 @@ impl<'a> FnChecker<'a> {
         or_similar(found, name, variants, "defined here")
     }
 
+    fn trait_as_value(&self, name: &str, span: Span) -> Option<Diagnostic> {
+        let def = self.registry.traits.get(name)?;
+        let found = Diagnostic::error(format!("`{name}` is a trait, so there is no value of it"), span);
+        Some(found.with_code("trait-as-value").with_label(def.span, "defined here"))
+    }
+
     /// The error for a name that isn't there. If it `is_assigned`, a constant can't be meant.
     pub(super) fn unknown_variable(&self, name: &str, span: Span, is_assigned: bool) -> Diagnostic {
+        if let Some(found) = self.trait_as_value(name, span) {
+            return found;
+        }
         let found = Diagnostic::error(format!("cannot find variable `{name}`"), span).with_code("unknown-variable");
         let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
         let consts = self.registry.consts.iter().filter(|_| !is_assigned);
@@ -264,6 +291,9 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn unknown_function(&self, name: &str, span: Span) -> Diagnostic {
+        if let Some(found) = self.trait_as_value(name, span) {
+            return found;
+        }
         let found = Diagnostic::error(format!("cannot find function `{name}`"), span).with_code("unknown-function");
         let ordinary = self.registry.functions.iter().map(|(key, sig)| (key.as_str(), sig.places.name));
         let generic = self.templates.functions.iter().map(|(key, t)| (key.as_str(), t.decl.name.span));

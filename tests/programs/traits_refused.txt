@@ -1,0 +1,1319 @@
+// Programs with traits that must be refused, each with its errors after `//>`.
+
+=== twice
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:11:1 there are two `impl Shape for Circle`
+
+=== int_i64
+--- main.kr
+trait Size { fn size(&self) -> int }
+
+impl Size for int { fn size(&self) -> int { return 1 } }
+
+impl Size for i64 { fn size(&self) -> int { return 2 } }
+
+fn main() { print(5.size()) }
+//> main.kr:5:1 there are two `impl Size for i64`
+
+=== float_f64
+--- main.kr
+trait Size { fn size(&self) -> int }
+
+impl Size for float { fn size(&self) -> int { return 1 } }
+
+impl Size for f64 { fn size(&self) -> int { return 2 } }
+
+fn main() { print(5.0.size()) }
+//> main.kr:5:1 there are two `impl Size for f64`
+
+=== own_and_impl
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle {
+    r: float
+
+    fn area(&self) -> float { return 0.0 }
+}
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:12:8 `Circle` already has a function `area` that fits the trait `Shape`
+
+=== no_trait
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shapes for Circle {
+    fn area(&self) -> float { return self.r }
+}
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:6 cannot find trait `Shapes`
+
+=== no_type
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circl {
+    fn area(&self) -> float { return 1.0 }
+}
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:16 cannot find type `Circl`
+
+=== trait_is_struct
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Circle for Circle {
+    fn area(&self) -> float { return 1.0 }
+}
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:6 `Circle` is a type, not a trait
+
+=== type_is_trait
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Shape {
+    fn area(&self) -> float { return 1.0 }
+}
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:16 `Shape` is a trait, not a type
+
+=== for_list
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for [int] {
+    fn area(&self) -> float { return 1.0 }
+}
+
+fn main() { print([1].area()) }
+//> main.kr:7:16 an `impl` can't be for `[i64]`
+
+=== for_ref
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for &Circle {
+    fn area(&self) -> float { return 1.0 }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:16 an `impl` can't be for `&Circle`
+
+=== for_opt
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle? {
+    fn area(&self) -> float { return 1.0 }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:16 an `impl` can't be for `Circle?`
+
+=== for_one_version
+--- main.kr
+trait Size { fn size(&self) -> int }
+
+struct Pair[T] { a: T }
+
+impl Size for Pair[int] { fn size(&self) -> int { return 1 } }
+
+fn main() { print(Pair(a: 1).size()) }
+//> main.kr:5:15 an `impl` can't be for `Pair[int]` alone
+
+=== for_every_t
+--- main.kr
+trait Size { fn size(&self) -> int }
+
+impl Size for T { fn size(&self) -> int { return 1 } }
+
+fn main() { print(1.size()) }
+//> main.kr:3:15 cannot find type `T`
+
+=== trait_as_type
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn show(s: &Shape) { print(s.area()) }
+
+fn main() { show(&Circle(r: 1.0)) }
+//> main.kr:11:13 `Shape` is a trait, not a type
+
+=== trait_as_value
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let s = Shape
+    print(s)
+}
+//> main.kr:12:13 `Shape` is a trait, so there is no value of it
+
+=== trait_called
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() { print(Shape(r: 1.0)) }
+//> main.kr:11:19 `Shape` is a trait, so there is no value of it
+
+=== trait_twice
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+trait Shape {
+    fn area(&self) -> float
+}
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:7 duplicate type `Shape`
+
+=== trait_like_struct
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+trait Circle { fn a(&self) }
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:7:7 duplicate type `Circle`
+
+=== two_same_name
+--- main.kr
+trait Make {
+    fn make(&self) -> int
+    fn make(&self) -> int
+}
+
+fn main() {}
+//> main.kr:3:8 `make` is twice in this trait
+
+=== copy
+--- main.kr
+trait Dup { fn copy(&self) -> int }
+
+struct A { x: int }
+
+impl Dup for A { fn copy(&self) -> int { return 1 } }
+
+fn main() { print(A(x: 1).copy()) }
+//> main.kr:1:16 a trait can't have a function named `copy`
+
+=== self_type
+--- main.kr
+trait Make {
+    fn make() -> Self
+}
+
+fn main() {}
+//> main.kr:2:18 `Self` can't be used as a type yet
+
+=== body
+--- main.kr
+trait Make {
+    fn make(&self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:2:27 a function in a trait can't have a body yet
+
+=== type_params_fn
+--- main.kr
+trait Map1 { fn map1[T](&self, x: T) -> T }
+
+struct A { x: int }
+
+impl Map1 for A { fn map1[X](&self, x: X) -> X { return x } }
+
+fn main() { print(A(x: 1).map1(5), A(x: 1).map1("t")) }
+//> main.kr:1:22 a function in a trait can't have type parameters yet
+//> main.kr:5:57 `map1` can return a borrow from `x`
+
+=== pub_in_impl
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    pub fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:8:5 a function in an `impl` can't be `pub`
+
+=== auto_in_impl
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    auto fn close(self) {}
+
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:8:5 only a struct can have an `auto fn close(self)`
+
+=== field_in_impl
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    r: float
+
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() {
+    let c = Circle(r: 1.0)
+    print(c.area())
+}
+//> main.kr:8:5 an `impl` only holds functions, found `r`
+
+=== inside_struct
+--- main.kr
+trait Shape { fn area(&self) -> float }
+
+struct Circle {
+    r: float
+
+    impl Shape {
+        fn area(&self) -> float { return self.r }
+    }
+}
+
+fn main() {}
+//> main.kr:6:5 an `impl` goes outside of the struct
+
+=== closes_then_uses
+--- main.kr
+trait Close { fn stop(self) }
+
+struct F {
+    id: int
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+impl Close for F { fn stop(self) { print("stop", self.id) } }
+
+fn main() {
+    let f = F(id: 1)
+    f.stop()
+    print(f.id)
+}
+//> main.kr:14:11 `f` was already moved
+
+=== borrow_out
+--- main.kr
+trait Named { fn name(&self) -> &str }
+
+struct User { name: str }
+
+impl Named for User { fn name(&self) -> &str { return &self.name } }
+
+fn main() {
+    let mut n = ""
+    if true {
+        let u = User(name: str("a long name on the heap"))
+        n = u.name()
+    }
+    print(n)
+}
+//> main.kr:11:13 cannot assign a shorter-lived borrow into `n`
+
+=== borrow_changed
+--- main.kr
+trait Named { fn name(&self) -> &str }
+
+struct User { name: str }
+
+impl Named for User { fn name(&self) -> &str { return &self.name } }
+
+fn main() {
+    let mut u = User(name: str("a long name on the heap"))
+    let n = u.name()
+    u.name = str("other")
+    print(n)
+}
+//> main.kr:10:5 cannot mutate `u.name` while it is borrowed
+
+=== trait_call_borrow
+--- main.kr
+trait Named { fn name(&self) -> &str }
+
+struct User { name: str }
+
+impl Named for User { fn name(&self) -> &str { return &self.name } }
+
+fn main() {
+    let mut u = User(name: str("a long name on the heap"))
+    let n = Named.name(&u)
+    u.name = str("other")
+    print(n)
+}
+//> main.kr:10:5 cannot mutate `u.name` while it is borrowed
+
+=== loses_self
+--- main.kr
+trait End { fn end(&self) -> str }
+
+struct User { name: str }
+
+impl End for User { fn end(&self) -> str { return self.name } }
+
+fn main() { print(User(name: str("a")).end()) }
+//> main.kr:5:51 cannot move `str` through a pointer
+
+=== shape_int
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() { print(Shape.area(&5)) }
+//> main.kr:11:30 `i64` doesn't have the trait `Shape`
+
+=== shape_none
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() { print(Shape.radius(&Circle(r: 1.0)), Shape.area()) }
+//> main.kr:11:25 the trait `Shape` has no function `radius`
+//> main.kr:11:50 `Shape.area` needs a value
+
+=== shape_value
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() { print(Shape.area(Circle(r: 1.0))) }
+//> main.kr:11:30 type mismatch: expected `&Circle`, found `Circle`
+
+=== wrong_args
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() { print(Circle(r: 1.0).area(2)) }
+//> main.kr:11:19 `Circle.area` takes 0 arguments, found 1
+
+=== next
+--- main.kr
+trait Step { fn next(&mut self) -> int? }
+
+struct Count { n: int }
+
+impl Step for Count {
+    fn next(&mut self) -> int? {
+        self.n += 1
+        return self.n < 4 ? self.n : none
+    }
+}
+
+fn main() {
+    for x in Count(n: 0) { print(x) }
+}
+//> main.kr:13:14 cannot iterate over `Count`
+
+=== unknown_method
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return self.r }
+}
+
+fn main() { print(Circle(r: 1.0).aera()) }
+//> main.kr:11:34 `Circle` has no method `aera`
+
+=== no_impl
+--- main.kr
+trait Shape {
+    fn area(&self) -> float
+}
+
+struct Circle { r: float }
+
+
+fn main() { print(Circle(r: 1.0).area()) }
+//> main.kr:8:34 `Circle` has no method `area`
+
+=== hidden_t
+--- main.kr
+trait Get {
+    fn get(&self) -> &str
+}
+
+struct Box1[T] { x: T }
+
+impl Get for Box1[T] {
+    fn get(&self) -> T { return self.x }
+}
+
+fn main() { print(Box1(x: "a").get()) }
+//> main.kr:8:22 `get` doesn't fit the trait `Get`: it gives `T`, but the trait says `&str`
+
+=== store
+--- main.kr
+trait Keep {
+    fn keep(&mut self, x: &str)
+}
+
+struct Names { all: [&str] }
+
+impl Keep for Names {
+    fn keep(&mut self from x, x: &str) { self.all.push(x) }
+}
+
+fn main() {
+    let mut n = Names(all: [])
+    if true {
+        let t = str("a long text on the heap")
+        n.keep(&t)
+    }
+    print(n.all)
+}
+//> main.kr:8:13 `keep` doesn't fit the trait `Keep`: it can store `x` in `self`, but the trait doesn't say that
+//> main.kr:15:16 `Names.keep` may store a shorter-lived borrow into `n`
+
+=== store_bad
+--- main.kr
+trait Keep {
+    fn keep(&mut self from x, x: &str)
+}
+
+struct Names { all: [&str] }
+
+impl Keep for Names {
+    fn keep(&mut self from x, x: &str) { self.all.push(x) }
+}
+
+struct Count { n: int }
+
+impl Keep for Count {
+    fn keep(&mut self, x: &str) { self.n += x.len() as int }
+}
+
+fn main() {
+    let mut n = Names(all: [])
+    if true {
+        let t = str("a long text on the heap")
+        n.keep(&t)
+    }
+    Keep.keep(&mut n, "b")
+    print(n.all)
+    let mut c = Count(n: 0)
+    if true {
+        let gone = str("gone")
+        c.keep(&gone)
+    }
+    print(c.n)
+}
+//> main.kr:21:16 `Names.keep` may store a shorter-lived borrow into `n`
+
+=== store_bad_trait
+--- main.kr
+trait Keep {
+    fn keep(&mut self from x, x: &str)
+}
+
+struct Names { all: [&str] }
+
+impl Keep for Names {
+    fn keep(&mut self from x, x: &str) { self.all.push(x) }
+}
+
+struct Count { n: int }
+
+impl Keep for Count {
+    fn keep(&mut self, x: &str) { self.n += x.len() as int }
+}
+
+fn main() {
+    let mut n = Names(all: [])
+    if true {
+        let t = str("a long text on the heap")
+        Keep.keep(&mut n, &t)
+    }
+    Keep.keep(&mut n, "b")
+    print(n.all)
+    let mut c = Count(n: 0)
+    if true {
+        let gone = str("gone")
+        c.keep(&gone)
+    }
+    print(c.n)
+}
+//> main.kr:21:27 `Names.keep` may store a shorter-lived borrow into `n`
+
+=== two_mut
+--- main.kr
+trait Mix {
+    fn mix(&mut self, other: &mut Num)
+}
+
+struct Num { n: int }
+
+impl Mix for Num {
+    fn mix(&mut self, other: &mut Num) { self.n += other.n }
+}
+
+fn main() {
+    let mut a = Num(n: 1)
+    a.mix(&mut a)
+    print(a.n)
+}
+//> main.kr:13:11 cannot mutably borrow `a` while it is borrowed
+//> main.kr:13:11 cannot borrow `a` while `.mix()` mutably borrows it
+
+=== two_mut_trait
+--- main.kr
+trait Mix {
+    fn mix(&mut self, other: &mut Num)
+}
+
+struct Num { n: int }
+
+impl Mix for Num {
+    fn mix(&mut self, other: &mut Num) { self.n += other.n }
+}
+
+fn main() {
+    let mut a = Num(n: 1)
+    Mix.mix(&mut a, &mut a)
+    print(a.n)
+}
+//> main.kr:13:21 cannot borrow `a` more than once in the same call when one borrow is `&mut`
+
+=== change_const
+--- main.kr
+trait Up {
+    fn up(&mut self)
+}
+
+impl Up for int {
+    fn up(&mut self) { *self += 1 }
+}
+
+fn main() {
+    let a = 1
+    a.up()
+    print(a)
+}
+//> main.kr:11:5 cannot call `.up()` on `a` because it is not mutable
+
+=== change_shared
+--- main.kr
+trait Up {
+    fn up(&mut self)
+}
+
+struct N { n: int }
+
+impl Up for N {
+    fn up(&mut self) { self.n += 1 }
+}
+
+fn go(n: &N) { n.up() }
+
+fn main() { go(&N(n: 1)) }
+//> main.kr:11:16 cannot call `.up()` through a read-only `&` borrow
+
+=== private_field
+--- main.kr
+import { Rect, rect } from "geo"
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.w * self.h }
+}
+
+fn main() { print(rect(2, 3).area()) }
+--- geo.kr
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> main.kr:5:50 field `h` of `geo.Rect` is private
+
+=== private_method
+--- main.kr
+import { Rect, rect } from "geo"
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.secret() }
+}
+
+fn main() { print(rect(2, 3).area()) }
+--- geo.kr
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> main.kr:5:41 method `secret` of `geo.Rect` is private
+
+=== private_counts
+--- main.kr
+import { Rect, rect } from "geo"
+
+trait Hidden { fn hidden(&self) -> int }
+
+impl Hidden for Rect {}
+
+fn main() { print(rect(2, 3).hidden()) }
+--- geo.kr
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> main.kr:5:1 `hidden` of the trait `Hidden` is missing in this `impl`
+//> main.kr:7:30 method `hidden` of `geo.Rect` is private
+
+=== private_trait
+--- main.kr
+import { Rect, rect } from "geo"
+import Hidden from "shapes"
+
+impl Hidden for Rect {
+    fn hidden(&self) -> int { return 1 }
+}
+
+fn main() { print(rect(2, 3).hidden()) }
+--- geo.kr
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> main.kr:2:8 trait `Hidden` is private to "shapes"
+//> main.kr:8:30 method `hidden` of `geo.Rect` is private
+
+=== private_in_public
+--- main.kr
+struct Own { x: int }
+
+pub trait Size { fn size(&self, o: &Own) -> int }
+
+fn main() {}
+//> main.kr:3:37 `Size.size` is `pub`, but the struct `Own` in it is private
+
+=== not_imported
+--- main.kr
+import rect from "geo"
+
+fn main() { print(rect(2, 3).area()) }
+--- geo.kr
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> main.kr:3:30 `area` is a function of the trait `Shape`, which isn't imported in this file
+
+=== two_modules
+--- main.kr
+import { Rect, rect } from "geo"
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return 7 }
+}
+
+fn main() { print(rect(2, 3).area()) }
+--- geo.kr
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> geo.kr:3:1 there are two `impl shapes.Shape for Rect`
+
+=== one_module_twice
+--- main.kr
+import "one"
+import "two"
+
+fn main() { print(one.one(), two.two()) }
+--- geo.kr
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- one.kr
+import { Rect, rect } from "geo"
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+pub fn one() -> int { return rect(1, 2).area() }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+--- two.kr
+import { Rect, rect } from "geo"
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+pub fn two() -> int { return rect(1, 2).area() }
+//> two.kr:4:1 there are two `impl shapes.Shape for geo.Rect`
+
+=== spawn
+--- main.kr
+import "std/sync"
+
+trait Work { fn work(self) }
+
+struct Job { text: &str }
+
+impl Work for Job { fn work(self) { print(self.text) } }
+
+fn main() {
+    let t = str("a long text on the heap")
+    sync.spawn1(Job.work, Job(text: &t))
+    let _ = sync.wait_all(1000)
+}
+//> main.kr:11:5 cannot send `Job` across tasks
+
+=== two_traits_same_function
+--- main.kr
+trait A { fn text(&self) -> int }
+
+trait B { fn text(&self) -> int }
+
+struct Circle { r: int }
+
+impl A for Circle { fn text(&self) -> int { return 1 } }
+
+impl B for Circle { fn text(&self) -> int { return 2 } }
+
+fn main() { print(Circle(r: 1).text()) }
+//> main.kr:11:32 two traits give `Circle` a function `text`
+
+=== signature_from
+--- main.kr
+trait Act { fn pick(&self, other: &str) -> &str from self }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn pick(&self, other: &str) -> &str from other { return other }
+}
+
+fn main() {}
+//> main.kr:6:36 `pick` doesn't fit the trait `Act`: its result can point into `other`, but the trait doesn't say that
+
+=== signature_changes
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&mut self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:12 `act` doesn't fit the trait `Act`: it takes `&mut self`, but the trait says `&self`
+
+=== signature_takes
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:12 `act` doesn't fit the trait `Act`: it takes `self`, but the trait says `&self`
+
+=== signature_fails
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) -> int fails str { fail str("no") }
+}
+
+fn main() {}
+//> main.kr:6:32 `act` doesn't fit the trait `Act`: it can fail, but the trait doesn't say that
+
+=== signature_from_own
+--- main.kr
+trait Act { fn pick(&self, other: &str) -> &str from self }
+
+struct Log {
+    text: str
+
+    fn pick(&self, other: &str) -> &str from other { return other }
+}
+
+impl Act for Log {}
+
+fn main() {}
+//> main.kr:9:1 `Log` has a function `pick`, but it doesn't fit the trait `Act`
+
+=== signature_changes_own
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log {
+    text: str
+
+    fn act(&mut self) -> int { return 1 }
+}
+
+impl Act for Log {}
+
+fn main() {}
+//> main.kr:9:1 `Log` has a function `act`, but it doesn't fit the trait `Act`
+
+=== signature_takes_own
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log {
+    text: str
+
+    fn act(self) -> int { return 1 }
+}
+
+impl Act for Log {}
+
+fn main() {}
+//> main.kr:9:1 `Log` has a function `act`, but it doesn't fit the trait `Act`
+
+=== signature_fails_own
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log {
+    text: str
+
+    fn act(&self) -> int fails str { fail str("no") }
+}
+
+impl Act for Log {}
+
+fn main() {}
+//> main.kr:9:1 `Log` has a function `act`, but it doesn't fit the trait `Act`
+
+=== signature_cannot_fail
+--- main.kr
+trait Act { fn act(&self) -> int fails str }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:8 `act` doesn't fit the trait `Act`: it can't fail, but the trait says `fails str`
+
+=== signature_error
+--- main.kr
+trait Act { fn act(&self) -> int fails str }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) -> int fails int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:32 `act` doesn't fit the trait `Act`: it fails with `i64`, but the trait says `str`
+
+=== signature_error_from
+--- main.kr
+trait Act { fn act(&self, x: &str) fails &str from self }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self, x: &str) fails &str from x { fail x }
+}
+
+fn main() {}
+//> main.kr:6:34 `act` doesn't fit the trait `Act`: its error can point into `x`, but the trait doesn't say that
+
+=== signature_argument
+--- main.kr
+trait Act { fn act(&self, x: &str) }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self, x: str) {}
+}
+
+fn main() {}
+//> main.kr:6:19 `act` doesn't fit the trait `Act`: `x` is `str`, but the trait says `&str`
+
+=== signature_count
+--- main.kr
+trait Act { fn act(&self, x: &str) }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) {}
+}
+
+fn main() {}
+//> main.kr:6:8 `act` doesn't fit the trait `Act`: it takes 0 arguments, but the trait says 1
+
+=== signature_result
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) {}
+}
+
+fn main() {}
+//> main.kr:6:8 `act` doesn't fit the trait `Act`: it gives nothing, but the trait says `i64`
+
+=== signature_no_self
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act() -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:8 `act` doesn't fit the trait `Act`: it has no `self`, but the trait says `&self`
+
+=== signature_has_self
+--- main.kr
+trait Act { fn act() -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:12 `act` doesn't fit the trait `Act`: it takes `&self`, but the trait has no `self` there
+
+=== signature_missing
+--- main.kr
+trait Act { fn act(&self) -> int
+    fn two(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:6:1 `two` of the trait `Act` is missing in this `impl`
+
+=== signature_extra
+--- main.kr
+trait Act { fn act(&self) -> int }
+
+struct Log { text: str }
+
+impl Act for Log {
+    fn act(&self) -> int { return 1 }
+
+    fn atc(&self) -> int { return 1 }
+}
+
+fn main() {}
+//> main.kr:8:8 the trait `Act` has no function `atc`

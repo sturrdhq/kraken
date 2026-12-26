@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
-use crate::names::without_modules;
+use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
@@ -826,7 +826,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             Item::Fn(f) if f.is_c => continue,
             Item::Fn(_) => {}
             // The checker gets the functions and structs in it one by one.
-            Item::Extern(_) => {}
+            Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
             Item::Test(t) => {
                 let idx = test_idx;
                 test_idx += 1;
@@ -5730,16 +5730,16 @@ impl<'a> FnLowerer<'a> {
             && self.place_type(object).is_some_and(|ty| ty.behind_pointers().is_text())
         {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
-            let text = self.lower_text(op, place, ty);
+            let text = self.lower_text(op.changes(), place, ty);
             return self.lower_text_op(op, Some(text), args);
         }
-        if !is_place_expr(object) && self.may_be_a_call(&method.name) {
+        if (!is_place_expr(object) || self.is_variant(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
             if let Some(op) = TextOp::method(&method.name)
                 && ty.behind_pointers().is_text()
             {
-                let text = self.lower_text(op, IrPlace::Local(value), ty);
+                let text = self.lower_text(op.changes(), IrPlace::Local(value), ty);
                 return self.lower_text_op(op, Some(text), args);
             }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
@@ -5751,6 +5751,14 @@ impl<'a> FnLowerer<'a> {
         self.lower_builtin_method(object, None, method, args)
     }
 
+    /// True for `Light.Red`, which is a new value and not a field.
+    fn is_variant(&self, expr: &Expr) -> bool {
+        let ExprKind::Field { object, field } = &expr.kind else { return false };
+        let ExprKind::Ident(name) = &object.kind else { return false };
+        let def = self.registry.enums.get(name).filter(|_| self.lookup_var(name).is_none());
+        def.is_some_and(|def| def.variants.iter().any(|variant| variant.name == field.name))
+    }
+
     /// True if a method with this name can be a call of a function, declared or for text.
     fn may_be_a_call(&self, name: &str) -> bool {
         TextOp::method(name).is_some() || self.registry.has_method_named(name)
@@ -5760,8 +5768,8 @@ impl<'a> FnLowerer<'a> {
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
     }
 
-    /// The text at `place` or behind its pointers, as the `&str` or `&mut str` that `op` takes.
-    fn lower_text(&mut self, op: TextOp, place: IrPlace, ty: Type) -> LocalId {
+    /// The text at `place` or behind its pointers, as a `&str`, or as a `&mut str` for something that `changes` it.
+    fn lower_text(&mut self, changes: bool, place: IrPlace, ty: Type) -> LocalId {
         let (place, ty) = self.place_behind_pointers(place, ty);
         let pointer = match &ty {
             Type::StrView => {
@@ -5775,14 +5783,13 @@ impl<'a> FnLowerer<'a> {
                 pointer
             }
             _ => {
-                let mutable = op.changes();
                 let inner = Box::new(ty);
-                let pointer = self.new_local("_self", Type::Ref { mutable, inner });
-                self.emit(IrInst::AddrOf { dst: pointer, place, mutable });
+                let pointer = self.new_local("_self", Type::Ref { mutable: changes, inner });
+                self.emit(IrInst::AddrOf { dst: pointer, place, mutable: changes });
                 pointer
             }
         };
-        if op.changes() {
+        if changes {
             return pointer;
         }
         let view = self.new_local("_self", Type::StrView);
@@ -5859,9 +5866,13 @@ impl<'a> FnLowerer<'a> {
         ty: Type,
     ) -> Option<LocalId> {
         let self_ty = sig.params[0].1.clone();
+        // `&self` in an `impl` for `str`
+        if self_ty == Type::StrView {
+            return Some(self.lower_text(false, place, ty));
+        }
         let Type::Ref { mutable, .. } = self_ty else {
             return match place {
-                IrPlace::Local(id) if !is_place_expr(object) => Some(id),
+                IrPlace::Local(id) if !is_place_expr(object) || self.is_variant(object) => Some(id),
                 _ => self.lower_expr_move(object, Some(&self_ty)),
             };
         };
@@ -6911,6 +6922,10 @@ impl<'a> FnLowerer<'a> {
         if let ExprKind::Ident(tname) = &object.kind
             && self.lookup_var(tname).is_none()
         {
+            // `int.area`, from an `impl`
+            if field.name.contains(IN_MODULE) {
+                return self.lower_function(&format!("{tname}.{}", field.name));
+            }
             if let Some(it) = IntType::from_name(tname) {
                 let ty = Type::Int(it);
                 let dst = self.new_local("_c", ty.clone());

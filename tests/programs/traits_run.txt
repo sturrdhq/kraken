@@ -1,0 +1,447 @@
+// Programs with traits, each with what it prints after `//>`.
+
+=== all_kinds_of_types
+trait Shape {
+    fn area(&self) -> float
+    fn grow(&mut self, by: float)
+}
+
+trait Named {
+    fn name(&self) -> &str
+}
+
+struct Circle {
+    r: float
+    label: str
+}
+
+impl Shape for Circle {
+    fn area(&self) -> float { return 3.0 * self.r * self.r }
+
+    fn grow(&mut self, by: float) { self.r *= by }
+}
+
+impl Named for Circle {
+    fn name(&self) -> &str { return &self.label }
+}
+
+struct Square {
+    side: float
+
+    fn area(&self) -> float { return self.side * self.side }
+}
+
+impl Shape for Square {
+    fn grow(&mut self, by: float) { self.side *= by }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+trait Size {
+    fn size(&self) -> int
+
+    fn swap(&mut self)
+}
+
+impl Size for Pair[X] {
+    fn size(&self) -> int { return 2 }
+
+    fn swap(&mut self) {
+        let old = replace(&mut self.a, self.b.copy())
+        self.b = old
+    }
+}
+
+impl Named for int {
+    fn name(&self) -> &str { return *self > 5 ? "large" : "small" }
+}
+
+impl Named for str {
+    fn name(&self) -> &str { return self }
+}
+
+enum Light {
+    Red
+    Green
+}
+
+trait Next {
+    fn after(self) -> Light
+
+    fn first() -> Light
+}
+
+impl Next for Light {
+    fn after(self) -> Light {
+        return when self {
+            Red { Light.Green }
+            Green { Light.Red }
+        }
+    }
+
+    fn first() -> Light { return Light.Red }
+}
+
+impl Next for bool {
+    fn after(self) -> Light { return self ? Light.Red : Light.Green }
+
+    fn first() -> Light { return Light.Green }
+}
+
+fn main() {
+    let mut c = Circle(r: 2.0, label: str("round"))
+    c.grow(2.0)
+    print(c.area(), c.name())
+    let mut s = Square(side: 3.0)
+    s.grow(2.0)
+    print(s.area(), Shape.area(&s), Shape.area(&c))
+    let mut p = Pair(a: str("x"), b: str("y"))
+    p.swap()
+    print(p.a, p.b, p.size(), Size.size(&p))
+    let mut q = Pair[int](a: 1, b: 2)
+    q.swap()
+    print(q.a, q.b)
+    let n = 7
+    print(n.name(), Named.name(&3), "text".name(), str("owned").name())
+    print(Light.Red.after(), Light.first(), bool.first(), true.after())
+    let f = Circle.area
+    print(f(&c))
+    let names = [str("a"), str("bb")]
+    for x in &names { print(x.name()) }
+}
+//> 48 round
+//> 36 36 48
+//> y x 2 2
+//> 2 1
+//> large small text owned
+//> Green Red Green Red
+//> 48
+//> a
+//> bb
+
+=== generic_types_closing_and_moving
+trait Size {
+    fn size(&self) -> int
+
+    fn biggest(&self) -> &str
+}
+
+trait Close1 {
+    fn finish(self) -> int
+}
+
+struct File {
+    id: int
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+
+    fn first(&self) -> &T { return &self.a }
+}
+
+enum Tree[K, V] {
+    Leaf
+    Node(key: K, value: V)
+}
+
+impl Size for Pair[X] {
+    fn size(&self) -> int { return 2 }
+
+    fn biggest(&self) -> &str {
+        let _ = self.first()
+        return "a or b"
+    }
+}
+
+impl Size for Tree[V, K] {
+    fn size(&self) -> int {
+        return when self {
+            Leaf { 0 }
+            Node(_, _) { 1 }
+        }
+    }
+
+    fn biggest(&self) -> &str { return "tree" }
+}
+
+impl Size for str {
+    fn size(&self) -> int { return self.len() as int }
+
+    fn biggest(&self) -> &str { return self }
+}
+
+impl Close1 for File {
+    fn finish(self) -> int { return self.id * 10 }
+}
+
+fn total[T](xs: &[T]) -> int {
+    let mut sum = 0
+    for x in xs { sum += x.size() }
+    return sum
+}
+
+fn main() {
+    let p = Pair(a: str("x"), b: str("y"))
+    print(p.size(), p.biggest())
+    let t = Tree[int, str].Node(1, str("one"))
+    print(t.size(), t.biggest(), Tree[int, int].Leaf.size())
+    print(total(&["ab", "c"]), total(&[str("abc")]), total(&[Pair(a: 1, b: 2)]))
+    let f = File(id: 1)
+    print(f.finish())
+    let mut fs = [File(id: 2), File(id: 3)]
+    for f in &fs { print(f.id) }
+    while true {
+        let f = fs.pop() else { break }
+        print(f.finish())
+    }
+    let o: File? = File(id: 4)
+    if let f = o { print(f.finish()) }
+}
+//> 2 a or b
+//> 1 tree 0
+//> 3 3 2
+//> closed 1
+//> 10
+//> 2
+//> 3
+//> closed 3
+//> 30
+//> closed 2
+//> 20
+//> closed 4
+//> 40
+
+=== storing
+trait Keep {
+    fn keep(&mut self from x, x: &str)
+}
+
+struct Names { all: [&str] }
+
+impl Keep for Names {
+    fn keep(&mut self from x, x: &str) { self.all.push(x) }
+}
+
+struct Count { n: int }
+
+impl Keep for Count {
+    fn keep(&mut self, x: &str) { self.n += x.len() as int }
+}
+
+fn main() {
+    let t = str("a long text on the heap")
+    let mut n = Names(all: [])
+    n.keep(&t)
+    Keep.keep(&mut n, "b")
+    print(n.all)
+    let mut c = Count(n: 0)
+    if true {
+        let gone = str("gone")
+        c.keep(&gone)
+    }
+    print(c.n)
+}
+//> ["a long text on the heap", "b"]
+//> 4
+
+=== changing
+trait Up {
+    fn up(&mut self)
+}
+
+impl Up for int {
+    fn up(&mut self) { *self += 1 }
+}
+
+fn main() {
+    let mut a = 1
+    a.up()
+    Up.up(&mut a)
+    let mut xs = [1, 2]
+    xs[1].up()
+    for x in &mut xs { x.up() }
+    print(a, xs)
+}
+//> 3 [2, 4]
+
+=== failing
+trait Parse1 {
+    fn parse1(&self, by: int) -> int fails str
+}
+
+impl Parse1 for str {
+    fn parse1(&self, by: int) -> int fails str {
+        let n = self.parse_int() else { fail f"no number: {self}" }
+        return n * by
+    }
+}
+
+fn go(t: &str) -> int fails str { return t.parse1(2) else e { fail e } }
+
+fn show(t: &str) {
+    let n = go(t) else e {
+        print(e)
+        return
+    }
+    print(n)
+}
+
+fn main() {
+    show("21")
+    show("x")
+    let _ = "y".parse1(by: 3) else e {
+        print(e)
+        return
+    }
+}
+//> 42
+//> no number: x
+//> no number: y
+
+=== calls_itself
+trait Depth {
+    fn depth(&self) -> int
+}
+
+struct Node { kids: [Node] }
+
+impl Depth for Node {
+    fn depth(&self) -> int {
+        let mut most = 0
+        for k in &self.kids {
+            let d = k.depth()
+            if d > most { most = d }
+        }
+        return most + 1
+    }
+}
+
+fn main() {
+    let n = Node(kids: [Node(kids: []), Node(kids: [Node(kids: [])])])
+    print(n.depth())
+}
+//> 3
+
+=== own_functions_fields_variants_and_built_in_methods_come_first
+trait Named {
+    fn name(&self) -> int
+    fn len(&self) -> int
+    fn Red() -> int
+}
+
+struct User {
+    name: int
+
+    fn len(&self, by: int) -> int { return by }
+}
+
+impl Named for User {
+    fn name(&self) -> int { return self.name + 1 }
+
+    fn len(&self) -> int { return self.name + 2 }
+
+    fn Red() -> int { return 6 }
+}
+
+enum Light { Red, Green }
+
+impl Named for Light {
+    fn name(&self) -> int { return 7 }
+
+    fn len(&self) -> int { return 8 }
+
+    fn Red() -> int { return 9 }
+}
+
+impl Named for str {
+    fn name(&self) -> int { return self.len() as int }
+
+    fn len(&self) -> int { return -1 }
+
+    fn Red() -> int { return -2 }
+}
+
+fn main() {
+    let u = User(name: 1)
+    print(u.name, u.name(), u.len(5), Named.len(&u), User.Red())
+    print(Light.Red, Light.Red.name(), Light.Green.len())
+    print("abc".len(), "abc".name(), Named.len("abc"), Named.len(&str("abcd")), str.Red())
+}
+//> 1 2 5 3 6
+//> Red 7 8
+//> 3 3 -1 -1 -2
+
+=== the_type_already_has_the_function
+trait Size {
+    fn size(&self) -> int
+    fn twice(&self) -> int
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+
+    fn size(&self) -> int { return 5 }
+}
+
+impl Size for Pair[X] {
+    fn twice(&self) -> int { return self.size() * 2 }
+}
+
+struct Empty {
+    fn size(&self) -> int { return 0 }
+
+    fn twice(&self) -> int { return 0 }
+}
+
+impl Size for Empty {}
+
+fn main() {
+    print(
+        Pair(a: 1, b: 2).size(),
+        Size.size(&Pair(a: "a", b: "b")),
+        Pair(a: 1, b: 2).twice(),
+        Size.twice(&Empty()),
+    )
+}
+//> 5 5 10 0
+
+=== two_traits_with_the_same_function
+trait A { fn text(&self) -> int }
+
+trait B { fn text(&self) -> int }
+
+struct Circle { r: int }
+
+impl A for Circle {
+    fn text(&self) -> int { return self.r }
+}
+
+impl B for Circle {
+    fn text(&self) -> int { return self.r + 1 }
+}
+
+fn main() {
+    let c = Circle(r: 1)
+    print(A.text(&c), B.text(&c))
+}
+//> 1 2
+
+=== ordinary_names
+struct S { trait: int, impl: int }
+
+fn trait(impl: int) -> int { return impl }
+
+fn main() {
+    let trait1 = S(trait: 1, impl: 2)
+    let impl = trait1.impl
+    print(trait(impl), trait1.trait)
+}
+//> 2 1

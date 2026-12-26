@@ -212,7 +212,8 @@ fn duplicates(project: &Project) -> Vec<Lint> {
             Item::Enum(e) => Some(("type", e.name.clone())),
             Item::Fn(f) => Some(("function", f.name.clone())),
             Item::Const(c) => Some(("constant", c.name.clone())),
-            Item::Test(_) | Item::Extern(_) => None,
+            Item::Trait(t) => Some(("type", t.name.clone())),
+            Item::Test(_) | Item::Extern(_) | Item::Impl(_) => None,
         });
         items.collect()
     };
@@ -380,7 +381,8 @@ fn body_with<'a>(items: impl IntoIterator<Item = &'a Item>, error: &Diagnostic) 
             Item::Struct(s) => &s.type_params[..],
             Item::Enum(e) => &e.type_params,
             Item::Test(test) => return vec![test.body.span],
-            Item::Fn(_) | Item::Const(_) | Item::Extern(_) => &[],
+            Item::Impl(i) => &i.type_params,
+            Item::Fn(_) | Item::Const(_) | Item::Extern(_) | Item::Trait(_) => &[],
         };
         let functions = item.functions().iter();
         let functions = functions.filter(|f| params.is_empty() && f.type_params.is_empty());
@@ -2651,6 +2653,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
@@ -2836,6 +2839,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
+            include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];

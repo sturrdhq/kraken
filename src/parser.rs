@@ -653,7 +653,7 @@ impl<'a> Parser<'a> {
                 let tok = self.peek().clone();
                 self.error(
                     format!(
-                        "expected top-level declaration (`struct`, `enum`, `fn`, or `const`), found {}",
+                        "expected top-level declaration (`struct`, `enum`, `trait`, `impl`, `fn`, or `const`), found {}",
                         tok.kind.describe()
                     ),
                     tok.span,
@@ -895,6 +895,9 @@ impl<'a> Parser<'a> {
                 self.parse_method((&name.name, &type_params), public, auto, &mut methods)?;
                 continue;
             }
+            if self.reject_impl("struct", &name) {
+                continue;
+            }
             self.reject_after_methods("fields", &methods);
             let field_name = self.expect_ident("field name")?;
             self.expect(&TokenKind::Colon, "`:`")?;
@@ -970,11 +973,18 @@ impl<'a> Parser<'a> {
             return Err(());
         }
         let ty = self.parse_type()?;
-        let mut type_params = Vec::new();
-        if let TypeKind::Generic { args, .. } = &ty.kind {
+        let mut type_params: Vec<Ident> = Vec::new();
+        let written = if let TypeKind::Qualified { item, .. } = &ty.kind { item } else { &ty };
+        if let TypeKind::Generic { args, .. } = &written.kind {
             for arg in args {
                 match &arg.kind {
-                    TypeKind::Named(name) => type_params.push(Ident::new(name.clone(), arg.span)),
+                    TypeKind::Named(name) => {
+                        if let Some(first) = type_params.iter().find(|p| p.name == *name) {
+                            let problem = Diagnostic::error(format!("duplicate type parameter `{name}`"), arg.span);
+                            self.diagnostics.push(problem.with_label(first.span, "first declared here"));
+                        }
+                        type_params.push(Ident::new(name.clone(), arg.span));
+                    }
                     _ => {
                         let help = "write a name for each type parameter, such as `Pair[T]`";
                         self.error_with_help("an `impl` is for every version of a generic type", arg.span, help);
@@ -988,14 +998,10 @@ impl<'a> Parser<'a> {
         let end = self.parse_only_functions("an `impl`", &mut functions, |parser| {
             parser.parse_fn(Some((&owner, &type_params)), None, None)
         })?;
-        // `self` has the type as it is written after `for`, also if that is `geo.Circle` or `int`.
-        for f in functions.iter_mut().filter(|f| f.has_self) {
-            match &mut f.params[0].ty.kind {
-                TypeKind::Ref { inner, .. } => inner.kind = ty.kind.clone(),
-                kind => *kind = ty.kind.clone(),
-            }
-        }
-        Ok(ImplDecl { of_trait, ty, type_params, functions, module: String::new(), span: word.merge(end) })
+        let span = word.merge(end);
+        let mut found = ImplDecl { of_trait, ty, type_params, functions, module: String::new(), span };
+        found.set_self_type();
+        Ok(found)
     }
 
     /// Parses the block of a trait or an `impl`, in which there are only functions. Returns its `}`.
@@ -1018,7 +1024,11 @@ impl<'a> Parser<'a> {
                 let tok = self.peek().clone();
                 let message = format!("{place} only holds functions, found {}", tok.kind.describe());
                 self.error(message, tok.span);
-                return Err(());
+                self.sync_method();
+                if matches!(self.peek_kind(), TokenKind::Struct | TokenKind::Enum) {
+                    return Err(());
+                }
+                continue;
             }
             match parse(self) {
                 Ok(f) => functions.push(f),
@@ -1066,6 +1076,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Reports an `impl Shape { ... }` that is written inside of its type, and skips it.
+    fn reject_impl(&mut self, what: &str, name: &Ident) -> bool {
+        if !(self.at_word(0, "impl") && matches!(self.peek_at(1).kind, TokenKind::Ident(_))) {
+            return false;
+        }
+        let word = self.bump().span;
+        let of_trait = self.peek().kind.describe().replace('`', "");
+        let help = format!("write `impl {of_trait} for {} {{ ... }}` after it", name.name);
+        self.error_with_help(format!("an `impl` goes outside of the {what}"), word, help);
+        while !matches!(
+            self.peek_kind(),
+            TokenKind::LBrace | TokenKind::RBrace | TokenKind::Newline | TokenKind::Eof
+        ) {
+            self.bump();
+        }
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            self.skip_balanced_braces();
+        }
+        self.skip_separators();
+        true
+    }
+
     /// Fields and variants go first, so every type reads the same way: its data, then its methods.
     fn reject_after_methods(&mut self, what: &str, methods: &[FnDecl]) {
         if let Some(first) = methods.first()
@@ -1094,6 +1126,9 @@ impl<'a> Parser<'a> {
             self.parse_auto(false, (!is_on_line).then_some(word.merge(name.span)));
             if matches!(self.peek_kind(), TokenKind::Fn) {
                 self.parse_method((&name.name, &type_params), public, None, &mut methods)?;
+                continue;
+            }
+            if self.reject_impl("enum", &name) {
                 continue;
             }
             if let Some(span) = public {
@@ -3157,7 +3192,7 @@ fn item_head(item: &Item) -> Span {
         Item::Test(t) => head(t.span, &t.name),
         Item::Extern(e) => head(e.span, &e.header),
         Item::Trait(t) => head(t.span, &t.name),
-        Item::Impl(i) => Span::new(i.span.start, i.ty.span.end),
+        Item::Impl(i) => i.head(),
     }
 }
 

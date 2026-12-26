@@ -1,6 +1,7 @@
 use super::consts::Consts;
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
 use super::library::{Calls, InVersion};
+use super::traits::Traits;
 use super::*;
 use crate::types::{SigPlaces, version_name};
 use std::collections::VecDeque;
@@ -51,6 +52,9 @@ pub(super) struct ProgramChecker<'p> {
     /// The error for the version that went over a limit, after every mistake that was found before it. No
     /// other version is written out after that, so later mistakes can be consequences.
     pub(super) over_limit: Option<Vec<Diagnostic>>,
+    pub(super) traits: Traits<'p>,
+    /// Functions of an `impl` for a generic type that don't fit their trait.
+    pub(super) in_impls: Vec<Diagnostic>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -88,7 +92,11 @@ impl<'p> ProgramChecker<'p> {
             if type_params_of(item).is_empty() {
                 self.check_fn_types_in(item);
             }
+            if let Item::Trait(t) = item {
+                self.check_trait(t);
+            }
         }
+        self.check_impls();
         self.registry.analyze_recursive_types();
         self.check_recursive_value_types(&program.items);
         self.check_top_level_array_sizes(&program.items);
@@ -124,7 +132,7 @@ impl<'p> ProgramChecker<'p> {
                 checked.extend(self.check_function(&synth, &HashMap::new()));
             }
         }
-        if self.has_generics() {
+        if self.has_new_names() {
             self.finish_generics(program, checked);
         } else {
             self.finish_loops(program, checked);
@@ -187,7 +195,15 @@ impl<'p> ProgramChecker<'p> {
                         },
                     );
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+                Item::Trait(t) => {
+                    if is_builtin_type(&t.name.name) || is_builtin_function(&t.name.name) {
+                        let message = format!("`{}` is built in, so a trait can't have that name", t.name.name);
+                        self.error(message, t.name.span);
+                    } else if self.is_first_type(&t.name) {
+                        self.collect_trait(t);
+                    }
+                }
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Impl(_) => {}
             }
         }
     }
@@ -247,7 +263,13 @@ impl<'p> ProgramChecker<'p> {
                     }
                 }
                 Item::Fn(f) => self.declare_fn(f, &[], &mut seen_fns),
-                Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+                Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
+            }
+        }
+        // An `impl` can stand before its type, and use the methods of the type.
+        for item in &program.items {
+            if let Item::Impl(i) = item {
+                self.declare_impl(i, &mut seen_fns);
             }
         }
     }
@@ -377,6 +399,15 @@ impl<'p> ProgramChecker<'p> {
     /// Works out the types in the signature of a function that isn't generic.
     pub(super) fn record_signature(&mut self, f: &FnDecl) {
         let key = f.key();
+        let sig = self.signature_of(f, key.clone());
+        if f.is_c {
+            self.registry.c_functions.insert(key.clone());
+        }
+        self.registry.functions.insert(key, sig);
+    }
+
+    /// The same without storing it. The `from`s are still missing.
+    pub(super) fn signature_of(&mut self, f: &FnDecl, key: String) -> FnSig {
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             if let Some(first) = f.params[..i].iter().find(|other| other.name.name == p.name.name) {
@@ -417,28 +448,22 @@ impl<'p> ProgramChecker<'p> {
             }
         }
 
-        if f.is_c {
-            self.registry.c_functions.insert(key.clone());
-        }
-        self.registry.functions.insert(
-            key.clone(),
-            FnSig {
-                name: key,
-                has_self: f.has_self,
-                param_from: vec![Vec::new(); params.len()],
-                params,
-                return_type,
-                return_from: None,
-                error_type,
-                error_from: None,
-                span: f.span,
-                places: SigPlaces {
-                    name: f.name.span,
-                    result: f.return_type.as_ref().map(|t| t.span).unwrap_or_default(),
-                    error: f.error_type.as_ref().map(|t| t.span).unwrap_or_default(),
-                },
+        FnSig {
+            name: key,
+            has_self: f.has_self,
+            param_from: vec![Vec::new(); params.len()],
+            params,
+            return_type,
+            return_from: None,
+            error_type,
+            error_from: None,
+            span: f.span,
+            places: SigPlaces {
+                name: f.name.span,
+                result: f.return_type.as_ref().map(|t| t.span).unwrap_or_default(),
+                error: f.error_type.as_ref().map(|t| t.span).unwrap_or_default(),
             },
-        );
+        }
     }
 
     /// Resolves every `from` of a function, once the fields of all types are known.
@@ -450,11 +475,17 @@ impl<'p> ProgramChecker<'p> {
         if sig.span != f.span {
             return;
         }
-        let mut check = FromCheck::new(&self.registry, self.impossible, &key);
-        let params: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
-        check.resolve(&mut sig, &params, &f.return_from, &f.error_from);
-        self.diagnostics.extend(check.found);
+        self.resolve_from_in(f, &mut sig);
         self.registry.functions.insert(key, sig);
+    }
+
+    /// The same for a signature that isn't stored.
+    pub(super) fn resolve_from_in(&mut self, f: &FnDecl, sig: &mut FnSig) {
+        let place = sig.name.clone();
+        let mut check = FromCheck::new(&self.registry, self.impossible, &place);
+        let params: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
+        check.resolve(sig, &params, &f.return_from, &f.error_from);
+        self.diagnostics.extend(check.found);
     }
 
     /// Reports wrong `from`s in the function types that a function has in its signature.
@@ -471,7 +502,7 @@ impl<'p> ProgramChecker<'p> {
                 let fields = e.variants.iter().flat_map(|v| &v.fields);
                 self.check_fn_types(&e.name.name, fields.map(|f| &f.ty));
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
         }
     }
 
@@ -544,7 +575,7 @@ impl<'p> ProgramChecker<'p> {
                         self.report(found);
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
             }
         }
 
@@ -586,7 +617,7 @@ impl<'p> ProgramChecker<'p> {
                         .with_note("a value of this type can never be constructed");
                     self.report(found);
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
             }
         }
     }
@@ -699,7 +730,7 @@ impl<'p> ProgramChecker<'p> {
                         }
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
             }
         }
         for f in items.iter().flat_map(Item::functions) {
@@ -1047,6 +1078,14 @@ pub(super) fn check_array_size_limits(
 }
 
 fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
+    if let Some(def) = registry.traits.get(name) {
+        return Diagnostic::error(format!("`{name}` is a trait, not a type"), span)
+            .with_code("unknown-type")
+            .with_label(def.span, "defined here");
+    }
+    if short(name) == SELF {
+        return traits::no_self_yet(span);
+    }
     let found = Diagnostic::error(format!("cannot find type `{name}`"), span).with_code("unknown-type");
     let built_in = BUILTIN_TYPES.iter().map(|name| (*name, Span::default()));
     let declared = registry.type_places.iter().map(|(name, span)| (name.as_str(), *span));

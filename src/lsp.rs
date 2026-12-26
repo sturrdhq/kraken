@@ -40,7 +40,7 @@ const KEYWORDS: [&str; 23] = [
 ];
 
 /// Words that start a declaration, but can be names everywhere else.
-const DECLARES: [&str; 2] = ["const", "test"];
+const DECLARES: [&str; 4] = ["const", "test", "trait", "impl"];
 
 /// Around text over several lines.
 const QUOTES: &str = "\"\"\"";
@@ -400,7 +400,8 @@ fn public_name(item: &Item) -> Option<&str> {
         Item::Enum(e) => (&e.name, e.is_pub),
         Item::Fn(f) => (&f.name, f.is_pub),
         Item::Const(c) => (&c.name, c.is_pub),
-        Item::Test(_) | Item::Extern(_) => return None,
+        Item::Trait(t) => (&t.name, t.is_pub),
+        Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return None,
     };
     is_pub.then_some(&name.name[..])
 }
@@ -1122,6 +1123,11 @@ fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Decla
             Item::Enum(e) => (&e.name, 10),
             Item::Fn(f) => (&f.name, 12),
             Item::Const(c) => (&c.name, 14),
+            Item::Trait(t) => (&t.name, 11),
+            Item::Impl(i) => {
+                let parent = i.type_name();
+                return i.functions.iter().map(|f| (&f.name, 6, parent)).collect();
+            }
             Item::Test(_) | Item::Extern(_) => return Vec::new(),
         };
         let mut all = vec![(name, kind, None)];
@@ -1129,7 +1135,8 @@ fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Decla
         match item {
             Item::Struct(s) => all.extend(s.fields.iter().map(|f| (&f.name, 8, parent))),
             Item::Enum(e) => all.extend(e.variants.iter().map(|v| (&v.name, 22, parent))),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return all,
+            Item::Trait(t) => all.extend(t.functions.iter().map(|f| (&f.name, 6, parent))),
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return all,
         }
         all.extend(item.functions().iter().map(|f| (&f.name, 6, parent)));
         all
@@ -2107,7 +2114,8 @@ impl Doc {
                     Item::Enum(e) => (&e.name, e.is_pub),
                     Item::Fn(f) => (&f.name, f.is_pub && !is_type),
                     Item::Const(c) => (&c.name, c.is_pub && !is_type),
-                    Item::Test(_) | Item::Extern(_) => return false,
+                    Item::Trait(t) => (&t.name, t.is_pub && !is_type),
+                    Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return false,
                 };
                 is_pub && item.name == name
             })
@@ -2352,9 +2360,12 @@ impl Doc {
             let spans = spans.iter();
             spans.map(|&span| self.name_inside(span, &s.name)).collect()
         };
-        let symbol = &symbols[id];
-        let mut places = written(symbol, &[symbol.span]);
-        places.extend(written(symbol, &symbol.uses));
+        let mut places = Vec::new();
+        for id in self.analysis.same_function(id) {
+            let symbol = &symbols[id];
+            places.extend(written(symbol, &[symbol.span]));
+            places.extend(written(symbol, &symbol.uses));
+        }
         for (import, s) in symbols.iter().enumerate() {
             let Some(origin) = s.origin.as_ref().filter(|_| import != id) else {
                 continue;
@@ -2409,6 +2420,8 @@ impl Doc {
             (Kind::Field, Some(variant)) if variant.kind == Kind::Variant => variant
                 .parent
                 .map_or(Reach::Imports, |e| of_enum(&symbols[e])),
+            // The function of a trait can be used in every file.
+            _ if !s.stands_for.is_empty() => Reach::Program,
             _ => is_pub(s),
         }
     }
@@ -2572,7 +2585,10 @@ impl Doc {
     fn reach_of_calls(&self, id: SymbolId, incoming: bool) -> Reach {
         let symbol = &self.analysis.symbols[id];
         // Loops and `==` can call a private function of another module.
-        let is_open = symbol.is_pub || symbol.is_next() || symbol.is_equals();
+        let is_open = symbol.is_pub
+            || symbol.is_next()
+            || symbol.is_equals()
+            || !symbol.stands_for.is_empty();
         if incoming && is_open {
             Reach::Program
         } else if symbol.module != 0 {
@@ -2700,7 +2716,7 @@ impl Doc {
         };
         let symbol = &analysis.symbols[id];
         match symbol.kind {
-            Kind::Struct | Kind::Enum => vec![id],
+            Kind::Struct | Kind::Enum | Kind::Trait => vec![id],
             Kind::Variant => symbol.parent.into_iter().collect(),
             Kind::Fn | Kind::Method => {
                 // A call knows more, such as what the `T` in a result is.
@@ -2831,7 +2847,8 @@ impl Doc {
     fn fixed_name(&self, pos: usize, open: &OpenFiles) -> Option<String> {
         let id = self.meaning_at(pos)?;
         let symbol = &self.analysis.symbols[id];
-        if self.is_in_library(symbol, open) {
+        let mut all = self.analysis.same_function(id).into_iter();
+        if all.any(|id| self.is_in_library(&self.analysis.symbols[id], open)) {
             return Some(format!(
                 "`{}` is part of the standard library, so it can't be renamed",
                 symbol.name
@@ -2882,7 +2899,10 @@ impl Doc {
         if let Some(reason) = self.fixed_name(pos, open) {
             return refuse(reason);
         }
-        let is_type = matches!(old.kind, Kind::Struct | Kind::Enum | Kind::TypeParam);
+        let is_type = matches!(
+            old.kind,
+            Kind::Struct | Kind::Enum | Kind::Trait | Kind::TypeParam
+        );
         let built_in = PRIMITIVES.contains(&name)
             || name == "void"
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
@@ -3038,8 +3058,7 @@ impl Doc {
     fn clashes(&self, name: &str) -> usize {
         let symbols = &self.analysis.symbols;
         let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
-        let is_item =
-            |s: &Symbol| matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const);
+        let is_item = |s: &Symbol| s.kind.is_item();
         let is_import = |s: &Symbol| s.origin.is_some();
         let clash = |a: &Symbol, b: &Symbol| match (a.kind, b.kind) {
             _ if a.module != b.module => false,
@@ -3058,7 +3077,7 @@ impl Doc {
         // A type parameter can't have the name of a type, or of one from the type around it.
         let hides = |param: &Symbol, s: &Symbol| match s.kind {
             _ if param.kind != Kind::TypeParam || param.module != s.module => false,
-            Kind::Struct | Kind::Enum => true,
+            Kind::Struct | Kind::Enum | Kind::Trait => true,
             Kind::Import | Kind::Module => param.file == s.file,
             Kind::TypeParam => {
                 s.visible.start < param.visible.start && param.visible.end <= s.visible.end
@@ -3525,7 +3544,10 @@ impl Doc {
                 let detail = format!("{types}({})", params_text(&s.params));
                 entry(s, kind, detail, Vec::new())
             };
-            let methods = self.analysis.methods(id).map(|m| function(m, 6));
+            // What an `impl` adds is shown there.
+            let is_inside = |m: &&Symbol| m.of_trait.is_none() || s.kind == Kind::Trait;
+            let methods = self.analysis.methods(id).filter(is_inside);
+            let methods = methods.map(|m| function(m, 6));
             items.push(match s.kind {
                 Kind::Struct => {
                     let fields = members().map(|m| entry(m, 8, m.ty.to_string(), Vec::new()));
@@ -3546,12 +3568,30 @@ impl Doc {
                         variants.chain(methods).collect(),
                     )
                 }
+                Kind::Trait => entry(s, 11, String::new(), methods.collect()),
                 Kind::Fn => function(s, 12),
                 Kind::Const => entry(s, 14, s.ty.to_string(), Vec::new()),
                 _ => continue,
             });
         }
         for item in &self.program.items {
+            if let Item::Impl(i) = item {
+                let functions = symbols.iter().filter(|s| {
+                    let is_here = i.span.start <= s.full.start && s.full.end <= i.span.end;
+                    s.file == 0 && s.kind == Kind::Method && is_here
+                });
+                let functions = functions.map(|s| {
+                    entry(s, 6, format!("({})", params_text(&s.params)), Vec::new())
+                });
+                items.push(Json::obj([
+                    ("name", self.text.at(i.head()).into()),
+                    ("detail", "".into()),
+                    ("kind", 5usize.into()),
+                    ("range", self.range(i.span)),
+                    ("selectionRange", self.range(i.head())),
+                    ("children", functions.collect::<Vec<Json>>().into()),
+                ]));
+            }
             if let Item::Test(t) = item {
                 items.push(Json::obj([
                     ("name", test_name(t).into()),
@@ -4323,16 +4363,19 @@ impl Doc {
     }
 
     /// The functions of a type: the ones called on a value, or the ones called on its name.
-    fn methods_of(&self, id: SymbolId, on: Option<&Probe>, snippets: bool) -> Vec<Json> {
+    fn methods_of<'a>(
+        &self,
+        all: impl Iterator<Item = &'a Symbol>,
+        on: Option<&Probe>,
+        snippets: bool,
+    ) -> Vec<Json> {
         let on_value = on.is_some();
         let fits = |m: &Symbol| match (on, m.receiver) {
             (Some(value), Some("&mut self")) => !value.is_shared,
             (Some(value), Some("self")) => !value.has_to_stay,
             (on, taken) => on.is_some() == taken.is_some(),
         };
-        self.analysis
-            .methods(id)
-            .filter(|m| fits(m) && self.analysis.is_visible(m))
+        all.filter(|m| fits(m) && self.analysis.is_visible(m))
             .map(|m| {
                 let (header, doc) = (&m.header, self.doc_comment(m));
                 call_item(
@@ -4361,7 +4404,7 @@ impl Doc {
         }
         if let Ty::TypeName(name, _) = ty {
             if let Some(id) = self.analysis.type_called(name) {
-                let mut items = self.methods_of(id, None, snippets);
+                let mut items = self.methods_of(self.analysis.methods(id), None, snippets);
                 if self.analysis.symbols[id].kind == Kind::Enum {
                     items.extend(self.analysis.members(id).map(|v| {
                         let (fields, doc) = (params_text(&v.params), self.doc_comment(v));
@@ -4373,7 +4416,9 @@ impl Doc {
             let constants = constants(name).into_iter();
             let constants = constants.map(|(constant, doc)| item(constant, 21, name, &doc));
             let functions = methods_on(ty).map(|m| built_in_item(m, 3, snippets));
-            return constants.chain(functions).collect();
+            let mut items: Vec<Json> = constants.chain(functions).collect();
+            items.extend(self.methods_of(self.analysis.methods_of_built_in(ty), None, snippets));
+            return items;
         }
         let mut items = Vec::new();
         if let Ty::Named(name) | Ty::Generic(name, _) = ty.target()
@@ -4387,7 +4432,10 @@ impl Doc {
                 let doc = |f: &Symbol| self.doc_comment(f);
                 items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), &doc(f))));
             }
-            items.extend(self.methods_of(id, Some(value), snippets));
+            items.extend(self.methods_of(self.analysis.methods(id), Some(value), snippets));
+        } else {
+            let added = self.analysis.methods_of_built_in(ty.target());
+            items.extend(self.methods_of(added, Some(value), snippets));
         }
         if *ty != Ty::Unknown {
             // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
@@ -4456,6 +4504,7 @@ impl Doc {
         match s.kind {
             Kind::Struct => item(name, 22, &detail, &doc),
             Kind::Enum => item(name, 13, &detail, &doc),
+            Kind::Trait => item(name, 8, &detail, &doc),
             Kind::Const => item(name, 21, &detail, &doc),
             _ => call_item(name, 3, &detail, &doc, &s.params, snippets),
         }
@@ -4467,7 +4516,7 @@ impl Doc {
         // Later declarations hide earlier ones with the same name.
         for (id, s) in self.analysis.symbols.iter().enumerate().rev() {
             let shown = match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const => s.module == 0,
+                kind if kind.is_item() => s.module == 0,
                 Kind::Module | Kind::Import => s.file == 0,
                 Kind::Field | Kind::Variant | Kind::Method | Kind::TypeParam => false,
                 _ => s.visible.start <= pos && pos <= s.visible.end && s.name != "_",
@@ -4479,9 +4528,7 @@ impl Doc {
             let target = self.analysis.target(id);
             let detail = self.analysis.describe(id);
             items.push(match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const => {
-                    self.item_named(id, None, snippets)
-                }
+                kind if kind.is_item() => self.item_named(id, None, snippets),
                 Kind::Import if target != id => self.item_named(target, Some(&s.name), snippets),
                 Kind::Module => item(&s.name, 9, &detail, ""),
                 // This can be a type or a function.
@@ -4800,7 +4847,8 @@ impl Doc {
             // Without `readonly`, editors colour a constant like any other variable.
             let modifiers = usize::from(kind == Kind::Const);
             let kind = match kind {
-                Kind::Struct => 0,
+                // An editor colours a trait like any other type.
+                Kind::Struct | Kind::Trait => 0,
                 Kind::Enum => 1,
                 Kind::Variant => 2,
                 Kind::Field => 3,
@@ -5249,6 +5297,8 @@ impl Around<'_> {
                     self.declared(block.span);
                     continue;
                 }
+                Item::Trait(t) => (t.span, &t.functions[..]),
+                Item::Impl(i) => (i.span, &i.functions[..]),
             };
             if !self.declared(span) {
                 continue;
@@ -5269,7 +5319,11 @@ impl Around<'_> {
                         }
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
+                Item::Impl(i) => {
+                    self.ty(&i.of_trait);
+                    self.ty(&i.ty);
+                }
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => {}
             }
             methods.iter().for_each(|f| self.function(f));
         }
@@ -7422,6 +7476,9 @@ fn return_it() {}
         let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
         all.extend(programs_in(include_str!(
             "../tests/programs/loops_modules_run.txt"
+        )));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/traits_modules_run.txt"
         )));
         all.extend(programs_in(FAR));
         for (name, files, _) in all {
@@ -12155,6 +12212,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         all.extend(programs_in(include_str!(
             "../tests/programs/loops_modules_run.txt"
         )));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/traits_modules_run.txt"
+        )));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -12345,6 +12405,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
         all.extend(programs_in(include_str!(
             "../tests/programs/loops_modules_run.txt"
+        )));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/traits_modules_run.txt"
         )));
         all.extend(programs_in(USED_FROM_AFAR));
         let (next, repaired) = (AtomicUsize::new(0), AtomicUsize::new(0));
