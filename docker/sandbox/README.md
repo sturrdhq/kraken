@@ -21,6 +21,12 @@ sandbox compile /tmp/kraken-a1b2c3 20017    # main.kr -> main, in that folder
 sandbox run     /tmp/kraken-a1b2c3 20017
 ```
 
+To format code, it runs one stage in a new folder:
+
+```
+sandbox format /tmp/kraken-d4e5f6 20018     # prints main.kr, formatted
+```
+
 The compile stage gives a new folder to the job's user. As this is root, it first makes
 sure that it is the folder of a job:
 
@@ -29,18 +35,24 @@ sure that it is the folder of a job:
 - No part of the path is a symbolic link.
 - It belongs to root, has mode 700, and has only `main.kr`, which is not a link.
 
-If any of this is not true, nothing changes and nothing runs.
+If any of this is not true, nothing changes and nothing runs. The format stage makes sure
+of the same things, but the folder stays with root. The sandbox opens `main.kr` itself, and
+the formatter gets it as its input.
 
-| | Compile stage | Run stage |
-| :--- | :--- | :--- |
-| Runs | `kraken` and `clang` | the compiled program |
-| Can read | `/usr` (compiler, C headers, libraries) and its own folder | the program itself, `libc` and `libm` |
-| Can write | its own folder | nothing |
-| Network | no | no |
-| Can start processes | up to 32 | no |
-| Memory | 1 GB for each process | 256 MB |
-| Time | 10 s, or 8 s of CPU | 5 s, or 3 s of CPU |
-| Output | 64 KB | 256 KB |
+The exit codes 123 (too much output), 124 (too much time) and 125 (the sandbox itself does
+not work) only come from the sandbox. If the program ends with one of them, the sandbox
+ends with 1.
+
+| | Compile stage | Run stage | Format stage |
+| :--- | :--- | :--- | :--- |
+| Runs | `kraken` and `clang` | the compiled program | `kraken fmt` |
+| Can read | `/usr` (compiler, C headers, libraries) and its own folder | the program itself, `libc` and `libm` | `/usr` and the code |
+| Can write | its own folder | nothing | nothing |
+| Network | no | no | no |
+| Can start processes | up to 32 | no | up to 32 |
+| Memory | 1 GB for each process | 256 MB | 1 GB for each process |
+| Time | 10 s, or 8 s of CPU | 5 s, or 3 s of CPU | 5 s, or 3 s of CPU |
+| Output | 64 KB | 256 KB | 1 MB |
 
 On a Mac, a small program takes about 0.1 s to compile and 0.01 s to run.
 

@@ -213,16 +213,14 @@ impl<'a> FnChecker<'a> {
             let (_, aim) = pointer;
             can_change.iter().any(|t| cut_off || self.registry.holds_inline(t, aim))
         };
-        let pointers: Vec<(bool, Type)> =
-            holders.iter().flat_map(|t| self.registry.direct_pointees(t)).collect();
+        let pointers: Vec<(bool, Type)> = holders.iter().flat_map(|t| self.registry.aims(t)).collect();
         let mut risky = pointers.iter().filter(aims).peekable();
         if risky.peek().is_none() {
             return false;
         }
         if !new {
             let kept = self.registry.types_at(ty, &from.fields[..last_hop]);
-            let kept: Vec<(bool, Type)> =
-                kept.iter().flat_map(|t| self.registry.direct_pointees(t)).collect();
+            let kept: Vec<(bool, Type)> = kept.iter().flat_map(|t| self.registry.aims(t)).collect();
             if cut_off || risky.all(|pointer| kept.contains(pointer)) {
                 return false;
             }
