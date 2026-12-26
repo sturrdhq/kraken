@@ -171,7 +171,9 @@ KR_UNUSED static int kr_thread_start(void* (*run)(void*), void* arg) {
 typedef enum KrTaskState {
     KR_TASK_RUNS = 0, /* or it is in a queue */
     KR_TASK_WAITS,
-    KR_TASK_WOKEN, /* somebody woke it up before it had really stopped */
+    /* Somebody woke it up before it had really stopped. */
+    KR_TASK_WOKEN_FIRST,
+    KR_TASK_WOKEN_IN_TURN,
 } KrTaskState;
 
 /* This is at the top of its stack, followed by the arguments. A task that starts later has no
@@ -182,8 +184,11 @@ typedef struct KrTask {
     void (*run)(void* args);
     void* args;
     size_t size;
-    uint8_t* low; /* the lowest byte of its stack, or NULL if it has none yet */
+    uint8_t* low; /* the lowest byte of its stack, or NULL if it has not started */
     atomic_int state;
+    bool is_note;         /* waits for a connection before it starts, see events.h */
+    atomic_bool hurries;  /* it was just given a lock, see KR_GIVEN */
+    atomic_uchar hurried; /* how often, since it was last in KR_IN_TURN */
 #if defined(KR_TASKS_ASAN)
     void* fake;
 #endif
@@ -207,11 +212,43 @@ typedef enum KrTaskStop {
     KR_STOP_ENDED,
 } KrTaskStop;
 
-typedef struct KrWorker {
-    /* Its own tasks. Only this thread adds at the tail. Everybody takes at the head. */
+/* Tasks that are ready. One that has got a lock or a value from another task need not wait until
+ * thousands of new ones have begun. But after it, the next one in turn has to come. So whoever comes
+ * back again and again does not hold up the others. */
+typedef enum KrKind {
+    KR_FIRST,
+    KR_IN_TURN, /* new tasks, and those that waited for a connection or a time */
+    KR_QUEUES,
+    KR_GIVEN = KR_QUEUES, /* see below */
+    KR_KINDS,
+} KrKind;
+
+/* KR_GIVEN are tasks that have just been given a lock. Nobody else can have the lock before that task has run.
+ * If the workers began new tasks in that time, each of those could come to the lock and wait there, with
+ * everything that it already owns. So a lock that somebody has had for a moment too long could make thousands
+ * of them wait.
+ *
+ * So the first worker that is done with its task takes such a one next. It is not left to the worker that gave
+ * it the lock, because the task there could go on for a long time. But every eighth time, a worker takes one of
+ * the others. And without a turn in KR_IN_TURN, a task can only do this a few times. Otherwise some could take a
+ * lock again and again, and the others would nearly never get a turn. */
+#define KR_TASK_HURRIES 4u
+
+typedef struct KrQueue {
     atomic_uint head;
     atomic_uint tail;
-    _Atomic(KrTask*) queue[KR_QUEUE_SIZE];
+    _Atomic(KrTask*) all[KR_QUEUE_SIZE];
+} KrQueue;
+
+typedef struct KrTaskList {
+    KrTask* first;
+    KrTask* last;
+    atomic_size_t len;
+} KrTaskList;
+
+typedef struct KrWorker {
+    /* Its own tasks. Only this thread adds at the tail. Everybody takes at the head. */
+    KrQueue ready[KR_QUEUES];
 
     /* Goes up when a task starts to run here and when it stops. So it is odd while one
      * runs. */
@@ -223,7 +260,8 @@ typedef struct KrWorker {
     void* sp; /* where its own stack is, while a task runs */
     KrTask* now;
     KrTaskStop stop;
-    uintptr_t low; /* its own stack */
+    bool went_first; /* its last task was one of KR_FIRST */
+    uintptr_t low;   /* its own stack */
     uintptr_t high;
     uint8_t* spare; /* the stack of a task that has ended, see `kr_stack_end`, or NULL */
     unsigned turns;
@@ -303,9 +341,7 @@ typedef struct KrTasks {
     pthread_cond_t ended; /* no task is left */
     pthread_cond_t look;  /* the watcher has something to do */
 
-    KrTask* first; /* ready, for any worker */
-    KrTask* last;
-    atomic_size_t shared; /* how many those are */
+    KrTaskList shared[KR_KINDS]; /* ready, for any worker */
 
     /* A busy server changes `left` and `live` for each request, so that needs no lock. */
     atomic_size_t left; /* all that have not ended, also those that `spawn` holds */
@@ -671,32 +707,38 @@ KR_UNUSED static void* kr_switch_prepare(uint8_t* top, void (*main)(void)) {
 /* ---- Queues ---- */
 
 /* Only for the worker itself. Returns false if the queue is full. */
-KR_UNUSED static bool kr_queue_push(KrWorker* w, KrTask* t) {
+KR_UNUSED static bool kr_queue_push(KrQueue* q, KrTask* t) {
     /* Often this is a task, and the worker below it takes `t` out again. That is the same
      * thread, but not for ThreadSanitizer. */
     kr_order_give(t);
-    unsigned head = atomic_load_explicit(&w->head, memory_order_acquire);
-    unsigned tail = atomic_load_explicit(&w->tail, memory_order_relaxed);
+    unsigned head = atomic_load_explicit(&q->head, memory_order_acquire);
+    unsigned tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
     if (tail - head == KR_QUEUE_SIZE) return false;
-    atomic_store_explicit(&w->queue[tail % KR_QUEUE_SIZE], t, memory_order_relaxed);
-    atomic_store(&w->tail, tail + 1u);
+    atomic_store_explicit(&q->all[tail % KR_QUEUE_SIZE], t, memory_order_relaxed);
+    atomic_store(&q->tail, tail + 1u);
     return true;
 }
 
 /* Only for the worker itself. */
-KR_UNUSED static KrTask* kr_queue_pop(KrWorker* w) {
-    unsigned head = atomic_load_explicit(&w->head, memory_order_acquire);
+KR_UNUSED static KrTask* kr_queue_pop(KrQueue* q) {
+    unsigned head = atomic_load_explicit(&q->head, memory_order_acquire);
     for (;;) {
-        if (head == atomic_load_explicit(&w->tail, memory_order_relaxed)) return NULL;
-        KrTask* t = atomic_load_explicit(&w->queue[head % KR_QUEUE_SIZE], memory_order_relaxed);
-        if (atomic_compare_exchange_weak(&w->head, &head, head + 1u)) return t;
+        if (head == atomic_load_explicit(&q->tail, memory_order_relaxed)) return NULL;
+        KrTask* t = atomic_load_explicit(&q->all[head % KR_QUEUE_SIZE], memory_order_relaxed);
+        if (atomic_compare_exchange_weak(&q->head, &head, head + 1u)) return t;
     }
+}
+
+/* The same. */
+KR_UNUSED static bool kr_queue_is_empty(KrQueue* q) {
+    unsigned tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    return atomic_load_explicit(&q->head, memory_order_acquire) == tail;
 }
 
 /* Moves half of the tasks of another worker into the own queue, which is empty, and
  * returns one of them. */
-KR_UNUSED static KrTask* kr_queue_steal(KrWorker* w, KrWorker* from) {
-    unsigned own = atomic_load_explicit(&w->tail, memory_order_relaxed);
+KR_UNUSED static KrTask* kr_queue_steal(KrQueue* q, KrQueue* from) {
+    unsigned own = atomic_load_explicit(&q->tail, memory_order_relaxed);
     unsigned head = atomic_load_explicit(&from->head, memory_order_acquire);
     for (;;) {
         unsigned n = atomic_load_explicit(&from->tail, memory_order_acquire) - head;
@@ -708,63 +750,68 @@ KR_UNUSED static KrTask* kr_queue_steal(KrWorker* w, KrWorker* from) {
         if (n == 0) return NULL;
         KrTask* t = NULL;
         for (unsigned i = 0; i < n; i++) {
-            t = atomic_load_explicit(&from->queue[(head + i) % KR_QUEUE_SIZE], memory_order_relaxed);
-            atomic_store_explicit(&w->queue[(own + i) % KR_QUEUE_SIZE], t, memory_order_relaxed);
+            t = atomic_load_explicit(&from->all[(head + i) % KR_QUEUE_SIZE], memory_order_relaxed);
+            atomic_store_explicit(&q->all[(own + i) % KR_QUEUE_SIZE], t, memory_order_relaxed);
         }
         /* This only works if nobody has taken any of them in the meantime. */
         if (atomic_compare_exchange_weak(&from->head, &head, head + n)) {
-            if (n > 1u) atomic_store(&w->tail, own + n - 1u);
+            if (n > 1u) atomic_store(&q->tail, own + n - 1u);
             return t;
         }
     }
 }
 
-/* For any worker. The caller holds the lock. */
-KR_UNUSED static void kr_shared_push_task(KrTask* t) {
+KR_UNUSED static void kr_list_push_task(KrTaskList* list, KrTask* t) {
     kr_order_take(t);
     t->next = NULL;
-    if (kr_tasks.first == NULL) kr_tasks.first = t;
-    else kr_tasks.last->next = t;
-    kr_tasks.last = t;
-    atomic_fetch_add(&kr_tasks.shared, 1u);
+    if (list->first == NULL) list->first = t;
+    else list->last->next = t;
+    list->last = t;
+    atomic_fetch_add(&list->len, 1u);
 }
 
-/* Takes this worker's part of the shared tasks, and returns one of them. */
-KR_UNUSED static KrTask* kr_shared_pop_tasks(KrWorker* w) {
-    if (atomic_load(&kr_tasks.shared) == 0) return NULL;
+KR_UNUSED KR_NOINLINE static KrTask* kr_shared_pop_some(KrWorker* w, KrKind kind) {
+    KrTaskList* list = &kr_tasks.shared[kind];
     kr_sys_lock(&kr_tasks.lock);
-    size_t n = atomic_load(&kr_tasks.shared);
-    size_t part = n / (atomic_load(&kr_tasks.awake) + 1u) + 1u;
+    size_t n = atomic_load(&list->len);
+    size_t part = kind == KR_GIVEN ? 1u : n / (atomic_load(&kr_tasks.awake) + 1u) + 1u;
     if (part > KR_QUEUE_SIZE / 2u) part = KR_QUEUE_SIZE / 2u;
-    KrTask* t = kr_tasks.first;
+    KrTask* t = list->first;
     size_t taken = 0;
-    while (kr_tasks.first != NULL && taken < part) {
-        KrTask* next = kr_tasks.first->next;
-        if (taken > 0 && !kr_queue_push(w, kr_tasks.first)) break;
-        kr_tasks.first = next;
+    while (list->first != NULL && taken < part) {
+        KrTask* next = list->first->next;
+        if (taken > 0 && !kr_queue_push(&w->ready[kind], list->first)) break;
+        list->first = next;
         taken++;
     }
-    if (kr_tasks.first == NULL) kr_tasks.last = NULL;
-    atomic_fetch_sub(&kr_tasks.shared, taken);
+    if (list->first == NULL) list->last = NULL;
+    atomic_fetch_sub(&list->len, taken);
     kr_sys_unlock(&kr_tasks.lock);
     return t;
 }
 
+/* Takes this worker's part of the shared tasks of a kind, and returns one of them. */
+KR_UNUSED static KrTask* kr_shared_pop_tasks(KrWorker* w, KrKind kind) {
+    return atomic_load(&kr_tasks.shared[kind].len) > 0 ? kr_shared_pop_some(w, kind) : NULL;
+}
+
 /* Several tasks that become ready together. They need the lock only once. */
 typedef struct KrReady {
-    KrTask* first;
-    KrTask* last;
-    size_t len;
+    KrTaskList list;
 } KrReady;
 
 /* How many tasks are ready but do not run. */
 KR_UNUSED static size_t kr_tasks_ready(void) {
-    size_t n = atomic_load(&kr_tasks.shared);
+    size_t n = 0;
     size_t slots = atomic_load(&kr_tasks.slots);
-    for (size_t i = 0; i < slots; i++) {
-        unsigned head = atomic_load(&kr_workers[i].head);
-        unsigned len = atomic_load(&kr_workers[i].tail) - head;
-        n += len <= KR_QUEUE_SIZE ? len : 1u;
+    for (int kind = 0; kind < KR_KINDS; kind++) {
+        n += atomic_load(&kr_tasks.shared[kind].len);
+        for (size_t i = 0; i < slots && kind < KR_QUEUES; i++) {
+            KrQueue* q = &kr_workers[i].ready[kind];
+            unsigned head = atomic_load(&q->head);
+            unsigned len = atomic_load(&q->tail) - head;
+            n += len <= KR_QUEUE_SIZE ? len : 1u;
+        }
     }
     return n;
 }
@@ -780,6 +827,7 @@ static int kr_poll_look(void);
 static void kr_poll_look_all(void);
 static void kr_poll_stop_waiting(void);
 static void kr_worker_poll(KrWorker* w);
+static KrTask* kr_task_start(KrTask* t);
 static KrTask* kr_note_start(KrTask* t);
 
 /* The caller holds the lock. */
@@ -873,39 +921,38 @@ KR_UNUSED static void kr_tasks_look(void) {
     kr_sys_unlock(&kr_tasks.lock);
 }
 
-/* This task can run. */
-KR_UNUSED static void kr_task_ready(KrTask* t) {
+KR_UNUSED static void kr_task_ready_as(KrTask* t, KrKind kind) {
     KrWorker* w = kr_worker_here();
-    if (w == NULL || !kr_queue_push(w, t)) {
+    if (kind == KR_IN_TURN) atomic_store_explicit(&t->hurried, 0, memory_order_relaxed);
+    if (atomic_load_explicit(&t->hurries, memory_order_relaxed)) {
+        atomic_store_explicit(&t->hurries, false, memory_order_relaxed);
+        atomic_fetch_add_explicit(&t->hurried, 1u, memory_order_relaxed);
+        kind = KR_GIVEN;
+    }
+    if (w == NULL || kind == KR_GIVEN || !kr_queue_push(&w->ready[kind], t)) {
         kr_sys_lock(&kr_tasks.lock);
-        kr_shared_push_task(t);
+        kr_list_push_task(&kr_tasks.shared[kind], t);
         kr_sys_unlock(&kr_tasks.lock);
     }
     kr_tasks_look();
 }
 
-/* The same, but it may have to wait until `kr_ready_end`. */
+/* It can run in its turn, but it may have to wait until `kr_ready_end`. */
 KR_UNUSED static void kr_ready_add(KrReady* r, KrTask* t) {
     KrWorker* w = kr_worker_here();
-    if (w != NULL && kr_queue_push(w, t)) {
-        kr_tasks_look();
-        return;
-    }
-    kr_order_take(t);
-    t->next = NULL;
-    if (r->first == NULL) r->first = t;
-    else r->last->next = t;
-    r->last = t;
-    r->len++;
+    atomic_store_explicit(&t->hurried, 0, memory_order_relaxed);
+    if (w != NULL && kr_queue_push(&w->ready[KR_IN_TURN], t)) kr_tasks_look();
+    else kr_list_push_task(&r->list, t);
 }
 
 KR_UNUSED static void kr_ready_end(KrReady* r) {
-    if (r->len == 0) return;
+    if (r->list.first == NULL) return;
+    KrTaskList* to = &kr_tasks.shared[KR_IN_TURN];
     kr_sys_lock(&kr_tasks.lock);
-    if (kr_tasks.first == NULL) kr_tasks.first = r->first;
-    else kr_tasks.last->next = r->first;
-    kr_tasks.last = r->last;
-    atomic_fetch_add(&kr_tasks.shared, r->len);
+    if (to->first == NULL) to->first = r->list.first;
+    else to->last->next = r->list.first;
+    to->last = r->list.last;
+    atomic_fetch_add(&to->len, atomic_load(&r->list.len));
     kr_sys_unlock(&kr_tasks.lock);
     kr_tasks_look();
 }
@@ -966,11 +1013,12 @@ KR_UNUSED static void kr_wait_wake_with(KrWait* w, KrReady* ready) {
         return;
     }
     kr_order_give(t);
+    bool first = ready == NULL && t->low != NULL;
     /* If it has not really stopped yet, its worker sees this and keeps it going. */
-    if (atomic_exchange(&t->state, KR_TASK_WOKEN) == KR_TASK_WAITS) {
+    if (atomic_exchange(&t->state, first ? KR_TASK_WOKEN_FIRST : KR_TASK_WOKEN_IN_TURN) == KR_TASK_WAITS) {
         atomic_store(&t->state, KR_TASK_RUNS);
         if (ready != NULL) kr_ready_add(ready, t);
-        else kr_task_ready(t);
+        else kr_task_ready_as(t, first ? KR_FIRST : KR_IN_TURN);
     }
 }
 
@@ -1202,7 +1250,7 @@ KR_UNUSED KR_NOINLINE static void kr_worker_not_stuck(KrWorker* w) {
 KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     kr_order_take(t);
     if (t->low == NULL) {
-        t = kr_note_start(t);
+        t = t->is_note ? kr_note_start(t) : kr_task_start(t);
         if (t == NULL) return; /* it waits again, or needed no task */
     }
     atomic_fetch_add(&w->runs, 1u);
@@ -1212,14 +1260,14 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     if (why == KR_STOP_ENDED) {
         kr_task_clean_up(w, t);
     } else if (why == KR_STOP_YIELDS) {
-        kr_task_ready(t);
+        kr_task_ready_as(t, KR_IN_TURN);
     } else {
         /* From this moment on, somebody else can run it, so do not touch it again. Unless
          * it was already woken up while it was stopping. */
         int runs = KR_TASK_RUNS;
         if (!atomic_compare_exchange_strong(&t->state, &runs, KR_TASK_WAITS)) {
             atomic_store(&t->state, KR_TASK_RUNS);
-            kr_task_ready(t);
+            kr_task_ready_as(t, runs == KR_TASK_WOKEN_FIRST ? KR_FIRST : KR_IN_TURN);
         }
     }
 }
@@ -1238,7 +1286,11 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     KrTasks* p = &kr_tasks;
     kr_sys_lock(&p->lock);
     /* If too many are awake, it can have tasks left. */
-    for (KrTask* t; (t = kr_queue_pop(w)) != NULL;) kr_shared_push_task(t);
+    for (int kind = 0; kind < KR_QUEUES; kind++) {
+        for (KrTask* t; (t = kr_queue_pop(&w->ready[kind])) != NULL;) {
+            kr_list_push_task(&p->shared[kind], t);
+        }
+    }
     atomic_fetch_sub(&p->awake, 1u);
     if (w->searching) atomic_fetch_sub(&p->searching, 1u);
     w->searching = false;
@@ -1294,35 +1346,60 @@ KR_UNUSED static bool kr_poll_is_late(void) {
     return kr_poll_is_open() && kr_time_timer_ns() - atomic_load(&kr_tasks.polled) > KR_TASKS_POLL_NS;
 }
 
+KR_UNUSED static KrTask* kr_worker_next_first(KrWorker* w) {
+    KrTask* t = kr_queue_pop(&w->ready[KR_FIRST]);
+    if (t == NULL) t = kr_shared_pop_tasks(w, KR_FIRST);
+    w->went_first = t != NULL;
+    return t;
+}
+
+KR_UNUSED static KrTask* kr_worker_next_in_turn(KrWorker* w) {
+    w->went_first = false;
+    KrTask* t = kr_queue_pop(&w->ready[KR_IN_TURN]);
+    return t != NULL ? t : kr_shared_pop_tasks(w, KR_IN_TURN);
+}
+
+/* Now and then a worker calls this before it looks at its own tasks. Otherwise the others could wait
+ * forever. */
+KR_UNUSED KR_NOINLINE static KrTask* kr_worker_look_around(KrWorker* w) {
+    if (w->turns % 64u == 0 && kr_poll_is_late()) {
+        atomic_fetch_add(&kr_tasks.polls, 1u);
+        kr_poll_look();
+    }
+    if (w->turns % 16u == 0) return kr_shared_pop_tasks(w, KR_IN_TURN);
+    KrTask* t = kr_shared_pop_tasks(w, KR_FIRST);
+    if (t == NULL && kr_queue_is_empty(&w->ready[KR_FIRST])) {
+        /* Another worker can be busy while such a task waits there. */
+        KrWorker* from = &kr_workers[kr_worker_random(w) % atomic_load(&kr_tasks.slots)];
+        if (from != w) t = kr_queue_steal(&w->ready[KR_FIRST], &from->ready[KR_FIRST]);
+    }
+    return t;
+}
+
 /* The next task for this worker, or NULL if the thread should end. */
 KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
     for (;;) {
         if (atomic_load(&kr_tasks.awake) <= atomic_load(&kr_tasks.allowed)) {
-            KrTask* t = NULL;
-            /* Now and then look at the shared tasks first, or they could wait forever. The
-             * same for connections. */
-            if (++w->turns % 61u == 0) {
-                if (kr_poll_is_late()) {
-                    atomic_fetch_add(&kr_tasks.polls, 1u);
-                    kr_poll_look();
-                }
-                t = kr_shared_pop_tasks(w);
-            }
-            if (t == NULL) t = kr_queue_pop(w);
-            if (t == NULL) t = kr_shared_pop_tasks(w);
+            bool around = ++w->turns % 8u == 0;
+            KrTask* t = around ? kr_worker_look_around(w) : kr_shared_pop_tasks(w, KR_GIVEN);
+            if (t == NULL && w->went_first) t = kr_worker_next_in_turn(w);
+            if (t == NULL) t = kr_worker_next_first(w);
+            if (t == NULL) t = kr_worker_next_in_turn(w);
+            if (t == NULL && around) t = kr_shared_pop_tasks(w, KR_GIVEN);
             if (t == NULL) {
                 if (!w->searching) atomic_fetch_add(&kr_tasks.searching, 1u);
                 w->searching = true;
                 /* While little arrives, there is nearly never something. Then a poller hears it. */
                 if (kr_poll_is_open() && !atomic_load(&kr_tasks.poll_calm)) {
                     atomic_fetch_add(&kr_tasks.polls, 1u);
-                    if (kr_poll_look() > 0) t = kr_queue_pop(w);
+                    if (kr_poll_look() > 0) t = kr_queue_pop(&w->ready[KR_IN_TURN]);
                 }
                 size_t slots = atomic_load(&kr_tasks.slots);
                 size_t start = kr_worker_random(w) % slots;
-                for (size_t i = 0; i < slots && t == NULL; i++) {
+                for (size_t i = 0; i < slots * KR_QUEUES && t == NULL; i++) {
                     KrWorker* from = &kr_workers[(start + i) % slots];
-                    if (from != w) t = kr_queue_steal(w, from);
+                    size_t kind = i / slots;
+                    if (from != w) t = kr_queue_steal(&w->ready[kind], &from->ready[kind]);
                 }
             }
             if (t != NULL) {
@@ -1496,7 +1573,7 @@ KR_UNUSED static size_t kr_limits_check(void) {
     /* What has arrived before the limit has won. So first hear about everything that has. */
     if (kr_poll_is_open()) kr_poll_look_all();
     size_t n = 0;
-    KrReady ready = {NULL, NULL, 0};
+    KrReady ready = {{NULL, NULL, 0}};
     for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
         KrLimits* l = &kr_limits[i];
         if (atomic_load(&l->first) > now) continue;
@@ -1684,6 +1761,31 @@ KR_UNUSED static KrTask* kr_task_new(void (*run)(void* args), const void* args, 
     return t;
 }
 
+/* A task that has not started has no stack. So thousands of them can wait for their turn, and need
+ * little memory. And the stack that it gets is one that this thread has just used. */
+KR_UNUSED static KrTask* kr_task_fresh(void (*run)(void* args), const void* args, size_t size) {
+    KrWorker* w = kr_worker_here();
+    /* But if this is the only new one here, and this thread has a stack to spare, it gets that now. That
+     * is cheaper. */
+    if (w != NULL && kr_queue_is_empty(&w->ready[KR_IN_TURN]) && kr_stack_has_spare(w)) {
+        return kr_task_new(run, args, size);
+    }
+    KrTask* t = (KrTask*)kr_xmalloc(sizeof(KrTask) + size);
+    memset(t, 0, sizeof(*t));
+    t->run = run;
+    t->size = size;
+    t->args = t + 1;
+    if (size > 0) memcpy(t->args, args, size);
+    kr_order_give(t);
+    return t;
+}
+
+KR_UNUSED static KrTask* kr_task_start(KrTask* t) {
+    KrTask* started = kr_task_new(t->run, t->args, t->size);
+    kr_free(t, sizeof(KrTask) + t->size);
+    return started;
+}
+
 /* Runs `run` with a copy of these bytes in a new task. The bytes are the arguments that
  * move into the task, so the task drops them. If too many tasks have not ended yet, this
  * waits for one of them. So a server that gets too many visitors accepts them more
@@ -1705,7 +1807,7 @@ KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t
         if (has_place) kr_wait_end(&w.wait);
         else kr_wait(&w.wait, KR_TIME_NEVER);
     }
-    kr_task_ready(kr_task_new(run, args, size));
+    kr_task_ready_as(kr_task_fresh(run, args, size), KR_IN_TURN);
 }
 
 /* ---- A thread of its own ----
