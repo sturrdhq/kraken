@@ -9,6 +9,7 @@
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
  *   alloc_test large-again  many blocks grow one after the other
+ *   alloc_test large-zeros  the same with a new block of zeros for each size
  *
  * Each test runs in its own process, so its memory use can be measured. At the
  * end, every byte taken from the system for small blocks must be in
@@ -525,6 +526,20 @@ static void large(void) {
 }
 
 /* On macOS, `realloc` and `free` alone need more than 250 MB for this. */
+static void needs_little(const char* test) {
+#if !defined(KR_SANITIZER_ACTIVE)
+    struct rusage used;
+    getrusage(RUSAGE_SELF, &used);
+    size_t most = (size_t)used.ru_maxrss;
+#if !defined(__APPLE__)
+    most *= 1024u;
+#endif
+    CHECK(most < 64u * MIB, "%s: needed %zu bytes", test, most);
+#else
+    (void)test;
+#endif
+}
+
 static void large_again(void) {
     for (size_t round = 0; round < 64u; round++) {
         size_t size = 8;
@@ -537,15 +552,26 @@ static void large_again(void) {
         memset(p, 1, 12u * MIB);
         kr_free(p, size);
     }
-#if !defined(KR_SANITIZER_ACTIVE)
-    struct rusage used;
-    getrusage(RUSAGE_SELF, &used);
-    size_t most = (size_t)used.ru_maxrss;
-#if !defined(__APPLE__)
-    most *= 1024u;
-#endif
-    CHECK(most < 64u * MIB, "large-again: needed %zu bytes", most);
-#endif
+    needs_little("large-again");
+}
+
+static void large_zeros(void) {
+    for (size_t round = 0; round < 64u; round++) {
+        size_t size = 1u * MIB;
+        uint8_t* p = (uint8_t*)kr_xcalloc(1, size);
+        while (size < 16u * MIB) {
+            memset(p, 255, size);
+            uint8_t* larger = (uint8_t*)kr_xcalloc(2, size);
+            for (size_t i = 0; i < size * 2u; i += 1021u) CHECK(larger[i] == 0, "large-zeros: byte %zu isn't 0", i);
+            CHECK(larger[size * 2u - 1u] == 0, "large-zeros: the last byte isn't 0");
+            kr_free(p, size);
+            p = larger;
+            size *= 2u;
+        }
+        memset(p, 255, size);
+        kr_free(p, size);
+    }
+    needs_little("large-zeros");
 }
 
 static void* kept_blocks[KEEP_STEPS];
@@ -561,8 +587,9 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "exits") == 0) exits();
     else if (strcmp(mode, "large") == 0) large();
     else if (strcmp(mode, "large-again") == 0) large_again();
+    else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-again\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-again|large-zeros\n");
         return 2;
     }
     return 0;

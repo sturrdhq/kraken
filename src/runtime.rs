@@ -796,8 +796,19 @@ KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
 }
 
 #if defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
+/* mach/mach.h and mach/mach_vm.h would add 11 ms to every build. */
+#include <mach/boolean.h>
+#include <mach/kern_return.h>
+#include <mach/vm_inherit.h>
+#include <mach/vm_prot.h>
+#include <mach/vm_statistics.h>
+#include <mach/vm_types.h>
+extern mach_port_t mach_task_self_;
+extern kern_return_t mach_vm_remap(
+    mach_port_t to_task, mach_vm_address_t* to, mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+    mach_port_t from_task, mach_vm_address_t from, boolean_t copy, vm_prot_t* now, vm_prot_t* most,
+    vm_inherit_t inherit
+);
 
 /* Large blocks on macOS. If a large block of `malloc` has grown, macOS keeps it
  * after `free` and usually doesn't use it again, until 400 MB or more lie there.
@@ -845,7 +856,7 @@ static void* kr_large_resize(KrLarge b, size_t size) {
     mach_vm_address_t to = (mach_vm_address_t)(uintptr_t)p;
     vm_prot_t now, most;
     kern_return_t moved = mach_vm_remap(
-        mach_task_self(), &to, b.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+        mach_task_self_, &to, b.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self_,
         (mach_vm_address_t)(uintptr_t)b.ptr, FALSE, &now, &most, VM_INHERIT_COPY
     );
     if (moved != KERN_SUCCESS) memcpy(p, b.ptr, b.size);
@@ -853,8 +864,16 @@ static void* kr_large_resize(KrLarge b, size_t size) {
     return p;
 }
 
-/* Prefers the smallest kept block that is large enough, and then the largest. */
-KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes) {
+typedef enum KrLargeUse {
+    KR_LARGE_GROWS, /* It will probably grow more. */
+    KR_LARGE_STAYS,
+    KR_LARGE_ZEROS, /* It keeps its size, and all bytes have to be 0. */
+} KrLargeUse;
+
+/* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
+ * it soon needs the pages. One that keeps its size doesn't: when a map doubles its table, the smaller blocks have
+ * to stay for the small tables of the next map. */
+KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     size_t size = kr_whole_pages(bytes);
     KrLarge* best = NULL;
     KrLarge b = {NULL, 0};
@@ -862,6 +881,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes) {
     for (size_t i = 0; i < KR_KEPT; i++) {
         KrLarge* k = &kr_kept[i];
         if (k->ptr == NULL) continue;
+        if (use != KR_LARGE_GROWS && k->size < size) continue;
         if (best == NULL || (best->size < size ? k->size > best->size
                                                : k->size >= size && k->size < best->size)) {
             best = k;
@@ -873,7 +893,10 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes) {
         kr_kept_bytes -= b.size;
     }
     kr_unlock(&kr_kept_lock);
-    return b.ptr == NULL ? kr_map(NULL, size) : kr_large_resize(b, size);
+    if (b.ptr == NULL) return kr_map(NULL, size);
+    /* New pages are all zero already. */
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, size);
+    return kr_large_resize(b, size);
 }
 
 KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
@@ -895,7 +918,7 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
     if (size > KR_SMALL_MAX) {
 #if defined(__APPLE__)
-        if (size >= KR_LARGE) return kr_large_new(size);
+        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
 #endif
         void* p = malloc(size);
         if (!p) kr_fatal("out of memory");
@@ -943,8 +966,7 @@ KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
     size_t total = count * size;
     if (total > KR_SMALL_MAX) {
 #if defined(__APPLE__)
-        /* Only new pages are all zero. */
-        if (total >= KR_LARGE) return kr_map(NULL, kr_whole_pages(total));
+        if (total >= KR_LARGE) return kr_large_new(total, KR_LARGE_ZEROS);
 #endif
         void* p = calloc(count, size);
         if (!p) kr_fatal("out of memory");
@@ -981,7 +1003,11 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
         size_t nc = (new_size + 15u) >> 4;
         if (oc == nc) return ptr;
     }
+#if defined(__APPLE__)
+    void* q = new_size >= KR_LARGE ? kr_large_new(new_size, KR_LARGE_GROWS) : kr_xmalloc(new_size);
+#else
     void* q = kr_xmalloc(new_size);
+#endif
     size_t copy_n = old_size < new_size ? old_size : new_size;
     if (copy_n > 0) memcpy(q, ptr, copy_n);
     kr_free(ptr, old_size);
@@ -2300,7 +2326,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-again",
+                            "large", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));
