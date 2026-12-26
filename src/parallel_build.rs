@@ -288,8 +288,11 @@ fn make_tls_library_once(
     })
 }
 
+/// For a program where a crash closes what its task owned.
+pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
+
 /// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
-fn common_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
+fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
     if werror {
         flags.push("-Werror");
@@ -300,12 +303,15 @@ fn common_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
         flags.push("-O0");
         flags.push("-g");
     }
+    if cleans_up {
+        flags.extend(CLEANS_UP_FLAGS);
+    }
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
     flags
 }
 
-fn runtime_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
+fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
     if werror {
         flags.push("-Werror");
@@ -317,15 +323,23 @@ fn runtime_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
         flags.push("-O2");
         flags.push("-g");
     }
+    if cleans_up {
+        flags.extend(CLEANS_UP_FLAGS);
+    }
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
     flags
 }
 
-fn build_runtime_c(uses_tasks: bool) -> String {
+fn build_runtime_c(uses_tasks: bool, cleans_up: bool) -> String {
     let mut src = String::with_capacity(KRAKEN_RUNTIME_H.len() + KRAKEN_TEXT_H.len() + 4096);
     if uses_tasks {
         src.push_str("#define KR_TASKS 1\n");
+    }
+    if cleans_up {
+        // `kr_crash` is in the piece with the tasks.
+        src.push_str(codegen_c::CLEANS_UP);
+        src.push_str("#define KR_CRASH_LINK extern\n");
     }
     // Export `kr_hash_keys` with external linkage so `kr_hash_u64` stays inlineable in shards
     // while sharing the single OS-randomized hash key initialized in `runtime.o`.
@@ -667,11 +681,11 @@ fn compile_sharded(
     let pch_cache_dir = cache_root.join("pch");
     fs::create_dir_all(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
 
-    let shard_flags = common_compile_flags(release, werror);
-    let rt_flags = runtime_compile_flags(release, werror);
+    let shard_flags = common_compile_flags(release, werror, sharded.cleans_up);
+    let rt_flags = runtime_compile_flags(release, werror, sharded.cleans_up);
 
     // Prepare runtime.o lookup.
-    let runtime_c = build_runtime_c(sharded.uses_tasks);
+    let runtime_c = build_runtime_c(sharded.uses_tasks, sharded.cleans_up);
     let rt_hash = runtime_object_key(version, &rt_flags, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
     let runtime_cached = cache::has(&rt_obj_path);
@@ -1038,6 +1052,7 @@ typedef unsigned __int128 kr_u128;
 #define KR_NOINLINE __attribute__((noinline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
+#define KR_CALM __attribute__((nothrow))
 #define KR_LIKELY(x) __builtin_expect(!!(x), 1)
 #define KR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
@@ -1045,6 +1060,7 @@ typedef unsigned __int128 kr_u128;
 #define KR_NOINLINE
 #define KR_COLD
 #define KR_HIDDEN
+#define KR_CALM
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
@@ -1107,15 +1123,6 @@ typedef struct KrAt {
     unsigned col;
 } KrAt;
 
-/* Ends the program with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
-   the messages of two threads don't mix. */
-#define KR_PANIC_SHOW(at, format, ...) do { \
-    fflush(stdout); \
-    if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
-    else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
-    abort(); \
-} while (0)
-
 /* Runtime symbols defined once in cached runtime.o */
 extern KrHashKeys kr_hash_keys;
 
@@ -1124,56 +1131,68 @@ KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_at(const char* msg, const 
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
 
-extern void* kr_rt_xmalloc(size_t size);
-extern void* kr_rt_xcalloc(size_t count, size_t size);
-extern void kr_rt_free(void* ptr, size_t size);
-extern void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size);
+/* None of the following crashes, or only in a way that ends the whole program. */
+KR_NOINLINE KR_COLD KR_CALM extern _Noreturn void kr_rt_fatal(const char* msg);
 
-extern size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len);
-extern KrRes_str_strview kr_rt_read_file(KrStrView path);
+#if defined(KR_CLEANS_UP)
+#define KR_CRASH_LINK extern
+KR_CALM extern void kr_crash_off(void);
+KR_CALM extern void kr_crash_on(void);
+#endif
 
-extern void kr_rt_random_bytes(uint8_t* out, size_t len);
-extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
-extern uint64_t kr_rt_hash_u128(kr_u128 x);
+KR_CALM extern void* kr_rt_xmalloc(size_t size);
+KR_CALM extern void* kr_rt_xcalloc(size_t count, size_t size);
+KR_CALM extern void kr_rt_free(void* ptr, size_t size);
+KR_CALM extern void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size);
 
-extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
-extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
-extern size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out);
-extern size_t kr_rt_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out);
-extern size_t kr_rt_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out);
-extern size_t kr_rt_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out);
-extern size_t kr_rt_fmt_float_prec(double v, int prec, uint8_t* out);
-extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
-extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
-extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
+KR_CALM extern size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len);
+KR_CALM extern KrRes_str_strview kr_rt_read_file(KrStrView path);
 
-extern void kr_rt_print_u64(uint64_t v);
-extern void kr_rt_print_i64(int64_t v);
-extern void kr_rt_print_u128(kr_u128 v);
-extern void kr_rt_print_i128(kr_i128 v);
-extern void kr_rt_print_f32(float v);
-extern void kr_rt_print_f64(double v);
-extern void kr_rt_print_char(uint32_t v);
-extern void kr_rt_print_bool(bool v);
-extern void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len);
-extern void kr_rt_print_quoted_char(uint32_t v);
+KR_CALM extern void kr_rt_random_bytes(uint8_t* out, size_t len);
+KR_CALM extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
+KR_CALM extern uint64_t kr_rt_hash_u128(kr_u128 x);
 
-extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
-extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
-extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
-extern KrStr kr_rt_text_to_lower(KrStrView s);
-extern KrStr kr_rt_text_to_upper(KrStrView s);
-extern KrParse kr_rt_parse_float(KrStrView s, double* out);
+KR_CALM extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_float_prec(double v, int prec, uint8_t* out);
+KR_CALM extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
+KR_CALM extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
 
-extern void kr_rt_stack_guard_start(void);
-extern void kr_rt_stack_guard_end(void);
+KR_CALM extern void kr_rt_print_u64(uint64_t v);
+KR_CALM extern void kr_rt_print_i64(int64_t v);
+KR_CALM extern void kr_rt_print_u128(kr_u128 v);
+KR_CALM extern void kr_rt_print_i128(kr_i128 v);
+KR_CALM extern void kr_rt_print_f32(float v);
+KR_CALM extern void kr_rt_print_f64(double v);
+KR_CALM extern void kr_rt_print_char(uint32_t v);
+KR_CALM extern void kr_rt_print_bool(bool v);
+KR_CALM extern void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len);
+KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
+
+KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
+KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
+KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
+KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
+KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
+KR_CALM extern KrParse kr_rt_parse_float(KrStrView s, double* out);
+
+KR_CALM extern void kr_rt_stack_guard_start(void);
+KR_CALM extern void kr_rt_stack_guard_end(void);
 
 #define kr_panic kr_rt_panic
 #define kr_panic_at kr_rt_panic_at
 #define kr_panic_oob kr_rt_panic_oob
 #define kr_panic_array_oob kr_rt_panic_array_oob
 #define kr_panic_assert kr_rt_panic_assert
+#define kr_panic_part kr_rt_panic_part
+#define kr_fatal kr_rt_fatal
 #define kr_xmalloc kr_rt_xmalloc
 #define kr_xcalloc kr_rt_xcalloc
 #define kr_free kr_rt_free
@@ -1524,6 +1543,8 @@ _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at) { kr_panic_assert(msg, at); }
+_Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at) { kr_panic_part(from, to, len, at); }
+_Noreturn void kr_rt_fatal(const char* msg) { kr_fatal(msg); }
 
 void* kr_rt_xmalloc(size_t size) { return kr_xmalloc(size); }
 void* kr_rt_xcalloc(size_t count, size_t size) { return kr_xcalloc(count, size); }
@@ -1754,7 +1775,7 @@ mod tests {
 
     #[test]
     fn runtime_c_exports_hash_keys_cleanly() {
-        let rt = build_runtime_c(false);
+        let rt = build_runtime_c(false, false);
         assert!(
             rt.contains("extern KrHashKeys kr_hash_keys;\nKrHashKeys kr_hash_keys;"),
             "expected kr_hash_keys export in runtime.c"

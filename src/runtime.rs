@@ -38,6 +38,8 @@ typedef unsigned __int128 kr_u128;
 #define KR_NOINLINE __attribute__((noinline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
+/* A function that never crashes, or only in a way that ends the whole program. */
+#define KR_CALM __attribute__((nothrow))
 #define KR_LIKELY(x) __builtin_expect(!!(x), 1)
 #define KR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
@@ -45,6 +47,7 @@ typedef unsigned __int128 kr_u128;
 #define KR_NOINLINE
 #define KR_COLD
 #define KR_HIDDEN
+#define KR_CALM
 #define KR_LIKELY(x) (x)
 #define KR_UNLIKELY(x) (x)
 #endif
@@ -62,7 +65,25 @@ typedef unsigned __int128 kr_u128;
 #define KR_I128_MAX ((kr_i128)(((kr_u128)1 << 127) - 1))
 #define KR_U128_MAX (~(kr_u128)0)
 
+/* What happens after the message of a crash. If the program can start tasks, only the task ends: `kr_crash` in
+   KRAKEN_SYNC_H closes what it owned. In all other programs, everything ends. */
+#if defined(KR_CLEANS_UP)
+#if !defined(KR_CRASH_LINK)
+#define KR_CRASH_LINK static
+#endif
+KR_CRASH_LINK _Noreturn void kr_crash(void);
+#else
+#define kr_crash abort
+#endif
+
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic(const char* msg) {
+    fflush(stdout);
+    fprintf(stderr, "kraken panic: %s\n", msg);
+    kr_crash();
+}
+
+/* Like `kr_panic`, but always ends the whole program. */
+KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static _Noreturn void kr_fatal(const char* msg) {
     fflush(stdout);
     fprintf(stderr, "kraken panic: %s\n", msg);
     abort();
@@ -75,13 +96,13 @@ typedef struct KrAt {
     unsigned col;
 } KrAt;
 
-/* Ends the program with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
+/* Crashes with a message about a failed check. `at` can be NULL. It is a single call of `fprintf`, so that
    the messages of two threads don't mix. */
 #define KR_PANIC_SHOW(at, format, ...) do { \
     fflush(stdout); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
-    abort(); \
+    kr_crash(); \
 } while (0)
 
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_at(const char* msg, const KrAt* at) {
@@ -94,6 +115,10 @@ KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_oob(size_t idx, siz
 
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t idx, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
+}
+
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
+    KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
 }
 
 #if defined(KR_TASKS)
@@ -1761,6 +1786,7 @@ pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 /// `KRAKEN_RUNTIME_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_SYNC_H: &str = concat!(
+    include_str!("runtime/crash.h"),
     include_str!("runtime/tasks.h"),
     include_str!("runtime/events.h"),
     include_str!("runtime/sync.h")
