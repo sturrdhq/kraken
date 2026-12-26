@@ -573,6 +573,14 @@ pub enum IrInst {
         pos: LocalId,
         text: LocalId,
     },
+    /// Finds the next part of a `&str` between separators, without a `[&str]` list. `pos` is where it starts.
+    SplitNext {
+        found: LocalId,
+        part: LocalId,
+        pos: LocalId,
+        text: LocalId,
+        separator: LocalId,
+    },
     StrFromView {
         dst: LocalId,
         view: LocalId,
@@ -1047,6 +1055,13 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*line, "line", &mut errors);
                         check_local(*pos, "pos", &mut errors);
                         check_local(*text, "text", &mut errors);
+                    }
+                    IrInst::SplitNext { found, part, pos, text, separator } => {
+                        check_local(*found, "found", &mut errors);
+                        check_local(*part, "part", &mut errors);
+                        check_local(*pos, "pos", &mut errors);
+                        check_local(*text, "text", &mut errors);
+                        check_local(*separator, "separator", &mut errors);
                     }
                     IrInst::EqBehind { dst, left, right, .. } => {
                         check_local(*dst, "dst", &mut errors);
@@ -1535,6 +1550,9 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::TextNext { found, ch, pos, text } => format!("%{found}, %{ch} = text_next(%{text}, %{pos})"),
         IrInst::LinesNext { found, line, pos, text } => {
             format!("%{found}, %{line} = lines_next(%{text}, %{pos})")
+        }
+        IrInst::SplitNext { found, part, pos, text, separator } => {
+            format!("%{found}, %{part} = split_next(%{text}, %{separator}, %{pos})")
         }
         IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
         IrInst::ViewAsStr { dst, view } => format!("%{dst} = view_as_str(%{view})"),
@@ -2859,6 +2877,14 @@ impl<'a> FnLowerer<'a> {
                 self.pop_scope();
                 return;
             };
+            // `for part in text.split(",")` needs no list.
+            if value.is_none()
+                && let Some((text, separator)) = self.take_back_split(id, iter)
+            {
+                self.lower_split_loop(binding, text, separator, body);
+                self.pop_scope();
+                return;
+            }
             let ty = self.locals[id].ty.clone();
             (id, ty)
         };
@@ -3678,6 +3704,44 @@ impl<'a> FnLowerer<'a> {
             found
         };
         self.lower_loop(body, next, |me| me.name_local(binding, line));
+    }
+
+    /// If `parts` is the list that `text.split(..)` in `call` just gave, that call goes away again. Returns the text and
+    /// the separator. The parts only point into the text, so the program can change the separator in the loop, which
+    /// still needs it. Unless it is written right there, `parts` becomes a copy of it, and is freed where the list was.
+    fn take_back_split(&mut self, parts: LocalId, call: &Expr) -> Option<(LocalId, LocalId)> {
+        let insts = &mut self.blocks[self.cur_bb].insts;
+        let at = insts.len().checked_sub(2)?;
+        let IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args } = &insts[at] else {
+            return None;
+        };
+        if self.terminated || *dst != parts {
+            return None;
+        }
+        let (text, separator) = (args[0], args[1]);
+        let ExprKind::Call { args, .. } = &call.kind else { return None };
+        if matches!(args[0].value.kind, ExprKind::Literal(Literal::Str(_))) {
+            insts.truncate(at);
+            self.locals[parts].ty = Type::StrView;
+            self.temp_flags.remove(&parts);
+            self.scopes.last_mut()?.drops.pop();
+            return Some((text, separator));
+        }
+        insts[at] = IrInst::StrFromView { dst: parts, view: separator };
+        self.locals[parts].ty = Type::Str;
+        let view = self.lower_text_view_from_val(parts);
+        Some((text, view))
+    }
+
+    fn lower_split_loop(&mut self, binding: &Ident, text: LocalId, separator: LocalId, body: &Block) {
+        let pos = self.zero("_spos");
+        let part = self.new_local(&binding.name, Type::StrView);
+        let next = |me: &mut Self| {
+            let found = me.new_local("_sfound", Type::Bool);
+            me.emit(IrInst::SplitNext { found, part, pos, text, separator });
+            found
+        };
+        self.lower_loop(body, next, |me| me.name_local(binding, part));
     }
 
     /// Borrows a text place (`str`, `&str`, `&mut str`, or nested refs to one) as a `StrView`.
