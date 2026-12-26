@@ -196,8 +196,9 @@ pub(crate) fn uses_compress(c: &str) -> bool {
 /// kept in the cache.
 pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let flags = [libdeflate::FLAGS, APART].concat();
     let mut key = Sha256::new();
-    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(libdeflate::FLAGS) {
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(&flags) {
         key.update(part.as_bytes());
         key.update(b"\0");
     }
@@ -216,7 +217,7 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
         .and_then(|()| {
-            compile_c_to_cached_obj(&source, None, None, libdeflate::FLAGS, cache_root, &object, "libdeflate")
+            compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "libdeflate")
         });
     let _ = fs::remove_file(&source);
     match made {
@@ -263,6 +264,16 @@ fn make_tls_library_once(
     })
 }
 
+/// For the linker in a release build, so that a program has no code that it doesn't use. The parts of a program see
+/// each other's functions, and clang keeps all of those. Debug builds go without it: on Linux, they took 4 to 9%
+/// longer with it when only the linker had something to do.
+pub(crate) const DROP_UNUSED: &str =
+    if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
+
+/// For each file, so that the linker can drop single functions. On macOS it always can.
+pub(crate) const APART: &[&str] =
+    if cfg!(target_os = "macos") { &[] } else { &["-ffunction-sections", "-fdata-sections"] };
+
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
 
@@ -276,6 +287,7 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
     let mut flags = c_flags(werror);
     if release {
         flags.extend(["-O3", "-fno-math-errno"]);
+        flags.extend(APART);
     } else {
         flags.push("-O0");
         flags.push("-g");
@@ -292,6 +304,7 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'
     let mut flags = c_flags(werror);
     if release {
         flags.extend(["-O3", "-fno-math-errno"]);
+        flags.extend(APART);
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
@@ -955,6 +968,9 @@ fn compile_sharded(
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = Command::new("clang");
+    if release {
+        link.arg(DROP_UNUSED);
+    }
     link.arg("-o").arg(out_bin).arg(&rt_obj_path);
     if let Some(sq) = &sqlite_path {
         link.arg(sq);
