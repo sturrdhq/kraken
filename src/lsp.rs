@@ -12,7 +12,7 @@ use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 
 use crate::analysis::{
@@ -26,7 +26,7 @@ use crate::ast::{
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
 use crate::lexer;
-use crate::lint::{self, Checked, Lint, Severity};
+use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -1281,6 +1281,8 @@ struct Doc {
     /// What the compiler found for this text, and for the last one before it that could be read.
     checked: OnceLock<Arc<Checked>>,
     earlier: Option<Arc<Checked>>,
+    /// The fixes that were tried, by the place of the mistake and the title: true if they help.
+    tried: Mutex<HashMap<(usize, String), bool>>,
     /// `None` if the file isn't on the disk, or can't be.
     project: Option<Project>,
     /// The files of the project after the first one, which is this one.
@@ -1506,6 +1508,7 @@ impl Doc {
             lints: OnceLock::new(),
             checked: OnceLock::new(),
             earlier: None,
+            tried: Mutex::default(),
             project: None,
             others: Vec::new(),
             reach: Reach::Module,
@@ -1791,7 +1794,8 @@ impl Doc {
             if lint.span.start > end || start > lint.span.end {
                 continue;
             }
-            for (i, fix) in lint.fix.iter().chain(&lint.more).enumerate() {
+            let fixes = lint.fix.iter().chain(&lint.more).enumerate();
+            for (i, fix) in fixes.filter(|(_, fix)| self.helps(lint, fix, open)) {
                 let is_best = i == 0 && (fix.safe || !lint.more.is_empty());
                 actions.push(action(&fix.title, here(fix.edits.clone()), is_best));
             }
@@ -1836,6 +1840,70 @@ impl Doc {
             ]));
         }
         actions.into()
+    }
+
+    /// False for a `mut` that only turns this error into another one. After `return &xs` became
+    /// `return &mut xs`, the pointer can still be there for longer than `xs`. So this tries it.
+    fn helps(&self, lint: &Lint, fix: &Fix, open: &OpenFiles) -> bool {
+        let mut edits: Vec<&(Span, String)> = fix.edits.iter().collect();
+        if lint.severity != Severity::Error || !edits.iter().any(|(_, new)| new.contains("mut ")) {
+            return true;
+        }
+        let key = (lint.span.start, fix.title.clone());
+        let tried = || self.tried.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&known) = tried().get(&key) {
+            return known;
+        }
+        edits.sort_by_key(|(span, _)| span.start);
+        let mut after = self.with_edits(&fix.edits, open);
+        after.earlier = self.last_check();
+        // Where a place is afterwards, with what was written next to it.
+        let moved = |span: Span| {
+            let by = |pos: usize, is_before: &dyn Fn(&Span) -> bool| {
+                let before = edits.iter().filter(|(at, _)| is_before(at));
+                before.fold(pos, |pos, (at, new)| pos + new.len() + at.start - at.end)
+            };
+            Span::new(
+                by(span.start, &|at| at.end < span.start),
+                by(span.end, &|at| at.end <= span.end),
+            )
+        };
+        let here = moved(lint.span);
+        let (Some((old, _)), Some((new, body))) = (
+            function_around(&self.program, lint.span),
+            function_around(&after.program, here),
+        ) else {
+            return true;
+        };
+        // The first line can change what other functions have to do. Only the places in the body count.
+        let mut places = vec![here];
+        let in_body = edits.iter().map(|(at, _)| moved(*at));
+        places.extend(in_body.filter(|place| place.start > body.start));
+        let touches = |span: Span| {
+            let mut places = places.iter();
+            places.any(|place| span.start <= place.end && place.start <= span.end)
+        };
+        fn errors_in(doc: &Doc, function: Span) -> Vec<&Lint> {
+            let errors = doc.lints().iter();
+            let errors = errors.filter(|l| l.severity == Severity::Error);
+            errors
+                .filter(|l| function.start <= l.span.start && l.span.end <= function.end)
+                .collect()
+        }
+        let before = errors_in(self, old);
+        let mut left = errors_in(&after, new);
+        let same = |all: &[&Lint]| all.iter().filter(|l| l.message == lint.message).count();
+        let is_gone = after.syntax_errors.is_empty() && same(&left) < same(&before);
+        for error in before {
+            if let Some(i) = left.iter().position(|l| l.message == error.message) {
+                left.remove(i);
+            }
+        }
+        let is_new =
+            |l: &&Lint| touches(l.span) || l.labels.iter().any(|label| touches(label.span));
+        let helps = is_gone && !left.iter().any(is_new);
+        tried().insert(key, helps);
+        helps
     }
 
     /// The change that turns this file into `new`.
@@ -5326,6 +5394,19 @@ impl Around<'_> {
     }
 }
 
+/// The function, method or test that this is in, and its body.
+fn function_around(program: &Program, at: Span) -> Option<(Span, Span)> {
+    let functions = |item: &Item| match item {
+        Item::Test(test) => vec![(test.span, test.body.span)],
+        _ => {
+            let functions = item.functions().iter();
+            functions.map(|f| (f.span, f.body.span)).collect()
+        }
+    };
+    let mut all = program.items.iter().flat_map(functions);
+    all.find(|(whole, _)| whole.start <= at.start && at.end <= whole.end)
+}
+
 fn action(title: &str, edit: Json, preferred: bool) -> Json {
     Json::obj([
         ("title", title.into()),
@@ -5921,6 +6002,66 @@ fn return_it() {}
             .iter()
             .map(|a| a.get("isPreferred") == &Json::from(true));
         assert_eq!(preferred.collect::<Vec<bool>>(), [true, false]);
+    }
+
+    /// A `mut` isn't offered if it only leads to another error.
+    #[test]
+    fn a_mut_is_tried_first() {
+        const START: &str = "struct R { a: &mut [int] }\nfn grow(xs: &mut [int]) { xs.push(1) }\nfn keep(xs: &mut [int]) -> &mut [int] { return xs }\nfn store(out: &mut [&mut [int]] from x, x: &mut [int]) { out.push(x) }\n";
+        let titles = |code: &str| -> Vec<String> {
+            let offers = offered(&format!("{START}{code}\nfn main() {{}}\n"), &["quickfix"]);
+            let titles = offers.into_iter().map(|(title, ..)| title);
+            titles.filter(|title| title.contains("mut")).collect()
+        };
+        for code in [
+            // Nothing can point at an owned variable after its block.
+            "fn f(xs: [int]) -> &mut [int] { return &xs }",
+            "fn f() -> &mut [int] { let xs = [1]; return &xs }",
+            "fn f(o: &mut [int]?, xs: [int]) -> &mut [int] { return o else &xs }",
+            "fn f(xs: [int], all: &mut [&mut [int]]) { all.push(&xs) }",
+            "fn f(xs: [int], out: &mut &mut [int]) { *out = &xs }",
+            "fn f(o: &mut [int], xs: [int]) -> &mut [int] from o { return keep(&xs) }",
+            "fn f(a: [int]) -> R { return R(a: &a) }",
+            "fn f(xs: [int]) -> &mut [int] { let p = &xs; return p }",
+            "fn f(xs: [int]) -> &mut [int] { let p: &[int] = &xs; return p }",
+            "fn f() -> &mut [int] { let xs = [1]; let p = &xs; return p }",
+            "fn f(xs: [int], out: &mut [&mut [int]]) { let p = &xs; out.push(p) }",
+            "fn f(xs: [int], out: &mut [&mut [int]]) { store(out, &xs) }",
+            "fn f(out: &mut [&mut [int]]) { for i in 0..3 { let xs = [i]; store(out, &xs) } }",
+            // `p` can't change what `q` points at.
+            "fn f(q: &[int]) { let p = &q; p.push(1) }",
+        ] {
+            assert_eq!(titles(code), [""; 0], "{code}");
+        }
+        // The error goes away. Another one that has nothing to do with it can stay, or come up.
+        for (code, title) in [
+            (
+                "fn f(xs: [int]) { grow(&xs) }",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the function",
+            ),
+            (
+                "fn f(xs: [int], ys: [int]) -> &[int] { grow(&xs); return &ys }",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the function",
+            ),
+            (
+                "fn f(xs: &[int]) { grow(xs) }\nfn g(ys: &[int]) { f(ys) }",
+                "Take `xs` as `&mut [int]`",
+            ),
+            (
+                "fn f(xs: &[int]) { xs.push(1); f(xs) }",
+                "Take `xs` as `&mut [int]`",
+            ),
+            (
+                "test \"a\" { let xs = [1]; grow(&xs) }",
+                "Write `&mut xs`, and declare `xs` with `let mut`",
+            ),
+        ] {
+            assert!(
+                titles(code).contains(&title.to_string()),
+                "{code}: {:?}",
+                titles(code)
+            );
+        }
     }
 
     /// The second import is the one that goes away, from there as well as from the list of problems.

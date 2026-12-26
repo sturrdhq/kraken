@@ -36,7 +36,11 @@ impl<'a> Repair<'a> {
             Some("type-mismatch") => self.borrow_mutably(error),
             Some("next-needs-mut") => {
                 let value = self.expr_at(error.span, |_| true);
-                value.and_then(|value| self.with_mut(value).or_else(|| self.source_of(value)))
+                let fix = |value| {
+                    self.with_mut(value, false)
+                        .or_else(|| self.source_of(value, false))
+                };
+                value.and_then(fix)
             }
             Some("read-only-borrow") => self.make_mutable(error.span),
             _ => remove_import(self.program, error),
@@ -553,13 +557,20 @@ impl<'a> Repair<'a> {
     fn borrow_mutably(&self, error: &Diagnostic) -> Option<Fix> {
         let mut types = error.message.split('`').skip(1).step_by(2);
         let (wanted, given) = (types.next()?.strip_prefix("&mut ")?, types.next()?);
-        let inner = given.strip_prefix('&').unwrap_or(given);
+        // `set(p)` can need the pointer `p` itself, and not what it points at.
+        let is_whole = given == wanted;
+        let inner = given
+            .strip_prefix('&')
+            .filter(|_| !is_whole)
+            .unwrap_or(given);
         // `&mut [int]?` can be `none`. In `&mut (int?)`, the value can be.
         let is_same = [wanted, wanted.strip_suffix('?').unwrap_or(wanted)].contains(&inner)
             || wanted.strip_prefix('(').and_then(|w| w.strip_suffix(')')) == Some(inner);
         let value = self.expr_at(error.span, |_| true).filter(|_| is_same)?;
-        self.with_mut(value).or_else(|| {
-            let mut fix = self.source_of(value)?;
+        // In `set(&p)`, which takes a `&mut &int`, `p` is a pointer that gets another place to point at.
+        let is_itself = is_whole || value.behind_ref().is_some() && inner.starts_with('&');
+        self.with_mut(value, is_itself).or_else(|| {
+            let mut fix = self.source_of(value, is_itself)?;
             // `grow(&all[0])` needs more than another type for `all`. A pointer changes by itself.
             if value.behind_ref().is_some() || !given.starts_with('&') {
                 let (edit, title) = self.add_mut(value)?;
@@ -582,7 +593,7 @@ impl<'a> Repair<'a> {
                 let amp = self.tokens[first..]
                     .iter()
                     .find(|t| t.kind != TokenKind::LParen)?;
-                (Span::new(amp.span.end, amp.span.end), "mut ".to_string())
+                mut_after(amp)?
             }
             None => (
                 Span::new(value.span.start, value.span.start),
@@ -595,28 +606,29 @@ impl<'a> Repair<'a> {
     }
 
     /// Turns `&xs` or `xs` into `&mut xs`. If `xs` can't change yet, this also declares it with `let mut`,
-    /// or adds a variable that takes its place.
-    fn with_mut(&self, value: &Expr) -> Option<Fix> {
+    /// or adds a variable that takes its place. `is_itself` is true if `xs` is a pointer that changes
+    /// itself, and not what it points at.
+    fn with_mut(&self, value: &Expr, is_itself: bool) -> Option<Fix> {
         let place = value.behind_ref().unwrap_or(value);
         let (root, name) = root_of(place)?;
         let symbol = &self.analysis.symbols[self.symbol(root)?];
-        // Nothing can change through a `&`. Nothing can take the place of `self`.
-        let is_pointer = matches!(symbol.ty, Ty::Ref { .. });
-        if !symbol.kind.is_local()
-            || self.is_read_only(place)
-            || matches!(symbol.ty, Ty::Ref { mutable: false, .. })
-            || name == "self" && !is_pointer
-        {
-            return None;
-        }
-        // Nothing can point at an owned variable after its block.
-        if !is_pointer && self.is_kept(value.span, symbol.kind) {
+        let is_variable = is_itself && matches!(place.kind, ExprKind::Ident(_));
+        // What is behind a `&mut` can change without a `mut` for the variable. Nothing can change through
+        // a `&`.
+        let is_behind = match symbol.ty {
+            Ty::Ref { mutable: false, .. } if !is_variable => return None,
+            Ty::Ref { .. } if !is_variable => true,
+            _ => false,
+        };
+        let is_behind = self.is_behind(place, is_itself)? || is_behind;
+        // Nothing can take the place of `self`.
+        if !symbol.kind.is_local() || name == "self" && !is_behind {
             return None;
         }
         let (edit, mut title) = self.add_mut(value)?;
         let mut edits = vec![edit];
         let more = match symbol.kind {
-            _ if is_pointer => None,
+            _ if is_behind => None,
             Kind::Let { mutable: false } => Some((
                 symbol.span.start,
                 "mut ".to_string(),
@@ -644,36 +656,9 @@ impl<'a> Repair<'a> {
         })
     }
 
-    /// True if this pointer to a variable goes to a place that is there for longer than the variable.
-    fn is_kept(&self, at: Span, variable: Kind) -> bool {
-        // A variable that takes the place of a parameter is only there for its own block.
-        let is_new = matches!(variable, Kind::Param | Kind::Binding);
-        let gives_pointer = |f: &FnDecl| !f.return_from.is_empty();
-        let gives_pointer = is_new && self.function_at(at).is_some_and(gives_pointer);
-        let mut is_kept = false;
-        self.each_around(at, &mut |node| match node {
-            Node::Stmt(stmt) => match &stmt.kind {
-                StmtKind::Return(Some(value)) if has(value.span, at) => {
-                    is_kept |= gives_pointer || gives(value, at);
-                }
-                StmtKind::Assign { value, .. } => is_kept |= is_new && value.span == at,
-                _ => {}
-            },
-            Node::Expr(expr) => {
-                if let ExprKind::Call { callee, args } = &expr.kind
-                    && args.iter().any(|arg| arg.value.span == at)
-                {
-                    // `all.push(&mut xs)`. A declared function would say `from`.
-                    let name = name_of(callee);
-                    is_kept |= is_new && name.is_some_and(|name| self.symbol(name).is_none());
-                }
-            }
-        });
-        is_kept
-    }
-
-    /// True if a part of this place, such as the `b` in `a.b.c`, is behind a `&` of its own.
-    fn is_read_only(&self, place: &Expr) -> bool {
+    /// True if a part of this place, such as the `b` in `a.b.c`, is behind a `&mut` of its own, and `None`
+    /// if one is behind a `&`. The variable that it starts with doesn't count.
+    fn is_behind(&self, place: &Expr, is_itself: bool) -> Option<bool> {
         let (ExprKind::Field { object, .. }
         | ExprKind::Index { object, .. }
         | ExprKind::Unary {
@@ -681,12 +666,16 @@ impl<'a> Repair<'a> {
             expr: object,
         }) = &place.kind
         else {
-            return false;
+            return Some(false);
         };
-        matches!(
-            self.type_at(place.span),
-            Some(Ty::Ref { mutable: false, .. })
-        ) || self.is_read_only(object)
+        let is_mut = match self.type_at(place.span) {
+            Some(Ty::Ref { mutable, .. }) if !is_itself => Some(*mutable),
+            _ => None,
+        };
+        if is_mut == Some(false) {
+            return None;
+        }
+        Some(self.is_behind(object, false)? || is_mut.is_some())
     }
 
     /// `xs.push(1)`, where `xs` is a `&[int]`.
@@ -698,11 +687,11 @@ impl<'a> Repair<'a> {
             }
             _ => {}
         });
-        self.source_of(place?)
+        self.source_of(place?, false)
     }
 
     /// Where a pointer such as `xs` comes from: that place can say `&mut` instead of `&`.
-    fn source_of(&self, value: &'a Expr) -> Option<Fix> {
+    fn source_of(&self, value: &'a Expr, is_itself: bool) -> Option<Fix> {
         let at = value.span;
         let mut place = value.behind_ref().unwrap_or(value);
         while let ExprKind::Call { callee: inner, .. }
@@ -715,6 +704,7 @@ impl<'a> Repair<'a> {
         }
         let (root, name) = root_of(place)?;
         let function = self.function_at(at);
+        self.is_behind(place, is_itself)?;
         if name == "self" {
             let function = function.filter(|f| !is_equals(f))?;
             let mut header = self
@@ -724,10 +714,7 @@ impl<'a> Repair<'a> {
             let amp = header.find(|t| t.kind == TokenKind::Amp)?;
             let is_self =
                 self.token_after(amp.span.end)?.kind == TokenKind::Ident("self".to_string());
-            return (is_self
-                && amp.span.end < function.body.span.start
-                && !self.is_read_only(place))
-            .then(|| Fix {
+            return (is_self && amp.span.end < function.body.span.start).then(|| Fix {
                 title: "Take `&mut self`".to_string(),
                 safe: false,
                 edits: vec![(Span::new(amp.span.end, amp.span.end), "mut ".to_string())],
@@ -742,21 +729,17 @@ impl<'a> Repair<'a> {
         else {
             return None;
         };
-        let is_part = !matches!(place.kind, ExprKind::Ident(_));
-        if is_part && self.is_read_only(place) {
-            return None;
-        }
         if symbol.kind == Kind::Param {
             let param = function
                 .filter(|f| !is_equals(f))?
                 .params
                 .iter()
                 .find(|p| p.name.span == symbol.span)?;
-            let amp = self.token_after(param.ty.span.start)?;
-            return (amp.kind == TokenKind::Amp).then(|| Fix {
+            let edit = mut_after(self.token_after(param.ty.span.start)?)?;
+            return Some(Fix {
                 title: format!("Take `{name}` as `&mut {inner}`"),
                 safe: false,
-                edits: vec![(Span::new(amp.span.end, amp.span.end), "mut ".to_string())],
+                edits: vec![edit],
             });
         }
         // `let all = &xs`, or `for x in &xs`.
@@ -789,22 +772,26 @@ impl<'a> Repair<'a> {
         });
         let source = source?;
         let place = source.behind_ref()?;
-        let mut fix = self.with_mut(source)?;
+        let is_pointer = matches!(**inner, Ty::Ref { .. });
+        let mut fix = self.with_mut(source, is_pointer)?;
         // The type in `let all: &[int] = &xs` needs the `mut` too. A `&mut [int; 2]` isn't a
         // `&mut [int]`.
         if let Some(ty) = written {
             let is_same = self.type_at(place.span)?.settled() == inner.settled();
-            let amp = self.token_after(ty.span.start)?;
-            if !is_same || amp.kind != TokenKind::Amp {
-                return None;
-            }
-            let edit = (Span::new(amp.span.end, amp.span.end), "mut ".to_string());
+            let edit = mut_after(self.token_after(ty.span.start)?).filter(|_| is_same)?;
             fix.edits.push(edit);
             fix.edits.sort_by_key(|(span, _)| span.start);
             fix.title = format!("{}, and make `{name}` a `&mut {inner}`", fix.title);
         }
         Some(fix)
     }
+}
+
+/// Writes `mut` after a `&`, or after the first one of `&&`.
+fn mut_after(amp: &Token) -> Option<(Span, String)> {
+    let is_amp = matches!(amp.kind, TokenKind::Amp | TokenKind::AmpAmp);
+    let at = amp.span.start + 1;
+    is_amp.then(|| (Span::new(at, at), "mut ".to_string()))
 }
 
 /// True for the method that `==` calls. It only does that if both sides are a `&`, and it can't fail.
@@ -913,20 +900,6 @@ fn name_of(callee: &Expr) -> Option<Span> {
         ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => name_of(object),
         _ => None,
     }
-}
-
-/// True if the value at this place is what the whole expression can give: `b` in `a else b`.
-fn gives(expr: &Expr, at: Span) -> bool {
-    expr.span == at
-        || match &expr.kind {
-            ExprKind::ElseValue { expr, fallback } => gives(expr, at) || gives(fallback, at),
-            ExprKind::Ternary {
-                then_expr,
-                else_expr,
-                ..
-            } => gives(then_expr, at) || gives(else_expr, at),
-            _ => false,
-        }
 }
 
 /// True if nobody uses the value of the `if` or `when` at this place, because it's only a statement.
@@ -1799,6 +1772,63 @@ mod tests {
         ] {
             gives(code, title, want);
         }
+        // A pointer that has to point at something else needs its own `mut`. What it points at doesn't.
+        const SET: &str = "fn set(p: &mut &int from x, x: &int) { *p = x }\nfn word(s: &mut &str) { *s = \"a\" }\nstruct C { o: &mut [int], all: &mut [[int]], p: &int }\n";
+        for (code, title, want) in [
+            (
+                "fn main() { let a = 1; let mut p = &a; set(&p, &a) }",
+                "Write `&mut p`",
+                "fn main() { let a = 1; let mut p = &a; set(&mut p, &a) }",
+            ),
+            (
+                "fn main() { let a = 1; let p = &a; set(&p, &a) }",
+                "Write `&mut p`, and declare `p` with `let mut`",
+                "fn main() { let a = 1; let mut p = &a; set(&mut p, &a) }",
+            ),
+            (
+                "fn main() { let a = 1; let p = &a; set(p, &a) }",
+                "Write `&mut p`, and declare `p` with `let mut`",
+                "fn main() { let a = 1; let mut p = &a; set(&mut p, &a) }",
+            ),
+            (
+                "fn main() { let a = 1; let p = &a; let q = &p; set(q, &a) }",
+                "Write `&mut p`, and declare `p` with `let mut`",
+                "fn main() { let a = 1; let mut p = &a; let q = &mut p; set(q, &a) }",
+            ),
+            (
+                "fn f(s: &str) { word(&s) }\nfn main() {}",
+                "Write `&mut s`, and add `let mut s = s` at the start of the function",
+                "fn f(s: &str) {\nlet mut s = s\n word(&mut s) }\nfn main() {}",
+            ),
+            (
+                "fn f(s: &&str) { word(s) }\nfn main() {}",
+                "Take `s` as `&mut &str`",
+                "fn f(s: &mut &str) { word(s) }\nfn main() {}",
+            ),
+            (
+                "fn main() { let a = 1; let p = &a; let q: &&int = &p; set(q, &a) }",
+                "Write `&mut p`, and declare `p` with `let mut`, and make `q` a `&mut &int`",
+                "fn main() { let a = 1; let mut p = &a; let q: &mut &int = &mut p; set(q, &a) }",
+            ),
+            (
+                "fn f(c: C, a: &int) { set(&c.p, a) }\nfn main() {}",
+                "Write `&mut c.p`, and add `let mut c = c` at the start of the function",
+                "fn f(c: C, a: &int) {\nlet mut c = c\n set(&mut c.p, a) }\nfn main() {}",
+            ),
+            // `c` stays the same, because `o` leads to another place.
+            (
+                "fn f(c: C) { let o = &*c.o; o.push(1) }\nfn main() {}",
+                "Write `&mut *c.o`",
+                "fn f(c: C) { let o = &mut *c.o; o.push(1) }\nfn main() {}",
+            ),
+            (
+                "fn f(c: C) { grow(&c.all[0]) }\nfn main() {}",
+                "Write `&mut c.all[0]`",
+                "fn f(c: C) { grow(&mut c.all[0]) }\nfn main() {}",
+            ),
+        ] {
+            gives(&format!("{SET}{code}"), title, &format!("{SET}{want}"));
+        }
         // The place that the pointer leads to needs a `mut`, and the pointer too.
         for (code, title, want) in [
             (
@@ -1816,13 +1846,6 @@ mod tests {
         }
         // Another `mut` wouldn't help here.
         for code in [
-            // Nothing can point at an owned variable after the function ends.
-            "fn f(xs: [int]) -> &mut [int] { return &xs }",
-            "fn f() -> &mut [int] { let xs = [1]; return &xs }",
-            "fn f(o: &mut [int]?, xs: [int]) -> &mut [int] { return o else &xs }",
-            "fn f(xs: [int], all: &mut [&mut [int]]) { all.push(&xs) }",
-            "fn f(xs: [int], out: &mut &mut [int]) { *out = &xs }",
-            "fn keep(xs: &mut [int]) -> &mut [int] { return xs }\nfn f(o: &mut [int], xs: [int]) -> &mut [int] from o { return keep(&xs) }",
             "fn f() { let mut a: [int; 2] = [1, 2]; let p: &[int] = &a; p.push(3) }",
             "fn f() { let mut a: [int; 2] = [1, 2]; let p: &[int] = &a; p[0] = 3 }",
             "struct A { xs: [int]\n fn eat(self) { grow(&self.xs) } }",
