@@ -433,7 +433,7 @@ fn page(app: &App, request: &mut Request) -> str {
     let visits = app.visits.with_lock(add)
     sync.sleep_ms(2)
     if request.path == "/news" {
-        return app.news.recv_timeout(2) == none ? str("nothing") : str("news")
+        return app.news.receiver.recv_timeout(2) == none ? str("nothing") : str("news")
     }
     if request.path == "/inner" {
         return f"{sync.catch_panic(at, At(list: &app.limits, n: 99)) else -1} inside"
@@ -454,7 +454,7 @@ fn ask[A](site: &Site[A], path: &str, at: usize) -> str {
     return f"{path} {at}: {done.text}, {done.at}"
 }
 
-fn visitor(site: sync.Shared[Site[App]], out: sync.Channel[str], n: usize) {
+fn visitor(site: sync.Shared[Site[App]], out: sync.Sender[str], n: usize) {
     let here = note(f"visitor {n}")
     let _ = out.send(ask(site.get(), "/task", n))
 }
@@ -497,10 +497,10 @@ fn main() {
     let shared = sync.shared(site)
     let out = sync.channel[str](1)
     for i in 0usize..4 {
-        sync.spawn3(visitor, shared.clone_handle(), out.clone_handle(), i)
+        sync.spawn3(visitor, shared.clone_handle(), out.sender.clone_handle(), i)
         // The task closes the rest after it sends.
         assert(sync.wait_all(60000))
-        print(out.recv() else str("closed"))
+        print(out.receiver.recv() else str("closed"))
     }
 }
 "#;

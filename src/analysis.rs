@@ -7505,7 +7505,7 @@ import "std/sync"
 import "std/tls"
 import { catch_panic as caught } from "std/sync"
 
-fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
+fn work(jobs: sync.Receiver[int], total: sync.Mutex[int]) {
     while true {
         let job = jobs.recv() else { break }
         total.update_with(job, add)
@@ -7583,11 +7583,18 @@ fn main() {
     let jobs = sync.channel[int](4)
     let names = sync.Channel[str].new(2)
     let total = sync.mutex(0)
-    let same = jobs.clone_handle()
+    let same = jobs.receiver.clone_handle()
+    let other = jobs.sender.clone_handle()
     sync.spawn2(work, same, total.clone_handle())
-    let was_sent = jobs.send(1)
-    let name = names.try_recv()
-    let next = jobs.recv_timeout(10)
+    let was_sent = jobs.sender.send(1)
+    let name = names.receiver.try_recv()
+    let has_ended = names.receiver.has_ended()
+    names.sender.send_timeout(str("a"), 1) else back {
+        let text = back.value()
+        print(text)
+        return
+    }
+    let next = jobs.receiver.recv_timeout(10)
     let is_done = sync.wait_all(100)
     let sum = total.with_lock(read)
     let config = sync.shared([str("a")])

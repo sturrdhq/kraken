@@ -13537,7 +13537,7 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             ("channel from \"std/sync\"", "channel"),
         ] {
             let text = on(import, &format!("{name}[int]("), ("{\n", "channel"));
-            assert!(text.contains("channel[T](cap: usize)"), "{import}: {text}");
+            assert!(text.contains("channel[T](room: usize)"), "{import}: {text}");
         }
     }
 
