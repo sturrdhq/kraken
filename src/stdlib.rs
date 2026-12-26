@@ -181,8 +181,9 @@ pub fn read_bytes(path: &str) -> [u8] fails str {
 pub struct File {
     fd: int
 
-    /// Adds the next bytes of the file to the end of `buf`, at most `max`. Returns how many there were.
-    /// That can be fewer than `max` before the end of the file as well. Only at the end, it returns `0`.
+    /// Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many.
+    /// That can be fewer than `max`, also before the end of the file. It returns `0` only at the end.
+    /// A piece of a text can end in the middle of a character. Fails if `max` is `0`.
     pub fn read(&mut self, buf: &mut [u8], max: usize) -> usize fails str {
         return 0
     }
