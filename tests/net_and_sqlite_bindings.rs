@@ -485,7 +485,10 @@ import { Channel } from "std/sync"
 
 fn send(stream: TcpStream, said: Channel[str]) {
     let mut stream = stream
-    let error = sent(&mut stream) else err { str(err) }
+    let error = sent(&mut stream) else err {
+        let _ = said.send(f"failed: {err}")
+        return
+    }
     let _ = said.send(error)
 }
 
@@ -513,7 +516,7 @@ fn work() fails str {
     let mut stream = try listener.accept(5000)
     sync.spawn2(send, visitor, said.clone_handle())
     let all = try read_all(&mut stream)
-    print(all.len(), str.from_utf8(&all[..5]), str.from_utf8(&all[300005..]))
+    print(all.len(), str.from_utf8(all[..5]), str.from_utf8(all[300005..]))
     let mut right = true
     for i in 0..300000 { right = right && all[i + 5] == (i % 251) as u8 }
     print(right, said.recv_timeout(10000) else str("nothing"))
@@ -523,12 +526,18 @@ fn work() fails str {
     let silent = try listener.accept(5000)
     let mut much: [u8] = []
     for _ in 0..30000000 { much.push(1) }
-    late.write_parts("head".bytes(), &much, 1000000000, 300) else err { print("late:", err) }
+    late.write_parts("head".bytes(), &much, 1000000000, 300) else err {
+        print("late:", err)
+        return
+    }
     silent.close()
 }
 
 fn main() {
-    work() else err { print("failed:", err) }
+    work() else err {
+        print("failed:", err)
+        return
+    }
 }
 "#;
     let program = build_program(&dir, "net_parts", src);
