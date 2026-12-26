@@ -137,6 +137,26 @@ fn run_build_and_check() {
     assert!(!folder.0.join("target").exists());
 }
 
+/// Everything after the first `--` is for the program, also what looks like an option of `kraken`.
+#[test]
+fn arguments_for_the_program() {
+    let shows = "import \"std/os\"\n\nfn main() {\n    let args = os.args()\n    \
+                 for i in 1..args.len() { print(f\"[{args[i]}]\") }\n    os.exit(args.len() as int)\n}\n";
+    let folder = Folder::with(&[("kraken.toml", MANIFEST), ("src/main.kr", shows)]);
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+        let output = command.arg("run").args(args).current_dir(&folder.0).output().expect("starts");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{args:?}");
+        (output.status.code(), String::from_utf8(output.stdout).expect("is UTF-8"))
+    };
+    let options = ["src/main.kr", "--debug", "--", "--help", "--debug", "--", "-x=1", "two words", "", "é*"];
+    let expected = "[--help]\n[--debug]\n[--]\n[-x=1]\n[two words]\n[]\n[é*]\n";
+    assert_eq!(run(&options), (Some(8), expected.to_string()));
+    // Without a file, it is the program of the project.
+    assert_eq!(run(&["--", "a.kr"]), (Some(2), "[a.kr]\n".to_string()));
+    assert_eq!(run(&["--"]), (Some(1), String::new()));
+}
+
 /// The program starts in the folder of the person who runs it, and not in that of the project.
 #[test]
 fn the_folder_of_a_running_program() {
@@ -240,7 +260,7 @@ fn no_project() {
             "build",
             "kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
         ),
-        ("run", "kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]"),
+        ("run", "kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap] [-- <args>...]"),
     ] {
         assert_eq!(folder.kraken("", command), refused(&format!("error: {message}\nusage: {usage}\n")));
         if command != "run" {
@@ -343,7 +363,7 @@ fn help() {
     for line in [
         "  kraken check [file.kr]           type-check and safety-check a project or source file\n",
         "  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)\n",
-        "  kraken run [file.kr] [--debug]   compile and run immediately (--overflow=auto|check|wrap)\n",
+        "  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --overflow=auto|check|wrap)\n",
         "  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)\n",
         "  kraken fmt [paths]               format files in place (--check, --stdin)\n",
         "  kraken lint [paths]              find mistakes and untidy code (--fix)\n",
