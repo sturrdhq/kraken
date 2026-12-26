@@ -115,15 +115,14 @@ KR_UNUSED static inline size_t kr_text_find_byte(const uint8_t* y, size_t len, u
         uint64_t near = kr_text_near(kr_text_8(y + len - 8u), byte);
         return near == 0 ? KR_NOT_FOUND : len - 8u + ((size_t)__builtin_ctzll(near) >> 3);
     }
-    while (j < len) {
-        if (j >= 80u) {
-            const uint8_t* at = (const uint8_t*)memchr(y + j, byte, len - j);
-            return at == NULL ? KR_NOT_FOUND : (size_t)(at - y);
-        }
+    if (len > 80u) { /* if much is left, `memchr` is faster than the steps below, in spite of the call */
+        const uint8_t* at = (const uint8_t*)memchr(y + j, byte, len - j);
+        return at == NULL ? KR_NOT_FOUND : (size_t)(at - y);
+    }
+    for (; j < len; j += 16u) {
         if (j > len - 16u) j = len - 16u;
         uint64_t marks = kr_text_marks((KrSixteen)(kr_text_16(y + j) == (KrSixteen){0} + byte));
         if (marks != 0) return j + ((size_t)__builtin_ctzll(marks) >> KR_TEXT_SHIFT);
-        j += 16u;
     }
     return KR_NOT_FOUND;
 }
@@ -343,10 +342,14 @@ KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
 KR_UNUSED static KrStr kr_text_replace(KrStrView s, KrStrView from, KrStrView to) {
     if (from.len == 0) return kr_str_from_view(s);
     if (from.len == 1 && to.len == 1) {
-        KrStr out = kr_str_from_view(s);
+        /* As many bytes as before, so each one is either copied or changed. */
+        KrStr out = {NULL, 0, 0};
+        kr_text_reserve(&out, s.len);
+        out.len = s.len;
+        uint8_t* restrict made = out.ptr;
         const uint8_t old = from.ptr[0];
         const uint8_t new = to.ptr[0];
-        for (size_t i = 0; i < out.len; i++) out.ptr[i] = out.ptr[i] == old ? new : out.ptr[i];
+        for (size_t i = 0; i < s.len; i++) made[i] = s.ptr[i] == old ? new : s.ptr[i];
         return out;
     }
     KrStr out = {NULL, 0, 0};
