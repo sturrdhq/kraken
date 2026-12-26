@@ -36,9 +36,10 @@ long sum_long(const long *items, unsigned int n) { long t = 0; for (unsigned i =
 double half(double x) { return x / 2; }
 float halff(float x) { return x / 2; }
 _Bool is_even(int n) { return n % 2 == 0; }
-uint8_t low_byte(unsigned int n) { return (uint8_t)n; }
+uint8_t (low_byte)(unsigned int n) { return (uint8_t)n; }
 int fill(void *out, int c, size_t n) { memset(out, c, n); return (int)n; }
 int make_text(void **out) { *out = strdup("made in C"); return 0; }
 void free_text(void *p) { free(p); }
+int print_all(const char *text, va_list values) { return vprintf(text, values); }
 int by_value(struct entry e) { return e.number; }
 void each(void (*f)(int)) { f(1); }

@@ -1,5 +1,6 @@
 #ifndef STORE_H
 #define STORE_H
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 /* A small library with all kinds of declarations. */
@@ -30,6 +31,10 @@ int make_text(void **out);
 void free_text(void *p);
 int by_value(struct entry e);
 void each(void (*f)(int));
+int gone(int x) __attribute__((unavailable("use half")));
+int print_all(const char *text, va_list values);
+/* Kraken calls the function and not this macro. */
+#define low_byte(n) low_byte(n, 1)
 #define TWICE(x) ((x) * 2)
 static inline int in_header(int x) { char c = x; return c; }
 #endif

@@ -68,6 +68,8 @@ struct Guesses {
     words: HashMap<String, &'static str>,
     /// Which of the possible types is the right one. The first one, if it isn't in here.
     choices: HashMap<Place, usize>,
+    /// The functions that only exist as a macro.
+    macros: HashSet<usize>,
 }
 
 struct CError {
@@ -149,7 +151,7 @@ impl CFile<'_> {
                 return Ok(object.path);
             };
             let errors = read_errors(&output, &source, &lines);
-            for error in &errors {
+            for error in errors.iter().filter(|error| guesses.can_be_macro(error).is_none()) {
                 first_messages.borrow_mut().entry(error.place).or_insert_with(|| error.message.clone());
             }
             if !self.improve(&mut guesses, &errors) {
@@ -200,6 +202,10 @@ impl CFile<'_> {
         }
         let mut done = HashSet::new();
         for error in errors {
+            if let Some(i) = guesses.can_be_macro(error) {
+                found |= guesses.macros.insert(i);
+                continue;
+            }
             let Some((place, ty)) = error.place.and_then(|place| self.with_type(place)) else {
                 continue;
             };
@@ -337,7 +343,11 @@ impl CFile<'_> {
 impl Function<'_> {
     /// Adds the small C function that the program calls instead of this one.
     fn add_to(&self, lines: &mut Lines, i: usize, guesses: &Guesses) {
-        let name = &self.decl.name.name;
+        // With the parentheses, C takes the function and not a macro with the same name.
+        let name = match guesses.macros.contains(&i) {
+            true => self.decl.name.name.clone(),
+            false => format!("({})", self.decl.name.name),
+        };
         let plain = |ty: &Type| if ty.is_c_pointer() { "void *".to_string() } else { guesses.c_type(ty, 0) };
         let params: Vec<String> = self.sig.params.iter().enumerate().map(|(i, (_, ty, _))| format!("{} a{i}", plain(ty))).collect();
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
@@ -382,6 +392,11 @@ impl Function<'_> {
     /// `c` is the type of the function in C, if it is known, and `message` is what clang said first.
     fn wrong(&self, i: usize, errors: &[&CError], message: &str, c: Option<&[String; 2]>, file: &CFile) -> Diagnostic {
         let name = &self.decl.name;
+        if let Some(error) = errors.iter().find(|error| error.message.contains("' is unavailable")) {
+            return Diagnostic::error(format!("the C function `{}` can't be used here", name.name), name.span)
+                .with_code("c-declaration")
+                .with_note(format!("clang: {}", error.message));
+        }
         let title = format!("`{}` is different in \"{}\"", name.name, self.header.name);
         let start = |span: Span| Diagnostic::error(title.clone(), span).with_code("c-declaration");
         let c = c.and_then(|[written, plain]| Some((CSignature::read(written)?, CSignature::read(plain)?)));
@@ -487,6 +502,18 @@ impl Guesses {
         match self.words.get(name) {
             Some(word) => format!("{word} {name}"),
             None => name.to_string(),
+        }
+    }
+
+    /// The function that `error` is about, if there was no function with this name and it can still be a macro.
+    fn can_be_macro(&self, error: &CError) -> Option<usize> {
+        match error.place {
+            Some(Place::Function(i) | Place::NoResult(i))
+                if error.message.starts_with("use of undeclared") && !self.macros.contains(&i) =>
+            {
+                Some(i)
+            }
+            _ => None,
         }
     }
 
@@ -607,8 +634,8 @@ struct CSignature {
 
 impl CSignature {
     fn read(text: &str) -> Option<CSignature> {
-        let text = text.split(" __attribute__").next()?.trim();
-        let inside = text.strip_suffix(')')?;
+        let text = without_attributes(text);
+        let inside = text.trim().strip_suffix(')')?;
         let mut depth = 0;
         let open = inside.rfind(|c| {
             depth += i32::from(c == ')') - i32::from(c == '(');
@@ -636,6 +663,21 @@ impl CSignature {
     }
 }
 
+/// The text of a type without `__attribute__((...))`.
+fn without_attributes(text: &str) -> String {
+    let mut parts = text.split("__attribute__");
+    let mut found = parts.next().unwrap_or_default().trim_end().to_string();
+    for part in parts {
+        let mut depth = 0;
+        let end = part.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            c == ')' && depth == 0
+        });
+        found.push_str(end.map_or("", |end| part[end + 1..].trim_end()));
+    }
+    found
+}
+
 /// `const char *const *`: the name `char`, that it is `const`, and for each `*` whether that is `const`.
 struct CType {
     name: String,
@@ -645,7 +687,7 @@ struct CType {
 
 impl CType {
     fn read(text: &str) -> Option<CType> {
-        if text.contains(['(', '[', ':']) || text == "..." {
+        if text.contains(['(', '[', ':']) || text == "..." || text.contains("va_list") {
             return None;
         }
         let mut parts = text.split('*');

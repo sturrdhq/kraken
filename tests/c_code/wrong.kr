@@ -13,6 +13,8 @@ extern "C" from "store.h" {
     fn turn(w: *i32) -> i32
     fn by_value(e: *entry) -> i32
     fn each(f: *u8)
+    fn gone(x: i32) -> i32
+    fn print_all(text: *u8, values: i32) -> i32
     fn sum_long(items: *i64, n: i32) -> i64
     fn half(x: f64)
     fn halff(x: f64) -> f64
