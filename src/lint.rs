@@ -28,6 +28,8 @@ pub struct Lint {
     /// The rule's name. Warnings can be switched off with `// lint: allow(name)`.
     pub rule: &'static str,
     pub severity: Severity,
+    /// Which mistake of the compiler it is. Unlike `message`, this never depends on the program.
+    pub code: Option<&'static str>,
     pub message: String,
     pub span: Span,
     /// The other places to show, and what to write next to `span`. They can be in other files.
@@ -39,8 +41,6 @@ pub struct Lint {
     pub fix: Option<Fix>,
     /// Editors fade code that isn't used.
     pub unused: bool,
-    /// For a mistake in generic code: the place that uses it with the types it goes wrong for.
-    pub origin: Option<Span>,
 }
 
 impl Lint {
@@ -49,6 +49,7 @@ impl Lint {
         Lint {
             rule,
             severity: Severity::Error,
+            code: error.code,
             message: error.message,
             span: error.span,
             labels: error.labels,
@@ -56,7 +57,6 @@ impl Lint {
             help: error.help,
             fix: None,
             unused: false,
-            origin: error.origin,
         }
     }
 }
@@ -102,14 +102,11 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
             continue;
         };
         let place = project.place(error.span.start);
-        let types = error
-            .notes
-            .pop()
-            .map_or(String::new(), |note| format!("{note}, "));
-        error
-            .notes
-            .push(format!("{types}in the generic code at {place}"));
+        let types = error.notes.pop().map_or(String::new(), |note| format!("{note}, "));
+        error.notes.push(format!("{types}in the generic code at {place}"));
         let span = error.span;
+        // The message itself is there now.
+        error.labels.retain(|label| label.span != origin);
         // What is next to it already says more.
         match error.labels.iter_mut().find(|l| l.span == span) {
             Some(label) if label.message.is_empty() => label.message = "the generic code".into(),
@@ -559,11 +556,9 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
         after: f.params[i].ty.span.end,
         paths: &f.params[i].from,
     };
-    // The code at the very end of the message: "write `-> &str from a, b`".
-    let code = diag
-        .message
-        .strip_suffix('`')
-        .and_then(|m| m.rsplit_once('`'));
+    // The code at the very end of the help: "update the signature to `-> &str from a, b`".
+    let help = diag.help.as_deref().unwrap_or_default();
+    let code = help.strip_suffix('`').and_then(|help| help.rsplit_once('`'));
     let code = code.map_or("", |(_, code)| code);
 
     if let Some((before, sources)) = code.rsplit_once(" from ") {
@@ -591,13 +586,10 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
         sources[bad] = shorter.to_string();
         return Some(clause.rewrite(format!("Change to `{shorter}`"), &sources));
     }
-    if diag.message.ends_with("remove this `from`") {
+    if diag.code == Some("from-not-mutable") {
         return Some(clause.rewrite("Remove this `from`".to_string(), &[]));
     }
-    let removable = ["leave it out of this `from`", "is listed twice"];
-    if removable.iter().any(|end| diag.message.ends_with(end))
-        || diag.message.contains(" can't hold a borrow from `")
-    {
+    if matches!(diag.code, Some("from-own-borrow" | "from-twice" | "from-cannot-hold")) {
         let source = sources.remove(bad);
         let title = match sources.is_empty() {
             true => "Remove this `from`".to_string(),
@@ -819,7 +811,6 @@ fn as_diagnostic(lint: &Lint) -> Diagnostic {
         labels: lint.labels.clone(),
         notes: lint.notes.clone(),
         help: lint.help.clone(),
-        origin: lint.origin,
         ..Diagnostic::error(&lint.message, lint.span)
     }
 }
@@ -1729,8 +1720,7 @@ fn all() -> int fails str {
             .with_label(Span::new(there + 7, there + 9), "over there")
             .with_note("why")
             .with_note("for which types")
-            .with_help("what to do")
-            .with_origin(Span::new(16, 20));
+            .with_help("what to do");
         let lint = Lint::error("error", error.clone());
         for color in [true, false] {
             let style = Style { color };
@@ -1813,12 +1803,13 @@ fn all() -> int fails str {
             errors_in_first(&[b, A, MAIN]),
             [
                 "shapes/b.kr:1:8 duplicate type `Part`, shapes/a.kr:1:6 also defined here",
-                "shapes/b.kr:2:8 duplicate type `Part`",
+                "shapes/b.kr:2:8 duplicate type `Part`, shapes/b.kr:1:8 first defined here",
             ]
         );
         // A function with the name of a type is reported at the function, as in the compiler.
         let b = ("shapes/b.kr", "fn Part() {}");
-        let both = "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`";
+        let both =
+            "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`, shapes/a.kr:1:6 first defined here";
         assert_eq!(errors_in_first(&[b, A, MAIN]), [both]);
         assert_eq!(errors_in_first(&[A, b, MAIN]), [""; 0]);
         // Another module can use the name again, and so can a method.
@@ -1929,9 +1920,9 @@ fn all() -> int fails str {
         let nope = "error: \"text\" has nothing called `nope`";
         let mistakes = [
             "error: type mismatch: expected `i64`, found `&str`",
-            "error: struct `User` has no field `name`",
+            "error: `User` has no field `name`",
             " ::: text.kr:1:40",
-            "  = note: `T` is `User`, in the generic code at text.kr:1:40",
+            "  = note: in `show[User]` (`T` is `User`), in the generic code at text.kr:1:40",
         ];
         let [mismatch, field, there, note] = mistakes;
         let all = messages(&[
@@ -1955,7 +1946,7 @@ fn all() -> int fails str {
                 0
             )
         );
-        let own = messages(&["error: undefined variable `y`"]);
+        let own = messages(&["error: cannot find variable `y`"]);
         assert_eq!(text, (own, 1, 0, 0, 0));
 
         assert_eq!(
@@ -1995,6 +1986,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
+            include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -2328,7 +2320,11 @@ fn use_all(l: L) {
                 "unhandled-none",
                 "handle `none` first: `let value = ... else { return }`",
             ),
-            ("print(U.size(u))", "wrong-arguments", ""),
+            (
+                "print(U.size(u))",
+                "wrong-arguments",
+                "call it on a value: `value.size(...)`",
+            ),
         ];
         for (body, rule, want) in cases {
             assert_eq!(advice(body), (rule, want.to_string()), "{body}");
@@ -2353,6 +2349,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()
@@ -2370,9 +2367,8 @@ fn use_all(l: L) {
                     let after = apply(src, fix.edits);
                     // What stays open also keeps what it borrows, so that can be missing later.
                     let is_kept = |e: &[Diagnostic]| {
-                        let mut all = e.iter();
-                        lint.rule == "closes-right-away"
-                            && all.all(|d| d.message.contains("still uses it when it closes"))
+                        let closes = |note: &String| note.contains("still uses this borrow when it closes");
+                        lint.rule == "closes-right-away" && e.iter().all(|d| d.notes.iter().any(closes))
                     };
                     if check(&after).is_err_and(|e| is_kept(&e)) {
                         continue;
@@ -2796,6 +2792,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
+            include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/values_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -2820,7 +2817,7 @@ fn use_all(l: L) {
         let all = lints(src);
         let lint = all.iter().find(|l| l.severity == Severity::Error);
         let lint = lint.expect("an error");
-        assert_eq!((lint.rule, &lint.help), ("error", &None));
+        assert_eq!((lint.rule, lint.help.as_deref()), ("error", Some("remove this `from`")));
         assert_eq!(
             fixed(src, "error"),
             "fn f(x: &str) {}\nfn main() { f(\"a\") }\n"

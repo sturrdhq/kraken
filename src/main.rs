@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::thread;
 
-use crate::diagnostics::{ColorMode, ErrorFormat, failure_to_json, to_json};
+use crate::diagnostics::{ColorMode, ErrorFormat, Failure, suggest_similar, to_json, why};
 use crate::json::Json;
 use crate::lint::Severity;
 use crate::manifest::Manifest;
@@ -56,90 +56,185 @@ fn main() {
     }
 }
 
+/// A command, for `--help` and after a mistake.
+struct Usage {
+    name: &'static str,
+    text: &'static str,
+    options: &'static [&'static str],
+}
+
+const COMMANDS: [Usage; 13] = [
+    Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
+    Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
+    Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
+    Usage {
+        name: "check",
+        text: "usage: kraken check [file.kr] [--error-format=human|json]",
+        options: &["--error-format"],
+    },
+    Usage { name: "ir", text: "usage: kraken ir <file.kr>", options: &[] },
+    Usage { name: "emit-c", text: "usage: kraken emit-c <file.kr>", options: &[] },
+    Usage {
+        name: "build",
+        text: "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
+        options: &["-o", "--debug", "--release", "--overflow", "--error-format"],
+    },
+    Usage {
+        name: "run",
+        text: "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]",
+        options: &["--debug", "--release", "--overflow"],
+    },
+    Usage {
+        name: "test",
+        text: "usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]",
+        options: &["--filter", "--exact", "--debug", "--release"],
+    },
+    Usage {
+        name: "fmt",
+        text: "usage: kraken fmt [paths] [--check] [--stdin]",
+        options: &["--check", "--stdin"],
+    },
+    Usage {
+        name: "lint",
+        text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
+        options: &["--fix", "--error-format"],
+    },
+    Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
+    Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
+];
+
+const HELP: &str = concat!(
+    "kraken ",
+    env!("CARGO_PKG_VERSION"),
+    "
+usage:
+  kraken new <name>                create a new Kraken project
+  kraken lex <file.kr>             tokenize a Kraken source file
+  kraken ast <file.kr>             parse and print the AST
+  kraken check [file.kr]           type-check and safety-check a project or source file
+  kraken ir <file.kr>              lower to Middle IR (kIR) and print
+  kraken emit-c <file.kr>          generate C11 source to stdout
+  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)
+  kraken run [file.kr] [--debug]   compile and run immediately (--overflow=auto|check|wrap)
+  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
+  kraken fmt [paths]               format files in place (--check, --stdin)
+  kraken lint [paths]              find mistakes and untidy code (--fix)
+  kraken lsp                       start the language server (editors run this)
+  kraken doctor                    check your installation, clang, and standard library
+  kraken --version                 print the compiler version
+
+Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.
+`check`, `build`, and `lint` also take `--error-format=human|json`.
+"
+);
+
+fn usage_of(command: &str) -> &'static str {
+    COMMANDS.iter().find(|known| known.name == command).map_or("", |known| known.text)
+}
+
 fn run_command() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        print_usage();
+    let Some(command) = args.get(1) else {
+        eprint!("{HELP}");
         process::exit(1);
+    };
+    let args = &args[2..];
+    // `kraken test` looks for it by itself, because the pattern after `--filter` can be anything.
+    let asks_for_help = command != "test" && args.iter().any(|arg| arg == "-h" || arg == "--help");
+    if asks_for_help && !usage_of(command).is_empty() {
+        print_usage(command);
+        return;
     }
 
-    match args[1].as_str() {
-        "lex" => {
-            if args.len() != 3 {
-                eprintln!("usage: kraken lex <file.kr>");
-                process::exit(1);
-            }
-            run_lex(&args[2]);
-        }
-        "ast" => {
-            if args.len() != 3 {
-                eprintln!("usage: kraken ast <file.kr>");
-                process::exit(1);
-            }
-            run_ast(&args[2]);
-        }
-        "check" => run_check(&args[2..]),
-        "ir" => {
-            if args.len() != 3 {
-                eprintln!("usage: kraken ir <file.kr>");
-                process::exit(1);
-            }
-            run_ir(&args[2]);
-        }
-        "emit-c" => {
-            if args.len() != 3 {
-                eprintln!("usage: kraken emit-c <file.kr>");
-                process::exit(1);
-            }
-            run_emit_c(&args[2]);
-        }
-        "new" => process::exit(scaffold::run(&args[2..])),
-        "build" => run_build(&args[2..]),
-        "run" => run_exec(&args[2..]),
-        "test" => test_runner::run(&with_project_folder(&args[2..])),
-        "fmt" => run_fmt(&args[2..]),
-        "lint" => run_lint(&args[2..]),
+    match command.as_str() {
+        "lex" => run_lex(only_file(command, args)),
+        "ast" => run_ast(only_file(command, args)),
+        "check" => run_check(args),
+        "ir" => run_ir(only_file(command, args)),
+        "emit-c" => run_emit_c(only_file(command, args)),
+        "new" => process::exit(scaffold::run(args)),
+        "build" => run_build(args),
+        "run" => run_exec(args),
+        "test" => test_runner::run(&with_project_folder(args)),
+        "fmt" => run_fmt(args),
+        "lint" => run_lint(args),
         "lsp" => process::exit(lsp::run()),
         "doctor" => {
-            if args.len() != 2 {
-                eprintln!("usage: kraken doctor");
+            if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+                stop(unknown_option(command, option));
+            }
+            if !args.is_empty() {
+                eprintln!("{}", usage_of(command));
                 process::exit(1);
             }
             process::exit(doctor::run());
         }
         "-V" | "--version" => println!("kraken {}", env!("CARGO_PKG_VERSION")),
-        "-h" | "--help" | "help" => {
-            print_usage();
-        }
-        other => {
-            eprintln!("error: unknown command `{other}`");
-            print_usage();
-            process::exit(1);
-        }
+        // The reader may close early, as `head` does. The same goes for `print_usage`.
+        "-h" | "--help" | "help" => drop(io::stdout().write_all(HELP.as_bytes())),
+        other => stop(unknown_command(other)),
     }
 }
 
-fn print_usage() {
-    eprintln!("Kraken compiler (v0.1)");
-    eprintln!("usage:");
-    eprintln!("  kraken new <name>                create a new Kraken project");
-    eprintln!("  kraken lex <file.kr>             tokenize a Kraken source file");
-    eprintln!("  kraken ast <file.kr>             parse and print the AST");
-    eprintln!("  kraken check [file.kr]           type-check and safety-check a project or source file");
-    eprintln!("  kraken ir <file.kr>              lower to Middle IR (kIR) and print");
-    eprintln!("  kraken emit-c <file.kr>          generate C11 source to stdout");
-    eprintln!("  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)");
-    eprintln!("  kraken run [file.kr] [--debug]   compile and run immediately (--overflow=auto|check|wrap)");
-    eprintln!("  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)");
-    eprintln!("  kraken fmt [paths]               format files in place (--check, --stdin)");
-    eprintln!("  kraken lint [paths]              find mistakes and untidy code (--fix)");
-    eprintln!("  kraken lsp              start the language server (editors run this)");
-    eprintln!("  kraken doctor           check your installation, clang, and standard library");
-    eprintln!("  kraken --version        print the compiler version");
-    eprintln!(
-        "Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path."
-    );
-    eprintln!("`check`, `build`, and `lint` also take `--error-format=human|json`");
+pub fn print_usage(command: &str) {
+    let _ = writeln!(io::stdout(), "{}", usage_of(command));
+}
+
+fn unknown_command(name: &str) -> Failure {
+    let is_option = name.starts_with('-');
+    let found = match is_option {
+        true => Failure::new("unknown-option", format!("unknown option `{name}`")),
+        false => Failure::new("unknown-command", format!("unknown command `{name}`")),
+    };
+    if !is_option && name.ends_with(".kr") {
+        return found.with_help(format!("run `kraken run {name}` to compile and run it"));
+    }
+    let similar = match name {
+        "version" => Some("--version".to_string()),
+        _ if is_option => suggest_similar(name, ["--version", "-V", "--help", "-h"]),
+        _ => suggest_similar(name, COMMANDS.iter().map(|known| known.name).chain(["help"])),
+    };
+    found.with_help(match similar {
+        Some(better) => format!("did you mean `{better}`?"),
+        None if is_option => "run `kraken --help` to see available commands and options".to_string(),
+        None => "run `kraken --help` to see available commands".to_string(),
+    })
+}
+
+/// The error for an option that `command` doesn't have.
+pub fn unknown_option(command: &str, option: &str) -> Failure {
+    let found = Failure::new("unknown-option", format!("unknown option `{option}`"));
+    let known = COMMANDS.iter().find(|known| known.name == command).map_or(&[][..], |known| known.options);
+    let name = option.split('=').next().unwrap_or(option);
+    match suggest_similar(name, known.iter().copied().chain(["--help"])) {
+        Some(better) => found.with_help(format!("did you mean `{better}`?")),
+        None => found.with_usage(usage_of(command)),
+    }
+}
+
+fn too_many_files(command: &str) -> Failure {
+    Failure::new("too-many-arguments", "expected a single source file").with_usage(usage_of(command))
+}
+
+/// The file for a command that takes exactly one, and no options.
+fn only_file<'a>(command: &str, args: &'a [String]) -> &'a str {
+    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+        stop(unknown_option(command, option));
+    }
+    match args {
+        [file] => file,
+        [] => {
+            eprintln!("{}", usage_of(command));
+            process::exit(1);
+        }
+        _ => stop(too_many_files(command)),
+    }
+}
+
+/// Says what went wrong, and stops.
+fn stop(failure: Failure) -> ! {
+    eprint!("{}", failure.render());
+    process::exit(1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,10 +268,7 @@ impl OverflowMode {
 fn read_source(path: &str) -> SourceFile {
     match fs::read_to_string(path) {
         Ok(s) => SourceFile::new(path, s),
-        Err(err) => {
-            eprintln!("error: could not read `{path}`: {err}");
-            process::exit(1);
-        }
+        Err(err) => stop(Failure::unreadable(path, &err)),
     }
 }
 
@@ -192,8 +284,7 @@ fn write_stdout_line(out: &mut impl Write, line: &str) -> bool {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => false,
         Err(err) => {
-            eprintln!("error: failed writing output: {err}");
-            process::exit(1);
+            stop(Failure::new("unwritable-output", format!("could not write output: {}", why(&err))));
         }
     }
 }
@@ -249,17 +340,28 @@ fn error_format(args: &[String], i: &mut usize) -> Option<ErrorFormat> {
         "" => {
             *i += 1;
             args.get(*i).map(String::as_str).unwrap_or_else(|| {
-                eprintln!("error: `--error-format` requires a format (`human` or `json`)");
-                process::exit(1);
+                stop(Failure::new("missing-value", "`--error-format` requires a format (`human` or `json`)"))
             })
         }
         value => value.strip_prefix('=')?,
     };
     *i += 1;
-    Some(ErrorFormat::parse(value).unwrap_or_else(|err| {
-        eprintln!("error: {err}");
-        process::exit(1);
-    }))
+    Some(ErrorFormat::parse(value).unwrap_or_else(|err| stop(Failure::new("invalid-value", err))))
+}
+
+/// The value of `--overflow` if that is the option at `args[*i]`. Moves `i` behind it.
+fn overflow_mode(args: &[String], i: &mut usize) -> Option<OverflowMode> {
+    let value = match args[*i].strip_prefix("--overflow")? {
+        "" => {
+            *i += 1;
+            args.get(*i).map(String::as_str).unwrap_or_else(|| {
+                stop(Failure::new("missing-value", "`--overflow` requires a mode (`auto`, `check`, or `wrap`)"))
+            })
+        }
+        value => value.strip_prefix('=')?,
+    };
+    *i += 1;
+    Some(OverflowMode::parse(value).unwrap_or_else(|err| stop(Failure::new("invalid-value", err))))
 }
 
 /// Ignores errors, because the reader may close early, as `head` does.
@@ -267,25 +369,21 @@ fn print_json(found: Vec<Json>) {
     let _ = writeln!(io::stdout(), "{}", Json::Arr(found));
 }
 
-/// Says what went wrong, and stops. `path` is the file that this is about.
-fn fail(format: ErrorFormat, path: &str, message: &str) -> ! {
+/// Says what went wrong, and stops.
+fn fail(format: ErrorFormat, failure: Failure) -> ! {
     match format {
-        ErrorFormat::Human => eprintln!("error: {message}"),
-        ErrorFormat::Json => print_json(vec![failure_to_json(Some(path), message)]),
+        ErrorFormat::Human => stop(failure),
+        ErrorFormat::Json => print_json(vec![failure.to_json()]),
     }
     process::exit(1)
 }
 
 /// The project that the current folder is in, for a command without a file. Stops if there is none, or if
 /// something is wrong with its `kraken.toml`.
-fn open_project(usage: &str, format: ErrorFormat) -> Manifest {
+fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     let Some(root) = manifest::find_root() else {
         let message = "no file was given, and no `kraken.toml` was found in this folder or any parent folder";
-        match format {
-            ErrorFormat::Human => eprintln!("error: {message}\n{usage}"),
-            ErrorFormat::Json => print_json(vec![failure_to_json(None, message)]),
-        }
-        process::exit(1);
+        fail(format, Failure::new("no-project", message).with_usage(usage_of(command)));
     };
     manifest::load(root).unwrap_or_else(|problem| {
         match format {
@@ -320,7 +418,7 @@ fn project_folder() -> Option<String> {
 fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry) {
     let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
         Ok(project) => project,
-        Err(err) => fail(format, path, &format!("could not read `{path}`: {err}")),
+        Err(err) => fail(format, Failure::unreadable(path, &err)),
     };
     let style = ColorMode::Auto.style(io::stderr().is_terminal());
     let stop_after = |errors: &[&Diagnostic]| {
@@ -356,18 +454,15 @@ fn run_check(args: &[String]) {
             continue;
         }
         if args[i].starts_with('-') {
-            eprintln!("error: unknown option `{}`", args[i]);
-            process::exit(1);
+            stop(unknown_option("check", &args[i]));
         }
         if input.replace(&args[i]).is_some() {
-            eprintln!("error: expected a single source file");
-            process::exit(1);
+            stop(too_many_files("check"));
         }
         i += 1;
     }
     let path = input.map(str::to_string).unwrap_or_else(|| {
-        let usage = "usage: kraken check [file.kr] [--error-format=human|json]";
-        open_project(usage, format).entry.display().to_string()
+        open_project("check", format).entry.display().to_string()
     });
 
     let (_, registry) = check_program(&path, format);
@@ -376,10 +471,10 @@ fn run_check(args: &[String]) {
         return;
     }
     println!(
-        "ok: {path} ({} structs, {} enums, {} functions)",
-        registry.structs.len(),
-        registry.enums.len(),
-        registry.functions.len()
+        "ok: {path} ({}, {}, {})",
+        count(registry.structs.len(), "struct"),
+        count(registry.enums.len(), "enum"),
+        count(registry.functions.len(), "function")
     );
 }
 
@@ -397,10 +492,11 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
     let (program, registry) = check_program(path, format);
     let module = ir::lower(&program, &registry);
     if let Err(errs) = ir::verify(&module) {
-        let errs = errs.iter().map(|e| format!("internal IR error: {e}"));
+        let failure = |e| Failure::new("internal-error", format!("internal IR error: {e}")).in_file(path);
+        let errs = errs.iter().map(failure);
         match format {
-            ErrorFormat::Human => errs.for_each(|e| eprintln!("{e}")),
-            ErrorFormat::Json => print_json(errs.map(|e| failure_to_json(Some(path), &e)).collect()),
+            ErrorFormat::Human => errs.for_each(|e| eprint!("{}", e.render())),
+            ErrorFormat::Json => print_json(errs.map(|e| e.to_json()).collect()),
         }
         process::exit(1);
     }
@@ -427,13 +523,16 @@ fn run_build(args: &[String]) {
             format = value;
             continue;
         }
+        if let Some(mode) = overflow_mode(args, &mut i) {
+            overflow = Some(mode);
+            continue;
+        }
         match args[i].as_str() {
             "-o" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `-o` requires an output path");
-                    process::exit(1);
-                }
-                output = Some(PathBuf::from(&args[i + 1]));
+                let Some(path) = args.get(i + 1).filter(|path| !path.is_empty()) else {
+                    stop(Failure::new("missing-value", "`-o` requires an output path"));
+                };
+                output = Some(PathBuf::from(path));
                 i += 2;
             }
             "--debug" => {
@@ -444,39 +543,12 @@ fn run_build(args: &[String]) {
                 release = true;
                 i += 1;
             }
-            "--overflow" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--overflow` requires a mode (`auto`, `check`, or `wrap`)");
-                    process::exit(1);
-                }
-                overflow = match OverflowMode::parse(&args[i + 1]) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                };
-                i += 2;
-            }
-            flag if flag.starts_with("--overflow=") => {
-                let val = &flag["--overflow=".len()..];
-                overflow = match OverflowMode::parse(val) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                };
-                i += 1;
-            }
             flag if flag.starts_with('-') => {
-                eprintln!("error: unknown option `{flag}`");
-                process::exit(1);
+                stop(unknown_option("build", flag));
             }
             path => {
                 if input.is_some() {
-                    eprintln!("error: expected a single source file");
-                    process::exit(1);
+                    stop(too_many_files("build"));
                 }
                 input = Some(path.to_string());
                 i += 1;
@@ -486,21 +558,21 @@ fn run_build(args: &[String]) {
 
     let mut project = None;
     let path = input.unwrap_or_else(|| {
-        let usage = "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]";
-        project.insert(open_project(usage, format)).entry.display().to_string()
+        project.insert(open_project("build", format)).entry.display().to_string()
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
     let (module, registry) = compile_to_ir(&path, format);
     if !module.functions.iter().any(|f| f.name == "main") {
-        fail(format, &path, &format!("`{path}` has no `fn main()` entry point"));
+        fail(format, no_main(&path));
     }
     let out_bin = output.unwrap_or_else(|| {
         if let Some(project) = &project {
             let folder = project.root.join("target");
             if let Err(err) = fs::create_dir_all(&folder) {
                 let shown = folder.display().to_string();
-                fail(format, &shown, &format!("could not create `{shown}`: {err}"));
+                let message = format!("could not create `{shown}`: {}", why(&err));
+                fail(format, Failure::new("unwritable-file", message).in_file(&shown));
             }
             return folder.join(&project.name);
         }
@@ -517,7 +589,10 @@ fn run_build(args: &[String]) {
     if same_file {
         let out = out_bin.display();
         let message = format!("output path `{out}` would overwrite source file `{path}` (pass `-o <output>`)");
-        fail(format, &path, &message);
+        fail(format, Failure::new("output-path", message).in_file(&path));
+    }
+    if let Some(problem) = output_problem(&out_bin) {
+        fail(format, problem.in_file(&path));
     }
     if let Err(err) = parallel_build::build_native(
         &module,
@@ -528,12 +603,38 @@ fn run_build(args: &[String]) {
         false,
         false,
     ) {
-        fail(format, &path, &err);
+        fail(format, err.in_file(&path));
     }
     match format {
         ErrorFormat::Human => println!("built: {}", out_bin.display()),
         ErrorFormat::Json => print_json(Vec::new()),
     }
+}
+
+fn no_main(path: &str) -> Failure {
+    Failure::new("no-main", format!("`{path}` has no `fn main()` entry point"))
+        .with_help(format!("add `fn main() {{ ... }}`, or use `kraken check {path}` to check a library file"))
+        .in_file(path)
+}
+
+/// Why no program can be written to `out`, if `clang` would only say so in its own words.
+fn output_problem(out: &Path) -> Option<Failure> {
+    let shown = out.display();
+    if out.is_dir() {
+        return Some(Failure::new("output-path", format!("output path `{shown}` is a folder, not a file")));
+    }
+    let parent = out.parent().filter(|parent| !parent.as_os_str().is_empty() && !parent.is_dir())?;
+    // With `a/b/bin`, `a` can be a file.
+    if let Some(file) = parent.ancestors().find(|folder| folder.is_file()) {
+        let file = file.display();
+        let message = format!("output path `{shown}` cannot be created because `{file}` is a file, not a folder");
+        return Some(Failure::new("output-path", message));
+    }
+    let parent = parent.display();
+    Some(
+        Failure::new("output-path", format!("output folder `{parent}` does not exist"))
+            .with_help(format!("create `{parent}` first, or pass a different path to `-o`")),
+    )
 }
 
 fn run_exec(args: &[String]) {
@@ -543,6 +644,10 @@ fn run_exec(args: &[String]) {
 
     let mut i = 0;
     while i < args.len() {
+        if let Some(mode) = overflow_mode(args, &mut i) {
+            overflow = Some(mode);
+            continue;
+        }
         match args[i].as_str() {
             "--debug" => {
                 release = false;
@@ -552,39 +657,12 @@ fn run_exec(args: &[String]) {
                 release = true;
                 i += 1;
             }
-            "--overflow" => {
-                if i + 1 >= args.len() {
-                    eprintln!("error: `--overflow` requires a mode (`auto`, `check`, or `wrap`)");
-                    process::exit(1);
-                }
-                overflow = match OverflowMode::parse(&args[i + 1]) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                };
-                i += 2;
-            }
-            flag if flag.starts_with("--overflow=") => {
-                let val = &flag["--overflow=".len()..];
-                overflow = match OverflowMode::parse(val) {
-                    Ok(m) => Some(m),
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        process::exit(1);
-                    }
-                };
-                i += 1;
-            }
             flag if flag.starts_with('-') => {
-                eprintln!("error: unknown option `{flag}`");
-                process::exit(1);
+                stop(unknown_option("run", flag));
             }
             path => {
                 if input.is_some() {
-                    eprintln!("error: expected a single source file");
-                    process::exit(1);
+                    stop(too_many_files("run"));
                 }
                 input = Some(path.to_string());
                 i += 1;
@@ -593,14 +671,12 @@ fn run_exec(args: &[String]) {
     }
     let mut project = None;
     let path = input.unwrap_or_else(|| {
-        let usage = "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]";
-        project.insert(open_project(usage, ErrorFormat::Human)).entry.display().to_string()
+        project.insert(open_project("run", ErrorFormat::Human)).entry.display().to_string()
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
     let (module, registry) = compile_to_ir(&path, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
-        eprintln!("error: `{path}` has no `fn main()` entry point");
-        process::exit(1);
+        stop(no_main(&path));
     }
     let pid = process::id();
     let nanos = std::time::SystemTime::now()
@@ -617,16 +693,14 @@ fn run_exec(args: &[String]) {
         false,
         false,
     ) {
-        eprintln!("error: {err}");
-        process::exit(1);
+        stop(err);
     }
     let status = Command::new(&tmp_bin).status();
     let _ = fs::remove_file(&tmp_bin);
     match status {
         Ok(st) => process::exit(st.code().unwrap_or(1)),
         Err(err) => {
-            eprintln!("error: failed to run compiled binary: {err}");
-            process::exit(1);
+            stop(Failure::new("cannot-run", format!("could not run compiled program: {}", why(&err))));
         }
     }
 }
@@ -672,8 +746,7 @@ fn run_fmt(args: &[String]) {
             "--check" => check = true,
             "--stdin" => stdin = true,
             flag if flag.starts_with('-') => {
-                eprintln!("error: unknown option `{flag}`\nusage: kraken fmt [paths] [--check] [--stdin]");
-                process::exit(1);
+                stop(unknown_option("fmt", flag));
             }
             path => paths.push(path),
         }
@@ -682,8 +755,7 @@ fn run_fmt(args: &[String]) {
     if stdin {
         let mut src = String::new();
         if let Err(err) = io::stdin().read_to_string(&mut src) {
-            eprintln!("error: could not read standard input: {err}");
-            process::exit(1);
+            stop(Failure::new("unreadable-file", format!("could not read standard input: {}", why(&err))));
         }
         let file = SourceFile::new("<stdin>", src);
         match format_or_report(&file) {
@@ -705,7 +777,7 @@ fn run_fmt(args: &[String]) {
         let file = match fs::read_to_string(path) {
             Ok(src) => SourceFile::new(path.as_str(), src),
             Err(err) => {
-                eprintln!("error: could not read `{path}`: {err}");
+                eprint!("{}", Failure::unreadable(path, &err).render());
                 failed += 1;
                 continue;
             }
@@ -723,7 +795,7 @@ fn run_fmt(args: &[String]) {
                     println!("formatted: {path}");
                 }
                 Err(err) => {
-                    eprintln!("error: could not write `{path}`: {err}");
+                    eprintln!("error: could not write `{path}`: {}", why(&err));
                     failed += 1;
                 }
             },
@@ -746,7 +818,7 @@ fn format_or_report(file: &SourceFile) -> Option<String> {
         }
         Err(format::FormatError::Mismatch) => {
             eprintln!(
-                "error: `{}` was left alone, because formatting it would have changed the program. This is a bug in `kraken fmt`.",
+                "error: `{}` was left alone because formatting it would have changed the program. This is a bug in `kraken fmt`.",
                 file.name
             );
             None
@@ -767,10 +839,7 @@ fn run_lint(args: &[String]) {
         match args[i].as_str() {
             "--fix" => fix = true,
             flag if flag.starts_with('-') => {
-                eprintln!(
-                    "error: unknown option `{flag}`\nusage: kraken lint [paths] [--fix] [--error-format=human|json]"
-                );
-                process::exit(1);
+                stop(unknown_option("lint", flag));
             }
             path => paths.push(path),
         }

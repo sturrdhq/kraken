@@ -1,0 +1,79 @@
+// The shortest way to a server: one function that answers everything.
+import { Request, Response, ServerConfig, Status, serve_with } from "http"
+import "std/net"
+import "std/os"
+import "std/sync"
+
+fn hello(request: &Request) -> Response {
+    return Response.text(Status.Ok, &f"{request.path} for {request.peer_ip}\n")
+}
+
+/// Returns a port that nobody uses. The system itself never gives these to other programs.
+fn free_port() -> u16 fails str {
+    let mut port = 20000u16
+    for byte in os.random_bytes(8) { port += byte as u16 * 4u16 }
+    while true {
+        let mut listener = net.TcpListener.bind("127.0.0.1", port) else _ {
+            port += 1u16
+            if port == 32000u16 { fail str("there is no free port") }
+            continue
+        }
+        listener.close_now()
+        return port
+    }
+}
+
+fn visit(port: u16) {
+    visit_all(port) else err {
+        print(err)
+        return
+    }
+}
+
+fn visit_all(port: u16) fails str {
+    try ask(port)
+    try net.stop()
+}
+
+fn ask(port: u16) fails str {
+    // The server may need a moment to start.
+    for i in 0..1000 {
+        let mut stream = net.TcpStream.connect("127.0.0.1", port, 5000) else err {
+            if i == 999 { fail err }
+            sync.sleep_ms(10)
+            continue
+        }
+        try stream.write_str("GET /a%20b HTTP/1.0\r\n\r\n", 5000)
+        let mut bytes: [u8] = []
+        while (try stream.read(&mut bytes, 4096, 10000)) > 0 {}
+        let mut answer = str("")
+        for byte in &bytes { answer.push(byte as char) }
+        for line in answer.split("\r\n") { print(line.trim()) }
+        return
+    }
+}
+
+fn start() fails str {
+    let port = try free_port()
+    let mut config = ServerConfig.standard()
+    config.add_date_header = false
+    sync.spawn1(visit, port)
+    try serve_with("127.0.0.1", port, config, hello)
+    print("the server has stopped")
+}
+
+fn main() {
+    start() else err {
+        print(err)
+        return
+    }
+}
+
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 19
+//> connection: close
+//>
+//> /a b for 127.0.0.1
+//> the server has stopped

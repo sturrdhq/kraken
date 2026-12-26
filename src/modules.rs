@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 use crate::ast::{Ident, Import, Item, Program};
-use crate::diagnostics::{self, ColorMode, suggest_similar};
+use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
 use crate::{checker, lexer, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
@@ -89,8 +89,7 @@ impl Project {
     /// The same, in the colours of a terminal.
     pub fn render_with(&self, diagnostic: &Diagnostic, style: &Style) -> String {
         let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
-        let origin = diagnostic.origin.map(|origin| self.place(origin.start));
-        diagnostics::render(diagnostic, &files, origin, style)
+        diagnostics::render(diagnostic, &files, style)
     }
 
     /// `src/main.kr:3:5`.
@@ -340,7 +339,8 @@ impl Loader<'_> {
                 Err(err) => {
                     let mut file = self.parse(path, String::new(), module);
                     let place = Span::new(file.start, file.start);
-                    file.errors.push(Diagnostic::error(format!("could not read this file: {err}"), place));
+                    let message = format!("could not read this file: {}", why_unreadable(&err));
+                    file.errors.push(Diagnostic::error(message, place).with_code("unreadable-file"));
                     file
                 }
             };
@@ -434,7 +434,7 @@ impl Loader<'_> {
     }
 
     fn self_import_error(&self, name: &str, span: Span, own: usize) -> Diagnostic {
-        let error = |message: String| Diagnostic::error(message, span);
+        let error = |message: String| Diagnostic::error(message, span).with_code("self-import");
         match self.project.modules[own].files.len() {
             1 => error(format!("module \"{name}\" cannot import itself")),
             _ => error(format!("this file is already part of module \"{name}\""))
@@ -504,10 +504,11 @@ impl Loader<'_> {
     /// The mistake to show for an import of a module that isn't there.
     fn explain(&mut self, why: Why, path: &Ident, own: usize) -> Diagnostic {
         let error = |message: String| Diagnostic::error(message, path.span);
-        let missing = error(format!("cannot find module \"{}\"", path.name));
+        let missing = unknown_module(path);
         match why {
             Why::Ambiguous(name) => {
                 error(format!("ambiguous module \"{name}\": both `{name}.kr` and `{name}/` exist"))
+                    .with_code("ambiguous-module")
                     .with_help(format!("rename one of them, or move `{name}.kr` into `{name}/`"))
             }
             Why::PartOf { module, source } => {
@@ -530,7 +531,8 @@ impl Loader<'_> {
                 })
             }
             Why::Empty(folder) => {
-                let problem = error(format!("folder `{}` has no `.kr` files", shown(&folder)));
+                let message = format!("folder `{}` has no `.kr` files", shown(&folder));
+                let problem = error(message).with_code("empty-module");
                 let inside = self.folders_in(&folder).into_iter().map(|name| format!("{}/{name}", path.name));
                 match inside.collect::<Vec<_>>().iter().find(|module| self.can_import(module, own)) {
                     Some(module) => problem
@@ -751,7 +753,9 @@ fn cycle(project: &Project, steps: &[(usize, usize, Span)]) -> Diagnostic {
     let name = |module: usize| format!("\"{}\"", project.modules[module].path);
     let (&(from, to, span), others) = steps.split_last().expect("a cycle has a step");
     let message = format!("import cycle: {} leads back to {}", name(to), name(from));
-    let mut problem = Diagnostic::error(message, span).with_primary_label("completes the cycle");
+    let mut problem = Diagnostic::error(message, span)
+        .with_code("import-cycle")
+        .with_primary_label("completes the cycle");
     let others = &others[..others.len().min(MAX_CYCLE - 1)];
     for &(_, next, span) in others {
         problem = problem.with_label(span, format!("imports {}", name(next)));
@@ -778,6 +782,7 @@ fn std_part_of(sub: &str) -> Option<(&str, String)> {
 
 fn std_root_error(path: &Ident) -> Diagnostic {
     let mut problem = Diagnostic::error("`std` is the standard library, not a module", path.span)
+        .with_code("not-a-module")
         .with_note(format!("available standard library modules: {}", stdlib::available_list()));
     if let Some(&first) = stdlib::module_names().first() {
         problem = problem.with_help(format!(
@@ -787,23 +792,22 @@ fn std_root_error(path: &Ident) -> Diagnostic {
     problem
 }
 
+fn unknown_module(path: &Ident) -> Diagnostic {
+    Diagnostic::error(format!("cannot find module \"{}\"", path.name), path.span).with_code("unknown-module")
+}
+
 fn unknown_std_error(sub: &str, path: &Ident) -> Diagnostic {
-    let mut problem = Diagnostic::error(format!("cannot find module \"{}\"", path.name), path.span);
+    let problem = unknown_module(path);
     if let Some((module, source)) = std_part_of(sub) {
         let full = format!("std/{module}");
         return problem
             .with_note(part_of(&full, &source))
-            .with_note(format!("available standard library modules: {}", stdlib::available_list()))
             .with_help(format!("write `import \"{full}\"`"));
     }
-    problem = problem.with_note(format!(
-        "available standard library modules: {}",
-        stdlib::available_list()
-    ));
-    if let Some(better) = suggest_similar(sub, stdlib::module_names()) {
-        problem = problem.with_help(format!("did you mean `\"std/{better}\"`?"));
+    match suggest_similar(sub, stdlib::module_names()) {
+        Some(better) => problem.with_help(format!("did you mean `\"std/{better}\"`?")),
+        None => problem.with_note(format!("available standard library modules: {}", stdlib::available_list())),
     }
-    problem
 }
 
 fn part_of(module: &str, source: &str) -> String {
@@ -820,7 +824,8 @@ fn with_part(parts: &[&str], at: usize, part: &str) -> String {
 /// What is wrong with the text after `import`, if it can't be a path at all.
 fn wrong_path(path: &Ident) -> Option<Diagnostic> {
     let Ident { name, span, .. } = path;
-    let error = |message: &str| Some(Diagnostic::error(message, *span));
+    let wrong = |message: &str, span: Span| Diagnostic::error(message, span).with_code("module-path");
+    let error = |message: &str| Some(wrong(message, *span));
     if name.is_empty() {
         return error("empty module path");
     }
@@ -850,11 +855,11 @@ fn wrong_path(path: &Ident) -> Option<Diagnostic> {
         if !is_name || part.starts_with(|c: char| c.is_ascii_digit()) {
             let message = format!("`{}` is not a valid module name", part.escape_debug());
             let help = "use only letters, digits, and `_`, and do not start with a digit";
-            return Some(Diagnostic::error(message, here).with_help(help));
+            return Some(wrong(&message, here).with_help(help));
         }
         if TokenKind::keyword(part).is_some() {
             let message = format!("`{part}` is a keyword and cannot be used as a module name");
-            return Some(Diagnostic::error(message, here));
+            return Some(wrong(&message, here));
         }
     }
     None
@@ -975,8 +980,7 @@ pub(crate) mod tests {
         let diagnostic = Diagnostic::error("headline", span(1, "one"))
             .with_label(span(2, "two"), "last")
             .with_label(span(0, "main"), "first")
-            .with_note("note")
-            .with_origin(span(0, "\"b\""));
+            .with_note("note");
         let expected = "error: headline
  --> /no-such-folder/a.kr:2:4
   |
@@ -992,7 +996,7 @@ pub(crate) mod tests {
   |
 1 | fn two() {}
   |    --- last
-  = note: note, because of /no-such-folder/main.kr:2:8";
+  = note: note";
         assert_eq!(project.render(&diagnostic), expected);
         let colored = project.render_with(&diagnostic, &ColorMode::Always.style(false));
         assert!(colored.contains("\x1b[") && !expected.contains('\x1b'), "{colored}");
@@ -1345,17 +1349,15 @@ pub(crate) mod tests {
         );
         assert_eq!(
             with("\"std/htp\""),
-            format!("cannot find module \"std/htp\" | available standard library modules: {avail} | help: did you mean `\"std/http\"`?")
+            "cannot find module \"std/htp\" | help: did you mean `\"std/http\"`?"
         );
         assert_eq!(
             with("\"std/HTTP\""),
-            format!("cannot find module \"std/HTTP\" | available standard library modules: {avail} | help: did you mean `\"std/http\"`?")
+            "cannot find module \"std/HTTP\" | help: did you mean `\"std/http\"`?"
         );
         assert_eq!(
             with("\"std/http/mime\""),
-            format!(
-                "cannot find module \"std/http/mime\" | `std/http/mime.kr` is part of module \"std/http\", not a separate module | available standard library modules: {avail} | help: write `import \"std/http\"`"
-            )
+            "cannot find module \"std/http/mime\" | `std/http/mime.kr` is part of module \"std/http\", not a separate module | help: write `import \"std/http\"`"
         );
         assert_eq!(
             with("\"std/http/mime.kr\""),

@@ -419,7 +419,7 @@ fn const_errors_cycles_mutation_types_and_non_const_initializers() {
         "swap_const_array",
         &[("main.kr", "const A: [u32; 2] = [1, 2]\nfn main() { A.swap(0, 1) }\n")],
     );
-    assert!(err.contains("immutable fixed array"), "{err}");
+    assert!(err.contains("cannot call `.swap()` on a constant"), "{err}");
 
     // Duplicate const and name conflict with fn/type rejected.
     let err = check_err(

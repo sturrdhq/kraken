@@ -7,6 +7,8 @@
 #ifndef KR_STD_OS
 #define KR_STD_OS
 
+#include <fcntl.h>
+#include <limits.h>
 #include <sched.h>
 
 extern char** environ;
@@ -52,6 +54,56 @@ KR_UNUSED static int kr_env_get(KrStrView name, bool* found, KrStr* out) {
     if (value == NULL) return 0;
     *found = true;
     return kr_sys_text(value, out);
+}
+
+typedef struct KrEnvEntry {
+    const char* text; /* NAME=value */
+    size_t name;      /* how long the name is */
+    size_t at;
+} KrEnvEntry;
+
+/* By name, and the same name in the order of the system. */
+KR_UNUSED static int kr_env_by_name(const void* a, const void* b) {
+    const KrEnvEntry* x = (const KrEnvEntry*)a;
+    const KrEnvEntry* y = (const KrEnvEntry*)b;
+    int order = memcmp(x->text, y->text, x->name < y->name ? x->name : y->name);
+    if (order != 0) return order;
+    if (x->name != y->name) return x->name < y->name ? -1 : 1;
+    return x->at < y->at ? -1 : x->at > y->at;
+}
+
+/* All variables, sorted by name. `values` has the value of each one in `names`. This gives
+ * the same as `kr_env_get`: if a name is there twice, only the first one counts. */
+KR_UNUSED static int kr_os_env_all(KrStrs* names, KrStrs* values) {
+    *names = (KrStrs){NULL, 0, 0};
+    *values = (KrStrs){NULL, 0, 0};
+    size_t most = 0;
+    while (environ != NULL && environ[most] != NULL) most++;
+    if (most == 0) return 0;
+    KrEnvEntry* all = (KrEnvEntry*)kr_xmalloc(most * sizeof(KrEnvEntry));
+    size_t len = 0;
+    for (size_t i = 0; i < most; i++) {
+        const char* equals = strchr(environ[i], '=');
+        if (equals == NULL || equals == environ[i]) continue; /* it has no name */
+        all[len++] = (KrEnvEntry){environ[i], (size_t)(equals - environ[i]), i};
+    }
+    if (len > 1) qsort(all, len, sizeof(KrEnvEntry), kr_env_by_name);
+    int err = 0;
+    for (size_t i = 0; i < len && err == 0; i++) {
+        KrStrView name = kr_strview_lit(all[i].text, all[i].name);
+        if (names->len > 0 && kr_strview_eq(kr_str_as_view(&names->data[names->len - 1u]), name)) continue;
+        KrStr value;
+        err = kr_utf8_valid(name) ? kr_sys_text(all[i].text + all[i].name + 1, &value) : KR_ERR_NOT_TEXT;
+        if (err != 0) break;
+        kr_strs_add(names, kr_str_from_view(name));
+        kr_strs_add(values, value);
+    }
+    kr_free(all, most * sizeof(KrEnvEntry));
+    if (err != 0) {
+        kr_strs_drop(names);
+        kr_strs_drop(values);
+    }
+    return err;
 }
 
 /* ---- The current folder ---- */
@@ -106,8 +158,112 @@ KR_UNUSED static size_t kr_processors(void) {
 }
 #endif
 
-/* How many processors this program may use, at least 1. */
-KR_UNUSED static int64_t kr_os_cpu_count(void) { return (int64_t)kr_processors(); }
+#if defined(__linux__)
+/* Reads a small file of the system as text. Returns false if there is none. */
+KR_UNUSED static bool kr_os_small_file(const char* name, char* out, size_t room) {
+    int fd;
+    do fd = open(name, O_RDONLY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    size_t len = 0;
+    ssize_t n;
+    do {
+        n = read(fd, out + len, room - 1u - len);
+        if (n > 0) len += (size_t)n;
+    } while (n > 0 || (n < 0 && errno == EINTR));
+    close(fd);
+    out[len] = 0;
+    return n == 0;
+}
+
+/* The limit of this one group in whole processors, rounded down, or INT64_MAX. In `old`
+ * systems (cgroup v1) it is in two files. */
+KR_UNUSED static int64_t kr_os_cpu_limit_of(const char* group, bool old) {
+    char name[PATH_MAX + 32];
+    char text[64];
+    char* end;
+    snprintf(name, sizeof(name), "%s/%s", group, old ? "cpu.cfs_quota_us" : "cpu.max");
+    if (!kr_os_small_file(name, text, sizeof(text))) return INT64_MAX;
+    long long time = strtoll(text, &end, 10); /* "max" or -1 if there is no limit */
+    if (end == text || time <= 0) return INT64_MAX;
+    if (old) {
+        snprintf(name, sizeof(name), "%s/cpu.cfs_period_us", group);
+        if (!kr_os_small_file(name, text, sizeof(text))) return INT64_MAX;
+        end = text;
+    }
+    long long period = strtoll(end, NULL, 10);
+    return period > 0 ? time / period : INT64_MAX;
+}
+
+/* A container or a service can have less processor time than the computer has. Each group is
+ * a folder in `root`, and all groups around ours count too. `mine` is a file that says which
+ * one is ours, with lines like "4:cpu,cpuacct:/a/b" (v1) and "0::/a/b" (v2).
+ *
+ * The rules are those of `available_parallelism` in Rust, but this only looks in the usual
+ * place for the groups. */
+KR_UNUSED static int64_t kr_os_cpu_limit(const char* root, const char* mine) {
+    char text[8192];
+    char group[PATH_MAX];
+    const char* path = NULL;
+    bool old = false;
+    if (!kr_os_small_file(mine, text, sizeof(text))) return INT64_MAX;
+    for (char *next, *line = text; line != NULL; line = next) {
+        next = strchr(line, '\n');
+        if (next != NULL) *next++ = 0;
+        char* names = strchr(line, ':');
+        char* folder = names == NULL ? NULL : strchr(names + 1, ':');
+        if (folder == NULL) continue;
+        *names = ','; /* so that every name starts with one */
+        *folder = 0;
+        bool cpu = false;
+        for (char* name = names; name != NULL; name = strchr(name + 1, ',')) {
+            if (strcmp(name, ",cpu") == 0 || strncmp(name, ",cpu,", 5) == 0) cpu = true;
+        }
+        /* If there are both, v1 has the processors. */
+        if (cpu || (names[1] == 0 && !old)) {
+            path = folder + 1;
+            old = cpu;
+        }
+    }
+    if (path == NULL) return INT64_MAX;
+    int top = snprintf(group, sizeof(group), "%s%s", root, old ? "/cpu" : "");
+    if (old && access(group, F_OK) != 0) {
+        top = snprintf(group, sizeof(group), "%s/cpu,cpuacct", root);
+    }
+    int len = top + snprintf(group + top, sizeof(group) - (size_t)top, "%s", path);
+    if (len >= (int)sizeof(group)) return INT64_MAX;
+    int64_t least = INT64_MAX;
+    for (;;) {
+        int64_t limit = kr_os_cpu_limit_of(group, old);
+        if (limit < least) least = limit;
+        if (len <= top) return least;
+        /* The group around it. In a container, some of these folders are not there. */
+        do len--;
+        while (len > top && group[len] != '/');
+        group[len] = 0;
+    }
+}
+#endif
+
+/* How many processors this program may use, at least 1. The limit of a container counts,
+ * rounded down. Tasks do not use this: with more threads than that they get the same work
+ * done, and others wait for a shorter time. */
+KR_UNUSED static int64_t kr_os_cpu_count(void) {
+    int64_t n = (int64_t)kr_processors();
+#if defined(__linux__)
+    int64_t limit = kr_os_cpu_limit("/sys/fs/cgroup", "/proc/self/cgroup");
+    if (limit < n) n = limit;
+#endif
+    return n < 1 ? 1 : n;
+}
+
+/* The name of this computer. In a container that is often the number of the container. */
+KR_UNUSED static int kr_os_hostname(KrStr* out) {
+    char name[257] = ""; /* no system allows more than 255 bytes */
+    *out = (KrStr){NULL, 0, 0};
+    if (gethostname(name, sizeof(name) - 1u) != 0) return errno;
+    return kr_sys_text(name, out);
+}
 
 /* ---- Input and errors ---- */
 

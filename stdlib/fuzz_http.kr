@@ -149,6 +149,8 @@ fn request_for(method: &str, path: &str) -> Request {
         headers: Headers.new(),
         body: [],
         keep_alive: true,
+        params: Params(items: []),
+        peer_ip: str(""),
     )
 }
 

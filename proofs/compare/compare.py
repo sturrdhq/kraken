@@ -1162,10 +1162,15 @@ def unkept(prog, rnd):
         return o
     for f in prog.fns: f.body = go(f.body)
     prog.main = go(prog.main)
+def messages(text):
+    """The errors that the compiler wrote, each with the line it is about. What it says to do comes after the message, in brackets."""
+    for one in re.split(r'(?m)^error: ', text)[1:]:
+        at = re.match(r'(.*)\n *--> [^\n]*?:(\d+):\d+', one); help = re.search(r'(?m)^ *= help: (.*)', one)
+        if at: yield at[1] + (f' ({help[1]})' if help else ''), at[2]
 def listed(prog, error, k):
     """Change a `from` list, if the compiler says what has to be in it. `k` is how many times the program was repaired already."""
     m = re.match(r'`(?:\w+\.)?(\w+)` can (return|fail) .*?a? ?borrow from `(\w+)((?:\.[ab])*)`', error)
-    w = not m and random.Random(f'{error} {k}').random() < .7 - k / 20 and re.match(r'`(?:\w+\.)?(\w+)` (returns|fails|stores) .* moved out of `(\w+)`: write `(.*)`$', error)
+    w = not m and random.Random(f'{error} {k}').random() < .7 - k / 20 and re.match(r'`(?:\w+\.)?(\w+)` (returns|fails|stores) .* instead of moving out of `(\w+)` \(update the \w+ to `(.*)`\)$', error)
     f = (m or w) and next((f for f in prog.fns if f.name == (m or w)[1]), None)
     if not f: return False
     me = lambda n: f.params[0][0] if n == 'self' else n
@@ -1987,7 +1992,7 @@ def repair(prog, errors, k):
     gone = []; new = []
     for e, n in errors:
         if listed(prog, e, k) or right_type(prog, e, n): continue
-        v = re.match('undefined variable `(.*)`', e)
+        v = re.match('cannot find variable `([^`]*)`', e)
         if not isinstance(n, Fn) and n[0] in INSIDE: n = ease(n, v and v[1], random.Random(f'{e} {k}'))
         a = not isinstance(n, Fn) and n[0] in ('call', 'fcall') and v and v[1] in n[3] and argument(n[2].params[n[3].index(v[1])][1], v[1])
         if a: new.append((n, a))
@@ -2057,9 +2062,9 @@ def accepted(kraken, f, sd, close, short, why=None, moving=False):
         except subprocess.TimeoutExpired: return f'SLOW: checking {f} took over 20 seconds'
         if c.returncode == 0: return ast
         if c.returncode != 1 or 'panicked' in c.stderr: return 'CRASH ' + c.stderr[:300]
-        errors = [(e, source.at.get(int(x) - base)) for e, x in re.findall(r'error: (.*)\n *--> [^\n]*?:(\d+):\d+', c.stderr)]
+        errors = [(e, source.at.get(int(x) - base)) for e, x in messages(c.stderr)]
         if why is not None:
-            for e, _ in errors: why[re.sub(r'`[^`]*`', '`_`', e)] += 1
+            for e, _ in errors: why[re.sub(r'`[^`]*`', '`_`', e).split(' (')[0]] += 1
         if not errors or not all(n for _, n in errors): return 'STUCK ' + c.stderr[:300]
         ast = repair(ast, errors, k)
     return 'STUCK after 90 tries'
@@ -2090,11 +2095,11 @@ def pairs(kraken, lean, out, seed):
     try: c = subprocess.run([kraken, 'check', file], capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired: return [f'{seed} CRASH the checker gave no answer in 20 s for {file}']
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return [f'{seed} CRASH {c.stderr[:300]}']
-    errors = [(e, source.at.get(int(x) - base)) for e, x in re.findall(r'error: (.*)\n *--> [^\n]*?:(\d+):\d+', c.stderr)]
+    errors = [(e, source.at.get(int(x) - base)) for e, x in messages(c.stderr)]
     if bool(errors) != bool(c.returncode) or not all(n for _, n in errors): return [f'{seed} STUCK {c.stderr[:300]}']
     bad = {n.name for _, n in errors if isinstance(n, Fn)} | {n[2].name for _, n in errors if not isinstance(n, Fn) and n[0] in ('call', 'fcall')}
     no = {n[1]: e for e, n in errors if not isinstance(n, Fn) and n[0] == 'let'}; ts = [h for h in ts if h.of.name not in bad]
-    odd = [f'{seed} STUCK {e}' for e in no.values() if not e.startswith('type mismatch: expected `fn(') and "can't be used as a value" not in e]
+    odd = [f'{seed} STUCK {e}' for e in no.values() if not e.startswith('type mismatch: expected `fn(') and "as a function value" not in e]
     if odd: return odd
     now.ids = {}; ok = set()
     for how in (True, True), (False, True):   # the other ways to write a signature take `from p.a` for all of `p`

@@ -768,6 +768,7 @@ mod tests {
         for expected in [
             "clock",
             "collections",
+            "crypto",
             "csv",
             "docs",
             "encoding",

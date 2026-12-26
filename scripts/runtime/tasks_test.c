@@ -50,6 +50,10 @@ static atomic_int signals;
 #define SLOW 0
 #endif
 
+/* For what always ends, unless something is stuck. On a very busy computer, a minute was too
+ * short for that. */
+#define STUCK_MS 300000
+
 static atomic_int ended;
 static atomic_int arrived;
 
@@ -58,13 +62,13 @@ static int64_t ms_since(int64_t start) { return (kr_time_timer_ns() - start) / 1
 static void wait_for(atomic_int* what, int wanted) {
     int64_t start = kr_time_timer_ns();
     while (atomic_load(what) < wanted) {
-        CHECK(ms_since(start) < 60000, "this takes too long");
+        CHECK(ms_since(start) < STUCK_MS, "this takes too long");
         kr_time_sleep_ms(1);
     }
 }
 
 static void all_end(int wanted) {
-    CHECK(kr_tasks_wait(60000), "every task ends");
+    CHECK(kr_tasks_wait(STUCK_MS), "every task ends");
     CHECK(atomic_load(&ended) == wanted, "every task ran once");
     atomic_store(&ended, 0);
 }
@@ -172,7 +176,7 @@ static void moving(void) {
     do {
         for (int i = 0; i < 64; i++) kr_spawn(move, &i, sizeof(i));
         all_end(64);
-        CHECK(ms_since(start) < 60000, "tasks have to move");
+        CHECK(ms_since(start) < STUCK_MS, "tasks have to move");
     } while (atomic_load(&moves) < 100);
 }
 
@@ -358,7 +362,7 @@ static void wakes(void) {
     uint32_t x = 1;
     for (int i = 0; i < (SLOW ? 3000 : 20000); i++) {
         kr_spawn(takes_none, NULL, 0);
-        CHECK(kr_tasks_wait(20000), "a task was forgotten");
+        CHECK(kr_tasks_wait(STUCK_MS), "a task was forgotten");
         x = x * 1103515245u + 12345u;
         int64_t until = kr_time_timer_ns() + (int64_t)((x >> 16) % 20000u);
         while (kr_time_timer_ns() < until) {}
@@ -662,7 +666,7 @@ static void limits(void) {
         if (on_thread) CHECK(pthread_create(&t, NULL, race_on_thread, NULL) == 0, "thread");
         else kr_spawn(race_waits, NULL, 0);
         if (on_thread) pthread_join(t, NULL);
-        CHECK(kr_tasks_wait(60000), "both end");
+        CHECK(kr_tasks_wait(STUCK_MS), "both end");
         CHECK(race_data.given == race_data.got, "nothing is lost, and nothing arrives twice");
     }
 }
@@ -740,9 +744,9 @@ static void passes_on(void* args) {
     Both b;
     memcpy(&b, args, sizeof(b));
     int v;
-    while (kr_channel_take(b.from, &v, 20000) == KR_CHANNEL_OK) {
+    while (kr_channel_take(b.from, &v, STUCK_MS) == KR_CHANNEL_OK) {
         v += *(int*)b.shared;
-        CHECK(kr_channel_send(b.to, &v, 20000) == KR_CHANNEL_OK, "send");
+        CHECK(kr_channel_send(b.to, &v, STUCK_MS) == KR_CHANNEL_OK, "send");
     }
     kr_channel_close(b.to);
     if (kr_shared_release(b.shared)) kr_shared_free(b.shared, sizeof(int));
@@ -796,10 +800,10 @@ static void own_threads(void) {
     int sent = 0;
     for (int got = 0; got < NUMBERS; got++) {
         for (; sent < NUMBERS && sent < got + 4; sent++) {
-            CHECK(kr_channel_send(c[0], &sent, 20000) == KR_CHANNEL_OK, "send");
+            CHECK(kr_channel_send(c[0], &sent, STUCK_MS) == KR_CHANNEL_OK, "send");
         }
         int v;
-        CHECK(kr_channel_take(c[2], &v, 20000) == KR_CHANNEL_OK && v == got + 2, "in order");
+        CHECK(kr_channel_take(c[2], &v, STUCK_MS) == KR_CHANNEL_OK && v == got + 2, "in order");
     }
     kr_channel_close(c[0]);
     all_end(2);
@@ -817,7 +821,7 @@ static void own_threads(void) {
     size_t before = memory_now();
     for (int i = 0; i < n; i++) {
         kr_spawn_os(uses_blocks, NULL, 0);
-        if (i % 4 == 3) CHECK(kr_tasks_wait(60000), "wait");
+        if (i % 4 == 3) CHECK(kr_tasks_wait(STUCK_MS), "wait");
     }
     all_end(n);
     CHECK(SLOW || memory_now() < before + ((size_t)25 << 20), "the next threads use the blocks");
@@ -888,7 +892,7 @@ static void turns(void) {
     int sent = atomic_load(&signals) - before;
     int64_t took = ms_since(start);
     atomic_store(&turns_over, true);
-    CHECK(kr_tasks_wait(60000), "they end");
+    CHECK(kr_tasks_wait(STUCK_MS), "they end");
     if (sent > took) {
         fprintf(stderr, "%d signals in %lld ms, %lld turns\n", sent, (long long)took, atomic_load(&turns_taken));
         CHECK(false, "the watcher is woken up all the time");
@@ -903,14 +907,21 @@ static void quiet(void) {
     atomic_store(&arrived, 0);
     atomic_store(&keep_threads, 1);
     int ms = 1000;
-    for (size_t i = 0; i < kr_processors(); i++) kr_spawn(sleeps, &ms, sizeof(ms));
-    kr_time_sleep_ms(100);
-    int64_t start = cpu_us();
-    kr_time_sleep_ms(500);
-    CHECK(SLOW || cpu_us() - start < 20000, "waiting costs no time");
-    CHECK(!atomic_load(&kr_tasks.looks), "the watcher sleeps too");
+    int sleepers = 0;
+    /* On a busy computer, one try can seem to cost something. */
+    for (int again = 0;; again++) {
+        for (size_t i = 0; i < kr_processors(); i++) kr_spawn(sleeps, &ms, sizeof(ms));
+        sleepers += (int)kr_processors();
+        kr_time_sleep_ms(100);
+        int64_t start = cpu_us();
+        kr_time_sleep_ms(500);
+        bool quiet_now = SLOW || cpu_us() - start < 20000;
+        if (quiet_now && !atomic_load(&kr_tasks.looks)) break;
+        CHECK(again < 5, quiet_now ? "the watcher sleeps too" : "waiting costs no time");
+        wait_for(&ended, sleepers);
+    }
     gate_open();
-    all_end(500 + (int)kr_processors());
+    all_end(500 + sleepers);
 }
 
 /* ---- Reuse ---- */

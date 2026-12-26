@@ -33,21 +33,24 @@ async function stop() {
 }
 
 // Runs `kraken` on a file, for the buttons above `main` and above each test. No shell reads the
-// arguments, so a test can have any name.
-async function run(uri, title, ...args) {
+// arguments, so a test can have any name. With `project`, the folder of a `kraken.toml`, this runs the
+// project instead, which has this file as its program.
+async function run(uri, project, title, ...args) {
   const file = vscode.Uri.parse(uri);
   const document = await vscode.workspace.openTextDocument(file);
   // `kraken` reads the file from the disk.
   if (document.isDirty && !(await document.save())) return;
   const command = vscode.workspace.getConfiguration("kraken").get("path");
   const folder = vscode.workspace.getWorkspaceFolder(file);
-  const cwd = folder?.uri.fsPath ?? vscode.Uri.joinPath(file, "..").fsPath;
+  const around = project ? vscode.Uri.parse(project) : folder?.uri;
+  const cwd = (around ?? vscode.Uri.joinPath(file, "..")).fsPath;
+  if (!project) args.splice(1, 0, file.fsPath);
   const task = new vscode.Task(
     { type: "kraken", args },
     folder ?? vscode.TaskScope.Workspace,
     title,
     "kraken",
-    new vscode.ProcessExecution(command, [args[0], file.fsPath, ...args.slice(1)], { cwd }),
+    new vscode.ProcessExecution(command, args, { cwd }),
     [],
   );
   task.presentationOptions = { clear: true };
@@ -63,9 +66,11 @@ exports.activate = (context) => {
   context.subscriptions.push(
     vscode.commands.registerCommand("kraken.restart", restart),
     // The language server names these two in the buttons that it sends.
-    vscode.commands.registerCommand("kraken.run", (uri) => run(uri, "run", "run")),
+    vscode.commands.registerCommand("kraken.run", (uri, project) =>
+      run(uri, project, "run", "run"),
+    ),
     vscode.commands.registerCommand("kraken.runTest", (uri, name) =>
-      run(uri, `test ${name}`, "test", "--filter", name),
+      run(uri, undefined, `test ${name}`, "test", "--filter", name, "--exact"),
     ),
     vscode.workspace.onDidChangeConfiguration((change) => {
       if (change.affectsConfiguration("kraken.path")) restart();

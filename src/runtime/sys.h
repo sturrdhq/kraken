@@ -10,10 +10,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 /* ---- Errors ----
  *
@@ -25,6 +29,7 @@
 #define KR_ERR_TOO_LARGE (-3) /* more than the caller allows */
 #define KR_ERR_STOPPED (-4)   /* somebody asked this program to stop */
 #define KR_ERR_NO_ADDRESS (-5) /* no address was found for the name of a computer */
+#define KR_ERR_SAME_FILE (-6)  /* a file cannot be copied onto itself */
 
 /* The kinds of error a program may want to tell apart. */
 typedef enum KrErrKind {
@@ -92,6 +97,8 @@ KR_UNUSED static KrStr kr_err_text(int err) {
         text = "The program was asked to stop";
     } else if (err == KR_ERR_NO_ADDRESS) {
         text = "No address found for this name";
+    } else if (err == KR_ERR_SAME_FILE) {
+        text = "Both names are the same file";
     } else {
 #if defined(__GLIBC__) && defined(__USE_GNU)
         text = strerror_r(err, buf, sizeof(buf));
@@ -156,18 +163,35 @@ KR_UNUSED __attribute__((no_sanitize("thread"))) static void kr_errno_set(int v)
  *
  * On macOS a program starts with a limit of 256 open files, and often 1,024 on Linux.
  * That is too few for a server or for many databases. This raises it as far as the system
- * allows, but not above 65,536: programs that this one starts get the same limit, and
- * some of them close every number up to the limit first. */
+ * allows. Programs that this one starts get the earlier limit, see exec.h, because some of
+ * them close every number up to the limit first. */
+#define KR_SYS_FILES_MOST 1048576 /* the most on Linux, if nobody has changed it */
+
+/* The limit from before, or 0 if this program has not raised it. */
+static _Atomic(rlim_t) kr_sys_files_before;
+
 KR_UNUSED static void kr_sys_more_files_now(void) {
-    const rlim_t want = 65536;
+    rlim_t want[] = {KR_SYS_FILES_MOST, 65536, 10240};
+#if defined(__APPLE__)
+    int most;
+    size_t size = sizeof(most);
+    if (sysctlbyname("kern.maxfilesperproc", &most, &size, NULL, 0) == 0 && most > 0 &&
+        (rlim_t)most < want[0]) {
+        want[0] = (rlim_t)most;
+    }
+#endif
     struct rlimit r;
-    if (getrlimit(RLIMIT_NOFILE, &r) != 0 || r.rlim_cur >= want) return;
+    if (getrlimit(RLIMIT_NOFILE, &r) != 0) return;
     rlim_t before = r.rlim_cur;
-    r.rlim_cur = r.rlim_max < want ? r.rlim_max : want;
-    if (setrlimit(RLIMIT_NOFILE, &r) == 0) return;
-    /* Some versions of macOS allow no more than this. */
-    r.rlim_cur = 10240;
-    if (before < r.rlim_cur && r.rlim_cur <= r.rlim_max) setrlimit(RLIMIT_NOFILE, &r);
+    /* The system can refuse a number, and still allow a smaller one. */
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        r.rlim_cur = r.rlim_max < want[i] ? r.rlim_max : want[i];
+        if (r.rlim_cur <= before) return;
+        /* First note it, because another thread could start a program right after this. */
+        atomic_store(&kr_sys_files_before, before);
+        if (setrlimit(RLIMIT_NOFILE, &r) == 0) return;
+        atomic_store(&kr_sys_files_before, 0);
+    }
 }
 
 /* Only the first call does something. */

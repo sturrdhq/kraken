@@ -307,7 +307,7 @@ fn standalone_unknown_std_diagnostics() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cannot find module \"std/htp\""), "{stderr}");
     assert!(stderr.contains("did you mean `\"std/http\"`?"), "{stderr}");
-    assert!(stderr.contains("available standard library modules:"), "{stderr}");
+    assert!(!stderr.contains("available standard library modules:"), "{stderr}");
 
     let unknown = dir.write("unknown.kr", "import \"std/foo\"\nfn main() {}\n");
     let out = run_kraken(&dir.path, &["check", unknown.to_str().expect("utf8")]);
@@ -599,4 +599,102 @@ fn main() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "36");
+}
+
+#[test]
+fn bundled_std_crypto_works_standalone() {
+    let dir = TempDir::new("std_crypto_standalone");
+    let src = dir.write(
+        "crypto_demo.kr",
+        r#"
+import {
+    chacha20_poly1305_open,
+    chacha20_poly1305_seal,
+    constant_time_eq,
+    ed25519_public_key,
+    ed25519_sign,
+    ed25519_verify,
+    hmac_sha256,
+    hmac_sha256_verify,
+    sha512_hex,
+} from "std/crypto"
+
+fn main() {
+    let empty_bytes: [u8] = []
+    let h = sha512_hex(&empty_bytes)
+    let key: [u8] = [1u8, 2u8, 3u8, 4u8]
+    let msg: [u8] = [104u8, 105u8]
+    let tag = hmac_sha256(&key, &msg)
+    let mut tag_list: [u8] = []
+    for b in tag { tag_list.push(b) }
+    let hmac_ok = hmac_sha256_verify(&key, &msg, &tag_list)
+
+    let aead_key = [7u8; 32]
+    let nonce = [9u8; 12]
+    let aad: [u8] = [65u8, 66u8]
+    let sealed = chacha20_poly1305_seal(&aead_key, &nonce, &aad, &msg)
+    let opened = chacha20_poly1305_open(&aead_key, &nonce, &aad, &sealed) else _ { return }
+    let aead_ok = constant_time_eq(&msg, &opened)
+
+    let seed = [3u8; 32]
+    let pk = ed25519_public_key(&seed)
+    let sig = ed25519_sign(&seed, &msg)
+    let ed_ok = ed25519_verify(&pk, &msg, &sig)
+
+    print(h.len(), hmac_ok, aead_ok, ed_ok)
+}
+"#,
+    );
+    let out = run_kraken(&dir.path, &["run", src.to_str().expect("utf8")]);
+    assert!(
+        out.status.success(),
+        "std/crypto standalone run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "128 true true true"
+    );
+}
+
+#[test]
+fn bundled_std_http_server_works_standalone() {
+    let dir = TempDir::new("std_http_server_standalone");
+    let src = dir.write(
+        "server_demo.kr",
+        r#"
+import { Method, Request, Response, Server, Status } from "std/http"
+
+fn greet(req: &Request) -> Response {
+    let name = req.param("name") else "world"
+    return Response.text(Status.Ok, &f"hello {name}")
+}
+
+fn main() {
+    let mut server = Server.new()
+    server.get("/users/:name", greet) else _ { return }
+
+    let mut ok_req = Request.new(Method.Get, "/users/ada") else _ { return }
+    let ok_res = server.handle(&mut ok_req)
+
+    let mut wrong_req = Request.new(Method.Post, "/users/ada") else _ { return }
+    let wrong_res = server.handle(&mut wrong_req)
+
+    let mut miss_req = Request.new(Method.Get, "/nope") else _ { return }
+    let miss_res = server.handle(&mut miss_req)
+
+    print(ok_res.status.code(), wrong_res.status.code(), miss_res.status.code(), ok_res.body.len())
+}
+"#,
+    );
+    let out = run_kraken(&dir.path, &["run", src.to_str().expect("utf8")]);
+    assert!(
+        out.status.success(),
+        "std/http server standalone run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "200 405 404 9"
+    );
 }

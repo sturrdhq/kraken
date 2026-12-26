@@ -8,7 +8,7 @@ struct Stack[T] {
 }
 
 fn main() {}
-//> this stores a borrow from `v` in `self`, so the signature has to say so: `&mut self from v`
+//> `push` stores a borrow from `v` in `self`
 
 === missing_from_return
 struct Stack[T] {
@@ -18,7 +18,7 @@ struct Stack[T] {
 }
 
 fn main() {}
-//> `Stack[T].pick` can return a borrow from `other`, but a method's result borrows from `self` unless it says otherwise: write `-> T from other`
+//> `pick` can return a borrow from `other`
 
 === missing_from_own_type
 struct Cell[T] {
@@ -28,13 +28,13 @@ struct Cell[T] {
 }
 
 fn main() {}
-//> `Cell[T].or[U]` can return a borrow from `u`, but a method's result borrows from `self` unless it says otherwise: write `-> U from u`
+//> `or` can return a borrow from `u`
 
 === incomplete_from
 fn pick[T](a: T, b: T) -> T from a { return b }
 
 fn main() {}
-//> `pick[T]` can return a borrow from `b`, but its `from` doesn't list it: write `-> T from a, b`
+//> `pick` can return a borrow from `b`
 
 === from_that_never_fits
 struct Stack[T] {
@@ -44,31 +44,31 @@ struct Stack[T] {
 }
 
 fn main() {}
-//> `self` can't hold a borrow from `n`, which is `i64`
+//> `self` cannot hold a borrow from `n`
 
 === from_unknown_parameter
 fn pick[T](a: T) -> T from b { return a }
 
 fn main() {}
-//> function `pick[T]` has no parameter `b`
+//> `pick` has no parameter `b`
 
 === unknown_type_in_signature
 fn f[T](x: T) -> U { return x }
 
 fn main() {}
-//> unknown type `U`
+//> cannot find type `U`
 
 === unknown_type_in_field
 struct S[T] { a: Q }
 
 fn main() {}
-//> unknown type `Q`
+//> cannot find type `Q`
 
 === unknown_name_in_unused_function
 fn f[T](x: T) { print(y) }
 
 fn main() {}
-//> undefined variable `y`
+//> cannot find variable `y`
 
 === plain_mistake_in_unused_function
 fn f[T](x: T) -> bool { return 1 + 2 }
@@ -83,7 +83,7 @@ fn f[T](xs: [T]) -> [T] {
 }
 
 fn main() {}
-//> use of moved value `xs`
+//> `xs` was already moved
 
 === parameter_named_like_builtin
 fn a[int](x: int) {}
@@ -107,7 +107,7 @@ struct S[T] {
 }
 
 fn main() {}
-//> the type around this function already has a type parameter `T`
+//> type parameter `T` is already declared on the enclosing type
 
 === generic_main
 fn main[T]() {}
@@ -117,41 +117,41 @@ fn main[T]() {}
 struct Pair[A, B] { a: A, b: B }
 
 fn main() { let a: Pair[int] = Pair(a: 1, b: 2) }
-//> `Pair` takes 2 types in brackets, found 1
+//> `Pair` takes 2 type arguments, found 1
 
 === no_types
 struct Pair[A, B] { a: A, b: B }
 
 fn main() { let b: Pair = Pair(a: 1, b: 2) }
-//> `Pair` is generic, so it needs types in brackets: `Pair[..., ...]`
+//> `Pair` is generic and requires type arguments
 
 === types_on_plain_struct
 struct Plain { a: int }
 
 fn main() { let c: Plain[int] = Plain(a: 1) }
-//> `Plain` isn't generic, so it takes no types in brackets
+//> `Plain` is not generic and takes no type arguments
 
 === types_on_plain_constructor
 struct Plain { a: int }
 
 fn main() { let c = Plain[int](a: 1) }
-//> `Plain` isn't generic, so it takes no types in brackets
+//> `Plain` is not generic and takes no type arguments
 
 === types_on_builtin
 fn main() { let g: int[int] = 1 }
-//> `int` isn't generic, so it takes no types in brackets
+//> `int` is not generic and takes no type arguments
 
 === too_many_types_on_function
 fn first[T](x: T) -> T { return x }
 
 fn main() { let d = first[int, str](1) }
-//> `first` takes 1 type in brackets, found 2
+//> `first` takes 1 type argument, found 2
 
 === too_many_arguments
 fn first[T](x: T) -> T { return x }
 
 fn main() { let d = first(1, 2) }
-//> function `first[i64]` expects 1 argument(s), found 2
+//> `first[i64]` takes 1 argument, found 2
 
 === cannot_tell_new
 struct Stack[T] {
@@ -161,31 +161,31 @@ struct Stack[T] {
 }
 
 fn main() { let a = Stack.new() }
-//> can't tell what `T` is for `Stack`: write it in brackets, as in `Stack[...]`
+//> cannot infer type parameter `T` for `Stack`
 
 === cannot_tell_empty_list
 struct Stack[T] { items: [T] }
 
 fn main() { let a = Stack(items: []) }
-//> can't tell what `T` is for `Stack`: write it in brackets, as in `Stack[...]`
+//> cannot infer type parameter `T` for `Stack`
 
 === cannot_tell_variant
 enum Tree[T] { Leaf(T), Empty }
 
 fn main() { let a = Tree.Empty }
-//> can't tell what `T` is for `Tree`: write it in brackets, as in `Tree[...]`
+//> cannot infer type parameter `T` for `Tree`
 
 === cannot_tell_function
 fn make[T]() -> [T] { return [] }
 
 fn main() { let a = make() }
-//> can't tell what `T` is for `make`: write it in brackets, as in `make[...]`
+//> cannot infer type parameter `T` for `make`
 
 === cannot_tell_none
 fn wrap[T](x: T?) -> bool { return x != none }
 
 fn main() { print(wrap(none)) }
-//> can't tell what `T` is for `wrap`: write it in brackets, as in `wrap[...]`
+//> cannot infer type parameter `T` for `wrap`
 
 === no_order_for_type
 struct User { name: str }
@@ -205,7 +205,7 @@ fn main() {
     let s = str("a")
     print(dup(&1), dup(&s))
 }
-//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move `str` through a pointer
 
 === mut_pointer_out_of_list
 struct User { a: int }
@@ -221,7 +221,7 @@ fn main() {
     let b = Bag(items: [&mut u])
     let c = b.first()
 }
-//> cannot move non-copy value of type `&mut User` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
+//> cannot move `&mut User` out of a container
 
 === loop_value_needs_star
 fn sum[T](xs: &[T]) -> T {
@@ -237,19 +237,19 @@ fn main() { print(sum(&[1, 2])) }
 struct A[T] { x: T, next: A[[T]]? }
 
 fn main() { let a = A(x: 1, next: none) }
-//> `A` would need endless versions, because each one uses another one with a new type
+//> `A` requires infinitely many generic versions
 
 === endless_function
 fn grow[T](x: T, n: int) { if n > 0 { grow([x], n - 1) } }
 
 fn main() { grow(1, 3) }
-//> `grow` would need endless versions, because each one uses another one with a new type
+//> `grow` requires infinitely many generic versions
 
 === infinite_size
 struct Node[T] { v: T, next: Node[T] }
 
 fn main() {}
-//> recursive struct `Node[T]` has infinite size (use `Node[T]?`, `[Node[T]]`, or an `enum` for indirection)
+//> recursive struct `Node[T]` has infinite size
 
 === too_large
 struct Big[T] { xs: [T; 300000] }
@@ -257,7 +257,7 @@ struct Big[T] { xs: [T; 300000] }
 fn use_it(b: &Big[int]) {}
 
 fn main() {}
-//> fixed array type `[i64; 300000]` is too large for the stack (2400000 bytes; maximum is 2097152 bytes; use a dynamic list `[i64]` instead)
+//> fixed array `[i64; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
 
 === wrong_argument_type
 struct Stack[T] {
@@ -305,7 +305,7 @@ fn main() {
     }
     print(s.items.len())
 }
-//> call to `Stack[&str].push` may store a shorter-lived borrow into outer variable `s`
+//> `Stack[&str].push` may store a shorter-lived borrow into `s`
 
 === stored_borrow_keeps_text_locked
 struct Stack[T] {
@@ -351,7 +351,7 @@ fn main() {
     }
     print(s)
 }
-//> call to `put[&str]` may store a shorter-lived borrow into outer variable `s`
+//> `put[&str]` may store a shorter-lived borrow into `s`
 
 === wrapped_borrow_outlives_text
 struct Cell[T] { v: T }
@@ -366,19 +366,19 @@ fn main() {
     }
     print(c.v)
 }
-//> cannot assign value with shorter lifetime into outer variable `c` (use `.copy()` to store an owned copy)
+//> cannot assign a shorter-lived borrow into `c`
 
 === unknown_function_on_type
 struct Stack[T] { items: [T] }
 
 fn main() { let a = Stack[int].nope() }
-//> struct `Stack[i64]` has no function `nope`
+//> `Stack[i64]` has no method `nope`
 
 === unknown_variant
 enum Tree[T] { Leaf(T) }
 
 fn main() { let b = Tree.Nope(1) }
-//> enum `Tree` has no variant `Nope`
+//> `Tree` has no variant `Nope`
 
 === method_called_on_type
 struct Stack[T] {
@@ -391,7 +391,7 @@ fn main() {
     let s = Stack(items: [1])
     print(Stack.len(s))
 }
-//> `len` takes `self`, so call it on a value: `value.len(...)`
+//> `len` takes `self`
 
 === function_called_on_value
 struct Stack[T] {
@@ -404,13 +404,13 @@ fn main() {
     let s = Stack(items: [1])
     let t = s.new()
 }
-//> `new` doesn't take `self`: call it as `Stack[i64].new(...)`
+//> `new` does not take `self`
 
 === type_used_as_value
 struct Stack[T] { items: [T] }
 
 fn main() { let b = Stack[int] }
-//> undefined variable `Stack`
+//> cannot find variable `Stack`
 
 === struct_as_map_key
 struct User { a: int }
@@ -418,7 +418,7 @@ struct User { a: int }
 struct Dict[K] { m: [K: int] }
 
 fn main() { let a = Dict[User](m: [:]) }
-//> type `User` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)
+//> `User` cannot be used as a map key
 
 === missing_variant_in_when
 enum Tree[T] { Leaf(T), Empty }
@@ -430,7 +430,7 @@ fn f[T](t: &Tree[T]) {
 }
 
 fn main() {}
-//> non-exhaustive `when` on enum `Tree[T]`: missing variant(s): Empty
+//> `when` does not cover every variant of `Tree[T]`
 
 === missing_field_on_generic_struct
 struct Box[T] {
@@ -440,7 +440,7 @@ struct Box[T] {
 }
 
 fn main() {}
-//> struct `Box[T]` has no field `nope`
+//> `Box[T]` has no field `nope`
 
 === unused_stores_in_itself
 struct Holder[T] { items: [T], views: [&T] }
@@ -457,7 +457,7 @@ fn keep[T](out: &mut [&T] from xs, xs: &mut [T]) {
 }
 
 fn main() {}
-//> cannot pop from `xs` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot pop from `xs` while it is borrowed
 
 === used_type_too_large
 struct Big[T] { xs: [T; 300000] }
@@ -465,7 +465,7 @@ struct Big[T] { xs: [T; 300000] }
 fn f[T]() -> int { return 1 }
 
 fn main() { print(f[Big[int]]()) }
-//> fixed array type `[i64; 300000]` is too large for the stack (2400000 bytes; maximum is 2097152 bytes; use a dynamic list `[i64]` instead)
+//> fixed array `[i64; 300000]` is too large for the stack (2400000 bytes, limit is 2097152)
 
 === used_type_bad_map_key
 struct U { a: int }
@@ -475,7 +475,7 @@ struct D[K] { m: [K: int] }
 struct W { d: D[U]? }
 
 fn main() { let w = W(d: none) }
-//> type `U` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)
+//> `U` cannot be used as a map key
 
 === unused_returns_local
 struct Holder[T] { items: [T], views: [&T], one: &T }
@@ -483,7 +483,7 @@ struct Holder[T] { items: [T], views: [&T], one: &T }
 fn a[T](x: T) -> &T { return &x }
 
 fn main() {}
-//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+//> cannot return a borrow of local variable `x`
 
 === unused_borrows_twice
 fn swap[T](a: &mut T, b: &mut T) {}
@@ -494,7 +494,7 @@ fn d[T](x: T) {
 }
 
 fn main() {}
-//> cannot borrow `y` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `y` more than once in the same call when one borrow is `&mut`
 
 === unused_changes_while_borrowed
 fn f[T](xs: &mut [T]) {
@@ -510,37 +510,37 @@ fn main() {}
 fn f[T](a: &[&T] from b, b: &T) {}
 
 fn main() {}
-//> `a` isn't a `&mut`, so nothing can be stored in it: remove this `from`
+//> `a` is not `&mut`, so it cannot use `from`
 
 === from_on_number_result
 fn f[T](a: &T) -> int from a { return 1 }
 
 fn main() {}
-//> a returned `i64` can't hold a borrow from `a`, which is `&T`
+//> a returned `i64` cannot hold a borrow from `a`
 
 === from_on_number_result_used
 fn f[T](a: &T) -> int from a { return 1 }
 
 fn main() { print(f(&"x"), f(&1)) }
-//> a returned `i64` can't hold a borrow from `a`, which is `&T`
+//> a returned `i64` cannot hold a borrow from `a`
 
 === unknown_type_inside_an_argument
 fn two[T](x: T, y: T?) {}
 
 fn main() { two([[]], none) }
-//> can't tell what `T` is for `two`: write it in brackets, as in `two[...]`
+//> cannot infer type parameter `T` for `two`
 
 === unknown_type_inside_an_argument_2
 fn id[T](x: T) -> T { return x }
 
 fn main() { print(id([[:]]).len) }
-//> can't tell what `T` is for `id`: write it in brackets, as in `id[...]`
+//> cannot infer type parameter `T` for `id`
 
 === unknown_type_inside_a_variant
 enum E[T] { A(T), B }
 
 fn main() { let x = E.A([[]]) }
-//> can't tell what `T` is for `E`: write it in brackets, as in `E[...]`
+//> cannot infer type parameter `T` for `E`
 
 === unknown_type_inside_a_method_argument
 struct S {
@@ -553,11 +553,11 @@ fn main() {
     let s = S(a: 1)
     s.f([[]])
 }
-//> can't tell what `T` is for `f`: write it in brackets, as in `f[...]`
+//> cannot infer type parameter `T` for `f`
 
 === undefined_function_with_unknown_arguments
 fn main() { nope([1, none], [], none, [:]) }
-//> undefined function `nope`
+//> cannot find function `nope`
 
 === undefined_variable_with_unknown_values
 fn main() {
@@ -566,7 +566,7 @@ fn main() {
     k.x = none
     k[none] = [none, 1]
 }
-//> undefined variable `nope`
+//> cannot find variable `nope`
 
 === from_with_an_unknown_type_inside
 struct C { d: &mut Nope }
@@ -576,7 +576,7 @@ struct A[T] { b: &mut T }
 fn f(a: &mut A[C] from s, s: &str) {}
 
 fn main() {}
-//> unknown type `Nope`
+//> cannot find type `Nope`
 
 === unused_function_with_unlike_branches
 fn grow[T](xs: &[T]) -> usize {
@@ -597,7 +597,7 @@ struct F[T] {
 fn main() {
     let f = F(n: 1, kids: [])
 }
-//> `F` would need endless versions, because each one uses another one with a new type
+//> `F` requires infinitely many generic versions
 
 === endless_optionals
 struct F[T] {
@@ -608,7 +608,7 @@ struct F[T] {
 fn main() {
     let f = F(n: 1, kid: none)
 }
-//> `F` would need endless versions, because each one uses another one with a new type
+//> `F` requires infinitely many generic versions
 
 === endless_optionals_in_enum
 enum E[T] {
@@ -619,7 +619,7 @@ enum E[T] {
 fn main() {
     let e = E.One(1)
 }
-//> `E` would need endless versions, because each one uses another one with a new type
+//> `E` requires infinitely many generic versions
 
 === endless_optionals_in_map
 struct F[T] {
@@ -630,4 +630,4 @@ struct F[T] {
 fn main() {
     let f = F(n: 1, kids: [:])
 }
-//> `F` would need endless versions, because each one uses another one with a new type
+//> `F` requires infinitely many generic versions
