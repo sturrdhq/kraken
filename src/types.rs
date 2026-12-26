@@ -1115,6 +1115,10 @@ pub struct TypeRegistry {
     pub traits: HashMap<String, TraitDef>,
     /// The `impl`s for each type, by the name it is declared with, or `i64` for a built-in one.
     pub impls: HashMap<String, Vec<ImplDef>>,
+    /// The limits of each generic function and type that has any, by the name it is declared with.
+    pub limits: HashMap<String, Vec<Limit>>,
+    /// The trait that a call in generic code means because of a limit, by the place of the function's name.
+    pub by_limit: HashMap<Span, String>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -1168,6 +1172,30 @@ pub struct ImplDef {
     /// The functions of the trait that are missing in the `impl` or that don't fit. That is reported at the `impl`,
     /// so calls of them report nothing more.
     pub wrong: HashSet<String>,
+    /// The traits that the types in brackets must have, each with the place of the type: `Pair[T: Shape]`.
+    pub limits: Vec<(usize, String)>,
+}
+
+/// One trait that a type parameter must have: the `Shape` in `fn total[T: Shape](...)`.
+#[derive(Debug, Clone)]
+pub struct Limit {
+    /// The place of the type parameter. The ones of the type around a function come first.
+    pub param: usize,
+    /// The full name of the type parameter.
+    pub name: String,
+    /// The full name of the trait. None if there is no such trait, which is reported there.
+    pub of_trait: Option<String>,
+    pub at: Span,
+}
+
+/// Whether a type has a trait.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HasTrait {
+    Yes,
+    /// It depends on the actual type of a type parameter without limits.
+    Open,
+    /// `inner` lacks the trait `needs`. That is another type inside of it, if its `impl` has limits.
+    No { inner: Type, needs: String },
 }
 
 /// See `TypeRegistry::compared`.
@@ -2583,6 +2611,49 @@ impl TypeRegistry {
         of.functions.get(name).map(String::as_str)
     }
 
+    /// The limits of the type parameters in a function or type, by the name it is declared with.
+    pub fn limits_in(&self, template: &str) -> &[Limit] {
+        self.limits.get(template).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Whether `ty` has the trait `of_trait` in a function with the limits `here`. A pointer to a type with it doesn't.
+    pub fn has_trait(&self, ty: &Type, of_trait: &str, here: &[Limit]) -> HasTrait {
+        let no = || HasTrait::No { inner: ty.clone(), needs: of_trait.to_string() };
+        let owner = match ty {
+            ty if ty.is_error() => return HasTrait::Open,
+            Type::Struct(name) if self.stand_ins.contains(name) => {
+                let mut own = here.iter().filter(|limit| limit.name == *name).peekable();
+                let is_open = own.peek().is_none() || own.clone().any(|limit| limit.of_trait.is_none());
+                return match own.any(|limit| limit.of_trait.as_deref() == Some(of_trait)) {
+                    true => HasTrait::Yes,
+                    false if is_open => HasTrait::Open,
+                    false => no(),
+                };
+            }
+            Type::Ref { .. } | Type::StrView => return no(),
+            _ => Self::owner_name(ty),
+        };
+        let all = owner.and_then(|owner| self.impls.get(self.declared_name(owner)));
+        match all.into_iter().flatten().find(|i| i.of_trait == of_trait) {
+            Some(i) => self.fits_impl(owner.unwrap_or_default(), i, here),
+            None => no(),
+        }
+    }
+
+    /// Whether the types in the brackets of `owner` have what its `impl` needs.
+    pub fn fits_impl(&self, owner: &str, i: &ImplDef, here: &[Limit]) -> HasTrait {
+        let args = self.instances.get(owner).map(|(_, args)| args.as_slice()).unwrap_or_default();
+        let mut all = HasTrait::Yes;
+        for (param, of_trait) in &i.limits {
+            match args.get(*param).map_or(HasTrait::Open, |ty| self.has_trait(ty, of_trait, here)) {
+                HasTrait::Yes => {}
+                HasTrait::Open => all = HasTrait::Open,
+                no => return no,
+            }
+        }
+        all
+    }
+
     /// True for a struct or enum that can be used as a type.
     pub fn is_type_name(&self, name: &str) -> bool {
         self.structs.contains_key(name) || self.enums.contains_key(name)
@@ -2636,19 +2707,21 @@ impl TypeRegistry {
 
     /// True if a type parameter appears anywhere in `ty`.
     pub fn mentions_stand_in(&self, ty: &Type) -> bool {
+        self.mentions_one_of(ty, &|name| self.stand_ins.contains(name))
+    }
+
+    /// True if the struct or enum that `is_one` looks for appears anywhere in `ty`.
+    pub fn mentions_one_of(&self, ty: &Type, is_one: &impl Fn(&str) -> bool) -> bool {
+        let has = |ty: &Type| self.mentions_one_of(ty, is_one);
         match ty {
             Type::Struct(n) | Type::Enum(n) => {
-                self.stand_ins.contains(n)
-                    || self
-                        .instances
-                        .get(n)
-                        .is_some_and(|(_, args)| args.iter().any(|a| self.mentions_stand_in(a)))
+                is_one(n) || self.instances.get(n).is_some_and(|(_, args)| args.iter().any(has))
             }
-            Type::List(t) | Type::Array(t, _) | Type::Optional(t) | Type::Range(t) => self.mentions_stand_in(t),
-            Type::Ref { inner, .. } => self.mentions_stand_in(inner),
-            Type::Map(k, v) => self.mentions_stand_in(k) || self.mentions_stand_in(v),
-            Type::Fallible { ok, err } => self.mentions_stand_in(ok) || self.mentions_stand_in(err),
-            Type::Fn(f) => f.types().any(|t| self.mentions_stand_in(t)),
+            Type::List(t) | Type::Array(t, _) | Type::Optional(t) | Type::Range(t) => has(t),
+            Type::Ref { inner, .. } => has(inner),
+            Type::Map(k, v) => has(k) || has(v),
+            Type::Fallible { ok, err } => has(ok) || has(err),
+            Type::Fn(f) => f.types().any(has),
             _ => false,
         }
     }

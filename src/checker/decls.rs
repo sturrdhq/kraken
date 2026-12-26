@@ -55,6 +55,10 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) traits: Traits<'p>,
     /// Functions of an `impl` for a generic type that don't fit their trait.
     pub(super) in_impls: Vec<Diagnostic>,
+    /// Mistakes in generic code that are certain because of a limit (see `take_certain_by_limits`).
+    pub(super) by_limits: Vec<Diagnostic>,
+    /// The generic declaration that is written out or checked now. Its limits count there.
+    pub(super) current: String,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -221,6 +225,7 @@ impl<'p> ProgramChecker<'p> {
 
     pub(super) fn resolve_declarations(&mut self, program: &'p Program) {
         let mut seen_fns: HashMap<String, Span> = HashMap::new();
+        self.collect_limits(program);
         for item in &program.items {
             match item {
                 Item::Struct(s) => {

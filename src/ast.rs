@@ -91,6 +91,10 @@ pub struct TraitDecl {
     pub span: Span,
 }
 
+/// The traits that types must have, each with the place of its type parameter in `type_params`. For
+/// `[T: Shape + Debug]` these are two, both with 0.
+pub type TypeLimits = Vec<(usize, TypeExpr)>;
+
 /// `impl Shape for Circle { ... }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDecl {
@@ -100,6 +104,8 @@ pub struct ImplDecl {
     pub ty: TypeExpr,
     /// The `T` in `Pair[T]`.
     pub type_params: Vec<Ident>,
+    /// The `Shape` in `Pair[T: Shape]`.
+    pub type_limits: TypeLimits,
     pub functions: Vec<FnDecl>,
     /// The path of the module that it is written in. Empty for the one of the opened file.
     pub module: String,
@@ -123,12 +129,7 @@ impl ImplDecl {
 
     /// Gives every `self` the type that is written after `for`, also if that is `geo.Circle` or `int`.
     pub fn set_self_type(&mut self) {
-        for f in self.functions.iter_mut().filter(|f| f.has_self) {
-            match &mut f.params[0].ty.kind {
-                TypeKind::Ref { inner, .. } => inner.kind = self.ty.kind.clone(),
-                kind => *kind = self.ty.kind.clone(),
-            }
-        }
+        self.functions.iter_mut().for_each(|f| f.set_self_type(&self.ty.kind));
     }
 }
 
@@ -161,6 +162,7 @@ impl TestDecl {
             is_auto: false,
             name: Ident::new(Self::fn_key(index), self.name.span),
             type_params: Vec::new(),
+            type_limits: Vec::new(),
             owner: None,
             has_self: false,
             params: Vec::new(),
@@ -190,6 +192,8 @@ pub struct StructDecl {
     pub name: Ident,
     /// The `T` in `struct Stack[T]`.
     pub type_params: Vec<Ident>,
+    /// The `Shape` in `struct Stack[T: Shape]`.
+    pub type_limits: TypeLimits,
     pub fields: Vec<Field>,
     /// Functions written inside the declaration, after the fields.
     pub methods: Vec<FnDecl>,
@@ -212,6 +216,8 @@ pub struct EnumDecl {
     pub name: Ident,
     /// The `K` and `V` in `enum Tree[K, V]`.
     pub type_params: Vec<Ident>,
+    /// The `Shape` in `enum Tree[K: Shape, V]`.
+    pub type_limits: TypeLimits,
     pub variants: Vec<EnumVariant>,
     /// Functions written inside the declaration, after the variants.
     pub methods: Vec<FnDecl>,
@@ -240,6 +246,8 @@ pub struct FnDecl {
     pub name: Ident,
     /// The `T` in `fn first[T](...)`. A method can also use the ones of its type.
     pub type_params: Vec<Ident>,
+    /// The `Shape` in `fn total[T: Shape](...)`.
+    pub type_limits: TypeLimits,
     /// The struct or enum this function is written inside, if any.
     pub owner: Option<String>,
     /// True if the first parameter is `self`, `&self` or `&mut self`.
@@ -460,6 +468,14 @@ impl TypeExpr {
             TypeKind::Generic { name, .. } => Some(&name.name),
             TypeKind::Qualified { item, .. } => item.item_name(),
             _ => None,
+        }
+    }
+
+    /// The `Pair[T]` in `geo.Pair[T]`.
+    pub fn behind_module(&self) -> &TypeExpr {
+        match &self.kind {
+            TypeKind::Qualified { item, .. } => item,
+            _ => self,
         }
     }
 
@@ -1103,7 +1119,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
     pad(out, indent);
     match item {
         Item::Struct(s) => {
-            let types = fmt_type_params(&s.type_params);
+            let types = fmt_type_params(&s.type_params, &s.type_limits);
             writeln!(out, "{}Struct {}{types}", fmt_pub(s.is_pub), s.name.name).unwrap();
             for f in &s.fields {
                 pad(out, indent + 1);
@@ -1112,7 +1128,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
             fmt_methods(out, &s.methods, indent + 1);
         }
         Item::Enum(e) => {
-            let types = fmt_type_params(&e.type_params);
+            let types = fmt_type_params(&e.type_params, &e.type_limits);
             writeln!(out, "{}Enum {}{types}", fmt_pub(e.is_pub), e.name.name).unwrap();
             for v in &e.variants {
                 pad(out, indent + 1);
@@ -1177,12 +1193,18 @@ fn fmt_methods(out: &mut String, methods: &[FnDecl], indent: usize) {
     }
 }
 
-fn fmt_type_params(params: &[Ident]) -> String {
+fn fmt_type_params(params: &[Ident], limits: &TypeLimits) -> String {
     if params.is_empty() {
         return String::new();
     }
-    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-    format!("[{}]", names.join(", "))
+    let with_limits = |(i, p): (usize, &Ident)| {
+        let own = limits.iter().filter(|(param, _)| *param == i);
+        let own: Vec<String> = own.map(|(_, ty)| fmt_type(ty)).collect();
+        let sign = if own.is_empty() { "" } else { ": " };
+        format!("{}{sign}{}", p.name, own.join(" + "))
+    };
+    let all: Vec<String> = params.iter().enumerate().map(with_limits).collect();
+    format!("[{}]", all.join(", "))
 }
 
 fn fmt_from(from: &[FromPath]) -> String {
@@ -1194,6 +1216,23 @@ fn fmt_from(from: &[FromPath]) -> String {
 }
 
 impl FnDecl {
+    /// Gives `self` another type, if there is one. A `&` or `&mut` before it stays.
+    pub fn set_self_type(&mut self, new: &TypeKind) {
+        if self.has_self {
+            match &mut self.params[0].ty.kind {
+                TypeKind::Ref { inner, .. } => inner.kind = new.clone(),
+                kind => *kind = new.clone(),
+            }
+        }
+    }
+
+    /// The signature of a function of a trait, for the type `new`.
+    pub fn with_self_type(&self, new: &TypeKind) -> FnDecl {
+        let mut f = self.clone();
+        f.set_self_type(new);
+        f
+    }
+
     /// `fn area(&self) -> float`, for a function of a trait.
     pub fn signature_text(&self) -> String {
         let param = |(i, p): (usize, &Param)| {
@@ -1220,7 +1259,7 @@ fn fmt_fn(out: &mut String, f: &FnDecl, indent: usize) {
         .collect();
     let results = fmt_results(&f.return_type, &f.return_from, &f.error_type, &f.error_from);
     let auto = if f.is_auto { "Auto " } else { "" };
-    let types = fmt_type_params(&f.type_params);
+    let types = fmt_type_params(&f.type_params, &f.type_limits);
     let params = params.join(", ");
     writeln!(out, "{}{auto}Fn {}{types}({params}){results}", fmt_pub(f.is_pub), f.name.name).unwrap();
     fmt_block(out, &f.body, indent + 1);

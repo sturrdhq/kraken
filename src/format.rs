@@ -954,13 +954,17 @@ impl<'a> Printer<'a> {
 
     fn impl_decl(&mut self, i: &ImplDecl) -> Doc {
         let mut docs = Vec::new();
-        for ty in [&i.of_trait, &i.ty] {
-            // `impl` or `for`
-            docs.push(self.tok());
-            docs.push(text(" "));
-            docs.push(self.type_expr(ty));
-            docs.push(text(" "));
+        docs.extend([self.tok(), text(" "), self.type_expr(&i.of_trait), text(" ")]);
+        docs.extend([self.tok(), text(" ")]);
+        if matches!(i.ty.kind, TypeKind::Qualified { .. }) {
+            // `geo.`
+            docs.extend([self.tok(), self.tok()]);
         }
+        match i.type_params.is_empty() {
+            true => docs.push(self.type_expr(i.ty.behind_module())),
+            false => docs.extend([self.tok(), self.type_params(&i.type_params, &i.type_limits)]),
+        }
+        docs.push(text(" "));
         docs.push(self.fields_in_braces(0, &i.functions, |_, _| Doc::Nil));
         concat(docs)
     }
@@ -971,7 +975,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
-            self.type_params(&s.type_params),
+            self.type_params(&s.type_params, &s.type_limits),
             text(" "),
         ]);
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
@@ -988,7 +992,7 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
             self.tok(),
-            self.type_params(&e.type_params),
+            self.type_params(&e.type_params, &e.type_limits),
             text(" "),
         ]);
         let body = self.fields_in_braces(e.variants.len(), &e.methods, |p, i| {
@@ -1074,7 +1078,7 @@ impl<'a> Printer<'a> {
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
-        docs.push(self.type_params(&f.type_params));
+        docs.push(self.type_params(&f.type_params, &f.type_limits));
         docs.push(self.delimited(f.params.len(), false, false, |p, i| {
             let param = &f.params[i];
             let what = if f.has_self && i == 0 {
@@ -1101,12 +1105,19 @@ impl<'a> Printer<'a> {
         concat(docs)
     }
 
-    /// Prints `[T, U]`, or nothing.
-    fn type_params(&mut self, params: &[Ident]) -> Doc {
+    /// Prints `[T, U: Shape + Debug]`, or nothing.
+    fn type_params(&mut self, params: &[Ident], limits: &TypeLimits) -> Doc {
         if params.is_empty() {
             return Doc::Nil;
         }
-        self.delimited(params.len(), false, false, |p, _| p.tok())
+        self.delimited(params.len(), false, false, |p, i| {
+            let mut docs = vec![p.tok()];
+            for (nr, (_, limit)) in limits.iter().filter(|(param, _)| *param == i).enumerate() {
+                // `:` or `+`
+                docs.extend([text(if nr == 0 { "" } else { " " }), p.tok(), text(" "), p.type_expr(limit)]);
+            }
+            concat(docs)
+        })
     }
 
     /// Prints `[int, str]`.

@@ -732,6 +732,8 @@ struct FnChecker<'a> {
     /// What each type parameter stands for in this version.
     env: &'a HashMap<String, Type>,
     kind: BodyKind,
+    /// The limits of the type parameters in this function.
+    limits: &'a [crate::types::Limit],
     findings: Findings,
     /// Generic code this function uses that isn't written out yet. If there is any, the function is
     /// checked again afterwards.

@@ -338,7 +338,7 @@ impl Imported {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Type,
-    /// After `impl`.
+    /// After `impl`, or in `T: Shape`.
     Trait,
     /// Before `(`.
     Call,
@@ -673,7 +673,7 @@ impl Names<'_> {
         self.check_public(item);
         match item {
             Item::Struct(s) => {
-                let outer = self.add_type_params(&mut s.type_params);
+                let outer = self.add_type_params(&mut s.type_params, &mut s.type_limits);
                 for field in &mut s.fields {
                     self.type_expr(&mut field.ty);
                 }
@@ -682,7 +682,7 @@ impl Names<'_> {
                 s.name.name = if s.is_c { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
             }
             Item::Enum(e) => {
-                let outer = self.add_type_params(&mut e.type_params);
+                let outer = self.add_type_params(&mut e.type_params, &mut e.type_limits);
                 for field in e.variants.iter_mut().flat_map(|v| &mut v.fields) {
                     self.type_expr(&mut field.ty);
                 }
@@ -724,6 +724,7 @@ impl Names<'_> {
                     }
                 }
                 self.trait_name(&mut i.of_trait);
+                i.type_limits.iter_mut().for_each(|(_, limit)| self.trait_name(limit));
                 // Each `self` has this type too, and one report for a mistake in it is enough.
                 let ty = std::mem::replace(&mut i.ty.kind, TypeKind::Named(REPORTED.to_string()));
                 i.set_self_type();
@@ -747,7 +748,7 @@ impl Names<'_> {
         }
     }
 
-    /// The full name of the trait after `impl`.
+    /// The full name of the trait after `impl`, or in a limit such as `T: Shape`.
     fn trait_name(&mut self, ty: &mut TypeExpr) {
         match &mut ty.kind {
             TypeKind::Named(name) | TypeKind::Generic { name: Ident { name, .. }, .. } => {
@@ -879,7 +880,7 @@ impl Names<'_> {
     }
 
     /// Returns how many there were before.
-    fn add_type_params(&mut self, params: &mut [Ident]) -> usize {
+    fn add_type_params(&mut self, params: &mut [Ident], limits: &mut TypeLimits) -> usize {
         let outer = self.type_params.len();
         for param in params {
             if let Some((_, import)) = self.imports.get(&param.name) {
@@ -890,12 +891,13 @@ impl Names<'_> {
             self.type_params.push(param.name.clone());
             param.name = self.full(self.module, &param.name);
         }
+        limits.iter_mut().for_each(|(_, limit)| self.trait_name(limit));
         outer
     }
 
     /// The name of a method stays as it is, and so do the names after `from`.
     fn function(&mut self, f: &mut FnDecl) {
-        let outer = self.add_type_params(&mut f.type_params);
+        let outer = self.add_type_params(&mut f.type_params, &mut f.type_limits);
         if let Some(owner) = &mut f.owner {
             *owner = self.full(self.module, owner);
         }
