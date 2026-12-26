@@ -1287,8 +1287,8 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
     return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
 }
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
-    x ^= cap;
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, uint64_t salt) {
+    x ^= salt;
     x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
         kr_hash_keys.int_add;
     x ^= x >> 32;
@@ -1542,8 +1542,8 @@ KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
 
 void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }
 uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_bytes(data, len); }
-uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, size_t cap) { return kr_hash_key_bytes(data, len, cap); }
-uint64_t kr_rt_hash_u128(kr_u128 x, size_t cap) { return kr_hash_u128(x, cap); }
+uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, uint64_t salt) { return kr_hash_key_bytes(data, len, salt); }
+uint64_t kr_rt_hash_u128(kr_u128 x, uint64_t salt) { return kr_hash_u128(x, salt); }
 
 size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out) { return kr_fmt_u128(v, out); }
 size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out) { return kr_fmt_i128(v, out); }

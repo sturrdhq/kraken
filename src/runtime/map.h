@@ -19,15 +19,21 @@
  * new entry never goes there either, because it takes the lowest place that isn't full,
  * and at most 3 of the 4 slots are full.
  *
- * `cap` goes into each hash. All maps of a program have the same secret, so without
- * this, the order of a loop over one map would also be the order of the slots in every
- * other map. Then a loop that puts the entries of a large map into a small one would
- * fill one end of the small one first, and take quadratic time.
+ * The keys of two tables must not lie in the same order. If they do, a loop that puts the
+ * entries of a large map into a small one fills one end of the small one first, and takes
+ * quadratic time. And a stranger who sees the order of one map, for example in the answer
+ * of a server, knows which keys are close to each other in the next one, and can send only
+ * those. So each table has a number that goes into all its hashes, its salt. A table with
+ * KR_MAP_SALTED slots or more has a secret one, in 8 bytes after the marks. For a smaller
+ * one the salt is just `cap`, so small tables of the same size do share their order. The
+ * worst that chosen keys can do there: to fill a table with 512 slots took 28 microseconds
+ * and not 6.
  * ============================================================================ */
 #ifndef KR_MAP
 #define KR_MAP
 
 #define KR_MAP_FIRST_CAP ((size_t)4)
+#define KR_MAP_SALTED ((size_t)1024)
 #define KR_MAP_EMPTY 0xFFu
 #define KR_MAP_REMOVED 0x80u
 #define KR_MAP_TOPS 0x8080808080808080ULL
@@ -36,8 +42,52 @@
 /* How many entries fit before the table grows. */
 KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap - (cap < 8u ? 1u : cap / 8u); }
 
-/* How many marks a table has. */
-KR_UNUSED static inline size_t kr_map_marks(size_t cap) { return cap < 8u ? 8u : cap; }
+/* What each map looks like, for the functions that don't know the type of an entry. */
+typedef struct KrMapAny {
+    void* entries;
+    size_t len;
+    size_t cap;
+    size_t left;
+} KrMapAny;
+
+/* Field by field. If all are copied at once, the processor has to wait for the ones that were written just before, and
+ * an insert takes twice as long. */
+KR_UNUSED static inline KrMapAny kr_map_read(const void* map) {
+    KrMapAny m;
+    memcpy(&m.entries, map, sizeof(m.entries));
+    memcpy(&m.len, (const uint8_t*)map + offsetof(KrMapAny, len), sizeof(size_t));
+    memcpy(&m.cap, (const uint8_t*)map + offsetof(KrMapAny, cap), sizeof(size_t));
+    memcpy(&m.left, (const uint8_t*)map + offsetof(KrMapAny, left), sizeof(size_t));
+    return m;
+}
+
+KR_UNUSED static inline void kr_map_write(void* map, size_t field, size_t n) { memcpy((uint8_t*)map + field, &n, sizeof(n)); }
+
+/* Where an entry goes, and if there already is one with the same key. */
+typedef struct KrMapPut {
+    size_t slot;
+    bool old;
+} KrMapPut;
+
+/* The size of what comes after the entries: the marks, and the salt of a large table. */
+KR_UNUSED static inline size_t kr_map_marks(size_t cap) {
+    return cap < 8u ? 8u : cap < KR_MAP_SALTED ? cap : cap + 8u;
+}
+
+KR_UNUSED static inline uint64_t kr_map_salt(const void* marks, size_t cap) {
+    if (KR_LIKELY(cap < KR_MAP_SALTED)) return cap;
+    uint64_t salt;
+    memcpy(&salt, (const uint8_t*)marks + cap, 8u);
+    return salt;
+}
+
+/* A new secret number each time. Nobody can guess it, because the secret of the program goes into it. The address is
+ * another one in each C file, and each of them has its own count. */
+KR_UNUSED KR_NOINLINE static uint64_t kr_map_new_salt(void) {
+    static uint64_t count;
+    uint64_t n = __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
+    return kr_hash_u128((kr_u128)(uintptr_t)&count << 64 | n, 0);
+}
 
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
@@ -53,6 +103,10 @@ KR_UNUSED KR_NOINLINE static void* kr_map_table(size_t cap, size_t entry) {
     uint8_t* marks = entries + cap * entry;
     memset(marks, KR_MAP_REMOVED, 8u);
     memset(marks, KR_MAP_EMPTY, cap);
+    if (cap >= KR_MAP_SALTED) {
+        uint64_t salt = kr_map_new_salt();
+        memcpy(marks + cap, &salt, 8u);
+    }
     return entries;
 }
 
@@ -108,7 +162,17 @@ KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, ui
     return KR_LIKELY(open != 0) ? at + kr_map_first(open) : kr_map_place_more(marks, cap, hash);
 }
 
-/* The same for a new table that gets entry after entry. Up to 64 slots, `counts` has a byte for each group, which
+/* Finds a place and marks it as full. If the table has to grow first, it gives KR_MAP_NOWHERE. */
+KR_UNUSED static inline size_t kr_map_take(uint8_t* marks, size_t cap, uint64_t hash, size_t* left) {
+    size_t slot = kr_map_place(marks, cap, hash);
+    size_t empty = marks[slot] == KR_MAP_EMPTY;
+    if (KR_UNLIKELY(*left < empty)) return KR_MAP_NOWHERE;
+    *left -= empty;
+    marks[slot] = (uint8_t)(hash >> 57);
+    return slot;
+}
+
+/* `kr_map_place` for a new table that gets entry after entry. Up to 64 slots, `counts` has a byte for each group, which
  * says how many are in it. Reading marks that were written just before is slow, and small maps grow often. */
 KR_UNUSED static inline size_t kr_map_place_next(const uint8_t* marks, size_t cap, uint64_t hash, uint64_t* counts) {
     /* So that the C compiler doesn't make two copies of the whole loop around this. */
@@ -120,6 +184,27 @@ KR_UNUSED static inline size_t kr_map_place_next(const uint8_t* marks, size_t ca
     size_t slot = KR_LIKELY(n < 8u) ? at + n : kr_map_place_more(marks, cap, hash);
     *counts += 1ULL << (slot & 56u);
     return slot;
+}
+
+/* Moves an entry to another table. Most sizes are a few times 8, and a call of `memcpy` for each entry takes longer. */
+KR_UNUSED static inline void kr_map_move(uint8_t* to, const uint8_t* from, size_t entry) {
+    size_t at = 0;
+    for (; at + 8u <= entry; at += 8u) {
+        uint64_t part;
+        memcpy(&part, from + at, 8u);
+        /* So that the C compiler doesn't make a call of `memcpy` out of the loop. */
+        __asm__("" : "+r"(part));
+        memcpy(to + at, &part, 8u);
+    }
+    if ((entry & 4u) != 0) {
+        memcpy(to + at, from + at, 4u);
+        at += 4u;
+    }
+    if ((entry & 2u) != 0) {
+        memcpy(to + at, from + at, 2u);
+        at += 2u;
+    }
+    if ((entry & 1u) != 0) to[at] = from[at];
 }
 
 /* The full slots of a group, as 8 bits, in the order in which this run goes through a group.

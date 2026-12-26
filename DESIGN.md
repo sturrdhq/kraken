@@ -210,7 +210,7 @@ struct Tree {
   - The branches of `?`, `if` and `when` can point at different things, if one type fits all of them: `let w: &[int] = found ? &fixed : list[1..]`, or a `&mut T` in one branch and a `&T` in the other.
   - A part can only be read. There is no `&mut xs[a..b]` for now.
   - A range outside the list stops the program: `kraken panic: list part out of bounds: 2..9, len 4`. `xs.slice(a, b) -> &[T]?` gives `none` instead.
-- **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t tombstones; }`).
+- **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t left; }`). `src/runtime/map.h` says how it works.
   ```kraken
   let mut ages = ["alice": 30, "bob": 25]
   let mut scores: [&str: int] = [:]

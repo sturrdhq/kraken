@@ -1776,6 +1776,9 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
+            for key in self.map_key_kinds() {
+                self.emit_map_key_decls(&key);
+            }
             let maps = self.maps.clone();
             for (k, v) in &maps {
                 self.emit_map_method_decls(k, v);
@@ -1895,6 +1898,9 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_SPLIT_EXTERN);
         }
 
+        for key in self.map_key_kinds() {
+            self.emit_map_key_methods(&key);
+        }
         let maps = self.maps.clone();
         for (k, v) in &maps {
             self.emit_map_methods(k, v);
@@ -1986,6 +1992,9 @@ impl<'a> CGenerator<'a> {
         }
 
         // 2. Monomorphized Map methods
+        for key in self.map_key_kinds() {
+            self.emit_map_key_methods(&key);
+        }
         let maps = self.maps.clone();
         for (k, v) in &maps {
             self.emit_map_lookups(k, v);
@@ -2229,11 +2238,11 @@ impl<'a> CGenerator<'a> {
     }
 
     /// The hash of a key in a map with `cap` slots.
-    fn emit_hash_expr(&self, ty: &Type, val: &str, cap: &str) -> String {
+    fn emit_hash_expr(&self, ty: &Type, val: &str, salt: &str) -> String {
         match ty {
-            Type::Str | Type::StrView => format!("kr_hash_key_bytes(({val}).ptr, ({val}).len, {cap})"),
-            Type::Int(IntType::I128 | IntType::U128) => format!("kr_hash_u128((kr_u128)({val}), {cap})"),
-            _ => format!("kr_hash_u64((uint64_t)({val}), {cap})"),
+            Type::Str | Type::StrView => format!("kr_hash_key_bytes(({val}).ptr, ({val}).len, {salt})"),
+            Type::Int(IntType::I128 | IntType::U128) => format!("kr_hash_u128((kr_u128)({val}), {salt})"),
+            _ => format!("kr_hash_u64((uint64_t)({val}), {salt})"),
         }
     }
 
@@ -2646,32 +2655,154 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// One type for each kind of key that the maps have. The functions that only need the key and the size of an entry
+    /// aren't copied for each kind of value.
+    fn map_key_kinds(&self) -> Vec<Type> {
+        let mut kinds: Vec<Type> = Vec::new();
+        for (k, _) in &self.maps {
+            let k = if *k == Type::Str { &Type::StrView } else { k };
+            if !kinds.contains(k) {
+                kinds.push(k.clone());
+            }
+        }
+        kinds
+    }
+
+    /// The start of the names of these functions. A `str` starts with its `&str`, so both have the same ones.
+    fn map_keys(&self, k: &Type) -> String {
+        format!("kr_keys_{}", self.mangle(if *k == Type::Str { &Type::StrView } else { k }))
+    }
+
+    /// True if each search calls a function anyway, for the hash. Then all of the search is in there.
+    fn hash_is_a_call(k: &Type) -> bool {
+        matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
+    }
+
+    fn emit_map_key_decls(&mut self, k: &Type) {
+        let (keys, key) = (self.map_keys(k), self.c_type(k));
+        let hash = if Self::hash_is_a_call(k) { "" } else { ", uint64_t hash" };
+        writeln!(
+            self.out,
+            "extern KrMapPut {keys}_put(void* map, size_t entry, {key} key);\n\
+             extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
+        )
+        .unwrap();
+    }
+
+    /// The functions that only need the key and the size of an entry. In C they get a map as a `KrMapAny`.
+    fn emit_map_key_methods(&mut self, k: &Type) {
+        let link = self.linkage();
+        let (keys, key) = (self.map_keys(k), self.c_type(k));
+        let hash = self.emit_hash_expr(k, "key", "salt");
+        let same = self.emit_eq_expr(k, "found", "key");
+        let (hash_param, find_hash) = if Self::hash_is_a_call(k) {
+            ("", format!("    uint64_t salt = kr_map_salt((const uint8_t*)entries + cap * entry, cap);\n    uint64_t hash = {hash};\n"))
+        } else {
+            (", uint64_t hash", String::new())
+        };
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline size_t {keys}_search(const uint8_t* entries, size_t cap, size_t entry, {key} key, uint64_t hash) {{\n\
+             \x20   const uint8_t* marks = entries + cap * entry;\n\
+             \x20   size_t mask = kr_map_mask(cap);\n\
+             \x20   size_t at = kr_map_start(hash, mask);\n\
+             \x20   for (size_t step = 8u;; step += 8u) {{\n\
+             \x20       uint64_t group = kr_map_group(marks, at);\n\
+             \x20       for (uint64_t hits = kr_map_hits(group, hash); hits != 0; hits &= hits - 1u) {{\n\
+             \x20           size_t i = at + kr_map_first(hits);\n\
+             \x20           {key} found;\n\
+             \x20           memcpy(&found, entries + i * entry, sizeof(found));\n\
+             \x20           if (KR_LIKELY({same})) return i;\n\
+             \x20       }}\n\
+             \x20       if (KR_LIKELY(kr_map_empty(group) != 0)) return KR_MAP_NOWHERE;\n\
+             \x20       at = (at + step) & mask;\n\
+             \x20   }}\n\
+             }}\n\
+             KR_NOINLINE {link}size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash_param}) {{\n\
+             {find_hash}\
+             \x20   return {keys}_search((const uint8_t*)entries, cap, entry, key, hash);\n\
+             }}"
+        )
+        .unwrap();
+        // `grow` is for a new key that has no place. It moves all entries to a new table and gives the slot of the key,
+        // which is already marked. The table has as many slots as before if that is enough: then only the removed slots
+        // go away.
+        writeln!(
+            self.out,
+            "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, {key} new_key) {{\n\
+             \x20   KrMapAny m = kr_map_read(map);\n\
+             \x20   size_t cap = kr_map_grown(m.cap, m.len);\n\
+             \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
+             \x20   uint8_t* marks = entries + cap * entry;\n\
+             \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
+             \x20   uint64_t counts = 0;\n\
+             \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+             \x20   while (true) {{\n\
+             \x20       bool more = kr_map_go(m.entries, entry, m.cap, &loop);\n\
+             \x20       const uint8_t* from = NULL;\n\
+             \x20       {key} key = new_key;\n\
+             \x20       if (more) {{\n\
+             \x20           from = (const uint8_t*)m.entries + kr_map_at(loop) * entry;\n\
+             \x20           memcpy(&key, from, sizeof(key));\n\
+             \x20       }}\n\
+             \x20       uint64_t hash = {hash};\n\
+             \x20       size_t to = kr_map_place_next(marks, cap, hash, &counts);\n\
+             \x20       marks[to] = (uint8_t)(hash >> 57);\n\
+             \x20       if (!more) {{\n\
+             \x20           kr_map_free(m.entries, m.cap, entry);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + 1u);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap) - m.len - 1u);\n\
+             \x20           memcpy(map, &entries, sizeof(entries));\n\
+             \x20           return to;\n\
+             \x20       }}\n\
+             \x20       kr_map_move(entries + to * entry, from, entry);\n\
+             \x20   }}\n\
+             }}\n\
+             KR_NOINLINE {link}KrMapPut {keys}_put(void* map, size_t entry, {key} key) {{\n\
+             \x20   KrMapAny m = kr_map_read(map);\n\
+             \x20   if (KR_LIKELY(m.cap != 0)) {{\n\
+             \x20       uint8_t* marks = (uint8_t*)m.entries + m.cap * entry;\n\
+             \x20       uint64_t salt = kr_map_salt(marks, m.cap);\n\
+             \x20       uint64_t hash = {hash};\n\
+             \x20       size_t i = {keys}_search((const uint8_t*)m.entries, m.cap, entry, key, hash);\n\
+             \x20       if (i != KR_MAP_NOWHERE) return (KrMapPut){{ i, true }};\n\
+             \x20       i = kr_map_take(marks, m.cap, hash, &m.left);\n\
+             \x20       if (KR_LIKELY(i != KR_MAP_NOWHERE)) {{\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + 1u);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, left), m.left);\n\
+             \x20           return (KrMapPut){{ i, false }};\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   return (KrMapPut){{ {keys}_grow(map, entry, key), false }};\n\
+             }}"
+        )
+        .unwrap();
+    }
+
     fn emit_map_method_decls(&mut self, k: &Type, v: &Type) {
         let MapNames { map, prefix, key, val, lookup, .. } = self.map_names(k, v);
         let removed = self.c_type(&Type::Optional(Box::new(v.clone())));
         writeln!(
             self.out,
-            "extern void {prefix}_grow({map}* m);\n\
-             extern size_t {prefix}_find_more(const {map}* m, {lookup} key, uint64_t hash);\n\
-             extern void {prefix}_set({map}* m, {key} key, {val} val);\n\
+            "extern void {prefix}_set({map}* m, {key} key, {val} val);\n\
              extern {removed} {prefix}_remove({map}* m, {lookup} key);"
         )
         .unwrap();
     }
 
-    /// The small functions of a map. Most searches end in the first group of slots, so only that part is copied to
-    /// each place that uses a map. `_find_more` does the rest.
+    /// The small functions of a map.
     fn emit_map_lookups(&mut self, k: &Type, v: &Type) {
-        let MapNames { map, prefix, val, lookup, .. } = self.map_names(k, v);
-        let hash = self.emit_hash_expr(k, "key", "m->cap");
-        let is_lookup = self.emit_map_is_lookup(k);
-        if !self.sharded {
-            writeln!(self.out, "KR_UNUSED static size_t {prefix}_find_more(const {map}* m, {lookup} key, uint64_t hash);")
-                .unwrap();
-        }
-        writeln!(
-            self.out,
-            "KR_UNUSED static inline size_t {prefix}_find_hash(const {map}* m, {lookup} key, uint64_t hash) {{\n\
+        let MapNames { map, entry, prefix, val, lookup, .. } = self.map_names(k, v);
+        let keys = self.map_keys(k);
+        // Most searches end in the first group of slots, so only that part is copied to each place that uses a map.
+        let find = if Self::hash_is_a_call(k) {
+            format!("    return {keys}_find(m->entries, m->cap, sizeof({entry}), key);")
+        } else {
+            let hash = self.emit_hash_expr(k, "key", "kr_map_salt(m->entries + m->cap, m->cap)");
+            let is_lookup = self.emit_eq_expr(k, "m->entries[i].key", "key");
+            format!(
+                "    uint64_t hash = {hash};\n\
              \x20   size_t at = kr_map_start(hash, kr_map_mask(m->cap));\n\
              \x20   uint64_t group = kr_map_group((const uint8_t*)(m->entries + m->cap), at);\n\
              \x20   uint64_t hits = kr_map_hits(group, hash);\n\
@@ -2681,10 +2812,14 @@ impl<'a> CGenerator<'a> {
              \x20   }} else if (KR_LIKELY(kr_map_empty(group) != 0)) {{\n\
              \x20       return KR_MAP_NOWHERE;\n\
              \x20   }}\n\
-             \x20   return {prefix}_find_more(m, key, hash);\n\
-             }}\n\
-             KR_UNUSED static inline size_t {prefix}_find(const {map}* m, {lookup} key) {{\n\
-             \x20   return m->len == 0 ? KR_MAP_NOWHERE : {prefix}_find_hash(m, key, {hash});\n\
+             \x20   return {keys}_find(m->entries, m->cap, sizeof({entry}), key, hash);"
+            )
+        };
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline size_t {prefix}_find(const {map}* m, {lookup} key) {{\n\
+             \x20   if (m->len == 0) return KR_MAP_NOWHERE;\n\
+             {find}\n\
              }}"
         )
         .unwrap();
@@ -2731,96 +2866,27 @@ impl<'a> CGenerator<'a> {
         .unwrap();
     }
 
-    /// Whether the entry `i` has the key of a search.
-    fn emit_map_is_lookup(&self, k: &Type) -> String {
-        match k {
-            Type::Str => "kr_strview_eq(kr_str_as_view(&m->entries[i].key), key)".to_string(),
-            _ => self.emit_eq_expr(k, "m->entries[i].key", "key"),
-        }
-    }
-
     fn emit_map_methods(&mut self, k: &Type, v: &Type) {
         let link = self.linkage();
         let MapNames { map, entry, prefix, key, val, lookup } = self.map_names(k, v);
-        let key_hash = self.emit_hash_expr(k, "key", "m->cap");
-        let old_hash = self.emit_hash_expr(k, "m->entries[i].key", "cap");
-        let is_lookup = self.emit_map_is_lookup(k);
+        let keys = self.map_keys(k);
         let key_view = if *k == Type::Str { "kr_str_as_view(&key)" } else { "key" };
         let drop_key = self.emit_drop_call(k, "&m->entries[i].key").map(|c| format!("{c}; ")).unwrap_or_default();
         let drop_val = self.emit_drop_call(v, "&m->entries[i].val").map(|c| format!("{c}; ")).unwrap_or_default();
-
-        // All entries move to a new table. It has as many slots as before if that is enough: then only the removed slots
-        // go away.
-        writeln!(
-            self.out,
-            "KR_NOINLINE {link}void {prefix}_grow({map}* m) {{\n\
-             \x20   size_t cap = kr_map_grown(m->cap, m->len);\n\
-             \x20   {entry}* entries = ({entry}*)kr_map_table(cap, sizeof({entry}));\n\
-             \x20   uint8_t* marks = (uint8_t*)(entries + cap);\n\
-             \x20   uint64_t counts = 0;\n\
-             \x20   KrMapLoop loop = {{ 0, 0 }};\n\
-             \x20   while (kr_map_go(m->entries, sizeof({entry}), m->cap, &loop)) {{\n\
-             \x20       size_t i = kr_map_at(loop);\n\
-             \x20       uint64_t hash = {old_hash};\n\
-             \x20       size_t to = kr_map_place_next(marks, cap, hash, &counts);\n\
-             \x20       marks[to] = (uint8_t)(hash >> 57);\n\
-             \x20       entries[to] = m->entries[i];\n\
-             \x20   }}\n\
-             \x20   kr_map_free(m->entries, m->cap, sizeof({entry}));\n\
-             \x20   m->entries = entries;\n\
-             \x20   m->cap = cap;\n\
-             \x20   m->left = kr_map_room(cap) - m->len;\n\
-             }}"
-        )
-        .unwrap();
-
-        writeln!(
-            self.out,
-            "KR_NOINLINE {link}size_t {prefix}_find_more(const {map}* m, {lookup} key, uint64_t hash) {{\n\
-             \x20   const uint8_t* marks = (const uint8_t*)(m->entries + m->cap);\n\
-             \x20   size_t mask = kr_map_mask(m->cap);\n\
-             \x20   size_t at = kr_map_start(hash, mask);\n\
-             \x20   for (size_t step = 8u;; step += 8u) {{\n\
-             \x20       uint64_t group = kr_map_group(marks, at);\n\
-             \x20       for (uint64_t hits = kr_map_hits(group, hash); hits != 0; hits &= hits - 1u) {{\n\
-             \x20           size_t i = at + kr_map_first(hits);\n\
-             \x20           if (KR_LIKELY({is_lookup})) return i;\n\
-             \x20       }}\n\
-             \x20       if (KR_LIKELY(kr_map_empty(group) != 0)) return KR_MAP_NOWHERE;\n\
-             \x20       at = (at + step) & mask;\n\
-             \x20   }}\n\
-             }}"
-        )
-        .unwrap();
+        let drop_old = if drop_key.is_empty() && drop_val.is_empty() {
+            String::new()
+        } else {
+            format!("    if (put.old) {{ {drop_key}{drop_val}}}\n")
+        };
 
         writeln!(
             self.out,
             "{link}void {prefix}_set({map}* m, {key} key, {val} val) {{\n\
-             \x20   uint8_t* marks = NULL;\n\
-             \x20   uint64_t hash = 0;\n\
-             \x20   size_t i = KR_MAP_NOWHERE;\n\
-             \x20   if (KR_LIKELY(m->cap != 0)) {{\n\
-             \x20       hash = {key_hash};\n\
-             \x20       i = {prefix}_find_hash(m, {key_view}, hash);\n\
-             \x20       if (i != KR_MAP_NOWHERE) {{\n\
-             \x20           {drop_key}{drop_val}m->entries[i].key = key;\n\
-             \x20           m->entries[i].val = val;\n\
-             \x20           return;\n\
-             \x20       }}\n\
-             \x20       marks = (uint8_t*)(m->entries + m->cap);\n\
-             \x20       i = kr_map_place(marks, m->cap, hash);\n\
-             \x20   }}\n\
-             \x20   if (KR_UNLIKELY(m->left == 0) && (m->cap == 0 || marks[i] == KR_MAP_EMPTY)) {{\n\
-             \x20       {prefix}_grow(m);\n\
-             \x20       marks = (uint8_t*)(m->entries + m->cap);\n\
-             \x20       hash = {key_hash};\n\
-             \x20       i = kr_map_place(marks, m->cap, hash);\n\
-             \x20   }}\n\
-             \x20   m->left -= marks[i] == KR_MAP_EMPTY;\n\
-             \x20   marks[i] = (uint8_t)(hash >> 57);\n\
+             \x20   KrMapPut put = {keys}_put(m, sizeof({entry}), {key_view});\n\
+             \x20   size_t i = put.slot;\n\
+             {drop_old}\
              \x20   m->entries[i].key = key;\n\
              \x20   m->entries[i].val = val;\n\
-             \x20   m->len++;\n\
              }}"
         )
         .unwrap();

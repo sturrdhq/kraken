@@ -186,8 +186,11 @@ fn maps_do_the_same_as_a_plain_list() {
     let dir = TempDir::new("list");
     let code = c_code(&dir.0, &(program + &main + "}\n"));
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
-    let out = run_checked(&build(&dir.0, "checked", &code, &checks));
-    assert_eq!(out.lines().count(), kinds.len(), "{out}");
+    // These maps are small. In the second program, all tables with 8 slots or more have a salt, as large ones do.
+    for code in [&code, &with_salts_from(&code, "8")] {
+        let out = run_checked(&build(&dir.0, "checked", code, &checks));
+        assert_eq!(out.lines().count(), kinds.len(), "{out}");
+    }
 }
 
 const COUNTED: &str = r#"import "std/os"
@@ -256,12 +259,114 @@ fn no_loop_over_a_map_takes_quadratic_time() {
         println!("{how}: {most:.1}");
         assert!(most < limit, "{how}: {most:.1} groups for each entry");
     }
-    // Without the size of the map in the hash, the loop reads far more. So this test does find it.
-    assert_eq!(code.matches("    x ^= cap;\n").count(), 1);
-    let wrong = build(&dir.0, "wrong", &code.replace("    x ^= cap;\n", ""), &["-O2"]);
+    // Without the salt of the table in the hash, the loop reads far more. So this test does find it.
+    assert_eq!(code.matches("    x ^= salt;\n").count(), 1);
+    let wrong = build(&dir.0, "wrong", &code.replace("    x ^= salt;\n", ""), &["-O2"]);
     let most = most_groups(&wrong, "loop");
     println!("wrong: {most:.1}");
     assert!(most > 24.0, "only {most:.1}");
+}
+
+const LEARNED: &str = r#"import "std/os"
+
+/// What a server can do: it puts what a stranger sent into a map, and answers in the order of the map.
+fn answer(keys: &[KEY]) -> [KEY] {
+    let mut m: [KEY: int] = [:]
+    for k in keys { m[k.copy()] = 1 }
+    let mut out: [KEY] = []
+    for k, _ in m { out.push(k.copy()) }
+    return out
+}
+
+fn begin() { print("begin") }
+
+fn main() {
+    let slots = os.args()[1].parse_int() else 0
+    // The first ones of each answer are close to each other in the table. The stranger keeps only these.
+    let mut next = 0
+    let mut learned: [KEY] = []
+    while (learned.len() as int) < slots * 8 / 10 {
+        let mut keys: [KEY] = []
+        for _ in 0..slots * 6 / 10 {
+            next += 1
+            keys.push(MAKE_KEY)
+        }
+        let order = answer(&keys)
+        for i in 0..8 { learned.push(order[i].copy()) }
+    }
+    begin()
+    assert(answer(&learned).len() == learned.len())
+}
+"#;
+
+#[test]
+fn a_stranger_cannot_make_a_map_slow_with_its_order() {
+    let dir = TempDir::new("learned");
+    for (key, make_key) in [("int", "next"), ("str", "f\"{next}\"")] {
+        let code = counted(&c_code(&dir.0, &LEARNED.replace("MAKE_KEY", make_key).replace("KEY", key)));
+        let [good, bad] = with_and_without_salts(&dir.0, &code).map(|program| groups_from_begin(&program, "8192") / 6560.0);
+        println!("{key}: {good:.1}, with the same salt {bad:.1}");
+        assert!(good < 8.0, "{key}: {good:.1} groups for each key");
+        assert!(bad > 40.0, "{key}: only {bad:.1}");
+    }
+}
+
+/// The code with another limit for the tables that have a salt of their own.
+fn with_salts_from(code: &str, slots: &str) -> String {
+    let limit = "#define KR_MAP_SALTED ((size_t)1024)";
+    assert_eq!(code.matches(limit).count(), 1);
+    code.replace(limit, &format!("#define KR_MAP_SALTED ((size_t)({slots}))"))
+}
+
+/// A program as it is, and one in which all tables of a size have the same salt, as small ones do.
+fn with_and_without_salts(dir: &Path, code: &str) -> [PathBuf; 2] {
+    let start = "static void kr_fn_begin(void) {\n";
+    assert_eq!(code.matches(start).count(), 1);
+    let code = code.replace(start, &format!("{start}    kr_groups = 0;\n"));
+    let same = with_salts_from(&code, "SIZE_MAX / 2u");
+    [build(dir, "salts", &code, &["-O2"]), build(dir, "same_salts", &same, &["-O2"])]
+}
+
+/// How many groups of slots a program reads after it has called `begin`.
+fn groups_from_begin(program: &Path, size: &str) -> f64 {
+    run(program, &[size]).split_whitespace().nth(1).and_then(|n| n.parse().ok()).expect("a number")
+}
+
+const FIRST_PARTS: &str = r#"import "std/os"
+
+fn begin() { print("begin") }
+
+fn main() {
+    let n = os.args()[1].parse_int() else 0
+    let mut maps: [[int: int]] = []
+    for p in 0..4 {
+        let mut m: [int: int] = [:]
+        for i in 0..n { m[p * n + i] = i }
+        maps.push(m)
+    }
+    begin()
+    // The first quarter of each. The new map gets as many slots as each of the others.
+    let mut out: [int: int] = [:]
+    for m in &maps {
+        let mut left = n / 4
+        for k, v in m {
+            if left == 0 { break }
+            out[k] = v
+            left -= 1
+        }
+    }
+    assert(out.len() as int == n)
+}
+"#;
+
+#[test]
+fn the_first_parts_of_several_maps_make_a_new_one_quickly() {
+    let dir = TempDir::new("parts");
+    let code = counted(&c_code(&dir.0, FIRST_PARTS));
+    let [good, bad] = with_and_without_salts(&dir.0, &code).map(|program| groups_from_begin(&program, "14000") / 14000.0);
+    println!("first parts: {good:.1}, with the same salt {bad:.1}");
+    assert!(good < 10.0, "{good:.1} groups for each entry");
+    assert!(bad > 40.0, "only {bad:.1}");
 }
 
 #[test]
@@ -272,7 +377,9 @@ fn a_map_takes_one_byte_for_each_slot() {
     // fewest.
     for (n, slots) in [(1, 4), (3, 4), (4, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
         let out = run(&program, &["nothing", &n.to_string()]);
-        assert_eq!(out.split_whitespace().nth(1), Some(&*(slots * 16 + slots.max(8)).to_string()), "{n} entries");
+        // A large table also has a number of 8 bytes.
+        let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
+        assert_eq!(out.split_whitespace().nth(1), Some(&*bytes.to_string()), "{n} entries");
     }
 }
 

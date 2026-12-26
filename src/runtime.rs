@@ -1240,12 +1240,12 @@ KR_UNUSED static inline void kr_sip_round(KrSip* s) {
     s->v2 = kr_rotl64(s->v2, 32u);
 }
 
-/* `cap` is the size of the map, see map.h. */
-KR_UNUSED static inline KrSip kr_sip_start(size_t cap) {
+/* `salt` is a number of the table, see map.h. */
+KR_UNUSED static inline KrSip kr_sip_start(uint64_t salt) {
     KrSip s;
-    s.v0 = kr_hash_keys.sip[0] ^ cap ^ 0x736f6d6570736575ULL;
+    s.v0 = kr_hash_keys.sip[0] ^ salt ^ 0x736f6d6570736575ULL;
     s.v1 = kr_hash_keys.sip[1] ^ 0x646f72616e646f6dULL;
-    s.v2 = kr_hash_keys.sip[0] ^ cap ^ 0x6c7967656e657261ULL;
+    s.v2 = kr_hash_keys.sip[0] ^ salt ^ 0x6c7967656e657261ULL;
     s.v3 = kr_hash_keys.sip[1] ^ 0x7465646279746573ULL;
     return s;
 }
@@ -1285,8 +1285,8 @@ KR_UNUSED static inline uint64_t kr_load_le_tail(const uint8_t* p, size_t len) {
            (uint64_t)p[len - 1u] << (8u * (len - 1u));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t len, size_t cap) {
-    KrSip s = kr_sip_start(cap);
+KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t len, uint64_t salt) {
+    KrSip s = kr_sip_start(salt);
     size_t left = len;
     while (left >= 8u) {
         kr_sip_add(&s, kr_load_le64(data));
@@ -1300,16 +1300,16 @@ KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t l
 KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_key_bytes(data, len, 0); }
 
 /* The lowest bits of the result are not good ones. `kr_map_start` takes the middle ones. */
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
-    x ^= cap;
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, uint64_t salt) {
+    x ^= salt;
     x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
         kr_hash_keys.int_add;
     x ^= x >> 32;
     return x * kr_hash_keys.int_mix;
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, size_t cap) {
-    KrSip s = kr_sip_start(cap);
+KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, uint64_t salt) {
+    KrSip s = kr_sip_start(salt);
     kr_sip_add(&s, (uint64_t)x);
     kr_sip_add(&s, (uint64_t)(x >> 64));
     return kr_sip_finish(&s, (uint64_t)16 << 56);
