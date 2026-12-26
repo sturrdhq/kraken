@@ -46,7 +46,21 @@ fn build(dir: &Path, name: &str, code: &str, flags: &[&str]) -> PathBuf {
 }
 
 fn run(program: &Path, args: &[&str]) -> String {
-    let out = Command::new(program).args(args).output().expect("run the program");
+    run_with(program, args, "")
+}
+
+/// Runs a program that has the address sanitizer. New memory is first full of 0, and then of 255. For a mark of a map,
+/// these mean "full" and "empty", so a mark that nobody wrote is noticed.
+fn run_checked(program: &Path) -> String {
+    let [zeros, ones] = ["0", "255"].map(|byte| {
+        run_with(program, &[], &format!("max_malloc_fill_size=1000000000:malloc_fill_byte={byte}"))
+    });
+    assert_eq!(zeros, ones);
+    zeros
+}
+
+fn run_with(program: &Path, args: &[&str], sanitizer: &str) -> String {
+    let out = Command::new(program).args(args).env("ASAN_OPTIONS", sanitizer).output().expect("run the program");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     text
@@ -172,7 +186,7 @@ fn maps_do_the_same_as_a_plain_list() {
     let dir = TempDir::new("list");
     let code = c_code(&dir.0, &(program + &main + "}\n"));
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
-    let out = run(&build(&dir.0, "checked", &code, &checks), &[]);
+    let out = run_checked(&build(&dir.0, "checked", &code, &checks));
     assert_eq!(out.lines().count(), kinds.len(), "{out}");
 }
 
@@ -209,7 +223,7 @@ fn counted(code: &str) -> String {
     let mut code = code.to_string();
     for (old, new) in [
         ("    uint64_t group;\n    memcpy(&group", "    kr_groups++;\n    uint64_t group;\n    memcpy(&group"),
-        ("{ return cap * entry + (cap < 8u ? 8u : cap); }", "{ size_t all = cap * entry + (cap < 8u ? 8u : cap); if (all > kr_largest) kr_largest = all; return all; }"),
+        ("{ return cap * entry + kr_map_marks(cap); }", "{ size_t all = cap * entry + kr_map_marks(cap); if (all > kr_largest) kr_largest = all; return all; }"),
         ("#define KR_MAP\n", "#define KR_MAP\nstatic size_t kr_groups, kr_largest;\n"),
     ] {
         assert_eq!(code.matches(old).count(), 1, "{old}");
@@ -237,7 +251,7 @@ fn no_loop_over_a_map_takes_quadratic_time() {
     let dir = TempDir::new("steps");
     let code = counted(&c_code(&dir.0, COUNTED));
     let program = build(&dir.0, "counted", &code, &["-O2"]);
-    for (how, limit) in [("loop", 8.0), ("copy", 12.0), ("remove", 14.0)] {
+    for (how, limit) in [("loop", 16.0), ("copy", 16.0), ("remove", 22.0)] {
         let most = most_groups(&program, how);
         println!("{how}: {most:.1}");
         assert!(most < limit, "{how}: {most:.1} groups for each entry");
@@ -247,7 +261,7 @@ fn no_loop_over_a_map_takes_quadratic_time() {
     let wrong = build(&dir.0, "wrong", &code.replace("    x ^= cap;\n", ""), &["-O2"]);
     let most = most_groups(&wrong, "loop");
     println!("wrong: {most:.1}");
-    assert!(most > 16.0, "only {most:.1}");
+    assert!(most > 24.0, "only {most:.1}");
 }
 
 #[test]
@@ -350,6 +364,6 @@ fn loops_and_next_key_stay_inside_the_table() {
     let dir = TempDir::new("loops");
     let code = c_code(&dir.0, LOOPS);
     let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
-    assert_eq!(run(&build(&dir.0, "checked", &code, &checks), &[]), "right\n");
+    assert_eq!(run_checked(&build(&dir.0, "checked", &code, &checks)), "right\n");
     assert_eq!(run(&build(&dir.0, "fast", &code, &["-O3"]), &[]), "right\n");
 }

@@ -36,7 +36,10 @@
 /* How many entries fit before the table grows. */
 KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap - (cap < 8u ? 1u : cap / 8u); }
 
-KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + (cap < 8u ? 8u : cap); }
+/* How many marks a table has. */
+KR_UNUSED static inline size_t kr_map_marks(size_t cap) { return cap < 8u ? 8u : cap; }
+
+KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + kr_map_marks(cap); }
 
 /* How many slots the next table gets. If many slots are only removed and not full, the same number is enough. */
 KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len) {
@@ -48,7 +51,7 @@ KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len) {
 KR_UNUSED KR_NOINLINE static void* kr_map_table(size_t cap, size_t entry) {
     uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));
     uint8_t* marks = entries + cap * entry;
-    if (cap < 8u) memset(marks, KR_MAP_REMOVED, 8u);
+    memset(marks, KR_MAP_REMOVED, 8u);
     memset(marks, KR_MAP_EMPTY, cap);
     return entries;
 }

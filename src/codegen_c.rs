@@ -4118,7 +4118,7 @@ impl<'a> CGenerator<'a> {
                      {indent}    {dst_ptr}->entries = NULL; {dst_ptr}->len = 0; {dst_ptr}->cap = 0; {dst_ptr}->left = 0;\n\
                      {indent}}} else {{\n\
                      {indent}    {dst_ptr}->entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes({src_ptr}->cap, sizeof({entry_ct})));\n\
-                     {indent}    memcpy({dst_ptr}->entries + {src_ptr}->cap, {src_ptr}->entries + {src_ptr}->cap, {src_ptr}->cap);\n\
+                     {indent}    memcpy({dst_ptr}->entries + {src_ptr}->cap, {src_ptr}->entries + {src_ptr}->cap, kr_map_marks({src_ptr}->cap));\n\
                      {indent}    {dst_ptr}->len = {src_ptr}->len;\n\
                      {indent}    {dst_ptr}->cap = {src_ptr}->cap;\n\
                      {indent}    {dst_ptr}->left = {src_ptr}->left;\n\
@@ -5002,7 +5002,7 @@ impl<'a> CGenerator<'a> {
                     let cv = self.emit_clone_expr(v, "v.entries[i].val");
                     writeln!(
                         self.out,
-                        "    memcpy(out.entries + v.cap, v.entries + v.cap, v.cap);\n\
+                        "    memcpy(out.entries + v.cap, v.entries + v.cap, kr_map_marks(v.cap));\n\
                          \x20   KrMapLoop loop = {{ 0, 0 }};\n\
                          \x20   while (kr_map_go(v.entries, sizeof({entry_ct}), v.cap, &loop)) {{\n\
                          \x20       size_t i = kr_map_at(loop);\n\
