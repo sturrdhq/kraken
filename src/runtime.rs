@@ -846,12 +846,15 @@ extern kern_return_t mach_vm_remap(
  * without a copy. A few freed ones are kept for the next large block, because
  * new pages from the system take longer than a copy into old ones.
  *
- * With 8 MB here, a list that grows to that size would leave its last block of
- * 4 MB behind. With 1 MB, building a list or a text of a few MB would take up
- * to 50 % longer, because of the calls to the system. */
-#define KR_LARGE ((size_t)(4 * 1024 * 1024))
-#define KR_KEPT 16
+ * A list that grows to this size leaves its last block of `malloc` behind, half
+ * as large as this. So a larger number here needs more memory, and a smaller
+ * one makes more blocks wait for the same lock. */
+#define KR_LARGE ((size_t)(512 * 1024))
 #define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
+#define KR_KEPT (KR_KEPT_BYTES / KR_LARGE)
+/* Only a few of these are kept, so that a program that rests doesn't hold much. */
+#define KR_HUGE ((size_t)(8 * 1024 * 1024))
+#define KR_KEPT_HUGE 4u
 
 typedef struct KrLarge {
     uint8_t* ptr;
@@ -875,9 +878,48 @@ static uint8_t* kr_map(void* place, size_t size) {
     return (uint8_t*)p;
 }
 
-static void* kr_large_resize(KrLarge b, size_t size) {
+/* Keeps the block for the next large one, or gives it back to the system. */
+static void kr_large_keep(KrLarge b) {
+    kr_lock(&kr_kept_lock);
+    KrLarge* place = NULL;
+    size_t huge = 0;
+    for (size_t i = 0; i < KR_KEPT; i++) {
+        if (kr_kept[i].ptr == NULL) place = &kr_kept[i];
+        else if (kr_kept[i].size >= KR_HUGE) huge++;
+    }
+    bool keep = place != NULL && b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || huge < KR_KEPT_HUGE);
+    if (keep) {
+        *place = b;
+        kr_kept_bytes += b.size;
+    }
+    kr_unlock(&kr_kept_lock);
+    if (!keep) munmap(b.ptr, b.size);
+}
+
+/* If the pages that begin at `end` are kept, this takes as many of them as it needs, and returns their size. */
+static size_t kr_large_behind(const uint8_t* end, size_t more) {
+    size_t got = 0;
+    kr_lock(&kr_kept_lock);
+    for (size_t i = 0; i < KR_KEPT; i++) {
+        KrLarge* k = &kr_kept[i];
+        if (k->ptr != end) continue;
+        got = k->size < more ? k->size : more;
+        k->size -= got;
+        k->ptr = k->size == 0 ? NULL : k->ptr + got;
+        kr_kept_bytes -= got;
+        break;
+    }
+    kr_unlock(&kr_kept_lock);
+    return got;
+}
+
+static void* kr_large_resize(KrLarge b, size_t size, bool zeros) {
     if (size < b.size) munmap(b.ptr + size, b.size - size);
     if (size <= b.size) return b.ptr;
+    size_t behind = kr_large_behind(b.ptr + b.size, size - b.size);
+    if (zeros && behind > 0) memset(b.ptr + b.size, 0, behind);
+    b.size += behind;
+    if (size == b.size) return b.ptr;
     uint8_t* more = kr_map(b.ptr + b.size, size - b.size);
     if (more == b.ptr + b.size) return b.ptr;
     munmap(more, size - b.size);
@@ -927,21 +969,18 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     if (b.ptr == NULL) return kr_map(NULL, size);
     /* New pages are all zero already. */
     if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size < size ? b.size : size);
-    return kr_large_resize(b, size);
+    /* The rest stays right behind it. A block that grows takes it again. */
+    if (b.size > size) {
+        KrLarge rest = {b.ptr + size, b.size - size};
+        kr_large_keep(rest);
+        b.size = size;
+    }
+    return kr_large_resize(b, size, use == KR_LARGE_ZEROS);
 }
 
 KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
     KrLarge b = {(uint8_t*)ptr, kr_whole_pages(bytes)};
-    kr_lock(&kr_kept_lock);
-    for (size_t i = 0; i < KR_KEPT && b.size <= KR_KEPT_BYTES - kr_kept_bytes; i++) {
-        if (kr_kept[i].ptr != NULL) continue;
-        kr_kept[i] = b;
-        kr_kept_bytes += b.size;
-        b.ptr = NULL;
-        break;
-    }
-    kr_unlock(&kr_kept_lock);
-    if (b.ptr != NULL) munmap(b.ptr, b.size);
+    kr_large_keep(b);
 }
 #endif
 
@@ -1020,7 +1059,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #if defined(__APPLE__)
     if (old_size >= KR_LARGE && new_size >= KR_LARGE) {
         KrLarge b = {(uint8_t*)ptr, kr_whole_pages(old_size)};
-        return kr_large_resize(b, kr_whole_pages(new_size));
+        return kr_large_resize(b, kr_whole_pages(new_size), false);
     }
     if (old_size >= KR_LARGE || new_size >= KR_LARGE) same_kind = false;
 #endif
@@ -2395,7 +2434,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-once", "large-again", "large-zeros",
+                            "large", "large-once", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));

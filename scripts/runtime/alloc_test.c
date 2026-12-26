@@ -9,6 +9,7 @@
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
  *   alloc_test large-once  one block grows, and leaves little behind
+ *   alloc_test large-behind  zeros and growing blocks take kept pages behind them
  *   alloc_test large-again  many blocks grow one after the other
  *   alloc_test large-zeros  the same with a new block of zeros for each size
  *
@@ -469,7 +470,7 @@ static void large_check(const Large* l, size_t size) {
 
 static size_t large_size(uint32_t* s) {
     /* Often exactly at the size where another kind of block begins, or next to it. */
-    if (next_random(s) % 4u == 0) return 4u * MIB - 1u + next_random(s) % 3u;
+    if (next_random(s) % 4u == 0) return MIB / 2u - 1u + next_random(s) % 3u;
     return 1u + (size_t)next_random(s) % (next_random(s) % 3u == 0 ? MIB : LARGE_MOST);
 }
 
@@ -541,8 +542,7 @@ static void needs_little(const char* test, size_t limit) {
 #endif
 }
 
-/* The bytes in use, 2 MB for the last block that was copied, and the program itself. If blocks of 4 MB still came from
- * `malloc` on macOS, this would need 2 MB more. */
+/* The bytes in use and the program itself. If blocks of 4 MB came from `malloc` on macOS, this would need 4 MB more. */
 static void large_once(void) {
     size_t size = 8;
     uint8_t* p = (uint8_t*)kr_xmalloc(size);
@@ -551,8 +551,36 @@ static void large_once(void) {
         p = (uint8_t*)kr_xrealloc(p, size, size * 2u);
     }
     memset(p, 1, 5u * MIB + MIB / 2u);
-    needs_little("large-once", 10u * MIB);
+    needs_little("large-once", 8u * MIB + MIB / 2u);
     kr_free(p, size);
+}
+
+/* On macOS, a block that is split leaves its rest right behind it, and both get it back: a block that grows, and one of
+ * zeros that is a bit larger than a kept one. */
+static void large_behind(void) {
+    for (size_t round = 0; round < 40u; round++) {
+        size_t whole = 8u * MIB;
+        size_t part = whole / 8u * (1u + round % 6u);
+        uint8_t* p = (uint8_t*)kr_xmalloc(whole);
+        memset(p, 255, whole);
+        kr_free(p, whole);
+        /* It takes the first part of the kept block. */
+        uint8_t* first = (uint8_t*)kr_xmalloc(part);
+        memset(first, 255, part);
+        kr_free(first, part);
+        size_t size = part + part / 5u + round;
+        uint8_t* zeros = (uint8_t*)kr_xcalloc(1, size);
+        for (size_t i = 0; i < size; i += 509u) CHECK(zeros[i] == 0, "large-behind: byte %zu isn't 0", i);
+        CHECK(zeros[size - 1u] == 0, "large-behind: the last byte isn't 0");
+        memset(zeros, (int)round, size);
+        zeros = (uint8_t*)kr_xrealloc(zeros, size, whole);
+        for (size_t i = 0; i < size; i += 509u) CHECK(zeros[i] == (uint8_t)round, "large-behind: byte %zu is wrong", i);
+        memset(zeros, 255, whole);
+        zeros = (uint8_t*)kr_xrealloc(zeros, whole, part);
+        CHECK(zeros[part - 1u] == 255, "large-behind: a smaller block lost bytes");
+        kr_free(zeros, part);
+    }
+    needs_little("large-behind", 64u * MIB);
 }
 
 /* On macOS, `realloc` and `free` alone need more than 250 MB for this. */
@@ -603,10 +631,11 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "exits") == 0) exits();
     else if (strcmp(mode, "large") == 0) large();
     else if (strcmp(mode, "large-once") == 0) large_once();
+    else if (strcmp(mode, "large-behind") == 0) large_behind();
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;
