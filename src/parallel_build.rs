@@ -1444,7 +1444,7 @@ KR_UNUSED static inline KrSplit kr_text_split(KrStrView s, KrStrView separator) 
 }
 KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
     if (KR_UNLIKELY(extra > b->cap - b->len)) {
-        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_panic("out of memory");
+        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_fatal("out of memory");
         size_t ncap = b->len + extra;
         if (b->cap <= SIZE_MAX / 2u && ncap < b->cap * 2u) ncap = b->cap * 2u;
         if (ncap < 16u) ncap = 16u;
