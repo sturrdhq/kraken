@@ -16,9 +16,9 @@ use std::sync::Arc;
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
-use crate::modules::Project;
+use crate::modules::{LoadedFile, Project};
 use crate::span::{Diagnostic, Span};
-use crate::types::REPLACE;
+use crate::types::{FloatType, IntType, REPLACE};
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -40,6 +40,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             c_items: &c_items,
             module: file.module,
             is_bundled: file.path.starts_with("<std>"),
+            in_trait: false,
             imports: HashMap::new(),
             type_params: Vec::new(),
             scopes: Vec::new(),
@@ -62,7 +63,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             for part in with_c_items(std::slice::from_ref(item)) {
                 let mut part = part.clone();
                 names.item(&mut part);
-                if item_name(&part).is_none_or(|name| name.name != REPORTED) {
+                if !is_reported(&part) {
                     program.items.push(part);
                 }
             }
@@ -125,9 +126,18 @@ fn shown_names(text: &str, show: impl Fn(&str, &str) -> Option<String>) -> Strin
     out + rest
 }
 
+/// True for something that is written in the standard library.
+pub fn is_std(full: &str) -> bool {
+    module_of(full).starts_with("std/")
+}
+
 /// The module in a full name. Empty for the module of the opened file. Only the part before the
 /// brackets counts: `Stack[net/http::Client]` can belong to the opened file.
 pub fn module_of(full: &str) -> &str {
+    // A function of an `impl` belongs to the module of the `impl`, not to the one of the type.
+    if let Some((_, rest)) = full.split_once(IN_MODULE) {
+        return rest.split_once("::").map_or("", |(module, _)| module);
+    }
     let name = full.split('[').next().unwrap_or(full);
     name.split_once("::").map_or("", |(module, _)| module)
 }
@@ -138,6 +148,7 @@ enum ItemKind {
     Enum,
     Fn,
     Const,
+    Trait,
 }
 
 impl ItemKind {
@@ -151,6 +162,7 @@ impl ItemKind {
             ItemKind::Enum => "enum",
             ItemKind::Fn => "function",
             ItemKind::Const => "constant",
+            ItemKind::Trait => "trait",
         }
     }
 }
@@ -183,8 +195,69 @@ fn item_name(item: &Item) -> Option<&Ident> {
         Item::Enum(e) => Some(&e.name),
         Item::Fn(f) => Some(&f.name),
         Item::Const(c) => Some(&c.name),
-        Item::Test(_) | Item::Extern(_) => None,
+        Item::Trait(t) => Some(&t.name),
+        Item::Test(_) | Item::Extern(_) | Item::Impl(_) => None,
     }
+}
+
+/// Whether the name of an item, or the trait or the type of an `impl`, was reported here.
+fn is_reported(item: &Item) -> bool {
+    match item {
+        Item::Impl(i) => [i.trait_name(), i.type_name()].contains(&Some(REPORTED)),
+        _ => item_name(item).is_some_and(|name| name.name == REPORTED),
+    }
+}
+
+/// Gives the functions of an `impl` the type as their owner, and a name that no other function of that
+/// type has: `shapes/Shape@app::area` for the trait `shapes::Shape` and an `impl` in the module `app`.
+/// After that, they are found like the methods of the type, and `module_of` says what they can use.
+pub fn name_functions(i: &mut ImplDecl) {
+    let (Some(of_trait), Some(owner)) = (i.trait_name(), i.type_name()) else {
+        return;
+    };
+    let before = format!("{}{IN_MODULE}{}::", of_trait.replace("::", "/"), i.module);
+    let owner = one_name(owner).to_string();
+    for f in &mut i.functions {
+        if !f.name.name.contains(IN_MODULE) {
+            f.name.name.insert_str(0, &before);
+        }
+        f.owner = Some(owner.clone());
+        // They can be used wherever the trait can.
+        f.is_pub = true;
+    }
+}
+
+/// Stands between the trait and the module in the name of a function of an `impl`.
+pub const IN_MODULE: char = '@';
+
+/// The one name for a built-in type that has two: `i64` for `int`.
+fn one_name(ty: &str) -> &str {
+    let int = IntType::from_name(ty).map(IntType::as_str);
+    int.or_else(|| FloatType::from_name(ty).map(FloatType::as_str)).unwrap_or(ty)
+}
+
+/// Leaves out where a function of an `impl` is written: `area` for `shapes/Shape@app::area`.
+pub fn without_impl(name: &str) -> &str {
+    name.split_once(IN_MODULE).and_then(|(_, rest)| rest.split_once("::")).map_or(name, |(_, name)| name)
+}
+
+/// The same for every such name in a text.
+pub fn without_impls(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(IN_MODULE) {
+        let in_path = |c: char| c.is_alphanumeric() || c == '_' || c == '/';
+        let module = &rest[at + 1..];
+        let end = module.find(|c| !in_path(c)).unwrap_or(module.len());
+        if module[end..].starts_with("::") {
+            out.push_str(rest[..at].trim_end_matches(in_path));
+            rest = &module[end + 2..];
+        } else {
+            out.push_str(&rest[..at + 1]);
+            rest = module;
+        }
+    }
+    (!out.is_empty()).then(|| out + rest)
 }
 
 /// The full name of a C function or struct, which only exists in one file: `__c2::sqlite3_open`.
@@ -222,7 +295,8 @@ fn declared(item: &Item) -> Option<(&Ident, Declared)> {
         Item::Enum(e) => (ItemKind::Enum, e.is_pub),
         Item::Fn(f) => (ItemKind::Fn, f.is_pub),
         Item::Const(c) => (ItemKind::Const, c.is_pub),
-        Item::Test(_) | Item::Extern(_) => return None,
+        Item::Trait(t) => (ItemKind::Trait, t.is_pub),
+        Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return None,
     };
     let name = item_name(item)?;
     Some((name, Declared { kind, is_pub, span: name.span }))
@@ -264,9 +338,21 @@ impl Imported {
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Type,
+    /// After `impl`.
+    Trait,
     /// Before `(`.
     Call,
     Value,
+}
+
+impl Place {
+    fn is_wrong(self, kind: ItemKind) -> bool {
+        match self {
+            Place::Type => !kind.is_type(),
+            Place::Trait => kind != ItemKind::Trait,
+            Place::Call | Place::Value => false,
+        }
+    }
 }
 
 struct Names<'a> {
@@ -279,6 +365,8 @@ struct Names<'a> {
     module: usize,
     /// Whether this file is a part of the standard library.
     is_bundled: bool,
+    /// Whether this is inside a trait or an `impl`, where `Self` stands for a type.
+    in_trait: bool,
     /// Each with the place of its name in the `import`.
     imports: HashMap<String, (Imported, Span)>,
     type_params: Vec<String>,
@@ -403,6 +491,7 @@ impl Names<'_> {
                     ItemKind::Const => "const",
                     ItemKind::Struct => "struct",
                     ItemKind::Enum => "enum",
+                    ItemKind::Trait => "trait",
                 };
                 self.errors.push(
                     Diagnostic::error(format!("{kind} `{text}` is private to \"{path}\""), name.span)
@@ -443,10 +532,13 @@ impl Names<'_> {
         if self.type_params.iter().any(|p| p == name) {
             return self.full(self.module, name);
         }
+        if self.in_trait && name == SELF {
+            return name.to_string();
+        }
         match self.imports.get(name).cloned() {
             Some((Imported::Item(full, item), _)) => {
-                if place == Place::Type && !item.kind.is_type() {
-                    self.not_a_type(name, span, item);
+                if place.is_wrong(item.kind) {
+                    self.wrong_kind(name, span, item, place);
                     return REPORTED.to_string();
                 }
                 full
@@ -454,6 +546,7 @@ impl Names<'_> {
             Some((Imported::Module(_), import)) => {
                 let message = match place {
                     Place::Type => format!("`{name}` is a module, not a type"),
+                    Place::Trait => format!("`{name}` is a module, not a trait"),
                     Place::Call => format!("`{name}` is a module and cannot be called"),
                     Place::Value => format!("`{name}` is a module, not a value"),
                 };
@@ -484,8 +577,12 @@ impl Names<'_> {
         }
     }
 
-    fn not_a_type(&mut self, name: &str, span: Span, item: Declared) {
-        let problem = Diagnostic::error(format!("`{name}` is a {}, not a type", item.kind.name()), span);
+    /// Reports a function where a type has to be, or a type where a trait has to be.
+    fn wrong_kind(&mut self, name: &str, span: Span, item: Declared, place: Place) {
+        let wanted = if place == Place::Trait { "trait" } else { "type" };
+        let article = if item.kind == ItemKind::Enum { "an" } else { "a" };
+        let message = format!("`{name}` is {article} {}, not a {wanted}", item.kind.name());
+        let problem = Diagnostic::error(message, span);
         self.errors.push(problem.with_label(item.span, "defined here"));
     }
 
@@ -497,8 +594,8 @@ impl Names<'_> {
             Imported::Item(..) => return None,
         };
         Some(match self.item_in(found, name) {
-            Some((_, item)) if place == Place::Type && !item.kind.is_type() => {
-                self.not_a_type(&format!("{module}.{}", name.name), name.span, item);
+            Some((_, item)) if place.is_wrong(item.kind) => {
+                self.wrong_kind(&format!("{module}.{}", name.name), name.span, item, place);
                 REPORTED.to_string()
             }
             Some((full, _)) => full,
@@ -609,7 +706,75 @@ impl Names<'_> {
                 self.block(&mut t.body);
             }
             Item::Extern(_) => {}
+            Item::Trait(t) => {
+                self.in_trait = true;
+                t.functions.iter_mut().for_each(|f| self.function(f));
+                self.in_trait = false;
+                t.seen_in = Some(self.files_with(&t.name.name));
+                t.name.name = self.full(self.module, &t.name.name);
+            }
+            Item::Impl(i) => {
+                let outer = self.type_params.len();
+                for param in &i.type_params {
+                    // The checker reports the name of a type here, as in `impl Shape for Box1[int]`.
+                    let is_item =
+                        self.items[self.module].contains_key(&param.name) || self.imports.contains_key(&param.name);
+                    if !is_item && !is_builtin_type(&param.name) {
+                        self.type_params.push(param.name.clone());
+                    }
+                }
+                self.trait_name(&mut i.of_trait);
+                // Each `self` has this type too, and one report for a mistake in it is enough.
+                let ty = std::mem::replace(&mut i.ty.kind, TypeKind::Named(REPORTED.to_string()));
+                i.set_self_type();
+                i.ty.kind = ty;
+                self.type_expr(&mut i.ty);
+                if let TypeKind::Generic { args, .. } = &i.ty.kind {
+                    for (param, arg) in i.type_params.iter_mut().zip(args) {
+                        param.name = arg.item_name().unwrap_or(REPORTED).to_string();
+                    }
+                }
+                self.in_trait = true;
+                i.functions.iter_mut().for_each(|f| self.function(f));
+                self.in_trait = false;
+                self.type_params.truncate(outer);
+                if self.module > 0 {
+                    i.module.clone_from(&self.project.modules[self.module].path);
+                }
+                i.set_self_type();
+                name_functions(i);
+            }
         }
+    }
+
+    /// The full name of the trait after `impl`.
+    fn trait_name(&mut self, ty: &mut TypeExpr) {
+        match &mut ty.kind {
+            TypeKind::Named(name) | TypeKind::Generic { name: Ident { name, .. }, .. } => {
+                *name = self.name(name, ty.span, Place::Trait);
+            }
+            TypeKind::Qualified { module, item } => {
+                let Some(name) = item.item_name() else { return };
+                let found = self.name_in(&module.name, &Ident::new(name, item.span), Place::Trait);
+                ty.kind = TypeKind::Named(found.unwrap_or_else(|| self.not_a_module(module)));
+            }
+            _ => {}
+        }
+    }
+
+    /// The files in which the trait `name` of this module can be used on a value: the ones of this module,
+    /// and those that import the trait or the module.
+    fn files_with(&self, name: &str) -> Vec<Span> {
+        let has_it = |file: &&LoadedFile| {
+            let mut imports = file.program.imports.iter().zip(&file.imports).filter(|(_, m)| **m == Some(self.module));
+            file.module == self.module
+                || imports.any(|(import, _)| match &import.kind {
+                    ImportKind::Module { .. } => true,
+                    ImportKind::Names { names, .. } => names.iter().any(|n| n.name.name == name),
+                })
+        };
+        let files = self.project.files.iter().filter(has_it);
+        files.map(|file| Span::new(file.start, file.start + file.source.src.len())).collect()
     }
 
     /// The full name of a C function or struct of this file. One that was refused has no full name.
@@ -629,7 +794,8 @@ impl Names<'_> {
             Item::Enum(e) => (e.is_pub, &e.name.name),
             Item::Fn(f) => (f.is_pub, &f.name.name),
             Item::Const(c) => (c.is_pub, &c.name.name),
-            Item::Test(_) | Item::Extern(_) => return,
+            Item::Trait(t) => (t.is_pub, &t.name.name),
+            Item::Test(_) | Item::Extern(_) | Item::Impl(_) => return,
         };
         if !is_pub {
             return;
@@ -648,9 +814,12 @@ impl Names<'_> {
                 shown.extend(v.fields.iter().map(|f| (&f.ty, format!("{name}.{}", v.name.name))));
             }
         }
-        for f in item.functions().iter().filter(|f| f.is_pub) {
+        // Every function of a trait is as public as the trait.
+        let of_trait = if let Item::Trait(t) = item { &t.functions[..] } else { &[] };
+        for f in item.functions().iter().filter(|f| f.is_pub).chain(of_trait) {
             let types = f.params.iter().map(|p| &p.ty).chain(&f.return_type).chain(&f.error_type);
-            shown.extend(types.map(|ty| (ty, f.key())));
+            let place = if of_trait.is_empty() { f.key() } else { format!("{name}.{}", f.name.name) };
+            shown.extend(types.map(|ty| (ty, place.clone())));
         }
         for (ty, place) in shown {
             self.check_shown(ty, &place);
@@ -1163,7 +1332,8 @@ mod tests {
         let mut all = programs(include_str!("../tests/programs/modules_refused.txt"));
         all.extend(programs(include_str!("../tests/programs/lengths_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/constants_refused.txt")));
-        assert!(all.len() > 60);
+        all.extend(programs(include_str!("../tests/programs/traits_refused.txt")));
+        assert!(all.len() > 120);
         for (name, src, want) in all {
             let project = project_in(&src);
             let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();

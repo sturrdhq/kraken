@@ -17,7 +17,7 @@ impl<'a> FnChecker<'a> {
                 .with_help("bind the value to a variable with `let` first");
         };
         let word = if mutable { "let mut" } else { "let" };
-        let keeper = self.name_for(new, &name.name);
+        let keeper = self.name_for(new, false, &name.name);
         // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
         let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
         let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
@@ -35,8 +35,14 @@ impl<'a> FnChecker<'a> {
     }
 
     /// What to do instead of changing `expr`, which is a new value or a part of one. `then` says how it goes on once the
-    /// value has a name. `None` if it has one: a part of a list, like `xs[1..]`, can't change either.
-    pub(super) fn name_it_first(&mut self, expr: &'a Expr, then: impl Fn(&str) -> String) -> Option<String> {
+    /// value has a name. `None` if it has one: a part of a list, like `xs[1..]`, can't change either. With `as_str`, a
+    /// `&str` has to become a `str` too.
+    pub(super) fn name_it_first(
+        &mut self,
+        expr: &'a Expr,
+        as_str: bool,
+        then: impl Fn(&str) -> String,
+    ) -> Option<String> {
         let mut new = expr;
         while let ExprKind::Field { object, .. } | ExprKind::Index { object, .. } = &new.kind {
             if new.is_part() {
@@ -44,9 +50,12 @@ impl<'a> FnChecker<'a> {
             }
             new = object;
         }
-        let name = self.name_for(new, "");
+        let name = self.name_for(new, as_str, "");
         Some(match new.text_with(None).zip(expr.text_with(Some((new.span, &name)))) {
-            Some((value, rest)) => format!("write `let mut {name} = {value}` first, and then {}", then(&rest)),
+            Some((value, rest)) => {
+                let value = if as_str { format!("str({value})") } else { value };
+                format!("write `let mut {name} = {value}` first, and then {}", then(&rest))
+            }
             None => "store it in a `let mut` variable first".to_string(),
         })
     }
@@ -136,7 +145,9 @@ impl<'a> FnChecker<'a> {
                         return self.is_changed(object, new) || args.iter().any(|arg| self.is_changed(&arg.value, new));
                     }
                     let (ty, _) = self.type_of(object);
-                    return match self.registry.method(&ty, &field.name) {
+                    let by_trait = self.method_by_trait(&ty, field).ok().flatten();
+                    let name = by_trait.as_ref().map_or(&field.name, |found| &found.name.name);
+                    return match self.registry.method(&ty, name) {
                         Some(sig) => matches!(sig.params.first(), Some((_, Type::Ref { mutable: true, .. }, ..))),
                         None => matches!(&field.name[..], "pop" | "remove" | "take"),
                     };
@@ -156,8 +167,9 @@ impl<'a> FnChecker<'a> {
     }
 
     /// A free name for a variable that keeps the value of `new`.
-    fn name_for(&mut self, new: &'a Expr, taken: &str) -> String {
+    fn name_for(&mut self, new: &'a Expr, as_str: bool, taken: &str) -> String {
         let by_type = match self.type_of(new).0 {
+            _ if as_str => "text",
             Type::List(_) | Type::Array(..) => "list",
             Type::Map(..) => "map",
             Type::Str => "text",

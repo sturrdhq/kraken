@@ -1,13 +1,13 @@
 //! Tests of Rust's own borrow checker, written again in Kraken. `rust_borrowck/README.md` says how to read them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::thread;
 
 /// The files with the programs, and how many programs, mistakes and lines with an error each of them has.
-const FILES: [(&str, &str, [usize; 3]); 5] = [
+const FILES: [(&str, &str, [usize; 3]); 6] = [
     (
         "borrowck",
         include_str!("rust_borrowck/borrowck.txt"),
@@ -33,7 +33,21 @@ const FILES: [(&str, &str, [usize; 3]); 5] = [
         include_str!("rust_borrowck/changed.txt"),
         [34, 101, 103],
     ),
+    (
+        "traits",
+        include_str!("rust_borrowck/traits.txt"),
+        [35, 37, 37],
+    ),
 ];
+
+/// The file with `main`. Most programs have only this one.
+const MAIN: &str = "main.kr";
+
+/// The files of a program, with their text.
+type Files<'a> = BTreeMap<&'a str, String>;
+
+/// A file, the number of a line in it, and the error there.
+type Error<'a> = (&'a str, usize, &'a str);
 
 struct Folder(PathBuf);
 
@@ -45,10 +59,15 @@ impl Folder {
         Folder(path)
     }
 
-    fn kraken(&self, command: &str, file: &str, text: &str) -> Output {
-        fs::write(self.0.join(file), text).unwrap();
+    /// Writes the files of a program into a folder with this number, and gives them to `kraken`.
+    fn kraken(&self, command: &str, number: usize, files: &Files) -> Output {
+        let folder = self.0.join(number.to_string());
+        fs::create_dir_all(&folder).unwrap();
+        for (file, text) in files {
+            fs::write(folder.join(file), text).unwrap();
+        }
         let mut kraken = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        kraken.args([command, file]).current_dir(&self.0);
+        kraken.args([command, MAIN]).current_dir(&folder);
         kraken.output().unwrap()
     }
 }
@@ -63,6 +82,7 @@ impl Drop for Folder {
 type Mistake<'a> = (usize, &'a str);
 
 struct Line<'a> {
+    file: &'a str,
     code: &'a str,
     /// The sign after `//`, such as `!`, and which mistake it is about.
     mark: Option<(char, Mistake<'a>)>,
@@ -79,8 +99,9 @@ struct Test<'a> {
 }
 
 /// `code //!2 E0499 cannot ..` is the code, the sign, the number (often empty) and the text after Rust's error code.
-fn line(part: usize, text: &str) -> Line<'_> {
+fn line<'a>(part: usize, file: &'a str, text: &'a str) -> Line<'a> {
     let plain = Line {
+        file,
         code: text,
         mark: None,
         error: "",
@@ -94,6 +115,7 @@ fn line(part: usize, text: &str) -> Line<'_> {
     let (number, rest) = mark[1..].split_once(' ').unwrap_or((&mark[1..], ""));
     let error = rest.split_once(' ').map_or("", |(_, error)| error);
     Line {
+        file,
         code: code.trim_end(),
         mark: Some((sign, (part, number))),
         error,
@@ -102,9 +124,14 @@ fn line(part: usize, text: &str) -> Line<'_> {
 
 fn tests(file: &str) -> Vec<Test<'_>> {
     let mut tests: Vec<Test> = Vec::new();
-    let mut part = 0;
+    let (mut part, mut at) = (0, MAIN);
     for text in file.lines().skip_while(|text| !text.starts_with("=== ")) {
+        if let Some(name) = text.strip_prefix("--- ") {
+            (at, part) = (name, part + 1);
+            continue;
+        }
         if let Some(name) = text.strip_prefix("=== ") {
+            at = MAIN;
             // Two originals can have one program.
             if tests.last().is_none_or(|test| !test.lines.is_empty()) {
                 tests.push(Test {
@@ -123,7 +150,7 @@ fn tests(file: &str) -> Vec<Test<'_>> {
             test.has_note = true;
         } else if !(text.is_empty() && test.lines.is_empty()) {
             part += usize::from(text.is_empty());
-            test.lines.push(line(part, text));
+            test.lines.push(line(part, at, text));
         }
     }
     tests
@@ -142,10 +169,9 @@ impl Test<'_> {
         self.errors().map(|(mistake, _)| mistake).collect()
     }
 
-    /// The program with only this mistake, or with none, and the errors it should have, with the numbers of their lines.
-    fn program(&self, wrong: Option<Mistake>) -> (String, Vec<(usize, &str)>) {
-        let (mut text, mut errors) = (String::new(), Vec::new());
-        let mut count = 0;
+    /// The program with only this mistake, or with none, and the errors it should have.
+    fn program(&self, wrong: Option<Mistake>) -> (Files<'_>, Vec<Error<'_>>) {
+        let (mut files, mut errors) = (Files::new(), Vec::new());
         for line in &self.lines {
             let (sign, here) = line
                 .mark
@@ -153,36 +179,43 @@ impl Test<'_> {
             if (matches!(sign, '-' | '!') && !here) || (sign == '+' && here) {
                 continue;
             }
-            count += 1;
+            let text = files.entry(line.file).or_default();
+            text.push_str(line.code);
+            text.push('\n');
             if here && matches!(sign, '!' | '=') {
-                errors.extend(line.error.split(" | ").map(|error| (count, error)));
+                let count = text.lines().count();
+                errors.extend(
+                    line.error
+                        .split(" | ")
+                        .map(|error| (line.file, count, error)),
+                );
             }
-            text += line.code;
-            text += "\n";
         }
         errors.sort_unstable();
-        (text, errors)
+        (files, errors)
     }
 
     /// What is not as the file says.
     fn check(&self, folder: &Folder, number: usize) -> Vec<String> {
         let mut bad = Vec::new();
-        let (name, file) = (self.name, format!("{number}.kr"));
-        let (text, _) = self.program(None);
-        let out = folder.kraken("check", &file, &text);
+        let name = self.name;
+        let (files, _) = self.program(None);
+        let out = folder.kraken("check", number, &files);
         if !out.status.success() {
             let errors = String::from_utf8_lossy(&out.stderr);
             bad.push(format!(
-                "{name}: refused without a mistake\n{errors}\n{text}"
+                "{name}: refused without a mistake\n{errors}\n{}",
+                shown(&files)
             ));
         }
         for mistake in self.mistakes() {
-            let (text, expected) = self.program(Some(mistake));
-            let out = folder.kraken("check", &file, &text);
+            let (files, expected) = self.program(Some(mistake));
+            let out = folder.kraken("check", number, &files);
             let errors = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() || errors_in(&errors, &file) != expected {
+            if out.status.success() || errors_in(&errors) != expected {
                 bad.push(format!(
-                    "{name}: the errors should be {expected:?}\n{errors}\n{text}"
+                    "{name}: the errors should be {expected:?}\n{errors}\n{}",
+                    shown(&files)
                 ));
             }
         }
@@ -190,17 +223,29 @@ impl Test<'_> {
     }
 }
 
-/// The errors that `kraken check` names, with the numbers of their lines. An error without a line gets the number 0.
-fn errors_in<'a>(text: &'a str, file: &str) -> Vec<(usize, &'a str)> {
+/// All files of a program, one after the other. The name of `main.kr` is left out if there is nothing else.
+fn shown(files: &Files) -> String {
+    match files.get(MAIN) {
+        Some(text) if files.len() == 1 => text.clone(),
+        _ => files
+            .iter()
+            .map(|(file, text)| format!("--- {file}\n{text}"))
+            .collect(),
+    }
+}
+
+/// The errors that `kraken check` names. An error without a place gets the number 0.
+fn errors_in(text: &str) -> Vec<Error<'_>> {
     let mut errors = Vec::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         if let Some(error) = line.strip_prefix("error: ") {
-            let place = lines
-                .peek()
-                .and_then(|next| next.split_once(&format!("--> {file}:")));
-            let at = place.and_then(|(_, at)| at.split(':').next()?.parse().ok());
-            errors.push((at.unwrap_or(0), error));
+            // `  --> main.kr:3:14`
+            let place = lines.peek().and_then(|next| next.split_once("--> "));
+            let mut parts = place.map_or("", |(_, place)| place).split(':');
+            let file = parts.next().unwrap_or("");
+            let at = parts.next().and_then(|at| at.parse().ok());
+            errors.push((file, at.unwrap_or(0), error));
         }
     }
     errors.sort_unstable();
@@ -247,13 +292,14 @@ fn each_mistake_is_refused_and_the_repaired_program_is_accepted() {
 #[ignore]
 fn the_repaired_programs_print_what_they_should() {
     for_each_test("run", |test, folder, number| {
-        let (text, _) = test.program(None);
-        let out = folder.kraken("run", &format!("{number}.kr"), &text);
+        let (files, _) = test.program(None);
+        let out = folder.kraken("run", number, &files);
         let printed = String::from_utf8_lossy(&out.stdout).into_owned();
         if out.status.success() && printed.lines().eq(test.output.iter().copied()) {
             return Vec::new();
         }
         let errors = String::from_utf8_lossy(&out.stderr);
+        let text = shown(&files);
         vec![format!("{}: printed\n{printed}{errors}\n{text}", test.name)]
     });
 }

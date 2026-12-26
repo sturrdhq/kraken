@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, wants_view};
-use crate::names::without_modules;
+use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
@@ -834,7 +834,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             Item::Fn(f) if f.is_c => continue,
             Item::Fn(_) => {}
             // The checker gets the functions and structs in it one by one.
-            Item::Extern(_) => {}
+            Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {}
             Item::Test(t) => {
                 let idx = test_idx;
                 test_idx += 1;
@@ -5825,7 +5825,7 @@ impl<'a> FnLowerer<'a> {
             && self.place_type(object).is_some_and(|ty| ty.behind_pointers().is_text())
         {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
-            let text = self.lower_text(op, place, ty);
+            let text = self.lower_text(op.changes(), place, ty);
             return self.lower_text_op(op, Some(text), args);
         }
         if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
@@ -5834,7 +5834,7 @@ impl<'a> FnLowerer<'a> {
             if let Some(op) = TextOp::method(&method.name)
                 && ty.behind_pointers().is_text()
             {
-                let text = self.lower_text(op, IrPlace::Local(value), ty);
+                let text = self.lower_text(op.changes(), IrPlace::Local(value), ty);
                 return self.lower_text_op(op, Some(text), args);
             }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
@@ -5867,8 +5867,8 @@ impl<'a> FnLowerer<'a> {
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
     }
 
-    /// The text at `place` or behind its pointers, as the `&str` or `&mut str` that `op` takes.
-    fn lower_text(&mut self, op: TextOp, place: IrPlace, ty: Type) -> LocalId {
+    /// The text at `place` or behind its pointers, as a `&str`, or as a `&mut str` for something that `changes` it.
+    fn lower_text(&mut self, changes: bool, place: IrPlace, ty: Type) -> LocalId {
         let (place, ty) = self.place_behind_pointers(place, ty);
         let pointer = match &ty {
             Type::StrView => {
@@ -5882,14 +5882,13 @@ impl<'a> FnLowerer<'a> {
                 pointer
             }
             _ => {
-                let mutable = op.changes();
                 let inner = Box::new(ty);
-                let pointer = self.new_local("_self", Type::Ref { mutable, inner });
-                self.emit(IrInst::AddrOf { dst: pointer, place, mutable });
+                let pointer = self.new_local("_self", Type::Ref { mutable: changes, inner });
+                self.emit(IrInst::AddrOf { dst: pointer, place, mutable: changes });
                 pointer
             }
         };
-        if op.changes() {
+        if changes {
             return pointer;
         }
         let view = self.new_local("_self", Type::StrView);
@@ -5966,6 +5965,10 @@ impl<'a> FnLowerer<'a> {
         ty: Type,
     ) -> Option<LocalId> {
         let self_ty = sig.params[0].1.clone();
+        // `&self` in an `impl` for `str`
+        if self_ty == Type::StrView {
+            return Some(self.lower_text(false, place, ty));
+        }
         let Type::Ref { mutable, .. } = self_ty else {
             return match place {
                 IrPlace::Local(id) if !is_place_expr(object) || self.is_value_of_type(object) => Some(id),
@@ -7034,6 +7037,10 @@ impl<'a> FnLowerer<'a> {
         if let ExprKind::Ident(tname) = &object.kind
             && self.lookup_var(tname).is_none()
         {
+            // `int.area`, from an `impl`
+            if field.name.contains(IN_MODULE) {
+                return self.lower_function(&format!("{tname}.{}", field.name));
+            }
             if let Some(it) = IntType::from_name(tname) {
                 let ty = Type::Int(it);
                 let dst = self.new_local("_c", ty.clone());

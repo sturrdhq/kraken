@@ -22,7 +22,22 @@ pub enum IntType {
     Usize,
 }
 
+/// What is written after the name of a built-in type itself: `max` for `int`, and `from` for `char`. An `impl` can't
+/// take the place of one of these.
+pub fn built_in_members(ty: &str) -> Vec<String> {
+    let constants = match (IntType::from_name(ty), FloatType::from_name(ty)) {
+        (Some(_), _) => &IntType::CONSTANTS[..],
+        (_, Some(_)) => &FloatType::CONSTANTS[..],
+        _ => &[],
+    };
+    let function = TextOp::of_type(ty).and_then(|op| Some(op.sig().name.split_once('.')?.1.to_string()));
+    constants.iter().map(|name| name.to_string()).chain(function).collect()
+}
+
 impl IntType {
+    /// `int.min` and `int.max`
+    pub const CONSTANTS: [&str; 2] = ["min", "max"];
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "i8" => Some(Self::I8),
@@ -137,6 +152,9 @@ pub enum FloatType {
 }
 
 impl FloatType {
+    /// `float.min` and so on
+    pub const CONSTANTS: [&str; 4] = ["min", "max", "inf", "nan"];
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "f32" => Some(Self::F32),
@@ -1111,7 +1129,11 @@ pub struct TypeRegistry {
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
     pub private: HashMap<String, Span>,
-    /// Where the name of each struct and enum is declared, also of generic ones.
+    /// The traits, by their full names.
+    pub traits: HashMap<String, TraitDef>,
+    /// The `impl`s for each type, by the name it is declared with, or `i64` for a built-in one.
+    pub impls: HashMap<String, Vec<ImplDef>>,
+    /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
     pub auto_close: HashSet<String>,
@@ -1121,6 +1143,49 @@ pub struct TypeRegistry {
     pub c_structs: HashSet<String>,
     /// The functions that are written in C.
     pub c_functions: HashSet<String>,
+}
+
+/// `trait Shape { ... }`.
+#[derive(Debug, Clone)]
+pub struct TraitDef {
+    pub is_pub: bool,
+    /// Where its name is declared.
+    pub span: Span,
+    pub functions: Vec<TraitFn>,
+    /// See `TraitDecl::seen_in`.
+    pub seen_in: Option<Vec<Span>>,
+}
+
+impl TraitDef {
+    /// True if its functions can be called on a value in the file around `at`.
+    pub fn is_seen_at(&self, at: Span) -> bool {
+        let is_in = |file: &Span| file.start <= at.start && at.start <= file.end;
+        self.seen_in.as_ref().is_none_or(|files| files.iter().any(is_in))
+    }
+}
+
+/// One function that a trait asks for.
+#[derive(Debug, Clone)]
+pub struct TraitFn {
+    pub name: Ident,
+    pub has_self: bool,
+    /// `&` for `&self`, `&mut ` for `&mut self`, and nothing for `self`.
+    pub sign: &'static str,
+}
+
+/// `impl Shape for Circle { ... }`.
+#[derive(Debug, Clone)]
+pub struct ImplDef {
+    /// The full name of the trait.
+    pub of_trait: String,
+    /// Up to the `{`.
+    pub span: Span,
+    /// The functions of the trait, each with the name that the type has it under. That is the same one if the type
+    /// itself has the function.
+    pub functions: HashMap<String, String>,
+    /// The functions of the trait that are missing in the `impl` or that don't fit. That is reported at the `impl`,
+    /// so calls of them report nothing more.
+    pub wrong: HashSet<String>,
 }
 
 /// See `TypeRegistry::compared`.
@@ -2307,12 +2372,17 @@ impl TypeRegistry {
 
     /// True if `what` borrows no more from the parameters of `sig` than `wanted` says.
     fn gives_no_more(&self, wanted: &FnSig, sig: &FnSig, what: Gives) -> bool {
+        self.gives_more(wanted, sig, what).is_none()
+    }
+
+    /// Something that `what` can borrow from in `sig`, although `wanted` doesn't say so.
+    pub fn gives_more(&self, wanted: &FnSig, sig: &FnSig, what: Gives) -> Option<FromSource> {
         let holders = match what {
             Gives::Stored(param) => self.mut_ref_inner_types(&sig.params[param].1),
             _ => sig.type_of(what).cloned().into_iter().collect(),
         };
         let allowed = wanted.sources_of(what);
-        sig.sources_of(what).iter().all(|s| {
+        let is_said = |s: &FromSource| {
             let param_ty = &sig.params[s.param].1;
             // Nothing can point into an argument that the function owns and that holds no pointers. And
             // a `&` never leads to a `&mut`.
@@ -2329,7 +2399,8 @@ impl TypeRegistry {
                 a.covers(s.param, &s.fields) && !(points_into && self.is_taken_out(wanted, what, a))
             };
             allowed.iter().any(says_so) || !any(&|holder, t| self.can_lend_to(holder, t))
-        })
+        };
+        sig.sources_of(what).into_iter().find(|s| !is_said(s))
     }
 
     /// True if a value of type `ty` holds pointers, all of them a `&mut` to data that has none.
@@ -2498,9 +2569,36 @@ impl TypeRegistry {
         }
     }
 
-    /// The method `name` of the struct or enum `ty`, looking through pointers.
+    /// The name that the functions of `ty` are stored under, looking through pointers. A built-in type has some if there
+    /// is an `impl` for it: `i64`.
+    pub fn owner_name(ty: &Type) -> Option<&str> {
+        match ty.behind_pointers() {
+            Type::Struct(name) | Type::Enum(name) => Some(name),
+            Type::Int(it) => Some(it.as_str()),
+            Type::Float(ft) => Some(ft.as_str()),
+            Type::Bool => Some("bool"),
+            Type::Char => Some("char"),
+            Type::Str | Type::StrView => Some("str"),
+            _ => None,
+        }
+    }
+
+    /// The method `name` of the type `ty`, looking through pointers.
     pub fn method(&self, ty: &Type, name: &str) -> Option<&FnSig> {
-        self.functions.get(&format!("{}.{name}", Self::named(ty)?))
+        self.functions.get(&format!("{}.{name}", Self::owner_name(ty)?))
+    }
+
+    /// True if this function of the trait has a mistake in the `impl` for `owner`.
+    pub fn is_wrong_impl(&self, owner: &str, of_trait: &str, name: &str) -> bool {
+        let mut all = self.impls.get(self.declared_name(owner)).into_iter().flatten();
+        all.any(|i| i.of_trait == of_trait && i.wrong.contains(name))
+    }
+
+    /// The name that the type `owner` has the function `name` of a trait under, if it has the trait.
+    pub fn function_of_trait(&self, owner: &str, of_trait: &str, name: &str) -> Option<&str> {
+        let all = self.impls.get(self.declared_name(owner))?;
+        let of = all.iter().find(|i| i.of_trait == of_trait)?;
+        of.functions.get(name).map(String::as_str)
     }
 
     /// True for a struct or enum that can be used as a type.
@@ -2545,6 +2643,13 @@ impl TypeRegistry {
             self.structs.insert(name, def);
         }
         self.stand_ins.insert(name.to_string());
+    }
+
+    /// Takes away what `add_stand_in` added.
+    pub fn remove_stand_in(&mut self, name: &str) {
+        self.structs.remove(&format!("data behind {name}"));
+        self.structs.remove(name);
+        self.stand_ins.remove(name);
     }
 
     /// True if a type parameter appears anywhere in `ty`.

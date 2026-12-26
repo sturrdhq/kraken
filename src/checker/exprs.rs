@@ -798,10 +798,16 @@ impl<'a> FnChecker<'a> {
                     return ExprInfo::error();
                 }
 
+                // `&mut "abc"` for a `&mut str`. The help makes a `str` of it, so its type is no second mistake.
+                let is_new_view = info.ty == Type::StrView && info.place.is_none();
+                let as_str = mutable && is_new_view && pointee_expected(inner, expected) == Some(&Type::Str);
+                if as_str {
+                    info.ty = Type::Str;
+                }
                 let pointee_flat = !self.registry.contains_borrow(&info.ty);
                 let (depth, write_depth, borrows) = if let Some(place) = &info.place {
                     if mutable && !place.mutable {
-                        self.cannot_borrow_mut(inner, Some(place), span);
+                        self.cannot_borrow_mut(inner, Some(place), false, span);
                     }
 
                     self.check_place_not_locked(
@@ -834,7 +840,7 @@ impl<'a> FnChecker<'a> {
                     (d, wd, bs)
                 } else {
                     if mutable {
-                        self.cannot_borrow_mut(inner, None, span);
+                        self.cannot_borrow_mut(inner, None, as_str, span);
                     }
                     (self.block_depth + 1, usize::MAX, self.to_new_value(&info, mutable, span))
                 };
@@ -859,10 +865,11 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The error for `&mut expr` at `span`, where `expr` can't change.
-    fn cannot_borrow_mut(&mut self, expr: &'a Expr, place: Option<&PlaceInfo>, span: Span) {
+    /// With `as_str`, it is a `&str` where a `&mut str` is wanted.
+    fn cannot_borrow_mut(&mut self, expr: &'a Expr, place: Option<&PlaceInfo>, as_str: bool, span: Span) {
         let mut found = self.cannot_change(Change::Borrow, place, span);
         if found.code == Some(CHANGED_TEMPORARY) {
-            found = found.with_some_help(self.name_it_first(expr, |name| format!("`&mut {name}`")));
+            found = found.with_some_help(self.name_it_first(expr, as_str, |name| format!("`&mut {name}`")));
         }
         self.report(found);
     }
@@ -1808,6 +1815,13 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        // `int.area`, from an `impl` for a built-in type
+        if let Some(owner) = self.built_in_named(object).filter(|owner| !is_built_in_member(owner, &field.name))
+            && let Some(function) = self.check_member_value(&owner, field, None, expected)
+        {
+            self.findings.names.insert(object.span, owner);
+            return function;
+        }
         // 1. Numeric type constants & unit enum variants
         let type_name = match (self.named_type(object), &object.kind) {
             (Some(Named::Type(name)), _) => Some(name),
@@ -1833,11 +1847,11 @@ impl<'a> FnChecker<'a> {
         if let Some(type_name) = &type_name {
             if let Some(it) = IntType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" => ExprInfo::primitive(Type::Int(it)),
+                    name if IntType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Int(it)),
                     _ => {
                         let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max"].map(|name| (name, Span::default()));
+                        let known = IntType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -1845,11 +1859,11 @@ impl<'a> FnChecker<'a> {
             }
             if let Some(ft) = FloatType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" | "inf" | "nan" => ExprInfo::primitive(Type::Float(ft)),
+                    name if FloatType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Float(ft)),
                     _ => {
                         let message = format!("float type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                        let known = FloatType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -2518,7 +2532,7 @@ impl<'a> FnChecker<'a> {
                 let whole = self.findings.open_sites.contains(&inner.span);
                 if let Some(p) = &pinfo.place {
                     if p.is_temporary() {
-                        self.cannot_borrow_mut(place_expr, Some(p), inner.span);
+                        self.cannot_borrow_mut(place_expr, Some(p), false, inner.span);
                     } else if !p.mutable {
                         let found = self.cannot_change(Change::Borrow, Some(p), inner.span);
                         self.report(found.with_code("read-only-borrow"));
@@ -2543,7 +2557,7 @@ impl<'a> FnChecker<'a> {
                     };
                     (d, p.write_depth, bs)
                 } else {
-                    self.cannot_borrow_mut(place_expr, None, inner.span);
+                    self.cannot_borrow_mut(place_expr, None, false, inner.span);
                     (self.block_depth + 1, usize::MAX, pinfo.borrowed_vars.clone())
                 };
                 return (

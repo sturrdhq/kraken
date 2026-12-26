@@ -14,6 +14,8 @@ program has no enums and no `T?`. Two of every five also have strings and maps. 
 programs use that too, and their loops keep parts of the items.
 
 -t compares something smaller instead: in each round, which random functions fit in which random function types.
+-t -i asks the compiler the same twice: does the function fit the type, and does it fit a trait with that signature? It doesn't need
+the proven checker, so <compare> can be `-`.
 
 -m makes shorter programs that mostly move fields out of structs.
 
@@ -2550,6 +2552,33 @@ def stores_more(h, f):
     The proven checker is stricter then: it assumes that all of it could be there from the start."""
     old = says(f); had = lambda n, x: any(whole(y)[0] == whole(x)[0] and whole(x)[1][:len(whole(y)[1])] == whole(y)[1] for y in old[n])
     return any(n in {whole(x)[0] for x in reach(h, n)} or not all(had(n, x) for x in h.lists[n]) for n, _ in f.params)
+FORMS = 'more', 'self', 'all', 'own'
+def as_impls(kraken, file, text, ts):
+    """The same pairs, but the type is the signature in a trait, and the function stands in an `impl`: with a `self` that nobody uses (of a
+    plain type, or of one with a type parameter), or with the first parameter as `self`, if that is a struct. Or it is a method of the type
+    itself, and the `impl` is empty. Gives the pairs that the compiler accepts, or what went wrong.
+    A method without a `from` list for its result means `self`, and a trait knows no fields of `self`. So such signatures are left out."""
+    lines = text[:text.index('\nfn main() {')].split('\n') + ['struct Zp {}', 'struct Zg[Tz] { v: Tz }']; at = {}; every = set(); start = len(lines)
+    for i, h in enumerate(ts):
+        for form in FORMS:
+            f = h.of; names = [n for n, _ in f.params]; args = names; sig = lambda g: fn_type(g)[3:]
+            if form != 'self': ty = {'more': 'Zp', 'all': 'Zg[Tz]', 'own': f'Zo{i}'}[form]; sig = lambda g: '(&self' + ', ' * bool(names) + fn_type(g)[3:]
+            elif names and (m := re.fullmatch(r'(&mut |&)?([A-Z]\w*)', kr(f.params[0][1]))) and f'struct {m[2]} {{' in text:
+                ty = m[2]; args = ['self', *names[1:]]; sig = lambda g: re.sub(rf'\b{names[0]}\b', 'self', fn_type(g)[2:].replace(f'{names[0]}: {m[0]}', (m[1] or '') + 'self', 1))
+            else: continue
+            if 'self.' in sig(h) or any(t and pointers(t) and not g.lists[k] for g in (f, h) for k, t in (('return', f.ret), ('fail', f.err))): continue
+            call = f'{f.name}({", ".join(args)})'; body = ('return ' if f.ret else '') + ('try ' if f.err else '') + call; k = (i, form); every.add(k)
+            fn = f'fn m{sig(f)} {{ {body} }}'; lines += [f'trait Z{form}{i} {{ fn m{sig(h)} }}', f'struct {ty} {{ {fn} }}' if form == 'own' else '', f'impl Z{form}{i} for {ty} {{ {"" if form == "own" else fn} }}']
+            at |= {len(lines) - j: k for j in range(3)}
+    open(file, 'w').write('\n'.join([*lines, 'fn main() {', '}', '']))
+    try: c = subprocess.run([kraken, 'check', file], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired: return f'CRASH the checker gave no answer in 20 s for {file}'
+    errors = list(messages(c.stderr))
+    if c.returncode not in (0, 1) or 'panicked' in c.stderr or bool(errors) != bool(c.returncode): return f'CRASH {c.stderr[:300]}'
+    errors = [(e, x) for e, x in errors if int(x) > start]
+    if odd := [e for e, x in errors if int(x) not in at]: return f'STUCK {odd[0]} in {file}'
+    every -= {at[int(x)] for e, x in errors if "doesn't fit the trait" not in e}   # wrong by itself, so there is nothing to compare
+    return every, every - {at[int(x)] for _, x in errors}
 def pairs(kraken, lean, out, seed):
     """Random functions, and random types for each of them. Which types does a function fit in? Gives the function, the type, both
     answers for each pair, and if a stricter answer from the proof has a known cause. A function only calls itself here, so that its body is right for any signature."""
@@ -2566,6 +2595,8 @@ def pairs(kraken, lean, out, seed):
             if q and rnd.random() < .5: f.lists[k] = [rnd.choice(q)]
     for f in fs:
         for _ in range(5): h = FnType(f'T{len(ts)}', f, None); h.lists = other_lists(f, rnd, 6, .1); h.of = f; ts.append(h)
+    if '-i' in sys.argv:
+        for g in fs + ts: g.lists = {k: returns(g, dict(g.params, **{'return': g.ret, 'fail': g.err})[k]) if l is None and {'return': g.ret, 'fail': g.err}.get(k) else l for k, l in g.lists.items()}
     prog.main = [('let', 'g' + h.name, ('f', h.name), ('fn', h.of.name)) for h in ts]; prog.types = tuple(ts); prog.use()
     source = Kr(prog); text, base = source.text(); file = f'{out}/pairs{seed}.kr'; open(file, 'w').write(text)
     try: c = subprocess.run([kraken, 'check', file], capture_output=True, text=True, timeout=20)
@@ -2577,6 +2608,10 @@ def pairs(kraken, lean, out, seed):
     no = {n[1]: e for e, n in errors if not isinstance(n, Fn) and n[0] == 'let'}; ts = [h for h in ts if h.of.name not in bad]
     odd = [f'{seed} STUCK {e}' for e in no.values() if not e.startswith('type mismatch: expected `fn(') and "as a function value" not in e]
     if odd: return odd
+    if '-i' in sys.argv:
+        got = as_impls(kraken, f'{out}/impls{seed}.kr', text, ts)
+        if isinstance(got, str): return [f'{seed} {got}']
+        return [(seed, f'{h.of.name} ({form})', fn_type(h.of), fn_type(h), (i, form) in got[1], 'g' + h.name not in no, False) for i, h in enumerate(ts) for form in FORMS if (i, form) in got[0]]
     now.ids = {}; ok = set()
     for how in (True, True), (False, True):   # the other ways to write a signature take `from p.a` for all of `p`
         line = lambda h: ' '.join([str(len(NAMES)), *map(core_ty, NAMES), '1 0 1', str(len(NAMES)), *'0' * len(NAMES), '2', *(signature(f, *how) + ' stop' for f in (h.of, h)), 'skip'])
@@ -2593,8 +2628,10 @@ def main():
         with cf.ThreadPoolExecutor(JOBS) as ex: rs = [x for l in ex.map(lambda sd: pairs(kraken, lean, out, sd), range(seed, seed + count)) for x in l]
         for x in rs:
             if isinstance(x, str): print(x)
+            elif '-i' in sys.argv and x[4] != x[5]: print(*x[:2], 'fits the trait, but not the type' if x[4] else 'fits the type, but not the trait', '\n  function', x[2], '\n  type    ', x[3])
             elif x[4] and not x[5] and not x[6] or '-v' in sys.argv and x[4] != x[5]: print(*x[:2], 'compiler says yes, the proof says no' if x[4] else 'compiler says no, the proof says yes', '\n  function', x[2], '\n  type    ', x[3])
         n = Counter(x[4:6] if x[4] == x[5] or not x[4] or not x[6] else 'known' for x in rs if isinstance(x, tuple))
+        if '-i' in sys.argv: return print(f'{sum(n.values())} pairs of an `impl` and a trait: {n[True, True]} fit, {n[False, False]} do not, and {n[True, False] + n[False, True]} have another answer than a function type')
         return print(f'{sum(n.values())} pairs of a function and a type: both say yes {n[True, True]}, both say no {n[False, False]}, only the compiler says yes {n[True, False]} and {n['known']} more with a known cause, only the proof says yes {n[False, True]}')
     why = Counter()
     def make(sd): return sd, accepted(kraken, f'{out}/{sd}.kr', sd, sd % 2 == 0, '-f' in sys.argv, why, '-m' in sys.argv)
