@@ -209,7 +209,7 @@ def one(K, D, seed):
         if os.path.exists(b + x): os.remove(b + x)
     return N, good, bads, why
 
-if __name__ == '__main__':
+def tests():
     K, D, SEED, COUNT = sys.argv[1], sys.argv[2] + '/', int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
     tried = good = bad = 0; why = collections.Counter()
     with cf.ThreadPoolExecutor(4) as ex:
@@ -219,3 +219,5 @@ if __name__ == '__main__':
     if '-v' in sys.argv:
         for m, n in why.most_common(40): print(n, m)
     print(f'{good} of {tried} functions accepted; {bad} programs with a problem')
+
+if __name__ == '__main__': tests()

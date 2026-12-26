@@ -112,8 +112,12 @@ fn again(
     own: &[Function],
     earlier: &Checked,
 ) -> Option<Found> {
-    let was_simple =
-        |e: &Diagnostic| e.origin.is_none() && e.span.start <= earlier.files[0].src.len();
+    // An error about a type, such as `Big[int]`, is at its declaration. But it can come from a generic
+    // function, and the quick check may leave out the code of that one.
+    let is_in_function = |e: &Diagnostic| earlier.functions.iter().any(|f| has(f.span, e.span));
+    let was_simple = |e: &Diagnostic| {
+        e.origin.is_none() && e.span.start <= earlier.files[0].src.len() && is_in_function(e)
+    };
     if !earlier.errors.iter().all(was_simple) {
         return None;
     }
@@ -180,8 +184,7 @@ fn again(
     }
     versions.extend(found.versions);
     let mut errors = found.errors;
-    // Every error belongs to the function that it's in. What is wrong in the declarations was found
-    // again.
+    // Every error belongs to the function that it's in.
     for (new, old) in &moved.old_places {
         let old = &earlier.functions[*old];
         for error in earlier
@@ -1051,6 +1054,27 @@ pub fn again[T](x: T) -> int { return x.more() }
                 (&[&order("print(rises(&[A(n: 1)]))")], 1),
             ],
         );
+        for (name, declared, count) in [
+            (
+                "a type that is too large",
+                "struct Big[T] { xs: [T; 300000] }",
+                1,
+            ),
+            ("a type without an end", "struct Big[T] { next: Big[T] }", 2),
+        ] {
+            for function in [
+                "fn f[T]() -> int { let b: Big[int]? = none; return if b == none { 1 } else { 2 } }",
+                "struct S[T] { x: T\n fn f(&self) -> int { let b: Big[int]? = none; return if b == none { 1 } else { 2 } } }",
+            ] {
+                let with = |code: &str| format!("{declared}\n{function}\n{}", main(code));
+                let (one, two) = (with("print(1)"), with("print(2)"));
+                let longer = format!("{one}\n");
+                follow(
+                    name,
+                    &[(&[&one], count), (&[&longer], count), (&[&two], count)],
+                );
+            }
+        }
         // The message points at the name of the field, and the space comes right after it.
         let field = |space: &str| {
             let code = main("print(A(name: 1).nam)");

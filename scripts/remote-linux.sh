@@ -38,6 +38,13 @@ esac
 shift
 [ $# -gt 0 ] || { usage >&2; exit 2; }
 
+# Keeps a record of every run, with a page to look through them: ~/Library/Logs/kraken-runs/index.html
+if [ -z "${KRAKEN_REMOTE_RUN:-}" ] && command -v python3 >/dev/null; then
+    shown=$*
+    [ "$1 ${2:-}" = "bash -c" ] && shown=${3:-}
+    exec python3 scripts/remote_runs.py "$arch" "$shown" -- "scripts/$(basename "$0")" "$arch" "$@"
+fi
+
 mkdir -p "$ids"
 file="$ids/$arch"
 if [ -f "$file" ]; then
