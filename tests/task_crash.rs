@@ -244,6 +244,33 @@ struct Strict {
 
 "#;
 
+/// Whoever builds the C code without `kraken build` hears about the flag.
+#[test]
+fn the_c_code_of_a_program_with_tasks_needs_its_flag() {
+    let dir = TempDir::new("flag");
+    fs::write(dir.0.join("main.kr"), "import \"std/sync\"\nfn work() {}\nfn main() { sync.spawn(work) }\n").expect("a new file");
+    let kraken = Command::new(env!("CARGO_BIN_EXE_kraken"))
+        .args(["emit-c", "main.kr"])
+        .current_dir(&dir.0)
+        .output()
+        .expect("kraken runs");
+    assert!(kraken.status.success());
+    fs::write(dir.0.join("main.c"), kraken.stdout).expect("a new file");
+    let build = |flags: &[&str]| {
+        let clang = Command::new("clang")
+            .args(["-std=c11", "-fwrapv", "main.c", "-o", "program", "-lm"])
+            .args(flags)
+            .current_dir(&dir.0)
+            .output()
+            .expect("clang runs");
+        (clang.status.success(), String::from_utf8_lossy(&clang.stderr).into_owned())
+    };
+    let (built, errors) = build(&[]);
+    assert!(!built && errors.contains("this program needs the flag -fexceptions"), "{errors}");
+    let (built, errors) = build(&["-fexceptions"]);
+    assert!(built, "{errors}");
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -471,8 +498,9 @@ fn main() {
     let out = sync.channel[str](1)
     for i in 0usize..4 {
         sync.spawn3(visitor, shared.clone_handle(), out.clone_handle(), i)
-        print(out.recv() else str("closed"))
+        // The task closes the rest after it sends.
         assert(sync.wait_all(60000))
+        print(out.recv() else str("closed"))
     }
 }
 "#;
