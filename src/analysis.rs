@@ -92,7 +92,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 70] = [
+pub const METHODS: [Method; 72] = [
     method(
         On::Text,
         "len",
@@ -277,6 +277,13 @@ pub const METHODS: [Method; 70] = [
     ),
     method(
         On::List,
+        "slice",
+        "slice(start: usize, end: usize) -> &[T]?",
+        false,
+        "Part of the list, or `none` if it's out of range. The items aren't copied.",
+    ),
+    method(
+        On::List,
         "swap",
         "swap(i: usize, j: usize)",
         true,
@@ -347,6 +354,13 @@ pub const METHODS: [Method; 70] = [
         "get(index: usize) -> &T?",
         false,
         "Borrows an item, or `none` if it's out of range.",
+    ),
+    method(
+        On::Array,
+        "slice",
+        "slice(start: usize, end: usize) -> &[T]?",
+        false,
+        "Part of the array, or `none` if it's out of range. The items aren't copied.",
     ),
     method(
         On::Array,
@@ -883,8 +897,9 @@ impl Ty {
             (Ty::Ref { inner, .. }, Ty::Ref { inner: t, .. }) => inner.fit(t, params, found),
             (Ty::Opt(inner), Ty::Opt(t)) => inner.fit(t, params, found),
             (Ty::Ref { inner, .. } | Ty::Opt(inner), t) => inner.fit(t, params, found),
-            (Ty::List(inner) | Ty::Array(inner, _), Ty::List(t))
-            | (Ty::Array(inner, _), Ty::Array(t, _)) => inner.fit(t, params, found),
+            (Ty::List(inner) | Ty::Array(inner, _), Ty::List(t) | Ty::Array(t, _)) => {
+                inner.fit(t, params, found)
+            }
             (Ty::Map(k, v), Ty::Map(kt, vt)) => {
                 k.fit(kt, params, found);
                 v.fit(vt, params, found);
@@ -929,11 +944,12 @@ impl Ty {
                     mutable: false,
                     inner,
                 },
-                Ty::Ref {
-                    mutable: true,
-                    inner: t,
-                },
-            ) => inner == t,
+                Ty::Ref { inner: t, .. },
+            ) => match (&**inner, &**t) {
+                // All of a fixed array, as a `&[T]`.
+                (Ty::List(item), Ty::Array(of, _)) => item == of,
+                (inner, t) => inner == t,
+            },
             _ => false,
         };
         match self {
@@ -3164,6 +3180,9 @@ impl Walker {
                 op: UnaryOp::Ref | UnaryOp::RefMut,
                 expr,
             } => expr,
+            ExprKind::Index { object, index } if matches!(index.kind, ExprKind::Range { .. }) => {
+                object
+            }
             _ => iter,
         };
         let is_built_in =
@@ -3349,7 +3368,10 @@ impl Walker {
             }
             ExprKind::Field { object, .. } => self.add_places(object, found),
             ExprKind::Range { start, end } => {
-                start.iter().chain(end).for_each(|e| self.add_places(e, found));
+                start
+                    .iter()
+                    .chain(end)
+                    .for_each(|e| self.add_places(e, found));
             }
             ExprKind::Binary {
                 left: a, right: b, ..
@@ -3403,7 +3425,11 @@ impl Walker {
 
     /// Remembers `text[i..i + 1]` if nothing so far can know which character is at `i`.
     fn remember_slice(&mut self, span: Span, text: &Expr, index: &Expr) {
-        let ExprKind::Range { start: Some(start), end: Some(end) } = &index.kind else {
+        let ExprKind::Range {
+            start: Some(start),
+            end: Some(end),
+        } = &index.kind
+        else {
             return;
         };
         if !is_window(start, end) || self.is_ascii(text) {
@@ -4091,9 +4117,18 @@ impl Walker {
             }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-            // Two pointers are the same if their addresses are.
-            let is_value = |ty: &&Ty| !matches!(ty, Ty::Ref { .. });
-            let mut types = [&a, &b].into_iter().filter(is_value);
+            // Two pointers are the same if their addresses are, but a `&[T]` compares its items.
+            let compared = |ty| match ty {
+                &Ty::Ref {
+                    mutable: false,
+                    ref inner,
+                } => match &**inner {
+                    Ty::List(item) => Some(&**item),
+                    _ => None,
+                },
+                ty => Some(ty),
+            };
+            let mut types = [&a, &b].into_iter().filter_map(compared);
             let equals = types.find_map(|ty| self.method_of(ty, "equals"));
             self.called.extend(equals.map(|id| (id, whole.span)));
             for (lit, other) in [(right, left), (left, right)] {
@@ -4189,9 +4224,11 @@ impl Walker {
             _ => {}
         }
         match object.target() {
-            Ty::List(item) | Ty::Array(item, _) if !matches!(index, Ty::Range(_)) => {
-                (**item).clone()
-            }
+            Ty::List(item) | Ty::Array(item, _) => match index {
+                // `xs[1..3]` points at the items in the list.
+                Ty::Range(_) => Ty::reference(false, Ty::List(item.clone())),
+                _ => (**item).clone(),
+            },
             Ty::Map(_, value) => (**value).clone(),
             Ty::Named(name) if name == "str" && matches!(index, Ty::Range(_)) => Ty::view(),
             _ => Ty::Unknown,
@@ -5036,7 +5073,7 @@ impl Walker {
             ("append", Ty::List(_)) => Some(target.clone()),
             ("contains", Ty::List(item) | Ty::Array(item, _)) => Some((**item).clone()),
             ("join", Ty::List(_)) => Some(Ty::view()),
-            ("get" | "swap", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
+            ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
             ("next_key", Ty::Map(..)) => Some(Ty::reference(true, Ty::named("usize"))),
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
@@ -5078,6 +5115,9 @@ impl Walker {
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
             ("take", target @ Ty::Opt(_)) => target,
+            ("slice", Ty::List(item) | Ty::Array(item, _)) => {
+                Ty::opt(Ty::reference(false, Ty::List(item)))
+            }
             ("slice", _) => Ty::opt(Ty::view()),
             ("trim", _) => Ty::view(),
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
@@ -5949,8 +5989,15 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
                 index: y,
             },
         ) => {
+            let same_end = |a: &Option<Box<Expr>>, b: &Option<Box<Expr>>| match (a, b) {
+                (Some(a), Some(b)) => same_value(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
             let same_index = match (&x.kind, &y.kind) {
                 (ExprKind::Literal(x), ExprKind::Literal(y)) => x == y,
+                (ExprKind::Range { start, end }, ExprKind::Range { start: a, end: b }) => {
+                    same_end(start, a) && same_end(end, b)
+                }
                 _ => same_place(x, y),
             };
             same_index && same_place(a, b)
@@ -6368,7 +6415,9 @@ pub(crate) mod tests {
         for m in METHODS.iter().filter(|m| m.on == On::List) {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
-                let own = ["len", "is_empty", "contains", "push", "pop", "get", "swap"];
+                let own = [
+                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap",
+                ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
             };
@@ -6449,6 +6498,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -6676,6 +6726,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -7212,6 +7263,7 @@ fn main() {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/order_run.txt"),
@@ -7597,6 +7649,7 @@ fn main() {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),

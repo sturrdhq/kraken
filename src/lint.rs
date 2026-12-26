@@ -102,8 +102,13 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
             continue;
         };
         let place = project.place(error.span.start);
-        let types = error.notes.pop().map_or(String::new(), |note| format!("{note}, "));
-        error.notes.push(format!("{types}in the generic code at {place}"));
+        let types = error
+            .notes
+            .pop()
+            .map_or(String::new(), |note| format!("{note}, "));
+        error
+            .notes
+            .push(format!("{types}in the generic code at {place}"));
         let span = error.span;
         // The message itself is there now.
         error.labels.retain(|label| label.span != origin);
@@ -259,7 +264,8 @@ fn with_errors(
             lint.help = found.help.or(lint.help);
             lint.fix = found.fix;
         }
-        lint.fix = lint.fix.or(from_fix);
+        let ref_fix = fix_extra_ref(src, &lint);
+        lint.fix = lint.fix.or(from_fix).or(ref_fix);
         // Both can know the same answer.
         lint.notes.retain(|note| lint.help.as_ref() != Some(note));
         lints.push(lint);
@@ -535,6 +541,19 @@ impl Clause<'_> {
     }
 }
 
+/// `&xs[1..]`, where `xs[1..]` is a pointer already.
+fn fix_extra_ref(src: &str, lint: &Lint) -> Option<Fix> {
+    let is_extra = lint.code == Some("extra-ref") && src[lint.span.start..].starts_with('&');
+    is_extra.then(|| Fix {
+        title: "Remove the `&`".to_string(),
+        safe: true,
+        edits: vec![(
+            Span::new(lint.span.start, lint.span.start + 1),
+            String::new(),
+        )],
+    })
+}
+
 /// The checker's messages about `from` say exactly what to write, so this turns them into an edit.
 fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     let inside = |f: &&FnDecl| f.span.start <= diag.span.start && diag.span.end <= f.span.end;
@@ -558,7 +577,9 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     };
     // The code at the very end of the help: "update the signature to `-> &str from a, b`".
     let help = diag.help.as_deref().unwrap_or_default();
-    let code = help.strip_suffix('`').and_then(|help| help.rsplit_once('`'));
+    let code = help
+        .strip_suffix('`')
+        .and_then(|help| help.rsplit_once('`'));
     let code = code.map_or("", |(_, code)| code);
 
     if let Some((before, sources)) = code.rsplit_once(" from ") {
@@ -589,7 +610,10 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     if diag.code == Some("from-not-mutable") {
         return Some(clause.rewrite("Remove this `from`".to_string(), &[]));
     }
-    if matches!(diag.code, Some("from-own-borrow" | "from-twice" | "from-cannot-hold")) {
+    if matches!(
+        diag.code,
+        Some("from-own-borrow" | "from-twice" | "from-cannot-hold")
+    ) {
         let source = sources.remove(bad);
         let title = match sources.is_empty() {
             true => "Remove this `from`".to_string(),
@@ -1674,6 +1698,45 @@ fn all() -> int fails str {
             ],
         );
         expect("if true { print(1) }", &[("constant-condition", "true")]);
+        expect(
+            "let a = [1, 2]\nlet i = 1\nprint(a[i..] == a[i..], a[..i] == a[..i], a[..] == a[..])",
+            &[
+                ("self-compare", "a[i..] == a[i..]"),
+                ("self-compare", "a[..i] == a[..i]"),
+                ("self-compare", "a[..] == a[..]"),
+            ],
+        );
+        let other = "let a = [1, 2]\nlet i = 1\nprint(a[i..] == a[..i], a[1..] == a[..], a[..1] == a[..2], a[0..1] == a[0..])";
+        expect(other, &[]);
+    }
+
+    /// `xs[1..]` is a pointer already.
+    #[test]
+    fn extra_reference_to_a_part() {
+        let src = "fn f(xs: &[int], s: &str) {\n    print(xs.len(), s)\n}\n\nfn main() {\n    let xs = [1, 2]\n    f(&xs[1..], \"a\")\n    let part = &xs[..]\n    f(part, &\"ab\"[1..])\n}\n";
+        let (out, n) = fix_all(src).expect("parses");
+        assert_eq!(n, 2);
+        assert_eq!(
+            out,
+            src.replace("&xs[1..]", "xs[1..]")
+                .replace("&xs[..]", "xs[..]")
+        );
+        assert_eq!(found(&out), []);
+        // Nothing can change through a part, so there is no easy fix for this one.
+        let src = "fn main() {\n    let mut xs = [1, 2]\n    let part = &mut xs[..1]\n    print(part.len())\n}\n";
+        assert!(lints(src).iter().all(|lint| lint.fix.is_none()));
+    }
+
+    /// `==` looks at the items of two parts, so it can call `equals`.
+    #[test]
+    fn comparing_parts_uses_equals() {
+        const SAME: &str = "struct Same {\n    n: int\n\n    fn equals(&self, other: &Same) -> bool { return self.n == other.n }\n}\n\n";
+        for compared in ["xs[..1] == xs[1..]", "&xs != &ys", "xs == ys"] {
+            let src = format!(
+                "{SAME}fn main() {{\n    let xs = [Same(n: 1)]\n    let ys = [Same(n: 1)]\n    print({compared}, ys.len())\n}}\n"
+            );
+            assert_eq!(found(&src), [], "{compared}");
+        }
     }
 
     #[test]
@@ -1808,8 +1871,7 @@ fn all() -> int fails str {
         );
         // A function with the name of a type is reported at the function, as in the compiler.
         let b = ("shapes/b.kr", "fn Part() {}");
-        let both =
-            "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`, shapes/a.kr:1:6 first defined here";
+        let both = "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`, shapes/a.kr:1:6 first defined here";
         assert_eq!(errors_in_first(&[b, A, MAIN]), [both]);
         assert_eq!(errors_in_first(&[A, b, MAIN]), [""; 0]);
         // Another module can use the name again, and so can a method.
@@ -2169,6 +2231,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -2350,6 +2413,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -2371,8 +2435,10 @@ fn use_all(l: L) {
                     let after = apply(src, fix.edits);
                     // What stays open also keeps what it borrows, so that can be missing later.
                     let is_kept = |e: &[Diagnostic]| {
-                        let closes = |note: &String| note.contains("still uses this borrow when it closes");
-                        lint.rule == "closes-right-away" && e.iter().all(|d| d.notes.iter().any(closes))
+                        let closes =
+                            |note: &String| note.contains("still uses this borrow when it closes");
+                        lint.rule == "closes-right-away"
+                            && e.iter().all(|d| d.notes.iter().any(closes))
                     };
                     if check(&after).is_err_and(|e| is_kept(&e)) {
                         continue;
@@ -2893,7 +2959,10 @@ fn use_all(l: L) {
         let all = lints(src);
         let lint = all.iter().find(|l| l.severity == Severity::Error);
         let lint = lint.expect("an error");
-        assert_eq!((lint.rule, lint.help.as_deref()), ("error", Some("remove this `from`")));
+        assert_eq!(
+            (lint.rule, lint.help.as_deref()),
+            ("error", Some("remove this `from`"))
+        );
         assert_eq!(
             fixed(src, "error"),
             "fn f(x: &str) {}\nfn main() { f(\"a\") }\n"

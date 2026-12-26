@@ -430,7 +430,23 @@ module.exports = grammar({
     index: ($) =>
       prec(
         PREC.postfix,
-        seq(field("object", $._expression), "[", list($._value), "]"),
+        seq(
+          field("object", $._expression),
+          "[",
+          choice(list($._value), alias($.open_range, $.range)),
+          "]",
+        ),
+      ),
+
+    // `rows[1..]`, `rows[..3]` and `rows[..]`. Only an index can leave out an end.
+    open_range: ($) =>
+      prec.left(
+        PREC.range,
+        choice(
+          seq(field("start", $._expression), ".."),
+          seq("..", field("end", $._expression)),
+          "..",
+        ),
       ),
 
     // Inside brackets there can also be a type with a `?`, as in `Stack[int?]`.

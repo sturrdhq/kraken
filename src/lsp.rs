@@ -1695,10 +1695,7 @@ impl Doc {
             ("source", "kraken".into()),
             ("message", lines.join("\n").into()),
             ("tags", tags.into()),
-            (
-                "relatedInformation",
-                others.collect::<Vec<_>>().into(),
-            ),
+            ("relatedInformation", others.collect::<Vec<_>>().into()),
         ])
     }
 
@@ -2150,7 +2147,11 @@ impl Doc {
                     .collect()
             }
             "private-field" | "private-method" => {
-                let kind = if code == "private-field" { Kind::Field } else { Kind::Method };
+                let kind = if code == "private-field" {
+                    Kind::Field
+                } else {
+                    Kind::Method
+                };
                 let owner = self.item_called(words.get(1)?)?;
                 member(owner, words.first()?, kind).into_iter().collect()
             }
@@ -6737,6 +6738,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -7118,6 +7120,71 @@ fn return_it() {}
         }
     }
 
+    /// `xs[1..]` points at a part of a list or of a fixed array, so it can only be read.
+    #[test]
+    fn parts_of_lists() {
+        const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
+        let main = |line: &str| format!("{START}{line}\n}}\n");
+        let read = ["len", "is_empty", "contains", "get", "slice", "copy"];
+        for value in [
+            "xs[1..]",
+            "xs[..n]",
+            "xs[..]",
+            "xs[1..n]",
+            "xs[1..][..n]",
+            "fixed[1..]",
+            "own[..n + 1]",
+            "(xs[1..])",
+            "xs[xs[0]..]",
+        ] {
+            assert_eq!(labels(&main(&format!("{value}.|"))), read, "{value}");
+            assert_eq!(labels(&main(&format!("if {value}.|"))), read, "{value}");
+        }
+        let text = labels(&main("us[0].tags[1..].|"));
+        assert!(text.contains(&"join".to_string()), "{text:?}");
+        assert!(!text.contains(&"push".to_string()), "{text:?}");
+        let text = labels(&main("s[1..].|"));
+        assert!(text.contains(&"trim".to_string()), "{text:?}");
+        // The ends are values of their own.
+        for line in [
+            "xs[us[0].|..]",
+            "xs[..us[0].|]",
+            "xs[1..us[0].|",
+            "xs[..us[0].|",
+        ] {
+            assert_eq!(labels(&main(line)), ["name", "tags", "copy"], "{line}");
+        }
+        for line in ["xs[..|]", "xs[1..|]", "xs[|..]", "xs[n..|"] {
+            assert!(labels(&main(line)).contains(&"n".to_string()), "{line}");
+        }
+
+        for (line, want) in [
+            ("let p| = xs[1..]", "let p: &[int]"),
+            ("let p| = fixed[..]", "let p: &[int]"),
+            ("let p| = us[..n]", "let p: &[User]"),
+            ("let p| = us[0].tags[1..n]", "let p: &[str]"),
+            ("let p| = s[1..]", "let p: &str"),
+            ("let p| = own.slice(0, 1)", "let p: &[int]?"),
+            (
+                "let p| = fixed.slice(0, 1) else { return }",
+                "let p: &[int]",
+            ),
+            ("let p| = s.slice(0, 1)", "let p: &str?"),
+            ("let p| = us[1..][0].name", "let p: str"),
+            ("for p| in us[1..] {}", "p: &User"),
+        ] {
+            let shown = hover(&main(line));
+            assert!(shown.contains(&format!("\n{want}\n")), "{line}: {shown}");
+        }
+        const SLICE: &str = "slice(start: usize, end: usize) -> &[T]?";
+        for list in ["xs", "fixed", "own", "xs[1..]"] {
+            let shown = hover(&main(&format!("print({list}.sl|ice(0, 1))")));
+            assert!(shown.contains(&format!("\n{SLICE}\n")), "{list}: {shown}");
+            let help = call_help(&main(&format!("print({list}.slice(|")));
+            assert_eq!(help.as_deref(), Some(SLICE), "{list}");
+        }
+    }
+
     /// `replace` and `assert` are part of the language, unless the program has its own.
     #[test]
     fn built_in_functions_and_own_ones() {
@@ -7175,9 +7242,9 @@ fn return_it() {}
             ),
             (
                 "[int]",
-                &["len", "is_empty", "contains", "get"],
+                &["len", "is_empty", "contains", "get", "slice"],
                 &[
-                    "len", "is_empty", "contains", "push", "pop", "get", "swap", "insert",
+                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap", "insert",
                     "remove", "append", "truncate", "clear", "reverse",
                 ],
             ),
@@ -7588,6 +7655,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -7678,9 +7746,15 @@ fn return_it() {}
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
                     let same = |m: &String| {
-                        ["same name", "already declared", "already has", "duplicate", "redefine built-in"]
-                            .iter()
-                            .any(|part| m.contains(part))
+                        [
+                            "same name",
+                            "already declared",
+                            "already has",
+                            "duplicate",
+                            "redefine built-in",
+                        ]
+                        .iter()
+                        .any(|part| m.contains(part))
                     };
                     let fixes = before.iter().any(same) && found.len() < before.len();
                     let count = (found.len(), if fixes { found.len() } else { before.len() });
