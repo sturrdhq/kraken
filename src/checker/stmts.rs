@@ -328,7 +328,7 @@ impl<'a> FnChecker<'a> {
     /// The error for an assignment to `target`, a part of a new value.
     fn cannot_assign_to_new(&mut self, target: &'a Expr, place: Option<&PlaceInfo>) {
         let found = self.cannot_change(Change::Assign, place, target.span);
-        let help = self.name_it_first(target, |name| format!("assign to `{name}`"));
+        let help = self.name_it_first(target, false, |name| format!("assign to `{name}`"));
         self.report(found.with_some_help(help));
     }
 

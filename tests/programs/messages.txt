@@ -2028,3 +2028,35 @@ fn main() {
 //> 34 |     grow(&mut xs[..1])
 //>    |          ^^^^^^^^^^^^
 //>    = help: change the items through the list itself
+
+=== changing a new text
+fn name(t: &mut str) { t.push('x') }
+
+fn word(t: &mut &str) { *t = "b" }
+
+fn main() {
+    name(&mut "abc")
+    let text = str(" b ")
+    name(&mut text.trim())
+    word(&mut "abc")
+}
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:6:10
+//>   |
+//> 6 |     name(&mut "abc")
+//>   |          ^^^^^^^^^^
+//>   = help: write `let mut text = str("abc")` first, and then `&mut text`, or let `name` take the value itself: `t: str`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:8:10
+//>   |
+//> 8 |     name(&mut text.trim())
+//>   |          ^^^^^^^^^^^^^^^^
+//>   = help: write `let mut value = str(text.trim())` first, and then `&mut value`, or let `name` take the value itself: `t: str`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:9:10
+//>   |
+//> 9 |     word(&mut "abc")
+//>   |          ^^^^^^^^^^
+//>   = help: write `let mut value = "abc"` first, and then `&mut value`, or let `word` take the value itself: `t: &str`
