@@ -1076,6 +1076,16 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// The value `v{id}` that `contains` looks for among items of the type `item`.
+    fn looked_for(&self, id: LocalId, item: &Type, is_ref: bool) -> String {
+        match item {
+            Type::Str | Type::StrView => format!("v{id}"),
+            Type::List(_) => self.list_pointer(id, is_ref),
+            _ if is_ref => format!("v{id}"),
+            _ => format!("&v{id}"),
+        }
+    }
+
     /// The type of what is in `place`.
     fn place_type(&self, place: &IrPlace) -> &'a Type {
         const NOT_A_VIEW: &Type = &Type::Unknown;
@@ -6710,11 +6720,7 @@ impl<'a> CGenerator<'a> {
             } => {
                 let m = self.mangle(elem_ty);
                 let lp = self.list_pointer(*list, *is_ref);
-                let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
-                    format!("v{val}")
-                } else {
-                    format!("&v{val}")
-                };
+                let vp = self.looked_for(*val, elem_ty, *val_is_ref);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_contains({lp}, {vp});").unwrap();
             }
             IrInst::ListJoin {
@@ -6831,11 +6837,7 @@ impl<'a> CGenerator<'a> {
                 val_is_ref,
             } => {
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
-                let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
-                    format!("v{val}")
-                } else {
-                    format!("&v{val}")
-                };
+                let vp = self.looked_for(*val, elem_ty, *val_is_ref);
                 writeln!(
                     self.out,
                     "    v{dst} = kr_arr_{m}_contains(v{arr_ptr}, {vp});"

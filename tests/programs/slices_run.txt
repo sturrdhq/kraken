@@ -895,3 +895,55 @@ fn main() {
 //> [2, 3] none none []
 //> [8, 9] none [1, 2] ["a"]
 //> [2, 3] [3] none
+
+=== contains_among_lists_of_lists
+struct P { x: int, n: str }
+struct Q {
+    x: int
+    fn equals(&self, o: &Q) -> bool { return self.x % 10 == o.x % 10 }
+}
+
+fn has[T](xs: &[T], x: &T) -> bool { return xs.contains(x) }
+
+fn main() {
+    let mut rows = [[1, 2], [3]]
+    let mut row = [3]
+    print(rows.contains(&row), rows.contains(row[..]), rows.contains([3]), rows.contains([4]))
+    print(rows[1..].contains(&row), rows[..1].contains(row[..]), has(&rows, &row))
+
+    let m = &mut row
+    m.push(4)
+    print(rows.contains(m), rows.contains(&*m))
+    rows.push([3, 4])
+    print(rows.contains(m))
+
+    let fixed: [[int]; 2] = [[1, 2], []]
+    let small: [int; 2] = [1, 2]
+    let none_there: [[int]; 0] = []
+    print(fixed.contains(small[..]), fixed.contains(small[1..]), fixed.contains(small[..0]), none_there.contains(small[..]))
+
+    let parts = [small[..], small[1..]]
+    print(parts.contains(rows[0][..]), parts.contains(rows[1][..]))
+
+    let names = [[str("a"), str("b")], [str("c")]]
+    let name = [str("c")]
+    print(names.contains(&name), names[0].contains("b"))
+    let ps = [[P(x: 1, n: str("a"))]]
+    let p = [P(x: 1, n: str("a")), P(x: 2, n: str("b"))]
+    print(ps.contains(p[..1]), ps.contains(&p))
+    let qs = [[Q(x: 1)]]
+    let q = [Q(x: 11)]
+    print(qs.contains(&q))
+    let deep = [[[1], [2]], [[3]]]
+    print(deep.contains(deep[1][..]), deep[0].contains(deep[1][0][..]))
+}
+//> true true true false
+//> true false true
+//> false false
+//> true
+//> true false true false
+//> true false
+//> true true
+//> true false
+//> true
+//> true false
