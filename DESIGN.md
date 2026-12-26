@@ -631,8 +631,9 @@ kraken panic: list index out of bounds: index 5, len 2
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
-- **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
-- **The exit code** isn't 0 if any task had a panic, also if the program went on to its end.
+- **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task and of `catch_panic`, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
+- **To go on after a panic**, call the function with `sync.catch_panic(f, value) -> R?`. It gives the result of `f(value)`, or `none` after a panic. Everything that `f` owned closes, as in a task. The value can't have a `&mut` in it, because what is behind it could be half changed. `std/http` answers with `500` in this way.
+- **The exit code** isn't 0 if there was any panic, also if the program went on to its end.
 - **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it. In a program that starts tasks, the code that closes everything after a panic is beside the normal code and only runs then.
 - Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
 

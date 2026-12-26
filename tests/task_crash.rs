@@ -359,6 +359,161 @@ fn a_crash_in_main_ends_the_program() {
     assert_eq!(out, "ate a\nclosed a\n");
 }
 
+/// `catch_panic` gives `none` after a crash, in `main` and in a task, and the program goes on.
+#[test]
+fn a_caught_crash_ends_only_the_function() {
+    let main = r#"struct App {
+    limits: [int],
+    visits: sync.Mutex[int],
+    news: sync.Channel[int],
+}
+
+struct Request {
+    path: str,
+    at: usize,
+    tag: Note,
+}
+
+struct Site[A] {
+    app: A,
+    answer: fn(&A, &mut Request) -> str,
+}
+
+struct Turn[A] {
+    site: &Site[A],
+    request: Request,
+}
+
+struct Answered {
+    text: str,
+    at: usize,
+}
+
+struct At {
+    list: &[int],
+    n: usize,
+}
+
+fn add(n: &mut int) -> int {
+    *n = *n + 1
+    return *n
+}
+
+fn at(a: At) -> int { return a.list[a.n] }
+
+fn page(app: &App, request: &mut Request) -> str {
+    let here = note(f"page {request.at}")
+    let visits = app.visits.with_lock(add)
+    sync.sleep_ms(2)
+    if request.path == "/news" {
+        return app.news.recv_timeout(2) == none ? str("nothing") : str("news")
+    }
+    if request.path == "/inner" {
+        return f"{sync.catch_panic(at, At(list: &app.limits, n: 99)) else -1} inside"
+    }
+    request.at += 1
+    return f"{app.limits[request.at]}, visit {visits}"
+}
+
+fn answer_one[A](turn: Turn[A]) -> Answered {
+    let mut request = turn.request
+    let text = (turn.site.answer)(&turn.site.app, &mut request)
+    return Answered(text: text, at: request.at)
+}
+
+fn ask[A](site: &Site[A], path: &str, at: usize) -> str {
+    let request = Request(path: str(path), at: at, tag: note(f"tag {at}"))
+    let done = sync.catch_panic(answer_one[A], Turn(site: site, request: request)) else { return f"{path} {at}: 500" }
+    return f"{path} {at}: {done.text}, {done.at}"
+}
+
+fn visitor(site: sync.Shared[Site[App]], out: sync.Channel[str], n: usize) {
+    let here = note(f"visitor {n}")
+    let _ = out.send(ask(site.get(), "/task", n))
+}
+
+fn half(n: int) -> int? {
+    if n == 0 { return none }
+    return 100 / (n - 1)
+}
+
+fn pick(list: &[int]) -> &int { return &list[2] }
+
+fn name(n: int) -> str { return f"name {10 / n}" }
+
+fn keep(n: Note) -> Note { return n }
+
+fn main() {
+    let app = App(limits: [10, 20, 30], visits: sync.mutex(0), news: sync.channel[int](1))
+    let site = Site(app: app, answer: page)
+    print(ask(&site, "/", 1))
+    print(ask(&site, "/", 7))
+    print(ask(&site, "/news", 0))
+    print(ask(&site, "/inner", 0))
+    print(sync.catch_panic(half, 0) == none, sync.catch_panic(half, 1) == none, sync.catch_panic(half, 3) == none)
+    print(sync.catch_panic(name, 0) else str("no name"), sync.catch_panic(name, 5) else str("no name"))
+    let three = [1, 2, 3]
+    let two = [1, 2]
+    let first = 0
+    print(sync.catch_panic(pick, &three) else &first, sync.catch_panic(pick, &two) else &first)
+    let kept = sync.catch_panic(keep, note("kept")) else { return }
+    let shared = sync.shared(site)
+    let out = sync.channel[str](1)
+    for i in 0usize..4 {
+        sync.spawn3(visitor, shared.clone_handle(), out.clone_handle(), i)
+        print(out.recv() else str("closed"))
+        assert(sync.wait_all(60000))
+    }
+}
+"#;
+    let more: String = (0..60).map(|i| format!("fn more_{i}(n: int) -> int {{ return n * {i} + 1 }}\n")).collect();
+    let use_more: String = (0..60).map(|i| format!("    if os.args().len() == {} {{ print(more_{i}(2)) }}\n", i + 2)).collect();
+    let large = format!("{more}{}", main.replace("fn main() {\n", &format!("fn main() {{\n{use_more}")));
+    for (mode, main) in [("--debug", main), ("--release", main), ("--release", &large)] {
+        let (code, out, err) = TempDir::new("caught").run(&format!("{START}{main}"), mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(err.matches("kraken panic: ").count(), 7, "{mode}\n{err}");
+        assert_eq!(
+            out,
+            "\
+closed page 1
+closed tag 1
+/ 1: 30, visit 1, 2
+closed page 7
+closed tag 7
+/ 7: 500
+closed page 0
+closed tag 0
+/news 0: nothing, 0
+closed page 0
+closed tag 0
+/inner 0: -1 inside, 0
+false true false
+no name name 2
+3 0
+closed page 0
+closed tag 0
+closed visitor 0
+/task 0: 20, visit 5, 1
+closed page 1
+closed tag 1
+closed visitor 1
+/task 1: 30, visit 6, 2
+closed page 2
+closed tag 2
+closed visitor 2
+/task 2: 500
+closed page 3
+closed tag 3
+closed visitor 3
+/task 3: 500
+closed kept
+",
+            "{mode}\n{err}"
+        );
+    }
+}
+
 /// The value in the `Mutex` can be half changed.
 #[test]
 fn a_crash_while_a_mutex_is_locked_ends_the_program() {

@@ -357,6 +357,36 @@ fn main() {
             "cannot return `&i64` from a mutex lock",
         ),
         (
+            "catch_panic_mut_borrow",
+            r#"
+import "std/sync"
+struct Work { list: &mut [int], n: usize }
+fn change(w: Work) -> int {
+    w.list.push(1)
+    return w.list[w.n]
+}
+fn main() {
+    let mut list = [1, 2, 3]
+    let _ = sync.catch_panic(change, Work(list: &mut list, n: 9))
+    print(list.len())
+}
+"#,
+            "`Work` can't be changed inside `catch_panic`",
+        ),
+        (
+            "catch_panic_borrow_escape",
+            r#"
+import "std/sync"
+fn first(list: &[int]) -> &int { return &list[0] }
+fn get() -> &int? {
+    let list = [1, 2, 3]
+    return sync.catch_panic(first, &list)
+}
+fn main() { print(get() == none) }
+"#,
+            "cannot return a borrow of local variable `list`",
+        ),
+        (
             "mutex_update_with_cannot_smuggle_ref",
             r#"
 import { Mutex } from "std/sync"

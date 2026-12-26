@@ -8314,6 +8314,47 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             return true;
         }
 
+        // The function gets its value, and leaves its result, in a struct.
+        if template == "std/sync::catch_panic" {
+            let Type::Optional(result) = &ret_ty else { unreachable!() };
+            let cname = c_fn_name(&f.name);
+            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
+            let result_ct = self.c_type(result);
+            let (none, some) = if is_opt_npo(&ret_ty) {
+                ("return NULL;", "return _c.result;".to_string())
+            } else if self.is_opt_boxed(&ret_ty) {
+                let some = format!(
+                    "{result_ct}* _box = ({result_ct}*)kr_xmalloc(sizeof({result_ct}));
+    *_box = _c.result;
+    return _box;"
+                );
+                ("return NULL;", some)
+            } else {
+                ("{ _res.is_some = false; return _res; }", "_res.is_some = true;\n    _res.val = _c.result;\n    return _res;".into())
+            };
+            let result_here = if none.contains("_res") { format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n") } else { String::new() };
+            writeln!(
+                self.out,
+                "typedef struct {{ {fn_ct} fn; {value_ct} value; {result_ct} result; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->result = _c->fn(_c->value);
+}}
+{} {{
+    _KrCatch_{cname} _c;
+    _c.fn = v{};
+    _c.value = v{};
+{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
+    {some}
+}}\n",
+                self.fn_sig_string(f),
+                p(0),
+                p(1),
+            )
+            .unwrap();
+            return true;
+        }
+
         let body: String = match template {
             // ---- std/os ----
             "std/os::args" => "\
