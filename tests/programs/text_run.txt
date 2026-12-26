@@ -463,3 +463,131 @@ fn main() {
 //> No("??!") 20 10
 //> ? .= .( ./ .) .' .< .! .> .-
 //> true {"??>": 1}
+
+=== the parts of a text in a loop, without a list
+struct Page { text: str, by: str }
+
+fn make(n: int) -> str { return f"a{n},b{n},c{n}" }
+
+fn comma() -> str { return str(",") }
+
+fn first(text: &str, by: &str) -> &str {
+    for part in text.split(by) { return part }
+    return "none"
+}
+
+fn sum(text: &str) -> int fails str {
+    let mut all = 0
+    for part in text.split("+") {
+        if part == "" { continue }
+        all += part.parse_int() else { fail f"not a number: {part}" }
+    }
+    return all
+}
+
+fn total(text: &str) -> int fails str {
+    let mut all = 0
+    for line in text.split(";") {
+        if line == "stop" { break }
+        all += try sum(line)
+    }
+    return all
+}
+
+fn show(text: &str, by: &str) {
+    let list = text.split(by)
+    let mut at = 0usize
+    for part in text.split(by) {
+        assert(part == list[at])
+        assert(part.len() == list[at].len())
+        at += 1
+    }
+    assert(at == list.len())
+    print(list)
+}
+
+fn main() {
+    show("a,b,,c", ",")
+    show("", ",")
+    show("", "")
+    show(",", ",")
+    show(",a,", ",")
+    show("abc", "")
+    show("a--b---c--", "--")
+    show("aaaa", "aa")
+    show("één, twee, 中", ", ")
+    show("abc", "abcd")
+
+    for part in make(1).split(",") { print(part) }
+    for part in make(2).split(&comma()) { print(part) }
+    for part in "x y".split(" ") { print(part) }
+
+    // The separator changes, and goes away, while the loop runs.
+    let mut by = str("-")
+    for part in "1-2-3".split(&by) {
+        by.push_str(" and a text that needs other memory")
+        print(part, by.len())
+    }
+    let mut own = str("::")
+    let mut seen: &str = &own
+    for part in "a::b::c".split(seen) {
+        own = str("b")
+        seen = "x"
+        print(part, own, seen)
+    }
+    let mut page = Page(text: str("p.q.r"), by: str("."))
+    for part in page.text.split(&page.by) {
+        page.by.push_str("q")
+        print(part)
+    }
+    let p = &page
+    for a in p.text.split(".") {
+        for b in p.by.split("q") { print(a, b) }
+    }
+    print(first("one two", " "), first(&page.text, &page.by))
+    print(sum("1+2++3") else -1, total("1+2;3;stop;x") else -1)
+    let failed = total("1;2+x;3") else err { print(err); return }
+    print(failed)
+}
+//> ["a", "b", "", "c"]
+//> [""]
+//> [""]
+//> ["", ""]
+//> ["", "a", ""]
+//> ["abc"]
+//> ["a", "b", "-c", ""]
+//> ["", "", ""]
+//> ["één", "twee", "中"]
+//> ["abc"]
+//> a1
+//> b1
+//> c1
+//> a2
+//> b2
+//> c2
+//> x
+//> y
+//> 1 36
+//> 2 71
+//> 3 106
+//> a b x
+//> b b x
+//> c b x
+//> p
+//> q
+//> r
+//> p .
+//> p 
+//> p 
+//> p 
+//> q .
+//> q 
+//> q 
+//> q 
+//> r .
+//> r 
+//> r 
+//> r 
+//> one p.q.r
+//> 6 6
+//> not a number: x
