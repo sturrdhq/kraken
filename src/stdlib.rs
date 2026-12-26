@@ -1189,8 +1189,86 @@ pub struct TlsStream {
 }
 "#;
 
+const STD_COMPRESS_KR: &str = r#"/// Whole-buffer compression and decompression for gzip (RFC 1952), zlib (RFC 1950),
+/// and raw deflate (RFC 1951).
+///
+/// Works on complete buffers in memory (not streams). Decompression always requires an explicit
+/// `max_bytes` limit, because a few kilobytes of compressed data can expand up to about 1,000 times
+/// in memory.
+///
+/// Security note: do not compress a response that combines a secret with user-controlled input;
+/// the compressed size can leak the secret even over TLS.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+
+/// Default compression level (6), balancing speed and compressed size (about 7 ms per MB).
+pub const DEFAULT_LEVEL: int = 6
+
+/// Fastest compression level (1).
+pub const MIN_LEVEL: int = 1
+
+/// Smallest output compression level (12).
+pub const MAX_LEVEL: int = 12
+
+/// Compresses `data` into gzip format (RFC 1952) at the default level (`DEFAULT_LEVEL`, 6).
+pub fn gzip(data: &[u8]) -> [u8] {
+    return []
+}
+
+/// Compresses `data` into gzip format (RFC 1952) at `level` (from `1` fastest to `12` smallest).
+/// Fails if `level` is outside `1` to `12`.
+pub fn gzip_level(data: &[u8], level: int) -> [u8] fails str {
+    return []
+}
+
+/// Decompresses gzip data (RFC 1952), returning at most `max_bytes` bytes.
+/// Concatenated multi-member gzip streams are all unpacked and count together toward `max_bytes`.
+/// Fails if the input is damaged, truncated, has trailing non-gzip bytes, or expands beyond `max_bytes`.
+pub fn gunzip(data: &[u8], max_bytes: usize) -> [u8] fails str {
+    return []
+}
+
+/// Compresses `data` into zlib format (RFC 1950, what HTTP calls `"deflate"`) at the default level (`DEFAULT_LEVEL`, 6).
+pub fn zlib(data: &[u8]) -> [u8] {
+    return []
+}
+
+/// Compresses `data` into zlib format (RFC 1950, what HTTP calls `"deflate"`) at `level` (from `1` fastest to `12` smallest).
+/// Fails if `level` is outside `1` to `12`.
+pub fn zlib_level(data: &[u8], level: int) -> [u8] fails str {
+    return []
+}
+
+/// Decompresses zlib data (RFC 1950, what HTTP calls `"deflate"`), returning at most `max_bytes` bytes.
+/// Rejects trailing bytes after the zlib stream.
+/// Fails if the input is damaged, truncated, has a bad checksum, or expands beyond `max_bytes`.
+pub fn unzlib(data: &[u8], max_bytes: usize) -> [u8] fails str {
+    return []
+}
+
+/// Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files)
+/// at the default level (`DEFAULT_LEVEL`, 6).
+pub fn deflate(data: &[u8]) -> [u8] {
+    return []
+}
+
+/// Compresses `data` into raw deflate format (RFC 1951, no header or checksum, as inside ZIP files)
+/// at `level` (from `1` fastest to `12` smallest).
+/// Fails if `level` is outside `1` to `12`.
+pub fn deflate_level(data: &[u8], level: int) -> [u8] fails str {
+    return []
+}
+
+/// Decompresses raw deflate data (RFC 1951, no header or checksum), returning at most `max_bytes` bytes.
+/// Rejects trailing bytes after the deflate stream.
+/// Fails if the input is damaged, truncated, or expands beyond `max_bytes`.
+pub fn inflate(data: &[u8], max_bytes: usize) -> [u8] fails str {
+    return []
+}
+"#;
+
 const RUNTIME_FILES: &[(&str, &str, &str)] = &[
     ("clock", "clock.kr", STD_CLOCK_KR),
+    ("compress", "compress.kr", STD_COMPRESS_KR),
     ("exec", "exec.kr", STD_EXEC_KR),
     ("fs", "fs.kr", STD_FS_KR),
     ("math", "math.kr", STD_MATH_KR),
@@ -1251,6 +1329,7 @@ mod tests {
         for expected in [
             "clock",
             "collections",
+            "compress",
             "crypto",
             "csv",
             "docs",
@@ -1269,6 +1348,7 @@ mod tests {
             "sqlite",
             "sync",
             "template",
+            "tls",
             "toml",
         ] {
             assert!(has_module(expected), "missing bundled module {expected}");

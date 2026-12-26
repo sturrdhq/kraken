@@ -84,7 +84,7 @@ kraken_test many_functions 0 "^500500" < <(awk 'BEGIN {
     print "    print(sum)\n}"
 }')
 
-# Both use a large library in C, which has to be finished already.
+# These use a library in C, which has to be finished already.
 kraken_test database 0 "^2 rows" <<'K'
 import { Db } from "std/sqlite"
 
@@ -95,6 +95,14 @@ fn work() -> int fails str {
 }
 
 fn main() { print(work() else -1, "rows") }
+K
+kraken_test packing 0 "^5 bytes" <<'K'
+import "std/compress"
+
+fn main() {
+    let plain = compress.gunzip(&compress.gzip("hello".bytes()), 100) else _ { return }
+    print(plain.len(), "bytes")
+}
 K
 # The program runs, but it cannot use the network.
 kraken_test encrypted_connection 0 "^refused: Operation not permitted" <<'K'
