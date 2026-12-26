@@ -124,11 +124,11 @@ fn again(
         let names = &moved.renamed;
         let mentions =
             |f: &Function| words(&project.files[f.file], f.body).any(|word| names.contains(word));
-        // The compiler calls these by itself. Another file can also have a generic function that uses
-        // one of the names, and the mistake would be here.
+        // The compiler calls these by itself. Another file can also have a function that uses one of the
+        // names, and the mistake would be here.
         let mut others = functions[own.len()..]
             .iter()
-            .filter(|f| project.files[f.file].module == 0);
+            .filter(|f| can_use_own(project, f));
         if HIDDEN.iter().any(|name| names.contains(*name)) || others.any(mentions) {
             return None;
         }
@@ -197,6 +197,12 @@ fn again(
     }
     in_order(&mut errors);
     Some(Found { errors, versions })
+}
+
+/// True if this function could call one of the opened file. Another module doesn't know their names, but
+/// a generic function there can call the methods of a type that it's given.
+fn can_use_own(project: &Project, function: &Function) -> bool {
+    project.files[function.file].module == 0 || function.is_generic
 }
 
 /// A loop, `==` and the end of a block call these by themselves.
@@ -511,10 +517,9 @@ impl<'a> Names<'a> {
         if used.is_empty() {
             return all;
         }
-        // Other modules can't use anything of this one.
-        let is_near = |i: &usize| self.project.files[self.functions[*i].file].module == 0;
-        let near = (0..self.functions.len()).filter(is_near);
-        let calls: Vec<(usize, Vec<usize>)> = near.map(|i| (i, self.called(i))).collect();
+        let others =
+            (0..self.functions.len()).filter(|&i| can_use_own(self.project, &self.functions[i]));
+        let calls: Vec<(usize, Vec<usize>)> = others.map(|i| (i, self.called(i))).collect();
         loop {
             let more = calls
                 .iter()
@@ -686,6 +691,67 @@ mod tests {
 
     type Files = Vec<(String, String)>;
 
+    /// Generic functions of another module that call the methods of a type that they are given.
+    const CALLS_BACK: &str = r#"
+=== methods_for_another_module
+--- main.kr
+import "lib"
+
+struct A {
+    n: int
+
+    pub fn go(&self) -> int { return self.n }
+
+    pub fn name(&self) -> &str { return "a" }
+}
+
+struct B[T] {
+    x: T
+
+    pub fn go(&self) -> int { return 1 }
+
+    pub fn name(&self) -> &str { return "b" }
+}
+
+fn main() {
+    print(lib.run(A(n: 1)), lib.twice(&A(n: 2)))
+    print(lib.run(B(x: 1)), lib.named(B(x: "a")))
+}
+--- lib.kr
+pub fn run[T](x: T) -> int { return x.go() }
+
+pub fn twice[T](x: &T) -> int { return x.go() + x.go() }
+
+pub fn named[T](x: T) -> int {
+    print(x.name())
+    return run(x)
+}
+
+=== two_files_and_another_module
+--- lib/a.kr
+pub struct A[T] {
+    x: T
+
+    pub fn go(&self) -> int { return 1 }
+
+    pub fn more(&self) -> int { return self.go() + 1 }
+}
+--- lib/b.kr
+import { run, again } from "other"
+
+pub fn first() -> int { return run(A(x: 1)) }
+
+pub fn second() -> int { return again(A(x: "a")) }
+--- main.kr
+import "lib"
+
+fn main() { print(lib.first(), lib.second()) }
+--- other.kr
+pub fn run[T](x: T) -> int { return x.go() }
+
+pub fn again[T](x: T) -> int { return x.more() }
+"#;
+
     /// Programs with and without mistakes, and with one file or more.
     fn programs() -> Vec<(String, Files)> {
         let one = [
@@ -700,6 +766,7 @@ mod tests {
             include_str!("../../tests/programs/modules_run.txt"),
             include_str!("../../tests/programs/modules_refused.txt"),
             include_str!("../../tests/programs/loops_modules_run.txt"),
+            CALLS_BACK,
         ];
         let one = one.into_iter().flat_map(crate::checker::tests::programs);
         let one = one.map(|(name, src, _)| (name.to_string(), vec![("main.kr".to_string(), src)]));
@@ -795,23 +862,30 @@ mod tests {
         found.len()
     }
 
-    /// Goes from one program to the next, with the number of errors that each one has.
+    /// Goes from one program to the next, with the number of errors that each one has. A program is one
+    /// file, or two files of the same module.
     #[track_caller]
     fn follow(name: &str, steps: &[(&[&str], usize)]) {
+        // Two files in a folder of a program are one module.
+        let paths = match steps[0].0.len() {
+            1 => &["main.kr"][..],
+            _ => &["lib/a.kr", "lib/b.kr", "main.kr"],
+        };
+        let steps = steps.iter().map(|(texts, wrong)| {
+            let mut texts = texts.to_vec();
+            texts.resize(paths.len(), "fn main() {}\n");
+            (texts, *wrong)
+        });
+        follow_files(name, paths, &steps.collect::<Vec<_>>());
+    }
+
+    #[track_caller]
+    fn follow_files(name: &str, paths: &[&str], steps: &[(Vec<&str>, usize)]) {
         let mut earlier = None;
         for (i, (texts, wrong)) in steps.iter().enumerate() {
-            let files = match texts {
-                [one] => vec![("main.kr", *one)],
-                // Two files in a folder of a program are one module.
-                _ => vec![
-                    ("lib/a.kr", texts[0]),
-                    ("lib/b.kr", texts[1]),
-                    ("main.kr", "fn main() {}\n"),
-                ],
-            };
+            let files = paths.iter().zip(texts);
             let files = files
-                .into_iter()
-                .map(|(name, text)| (name.to_string(), text.to_string()))
+                .map(|(path, text)| (path.to_string(), text.to_string()))
                 .collect();
             let project = load(&files);
             let found = errors(&project, earlier.as_ref());
@@ -985,6 +1059,51 @@ mod tests {
         follow(
             "a space after a word",
             &[(&[&field("")], 1), (&[&field("  ")], 1)],
+        );
+    }
+
+    /// A generic function of another module can call a method of a type that it's given.
+    #[test]
+    fn another_module_can_call_a_method() {
+        let lib = "pub fn run[T](x: T) -> int { return x.go() }\n";
+        let main = |go: &str| {
+            let of_a = format!("struct A {{\n    n: int\n{go}}}\n");
+            format!("import \"lib\"\n{of_a}fn main() {{ print(lib.run(A(n: 1))) }}\n")
+        };
+        let right = main("    pub fn go(&self) -> int { return self.n }\n");
+        for (name, go) in [
+            (
+                "another result",
+                "    pub fn go(&self) -> &str { return \"a\" }\n",
+            ),
+            ("no method", ""),
+            ("not `pub`", "    fn go(&self) -> int { return self.n }\n"),
+        ] {
+            let wrong = main(go);
+            let steps = [&right, &wrong, &right].map(|main| vec![&main[..], lib]);
+            let steps: Vec<_> = steps.into_iter().zip([0, 1, 0]).collect();
+            follow_files(name, &["main.kr", "lib.kr"], &steps);
+        }
+        let main = |body: &str| {
+            let of_a =
+                format!("struct A[T] {{\n    x: T\n    pub fn go(&self) -> int {{ {body} }}\n}}\n");
+            format!("import \"lib\"\n{of_a}fn main() {{ print(lib.run(A(x: 1))) }}\n")
+        };
+        let (right, wrong) = (main("return 1"), main("return self.x.len() as int"));
+        let steps = [&right, &wrong, &right].map(|main| vec![&main[..], lib]);
+        let steps: Vec<_> = steps.into_iter().zip([0, 1, 0]).collect();
+        follow_files("a generic method", &["main.kr", "lib.kr"], &steps);
+        // Only the other file of the module says which `A` it is.
+        let of_a = |body: &str| {
+            format!("pub struct A[T] {{\n    x: T\n    pub fn go(&self) -> int {{ {body} }}\n}}\n")
+        };
+        let other = "import \"other\"\nfn first() -> int { return other.run(A(x: 1)) }\n";
+        let (right, wrong) = (of_a("return 1"), of_a("return self.x.len() as int"));
+        let texts = |a| vec![a, other, "fn main() {}\n", lib];
+        follow_files(
+            "a call in another file",
+            &["lib/a.kr", "lib/b.kr", "main.kr", "other.kr"],
+            &[(texts(&wrong), 1), (texts(&right), 0), (texts(&wrong), 1)],
         );
     }
 
