@@ -997,6 +997,7 @@ fn tasks_locks_channels_and_shared_values_work() {
         "waits",
         "select",
         "storm",
+        "bursts",
     ];
     let sizes = &[&["-O1", "-DKR_CHECK_ALLOC_SIZE"], CLEANS_UP].concat();
     std::thread::scope(|s| {
