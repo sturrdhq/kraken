@@ -404,6 +404,19 @@ impl Expr {
         matches!(self.kind, ExprKind::Literal(Literal::Bool(true)))
     }
 
+    /// True for a part of a list or a text, like `xs[a..b]`.
+    pub fn is_part(&self) -> bool {
+        matches!(&self.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
+    }
+
+    /// The `x` of `&x`.
+    pub fn behind_ref(&self) -> Option<&Expr> {
+        match &self.kind {
+            ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(expr),
+            _ => None,
+        }
+    }
+
     /// How a short expression without calls is written, for a message that repeats it.
     pub fn short_text(&self) -> Option<String> {
         let is_plain = |text: &str| text.len() <= 40 && !text.contains(|c: char| c.is_control() || "\\\"{}`".contains(c));
@@ -443,9 +456,10 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    /// `a..b`. Only an index can leave out an end, as in `xs[1..]`.
     Range {
-        start: Box<Expr>,
-        end: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
     },
     Ternary {
         cond: Box<Expr>,
@@ -1057,9 +1071,10 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             fmt_expr(out, expr, indent + 1);
         }
         ExprKind::Range { start, end } => {
-            writeln!(out, "Range(..)").unwrap();
-            fmt_expr(out, start, indent + 1);
-            fmt_expr(out, end, indent + 1);
+            let (from, to) = (start.is_none(), end.is_none());
+            let open = ["", " to the end", " from the start", " of everything"][2 * from as usize + to as usize];
+            writeln!(out, "Range(..){open}").unwrap();
+            start.iter().chain(end).for_each(|e| fmt_expr(out, e, indent + 1));
         }
         ExprKind::Ternary {
             cond,

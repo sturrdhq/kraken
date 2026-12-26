@@ -137,6 +137,18 @@ struct Reader {
             {
                 1
             }
+        let part = self.items[size +
+            size +
+            1..]
+        print(
+            self.items[size +
+                1..size * 2 + 1].len(),
+            part,
+        )
+        for item in self.items[..size +
+            1] {
+            print(item)
+        }
         let mixed = size ||
             size &&
                 self.text

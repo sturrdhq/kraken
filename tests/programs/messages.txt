@@ -883,6 +883,100 @@ pub fn make() -> User { return User(name: 1) }
 //>   |                       ---- defined here
 //>   = help: did you mean `name`?
 
+=== a part with an extra ref
+fn sum(xs: &[int]) -> int { return xs[0] }
+fn main() {
+    let xs = [1, 2]
+    print(sum(&xs[1..]))
+}
+//> error: this part is already a `&[i64]`
+//>  --> main.kr:4:15
+//>   |
+//> 4 |     print(sum(&xs[1..]))
+//>   |               ^^^^^^^^
+//>   = help: leave out the `&`
+
+=== a part of a text with an extra ref
+fn show(t: &str) { print(t) }
+fn main() {
+    let s = "hello"
+    show(&s[1..])
+    let t = &s[..2]
+    show(&s)
+    let u = &mut s[1..]
+    print(&s[1..])
+}
+//> error: this part is already a `&str`
+//>  --> main.kr:4:10
+//>   |
+//> 4 |     show(&s[1..])
+//>   |          ^^^^^^^
+//>   = help: leave out the `&`
+//>
+//> error: this part is already a `&str`
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let t = &s[..2]
+//>   |             ^^^^^^^
+//>   = help: leave out the `&`
+//>
+//> error: type mismatch: expected `&str`, found `&&str`
+//>  --> main.kr:6:10
+//>   |
+//> 1 | fn show(t: &str) { print(t) }
+//>   |         ------- parameter takes `&str`
+//> ...
+//> 6 |     show(&s)
+//>   |          ^^ expected `&str`, found `&&str`
+//>   = help: leave out the `&`
+//>
+//> error: this part is a `&str`, so it can only be read
+//>  --> main.kr:7:13
+//>   |
+//> 7 |     let u = &mut s[1..]
+//>   |             ^^^^^^^^^^^
+//>   = help: leave out the `&mut`
+
+=== changing a part
+fn main() {
+    let mut xs = [1, 2]
+    let p = &mut xs[..1]
+}
+//> error: this part is a `&[i64]`, so it can only be read
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     let p = &mut xs[..1]
+//>   |             ^^^^^^^^^^^^
+//>   = help: change the items through the list itself
+
+=== a range by itself
+fn main() {
+    let r = 0..3
+}
+//> error: a range is not a value
+//>  --> main.kr:2:13
+//>   |
+//> 2 |     let r = 0..3
+//>   |             ^^^^
+//>   = help: use it in a `for` loop, or as an index like `xs[0..3]`
+
+=== a fixed array that has to grow
+fn grow(xs: &mut [int]) { xs.push(1) }
+fn main() {
+    let mut a: [int; 2] = [1, 2]
+    grow(&mut a)
+}
+//> error: type mismatch: expected `&mut [i64]`, found `&mut [i64; 2]`
+//>  --> main.kr:4:10
+//>   |
+//> 1 | fn grow(xs: &mut [int]) { xs.push(1) }
+//>   |         -------------- parameter takes `&mut [i64]`
+//> ...
+//> 4 |     grow(&mut a)
+//>   |          ^^^^^^ expected `&mut [i64]`, found `&mut [i64; 2]`
+//>   = note: `&mut [i64]` points to a dynamic list, not a fixed array
+//>   = help: use `&mut [i64; 2]` as the parameter type
+
 === none and else
 fn main() {
     let v = none else 3

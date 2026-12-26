@@ -1317,8 +1317,8 @@ fn use_in_expr(expr: &Expr, name: &str, skip: &[Span]) -> Option<Span> {
         | ExprKind::Field { object: expr, .. }
         | ExprKind::TypeArgs { object: expr, .. }
         | ExprKind::Try(expr) => read(expr),
+        ExprKind::Range { start, end } => start.iter().chain(end).find_map(|e| read(e)),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range { start: left, end: right }
         | ExprKind::Index { object: left, index: right }
         | ExprKind::ElseValue { expr: left, fallback: right } => read(left).or_else(|| read(right)),
         ExprKind::Ternary { cond, then_expr, else_expr } => {

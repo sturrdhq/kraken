@@ -1,0 +1,956 @@
+// Parts of lists, and what each program prints.
+
+=== a_fixed_array_as_a_slice
+const TABLE: [int; 3] = [4, 5, 6]
+
+fn sum(xs: &[int]) -> int {
+    let mut t = 0
+    for i in 0..xs.len() { t += xs[i] }
+    return t
+}
+
+fn first[T](xs: &[T]) -> &T { return &xs[0] }
+
+fn later(xs: &mut [int; 4]) -> int {
+    xs[0] = 1
+    return sum(xs[1..]) + sum(xs)
+}
+
+fn main() {
+    let mut fixed: [int; 4] = [10, 20, 30, 40]
+    print(sum(&fixed), sum(fixed[1..3]), fixed[2..], *first(&fixed), sum(&TABLE), TABLE[1..])
+    print(later(&mut fixed), fixed)
+    let all: &[int] = &fixed
+    let maybe: &[int]? = &fixed
+    print(all, all.len(), maybe)
+    let names: [str; 2] = [str("ab"), str("c")]
+    for name in names[..1] { print(name, name.len()) }
+}
+//> 100 50 [30, 40] 10 15 [5, 6]
+//> 181 [1, 20, 30, 40]
+//> [1, 20, 30, 40] 4 [1, 20, 30, 40]
+//> ab 2
+
+=== a_slice_in_every_place
+struct Row { cells: [int], name: str }
+
+struct Holder { view: &[int], other: &[str]? }
+
+enum Shape { Many(xs: [int]), None2 }
+
+fn sum(xs: &[int]) -> int {
+    let mut t = 0
+    for x in xs { t += x }
+    return t
+}
+
+fn at(xs: &[int], i: usize) -> int { return xs[i] }
+
+fn first(xs: &[int]) -> &int { return &xs[0] }
+
+fn same(xs: &[int]) -> &[int] { return xs }
+
+fn pick(rows: &[Row], i: usize) -> &[int] { return &rows[i].cells }
+
+fn maybe(xs: &[int]) -> &[int]? {
+    if xs.len() == 0 { return none }
+    return xs
+}
+
+fn may_fail(xs: &[int]) -> &[int] fails str {
+    if xs.len() == 0 { fail str("empty") }
+    return xs
+}
+
+fn change(xs: &mut [int]) -> int {
+    xs.push(1)
+    let t = sum(xs)
+    let v: &[int] = xs
+    return sum(v) + t
+}
+
+fn behind(p: & &[int]) -> int { return p.len() as int + (*p)[0] + p[1] }
+
+fn copy(xs: &[int]) -> [int] { return xs.copy() }
+
+fn names(xs: &[str]) -> str { return xs.join(",") }
+
+fn twice(f: fn(&[int]) -> int, xs: &[int]) -> int { return f(xs) + f(xs) }
+
+fn gen[T](xs: &[T]) -> usize { return xs.len() }
+
+fn best[T](xs: &[T]) -> &T { return &xs[xs.len() - 1] }
+
+fn shape(s: &Shape) -> int {
+    return when s {
+        Many(xs) { sum(xs) }
+        None2 { 0 }
+    }
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    print(sum(&xs), at(&xs, 1), *first(&xs), sum(same(&xs)))
+    let rows = [Row(cells: [4, 5], name: str("a")), Row(cells: [], name: str("b"))]
+    print(sum(pick(&rows, 0)), pick(&rows, 1).len())
+    let m = maybe(&xs) else { return }
+    print(m, maybe(pick(&rows, 1)) == none)
+    let e = may_fail(pick(&rows, 1)) else same(&xs)
+    print(e.len())
+    let mut ys = [5]
+    print(change(&mut ys), ys)
+    let v = &xs
+    print(behind(&v), copy(v), v.contains(2), v.get(1), v.get(9), v)
+    let h = Holder(view: &xs, other: none)
+    print(sum(h.view), h.view[2], h.other == none, h.view.len())
+    let views = [&xs, &ys, pick(&rows, 0)]
+    for w in views { print(sum(w)) }
+    for w in &views { print(w.len()) }
+    print(views[1][0], views.len(), views)
+    let ns = [str("x"), str("y")]
+    let h2 = Holder(view: v, other: &ns)
+    let o = h2.other else { return }
+    print(names(o), o[0], o.len())
+    print(twice(sum, &xs), gen(&ns), *best(&xs), best(&rows).name)
+    print(shape(&Shape.Many([7, 8])), shape(&Shape.None2))
+    let grid = [[1, 2], [3]]
+    for r in &grid { print(sum(r)) }
+    let g = grid.get(1) else { return }
+    print(g, grid.get(5) == none, sum(&grid[0]))
+    let mm = [str("k"): [1, 2, 3]]
+    for k, w in &mm { print(k, sum(w)) }
+    let mg = mm.get("k") else { return }
+    print(sum(mg), &xs == &xs, v == pick(&rows, 0))
+    let arr: [[int]; 2] = [[1], [2, 3]]
+    let ag = arr.get(1) else { return }
+    print(sum(ag))
+    let mut opt: [int]? = [1, 2]
+    let op = &opt else { return }
+    print(sum(op))
+}
+//> 6 2 1 6
+//> 9 0
+//> [1, 2, 3] true
+//> 3
+//> 12 [5, 1]
+//> 6 [1, 2, 3] true 2 none [1, 2, 3]
+//> 6 3 true 3
+//> 6
+//> 6
+//> 9
+//> 3
+//> 2
+//> 2
+//> 5 3 [[1, 2, 3], [5, 1], [4, 5]]
+//> x,y x 2
+//> 12 2 3 b
+//> 15 0
+//> 3
+//> 3
+//> [3] true 3
+//> k 6
+//> 6 true false
+//> 5
+//> 3
+
+=== equal_parts_have_equal_values
+struct P {
+    n: int
+    tag: str
+
+    fn equals(&self, o: &P) -> bool { return self.n == o.n }
+}
+
+struct Q { n: int, tag: str }
+
+struct V { v: &[int], n: int }
+
+enum E { Part(v: &[Q]), No }
+
+struct Node { n: int, kids: &[Node] }
+
+struct Tree { kids: [Tree], more: &[int] }
+
+fn same[T](a: &[T], b: &[T]) -> bool { return a == b }
+
+fn main() {
+    let a = [1, 2, 3, 1, 2]
+    let b = [1, 2]
+    print(
+        a[..2] == b[..],
+        a[3..] == a[..2],
+        a[..2] != b[..1],
+        a[..1] == a[1..2],
+        a[..0] == b[2..],
+        &a == &a,
+        &a == &b,
+    )
+    let fs = [0.0, 1.5, 0.0 / 0.0]
+    let gs = [-0.0, 1.5]
+    print(fs[..2] == gs[..], fs[..] == fs[..], fs[2..] == fs[2..])
+    let ws = [str("a"), str("b"), str("a")]
+    let vs = ["a", "b"]
+    print(ws[..1] == ws[2..], ws[..2] == ws[1..], vs[..] == ["a", "b"][..])
+    let ps = [P(n: 1, tag: str("x")), P(n: 1, tag: str("y"))]
+    let qs = [Q(n: 1, tag: str("x")), Q(n: 1, tag: str("y")), Q(n: 1, tag: str("x"))]
+    print(ps[..1] == ps[1..], qs[..1] == qs[1..2], qs[..1] == qs[2..])
+    print(V(v: a[..2], n: 1) == V(v: &b, n: 1), V(v: a[..2], n: 1) == V(v: a[1..3], n: 1))
+    print(
+        E.Part(qs[..1]) == E.Part(qs[2..]),
+        E.Part(qs[..1]) == E.Part(qs[1..2]),
+        E.No == E.Part(qs[..0]),
+    )
+    let nobody: [Node] = []
+    let leaf = [Node(n: 1, kids: &nobody), Node(n: 1, kids: &nobody)]
+    let up = [Node(n: 2, kids: leaf[..1]), Node(n: 2, kids: leaf[1..]), Node(n: 2, kids: &leaf)]
+    print(up[0] == up[1], up[1] == up[2])
+    let t = Tree(kids: [Tree(kids: [], more: a[..2])], more: a[..1])
+    let u = Tree(kids: [Tree(kids: [], more: &b)], more: b[..1])
+    let w = Tree(kids: [Tree(kids: [], more: &a)], more: b[..1])
+    print(t == u, t == w)
+    let o: &[int]? = a[..2]
+    let n: &[int]? = none
+    print(o == a.slice(3, 5), o == n, a.slice(0, 9) == n)
+    let parts = [a[..2], a[1..]]
+    print(parts.contains(b[..]), parts == [b[..], a[1..]], same(a[..2], &b), same(ws[..1], ws[2..]))
+    let bs = [true, false, true]
+    let cs = ['a', 'é', 'a']
+    print(bs[..1] == bs[2..], bs[..2] == bs[1..], cs[..1] == cs[2..], [a[..2]] == [b[..]])
+    let fixed: [int; 2] = [1, 2]
+    print(fixed[..] == a[..2], [1: a[..2]] == [1: b[..]])
+}
+//> true true true false true true false
+//> true false false
+//> true false true
+//> true false true
+//> true false
+//> true false false
+//> true false
+//> true false
+//> true false true
+//> true true true true
+//> true false true true
+//> true true
+
+=== get_and_empty_arrays_of_lists
+struct Z { v: [[str]; 0], w: [&[str]; 0], n: [str; 0], o: [[int; 2]; 0] }
+
+fn main() {
+    let z = Z(v: [], w: [], n: [], o: [])
+    print(z.v.get(0), z.w.get(0), z.n.get(0), z.o.get(0), z.v.get(0).is_none())
+    print(
+        z.v[..],
+        z.v.slice(0, 0),
+        z.v.slice(0, 1),
+        z.w[..].len(),
+        z.n[..] == z.n[..],
+        z.o[..].is_empty(),
+    )
+    for x in z.v[..] { print(x) }
+    let a: [[str]; 2] = [[str("a")], []]
+    let m = [1: [str("m")]]
+    let l = [[1], [2, 3]]
+    let k: [int: &[int]] = [1: l[1][..1]]
+    print(a.get(0), a.get(1), a.get(2), m.get(1), m.get(2), l.get(1), l.get(2), k.get(1), k.get(2))
+    let mut p = [l[0][..], l[1][1..]]
+    print(z.v[..].copy(), z.w[..].copy().len(), z.v == Z(v: [], w: [], n: [], o: []).v)
+    print(p.pop(), p.pop(), p.pop(), p.remove(0), p.get(0))
+}
+//> none none none none true
+//> [] [] none 0 true true
+//> ["a"] [] none ["m"] none [2, 3] none [2] none
+//> [] 0 true
+//> [3] [1] none none none
+
+=== items_close_once_when_a_part_is_used
+struct Door {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn doors(tag: &str) -> [Door] {
+    return [Door(name: f"{tag}1"), Door(name: f"{tag}2"), Door(name: f"{tag}3")]
+}
+
+fn trio() -> [Door; 2] { return [Door(name: str("t1")), Door(name: str("t2"))] }
+
+fn total(ds: &[Door]) -> usize {
+    let mut t = 0usize
+    for d in ds { t += d.name.len() }
+    return t
+}
+
+fn fails_on(ds: &[Door], n: usize) -> &Door fails str {
+    if n >= ds.len() { fail str("no door") }
+    return &ds[n]
+}
+
+fn main() {
+    print(total(doors("a")[1..]), "after a")
+    {
+        let ds = doors("b")
+        let p = ds[2..]
+        print(p[0].name, total(p))
+    }
+    for d in doors("c")[..2] { print("in", d.name) }
+    for d in trio()[1..] {
+        print("in", d.name)
+        break
+    }
+    let all = doors("e")
+    let one = fails_on(all[1..], 5) else fails_on(all[1..], 0) else { return }
+    print(one.name)
+    let none_there = doors("f").slice(2, 9).is_none()
+    print(none_there)
+    if doors("g")[1..].len() == 2 { print("two") }
+    let mut n = 0
+    while doors("h")[n..].len() > 2 { n += 1 }
+    print("end")
+}
+//> 4 after a
+//> close a1
+//> close a2
+//> close a3
+//> b3 2
+//> close b1
+//> close b2
+//> close b3
+//> in c1
+//> in c2
+//> close c1
+//> close c2
+//> close c3
+//> in t2
+//> close t1
+//> close t2
+//> e2
+//> close f1
+//> close f2
+//> close f3
+//> true
+//> close g1
+//> close g2
+//> close g3
+//> two
+//> close h1
+//> close h2
+//> close h3
+//> close h1
+//> close h2
+//> close h3
+//> end
+//> close e1
+//> close e2
+//> close e3
+
+=== loops_that_read_a_part_and_change_the_list
+// Loops that change a list and also read a part of a list: the compiler must not assume too much about them.
+fn shift(xs: &mut [int]) {
+    for i in 0..xs.len() - 1 {
+        let t = xs[i + 1..]
+        let v = t[0]
+        xs[i] = v * 2 + xs[i]
+    }
+}
+
+fn acc(xs: &mut [int]) {
+    for i in 1..xs.len() {
+        let before = xs[..i]
+        let mut t = 0
+        for x in before { t += x }
+        xs[i] = xs[i] + t
+    }
+}
+
+fn from_part(out: &mut [int], xs: &[int]) { for i in 0..xs.len() { out[i] += xs[i] } }
+
+fn both(xs: &mut [int]) -> int {
+    let mut t = 0
+    for i in 0..xs.len() {
+        xs[i] = i as int
+        t += xs[..][i]
+        t += xs[i..][0]
+    }
+    return t
+}
+
+fn count(xs: &mut [int]) -> int {
+    let mut t = 0
+    for i in 0..xs.len() {
+        xs[0] += 1
+        let p = xs[..1]
+        t += p[0]
+    }
+    return t
+}
+
+fn arr(xs: &mut [int; 8]) -> int {
+    let mut t = 0
+    for i in 0..8 {
+        xs[i] += 1
+        let p = xs[i..]
+        t += p[0]
+        xs[7] += 1
+        t += xs[..][7]
+    }
+    return t
+}
+
+struct S {
+    xs: [int]
+    n: int
+
+    fn step(&mut self) {
+        for i in 1..self.xs.len() {
+            let p = self.xs[i - 1..i]
+            let v = p[0]
+            self.xs[i] = self.xs[i] + v
+            self.n += v
+        }
+    }
+}
+
+fn grow(xs: &mut [int], n: int) {
+    for i in 0..n {
+        let last = xs[xs.len() - 1..][0]
+        xs.push(last + i)
+    }
+}
+
+fn nested(g: &mut [[int]]) {
+    for i in 1..g.len() {
+        for j in 0..g[i].len() {
+            let v = g[i - 1][j..][0]
+            g[i][j] = g[i][j] + v
+        }
+    }
+}
+
+fn sums(xs: &[float], ys: &[float]) -> float {
+    let mut t = 0.0
+    for i in 0..xs.len() { t += xs[i] * ys[i] }
+    return t
+}
+
+fn windows(xs: &[int]) -> int {
+    let mut best = 0
+    for i in 0..xs.len() - 2 {
+        let w = xs[i..i + 3]
+        let mut t = 0
+        for x in w { t += x }
+        if t > best { best = t }
+    }
+    return best
+}
+
+fn main() {
+    let mut a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    shift(&mut a)
+    print(a)
+    acc(&mut a)
+    print(a)
+    let b = a.copy()
+    from_part(&mut a, b[2..])
+    print(a)
+    print(both(&mut a))
+    print(count(&mut a))
+    print(a)
+    let mut c: [int; 8] = [0; 8]
+    print(arr(&mut c), c)
+    let mut s = S(xs: [1, 2, 3, 4, 5, 6, 7, 8, 9], n: 0)
+    s.step()
+    print(s)
+    let mut g = [1]
+    grow(&mut g, 20)
+    print(g)
+    let mut grid = [[1, 2, 3, 4], [1, 1, 1, 1], [2, 2, 2, 2]]
+    nested(&mut grid)
+    print(grid)
+    let mut fs: [float] = []
+    for i in 0..1000 { fs.push(i as float) }
+    print(sums(fs[..500], fs[500..]), windows(&a), windows(b[3..]))
+}
+//> [5, 8, 11, 14, 17, 20, 23, 26, 29, 10]
+//> [5, 13, 29, 61, 125, 253, 509, 1021, 2045, 4071]
+//> [34, 74, 154, 314, 634, 1274, 2554, 5092, 2045, 4071]
+//> 90
+//> 55
+//> [10, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+//> 52 [1, 1, 1, 1, 1, 1, 1, 9]
+//> S(xs: [1, 3, 6, 10, 15, 21, 28, 36, 45], n: 120)
+//> [1, 1, 2, 4, 7, 11, 16, 22, 29, 37, 46, 56, 67, 79, 92, 106, 121, 137, 154, 172, 191]
+//> [[1, 2, 3, 4], [2, 3, 4, 5], [4, 5, 6, 7]]
+//> 103916750 24 7137
+
+=== more_slices
+struct Tree { name: str, kids: [Tree], by: [str: [Tree]] }
+
+struct P {
+    n: int
+
+    fn equals(&self, o: &P) -> bool { return self.n == o.n }
+}
+
+enum Tok { Num(n: int), Group(items: [Tok]), Refs(r: [int]?) }
+
+fn depth(t: &Tree) -> int {
+    let mut d = 0
+    for k in &t.kids {
+        let c = depth(k)
+        if c > d { d = c }
+    }
+    return d + 1
+}
+
+fn total(ts: &[Tok]) -> int {
+    let mut s = 0
+    for t in ts {
+        s += when t {
+            Num(n) { n }
+            Group(items) { total(items) }
+            Refs(r) {
+                when r {
+                    none { 0 }
+                    _ { 5 }
+                }
+            }
+        }
+    }
+    return s
+}
+
+fn both(a: &[P], b: &[P]) -> bool { return *a == *b }
+
+fn rec(xs: &[int], i: usize) -> int {
+    if i >= xs.len() { return 0 }
+    return xs[i] + rec(xs, i + 1)
+}
+
+fn views(all: &[&[int]]) -> int {
+    let mut t = 0
+    for v in all { for x in v { t += x } }
+    return t
+}
+
+fn longest(all: &[&[int]]) -> &[int] {
+    let mut b = all[0]
+    for v in all { if v.len() > b.len() { b = v } }
+    return b
+}
+
+fn pair(a: &[int], b: &[int], first: bool) -> &[int] { return first ? a : b }
+
+fn maxi(xs: &[int]) -> int {
+    let mut m = xs[0]
+    for i in 1..xs.len() { if xs[i] > m { m = xs[i] } }
+    return m
+}
+
+fn dot(a: &[float], b: &[float]) -> float {
+    let mut t = 0.0
+    for i in 0..a.len() { t += a[i] * b[i] }
+    return t
+}
+
+fn add(out: &mut [int], xs: &[int]) { for i in 0..xs.len() { out[i] = out[i] + xs[i] } }
+
+fn grow(xs: &mut [int], ys: &[int]) { for y in ys { xs.push(y) } }
+
+fn deep(m: &[str: [int]]) -> int {
+    let xs = m.get("a") else { return 0 }
+    return maxi(xs)
+}
+
+fn frozen(xs: &mut [int]) -> &[int] {
+    xs.push(100)
+    return xs
+}
+
+fn refs(p: &mut [int], q: & &mut [int]) -> usize { return q.len() }
+
+struct W {
+    xs: &[int]
+    mut_xs: &mut [int]
+
+    fn sum(&self) -> int {
+        let mut t = 0
+        for x in self.xs { t += x }
+        for x in &*self.mut_xs { t += x }
+        return t
+    }
+
+    fn swap(&mut self from ys, ys: &[int]) -> int {
+        let old = replace(&mut self.xs, ys)
+        return old.len() as int
+    }
+}
+
+fn main() {
+    let t = Tree(
+        name: str("a"),
+        kids: [Tree(name: str("b"), kids: [], by: [:])],
+        by: [str("k"): [Tree(name: str("c"), kids: [], by: [:])]],
+    )
+    print(depth(&t), t == t.copy(), t.copy())
+    let mut t2 = t.copy()
+    t2.by[str("k")] = []
+    print(t == t2, t.kids == t2.kids)
+    print(total(&[Tok.Num(3), Tok.Group([Tok.Num(4), Tok.Refs([1]), Tok.Refs(none)])]))
+    print(both(&[P(n: 1)], &[P(n: 1)]), both(&[P(n: 1)], &[]))
+    let a = [3, 9, 2]
+    let b = [1]
+    print(rec(&a, 0), views(&[&a, &b]), longest(&[&b, &a]), pair(&a, &b, false), maxi(&a))
+    print(dot(&[1.0, 2.0], &[3.0, 4.0]))
+    let mut c = [1, 1, 1]
+    add(&mut c, &a)
+    grow(&mut c, &a)
+    print(c, deep(&[str("a"): [4, 6]]))
+    print(frozen(&mut c).len(), c.len())
+    let mut e = [5]
+    let mut w = W(xs: &a, mut_xs: &mut e)
+    print(w.sum(), w.swap(&b), w.sum(), w.xs[0], w.mut_xs[0])
+    let mut o: &[int]? = none
+    print(o == none)
+    o = &a
+    let z = o else { return }
+    print(z, o != none, o)
+    let mut m = [1: &a]
+    m[2] = &b
+    let g = m.get(2) else { return }
+    print(g.len(), m[1][1], m.contains(3))
+    let ff = [maxi, fn_len]
+    for f in ff { print(f(&a)) }
+    let s = &c
+    print(s[0], s.contains(3), s.copy().len(), f"{s[1]} {s.len()}")
+    let st = [str("p"), str("q")]
+    let sv = &st
+    print(sv[0], sv[1].len(), sv.join("-"), sv.contains("q"))
+    let mut last = &a
+    last = &b
+    print(last, last == &b)
+    let empty: [int] = []
+    let ev = &empty
+    let eo: &[int]? = ev
+    print(ev.len(), eo == none, ev.get(0) == none)
+}
+
+fn fn_len(xs: &[int]) -> int { return xs.len() as int }
+//> 2 true Tree(name: "a", kids: [Tree(name: "b", kids: [], by: {})], by: {"k": [Tree(name: "c", kids: [], by: {})]})
+//> false true
+//> 12
+//> true false
+//> 14 15 [3, 9, 2] [1] 9
+//> 11
+//> [4, 10, 3, 3, 9, 2] 6
+//> 7 7
+//> 19 3 6 1 5
+//> true
+//> [3, 9, 2] true [3, 9, 2]
+//> 1 9 false
+//> 9
+//> 3
+//> 4 true 7 10 7
+//> p 1 p-q true
+//> [1] true
+//> 0 false true
+
+=== parts_inside_other_values
+enum E { Part(v: &[int]), No }
+
+struct K { v: &[int], more: &[str]? }
+
+fn best(xs: &[int]) -> &[int] fails str {
+    if xs.len() < 2 { fail str("short") }
+    return xs[..2]
+}
+
+fn apply(f: fn(&[int]) -> int, xs: &[int]) -> int { return f(xs) }
+
+fn count(xs: &[int]) -> int { return xs.len() as int }
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5]
+    let e = E.Part(xs[3..])
+    when e {
+        Part(v) { print(v, v.len()) }
+        No {}
+    }
+    let mut k = K(v: xs[1..2], more: none)
+    print(k.v[0], k.v, k.more == none)
+    let ws = [str("a"), str("b")]
+    k.more = ws[1..]
+    print(k, best(&xs) else xs[..0], best(xs[4..]) else xs[..0], apply(count, xs[2..]))
+    let mut m = [1: xs[..1], 2: xs[1..]]
+    m[3] = &xs
+    print(m[2][1], m.contains(3), m.len())
+    let parts = [xs[..2], xs[2..], &xs]
+    for p in parts { print(count(p)) }
+    for p in &parts { print(p.len()) }
+}
+//> [4, 5] 2
+//> 2 [2] true
+//> K(v: [2], more: ["b"]) [1, 2] [] 3
+//> 3 true 3
+//> 2
+//> 3
+//> 5
+//> 2
+//> 3
+//> 5
+
+=== parts_of_a_list
+fn sum(xs: &[int]) -> int {
+    let mut t = 0
+    for x in xs { t += x }
+    return t
+}
+
+fn tail(xs: &[int]) -> &[int] { return xs[1..] }
+
+fn position(n: usize) -> usize {
+    print("position", n)
+    return n
+}
+
+fn made() -> [int] { return [5, 6, 7] }
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5]
+    print(xs[1..3], xs[1..], xs[..3], xs[..], xs[5..], xs[2..2])
+    print(sum(xs[1..4]), sum(tail(tail(&xs))), made()[1..], [1, 2, 3][1..])
+    let p = xs[1..4]
+    print(p.len(), p[0], p[1..][0], p.get(2), p.get(3), p.contains(4), p.contains(5), p.copy())
+    print(xs[position(1)..position(2)], xs[..position(3)], xs[position(4)..])
+    for x in xs[3..] { print(x) }
+    let i: i32 = 1
+    let b: u8 = 2
+    print(xs[i..], xs[..b], xs[(0..2)], xs[i..3])
+    let mut v = xs[..]
+    v = v[1..]
+    v = v[1..]
+    print(v)
+    let grid = [[1, 2], [3, 4], [5]]
+    for row in grid[1..] { print(row[1..], sum(row)) }
+    let words = ["x", "yy", "zzz"]
+    print(words[1..].join("+"), words[1..][0].len())
+}
+//> [2, 3] [2, 3, 4, 5] [1, 2, 3] [1, 2, 3, 4, 5] [] []
+//> 9 12 [6, 7] [2, 3]
+//> 3 2 3 4 none true false [2, 3, 4]
+//> position 1
+//> position 2
+//> position 3
+//> position 4
+//> [2] [1, 2, 3] [5]
+//> 4
+//> 5
+//> [2, 3, 4, 5] [1, 2] [1, 2] [2, 3]
+//> [3, 4, 5]
+//> [4] 7
+//> [] 5
+//> yy+zzz 2
+
+=== parts_of_lists_that_own_text
+struct Door {
+    name: str
+
+    fn close(&mut self) { print("close", self.name) }
+}
+
+struct Big { name: str, arr: [str; 3] }
+
+fn words() -> [str] {
+    return [
+        str("a word that is long enough"),
+        str("b word that is long enough"),
+        str("c word that is long enough"),
+    ]
+}
+
+fn trio() -> [str; 3] {
+    return [
+        str("x word that is long enough"),
+        str("y word that is long enough"),
+        str("z word that is long enough"),
+    ]
+}
+
+fn maybe(n: int) -> [str]? {
+    if n > 0 { return words() }
+    return none
+}
+
+fn try_it(n: int) -> [str] fails str {
+    if n > 0 { return words() }
+    fail str("nothing here to be found at all")
+}
+
+fn last(xs: &[str]) -> &str { return &xs[xs.len() - 1] }
+
+fn doors() -> [Door] {
+    return [Door(name: str("d1")), Door(name: str("d2")), Door(name: str("d3"))]
+}
+
+fn total(ds: &[Door]) -> usize {
+    let mut t = 0usize
+    for d in ds { t += d.name.len() }
+    return t
+}
+
+fn pick(a: &[str], b: &[str], first: bool) -> &[str] { return first ? a[1..] : b[..1] }
+
+fn joined(xs: &[str]) -> str {
+    let mut out = str("")
+    for x in xs {
+        out.push_str(x)
+        out.push('.')
+    }
+    return out
+}
+
+fn main() {
+    for w in words()[1..] { print(w) }
+    for w in trio()[..2] { print(w.len()) }
+    print(last(words()[..2]), last(trio()[1..]), words()[1..].join("+"))
+    let kept = words()[1..].copy()
+    print(kept)
+    print(total(doors()[1..]), "after")
+    {
+        let ds = doors()
+        let p = ds[2..]
+        print(p[0].name, total(p))
+    }
+    let w = words()
+    let t = trio()
+    for i in 0..2 {
+        let p = pick(&w, &t, i == 0)
+        print(p.len(), p[0])
+    }
+    let m = maybe(1) else { return }
+    print(m[1..][0])
+    let got = try_it(1) else words()
+    print(got[2..])
+    let b = Big(name: str("big"), arr: trio())
+    let view = b.arr[1..]
+    print(view, joined(view), view == b.arr[1..], view == trio()[1..])
+    let mut lists: [[str]] = []
+    for i in 0..3 { lists.push(w[i..].copy()) }
+    print(lists.len(), lists[2], lists[1][..1] == w[1..2])
+    let mut best = w[..0]
+    for i in 0..3 {
+        let p = w[i..]
+        if p.len() > best.len() { best = p }
+    }
+    print(best.len())
+    let mut own = w[..1].copy()
+    own.append(w[1..].copy())
+    print(own == w, own[..] == w[..])
+    let o: &[str]? = w.slice(1, 3)
+    let op = o else { return }
+    print(op)
+    print(joined(w.slice(0, 9) else w[2..]))
+    let f: fn(&[str]) -> &str = last
+    print(f(&t), f(w[..1]))
+}
+//> b word that is long enough
+//> c word that is long enough
+//> 26
+//> 26
+//> b word that is long enough z word that is long enough b word that is long enough+c word that is long enough
+//> ["b word that is long enough", "c word that is long enough"]
+//> 4 after
+//> d3 2
+//> 2 b word that is long enough
+//> 1 x word that is long enough
+//> b word that is long enough
+//> ["c word that is long enough"]
+//> ["y word that is long enough", "z word that is long enough"] y word that is long enough.z word that is long enough. true true
+//> 3 ["c word that is long enough"] true
+//> 3
+//> true true
+//> ["b word that is long enough", "c word that is long enough"]
+//> c word that is long enough.
+//> z word that is long enough a word that is long enough
+
+=== parts_of_text_with_open_ends
+fn main() {
+    let t = str("héllo")
+    print(t[1..], t[..1], t[..], "abc"[1..], t[..3][1..], t[3..5])
+}
+//> éllo h héllo bc é ll
+
+=== slice_gives_none_out_of_range
+struct H { xs: [int], v: [int; 3] }
+
+fn half[T](xs: &[T]) -> &[T] { return xs.slice(0, xs.len() / 2) else xs[..0] }
+
+fn main() {
+    let h = H(xs: [1, 2, 3, 4], v: [7, 8, 9])
+    print(h.xs.slice(1, 3), h.xs.slice(3, 1), h.xs.slice(0, 5), h.xs.slice(4, 4))
+    print(h.v.slice(1, 3), h.v.slice(1, 4), half(&h.xs), half(["a", "b"][..]))
+    let p = h.xs.slice(1, 3) else { return }
+    print(p, p.slice(1, 2), p.slice(0, 3))
+}
+//> [2, 3] none none []
+//> [8, 9] none [1, 2] ["a"]
+//> [2, 3] [3] none
+
+=== contains_among_lists_of_lists
+struct P { x: int, n: str }
+
+struct Q {
+    x: int
+
+    fn equals(&self, o: &Q) -> bool { return self.x % 10 == o.x % 10 }
+}
+
+fn has[T](xs: &[T], x: &T) -> bool { return xs.contains(x) }
+
+fn main() {
+    let mut rows = [[1, 2], [3]]
+    let mut row = [3]
+    print(rows.contains(&row), rows.contains(row[..]), rows.contains([3]), rows.contains([4]))
+    print(rows[1..].contains(&row), rows[..1].contains(row[..]), has(&rows, &row))
+
+    let m = &mut row
+    m.push(4)
+    print(rows.contains(m), rows.contains(&*m))
+    rows.push([3, 4])
+    print(rows.contains(m))
+
+    let fixed: [[int]; 2] = [[1, 2], []]
+    let small: [int; 2] = [1, 2]
+    let none_there: [[int]; 0] = []
+    print(
+        fixed.contains(small[..]),
+        fixed.contains(small[1..]),
+        fixed.contains(small[..0]),
+        none_there.contains(small[..]),
+    )
+
+    let parts = [small[..], small[1..]]
+    print(parts.contains(rows[0][..]), parts.contains(rows[1][..]))
+
+    let names = [[str("a"), str("b")], [str("c")]]
+    let name = [str("c")]
+    print(names.contains(&name), names[0].contains("b"))
+    let ps = [[P(x: 1, n: str("a"))]]
+    let p = [P(x: 1, n: str("a")), P(x: 2, n: str("b"))]
+    print(ps.contains(p[..1]), ps.contains(&p))
+    let qs = [[Q(x: 1)]]
+    let q = [Q(x: 11)]
+    print(qs.contains(&q))
+    let deep = [[[1], [2]], [[3]]]
+    print(deep.contains(deep[1][..]), deep[0].contains(deep[1][0][..]))
+}
+//> true true true false
+//> true false true
+//> false false
+//> true
+//> true false true false
+//> true false
+//> true true
+//> true false
+//> true
+//> true false

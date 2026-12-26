@@ -46,6 +46,7 @@ let ratio: f64 = 0.5
 | Boolean | `bool` (`true` or `false`) | `bool` |
 | Owned string | `str` (owns its UTF-8 bytes) | `{ uint8_t* ptr; size_t len; size_t cap; }` |
 | String view | `&str` (read-only zero-copy slice into existing UTF-8 bytes) | `{ const uint8_t* ptr; size_t len; }` |
+| List view | `&[T]` (read-only, all or a part of a list or fixed array) | `{ const T* data; size_t len; }` |
 | Unit | `void` (no value) | `void` |
 
 - **Literals**:
@@ -67,6 +68,7 @@ let ratio: f64 = 0.5
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
   - Value equality (`a == b`, `*pa == *pb`) compares contents. A type can say itself what counts as equal, with `equals` (Section 4).
   - Text compares by its content, and a `str` can be compared with a `&str`: `name == "Ada"`. The same goes for `<`, `<=`, `>` and `>=`.
+  - Two `&[T]` compare their items: `xs[..2] == ys[..2]`, and also `&xs == &ys`.
   - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
@@ -181,7 +183,23 @@ struct Tree {
   - `[val; N]` repeats a copyable value `N` times (evaluating `val` once). `[a, b, c]` creates `[T; N]` when the expected type is `[T; N]` and stays a dynamic list `[T]` otherwise.
   - Auto-copy when `T` is auto-copy (such as `[u8; 16]`), move-only when `T` owns dynamic memory (such as `[str; 2]`). Supports `a[i]`, `a[i] = v`, `.len()`, `.is_empty()`, `.get(i) -> &T?`, `.swap(i, j)`, `.copy()`, `for` loops, `==` / `!=`, and `print(a)`.
   - Because items live inline in the variable's stack slot (not a separate buffer), borrows like `&a[0]` and `a.get(i)` are always bounded by `a`'s own lexical scope. Constant out-of-bounds indices (`a[3]` on `[int; 3]`) and oversized stack arrays are rejected at compile time.
-  - `&[T]` points to a dynamic list `[T]`, not a fixed array; functions taking a fixed array specify its size (`&[T; N]`).
+  - A function that only reads takes a `&[T]`, and `&fixed` works for it too. `&mut [T]` always points to a dynamic list, because it can `push`. To change a fixed array, take a `&mut [T; N]`.
+- **Parts of lists**: `xs[a..b]` is a `&[T]` with the items from `a` up to `b`, without copying them. `xs[a..]`, `xs[..b]` and `xs[..]` leave out an end.
+  ```kraken
+  fn sum(xs: &[int]) -> int {
+      let mut total = 0
+      for x in xs { total += x }
+      return total
+  }
+
+  let all = [1, 2, 3, 4]
+  print(sum(&all), sum(all[1..3]), all[2..])  // 10 5 [3, 4]
+  ```
+  - It works for a `[T]`, a `[T; N]` and another `&[T]`. The ends can have any integer type. The result is already a pointer, so there is no `&` before it.
+  - A `&[T]` is a pointer to the first item and a length. Making one costs nothing, and a loop over it is as fast as over the list.
+  - The list stays borrowed for as long as the part is in use, so it can't grow or change in between.
+  - A part can only be read. There is no `&mut xs[a..b]` for now.
+  - A range outside the list stops the program: `kraken panic: list part out of bounds: 2..9, len 4`. `xs.slice(a, b) -> &[T]?` gives `none` instead.
 - **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t tombstones; }`).
   ```kraken
   let mut ages = ["alice": 30, "bob": 25]
@@ -196,11 +214,11 @@ struct Tree {
 - **Standard library structures** *(post-core stdlib)*: `Pool[T]`, `Graph[T]`, `Deque[T]`, and `Set[T]`, backed internally by compact index-based contiguous storage (safe, cache-friendly, ideal for cyclic graphs).
 - **Bounds checking**:
   - `list[i]`, `arr[i]`, and `s[a..b]` are bounds-checked at runtime and abort cleanly with index and length if out of range (and UTF-8 boundary checked for strings). The compiler eliminates redundant checks when loop bounds are provably safe (for example `for i in 0..list.len()`).
-  - Non-panicking checked access: `list.get(i) -> &T?`, `arr.get(i) -> &T?`, and `s.slice(a, b) -> &str?` return `none` when out of bounds.
+  - Non-panicking checked access: `list.get(i) -> &T?`, `arr.get(i) -> &T?`, `list.slice(a, b) -> &[T]?`, and `s.slice(a, b) -> &str?` return `none` when out of bounds.
 
 ### Owned `str` vs Zero-Copy `&str` View
 - **`str`**: Owns its UTF-8 bytes and frees them automatically when the owning variable's block ends. Borrows cleanly as `&str` via `&s`.
-- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, slices `s[0..5]`, or `&owned_str`).
+- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
 ### Text Over Several Lines (`"""`)

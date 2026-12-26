@@ -44,7 +44,7 @@ def Ty.item : Ty → Ty
 def Rhs.ty (Γ : List Ty) : Rhs → Ty
   | .int _ | .add _ _ | .len _ | .eq _ _ => .int
   | .new t => .own t
-  | .move y => tyAt Γ y
+  | .move y | .slice y _ _ => tyAt Γ y
   | .copy pl | .clone pl | .share pl | .take _ pl => pl.ty Γ
   | .borrow m t _ | .item m t _ _ => .ref m t
   | .all m t _ => .own (.ref m t)
