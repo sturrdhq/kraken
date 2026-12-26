@@ -13,6 +13,7 @@
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
  *   os_test more_files   exec and threads again, after raising the limit of open files
+ *   os_test starts       start programs in two ways at the same time
  *   os_test random       random bytes
  *   os_test closed       run a program while files 0, 1 and 2 are closed
  *   os_test interrupts   run fs and exec again while signals keep coming in
@@ -35,6 +36,7 @@ static int test_unlinkat(int in, const char* name, int flags);
 #include "os.h"
 #include "clock.h"
 #include "exec.h"
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #if defined(__linux__)
@@ -1215,6 +1217,75 @@ static void more_files(void) {
     CHECK(getrlimit(RLIMIT_NOFILE, &after) == 0 && after.rlim_cur == now.rlim_cur, "it did not change");
 }
 
+/* ---- starts ---- */
+
+#define STARTS 20 /* for each thread */
+#define STARTS_ALL (8 * STARTS)
+#define STARTS_WAIT_NS INT64_C(15000000000)
+
+static atomic_int* starts_done; /* two processes use it */
+
+static void* start_programs(void* arg) {
+    char* args[] = {(char*)(uintptr_t)self, "child", "exit", "7", NULL};
+    for (int i = 0; i < STARTS; i++) {
+        if ((uintptr_t)arg % 2u == 0) {
+            KrExecDone d = run("exit", "7", lit(""), EXEC_LIMIT_MS, 1000);
+            CHECK(ended_with(&d, 7, 0), "exit code");
+            kr_exec_done_drop(&d);
+        } else {
+            pid_t pid;
+            int status;
+            CHECK(posix_spawn(&pid, self, NULL, NULL, args, environ) == 0, "posix_spawn");
+            CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "waitpid");
+            CHECK(WEXITSTATUS(status) == 7, "exit code");
+        }
+        atomic_fetch_add(starts_done, 1);
+    }
+    /* Under Rosetta, a thread that ends while another one makes a process can stop them all, also
+     * without any code of ours. */
+    while (atomic_load(starts_done) < STARTS_ALL) kr_time_sleep_ms(20);
+    return NULL;
+}
+
+/* `posix_spawn` holds a lock of glibc for a moment. A process that `kr_exec` makes in this
+ * moment must not wait for it, because it could wait forever. Under an emulator all of this can
+ * take very long, so it only counts as stuck if no program has ended for a while. Another
+ * process watches that, because no thread here may be able to. */
+static void starts(void) {
+    if (FORK_CAN_HANG) return;
+    void* both = mmap(NULL, sizeof(*starts_done), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(both != MAP_FAILED, "mmap");
+    starts_done = (atomic_int*)both;
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        pthread_t t[8];
+        kr_sys_more_files(); /* now `kr_exec` does not use `posix_spawn` */
+        for (size_t i = 0; i < 8; i++) {
+            CHECK(pthread_create(&t[i], NULL, start_programs, (void*)(uintptr_t)i) == 0, "start");
+        }
+        for (size_t i = 0; i < 8; i++) pthread_join(t[i], NULL);
+        exit(0);
+    }
+    int64_t since = kr_time_timer_ns();
+    int before = 0;
+    int status;
+    while (waitpid(pid, &status, WNOHANG) == 0) {
+        int done = atomic_load(starts_done);
+        if (done != before) since = kr_time_timer_ns();
+        before = done;
+        if (kr_time_timer_ns() - since > STARTS_WAIT_NS) {
+            kill(pid, SIGKILL);
+            fprintf(stderr, "FAILED: stuck after %d of %d programs\n", done, STARTS_ALL);
+            exit(1);
+        }
+        kr_time_sleep_ms(20);
+    }
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "all threads");
+    CHECK(atomic_load(starts_done) == STARTS_ALL, "all programs");
+    munmap(both, sizeof(*starts_done));
+}
+
 /* ---- Random bytes ---- */
 
 #define IDS 4096
@@ -1472,6 +1543,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "clock") == 0) clocks();
     else if (strcmp(mode, "exec") == 0) exec_all();
     else if (strcmp(mode, "more_files") == 0) more_files();
+    else if (strcmp(mode, "starts") == 0) starts();
     else if (strcmp(mode, "random") == 0) random_all();
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
