@@ -329,6 +329,29 @@ fn main() {
         }
     }
     print(headers.list().len(), headers.get("set-cookie") else "none")
+    // Every letter, and the characters right before and after them.
+    try_header(&mut headers, "X-ABCDEFGHIJKLMNOPQRSTUVWXYZ", "all letters")
+    print(
+        headers.get("x-abcdefghijklmnopqrstuvwxyz") else "none",
+        headers.get("X-ABCDEFGHIJKLMNOPQRSTUVWXYZ") else "none",
+        headers.get("x-abcdefghijklmnopqrstuvwxy:") else "none",
+    )
+    try_header(&mut headers, "a^`z", "signs")
+    print(
+        headers.get("A^`Z") else "none",
+        headers.get("a~`z") else "none",
+        headers.get("a^@z") else "none",
+    )
+
+    print("- lengths")
+    let asked = a_request("GET / HTTP/1.1") else { return }
+    for size in [0, 1, 9, 10, 11, 99, 100, 109, 110, 999, 1000, 10000, 100000] {
+        let response = Response.text(Status.Ok, &repeated("x", size))
+        let sent = to_text(&response.to_bytes(&asked)) else str("")
+        for line in sent.lines() {
+            if line.starts_with("content-length") { print(size, line) }
+        }
+    }
 
     print("- the server writes these itself")
     let mut odd = Response.new(Status.NoContent)
@@ -595,6 +618,24 @@ fn main() {
 //> a=1 2 2
 //> the value of `Set-Cookie` has a line end or another control character in it
 //> 1 c=3
+//> added
+//> all letters all letters none
+//> added
+//> signs none none
+//> - lengths
+//> 0 content-length: 0
+//> 1 content-length: 1
+//> 9 content-length: 9
+//> 10 content-length: 10
+//> 11 content-length: 11
+//> 99 content-length: 99
+//> 100 content-length: 100
+//> 109 content-length: 109
+//> 110 content-length: 110
+//> 999 content-length: 999
+//> 1000 content-length: 1000
+//> 10000 content-length: 10000
+//> 100000 content-length: 100000
 //> - the server writes these itself
 //> added
 //> added
