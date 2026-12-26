@@ -1220,7 +1220,7 @@ fn defer_it(x: &[&str]) -> Defer {
 }
 
 fn main() {
-    let x = defer_it(&["Goodbye", "world!"])    //! E0716 cannot borrow a temporary value
+    let x = defer_it(&["Goodbye", "world!"])    //! E0716 this value is gone after this statement, but `x` still needs it
     let words = ["Goodbye", "world!"]           //+
     let x = defer_it(&words)                    //+
     print(x.x[0])

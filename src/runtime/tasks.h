@@ -266,11 +266,16 @@ typedef struct KrWorker {
  * Who waits for connections (see events.h)
  * - A worker without work first looks whether something has arrived. So while there is a
  *   lot to do, every worker gets its own tasks, and none has to sleep and wake up.
- * - One worker that has nothing else to do, the poller. If something arrives, it runs
- *   that task itself, so no other thread has to wake up.
+ * - A worker that has nothing else to do, the poller. If something arrives, it runs that task
+ *   itself, so no other thread has to wake up.
  * - A worker that has run many tasks in a row also looks, if nobody has for a while.
- * - If nobody has looked for 1 ms, the watcher wakes up a worker to become it. If
- *   all are busy, it looks at the connections itself, at least every 10 ms. */
+ * - If nobody has looked for 1 ms, the watcher wakes up a worker to become the poller. If all are
+ *   busy, it looks at the connections itself, at least every 10 ms. It does that until there is a
+ *   poller and nothing has arrived for 1 ms.
+ * - With few visitors, the watcher would have to wake up twice for each request, only to find that
+ *   there is a poller again. So while little arrives, there are two pollers. When one of them runs a
+ *   task, the other one is there for whatever comes next. While a lot arrives, the watcher is awake
+ *   anyway, and a second poller would only take work away from the first. */
 
 /* How many tasks can live at once, unless the program says something else. On Linux each
  * one needs two areas of memory, and many systems allow a program 65,530. So this uses at
@@ -279,6 +284,17 @@ typedef struct KrWorker {
 #define KR_TASKS_MOST_SAFE ((size_t)16384)
 #define KR_TASKS_IDLE_MS 10000
 #define KR_TASKS_LOOK_MS 10
+/* A lot arrives if so many pollers in a row stop so soon after the one before. And little arrives
+ * after so many longer pauses without that, in which nearly no worker has looked. On macOS, the system
+ * wakes up both pollers each time, so there two of them are only worth it with really few visitors. */
+#define KR_TASKS_RUSH 16u
+#if defined(KR_TASKS_RUSH_NS) /* the tests choose it */
+#elif defined(__APPLE__)
+#define KR_TASKS_RUSH_NS 1000000
+#else
+#define KR_TASKS_RUSH_NS 25000
+#endif
+#define KR_TASKS_PAUSES 3u
 #define KR_TASKS_POLL_NS 200000 /* after this long, a busy worker looks at the connections */
 #define KR_STACKS_KEPT ((size_t)256)
 
@@ -315,12 +331,17 @@ typedef struct KrTasks {
 
     atomic_bool watched; /* the watcher exists. Only changes with the lock. */
 
-    KrWorker* poller; /* sleeps until something arrives on a connection. Not in `idle`.
-                       * It stays here until it has really stopped, also after it was woken
-                       * up. Otherwise the next one could take the signal to stop. */
-    atomic_size_t polls; /* how often a worker has looked at the connections */
-    atomic_llong polled; /* when somebody last did, or KR_TIME_NEVER while the poller waits */
-    bool poll_watched; /* the watcher looks whether there is a poller */
+    size_t pollers;       /* they sleep until something arrives on a connection. Not in `idle` */
+    atomic_bool poll_calm; /* little arrives, so there are two of them. Only changes with the lock. */
+    size_t poll_calls;    /* how many of them have been called for something else, and have not heard
+                           * it yet. Any of them can come. Whoever calls counts it as awake. */
+    unsigned rush;        /* how many pollers in a row have stopped soon after the one before */
+    int64_t poll_stopped; /* when the last one did because something had arrived */
+    unsigned poll_pauses; /* how many longer pauses there were since a lot has arrived */
+    size_t polls_then;    /* what `polls` was then */
+    atomic_size_t polls;  /* how often a worker has looked at the connections */
+    atomic_llong polled;  /* when somebody last did, or KR_TIME_NEVER while a poller waits */
+    bool poll_watched;    /* the watcher looks whether there is a poller again */
     atomic_llong watcher_until; /* when it wakes up by itself, or 0 while it is awake */
 
     pthread_mutex_t stacks_lock;
@@ -515,6 +536,23 @@ KR_UNUSED static uint8_t* kr_stack_spare(KrWorker* w) {
     w->spare = NULL;
     kr_order_give(&w->spare);
     return low;
+}
+
+/* After so long without anything to do, a worker gives back what the last task has used, because that
+ * can be a lot. Doing this each time that it sleeps would cost a server with few visitors two calls of
+ * the system and some new pages for each request. */
+#define KR_STACK_SPARE_MS 1000
+
+KR_UNUSED static bool kr_stack_has_spare(KrWorker* w) {
+    kr_order_take(&w->spare);
+    bool has = w->spare != NULL;
+    kr_order_give(&w->spare);
+    return has;
+}
+
+KR_UNUSED static void kr_stack_rest(KrWorker* w) {
+    uint8_t* spare = kr_stack_spare(w);
+    if (spare != NULL) kr_stack_drop(spare);
 }
 
 KR_UNUSED static uint8_t* kr_stack_get(void) {
@@ -766,15 +804,23 @@ KR_UNUSED static void kr_watcher_ask(void) {
     kr_watcher_wake();
 }
 
-/* Wakes up a worker, or starts one. The caller holds the lock. */
-KR_UNUSED static bool kr_tasks_add_worker(void) {
+/* Lets a poller do something else. There has to be one that nobody has called yet. The caller holds the
+ * lock. */
+KR_UNUSED static void kr_tasks_call_poller(void) {
+    atomic_fetch_add(&kr_tasks.searching, 1u);
+    atomic_fetch_add(&kr_tasks.awake, 1u);
+    kr_tasks.poll_calls++;
+    kr_poll_stop_waiting();
+}
+
+/* Wakes up a worker that is no poller, or starts one. The caller holds the lock. */
+KR_UNUSED static bool kr_tasks_wake_worker(void) {
     if (!atomic_load(&kr_tasks.watched)) {
         /* Without the watcher, some waits would never end. */
         if (kr_thread_start(kr_watcher_run, NULL) != 0) kr_fatal("could not start a thread");
         atomic_store(&kr_tasks.watched, true);
     }
     KrWorker* w = kr_tasks.idle;
-    if (w == NULL && kr_tasks.poller != NULL && !kr_tasks.poller->woken) w = kr_tasks.poller;
     if (w == NULL) {
         size_t i = 0;
         while (i < KR_THREADS_MOST && kr_workers[i].used) i++;
@@ -789,9 +835,6 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         kr_tasks.idle = w->next_idle;
         w->woken = true;
         pthread_cond_signal(&w->wake);
-    } else if (w == kr_tasks.poller) {
-        w->woken = true;
-        kr_poll_stop_waiting();
     } else if (kr_thread_start(kr_worker_run, w) == 0) {
         w->used = true;
         kr_tasks.threads++;
@@ -804,6 +847,14 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         if (kr_tasks.threads == 0) kr_fatal("could not start a thread");
         return false;
     }
+    if (kr_watcher_has_to_look()) kr_watcher_ask();
+    return true;
+}
+
+/* Wakes up any worker, or starts one. The caller holds the lock. */
+KR_UNUSED static bool kr_tasks_add_worker(void) {
+    if (kr_tasks.idle != NULL || kr_tasks.pollers == kr_tasks.poll_calls) return kr_tasks_wake_worker();
+    kr_tasks_call_poller();
     if (kr_watcher_has_to_look()) kr_watcher_ask();
     return true;
 }
@@ -1201,7 +1252,7 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
         return true;
     }
     if (kr_watcher_has_to_look()) kr_watcher_ask();
-    if (stay && kr_poll_is_open() && p->poller == NULL) {
+    if (stay && kr_poll_is_open() && p->pollers < (atomic_load(&p->poll_calm) ? 2u : 1u)) {
         kr_worker_poll(w);
         return true;
     }
@@ -1210,7 +1261,14 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
         w->next_idle = p->idle;
         p->idle = w;
         int64_t limit = kr_time_limit(p->idle_ms);
-        while (!w->woken && p->threads <= p->most_threads && kr_cond_wait(&w->wake, &p->lock, limit)) {}
+        int64_t first = kr_time_limit(p->idle_ms < KR_STACK_SPARE_MS ? p->idle_ms : KR_STACK_SPARE_MS);
+        while (!w->woken && p->threads <= p->most_threads) {
+            if (kr_cond_wait(&w->wake, &p->lock, kr_stack_has_spare(w) ? first : limit)) continue;
+            if (!kr_stack_has_spare(w)) break;
+            kr_sys_unlock(&p->lock);
+            kr_stack_rest(w);
+            kr_sys_lock(&p->lock);
+        }
         stay = w->woken;
         if (!stay) {
             KrWorker** at = &p->idle;
@@ -1218,13 +1276,16 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
             *at = w->next_idle;
         }
     }
+    uint8_t* spare = NULL;
     if (!stay) {
         p->threads--;
+        spare = kr_stack_spare(w); /* a new worker can have this place as soon as the lock is free */
         w->used = false;
         /* With fewer threads there may be room to wake up another one. */
         if (kr_tasks_need_worker() && kr_tasks_ready() > 0) kr_tasks_add_worker();
     }
     kr_sys_unlock(&p->lock);
+    if (spare != NULL) kr_stack_drop(spare);
     return stay;
 }
 
@@ -1252,7 +1313,8 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
             if (t == NULL) {
                 if (!w->searching) atomic_fetch_add(&kr_tasks.searching, 1u);
                 w->searching = true;
-                if (kr_poll_is_open()) {
+                /* While little arrives, there is nearly never something. Then a poller hears it. */
+                if (kr_poll_is_open() && !atomic_load(&kr_tasks.poll_calm)) {
                     atomic_fetch_add(&kr_tasks.polls, 1u);
                     if (kr_poll_look() > 0) t = kr_queue_pop(w);
                 }
@@ -1268,9 +1330,6 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
                 return t;
             }
         }
-        /* While it waits, it may not keep what the last task has used. That can be a lot. */
-        uint8_t* spare = kr_stack_spare(w);
-        if (spare != NULL) kr_stack_drop(spare);
         if (!kr_worker_sleep(w)) return NULL;
     }
 }
@@ -1563,15 +1622,15 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
             continue;
         }
         size_t now = atomic_load(&p->polls);
-        if (!kr_poll_is_open() || (p->poller != NULL && now == polls)) {
-            p->poll_watched = false; /* the next time it stops, the poller says so */
+        if (!kr_poll_is_open() || (p->pollers > 0 && now == polls)) {
+            p->poll_watched = false; /* the next time that none is left, the last one says so */
             next_poll = 0;
         } else {
             p->poll_watched = true;
             if (now != polls) next_poll = 0;
             if (next_poll == 0) poll_ms = 1;
             polls = now;
-            if (next_poll != 0 && kr_time_left(next_poll) == 0 && p->poller == NULL) {
+            if (next_poll != 0 && kr_time_left(next_poll) == 0 && p->pollers == 0) {
                 if (p->idle == NULL || !kr_tasks_need_worker() || !kr_tasks_add_worker()) {
                     kr_sys_unlock(&p->lock);
                     poll_ms = kr_poll_look() > 0 ? 1 : poll_ms * 2;
