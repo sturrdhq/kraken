@@ -1,7 +1,8 @@
 //! Self-contained C11 runtime header (`kraken_rt.h`) embedded into generated C files.
 //! Zero external dependencies beyond standard C11 libc + `<math.h>`.
 
-pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+pub const KRAKEN_RUNTIME_H: &str = concat!(
+    r#"#define _POSIX_C_SOURCE 200809L
 /* The signal handler below needs more than POSIX has. */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
@@ -1640,81 +1641,9 @@ KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
     return kr_utf8_encode(cp, out);
 }
 
-KR_UNUSED static void kr_strip_trailing_zeros(char* buf) {
-    char* dot = strchr(buf, '.');
-    if (!dot) return;
-    char* end = buf + strlen(buf);
-    while (end > dot + 1 && end[-1] == '0') end--;
-    if (end > dot && end[-1] == '.') end--;
-    *end = '\0';
-}
-
-KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
-    if (isnan(v)) return kr_fmt_text("nan", out);
-    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
-    /* The fewest digits that read back as the same number. */
-    char buf[KR_FMT_MOST];
-    int best_p = 9;
-    for (int p = 1; p <= 9; p++) {
-        snprintf(buf, sizeof(buf), "%.*g", p, (double)v);
-        if (strtof(buf, NULL) == v) {
-            best_p = p;
-            break;
-        }
-    }
-    /* Numbers of a normal size are written without an `e`. */
-    float av = fabsf(v);
-    if (av >= 1e-5f && av < 1e8f && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
-        char cand[KR_FMT_MOST];
-        if (av >= 1.0f) {
-            for (int p = best_p + 1; p <= 9; p++) {
-                snprintf(cand, sizeof(cand), "%.*g", p, (double)v);
-                if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtof(cand, NULL) == v) {
-                    return kr_fmt_text(cand, out);
-                }
-            }
-        } else {
-            snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, (double)v);
-            kr_strip_trailing_zeros(cand);
-            if (strtof(cand, NULL) == v) return kr_fmt_text(cand, out);
-        }
-    }
-    return kr_fmt_text(buf, out);
-}
-
-KR_UNUSED static size_t kr_fmt_f64(double v, uint8_t* out) {
-    if (isnan(v)) return kr_fmt_text("nan", out);
-    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
-    /* The fewest digits that read back as the same number. */
-    char buf[KR_FMT_MOST];
-    int best_p = 17;
-    for (int p = 1; p <= 17; p++) {
-        snprintf(buf, sizeof(buf), "%.*g", p, v);
-        if (strtod(buf, NULL) == v) {
-            best_p = p;
-            break;
-        }
-    }
-    /* Numbers of a normal size are written without an `e`. */
-    double av = fabs(v);
-    if (av >= 1e-5 && av < 1e16 && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
-        char cand[KR_FMT_MOST];
-        if (av >= 1.0) {
-            for (int p = best_p + 1; p <= 16; p++) {
-                snprintf(cand, sizeof(cand), "%.*g", p, v);
-                if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtod(cand, NULL) == v) {
-                    return kr_fmt_text(cand, out);
-                }
-            }
-        } else {
-            snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, v);
-            kr_strip_trailing_zeros(cand);
-            if (strtod(cand, NULL) == v) return kr_fmt_text(cand, out);
-        }
-    }
-    return kr_fmt_text(buf, out);
-}
-
+"#,
+    include_str!("runtime/floats.h"),
+    r#"
 /* ---- Printing ---- */
 
 KR_UNUSED static void kr_print_u64(uint64_t v) {
@@ -1764,7 +1693,8 @@ KR_UNUSED static inline void kr_print_strview(KrStrView v) {
 KR_UNUSED static inline void kr_print_str(KrStr s) {
     if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
 }
-"#;
+"#
+);
 
 // The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
 // and only into programs that use the module, so other programs stay small. Some
