@@ -2210,6 +2210,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2415,6 +2416,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -2621,6 +2623,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);

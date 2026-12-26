@@ -1,0 +1,498 @@
+// Programs with limits such as `[T: Shape]` that must be refused, each with its errors after `//>`. Nobody calls most
+// of the functions, because the limits alone say that they are wrong.
+
+=== mistakes_in_the_body
+--- main.kr
+trait Named {
+    fn name(&self) -> str
+
+    fn done(self) -> int
+
+    fn grow(&mut self, by: int)
+
+    fn find(&self) -> int?
+
+    fn part(&self) -> &str
+}
+
+fn type_name_with_self[T: Named](x: &T) -> str { return T.name(x) }
+
+fn self_by_value[T: Named](x: &T) -> int { return x.done() }
+
+fn self_by_value_in_a_loop[T: Named](all: [T]) -> int {
+    let mut n = 0
+    for x in &all { n += x.done() }
+    return n
+}
+
+fn no_result[T: Named](x: &mut T) -> int {
+    let n = x.grow(1)
+    return n
+}
+
+fn optional_as_value[T: Named](x: &T) -> int { return x.find() + 1 }
+
+fn optional_result[T: Named](x: &T) -> int { return x.find() }
+
+fn try_without_error[T: Named](x: &T) -> int fails str { return try x.done2() }
+
+struct MovedOutOfField[T: Named] { v: T }
+
+fn moved_out_of_field[T: Named](b: &MovedOutOfField[T]) -> int {
+    let v = b.v
+    return v.done()
+}
+
+fn not_mutable[T: Named](x: T) { x.grow(1) }
+
+fn grow_an_item[T: Named](all: &[T]) { all[0].grow(1) }
+
+fn too_many_arguments[T: Named](x: &T) -> str { return x.name(1) }
+
+fn other_type[T: Named, U: Named](x: T) -> U { return x }
+
+fn other_type_in_a_list[T: Named, U: Named](x: T, all: &mut [U] from x) { all.push(x) }
+
+fn int_as_t[T: Named]() -> T { return 1 }
+
+fn t_as_int[T: Named](x: T) -> int { return x }
+
+fn t_as_condition[T: Named](x: &T) -> int {
+    if x { return 1 }
+    return 2
+}
+
+fn index_a_t[T: Named](x: &T) -> int { return x[0] }
+
+fn loop_over_t[T: Named](x: &T) {
+    for y in x { print(1) }
+}
+
+fn call_a_t[T: Named](x: &T) -> int { return x(1) }
+
+fn cast_a_t[T: Named](x: T) -> int { return x as int }
+
+fn constant_of_t[T: Named](x: &T) -> int { return T.max }
+
+fn negative_t[T: Named](x: T) -> T { return -x }
+
+fn when_on_t[T: Named](x: T) -> int {
+    when x {
+        1 { return 1 }
+        _ { return 2 }
+    }
+}
+
+fn set_a_field[T: Named](x: &mut T) { x.n = 1 }
+
+fn unknown_function_of_t[T: Named](x: &T) -> int { return T.make(x) }
+
+fn built_in_method[T: Named](x: &T) -> usize { return x.len() }
+
+struct InAMethod[T: Named] {
+    v: T
+
+    fn f(&self) -> int { return self.v.done() }
+}
+
+struct InAnImpl[T] { v: T }
+
+trait DoInAnImpl {
+    fn go(&self) -> int
+}
+
+impl DoInAnImpl for InAnImpl[T: Named] {
+    fn go(&self) -> int { return self.v.done() }
+}
+
+fn one_with_and_one_without[T: Named, U](x: &T, y: U) -> int { return x.volume() }
+
+fn main() {}
+//> main.kr:28:55 cannot apply `+` to `i64?` and `i64`
+//> main.kr:30:53 type mismatch: expected `i64`, found `i64?`
+//> main.kr:37:13 cannot move `T` through a pointer
+//> main.kr:43:40 cannot call `.grow()` through a read-only `&` borrow
+//> main.kr:45:56 `T.name` takes 0 arguments, found 1
+//> main.kr:90:33 cannot move `T` through a pointer
+//> main.kr:100:34 cannot move `T` through a pointer
+//> main.kr:13:59 `name` takes `self`
+//> main.kr:15:51 `.done()` takes `self` by value, not a borrow
+//> main.kr:19:26 `.done()` takes `self` by value, not a borrow
+//> main.kr:24:13 `grow` does not return a value
+//> main.kr:32:71 `&T` has no method `done2`
+//> main.kr:41:34 cannot call `.grow()` on `x` because it is not mutable
+//> main.kr:47:55 type mismatch: expected `U`, found `T`
+//> main.kr:49:84 type mismatch: expected `U`, found `T`
+//> main.kr:51:39 type mismatch: expected `T`, found `i64`
+//> main.kr:53:45 type mismatch: expected `i64`, found `T`
+//> main.kr:56:8 `if` condition must be `bool`, found `&T`
+//> main.kr:60:47 cannot index value of type `T`
+//> main.kr:63:14 cannot iterate over `&T`
+//> main.kr:66:46 `x` has type `&T` and cannot be called
+//> main.kr:68:45 cannot cast `T` to `i64`
+//> main.kr:70:53 `T` has no method `max`
+//> main.kr:72:45 cannot apply unary `-` to `T`
+//> main.kr:76:9 pattern type `i64` does not match `when` scrutinee `T`
+//> main.kr:81:41 `T` has no field `n`
+//> main.kr:83:61 `T` has no method `make`
+//> main.kr:85:57 `&T` has no method `len`
+//> main.kr:103:73 `&T` has no method `volume`
+
+=== a_type_without_the_trait
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Square { n: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.n }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+impl Named for Pair[T: Named] {
+    fn name(&self) -> str { return self.a.name() }
+}
+
+struct Sorted[T: Shape] { items: [T] }
+
+fn total[T: Shape](all: &[T]) -> int { return all.len() as int }
+
+fn name_of[T: Named](x: &T) -> str { return x.name() }
+
+fn main() {
+    print(total(&["a"]))
+    print(total[str](&[]))
+    print(total(&[&Square(n: 1)]))
+}
+//> main.kr:35:11 `&str` doesn't have the trait `Shape`
+//> main.kr:36:11 `str` doesn't have the trait `Shape`
+//> main.kr:37:11 `&Square` doesn't have the trait `Shape`
+
+=== a_pair_of_types_without_the_trait
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Square { n: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.n }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+impl Named for Pair[T: Named] {
+    fn name(&self) -> str { return self.a.name() }
+}
+
+struct Sorted[T: Shape] { items: [T] }
+
+fn total[T: Shape](all: &[T]) -> int { return all.len() as int }
+
+fn name_of[T: Named](x: &T) -> str { return x.name() }
+
+fn main() {
+    print(name_of(&Pair(a: 1, b: 2)))
+    print(Pair(a: 1, b: 2).name())
+    print(Named.name(&Pair(a: 1, b: 2)))
+}
+//> main.kr:35:11 `Pair[i64]` doesn't have the trait `Named`
+//> main.kr:36:28 `Pair[i64]` doesn't have the trait `Named`
+//> main.kr:37:22 `Pair[i64]` doesn't have the trait `Named`
+
+=== types_that_need_a_trait
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Square { n: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.n }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+impl Named for Pair[T: Named] {
+    fn name(&self) -> str { return self.a.name() }
+}
+
+struct Sorted[T: Shape] { items: [T] }
+
+fn total[T: Shape](all: &[T]) -> int { return all.len() as int }
+
+fn name_of[T: Named](x: &T) -> str { return x.name() }
+
+struct Field { all: Sorted[str] }
+
+fn take(_x: &Sorted[bool]) {}
+
+fn main() {
+    let s: Sorted[char] = Sorted(items: [])
+    print(s.items.len(), Sorted(items: ["a"]).items.len())
+    let f: fn(&[str]) -> int = total
+    print(f(&[]))
+}
+//> main.kr:34:21 `str` doesn't have the trait `Shape`
+//> main.kr:36:14 `bool` doesn't have the trait `Shape`
+//> main.kr:39:12 `char` doesn't have the trait `Shape`
+//> main.kr:40:26 `&str` doesn't have the trait `Shape`
+//> main.kr:41:32 `str` doesn't have the trait `Shape`
+
+=== passes_on_too_little
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Square { n: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.n }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+impl Named for Pair[T: Named] {
+    fn name(&self) -> str { return self.a.name() }
+}
+
+struct Sorted[T: Shape] { items: [T] }
+
+fn total[T: Shape](all: &[T]) -> int { return all.len() as int }
+
+fn name_of[T: Named](x: &T) -> str { return x.name() }
+
+fn twice[T: Shape](x: &T) -> str { return name_of(x) }
+
+fn wrapped[T: Shape](x: T, y: T) -> str { return name_of(&Pair(a: x, b: y)) }
+
+fn open[T](x: &T) -> str { return name_of(x) }
+
+fn main() { print(open(&1)) }
+//> main.kr:34:43 `T` doesn't have the trait `Named`
+//> main.kr:36:50 `Pair[T]` doesn't have the trait `Named`
+//> main.kr:38:35 `i64` doesn't have the trait `Named`
+
+=== two_traits_with_one_function
+--- main.kr
+trait A {
+    fn go(&self) -> int
+}
+
+trait B {
+    fn go(&self) -> int
+}
+
+fn f[T: A + B](x: &T) -> int { return x.go() + A.go(x) }
+
+fn main() {}
+//> main.kr:9:41 two traits give `T` a function `go`
+
+=== not_a_trait
+--- main.kr
+struct Square { n: int }
+
+fn a[T: Square](_x: T) {}
+
+fn b[T: Shap](_x: T) {}
+
+fn c[T: int](_x: T) {}
+
+fn d[T: [int]](_x: T) {}
+
+struct E[T: Square] { x: T }
+
+fn main() {}
+//> main.kr:3:9 `Square` is a type, not a trait
+//> main.kr:5:9 cannot find trait `Shap`
+//> main.kr:7:9 `int` is a type, not a trait
+//> main.kr:9:9 expected the name of a trait after `:`
+//> main.kr:11:13 `Square` is a type, not a trait
+
+=== makes_a_value_of_the_type
+--- main.kr
+trait A {
+    fn go(&self) -> int
+}
+
+fn f[T: A]() -> T { return T(n: 1) }
+
+fn main() {}
+//> main.kr:5:28 a `T` can't be made here
+
+=== moved_twice
+--- main.kr
+trait A {
+    fn go(self) -> int
+}
+
+fn f[T: A](x: T) -> int { return x.go() + x.go() }
+
+fn g[T: A](all: &[T]) -> T { return all[0] }
+
+fn h[T: A](x: T) -> int {
+    let mut n = 0
+    for _ in 0..3 { n += x.go() }
+    return n
+}
+
+fn main() {}
+//> main.kr:5:43 `x` was already moved
+//> main.kr:7:37 cannot move `T` out of a container
+//> main.kr:11:26 `x` may have already been moved
+
+=== compares_and_adds
+--- main.kr
+trait A {
+    fn go(&self) -> int
+}
+
+fn f[T: A](x: &T, y: &T) -> bool { return x < y }
+
+fn g[T: A](x: T, y: T) -> T { return x + y }
+
+fn main() {}
+//> main.kr:5:43 cannot compare `&T` and `&T` with `<`
+//> main.kr:7:38 cannot apply `+` to `T` and `T`
+
+=== borrows
+--- main.kr
+trait Text {
+    fn text(&self) -> &str
+
+    fn put(&mut self, t: &str)
+
+    fn keep(&mut self from t, t: &str)
+}
+
+fn get[T: Text](x: &T) -> &str { return x.text() }
+
+fn changed[T: Text](x: &mut T) {
+    let t = x.text()
+    x.put("a")
+    print(t)
+}
+
+fn through_a_function[T: Text](x: &mut T) {
+    let t = get(x)
+    x.put("a")
+    print(t)
+}
+
+fn moved[T: Text](x: T) {
+    let t = x.text()
+    let y = x
+    print(t, y.text())
+}
+
+fn main() {}
+//> main.kr:13:5 cannot mutably borrow `x` while it is borrowed
+//> main.kr:19:5 cannot mutably borrow `x` while it is borrowed
+//> main.kr:25:13 cannot move `x` while it is borrowed
+
+=== stores
+--- main.kr
+trait Text {
+    fn text(&self) -> &str
+
+    fn put(&mut self, t: &str)
+
+    fn keep(&mut self from t, t: &str)
+}
+
+fn short_lived[T: Text](x: &mut T) {
+    let s = str("a")
+    x.keep(&s)
+}
+
+fn not_said[T: Text](x: &mut T, t: &str) { x.keep(t) }
+
+fn of_itself[T: Text](x: &mut T) { x.put(x.text()) }
+
+fn gone[T: Text](x: T) -> &str { return x.text() }
+
+fn from_the_other[T: Text](x: &T, y: &T) -> &str from y { return x.text() }
+
+fn main() {}
+//> main.kr:14:51 `not_said` stores a borrow from `t` in `x`
+//> main.kr:20:66 `from_the_other` can return a borrow from `x`
+//> main.kr:11:12 `T.keep` may store a shorter-lived borrow into `x`
+//> main.kr:16:42 cannot borrow `x` while `.put()` mutably borrows it
+//> main.kr:18:41 cannot return a borrow of local variable `x`
+
+=== functions_as_values
+--- main.kr
+trait Abs {
+    fn abs(&self) -> int
+
+    fn make(n: int) -> int
+}
+
+impl Abs for int {
+    fn abs(&self) -> int { return *self < 0 ? -*self : *self }
+
+    fn make(n: int) -> int { return n }
+}
+
+fn main() {
+    let a = Abs.abs
+    let b: fn(&str) -> int = Abs.abs
+    let c: fn(&int) -> int = Abs.nothing
+    let d: fn(int) -> int = Abs.make
+    let e: fn(&int) -> str = Abs.abs
+}
+//> main.kr:14:17 cannot tell which `abs` this is, because each type with the trait has its own
+//> main.kr:15:34 `str` doesn't have the trait `Abs`
+//> main.kr:16:34 the trait `Abs` has no function `nothing`
+//> main.kr:17:33 `make` does not take `self`
+//> main.kr:18:30 type mismatch: expected `fn(&i64) -> str`, found `fn(&i64) -> i64`

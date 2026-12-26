@@ -1335,6 +1335,7 @@ mod tests {
         all.extend(programs(include_str!("../tests/programs/lengths_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/constants_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/traits_refused.txt")));
+        all.extend(programs(include_str!("../tests/programs/limits_refused.txt")));
         assert!(all.len() > 120);
         for (name, src, want) in all {
             let project = project_in(&src);

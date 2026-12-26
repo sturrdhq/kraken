@@ -5,8 +5,8 @@
 //! borrowing, closing and the later stages treat it like any other method, and the call costs nothing more.
 
 use super::decls::resolve_type_with_registry;
-use super::limits::{has_mistake, lacks_trait};
 use super::generics::{Template, type_params_of, type_to_expr, wrong_count};
+use super::limits::{has_mistake, lacks_trait};
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, without_impls};

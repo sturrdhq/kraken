@@ -61,7 +61,12 @@ impl<'p> ProgramChecker<'p> {
         let one = |(param, written): &'p (usize, TypeExpr)| {
             let of_trait = self.trait_named(written, "after `:`", LIMIT_HELP);
             let name = params.get(*param)?.name.clone();
-            Some(Limit { param: before + param, name, of_trait: of_trait.map(|t| t.name.name.clone()), at: written.span })
+            Some(Limit {
+                param: before + param,
+                name,
+                of_trait: of_trait.map(|t| t.name.name.clone()),
+                at: written.span,
+            })
         };
         limits.iter().filter_map(one).collect()
     }
@@ -242,7 +247,8 @@ pub(super) fn lacks_trait(
     let name = short(&needs);
     let help = match &inner {
         Type::Struct(param) if registry.stand_ins.contains(param) => {
-            let known: Vec<&str> = here.iter().filter(|l| l.name == *param).filter_map(|l| l.of_trait.as_deref()).collect();
+            let known: Vec<&str> =
+                here.iter().filter(|l| l.name == *param).filter_map(|l| l.of_trait.as_deref()).collect();
             let all: Vec<&str> = known.iter().map(|name| short(name)).chain([name]).collect();
             format!("add it to the limits: `{}: {}`", short(param), all.join(" + "))
         }

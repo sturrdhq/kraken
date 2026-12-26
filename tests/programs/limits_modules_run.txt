@@ -1,0 +1,187 @@
+// Programs with limits and several files that must run, each with its output after `//>`. The first file is run.
+
+=== traits_of_other_modules
+--- main.kr
+import Shape from "shapes"
+import "names"
+import { Bag, total } from "tools"
+
+struct Square { side: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.side * self.side }
+}
+
+impl names.Named for Square {
+    fn name(&self) -> str { return f"square {self.side}" }
+}
+
+fn both[T: Shape + names.Named](x: &T) -> str {
+    return f"{x.name()} {x.area()} {names.Named.name(x)}"
+}
+
+fn main() {
+    let s = Square(side: 3)
+    print(both(&s), total(&[1, 2]))
+    let mut bag: Bag[Square] = Bag.new()
+    bag.add(s)
+    bag.add(Square(side: 1))
+    print(bag.area(), bag.names())
+}
+
+--- shapes.kr
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+--- names.kr
+pub trait Named {
+    fn name(&self) -> str
+}
+
+--- tools.kr
+import Shape from "shapes"
+import Named from "names"
+
+pub struct Bag[T: Shape] {
+    all: [T]
+
+    pub fn new() -> Bag[T] { return Bag(all: []) }
+
+    pub fn add(&mut self from x, x: T) { self.all.push(x) }
+
+    pub fn area(&self) -> int { return total(&self.all) }
+
+    pub fn names(&self) -> usize { return self.all.len() }
+}
+
+pub fn total[T: Shape](all: &[T]) -> int {
+    let mut sum = 0
+    for x in all { sum += x.area() }
+    return sum
+}
+
+pub fn show[T: Named](x: &T) -> str { return x.name() }
+//> square 3 9 square 3 3
+//> 10 2
+
+=== the_caller_does_not_need_the_trait
+--- main.kr
+import { Dot, dot, show } from "dots"
+
+struct Own {
+    n: int
+
+    fn text(&self) -> str { return str("own") }
+}
+
+fn main() {
+    print(show(&dot(4)), show(&5))
+    let d: Dot = dot(1)
+    print(d.n, Own(n: 1).text())
+}
+
+--- dots.kr
+trait Text {
+    fn text(&self) -> str
+}
+
+pub struct Dot { pub n: int }
+
+impl Text for Dot {
+    fn text(&self) -> str { return f"dot {self.n}" }
+}
+
+impl Text for int {
+    fn text(&self) -> str { return f"number {*self}" }
+}
+
+pub fn dot(n: int) -> Dot { return Dot(n: n) }
+
+pub fn show[T: Text](x: &T) -> str { return x.text() }
+//> dot 4 number 5
+//> 1 own
+
+=== traits_with_the_same_name
+--- main.kr
+import "a"
+import "b"
+
+struct Both { n: int }
+
+impl a.Go for Both {
+    fn go(&self) -> int { return self.n }
+}
+
+impl b.Go for Both {
+    fn go(&self) -> int { return self.n * 10 }
+}
+
+fn one[T: a.Go](x: &T) -> int { return x.go() }
+
+fn two[T: b.Go](x: &T) -> int { return x.go() }
+
+fn main() {
+    let x = Both(n: 2)
+    print(one(&x), two(&x), a.run(&x), b.run(&x))
+}
+
+--- a.kr
+pub trait Go {
+    fn go(&self) -> int
+}
+
+pub fn run[T: Go](x: &T) -> int { return x.go() + 1 }
+
+--- b.kr
+pub trait Go {
+    fn go(&self) -> int
+}
+
+pub fn run[T: Go](x: &T) -> int { return x.go() + 1 }
+//> 2 20 3 21
+
+=== in_tasks_and_locks
+--- main.kr
+import "std/sync"
+
+trait Work {
+    fn work(&mut self) -> int
+
+    fn done(self) -> int
+}
+
+struct Job {
+    text: str
+
+    auto fn close(self) { print("closed", self.text) }
+}
+
+impl Work for Job {
+    fn work(&mut self) -> int {
+        self.text.push('!')
+        return self.text.len() as int
+    }
+
+    fn done(self) -> int { return self.text.len() as int }
+}
+
+fn run[T: Work](given: T, to: sync.Sender[int]) {
+    let mut job = given
+    let n = job.work()
+    let _ = to.send(n + job.done())
+}
+
+fn start[T: Work](job: T) -> int {
+    let c = sync.channel[int](1)
+    sync.spawn2(run[T], job, c.sender)
+    return c.receiver.recv() else -1
+}
+
+fn main() { print(start(Job(text: str("a text on the heap")))) }
+//> closed a text on the heap!
+//> 38

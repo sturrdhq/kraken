@@ -6323,6 +6323,87 @@ fn main() {
         );
     }
 
+    /// A generic function, a type and an `impl` with limits. `LIMITED` has no mistake in it.
+    const LIMITED: &str = "\
+trait Shape {
+    fn area(&self) -> int
+    fn grow(&mut self)
+}
+trait Named { fn name(&self) -> str }
+trait Other { fn other(&self) -> int }
+struct Circle {
+    r: int
+    fn round(&self) -> int { return self.r }
+}
+impl Shape for Circle {
+    fn area(&self) -> int { return self.r }
+    fn grow(&mut self) { self.r += 1 }
+}
+struct Box1[T: Shape] {
+    v: T
+    fn inner(&self) -> int { return self.v.area() }
+}
+impl Shape for Box1[X: Shape] {
+    fn area(&self) -> int { return self.v.area() }
+    fn grow(&mut self) { self.v.grow() }
+}
+fn total[T: Shape + Named, U](x: &T, y: &U, all: &mut [T]) -> int {
+    let n = x.area()
+    for one in &mut *all { one.grow() }
+    return n + Shape.area(x)
+}
+";
+
+    #[test]
+    fn the_editor_knows_what_a_limited_type_can_do() {
+        let shown = |line: &str| {
+            labels(&LIMITED.replace("    let n = x", &format!("    {line}\n    let n = x")))
+        };
+        let found = shown("x.|");
+        for name in ["area", "name"] {
+            let count = found.iter().filter(|label| *label == name).count();
+            assert_eq!(count, 1, "{name}: {found:?}");
+        }
+        for name in ["round", "r", "other", "grow"] {
+            assert!(!found.contains(&name.to_string()), "{name}: {found:?}");
+        }
+        assert!(shown("all[0].|").contains(&"grow".to_string()));
+        assert!(!shown("y.|").contains(&"area".to_string()));
+        let found = labels(&LIMITED.replace("self.v.area()", "self.v.|"));
+        assert!(found.contains(&"area".to_string()), "{found:?}");
+        assert!(!found.contains(&"name".to_string()), "{found:?}");
+
+        for line in ["[T: |Shape + Named, U]", "[T: Shape + |Named, U]"] {
+            let found = labels(&LIMITED.replace("[T: Shape + Named, U]", line));
+            for name in ["Shape", "Named", "Other"] {
+                assert!(found.contains(&name.to_string()), "{line}: {found:?}");
+            }
+            for name in ["Circle", "int", "total"] {
+                assert!(!found.contains(&name.to_string()), "{line}: {found:?}");
+            }
+        }
+
+        let text = hover(&LIMITED.replace("fn total", "fn to|tal"));
+        assert!(text.contains("fn total[T: Shape + Named, U]("), "{text}");
+        let text = hover(&LIMITED.replace("[T: Shape + Named", "[T: Sh|ape + Named"));
+        assert!(text.contains("trait Shape"), "{text}");
+        let text = hover(&LIMITED.replace("n = x.area", "n = x.ar|ea"));
+        assert!(text.contains("area(&self) -> int"), "{text}");
+    }
+
+    #[test]
+    fn a_trait_and_its_limits_have_one_name() {
+        for (name, new) in [("Shape", "Figure"), ("area", "size"), ("Named", "Titled")] {
+            let want = LIMITED.replace(name, new);
+            for (at, _) in LIMITED.match_indices(name) {
+                let marked = format!("{}|{}", &LIMITED[..at], &LIMITED[at..]);
+                let reply = ask(&marked, "rename", vec![("newName", new.into())]);
+                let changes = reply.get("result").get("changes").get(URI).clone();
+                assert_eq!(edited(&marked, &changes), want, "{marked}");
+            }
+        }
+    }
+
     #[test]
     fn traits_in_the_outline() {
         let doc = read(SHAPES.to_string());

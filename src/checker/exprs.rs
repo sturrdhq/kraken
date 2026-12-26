@@ -1360,24 +1360,18 @@ impl<'a> FnChecker<'a> {
                         literals.entry(value).or_insert(*pspan);
                         if matches!(lit, Literal::None) {
                             if !matches!(scr_info.ty, Type::Optional(_)) {
-                                self.error(
-                                    format!(
-                                        "`none` pattern cannot match non-optional type `{}`",
-                                        scr_info.ty
-                                    ),
-                                    *pspan,
-                                );
+                                let message =
+                                    format!("`none` pattern cannot match non-optional type `{}`", scr_info.ty);
+                                self.report(Diagnostic::error(message, *pspan).with_code("pattern-type"));
                             }
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
                             if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
-                                self.error(
-                                    format!(
-                                        "pattern type `{}` does not match `when` scrutinee `{}`",
-                                        lit_info.ty, scr_info.ty
-                                    ),
-                                    *pspan,
+                                let message = format!(
+                                    "pattern type `{}` does not match `when` scrutinee `{}`",
+                                    lit_info.ty, scr_info.ty
                                 );
+                                self.report(Diagnostic::error(message, *pspan).with_code("pattern-type"));
                             }
                             if let Literal::Bool(b) = lit {
                                 if *b {
