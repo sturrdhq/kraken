@@ -11,7 +11,7 @@ use std::{fs, io};
 use crate::ast::{Ident, Import, Item, Program};
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
-use crate::{checker, lexer, names, parser, stdlib};
+use crate::{checker, lexer, manifest, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
 use crate::types::TypeRegistry;
@@ -90,6 +90,28 @@ impl Project {
     pub fn render_with(&self, diagnostic: &Diagnostic, style: &Style) -> String {
         let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
         diagnostics::render(diagnostic, &files, style)
+    }
+
+    /// The files with the names that a running program shows, each with the position of its first byte.
+    ///
+    /// The program can run on another computer. So in a project, a name starts from the folder of the project, and
+    /// it is never the full path.
+    pub fn shown_sources(&self) -> Vec<(SourceFile, usize)> {
+        let in_project = self.top.ancestors().find(|folder| folder.join(manifest::FILE).is_file());
+        let shown = |file: &LoadedFile| {
+            let path = file.path.as_path();
+            if let Ok(bundled) = path.strip_prefix("<std>") {
+                return Path::new("std").join(bundled);
+            }
+            let folder = in_project.or(path.is_absolute().then_some(&self.top));
+            folder.and_then(|folder| path.strip_prefix(folder).ok()).unwrap_or(path).to_path_buf()
+        };
+        let named = |file: &LoadedFile| {
+            let mut source = file.source.clone();
+            source.name = shown(file).to_string_lossy().into_owned();
+            (source, file.start)
+        };
+        self.files.iter().map(named).collect()
     }
 
     /// `src/main.kr:3:5`.
@@ -1363,6 +1385,17 @@ pub(crate) mod tests {
             with("\"std/http/mime.kr\""),
             "module path cannot end with `.kr` | `std/http/mime.kr` is part of module \"std/http\", not a separate module | help: write `\"std/http\"`"
         );
+    }
+
+    /// A running program never shows the full path of the computer that it was built on.
+    #[test]
+    fn a_running_program_shows_short_names_of_files() {
+        let project = project(&[("main.kr", "import \"std/json\"\nimport \"shop\"\n"), ("shop/cart.kr", "")]);
+        let shown = project.shown_sources();
+        let names: Vec<&str> = shown.iter().map(|(file, _)| file.name.as_str()).collect();
+        assert!(names.contains(&"main.kr") && names.contains(&"shop/cart.kr"), "{names:?}");
+        assert!(names.contains(&"std/json/parse.kr"), "{names:?}");
+        assert!(names.iter().all(|name| !name.contains("no-such-folder") && !name.contains('<')), "{names:?}");
     }
 
     #[test]
