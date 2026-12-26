@@ -475,6 +475,7 @@ typedef struct Taker {
     size_t step;   /* how much it reads before each pause */
     int pause_ms;  /* 0 is no pause */
     int room;      /* of the one who writes, or 0 */
+    int64_t took_ms; /* how long the write took */
     KrStr got;
     atomic_size_t all; /* `got.len`, for others */
 } Taker;
@@ -578,7 +579,9 @@ static int write_to(Taker* t, KrStrView first, KrStrView rest, size_t part, int6
     if (t->room > 0) small_pair(&a, &t->fd, t->room);
     else pair(&a, &t->fd);
     CHECK(pthread_create(&thread, NULL, takes, t) == 0, "thread");
+    int64_t start = kr_time_timer_ns();
     int err = kr_net_write_parts(a, first, rest, part, timeout_ms);
+    t->took_ms = ms_since(start);
     kr_sys_close(&a);
     pthread_join(thread, NULL);
     kr_sys_close(&t->fd);
@@ -593,10 +596,9 @@ static void slowly(KrStrView first, KrStrView rest, Taker how, size_t part, int6
         Taker t = how;
         t.pause_ms *= times;
         int64_t timeout_ms = limit_ms * times;
-        int64_t start = kr_time_timer_ns();
         err = write_to(&t, first, rest, part, timeout_ms);
         CHECK(err == 0 || err == ETIMEDOUT, "write");
-        CHECK(ms_since(start) > timeout_ms, "longer than the limit");
+        CHECK(t.took_ms >= timeout_ms, "longer than the limit");
         CHECK(err != 0 || t.got.len == first.len + rest.len, "everything has arrived");
         kr_str_drop(&t.got);
     }
@@ -636,9 +638,8 @@ static void parts_large(void) {
     /* Now it takes less than a part within the limit, but it never stops. */
     fill(&rest, 30000000, 100);
     Taker t = {.step = 1000, .pause_ms = 1, .room = 32768};
-    int64_t start = kr_time_timer_ns();
     CHECK(write_to(&t, view(&first), view(&rest), 1000000, 200) == ETIMEDOUT, "too slow");
-    CHECK(ms_since(start) >= 200 && t.got.len > 0 && t.got.len < 5000000, "after the limit");
+    CHECK(t.took_ms >= 200 && t.got.len > 0 && t.got.len < 5000000, "after the limit");
     kr_str_drop(&t.got);
 
     /* The reader leaves in the middle. */
