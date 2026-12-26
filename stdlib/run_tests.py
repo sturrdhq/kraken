@@ -89,7 +89,8 @@ import make_unicode
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAC = sys.platform == "darwin"
-BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
+# `kraken build` uses `-fexceptions` too. Without it, nothing is given back after `sync.catch_panic` has caught a panic.
+BASE = ["clang", "-std=c11", "-fwrapv", "-fexceptions", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
@@ -4862,6 +4863,9 @@ def crashing_pages(program):
     _, err = server.process.communicate(timeout=310)
     if server.process.returncode != 1:
         bad.append(f"the exit code is {server.process.returncode} after a crash")
+    # The memory checkers also end the program with 1.
+    if "Sanitizer" in err or "runtime error" in err:
+        bad.append(f"a memory checker found something: {err[-2500:]}")
     # 15 visitors for each way, and the one that was caught.
     if (count := len(re.findall(r"^ +--> .*fuzz_server\.kr:\d+:\d+$", err, re.M))) != 15 * len(ways) + 1:
         bad.append(f"{count} messages say where it was: {err[-1500:]}")
