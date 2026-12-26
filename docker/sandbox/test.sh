@@ -106,6 +106,31 @@ kraken_test many_functions 0 "^500500" < <(awk 'BEGIN {
     print "    print(sum)\n}"
 }')
 
+# Both use a large library in C, which has to be finished already.
+kraken_test database 0 "^2 rows" <<'K'
+import { Db } from "std/sqlite"
+
+fn work() -> int fails str {
+    let db = try Db.open(":memory:")
+    try db.exec("CREATE TABLE words (word TEXT); INSERT INTO words VALUES ('a'), ('b');")
+    return db.changes()
+}
+
+fn main() { print(work() else -1, "rows") }
+K
+# The program runs, but it cannot use the network.
+kraken_test encrypted_connection 0 "^refused: Operation not permitted" <<'K'
+import { TlsStream } from "std/tls"
+
+fn main() {
+    let tls = TlsStream.connect("127.0.0.1", 443, 1000) else err {
+        print("refused:", err)
+        return
+    }
+    print("connected to", tls.peer_ip)
+}
+K
+
 # ---- programs that use too much ----
 # On a busy machine, a loop reaches the time limit before the CPU limit.
 kraken_test endless_loop "137|124" "CPU or memory limit|after 5 seconds" <<'K'
