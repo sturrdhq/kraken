@@ -4,7 +4,7 @@
  * Needs KRAKEN_RUNTIME_H before it. Only programs with a map get it. The functions
  * that know the types of a key and a value are in codegen_c.rs.
  *
- * The table of a map has `cap` slots: 0, or a power of two from 8 on. The entries
+ * The table of a map has `cap` slots: 0, or a power of two from 4 on. The entries
  * come first, and after them one byte for each slot, its mark:
  *   0xFF       empty
  *   0x80       removed: a search has to go on after it
@@ -14,6 +14,11 @@
  * most 7 of 8 slots are full or removed, so there always is one. `left` says how many
  * empty slots can still be filled before the table has to grow.
  *
+ * A table with 4 slots has 8 marks too. The upper 4 have no slot and are always
+ * "removed": they don't stop a search, no key is there, and a loop passes over them. A
+ * new entry never goes there either, because it takes the lowest place that isn't full,
+ * and at most 3 of the 4 slots are full.
+ *
  * `cap` goes into each hash. All maps of a program have the same secret, so without
  * this, the order of a loop over one map would also be the order of the slots in every
  * other map. Then a loop that puts the entries of a large map into a small one would
@@ -22,16 +27,29 @@
 #ifndef KR_MAP
 #define KR_MAP
 
-#define KR_MAP_FIRST_CAP ((size_t)8)
+#define KR_MAP_FIRST_CAP ((size_t)4)
 #define KR_MAP_EMPTY 0xFFu
 #define KR_MAP_REMOVED 0x80u
 #define KR_MAP_TOPS 0x8080808080808080ULL
 #define KR_MAP_NOWHERE SIZE_MAX
 
 /* How many entries fit before the table grows. */
-KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap / 8u * 7u; }
+KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap - (cap < 8u ? 1u : cap / 8u); }
 
-KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + cap; }
+KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + (cap < 8u ? 8u : cap); }
+
+/* All slots are empty. */
+KR_UNUSED static inline void kr_map_clear(uint8_t* marks, size_t cap) {
+    if (cap < 8u) memset(marks, KR_MAP_REMOVED, 8u);
+    memset(marks, KR_MAP_EMPTY, cap);
+}
+
+/* To get the first slot of a group from a number. The top 4 bits of `cap` are never set. Leaving them out here tells
+ * the compiler that a slot is never KR_MAP_NOWHERE. */
+KR_UNUSED static inline size_t kr_map_mask(size_t cap) { return (cap - 1u) & (SIZE_MAX / 16u - 7u); }
+
+/* The first slot of the group where a search starts. The middle bits of a hash are good ones, the lowest are not. */
+KR_UNUSED static inline size_t kr_map_start(uint64_t hash, size_t mask) { return (size_t)(hash >> 32 | hash << 32) & mask; }
 
 /* The 8 marks from `at` on, with the first one in the lowest byte. */
 KR_UNUSED static inline uint64_t kr_map_group(const uint8_t* marks, size_t at) {
@@ -59,8 +77,8 @@ KR_UNUSED static inline uint64_t kr_map_open(uint64_t group) { return group & KR
 
 /* Finds a place for a key that isn't in the table. */
 KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, uint64_t hash) {
-    size_t mask = cap - 8u;
-    size_t at = (size_t)hash & mask;
+    size_t mask = kr_map_mask(cap);
+    size_t at = kr_map_start(hash, mask);
     for (size_t step = 8u;; step += 8u) {
         uint64_t open = kr_map_open(kr_map_group(marks, at));
         if (KR_LIKELY(open != 0)) return at + kr_map_first(open);
@@ -72,37 +90,64 @@ KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, ui
  * says how many are in it. Reading marks that were written just before is slow, and small maps grow often. */
 KR_UNUSED static inline size_t kr_map_place_next(const uint8_t* marks, size_t cap, uint64_t hash, uint64_t* counts) {
     if (cap > 64u) return kr_map_place(marks, cap, hash);
-    size_t mask = cap - 8u;
-    size_t at = (size_t)hash & mask;
+    size_t mask = kr_map_mask(cap);
+    size_t at = kr_map_start(hash, mask);
     for (size_t step = 8u; KR_UNLIKELY(((*counts >> at) & 8u) != 0); step += 8u) at = (at + step) & mask;
     size_t slot = at + ((*counts >> at) & 7u);
     *counts += 1ULL << at;
     return slot;
 }
 
-/* Goes to the next full slot. `pos` starts at 0. Its lowest 8 bits are the full slots of the group that are left, and
- * above them is the number of groups so far.
+/* The full slots of a group, as 8 bits, in the order in which this run goes through a group.
  *
  * New entries take the lowest free slot of a group, so a small map has its entries in the order in which they came.
- * Programs could then depend on that by accident, until the map grows. So each run of a program goes through the
- * slots of a group in another order: bit `b` is for slot `b ^ loop_xor`, and `loop_mul` puts the bits there. */
-KR_UNUSED static inline bool kr_map_go(const void* entries, size_t entry, size_t cap, size_t* pos) {
-    size_t p = *pos;
-    if ((p & 0xFFu) != 0) p &= p - 1u;
-    while ((p & 0xFFu) == 0) {
-        size_t at = p >> 5;
-        if (at >= cap) return false;
-        uint64_t full = ~kr_map_group((const uint8_t*)entries + cap * entry, at) & KR_MAP_TOPS;
-        p = (p + 0x100u) | (size_t)(((full >> 7) * kr_hash_keys.loop_mul) >> 56);
+ * Programs could then depend on that by accident, until the map grows. So each run of a program has another order:
+ * bit `b` is for slot `b ^ loop_xor` of the group, and `loop_mul` puts the bits there. */
+KR_UNUSED static inline uint64_t kr_map_full(const uint8_t* marks, size_t at) {
+    return (((~kr_map_group(marks, at) & KR_MAP_TOPS) >> 7) * kr_hash_keys.loop_mul) >> 56;
+}
+
+/* Where a loop is. It starts with zeros. `full` has the entry and what comes after it in the group, and `end` is the
+ * end of the group. They are apart, so that the processor can already read the next group. */
+typedef struct KrMapLoop {
+    size_t end;
+    uint64_t full;
+} KrMapLoop;
+
+/* The next entry of a loop. */
+KR_UNUSED static inline bool kr_map_go(const void* entries, size_t entry, size_t cap, KrMapLoop* loop) {
+    /* Without the entry from the last time. At the start there is none, and then this gives 0 too. */
+    uint64_t full = loop->full & (loop->full - 1u);
+    while (full == 0) {
+        if (loop->end >= cap) return false;
+        full = kr_map_full((const uint8_t*)entries + cap * entry, loop->end);
+        loop->end += 8u;
     }
-    *pos = p;
+    loop->full = full;
     return true;
 }
 
-/* The slot at `pos`. */
-KR_UNUSED static inline size_t kr_map_at(size_t pos) {
-    return ((pos >> 8) - 1u) * 8u + ((size_t)__builtin_ctzll(pos) ^ kr_hash_keys.loop_xor);
+/* The slot that `kr_map_go` found. */
+KR_UNUSED static inline size_t kr_map_at(KrMapLoop loop) {
+    return (loop.end - 8u + (size_t)__builtin_ctzll(loop.full)) ^ (size_t)kr_hash_keys.loop_xor;
 }
+
+/* For `next_key`, which gets `pos` from the program. So this has to be safe with every number, and with a map that
+ * changed. The slot is `kr_map_key_at(pos)`. */
+KR_UNUSED static inline bool kr_map_go_key(const void* entries, size_t entry, size_t cap, size_t* pos) {
+    size_t from = *pos;
+    for (size_t at = from & ~(size_t)7; at < cap; at += 8u) {
+        uint64_t full = kr_map_full((const uint8_t*)entries + cap * entry, at);
+        if (at < from) full &= ~0ULL << (from & 7u);
+        if (full != 0) {
+            *pos = at + (size_t)__builtin_ctzll(full) + 1u;
+            return true;
+        }
+    }
+    return false;
+}
+
+KR_UNUSED static inline size_t kr_map_key_at(size_t pos) { return (pos - 1u) ^ (size_t)kr_hash_keys.loop_xor; }
 
 /* The first full slot from `i` on, or `cap`. For types that contain themselves, which stop in the middle of a map. */
 KR_UNUSED static inline size_t kr_map_next(const void* entries, size_t entry, size_t cap, size_t i) {

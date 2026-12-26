@@ -351,6 +351,20 @@ enum ValueDefKey {
     MapEntry(Type, Type),
 }
 
+/// The locals that say where a loop over a map is. `next_key` also has a `MapNext`, but its position is a number that
+/// the program keeps.
+fn map_loops(f: &IrFunction) -> HashSet<LocalId> {
+    let insts = || f.blocks.iter().flat_map(|bb| &bb.insts);
+    let mut loops: HashSet<LocalId> =
+        insts().filter_map(|inst| if let IrInst::MapNext { pos, .. } = inst { Some(*pos) } else { None }).collect();
+    for inst in insts() {
+        if let IrInst::StorePlace { val, .. } = inst {
+            loops.remove(val);
+        }
+    }
+    loops
+}
+
 /// The names in C for one kind of map.
 struct MapNames {
     map: String,
@@ -442,6 +456,8 @@ struct CGenerator<'a> {
     hoisted_bufs: HashMap<LocalId, HoistedBuf>,
     /// Hoisted parameter alias locals whose copy-init instructions are skipped inside `__noalias`.
     skipped_alias_defs: HashSet<LocalId>,
+    /// The locals that say where a loop over a map is.
+    map_loops: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -514,6 +530,7 @@ impl<'a> CGenerator<'a> {
             locals: &[],
             hoisted_bufs: HashMap::new(),
             skipped_alias_defs: HashSet::new(),
+            map_loops: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -2710,11 +2727,11 @@ impl<'a> CGenerator<'a> {
             "{link}void {prefix}_rehash({map}* m, size_t cap) {{\n\
              \x20   {entry}* entries = ({entry}*)kr_xmalloc(kr_map_bytes(cap, sizeof({entry})));\n\
              \x20   uint8_t* marks = (uint8_t*)(entries + cap);\n\
-             \x20   memset(marks, KR_MAP_EMPTY, cap);\n\
+             \x20   kr_map_clear(marks, cap);\n\
              \x20   uint64_t counts = 0;\n\
-             \x20   size_t pos = 0;\n\
-             \x20   while (kr_map_go(m->entries, sizeof({entry}), m->cap, &pos)) {{\n\
-             \x20       size_t i = kr_map_at(pos);\n\
+             \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+             \x20   while (kr_map_go(m->entries, sizeof({entry}), m->cap, &loop)) {{\n\
+             \x20       size_t i = kr_map_at(loop);\n\
              \x20       uint64_t hash = {old_hash};\n\
              \x20       size_t to = kr_map_place_next(marks, cap, hash, &counts);\n\
              \x20       marks[to] = (uint8_t)(hash >> 57);\n\
@@ -2734,8 +2751,8 @@ impl<'a> CGenerator<'a> {
              \x20   if (m->len == 0) return KR_MAP_NOWHERE;\n\
              \x20   const uint8_t* marks = (const uint8_t*)(m->entries + m->cap);\n\
              \x20   uint64_t hash = {key_hash};\n\
-             \x20   size_t mask = m->cap - 8u;\n\
-             \x20   size_t at = (size_t)hash & mask;\n\
+             \x20   size_t mask = kr_map_mask(m->cap);\n\
+             \x20   size_t at = kr_map_start(hash, mask);\n\
              \x20   for (size_t step = 8u;; step += 8u) {{\n\
              \x20       uint64_t group = kr_map_group(marks, at);\n\
              \x20       for (uint64_t hits = kr_map_hits(group, hash); hits != 0; hits &= hits - 1u) {{\n\
@@ -2756,8 +2773,8 @@ impl<'a> CGenerator<'a> {
              \x20   if (m->cap == 0) {prefix}_rehash(m, KR_MAP_FIRST_CAP);\n\
              \x20   uint8_t* marks = (uint8_t*)(m->entries + m->cap);\n\
              \x20   uint64_t hash = {key_hash};\n\
-             \x20   size_t mask = m->cap - 8u;\n\
-             \x20   size_t at = (size_t)hash & mask;\n\
+             \x20   size_t mask = kr_map_mask(m->cap);\n\
+             \x20   size_t at = kr_map_start(hash, mask);\n\
              \x20   size_t to = KR_MAP_NOWHERE;\n\
              \x20   for (size_t step = 8u;; step += 8u) {{\n\
              \x20       uint64_t group = kr_map_group(marks, at);\n\
@@ -4778,9 +4795,9 @@ impl<'a> CGenerator<'a> {
                 if dk.is_some() || dv.is_some() {
                     writeln!(
                         self.out,
-                        "        size_t pos = 0;\n\
-                         \x20       while (kr_map_go(v->entries, sizeof({entry_ct}), v->cap, &pos)) {{\n\
-                         \x20           size_t i = kr_map_at(pos);"
+                        "        KrMapLoop loop = {{ 0, 0 }};\n\
+                         \x20       while (kr_map_go(v->entries, sizeof({entry_ct}), v->cap, &loop)) {{\n\
+                         \x20           size_t i = kr_map_at(loop);"
                     )
                     .unwrap();
                     if let Some(c) = dk {
@@ -4969,9 +4986,9 @@ impl<'a> CGenerator<'a> {
                     writeln!(
                         self.out,
                         "    memcpy(out.entries + v.cap, v.entries + v.cap, v.cap);\n\
-                         \x20   size_t pos = 0;\n\
-                         \x20   while (kr_map_go(v.entries, sizeof({entry_ct}), v.cap, &pos)) {{\n\
-                         \x20       size_t i = kr_map_at(pos);\n\
+                         \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+                         \x20   while (kr_map_go(v.entries, sizeof({entry_ct}), v.cap, &loop)) {{\n\
+                         \x20       size_t i = kr_map_at(loop);\n\
                          \x20       out.entries[i].key = {ck};\n\
                          \x20       out.entries[i].val = {cv};\n\
                          \x20   }}"
@@ -5207,9 +5224,9 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "    if ({a}.len != {b}.len) return false;\n\
-                     \x20   size_t pos = 0;\n\
-                     \x20   while (kr_map_go({a}.entries, sizeof(*{a}.entries), {a}.cap, &pos)) {{\n\
-                     \x20       size_t i = kr_map_at(pos);\n\
+                     \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+                     \x20   while (kr_map_go({a}.entries, sizeof(*{a}.entries), {a}.cap, &loop)) {{\n\
+                     \x20       size_t i = kr_map_at(loop);\n\
                      \x20       {got_ty} got = {prefix}_get(&{b}, {lookup_key});\n\
                      \x20       if (!({got_present}) || !({eq_val})) return false;\n\
                      \x20   }}\n\
@@ -5443,6 +5460,10 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    fn local_c_type(&self, f: &IrFunction, id: LocalId) -> String {
+        if self.map_loops.contains(&id) { "KrMapLoop".to_string() } else { self.c_type(&f.locals[id].ty) }
+    }
+
     fn emit_outlined_loop_helper(
         &mut self,
         f: &IrFunction,
@@ -5477,12 +5498,12 @@ impl<'a> CGenerator<'a> {
             void_suppressions.push(ln);
         }
         for &id in &outline.live_ins {
-            let ct = self.c_type(&f.locals[id].ty);
+            let ct = self.local_c_type(f, id);
             params.push(format!("{ct} v{id}"));
             void_suppressions.push(format!("v{id}"));
         }
         for &id in &outline.live_outs {
-            let ct = self.c_type(&f.locals[id].ty);
+            let ct = self.local_c_type(f, id);
             params.push(format!("{ct}* restrict _out_v{id}"));
             void_suppressions.push(format!("_out_v{id}"));
         }
@@ -5502,12 +5523,12 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    (void){name};").unwrap();
         }
         for &id in &outline.live_outs {
-            let ct = self.c_type(&f.locals[id].ty);
+            let ct = self.local_c_type(f, id);
             // Also if the loop only sets it: a loop that doesn't get there leaves the old value.
             writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
         }
         for &id in &outline.local_vars {
-            let ct = self.c_type(&f.locals[id].ty);
+            let ct = self.local_c_type(f, id);
             writeln!(self.out, "    KR_UNUSED {ct} v{id} = {{0}};").unwrap();
         }
         self.out.push_str(&guards);
@@ -5603,6 +5624,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_fn(&mut self, f: &'a IrFunction) {
         self.locals = &f.locals;
+        self.map_loops = map_loops(f);
         if self.try_emit_std_runtime_fn(f) {
             return;
         }
@@ -5919,7 +5941,7 @@ impl<'a> CGenerator<'a> {
             if loc.ty == Type::Void || loc.ty == Type::Never {
                 continue;
             }
-            let ct = self.c_type(&loc.ty);
+            let ct = self.local_c_type(f, loc.id);
             if ct.contains('*') {
                 writeln!(self.out, "    KR_UNUSED {ct} v{} = {{0}};", loc.id).unwrap();
             } else {
@@ -6449,7 +6471,8 @@ impl<'a> CGenerator<'a> {
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
             IrInst::Const { dst, value } => {
-                let expr = self.emit_const(value);
+                let expr =
+                    if self.map_loops.contains(dst) { "(KrMapLoop){ 0, 0 }".to_string() } else { self.emit_const(value) };
                 writeln!(self.out, "    v{dst} = {expr};").unwrap();
             }
             IrInst::CopyLocal { dst, src } => {
@@ -7156,9 +7179,10 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{dst} = v{map}{acc}len;").unwrap();
             }
             IrInst::MapNext { found, pos, map } => {
+                let go = if self.map_loops.contains(pos) { "kr_map_go" } else { "kr_map_go_key" };
                 writeln!(
                     self.out,
-                    "    v{found} = kr_map_go(v{map}->entries, sizeof(*v{map}->entries), v{map}->cap, &v{pos});"
+                    "    v{found} = {go}(v{map}->entries, sizeof(*v{map}->entries), v{map}->cap, &v{pos});"
                 )
                 .unwrap();
             }
@@ -7169,7 +7193,8 @@ impl<'a> CGenerator<'a> {
                 is_key,
             } => {
                 let part = if *is_key { "key" } else { "val" };
-                let entry = format!("v{map}->entries[kr_map_at(v{pos})].{part}");
+                let at = if self.map_loops.contains(pos) { "kr_map_at" } else { "kr_map_key_at" };
+                let entry = format!("v{map}->entries[{at}(v{pos})].{part}");
                 let pointer = match self.local_type(*dst) {
                     view if is_view(view) => self.ref_to(behind_refs(view), &entry),
                     _ => format!("&{entry}"),
@@ -7855,9 +7880,9 @@ impl<'a> CGenerator<'a> {
                     self.out,
                     "    fputc('{{', stdout);\n\
                      \x20   bool first = true;\n\
-                     \x20   size_t pos = 0;\n\
-                     \x20   while (kr_map_go(v->entries, sizeof(*v->entries), v->cap, &pos)) {{\n\
-                     \x20       size_t i = kr_map_at(pos);\n\
+                     \x20   KrMapLoop loop = {{ 0, 0 }};\n\
+                     \x20   while (kr_map_go(v->entries, sizeof(*v->entries), v->cap, &loop)) {{\n\
+                     \x20       size_t i = kr_map_at(loop);\n\
                      \x20       if (!first) fputs(\", \", stdout);\n\
                      \x20       first = false;"
                 )

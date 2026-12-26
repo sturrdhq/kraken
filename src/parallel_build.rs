@@ -1292,8 +1292,7 @@ KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
     x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
         kr_hash_keys.int_add;
     x ^= x >> 32;
-    x *= kr_hash_keys.int_mix;
-    return x ^ x >> 32;
+    return x * kr_hash_keys.int_mix;
 }
 KR_UNUSED static inline int8_t kr_div_i8(int8_t a, int8_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);

@@ -209,7 +209,7 @@ fn counted(code: &str) -> String {
     let mut code = code.to_string();
     for (old, new) in [
         ("    uint64_t group;\n    memcpy(&group", "    kr_groups++;\n    uint64_t group;\n    memcpy(&group"),
-        ("{ return cap * entry + cap; }", "{ size_t all = cap * entry + cap; if (all > kr_largest) kr_largest = all; return all; }"),
+        ("{ return cap * entry + (cap < 8u ? 8u : cap); }", "{ size_t all = cap * entry + (cap < 8u ? 8u : cap); if (all > kr_largest) kr_largest = all; return all; }"),
         ("#define KR_MAP\n", "#define KR_MAP\nstatic size_t kr_groups, kr_largest;\n"),
     ] {
         assert_eq!(code.matches(old).count(), 1, "{old}");
@@ -254,10 +254,11 @@ fn no_loop_over_a_map_takes_quadratic_time() {
 fn a_map_takes_one_byte_for_each_slot() {
     let dir = TempDir::new("memory");
     let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, COUNTED)), &["-O2"]);
-    // Up to 7 of 8 slots can be full. Each has a key and a value of 8 bytes, and its mark.
-    for (n, slots) in [(1, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
+    // Up to 7 of 8 slots can be full, or 3 of 4. Each has a key and a value of 8 bytes, and its mark. 8 marks are the
+    // fewest.
+    for (n, slots) in [(1, 4), (3, 4), (4, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
         let out = run(&program, &["nothing", &n.to_string()]);
-        assert_eq!(out.split_whitespace().nth(1), Some(&*(slots * 17).to_string()), "{n} entries");
+        assert_eq!(out.split_whitespace().nth(1), Some(&*(slots * 16 + slots.max(8)).to_string()), "{n} entries");
     }
 }
 
@@ -269,4 +270,86 @@ fn the_order_of_a_small_map_is_random() {
     let orders: std::collections::HashSet<String> = (0..30).map(|_| run(&program, &[])).collect();
     // A run chooses one of 8 orders. The chance that 30 runs only have 1 or 2 of them is 1 to 40,000,000,000,000,000.
     assert!(orders.len() >= 3, "{orders:?}");
+}
+
+const LOOPS: &str = r#"
+fn pairs(a: &[int: int], b: &[str: int]) -> int {
+    let mut sum = 0
+    for k, v in a {
+        for text, w in b { sum += k * v + w * text.len() as int }
+    }
+    return sum
+}
+
+// Leaves the inner loop early, and starts it again each time.
+fn first_ones(a: &[int: int], b: &[int: int]) -> int {
+    let mut sum = 0
+    for k, _ in a {
+        let mut n = 0
+        for _, v in b {
+            n += 1
+            if n == 3 { break }
+            sum += v
+        }
+        if k < 0 { continue }
+        assert(n == (b.len() < 3 ? b.len() as int : 3))
+    }
+    return sum
+}
+
+fn keys(m: &[int: int], start: usize) -> int {
+    let mut at = start
+    let mut n = 0
+    while true {
+        let k = m.next_key(&mut at) else { return n }
+        assert(m.contains(*k))
+        n += 1
+    }
+}
+
+fn main() {
+    for size in 0..40 {
+        let mut a: [int: int] = [:]
+        let mut b: [str: int] = [:]
+        let mut same: [int: int] = [:]
+        for i in 0..size {
+            a[i] = i
+            b[f"{i}"] = 1
+            same[i] = 1
+        }
+        let mut squares = 0
+        let mut lens = 0
+        for i in 0..size {
+            squares += i * i
+            lens += i < 10 ? 1 : 2
+        }
+        assert(pairs(&a, &b) == size * squares + size * lens)
+        assert(first_ones(&a, &same) == size * (size < 2 ? size : 2))
+
+        // Every number is allowed as a start, and only 0 gives all keys for sure.
+        assert(keys(&a, 0) == size)
+        for start in 1..200usize { assert(keys(&a, start) <= size) }
+        for shift in 3..64usize { assert(keys(&a, (1usize << shift) - 1) <= size) }
+        assert(keys(&a, 18446744073709551615usize) == 0)
+
+        // The map gets smaller and larger while the program goes through its keys.
+        let mut at = 0usize
+        for i in 0..100 {
+            let found = a.next_key(&mut at).is_some()
+            if i % 3 == 0 { let _ = a.remove(i) } else { a[i * 50] = i }
+            if i == 50 { a = [:] }
+            assert(at > 0 || !found)
+        }
+    }
+    print("right")
+}
+"#;
+
+#[test]
+fn loops_and_next_key_stay_inside_the_table() {
+    let dir = TempDir::new("loops");
+    let code = c_code(&dir.0, LOOPS);
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    assert_eq!(run(&build(&dir.0, "checked", &code, &checks), &[]), "right\n");
+    assert_eq!(run(&build(&dir.0, "fast", &code, &["-O3"]), &[]), "right\n");
 }

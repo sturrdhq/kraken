@@ -1299,13 +1299,13 @@ KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t l
 /* For everything that isn't a map. */
 KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_key_bytes(data, len, 0); }
 
+/* The lowest bits of the result are not good ones. `kr_map_start` takes the middle ones. */
 KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
     x ^= cap;
     x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
         kr_hash_keys.int_add;
     x ^= x >> 32;
-    x *= kr_hash_keys.int_mix;
-    return x ^ x >> 32;
+    return x * kr_hash_keys.int_mix;
 }
 
 KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, size_t cap) {
