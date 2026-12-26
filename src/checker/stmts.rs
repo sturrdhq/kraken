@@ -1074,11 +1074,12 @@ impl<'a> FnChecker<'a> {
             return val_info;
         }
         let valid = match op {
-            AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign => {
-                target_ty.is_numeric() && *target_ty == val_info.ty
-            }
-            AssignOp::RemAssign
-            | AssignOp::BitAndAssign
+            AssignOp::AddAssign
+            | AssignOp::SubAssign
+            | AssignOp::MulAssign
+            | AssignOp::DivAssign
+            | AssignOp::RemAssign => target_ty.is_numeric() && *target_ty == val_info.ty,
+            AssignOp::BitAndAssign
             | AssignOp::BitOrAssign
             | AssignOp::BitXorAssign
             | AssignOp::ShlAssign

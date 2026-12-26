@@ -970,7 +970,7 @@ impl<'a> FnChecker<'a> {
         self.fit_numbers(left, &mut l, &r.ty);
 
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 if !l.ty.is_numeric() || l.ty != r.ty {
                     let message = format!("cannot apply `{}` to `{}` and `{}`", op.as_str(), l.ty, r.ty);
                     let found = Diagnostic::error(message, span)
@@ -981,12 +981,7 @@ impl<'a> FnChecker<'a> {
                 }
                 ExprInfo::primitive(l.ty)
             }
-            BinaryOp::Rem
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-            | BinaryOp::Shl
-            | BinaryOp::Shr => {
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
                 if !l.ty.is_int() || l.ty != r.ty {
                     let message = format!("cannot apply `{}` to `{}` and `{}`", op.as_str(), l.ty, r.ty);
                     let found = Diagnostic::error(message, span)
