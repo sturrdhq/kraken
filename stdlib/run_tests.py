@@ -50,6 +50,7 @@ import atexit
 import base64
 import binascii
 import bisect
+import collections
 import concurrent.futures
 import csv
 import ctypes
@@ -4303,8 +4304,10 @@ def refused(kraken, folder, name, code, want):
 class RunningServer:
     """Runs fuzz_server.kr. The times are in milliseconds."""
 
-    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None, tasks=None):
-        command = [program, *map(str, (read, write, shutdown, most) + ((tasks,) if tasks else ()))]
+    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None, tasks=None, waiting=None):
+        # 0 tasks are the usual number.
+        more = (tasks or 0, waiting) if waiting else (tasks,) if tasks else ()
+        command = [program, *map(str, (read, write, shutdown, most) + more)]
         if files:
             command = ["sh", "-c", f'ulimit -n {files}; exec "$0" "$@"', *command]
         self.has_leaks = program.endswith("-leaks")
@@ -4375,12 +4378,10 @@ def waiting_bytes(visitor):
 
 
 def receive_all(visitor):
-    got = b""
-    while True:
-        part = visitor.recv(1 << 16)
-        if not part:
-            return got
+    got = bytearray()
+    while part := visitor.recv(1_000_000):
         got += part
+    return bytes(got)
 
 
 DATE = re.compile(rb"date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d [A-Z][a-z][a-z] 20\d\d \d\d:\d\d:\d\d GMT\r\n")
@@ -4879,6 +4880,191 @@ def unread_replies(program):
     return server.end() or problem
 
 
+def waiting_limit(program):
+    """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
+    after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything."""
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait)]
+        tasks += [pool.submit(whole_or_refused, program, *case) for case in ((0, 50_001_000), (400, 50_125_600))]
+        return next((task.result() for task in tasks if task.result()), None)
+
+
+def large_answers_wait(program):
+    # The system takes smaller ones completely sometimes, although nobody reads, and then they don't wait.
+    size = 8_000_000
+    large, huge = (f"GET /large/{n} HTTP/1.0\r\n\r\n".encode() for n in (size, 60_000_000))
+    normal, want, problem = b"GET /echo/b HTTP/1.0\r\n\r\n", some_bytes(size), None
+    server = RunningServer(program, waiting=50_000_000)
+    # One that is larger than the limit still goes out if no other waits.
+    if len(server.ask(huge).partition(b"\r\n\r\n")[2]) != 60_000_000:
+        problem = "an answer that is larger than the limit didn't arrive, although no other waited"
+
+    def ask_silently(count):
+        """Asks for so many large answers without reading them, and returns the visitors and how many got a 503."""
+        visitors = [server.connect() for _ in range(count)]
+        for visitor in visitors:
+            visitor.sendall(large)
+        return visitors, sum(visitor.recv(12)[9:] == b"503" for visitor in visitors)
+
+    start = time.monotonic()
+    silent, refused = ask_silently(20)
+    # 6 have room. If this program is so slow that the first ones have been silent for long enough, more get in.
+    if time.monotonic() - start < 1.9 and refused != 14:
+        problem = problem or f"{refused} of 20 large answers were refused instead of 14"
+    if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
+        problem = problem or "a wrong small answer while too many large ones wait"
+    time.sleep(max(0, start + 3 - time.monotonic()))
+    # These take the place of those who have been silent. They read, so they get everything.
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for _ in range(3):
+            got = list(pool.map(server.ask, [large] * 4))
+            if any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
+                problem = problem or f"somebody who reads got only {min(map(len, got))} bytes while others are silent"
+    more, _ = ask_silently(6)
+    # At least some of the first ones have lost their answers for these, and all others get theirs.
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        lost = sum(len(got) < size for got in pool.map(receive_until_closed_or_quiet, silent))
+    if lost <= refused:
+        problem = problem or "nobody who was silent has lost an answer"
+    # When they leave, there is room again.
+    for visitor in silent + more:
+        visitor.close()
+    time.sleep(0.5)
+    last, refused = ask_silently(3)
+    if refused:
+        problem = problem or "there is no room again after the others have left"
+    for visitor in last:
+        visitor.close()
+    return server.stop() or problem
+
+
+def whole_or_refused(program, behind, limit):
+    """The headers count, and the requests that have already come behind it. So nine of these large answers have room, and
+    the tenth becomes a 503 and never a part of an answer."""
+    small = b"GET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n"
+    problem = None
+    server = RunningServer(program, waiting=limit)
+    visitors = [server.connect() for _ in range(10)]
+    for visitor in visitors:
+        visitor.sendall(b"GET /large/5000000 HTTP/1.1\r\nhost: a\r\n\r\n" + small * behind)
+    time.sleep(0.5)
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
+        got = list(pool.map(receive_until_closed_or_quiet, visitors))
+    codes = collections.Counter(answer[9:12] for answer in got)
+    cut_off = sum(answer[9:12] == b"200" and answer.count(b"HTTP/1.1 200") != behind + 1 or
+                  answer[9:12] == b"200" and len(answer) < 5_000_000 for answer in got)
+    if cut_off or codes[b"200"] < 9:
+        problem = f"{cut_off} of 10 large answers with {behind} requests behind them ended in the middle, {dict(codes)}"
+    for visitor in visitors:
+        visitor.close()
+    return server.stop() or problem
+
+
+def small_answers_wait(program):
+    # Small answers count too, as soon as they have to wait. Here each visitor has one with 60 KB, and 16 have room.
+    normal = b"GET /echo/b HTTP/1.0\r\n\r\n"
+    problem = None
+    server = RunningServer(program, waiting=1_000_000)
+    visitors = [server.connect() for _ in range(40)]
+    for visitor in visitors:
+        visitor.sendall(b"GET /large/60000 HTTP/1.1\r\nhost: a\r\n\r\n" * 150)
+    time.sleep(1)
+    if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
+        problem = "a wrong small answer while too many small ones wait"
+    with concurrent.futures.ThreadPoolExecutor(40) as pool:
+        whole = sum(len(got) > 150 * 60_000 for got in pool.map(receive_until_closed_or_quiet, visitors))
+    # Those who are read here stop waiting, and then others have room.
+    if not 10 <= whole < 40:
+        problem = problem or f"{whole} of 40 visitors who began to read late got all small answers"
+    for visitor in visitors:
+        visitor.close()
+    return server.stop() or problem
+
+
+def requests_wait(program):
+    # Parts of requests count too. 22 of these have room, and a normal request in two parts always has.
+    problem = None
+    server = RunningServer(program, waiting=20_000_000)
+    start = time.monotonic()
+    visitors = [server.connect() for _ in range(40)]
+    for visitor in visitors:
+        try:
+            visitor.sendall(b"POST /echo/a HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 1000000\r\n\r\n" + b"x" * 900_000)
+        except OSError:
+            pass  # It has got its 503 already.
+    with server.connect() as visitor:
+        visitor.sendall(b"GET /echo/b HT")
+        time.sleep(0.2)
+        visitor.sendall(b"TP/1.0\r\n\r\n")
+        if not receive_all(visitor).endswith(b"GET b  127.0.0.1 0\n"):
+            problem = "a wrong answer to a request in two parts while too many others wait"
+    is_soon = time.monotonic() - start < 1.9
+    codes = collections.Counter()
+    for visitor in visitors:
+        try:
+            visitor.sendall(b"x" * 100_000)
+        except OSError:
+            pass
+        codes[receive_until_closed(visitor)[9:12]] += 1
+        visitor.close()
+    # A 503 can get lost if the server closes the connection while this program still sends.
+    if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
+        problem = problem or f"40 large requests that waited got {dict(codes)} instead of 22 with 200"
+    return server.stop() or problem
+
+
+def trickled_requests(program):
+    """Somebody who sends one byte now and then can't keep the room for others. An upload that is really slow arrives
+    if there is room."""
+    head = b"POST /echo/a HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: %d\r\n\r\n"
+
+    def upload_slowly():
+        server = RunningServer(program, waiting=50_000_000)
+        with server.connect() as visitor:
+            visitor.sendall(head % 100_000)
+            for _ in range(20):
+                visitor.sendall(b"x" * 5000)
+                time.sleep(0.2)
+            got = receive_until_closed(visitor)
+        return server.stop() or (None if got[9:12] == b"200" else f"a slow upload got {got[:40]}")
+
+    def trickle():
+        server = RunningServer(program, waiting=50_000_000)
+        visitors = [server.connect() for _ in range(70)]
+        for i in range(3):
+            for visitor in visitors:
+                try:
+                    visitor.sendall(b"x" if i else head % 1_000_000 + b"x" * 900_000)
+                except OSError:
+                    pass  # It has got its 503 already.
+            time.sleep(1.5)
+        codes = collections.Counter()
+        for _ in range(20):
+            answer = server.ask(b"GET /large/1000000 HTTP/1.0\r\n\r\n")
+            codes[answer[9:12] if len(answer) > 1_000_000 or answer[9:12] != b"200" else b"cut off"] += 1
+        for visitor in visitors:
+            visitor.close()
+        wrong = codes != {b"200": 20} and f"20 answers got {dict(codes)} while others send one byte now and then"
+        return server.stop() or wrong or None
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        tasks = [pool.submit(upload_slowly), pool.submit(trickle)]
+        return next((task.result() for task in tasks if task.result()), None)
+
+
+def receive_until_closed_or_quiet(visitor):
+    """What arrives until the end, or until nothing has come for a second."""
+    got, before = bytearray(), visitor.gettimeout()
+    visitor.settimeout(1)
+    try:
+        while part := visitor.recv(1_000_000):
+            got += part
+    except OSError:
+        pass
+    visitor.settimeout(before)
+    return bytes(got)
+
+
 def receive_until_closed(visitor):
     """What arrives until the end, also if the other side has thrown the rest away."""
     got = bytearray()
@@ -5025,13 +5211,22 @@ def crowded_server(program):
     """More visitors than the server can have open files. It has to go on when they have left."""
     server = RunningServer(program, files=30)
     visitors = []
-    for _ in range(60):
+
+    def enter():
         try:
             visitors.append(server.connect())
             visitors[-1].sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
         except OSError:
             pass
-    time.sleep(1)
+
+    for _ in range(60):
+        enter()
+    # Now one leaves and another one comes, again and again. So there is room for a moment, and then none.
+    for _ in range(150):
+        if visitors:
+            visitors.pop(0).close()
+        enter()
+        time.sleep(0.01)
     for visitor in visitors:
         visitor.close()
     works = False
@@ -5053,8 +5248,8 @@ def crowded_server(program):
         return f"it doesn't answer any more\n{err[:2000]}"
     if server.process.returncode != 0 or not re.fullmatch(r"(the server can't take new connections: .*\n)+", err):
         return f"exit {server.process.returncode}\n{err[:2000]}"
-    # It says it once, and again only if it could take somebody in between.
-    if err.count("\n") > 5:
+    # It says it once a minute, also if it could take somebody in between.
+    if err.count("\n") > 2:
         return f"it repeats the same message\n{err[:2000]}"
     return None
 
@@ -5340,6 +5535,8 @@ def main():
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
+            jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)
+            jobs[f"parts of requests that come very slowly ({kind})"] = pool.submit(trickled_requests, program)
             jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
             jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)
