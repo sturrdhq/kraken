@@ -854,7 +854,6 @@ extern kern_return_t mach_vm_remap(
 #define KR_KEPT (KR_KEPT_BYTES / KR_LARGE)
 /* Only a few of these are kept, so that a program that rests doesn't hold much. */
 #define KR_HUGE ((size_t)(8 * 1024 * 1024))
-#define KR_KEPT_HUGE 4u
 
 typedef struct KrLarge {
     uint8_t* ptr;
@@ -862,7 +861,8 @@ typedef struct KrLarge {
 } KrLarge;
 
 static pthread_mutex_t kr_kept_lock = PTHREAD_MUTEX_INITIALIZER;
-static KrLarge kr_kept[KR_KEPT];
+static KrLarge kr_kept[KR_KEPT]; /* The first `kr_kept_count` are in use. */
+static size_t kr_kept_count;
 static size_t kr_kept_bytes;
 
 /* 16 KB is a multiple of the page size on every Mac. */
@@ -878,45 +878,91 @@ static uint8_t* kr_map(void* place, size_t size) {
     return (uint8_t*)p;
 }
 
-/* Keeps the block for the next large one, or gives it back to the system. */
+/* Takes `size` bytes of a kept block, or all if it has less. The caller holds the lock. */
+static KrLarge kr_large_cut(KrLarge* k, size_t size) {
+    KrLarge b = {k->ptr, k->size < size ? k->size : size};
+    k->ptr += b.size;
+    k->size -= b.size;
+    kr_kept_bytes -= b.size;
+    if (k->size == 0) {
+        *k = kr_kept[--kr_kept_count];
+        kr_kept[kr_kept_count].ptr = NULL;
+    }
+    return b;
+}
+
+/* Keeps the block for the next large one, or gives it back to the system. Kept blocks that lie side by side become one. */
 static void kr_large_keep(KrLarge b) {
     kr_lock(&kr_kept_lock);
-    KrLarge* place = NULL;
-    size_t huge = 0;
-    for (size_t i = 0; i < KR_KEPT; i++) {
-        if (kr_kept[i].ptr == NULL) place = &kr_kept[i];
-        else if (kr_kept[i].size >= KR_HUGE) huge++;
+    bool keep = b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size);
+    for (size_t i = 0; keep && i < kr_kept_count;) {
+        KrLarge* k = &kr_kept[i];
+        bool before = k->ptr + k->size == b.ptr;
+        if (!before && b.ptr + b.size != k->ptr) {
+            i++;
+            continue;
+        }
+        KrLarge next = kr_large_cut(k, k->size);
+        if (before) b.ptr = next.ptr;
+        b.size += next.size;
     }
-    bool keep = place != NULL && b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || huge < KR_KEPT_HUGE);
+    keep = keep && kr_kept_count < KR_KEPT;
     if (keep) {
-        *place = b;
+        kr_kept[kr_kept_count++] = b;
         kr_kept_bytes += b.size;
     }
     kr_unlock(&kr_kept_lock);
     if (!keep) munmap(b.ptr, b.size);
 }
 
-/* If the pages that begin at `end` are kept, this takes as many of them as it needs, and returns their size. */
-static size_t kr_large_behind(const uint8_t* end, size_t more) {
+/* Takes `size` bytes of the smallest kept block that has them. If there is none, it takes the largest that has at least
+ * `least`. If there is none either, the pointer is NULL. */
+static KrLarge kr_large_take(size_t size, size_t least) {
+    KrLarge* best = NULL;
+    KrLarge b = {NULL, 0};
+    kr_lock(&kr_kept_lock);
+    for (size_t i = 0; i < kr_kept_count; i++) {
+        KrLarge* k = &kr_kept[i];
+        if (k->size < least) continue;
+        if (best == NULL || (best->size < size ? k->size > best->size
+                                               : k->size >= size && k->size < best->size)) {
+            best = k;
+        }
+    }
+    if (best != NULL) b = kr_large_cut(best, size);
+    kr_unlock(&kr_kept_lock);
+    return b;
+}
+
+/* Takes up to `most` bytes that begin at `end`, if at least `least` of them are kept. */
+static size_t kr_large_behind(const uint8_t* end, size_t least, size_t most) {
     size_t got = 0;
     kr_lock(&kr_kept_lock);
-    for (size_t i = 0; i < KR_KEPT; i++) {
-        KrLarge* k = &kr_kept[i];
-        if (k->ptr != end) continue;
-        got = k->size < more ? k->size : more;
-        k->size -= got;
-        k->ptr = k->size == 0 ? NULL : k->ptr + got;
-        kr_kept_bytes -= got;
+    for (size_t i = 0; i < kr_kept_count; i++) {
+        if (kr_kept[i].ptr != end) continue;
+        if (kr_kept[i].size >= least) got = kr_large_cut(&kr_kept[i], most).size;
         break;
     }
     kr_unlock(&kr_kept_lock);
     return got;
 }
 
+/* A block that grows takes the kept pages behind it, or moves to a larger kept block. Only then it gets new pages:
+ * otherwise, lists that grow in several tasks would take new ones again and again, while others wait. */
 static void* kr_large_resize(KrLarge b, size_t size, bool zeros) {
     if (size < b.size) munmap(b.ptr + size, b.size - size);
     if (size <= b.size) return b.ptr;
-    size_t behind = kr_large_behind(b.ptr + b.size, size - b.size);
+    size_t behind = kr_large_behind(b.ptr + b.size, size - b.size, size - b.size);
+    if (behind == 0) {
+        KrLarge other = kr_large_take(size, size);
+        if (other.ptr != NULL) {
+            memcpy(other.ptr, b.ptr, b.size);
+            if (zeros) memset(other.ptr + b.size, 0, size - b.size);
+            kr_large_keep(b);
+            return other.ptr;
+        }
+        behind = kr_large_behind(b.ptr + b.size, 1, size - b.size);
+    }
     if (zeros && behind > 0) memset(b.ptr + b.size, 0, behind);
     b.size += behind;
     if (size == b.size) return b.ptr;
@@ -943,38 +989,15 @@ typedef enum KrLargeUse {
     KR_LARGE_ZEROS, /* It keeps its size, and all bytes have to be 0. */
 } KrLargeUse;
 
-/* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
- * it soon needs the pages. One that keeps its size only takes one that is at most a quarter too small: when a map
- * doubles its table, the smaller blocks have to stay for the small tables of the next map. */
+/* If no kept block is large enough, one that grows takes the largest, because it soon needs the pages. One that keeps
+ * its size only takes one that is at most a quarter too small: when a map doubles its table, the smaller blocks have to
+ * stay for the small tables of the next map. */
 KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     size_t size = kr_whole_pages(bytes);
-    KrLarge* best = NULL;
-    KrLarge b = {NULL, 0};
-    kr_lock(&kr_kept_lock);
-    for (size_t i = 0; i < KR_KEPT; i++) {
-        KrLarge* k = &kr_kept[i];
-        if (k->ptr == NULL) continue;
-        if (use != KR_LARGE_GROWS && k->size < size - size / 4u) continue;
-        if (best == NULL || (best->size < size ? k->size > best->size
-                                               : k->size >= size && k->size < best->size)) {
-            best = k;
-        }
-    }
-    if (best != NULL) {
-        b = *best;
-        best->ptr = NULL;
-        kr_kept_bytes -= b.size;
-    }
-    kr_unlock(&kr_kept_lock);
+    KrLarge b = kr_large_take(size, use == KR_LARGE_GROWS ? 0 : size - size / 4u);
     if (b.ptr == NULL) return kr_map(NULL, size);
     /* New pages are all zero already. */
-    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size < size ? b.size : size);
-    /* The rest stays right behind it. A block that grows takes it again. */
-    if (b.size > size) {
-        KrLarge rest = {b.ptr + size, b.size - size};
-        kr_large_keep(rest);
-        b.size = size;
-    }
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size);
     return kr_large_resize(b, size, use == KR_LARGE_ZEROS);
 }
 
