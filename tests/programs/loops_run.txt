@@ -902,6 +902,145 @@ fn main() {
 //> B(xs: ["new"], t: "new") B(xs: ["new"], t: "new")
 //> 5
 
+=== a_change_of_what_a_loop_goes_over_before_it_ends
+fn take(s: str) { print("took", s) }
+
+fn first_line(own: str) -> int {
+    let mut s = own
+    for line in s.lines() {
+        s = str("gone")
+        return s.len() as int
+    }
+    return 0
+}
+
+fn no_line(own: str) -> int fails str {
+    let mut s = own
+    for line in s.lines() {
+        s.push_str(" failed")
+        fail s
+    }
+    return 0
+}
+
+fn both_ways(own: str) -> int {
+    let mut s = own
+    for part in s.split(",") {
+        s.push_str("!")
+        if s.len() > 100 { break } else { return s.len() as int }
+    }
+    return 0
+}
+
+fn arms(own: str) {
+    let mut s = own
+    for part in s.split(",") {
+        when part.len() {
+            1 { print(part) }
+            2 {
+                s = str("new")
+                print(s)
+                return
+            }
+            _ { continue }
+        }
+    }
+}
+
+fn main() {
+    let mut s = str("a,b,c")
+    for part in s.split(",") {
+        if part == "b" {
+            s.push_str(",d")
+            break
+        }
+    }
+    for part in s.split(",") {
+        if part == "a" { s.push_str(",e") } else { continue }
+        break
+    }
+    for part in s.split(",") {
+        for i in 0..2 {
+            s.push_str(",f")
+            break
+        }
+        break
+    }
+    let mut xs = [1, 2]
+    for x in &xs {
+        xs.push(x)
+        break
+    }
+    print(s, xs)
+    for line in s.lines() {
+        take(s)
+        break
+    }
+    print(first_line(str("a\nb")), both_ways(str("a,b")))
+    arms(str("a,bc,d"))
+    let n = no_line(str("it")) else err {
+        print(err)
+        return
+    }
+    print(n)
+}
+//> a,b,c,d,e,f [1, 2, 1]
+//> took a,b,c,d,e,f
+//> 4 4
+//> a
+//> new
+//> it failed
+
+=== a_loop_over_new_values_while_other_data_changes
+struct Note { text: str, n: int }
+
+fn sizes(t: &str) -> [int] { return [1, t.len() as int] }
+
+fn one(a: &str, b: &str) -> [&str] from a { return [a, a] }
+
+fn count(s: &mut str) {
+    for line in s.lines() { print(line, s.len()) }
+    s.push_str("!")
+}
+
+fn main() {
+    let mut s = str("a,b")
+    let mut t = str("t")
+    let mut all: [&str] = []
+    for part in s.split(",") {
+        t.push_str(part)
+        all.push(part)
+    }
+    print(t, all)
+    for n in sizes(&s) { s.push_str(f"{n}") }
+    for part in one(&s, &t) { t.push_str(part) }
+    print(s, t)
+    let mut note = Note(text: str("x\ny"), n: 0)
+    for line in note.text.lines() { note.n += 1 }
+    let mut r: &str = &s
+    for part in r.split(",") {
+        r = &t
+        print(part, r)
+    }
+    for i in 0..2 {
+        for line in note.text.lines() { print(line) }
+        note.text.push_str(f"{i}")
+    }
+    count(&mut note.text)
+    print(note.text.len(), note.n)
+}
+//> tab ["a", "b"]
+//> a,b13 taba,b13a,b13
+//> a taba,b13a,b13
+//> b13 taba,b13a,b13
+//> x
+//> y
+//> x
+//> y0
+//> x 5
+//> y01 5
+//> 6 2
+
 === jumps_and_conditions_while_in_condition
 fn yes(n: int) -> int? {
     if n > 100 { return n }
@@ -1054,3 +1193,38 @@ fn main() {
 //> form 3
 //> form 4
 //> form 5
+
+=== a_change_in_an_inner_loop_that_ends_the_outer_one
+fn both(own: str, n: int) {
+    let mut text = own
+    for line in text.lines() {
+        print(line)
+        while n < 9 {
+            text = str("new")
+            if n < 2 { break } else { return }
+        }
+        print("ends")
+        return
+    }
+}
+
+fn main() {
+    let mut l = [str("one"), str("two")]
+    for x in &l {
+        print(x)
+        for i in 0..3 {
+            l.push(f"new {i}")
+            if i < 1 { continue }
+            break
+        }
+        break
+    }
+    print(l)
+    both(str("a\nb"), 1)
+    both(str("c\nd"), 5)
+}
+//> one
+//> ["one", "two", "new 0", "new 1"]
+//> a
+//> ends
+//> c
