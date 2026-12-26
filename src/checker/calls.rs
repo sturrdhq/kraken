@@ -1173,7 +1173,7 @@ impl<'a> FnChecker<'a> {
             let through = Source::new(self.registry, sig, what, source, info);
             let found = self.borrows_through(ty, &through, &types, span);
             if let Some((depth, borrows)) = found {
-                let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, info.value_depth, true);
+                let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, info.value_depth, false);
                 out.depth = out.depth.max(depth);
                 out.write_depth = out.write_depth.min(info.write_depth).min(behind);
                 combine_borrows(&mut out.borrows, borrows);
@@ -1624,7 +1624,8 @@ impl<'a> FnChecker<'a> {
             let kept_in = if b.from_mut_reborrow {
                 b.clone()
             } else {
-                self.sub_borrow(b, &place.fields, place.deep, true, true, span)
+                let (path, deep) = place.after_pointer();
+                self.sub_borrow(b, path, deep, true, true, span)
             };
             push_borrow_unique(&mut out, kept_in.lock_only());
         }
@@ -1657,6 +1658,7 @@ impl<'a> FnChecker<'a> {
                 kind: PlaceKind::ThroughDeref,
                 fields: Vec::new(),
                 deep: false,
+                behind: None,
                 through_ref: true,
                 deref_of_mut_var: mutable,
                 deref_of_imm_var: !mutable,
@@ -1696,12 +1698,12 @@ impl<'a> FnChecker<'a> {
                     (cb, cd, wd)
                 }
             } else {
-                // Ref stored inside a non-ref container (`w.r` or `xs[0]`):
-                // mark entries `deep: true` so sub-fields of the pointee never narrow unrelated borrows in `w`.
+                // Ref stored inside a non-ref container (`w.r` or `xs[0]`). Entries for other pointers in `w` can
+                // be narrowed too: this pointer doesn't lead there.
                 let targets = obj
                     .borrowed_vars
                     .iter()
-                    .map(|b| BorrowEntry { deep: true, ..b.kept() })
+                    .map(BorrowEntry::kept)
                     .collect();
                 (targets, obj.value_depth, obj.write_depth)
             }
@@ -1718,6 +1720,7 @@ impl<'a> FnChecker<'a> {
             kind: PlaceKind::ThroughDeref,
             fields: prev_place.map(|p| p.fields.clone()).unwrap_or_default(),
             deep: true,
+            behind: Some((Vec::new(), false)),
             through_ref: true,
             deref_of_mut_var: false,
             deref_of_imm_var: false,
