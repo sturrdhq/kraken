@@ -403,8 +403,10 @@ fn answer_all[A](
         if !reader.has_started() {
             if !is_busy { return 0 }
             let wait_ms = config.read_timeout_ms < BUSY_MS ? config.read_timeout_ms : BUSY_MS
-            // This also ends when the server has to stop.
-            stream.wait(wait_ms) else _ { return wait_ms }
+            // Waiting first and then reading would need one more call to the system for each request. If the server
+            // has to stop, this finds out only after the wait, and that is soon enough.
+            let size = stream.read(&mut reader.input, 16384, wait_ms) else _ { return wait_ms }
+            if size == 0 { return none }
         }
     }
     stream.close_now(LAST_MS)
