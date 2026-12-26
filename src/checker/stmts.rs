@@ -289,6 +289,15 @@ impl<'a> FnChecker<'a> {
             StmtKind::Expr { expr, .. } => {
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.reject_unhandled_fallible(&info.ty, expr);
+                let gives_optional = match &self.return_type {
+                    Type::Fallible { ok, .. } => matches!(**ok, Type::Optional(_)),
+                    ty => matches!(ty, Type::Optional(_)),
+                };
+                let help = match gives_optional {
+                    true => "to give it back, write `return none`",
+                    false => "nothing uses this value, so leave it out",
+                };
+                self.reject_open_none(&info.ty, expr.span, help);
                 info.diverges
             }
         }
@@ -1061,6 +1070,14 @@ impl<'a> FnChecker<'a> {
         info.ty = Type::Error;
     }
 
+    /// Reports a value that can be `none`, where nothing says what else it could be.
+    pub(super) fn reject_open_none(&mut self, ty: &Type, span: Span, help: &str) {
+        if matches!(ty.behind_pointers(), Type::Optional(inner) if has_unknown_ty(inner)) {
+            let found = Diagnostic::error("cannot infer type of `none`", span).with_code("cannot-infer");
+            self.report(found.with_help(help));
+        }
+    }
+
     pub(super) fn finalize_inferred_type(&mut self, ty: &Type, span: Span) -> Type {
         match ty {
             Type::List(inner) if **inner == Type::Unknown => {
@@ -1080,7 +1097,7 @@ impl<'a> FnChecker<'a> {
             Type::Optional(inner) if **inner == Type::Unknown => {
                 let found = Diagnostic::error("cannot infer type of `none`", span)
                     .with_code("cannot-infer")
-                    .with_help("add a type annotation, such as `let x: int? = none`");
+                    .with_help(NONE_NEEDS_TYPE);
                 self.report(found);
                 Type::Error
             }
