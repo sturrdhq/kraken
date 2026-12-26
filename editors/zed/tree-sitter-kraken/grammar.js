@@ -78,7 +78,7 @@ module.exports = grammar({
 
     // --- declarations ---
 
-    _item: ($) => choice($.struct, $.enum, $.function, $.constant, $.test),
+    _item: ($) => choice($.struct, $.enum, $.trait, $.impl, $.function, $.constant, $.test),
 
     struct: ($) =>
       seq(
@@ -91,7 +91,28 @@ module.exports = grammar({
         "}",
       ),
 
-    // `const` and `test` are only words of the language where a declaration can start.
+    // `trait`, `impl`, `const` and `test` are only words of the language where a declaration can start.
+    trait: ($) =>
+      seq(
+        optional("pub"),
+        "trait",
+        field("name", $.identifier),
+        "{",
+        repeat(choice(alias($.trait_function, $.function), $._separator)),
+        "}",
+      ),
+
+    impl: ($) =>
+      seq(
+        "impl",
+        field("trait", $._type),
+        "for",
+        field("type", $._type),
+        "{",
+        repeat(choice($.function, $._separator)),
+        "}",
+      ),
+
     constant: ($) =>
       seq(
         optional("pub"),
@@ -128,17 +149,23 @@ module.exports = grammar({
 
     function: ($) => seq(optional("pub"), $._function),
 
+    // Only its first line is written in a trait.
+    trait_function: ($) => $._signature,
+
     // `auto fn close(self)`, which only a struct can have.
     auto_function: ($) => seq(optional("pub"), "auto", $._function),
 
-    _function: ($) =>
-      seq(
-        "fn",
-        field("name", $.identifier),
-        optional($.type_parameters),
-        field("parameters", $.parameters),
-        optional($._results),
-        field("body", $.block),
+    _function: ($) => seq($._signature, field("body", $.block)),
+
+    _signature: ($) =>
+      prec.right(
+        seq(
+          "fn",
+          field("name", $.identifier),
+          optional($.type_parameters),
+          field("parameters", $.parameters),
+          optional($._results),
+        ),
       ),
 
     _results: ($) =>

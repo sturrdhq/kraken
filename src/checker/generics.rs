@@ -10,6 +10,7 @@
 use super::*;
 use super::library::{InVersion, number};
 use super::stmts::is_assignable;
+use crate::names::is_std;
 use crate::types::{NOTHING, version_name};
 use std::collections::BTreeSet;
 
@@ -486,14 +487,14 @@ pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
         Item::Enum(e) => &e.type_params,
-        Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => &[],
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => &[],
     }
 }
 
 fn type_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
-        Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => None,
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => None,
     }
 }
 
@@ -529,7 +530,7 @@ impl Rewrite for Findings {
 }
 
 /// The type that a type stands for in the code of one version.
-fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
+pub(super) fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
     let inner = |t: &Type| Box::new(type_to_expr(t, span));
     let kind = match ty {
         Type::List(t) => TypeKind::List(inner(t)),
@@ -808,7 +809,9 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return false,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => {
+                return false;
+            }
         };
         let is_it = self
             .templates
@@ -859,7 +862,7 @@ impl<'p> ProgramChecker<'p> {
         let mut found = self.diagnostics.split_off(before);
         let alone = self.alone;
         // Only the first one of these is shown.
-        if !alone && name.starts_with("std/") {
+        if !alone && is_std(name) {
             let mut known = HashSet::new();
             found.retain(|d| known.insert(d.message.clone()));
         }
@@ -973,7 +976,7 @@ impl<'p> ProgramChecker<'p> {
         let (code, declared) = match item {
             Item::Struct(s) => (size(s.span, &s.methods), s.name.span),
             Item::Enum(e) => (size(e.span, &e.methods), e.name.span),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => return,
         };
         let place = if span == Span::default() { declared } else { span };
         if !self.has_room(&name, template, &args, place, code) {
@@ -1035,7 +1038,7 @@ impl<'p> ProgramChecker<'p> {
                 self.types_inside -= 1;
                 Item::Enum(decl)
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
@@ -1192,7 +1195,7 @@ impl<'p> ProgramChecker<'p> {
             Some(_) => BodyKind::Version,
             None => BodyKind::Ordinary,
         };
-        let mut decl = self.has_generics().then(|| f.clone());
+        let mut decl = self.has_new_names().then(|| f.clone());
         if let Some(decl) = &mut decl {
             let mut written = WrittenTypes::default();
             walk_block(&mut decl.body, &mut written);
@@ -1209,14 +1212,14 @@ impl<'p> ProgramChecker<'p> {
                 walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut own_loops);
                 continue;
             }
-            if checker.needs.is_empty() || !self.has_generics() {
+            if checker.needs.is_empty() || !self.has_new_names() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
                 self.diagnostics.extend(found.into_iter().map(name_the_iterator));
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
-                if self.has_generics() {
+                if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
                 }
@@ -1236,7 +1239,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     /// Puts the functions that changed while they were checked into the program, for the later stages.
-    /// This is for a program with nothing generic in it.
+    /// This is for a program without anything generic and without an `impl`.
     pub(super) fn finish_loops(&mut self, program: &Program, changed: Vec<FnDecl>) {
         if changed.is_empty() || !self.diagnostics.is_empty() {
             return;
@@ -1249,7 +1252,7 @@ impl<'p> ProgramChecker<'p> {
                 Item::Fn(f) => std::slice::from_mut(f),
                 Item::Struct(s) => &mut s.methods,
                 Item::Enum(e) => &mut e.methods,
-                Item::Const(_) | Item::Extern(_) => continue,
+                Item::Const(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => continue,
                 Item::Test(t) => {
                     let key = TestDecl::fn_key(test_idx);
                     test_idx += 1;
@@ -1341,8 +1344,10 @@ impl<'p> ProgramChecker<'p> {
         for item in &program.items {
             let mut item = item.clone();
             let methods = match &mut item {
-                Item::Fn(f) => {
-                    items.extend(functions.remove(&f.key()).map(Item::Fn));
+                // The later stages find the functions of an `impl` by their names, like any others.
+                Item::Fn(_) | Item::Impl(_) => {
+                    let own = item.functions().iter().filter_map(|f| functions.remove(&f.key()));
+                    items.extend(own.map(Item::Fn));
                     continue;
                 }
                 Item::Const(_) => {
@@ -1413,11 +1418,14 @@ impl<'p> ProgramChecker<'p> {
         }
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
         self.registry.taken_out = with_borrow.registry.taken_out;
+        // Calls have to know which `impl`s for generic types have a mistake.
+        self.registry.impls = with_borrow.registry.impls;
         let mut plain = self.check_alone(false);
         if self.stopped_with(&mut plain) {
             return;
         }
         let stand_ins = &plain.registry.stand_ins;
+        self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
         for d in missing_from.chain(certain) {
@@ -1442,6 +1450,7 @@ impl<'p> ProgramChecker<'p> {
         let mut alone = ProgramChecker {
             registry: self.registry.clone(),
             templates: self.templates.clone(),
+            traits: self.traits.clone(),
             written: self.written,
             alone: true,
             ..ProgramChecker::default()
@@ -1459,6 +1468,8 @@ impl<'p> ProgramChecker<'p> {
         // Type parameters with a name that was refused have no stand-in.
         let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !is_builtin_type(&p.name);
         let all = types.iter().flat_map(|(_, params)| *params);
+        let of_impls = traits::owners_of(&functions);
+        let all = all.chain(of_impls.iter().flat_map(|(_, params)| *params));
         for p in all.chain(functions.iter().flat_map(|(_, t)| &t.decl.type_params)) {
             if known(p) {
                 alone.registry.add_stand_in(&p.name, holds_borrow);
@@ -1471,6 +1482,12 @@ impl<'p> ProgramChecker<'p> {
         };
 
         for (name, params) in types {
+            if let Some(args) = stand_ins(params) {
+                alone.write_out_type(name, args, Span::default());
+            }
+        }
+        // An `impl` can have other names for the type parameters.
+        for (name, params) in &of_impls {
             if let Some(args) = stand_ins(params) {
                 alone.write_out_type(name, args, Span::default());
             }
@@ -1501,6 +1518,10 @@ impl<'p> ProgramChecker<'p> {
                     alone.registry.find_taken_out(&template, &sig);
                 }
             }
+            // This needs what was just found. The other check gets the result.
+            let before = alone.diagnostics.len();
+            alone.check_impls();
+            alone.in_impls = alone.diagnostics.split_off(before);
         }
         for mut v in own {
             alone.in_versions.append(&mut v.found);
@@ -2446,13 +2467,27 @@ impl<'a> FnChecker<'a> {
         written: Option<&[TypeExpr]>,
         expected: Option<&Type>,
     ) -> Option<ExprInfo> {
+        let by_trait = match self.by_trait(owner, member) {
+            Ok(found) => found,
+            Err(problem) => {
+                problem.into_iter().for_each(|found| self.report(*found));
+                return Some(ExprInfo::error());
+            }
+        };
+        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        let member = match &by_trait {
+            Some(found) => &found.name,
+            None => member,
+        };
         let template = self.method_template(owner, &member.name);
         let sig = self.registry.functions.get(&format!("{owner}.{}", member.name));
         if template.is_none() && sig.is_none() {
             return None;
         }
         let sig = sig.cloned();
-        if let Some(problem) = self.registry.private_member(&self.fn_name, owner, member, true) {
+        if by_trait.is_none()
+            && let Some(problem) = self.registry.private_member(&self.fn_name, owner, member, true)
+        {
             self.report(problem);
         }
         let sig = match &template {

@@ -1,0 +1,257 @@
+// Programs with traits in several files that must run, each with its output after `//>`. The first file is run.
+
+=== tasks
+--- main.kr
+import "std/sync"
+
+trait Work {
+    fn work(self) -> int
+}
+
+struct Job {
+    text: str
+
+    auto fn close(self) { print("closed", self.text) }
+}
+
+impl Work for Job {
+    fn work(self) -> int { return self.text.len() as int }
+}
+
+fn run(j: Job, to: sync.Sender[int]) {
+    let _ = to.send(Work.work(j))
+}
+
+fn main() {
+    let c = sync.channel[int](2)
+    let done = c.receiver
+    let one = c.sender
+    let two = one.clone_handle()
+    sync.spawn2(run, Job(text: str("a long text on the heap")), one)
+    sync.spawn2(run, Job(text: str("a long text on the heap")), two)
+    let a = done.recv() else { return }
+    let b = done.recv() else { return }
+    print(a + b)
+}
+//> closed a long text on the heap
+//> closed a long text on the heap
+//> 46
+
+=== type_from_another_module
+--- main.kr
+import { Rect, rect } from "geo"
+import Shape from "shapes"
+
+impl Shape for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+fn main() { print(rect(2, 3).area(), Shape.area(&rect(4, 5))) }
+--- geo.kr
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> 2 4
+
+=== imported_as_a_module
+--- main.kr
+import "geo"
+import "shapes"
+
+fn main() {
+    print(geo.rect(2, 3).area(), shapes.Shape.area(&geo.rect(3, 4)))
+}
+--- geo.kr
+import "shapes"
+
+impl shapes.Shape for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> 2 3
+
+=== imported_with_another_name
+--- main.kr
+import "geo" as g
+import Shape as Form from "shapes"
+
+fn main() { print(g.rect(2, 3).area(), Form.area(&g.rect(3, 4))) }
+--- geo.kr
+import Shape as S from "shapes"
+
+impl S for Rect {
+    fn area(&self) -> int { return self.w }
+}
+
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+trait Hidden {
+    fn hidden(&self) -> int
+}
+//> 2 3
+
+=== generic_type_from_another_module
+--- main.kr
+import Pair from "boxes"
+
+trait First { fn first(&self) -> int }
+
+impl First for Pair[X] {
+    fn first(&self) -> int { return 1 }
+}
+
+trait Show {
+    fn both(&self) -> str
+}
+
+impl Show for Pair[X] {
+    fn both(&self) -> str { return f"{self.a} {self.b}" }
+}
+
+fn main() {
+    print(Pair(a: 1, b: 2).first(), Pair(a: "x", b: "y").both(), Show.both(&Pair(a: 1.5, b: 2.5)))
+}
+--- boxes.kr
+pub struct Pair[T] {
+    pub a: T
+    pub b: T
+}
+//> 1 x y 1.5 2.5
+
+=== private_functions_count_in_their_module
+--- main.kr
+import rect from "geo"
+import Hidden from "shapes"
+
+fn main() { print(rect(2, 3).hidden(), Hidden.hidden(&rect(1, 7))) }
+--- geo.kr
+import Hidden from "shapes"
+
+impl Hidden for Rect {}
+
+pub struct Rect {
+    pub w: int
+    h: int
+
+    fn secret(&self) -> int { return self.h }
+
+    fn hidden(&self) -> int { return self.h }
+}
+
+pub fn rect(w: int, h: int) -> Rect { return Rect(w: w, h: h) }
+--- shapes.kr
+/// Something with a size.
+pub trait Shape {
+    fn area(&self) -> int
+}
+
+pub trait Hidden {
+    fn hidden(&self) -> int
+}
+//> 3 7
+
+=== type_from_the_library
+--- main.kr
+import Regex from "std/regex"
+
+pub trait Size { fn size(&self) -> int }
+
+impl Size for Regex {
+    fn size(&self) -> int { return 5 }
+}
+
+fn main() {
+    let r = Regex.new("a+") else e {
+        print(e)
+        return
+    }
+    print(r.size())
+}
+//> 5
+
+=== built_in_names_come_first
+--- main.kr
+import "std/json"
+import Letters from "names"
+import "helper"
+
+fn main() {
+    let list = json.parse("[1, 2]") else { return }
+    print(list, char.from(65) else '?', int.max, 3.max(5), Letters.max(&3))
+    print(helper.limit(), helper.letter() else '?')
+}
+--- helper.kr
+pub fn limit() -> int { return int.max }
+
+pub fn letter() -> char? { return char.from(65) }
+--- names.kr
+pub trait Letters {
+    fn from(n: int) -> char?
+
+    fn max(&self) -> int
+}
+
+impl Letters for char {
+    fn from(n: int) -> char? { return 'z' }
+
+    fn max(&self) -> int { return 1 }
+}
+
+impl Letters for int {
+    fn from(n: int) -> char? { return none }
+
+    fn max(&self) -> int { return 1 }
+}
+
+pub fn unrelated() -> int { return 1 }
+//> Array([Int(1), Int(2)]) A 9223372036854775807 5 1
+//> 9223372036854775807 A

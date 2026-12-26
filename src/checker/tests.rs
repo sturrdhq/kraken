@@ -3285,3 +3285,87 @@ fn keep(f: &mut F) { f.a.push(&f.b[0]) }
         }
     }
 }
+
+/// The language gives constants, functions and methods to its own types. A trait can have functions with the same
+/// names, and then the ones of the language still count: in the file of the trait, in one that imports it, and in one
+/// that doesn't know it.
+#[test]
+fn an_impl_never_takes_a_built_in_name() {
+    let found = |src: &str| {
+        let (program, errors) = crate::names::join(&project_in(src));
+        assert!(errors.is_empty(), "{errors:?}\n{src}");
+        check_with_recovery(&program).1.into_iter().map(|d| d.message).collect::<Vec<String>>()
+    };
+    let mut names = 0;
+    for ty in BUILTIN_TYPES {
+        let of_values = wording::built_in_type(ty).expect("it is built in");
+        let value = match of_values {
+            Type::Str => "str(\"a\")",
+            Type::Char => "'a'",
+            Type::Bool => "true",
+            Type::Float(_) => "1.5",
+            _ => "5",
+        };
+        // `max` is a constant of `int` and also a method of its values, `inf` is only a constant.
+        let of_type = crate::types::built_in_members(ty);
+        let methods = wording::built_in_methods(&of_values).filter(|name| *name != "copy").map(str::to_string);
+        let methods: HashSet<String> = methods.collect();
+        for name in of_type.iter().chain(&methods).collect::<HashSet<_>>() {
+            names += 1;
+            // There is no `x()`, so the messages have the type of each value.
+            let on_type = format!("    {ty}.{name}.x()\n    {ty}.{name}(65).x()\n");
+            let on_value = format!("    let v: {ty} = {value}\n    v.{name}().x()\n");
+            let on_value = if methods.contains(name) { on_value } else { String::new() };
+            let uses = format!("pub fn uses() {{\n{on_type}{on_value}}}\n");
+            let main = "fn main() {}\n";
+            let alone = found(&format!("--- main.kr\n{uses}\n{main}"));
+            assert!(alone.len() > 1, "{uses}\n{alone:?}");
+            for form in ["", "&self"] {
+                let shared = format!(
+                    "pub struct Mark {{}}\n\npub trait Same {{ fn {name}({form}) -> Mark }}\n\n\
+                     impl Same for {ty} {{ fn {name}({form}) -> Mark {{ return Mark() }} }}\n"
+                );
+                let same = format!("--- same.kr\n{shared}");
+                for (place, src) in [
+                    ("its file", format!("--- main.kr\n{shared}\n{uses}\n{main}")),
+                    ("a file with it", format!("--- main.kr\nimport \"same\"\n\n{uses}\n{main}{same}")),
+                    (
+                        "a file without it",
+                        format!("--- main.kr\nimport \"same\"\nimport \"uses\"\n\n{main}--- uses.kr\n{uses}\n{same}"),
+                    ),
+                ] {
+                    assert_eq!(found(&src), alone, "`{name}({form})` for `{ty}` in {place}");
+                }
+            }
+        }
+    }
+    assert!(names > 150, "only {names}");
+    // `T.max` is the constant too, for a version where `T` is `int`.
+    check_ok(
+        "trait Lim { fn max(&self) -> int }\nimpl Lim for int { fn max(&self) -> int { return 7 } }\n\
+         fn big[T](x: T) -> T { return x < T.max ? T.max : x }\nfn main() { print(big(3)) }",
+    );
+}
+
+/// `Type.name` can be something else than the function of the trait, and then it is no help.
+#[test]
+fn the_help_never_names_something_else() {
+    let help = |src: &str| {
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        let found = check_with_recovery(&program).1.remove(0);
+        (found.message, found.help)
+    };
+    for (ty, name, owner, value, is_other) in [
+        ("float", "inf", "f64", "1.5", true),
+        ("Way", "Near", "Way", "Way.Here", true),
+        ("float", "create", "f64", "1.5", false),
+        ("Way", "create", "Way", "Way.Here", false),
+    ] {
+        let src = format!(
+            "enum Way {{\n    Near(int)\n    Here\n}}\n\ntrait Make {{ fn {name}() -> int }}\n\n\
+             impl Make for {ty} {{ fn {name}() -> int {{ return 1 }} }}\n\nfn main() {{ {value}.{name}() }}\n"
+        );
+        let want = (!is_other).then(|| format!("call it as `{owner}.{name}(...)`"));
+        assert_eq!(help(&src), (format!("`{name}` does not take `self`"), want), "{src}");
+    }
+}

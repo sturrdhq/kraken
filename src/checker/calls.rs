@@ -24,6 +24,30 @@ fn not_text(mut ty: &Type) -> Option<&'static str> {
     }
 }
 
+/// The name that a built-in type has in `TypeRegistry::impls`: `i64` for `int`.
+fn built_in_owner(name: &str) -> Option<&'static str> {
+    let int = IntType::from_name(name).map(IntType::as_str);
+    let number = int.or_else(|| FloatType::from_name(name).map(FloatType::as_str));
+    number.or_else(|| ["bool", "char", "str"].into_iter().find(|known| *known == name))
+}
+
+impl FnChecker<'_> {
+    /// The name in `TypeRegistry::impls` of the built-in type that this names: `i64` for `int`, or for a `T` that is
+    /// an `int` here. None if no `impl` gives it any functions.
+    pub(super) fn built_in_named(&self, object: &Expr) -> Option<String> {
+        let ExprKind::Ident(name) = &object.kind else {
+            return None;
+        };
+        let owner = match self.env.get(name) {
+            _ if self.registry.impls.is_empty() || self.lookup_var(name).is_some() => None,
+            Some(Type::Struct(_) | Type::Enum(_) | Type::Ref { .. } | Type::StrView) => None,
+            Some(ty) => TypeRegistry::owner_name(ty),
+            None => built_in_owner(name),
+        };
+        owner.filter(|owner| self.registry.impls.contains_key(*owner)).map(str::to_string)
+    }
+}
+
 /// How a message names a function value that is called: `f` or `route.handler`.
 fn value_name(callee: &Expr) -> Option<String> {
     match &callee.kind {
@@ -52,6 +76,13 @@ impl<'a> FnChecker<'a> {
         let (callee, types) = self.split_callee(callee);
 
         if let ExprKind::Field { object, field } = &callee.kind {
+            // `Shape.area(&circle)`
+            if let ExprKind::Ident(name) = &object.kind
+                && self.registry.traits.contains_key(name)
+                && self.lookup_var(name).is_none()
+            {
+                return self.check_trait_call((object, name), field, types.is_some(), args, expected, span);
+            }
             // 1. A function on a type, `User.create("Ada")`, or an enum variant, `Shape.Circle(3.0)`
             if let Some(named) = self.named_type(object) {
                 let name = match named {
@@ -66,6 +97,22 @@ impl<'a> FnChecker<'a> {
                     Some(name) => self.check_type_member_call(&name, field, types, args, expected, span),
                     None => ExprInfo::error(),
                 };
+            }
+            // `int.name()`, from an `impl` for a built-in type
+            let owner = self.built_in_named(object).filter(|owner| !is_built_in_member(owner, &field.name));
+            if let Some(owner) = owner {
+                match self.by_trait(&owner, field) {
+                    Ok(Some(_)) => {
+                        self.findings.names.insert(object.span, owner.clone());
+                        return self.check_type_member_call(&owner, field, types, args, expected, span);
+                    }
+                    Ok(None) => {}
+                    Err(problem) => {
+                        problem.into_iter().for_each(|found| self.report(*found));
+                        self.check_args(args);
+                        return ExprInfo::error();
+                    }
+                }
             }
             // 2. `char.from(n)` and `str.from_utf8(bytes)`
             if let ExprKind::Ident(name) = &object.kind
@@ -549,11 +596,27 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let is_enum = self.registry.enums.contains_key(name);
+        let by_trait = match self.by_trait(name, member) {
+            Ok(found) => found,
+            Err(problem) => {
+                problem.into_iter().for_each(|found| self.report(*found));
+                self.check_args(args);
+                return ExprInfo::error();
+            }
+        };
+        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        let asked = &member.name;
+        let member = match &by_trait {
+            Some(found) => &found.name,
+            None => member,
+        };
         let declared = &member.name;
-        if let Some(problem) = self.registry.private_member(&self.fn_name, name, member, true) {
+        if by_trait.is_none()
+            && let Some(problem) = self.registry.private_member(&self.fn_name, name, member, true)
+        {
             self.report(problem);
         }
-        let has_self = || takes_self(declared, member.span);
+        let has_self = || takes_self(asked, member.span);
         let no_types = || Diagnostic::error(not_generic(declared), member.span).with_code("not-generic");
         let problem = if let Some(template) = self.method_template(name, declared) {
             if self.templates.functions[&template].decl.has_self {
@@ -1897,7 +1960,21 @@ impl<'a> FnChecker<'a> {
             return self.check_value_call(callee, &value, args, span);
         }
         self.check_parts_available(&recv, object.span);
-        if let Some(owner) = TypeRegistry::named(&recv.ty)
+        let by_trait = match self.method_by_trait(&recv.ty, method) {
+            Ok(found) => found,
+            Err(problem) => {
+                problem.into_iter().for_each(|found| self.report(*found));
+                self.check_args(args);
+                return ExprInfo::error();
+            }
+        };
+        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        let method = match &by_trait {
+            Some(found) => &found.name,
+            None => method,
+        };
+        if by_trait.is_none()
+            && let Some(owner) = TypeRegistry::named(&recv.ty)
             && let Some(problem) = self.registry.private_member(&self.fn_name, owner, method, true)
         {
             self.report(problem);
@@ -1909,7 +1986,7 @@ impl<'a> FnChecker<'a> {
             let owner = owner.to_string();
             if !self.templates.functions[&template].decl.has_self {
                 let name = &method.name;
-                self.report(takes_no_self(name, &owner, method.span));
+                self.report(self.not_on_a_value(name, &owner, method.span));
                 self.check_args(args);
                 return ExprInfo::error();
             }
@@ -1931,7 +2008,7 @@ impl<'a> FnChecker<'a> {
                 return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
             }
             let owner = sig.name.rsplit_once('.').map_or("", |(owner, _)| owner);
-            self.report(takes_no_self(&method.name, owner, method.span));
+            self.report(self.not_on_a_value(&method.name, owner, method.span));
             return ExprInfo::error();
         }
 

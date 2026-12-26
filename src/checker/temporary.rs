@@ -136,7 +136,9 @@ impl<'a> FnChecker<'a> {
                         return self.is_changed(object, new) || args.iter().any(|arg| self.is_changed(&arg.value, new));
                     }
                     let (ty, _) = self.type_of(object);
-                    return match self.registry.method(&ty, &field.name) {
+                    let by_trait = self.method_by_trait(&ty, field).ok().flatten();
+                    let name = by_trait.as_ref().map_or(&field.name, |found| &found.name.name);
+                    return match self.registry.method(&ty, name) {
                         Some(sig) => matches!(sig.params.first(), Some((_, Type::Ref { mutable: true, .. }, ..))),
                         None => matches!(&field.name[..], "pop" | "remove" | "take"),
                     };
