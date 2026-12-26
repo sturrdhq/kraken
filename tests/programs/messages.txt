@@ -1145,3 +1145,432 @@ fn main() { print(str.from_bytes(&[97u8])) }
 //>   |
 //> 1 | fn main() { print(str.from_bytes(&[97u8])) }
 //>   |                       ^^^^^^^^^^
+
+=== types that C doesn't know
+extern "C" from "x.h" {
+    struct S
+    fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
+    fn b(p: *str, q: *mut (*mut S), r: *mut Own, s: Own)
+    fn d(f: fn(i32) -> i32, n: i32?, m: i128)
+    fn e(p: *[i32], q: *void, r: *char)
+}
+struct Own { n: int }
+fn main() {}
+//> error: `S` is a struct of C, so only a pointer to it can be used
+//>  --> main.kr:3:45
+//>   |
+//> 3 |     fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
+//>   |                                             ^
+//>   = help: write `*mut S`, or `*S` if C only reads it
+//>
+//> error: C doesn't know the type `str`
+//>  --> main.kr:4:14
+//>   |
+//> 4 |     fn b(p: *str, q: *mut (*mut S), r: *mut Own, s: Own)
+//>   |              ^^^
+//>   = help: write `*u8` for `char *`
+//>
+//> error: C could put null into the `*mut S` behind this pointer
+//>  --> main.kr:4:27
+//>   |
+//> 4 |     fn b(p: *str, q: *mut (*mut S), r: *mut Own, s: Own)
+//>   |                           ^^^^^^^^
+//>   = help: write `*mut (*mut S?)`, where null is `none`
+//>
+//> error: C doesn't know the type `Own`
+//>  --> main.kr:4:45
+//>   |
+//> 4 |     fn b(p: *str, q: *mut (*mut S), r: *mut Own, s: Own)
+//>   |                                             ^^^
+//>   = help: it can be a number, a `bool`, a struct of C or another C pointer
+//>
+//> error: C doesn't know the type `[i32]`
+//>  --> main.kr:6:14
+//>   |
+//> 6 |     fn e(p: *[i32], q: *void, r: *char)
+//>   |              ^^^^^
+//>   = help: write `*i32`, a pointer to the first item, and pass a `&` to the list
+//>
+//> error: C doesn't know the type `void`
+//>  --> main.kr:6:25
+//>   |
+//> 6 |     fn e(p: *[i32], q: *void, r: *char)
+//>   |                         ^^^^
+//>   = help: write `*u8` for `void *`
+//>
+//> error: C doesn't know the type `char`
+//>  --> main.kr:6:35
+//>   |
+//> 6 |     fn e(p: *[i32], q: *void, r: *char)
+//>   |                                   ^^^^
+//>   = help: write `*u32`
+//>
+//> error: C doesn't know the type `&str`
+//>  --> main.kr:3:16
+//>   |
+//> 3 |     fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
+//>   |                ^^^^
+//>   = help: write `*u8`, and pass a text that `c.text(...)` of "std/c" made
+//>
+//> error: C doesn't know the type `&[u8]`
+//>  --> main.kr:3:28
+//>   |
+//> 3 |     fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
+//>   |                            ^^^^^
+//>   = help: write `*u8`, which takes a `&[u8]`
+//>
+//> error: C doesn't know the type `[i32]`
+//>  --> main.kr:3:53
+//>   |
+//> 3 |     fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
+//>   |                                                     ^^^^^
+//>   = help: write `*i32`, which takes a `&[i32]`
+//>
+//> error: C doesn't know the type `char`
+//>  --> main.kr:3:63
+//>   |
+//> 3 |     fn a(text: &str, list: &[u8], one: &mut S, all: [i32]) -> char
+//>   |                                                               ^^^^
+//>   = help: write `u32`
+//>
+//> error: C doesn't know the type `Own`
+//>  --> main.kr:4:53
+//>   |
+//> 4 |     fn b(p: *str, q: *mut (*mut S), r: *mut Own, s: Own)
+//>   |                                                     ^^^
+//>   = help: declare the struct in the `extern` block, and use a pointer to it
+//>
+//> error: C doesn't know the type `fn(i32) -> i32`
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     fn d(f: fn(i32) -> i32, n: i32?, m: i128)
+//>   |             ^^^^^^^^^^^^^^
+//>   = help: C can't call functions of Kraken yet
+//>
+//> error: C doesn't know the type `i32?`
+//>  --> main.kr:5:32
+//>   |
+//> 5 |     fn d(f: fn(i32) -> i32, n: i32?, m: i128)
+//>   |                                ^^^^
+//>   = help: only a pointer can be `none` in C
+//>
+//> error: C doesn't know the type `i128`
+//>  --> main.kr:5:41
+//>   |
+//> 5 |     fn d(f: fn(i32) -> i32, n: i32?, m: i128)
+//>   |                                         ^^^^
+//>   = help: use a number, a `bool` or a C pointer
+
+=== a struct of C without a pointer
+extern "C" from "x.h" {
+    struct S
+    fn make() -> S
+}
+struct Holder { s: S, all: [S], p: *mut S }
+fn take(s: &S) {}
+fn main() { let s = S() }
+//> error: `S` is a struct of C, so only a pointer to it can be used
+//>  --> main.kr:3:18
+//>   |
+//> 3 |     fn make() -> S
+//>   |                  ^
+//>   = help: write `*mut S`, or `*S` if C only reads it
+//>
+//> error: `S` is a struct of C, so only a pointer to it can be used
+//>  --> main.kr:5:20
+//>   |
+//> 5 | struct Holder { s: S, all: [S], p: *mut S }
+//>   |                    ^
+//>   = help: write `*mut S`, or `*S` if C only reads it
+//>
+//> error: `S` is a struct of C, so only a pointer to it can be used
+//>  --> main.kr:5:29
+//>   |
+//> 5 | struct Holder { s: S, all: [S], p: *mut S }
+//>   |                             ^
+//>   = help: write `*mut S`, or `*S` if C only reads it
+//>
+//> error: `S` is a struct of C, so only a pointer to it can be used
+//>  --> main.kr:6:13
+//>   |
+//> 6 | fn take(s: &S) {}
+//>   |             ^
+//>   = help: write `*mut S`, or `*S` if C only reads it
+
+=== arguments for C
+import "std/c"
+extern "C" from "x.h" {
+    struct S
+    fn open(name: *u8, out: *mut (*mut S?)) -> *mut S?
+    fn fill(out: *mut i32, n: usize)
+    fn close(s: *mut S)
+}
+fn main() {
+    let name = str("x")
+    let mut s: *mut S? = none
+    let t = open("x", &mut s)
+    let u = open(&name, &mut s)
+    close(s)
+    let list = [1i32, 2]
+    fill(&list, 2)
+    fill(list, 2)
+    let mut n = 1
+    fill(&mut n, 1)
+    let text = c.text("x")
+    let v = open(&text, &mut s)
+    let w = open(name.bytes(), s)
+}
+//> error: type mismatch: expected `*u8`, found `&str`
+//>   --> main.kr:11:18
+//>    |
+//>  4 |     fn open(name: *u8, out: *mut (*mut S?)) -> *mut S?
+//>    |             --------- parameter takes `*u8`
+//> ...
+//> 11 |     let t = open("x", &mut s)
+//>    |                  ^^^ expected `*u8`, found `&str`
+//>    = help: C text ends with a zero byte: make it with `c.text(...)` of "std/c", and pass that with `&`
+//>
+//> error: type mismatch: expected `*u8`, found `&str`
+//>   --> main.kr:12:18
+//>    |
+//>  4 |     fn open(name: *u8, out: *mut (*mut S?)) -> *mut S?
+//>    |             --------- parameter takes `*u8`
+//> ...
+//> 12 |     let u = open(&name, &mut s)
+//>    |                  ^^^^^ expected `*u8`, found `&str`
+//>    = help: C text ends with a zero byte: make it with `c.text(...)` of "std/c", and pass that with `&`
+//>
+//> error: type mismatch: expected `*mut S`, found `*mut S?`
+//>   --> main.kr:13:11
+//>    |
+//>  6 |     fn close(s: *mut S)
+//>    |              --------- parameter takes `*mut S`
+//> ...
+//> 13 |     close(s)
+//>    |           ^ expected `*mut S`, found `*mut S?`
+//>    = help: it can be `none`, so use `else` first to get the pointer
+//>
+//> error: type mismatch: expected `*mut i32`, found `&[i32]`
+//>   --> main.kr:15:10
+//>    |
+//>  5 |     fn fill(out: *mut i32, n: usize)
+//>    |             ------------- parameter takes `*mut i32`
+//> ...
+//> 15 |     fill(&list, 2)
+//>    |          ^^^^^ expected `*mut i32`, found `&[i32]`
+//>    = help: C can change it, so pass it with `&mut`
+//>
+//> error: type mismatch: expected `*mut i32`, found `[i32]`
+//>   --> main.kr:16:10
+//>    |
+//>  5 |     fn fill(out: *mut i32, n: usize)
+//>    |             ------------- parameter takes `*mut i32`
+//> ...
+//> 16 |     fill(list, 2)
+//>    |          ^^^^ expected `*mut i32`, found `[i32]`
+//>    = help: pass it with `&mut`
+//>
+//> error: type mismatch: expected `*mut i32`, found `&mut i64`
+//>   --> main.kr:18:10
+//>    |
+//>  5 |     fn fill(out: *mut i32, n: usize)
+//>    |             ------------- parameter takes `*mut i32`
+//> ...
+//> 18 |     fill(&mut n, 1)
+//>    |          ^^^^^^ expected `*mut i32`, found `&mut i64`
+//>
+//> error: type mismatch: expected `*u8`, found `&([u8]?)`
+//>   --> main.kr:20:18
+//>    |
+//>  4 |     fn open(name: *u8, out: *mut (*mut S?)) -> *mut S?
+//>    |             --------- parameter takes `*u8`
+//> ...
+//> 20 |     let v = open(&text, &mut s)
+//>    |                  ^^^^^ expected `*u8`, found `&([u8]?)`
+//>    = help: it can be `none`, so use `else` first to get the value
+//>
+//> error: type mismatch: expected `*mut (*mut S?)`, found `*mut S?`
+//>   --> main.kr:21:32
+//>    |
+//>  4 |     fn open(name: *u8, out: *mut (*mut S?)) -> *mut S?
+//>    |                        ------------------- parameter takes `*mut (*mut S?)`
+//> ...
+//> 21 |     let w = open(name.bytes(), s)
+//>    |                                ^ expected `*mut (*mut S?)`, found `*mut S?`
+//>    = help: pass it with `&mut`
+
+=== C functions stay in their file
+extern "C" from "x.h" {
+    struct S
+    fn open() -> *mut S
+}
+pub fn get() -> *mut S { return open() }
+pub struct Public { pub handle: *mut S, own: *mut S }
+pub enum E { A(*mut S) }
+fn main() {
+    let f = open
+    let s = get()
+    print(s.x, *s)
+    let m = [s: 1]
+}
+//> error: `get` is `pub`, but it has a C pointer in it
+//>  --> main.kr:5:17
+//>   |
+//> 5 | pub fn get() -> *mut S { return open() }
+//>   |                 ^^^^^^ C pointer
+//>   = help: put the pointer in a private field of a struct, and make the struct `pub`
+//>
+//> error: `Public.handle` is `pub`, but it has a C pointer in it
+//>  --> main.kr:6:33
+//>   |
+//> 6 | pub struct Public { pub handle: *mut S, own: *mut S }
+//>   |                                 ^^^^^^ C pointer
+//>   = help: put the pointer in a private field of a struct, and make the struct `pub`
+//>
+//> error: `E.A` is `pub`, but it has a C pointer in it
+//>  --> main.kr:7:16
+//>   |
+//> 7 | pub enum E { A(*mut S) }
+//>   |                ^^^^^^ C pointer
+//>   = help: put the pointer in a private field of a struct, and make the struct `pub`
+//>
+//> error: the C function `open` can only be called
+//>  --> main.kr:9:13
+//>   |
+//> 9 |     let f = open
+//>   |             ^^^^
+//>   = help: write a function of Kraken that calls it, and use that one as the value
+//>
+//> error: only C can read what `*mut S` points to
+//>   --> main.kr:11:13
+//>    |
+//> 11 |     print(s.x, *s)
+//>    |             ^
+//>    = help: pass it to a C function that gives the value
+//>
+//> error: only C can read what `*mut S` points to
+//>   --> main.kr:11:16
+//>    |
+//> 11 |     print(s.x, *s)
+//>    |                ^^
+//>    = help: pass it to a C function that gives the value
+//>
+//> error: `*mut S` cannot be used as a map key
+//>   --> main.kr:12:14
+//>    |
+//> 12 |     let m = [s: 1]
+//>    |              ^
+//>    = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+
+=== C pointers stay in their task
+import "std/sync"
+extern "C" from "x.h" {
+    struct S
+    fn open() -> *mut S
+}
+struct File { s: *mut S }
+fn work(f: File) {}
+fn other(s: *mut S) {}
+fn main() {
+    sync.spawn1(work, File(s: open()))
+    sync.spawn1(other, open())
+    let c = sync.channel[File](1)
+    let m = sync.mutex(File(s: open()))
+}
+//> error: cannot send `File` across tasks
+//>   --> main.kr:10:5
+//>    |
+//> 10 |     sync.spawn1(work, File(s: open()))
+//>    |     ^^^^^^^^^^^
+//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
+//>    = help: make the value in the task that uses it
+//>
+//> error: cannot send `*mut S` across tasks
+//>   --> main.kr:11:5
+//>    |
+//> 11 |     sync.spawn1(other, open())
+//>    |     ^^^^^^^^^^^
+//>    = note: `*mut S` contains a C pointer, and many C libraries don't work with several tasks at once
+//>    = help: make the value in the task that uses it
+//>
+//> error: cannot send `File` across tasks
+//>   --> main.kr:13:13
+//>    |
+//> 13 |     let m = sync.mutex(File(s: open()))
+//>    |             ^^^^^^^^^^
+//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
+//>    = help: make the value in the task that uses it
+//>
+//> error: cannot send `File` across tasks
+//>   --> main.kr:12:13
+//>    |
+//> 12 |     let c = sync.channel[File](1)
+//>    |             ^^^^^^^^^^^^
+//> 13 |     let m = sync.mutex(File(s: open()))
+//>    |             ---------- called here
+//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
+//>    = note: in `std/sync.Mutex[File]` (`T` is `File`)
+//>    = help: make the value in the task that uses it
+
+=== names of C
+extern "C" from "x.h" {
+    struct S
+    fn open() -> *mut S
+}
+extern "C" from "y.h" {
+    fn open() -> i32
+    fn main()
+    struct S
+}
+fn open() {}
+fn main() { opn(); let s: *mut T? = none }
+//> error: the name of the C function `open` is already used in this file
+//>   --> main.kr:3:8
+//>    |
+//>  3 |     fn open() -> *mut S
+//>    |        ^^^^
+//> ...
+//> 10 | fn open() {}
+//>    |    ---- also used here
+//>
+//> error: the name of the C function `open` is already used in this file
+//>   --> main.kr:6:8
+//>    |
+//>  6 |     fn open() -> i32
+//>    |        ^^^^
+//> ...
+//> 10 | fn open() {}
+//>    |    ---- also used here
+//>
+//> error: the name of the C function `main` is already used in this file
+//>   --> main.kr:7:8
+//>    |
+//>  7 |     fn main()
+//>    |        ^^^^
+//> ...
+//> 11 | fn main() { opn(); let s: *mut T? = none }
+//>    |    ---- also used here
+//>
+//> error: the name of the C struct `S` is already used in this file
+//>  --> main.kr:8:12
+//>   |
+//> 2 |     struct S
+//>   |            - also used here
+//> ...
+//> 8 |     struct S
+//>   |            ^
+//>
+//> error: cannot find function `opn`
+//>   --> main.kr:11:13
+//>    |
+//> 10 | fn open() {}
+//>    |    ---- defined here
+//> 11 | fn main() { opn(); let s: *mut T? = none }
+//>    |             ^^^
+//>    = help: did you mean `open`?
+//>
+//> error: cannot find type `T`
+//>   --> main.kr:11:32
+//>    |
+//> 11 | fn main() { opn(); let s: *mut T? = none }
+//>    |                                ^

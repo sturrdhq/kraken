@@ -80,7 +80,7 @@ fn show(server: &ServerWith[App], method: Method, address: &str) {
 
 fn body_of(response: &Response) -> str {
     let mut text = str("")
-    for byte in &response.body { text.push(byte as char) }
+    for byte in response.body.bytes() { text.push(byte as char) }
     return str(text.trim())
 }
 

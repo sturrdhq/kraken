@@ -3,6 +3,7 @@ in some of its blocks. That can't change what a program does, so the compiler mu
 usage: padfuzz.py <kraken> <out> <seed> <count> [-r run the accepted ones]"""
 import concurrent.futures as cf, os, random, re, subprocess, sys
 from collections import Counter
+from ask import QUIET, ends, lost
 
 TRACK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'track.h')
 HEAD = 'struct W { r: &mut [int] }\nstruct R { e: &int }\n'
@@ -69,17 +70,20 @@ def run(kraken, f, seconds=20):
     """Run an accepted program with the address sanitizer, and look for memory that was never freed.
     Gives what happened, and what it printed. 'panic' is a stop by Kraken itself, such as an index out of range.
     'endless loop' means that it was still running after so many seconds."""
-    c = subprocess.run([kraken, 'emit-c', f], capture_output=True, text=True)
+    t = open(f).read(); open(f + '.kr', 'w').write(ends(t))
+    try: c = subprocess.run([kraken, 'emit-c', f + '.kr'], capture_output=True, text=True)
+    finally: os.remove(f + '.kr')
     if c.returncode: return 'CRASH emit-c ' + c.stderr[-300:], ''
     open(f + '.c', 'w').write(c.stdout)
-    c = subprocess.run(['/usr/bin/clang', '-std=c11', '-include', TRACK, '-w', '-fwrapv', '-O1', '-fsanitize=address,undefined', '-o', f + '.bin', f + '.c', '-lm'], capture_output=True, text=True)
+    c = subprocess.run(['/usr/bin/clang', '-std=c11', '-include', TRACK, *QUIET, '-fwrapv', '-O1', '-fsanitize=address,undefined', '-o', f + '.bin', f + '.c', '-lm'], capture_output=True, text=True)
     if c.returncode: return 'C ERROR ' + c.stderr[:300], ''
     try: c = subprocess.run([f + '.bin'], capture_output=True, text=True, timeout=seconds, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0:symbolize=0'})
     except subprocess.TimeoutExpired: return 'endless loop', ''
     finally: os.remove(f + '.bin'); os.remove(f + '.c')
     if any(x in c.stderr for x in ('Sanitizer', 'LEAKED', 'runtime error')): return 'MEMORY ' + c.stderr[:300], c.stdout
     if c.returncode and 'kraken panic' not in c.stderr: return f'EXIT {c.returncode} ' + c.stderr[:300], c.stdout
-    return 'panic' if c.returncode else 'ran', c.stdout
+    if lost(c): return 'EXIT ' + lost(c), c.stdout
+    return 'panic' if c.returncode else 'ran', c.stdout.removesuffix('end\n')
 def one(seed):
     r = random.Random(seed); lines = Gen(r).program().split('\n'); k = 0; padded = []
     for l in lines:

@@ -1,0 +1,180 @@
+error: `store_open` is different in "store.h"
+ --> src/main.kr:4:34
+  |
+4 |     fn store_open(path: *u8, db: *mut store) -> i32
+  |                                  ^^^^^^^^^^ C has `store **`
+  = note: in C: `int store_open(const char *, store **)`
+  = help: write `fn store_open(path: *u8, db: *mut (*mut store?)) -> i32`
+
+error: `store_close` is different in "store.h"
+ --> src/main.kr:5:38
+  |
+5 |     fn store_close(s: *mut store) -> i32
+  |                                      ^^^ C gives nothing
+  = note: in C: `void store_close(store *)`
+  = help: write `fn store_close(s: *mut store)`
+
+error: `store_name` is different in "store.h"
+ --> src/main.kr:6:33
+  |
+6 |     fn store_name(s: *store) -> *mut u8
+  |                                 ^^^^^^^ C gives `const char *`
+  = note: in C: `const char *store_name(const store *)`
+  = help: write `fn store_name(s: *store) -> *u8`
+
+error: `store_add` is different in "store.h"
+ --> src/main.kr:7:40
+  |
+7 |     fn store_add(s: *mut store, items: *i32, n: i32)
+  |                                        ^^^^     --- C has `size_t`
+  |                                        |
+  |                                        C has `const int64_t *`
+  = note: in C: `void store_add(store *, const int64_t *, size_t)`
+  = help: write `fn store_add(s: *mut store, items: *i64, n: usize)`
+
+error: `store_total` is different in "store.h"
+ --> src/main.kr:8:34
+  |
+8 |     fn store_total(s: *store) -> i32
+  |                                  ^^^ C gives `int64_t`
+  = note: in C: `int64_t store_total(const store *)`
+  = help: write `fn store_total(s: *store) -> i64`
+
+error: `store_copy` is different in "store.h"
+ --> src/main.kr:9:8
+  |
+9 |     fn store_copy(s: *store, out: *mut i64) -> usize
+  |        ^^^^^^^^^^ C has 3 parameters
+  = note: in C: `size_t store_copy(const store *, int64_t *, size_t)`
+  = help: write `fn store_copy(s: *store, out: *mut i64, p3: usize) -> usize`
+
+error: `store_bytes` is different in "store.h"
+  --> src/main.kr:10:40
+   |
+10 |     fn store_bytes(s: *mut store, len: *mut usize) -> *u8
+   |                                        ^^^^^^^^^^ C has `unsigned int *`
+   = note: in C: `const unsigned char *store_bytes(store *, unsigned int *)`
+   = help: write `fn store_bytes(s: *mut store, len: *mut u32) -> *u8`
+
+error: `store_entry` is different in "store.h"
+  --> src/main.kr:11:23
+   |
+11 |     fn store_entry(s: *mut entry, number: i32) -> *mut store
+   |                       ^^^^^^^^^^                  ---------- C gives `struct entry *`
+   |                       |
+   |                       C has `store *`
+   = note: in C: `struct entry *store_entry(store *, int)`
+   = help: write `fn store_entry(s: *mut store, number: i32) -> *mut entry`
+
+error: `next_color` is different in "store.h"
+  --> src/main.kr:12:30
+   |
+12 |     fn next_color(c: i32) -> *u8
+   |                              ^^^ C gives `enum color`
+   = note: in C: `enum color next_color(enum color)`
+   = help: write `fn next_color(c: i32) -> i32`
+
+error: `turn` is different in "store.h"
+  --> src/main.kr:13:16
+   |
+13 |     fn turn(w: *i32) -> i32
+   |                ^^^^ C has `way`
+   = note: in C: `way turn(way)`
+   = help: write `fn turn(w: i32) -> i32`
+
+error: `by_value` is different in "store.h"
+  --> src/main.kr:14:20
+   |
+14 |     fn by_value(e: *entry) -> i32
+   |                    ^^^^^^ C has `struct entry`
+   = note: in C: `int by_value(struct entry)`
+   = note: Kraken can't use it yet, because of the type `struct entry`
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `each` is different in "store.h"
+  --> src/main.kr:15:16
+   |
+15 |     fn each(f: *u8)
+   |                ^^^ C has `void (*)(int)`
+   = note: in C: `void each(void (*)(int))`
+   = note: Kraken can't use it yet, because of the type `void (*)(int)`
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: the C function `gone` can't be used here
+  --> src/main.kr:16:8
+   |
+16 |     fn gone(x: i32) -> i32
+   |        ^^^^
+   = note: clang: 'gone' is unavailable: use half
+
+error: `print_all` is different in "store.h"
+  --> src/main.kr:17:37
+   |
+17 |     fn print_all(text: *u8, values: i32) -> i32
+   |                                     ^^^ C has `va_list`
+   = note: in C: `int print_all(const char *, va_list)`
+   = note: Kraken can't use it yet, because of the type `va_list`
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `sum_long` is different in "store.h"
+  --> src/main.kr:18:33
+   |
+18 |     fn sum_long(items: *i64, n: i32) -> i64
+   |                                 ^^^ C has `unsigned int`
+   = note: in C: `long sum_long(const long *, unsigned int)`
+   = help: write `fn sum_long(items: *i64, n: u32) -> i64`
+
+error: `half` is different in "store.h"
+  --> src/main.kr:19:8
+   |
+19 |     fn half(x: f64)
+   |        ^^^^ C gives `double`
+   = note: in C: `double half(double)`
+   = help: write `fn half(x: f64) -> f64`
+
+error: `halff` is different in "store.h"
+  --> src/main.kr:20:17
+   |
+20 |     fn halff(x: f64) -> f64
+   |                 ^^^ C has `float`
+   = note: in C: `float halff(float)`
+   = help: write `fn halff(x: f32) -> f64`
+
+error: `is_even` is different in "store.h"
+  --> src/main.kr:21:19
+   |
+21 |     fn is_even(n: i64) -> bool
+   |                   ^^^ C has `int`
+   = note: in C: `_Bool is_even(int)`
+   = help: write `fn is_even(n: i32) -> bool`
+
+error: C has no function `make_txt` in "store.h"
+  --> src/main.kr:22:8
+   |
+22 |     fn make_txt(out: *mut (*mut u8?)) -> i32
+   |        ^^^^^^^^
+   = help: did you mean `make_text`?
+
+error: `free_text` is different in "store.h"
+  --> src/main.kr:23:8
+   |
+23 |     fn free_text(p: *mut u8, n: i32)
+   |        ^^^^^^^^^ C has 1 parameter
+   = note: in C: `void free_text(void *)`
+   = help: write `fn free_text(p: *mut u8)`
+
+error: `TWICE` is different in "store.h"
+  --> src/main.kr:24:8
+   |
+24 |     fn TWICE(x: i32) -> u8
+   |        ^^^^^
+   = note: clang: implicit conversion loses integer precision: 'int' to 'unsigned char'
+
+error: `fill` is different in "store.h"
+  --> src/main.kr:25:8
+   |
+25 |     fn fill() -> i32
+   |        ^^^^ C has 3 parameters
+   = note: in C: `int fill(void *, int, size_t)`
+   = help: write `fn fill(p1: *mut u8, p2: i32, p3: usize) -> i32`
+

@@ -79,6 +79,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import tomllib
 import unicodedata
@@ -95,7 +96,7 @@ SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
 DEBUG = "kraken build --debug"
-MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
+MODULES = ["collections", "csv", "docs", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
 DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "regex", "toml", "website", "server"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
@@ -4302,8 +4303,8 @@ def refused(kraken, folder, name, code, want):
 class RunningServer:
     """Runs fuzz_server.kr. The times are in milliseconds."""
 
-    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None):
-        command = [program, *map(str, (read, write, shutdown, most))]
+    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None, tasks=None):
+        command = [program, *map(str, (read, write, shutdown, most) + ((tasks,) if tasks else ()))]
         if files:
             command = ["sh", "-c", f'ulimit -n {files}; exec "$0" "$@"', *command]
         self.has_leaks = program.endswith("-leaks")
@@ -4661,28 +4662,292 @@ def quiet_visitors(program):
     server = RunningServer(program, read=2000)
 
     def is_closed_in_time(requests):
+        # The clock starts before the last thing that the server can count from. Otherwise a busy computer makes the time
+        # look shorter than it was.
+        started = time.monotonic()
         with server.connect() as visitor:
             for i in range(requests):
                 if i:
                     time.sleep(1.2)
+                started = time.monotonic()
                 visitor.sendall(ask)
                 try:
                     receives(visitor, one)
                 except OSError:
                     return None
-            started = time.monotonic()
             try:
                 got = visitor.recv(1000)
             except OSError as e:
                 got = e
             took = time.monotonic() - started
         # It can take longer on a busy computer.
-        return None if got == b"" and 1.9 < took < 40 else f"after {requests} requests, the connection ended after {took} s with {got}"
+        return None if got == b"" and 2 <= took < 40 else f"after {requests} requests, the connection ended after {took} s with {got}"
 
     with concurrent.futures.ThreadPoolExecutor(60) as pool:
         bad += [problem for problem in pool.map(is_closed_in_time, [0, 1, 2, 3] * 10) if problem]
     problem = problem or server.stop()
     return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
+# How much `/shared` of fuzz_server.kr sends.
+SHARED_BYTES = 3_000_000
+
+
+def some_bytes(size):
+    """What fuzz_server.kr sends."""
+    return (bytes(range(251)) * (size // 251 + 1))[:size]
+
+
+def shared_content(program):
+    """Many visitors who get the same large content, and take it only later. They must not each need a copy."""
+    server = RunningServer(program)
+    before, memory = server.count(), resident_bytes(server.process.pid)
+    visitors = [server.connect() for _ in range(40)]
+    for visitor in visitors:
+        visitor.sendall(b"GET /shared HTTP/1.0\r\n\r\n")
+    # Each `count` counts too.
+    asked = 1
+    while server.count() < before + len(visitors) + asked:
+        asked += 1
+        time.sleep(0.02)
+    more = resident_bytes(server.process.pid) - memory
+    bad = []
+    if more > 40_000_000:
+        bad.append(f"{len(visitors)} visitors who wait for the same {SHARED_BYTES} bytes need {more} bytes")
+    for visitor in visitors:
+        with visitor:
+            if receive_all(visitor).split(b"\r\n\r\n", 1)[1] != some_bytes(SHARED_BYTES):
+                bad.append("a wrong answer")
+    problem = server.stop()
+    return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
+def steady_visitor(program):
+    """Somebody who takes a large response slowly, but never stops. The limit is 3 seconds for each part of it, and not
+    for all of it."""
+    server = RunningServer(program, write=3000)
+    size, want = 20_000_000, some_bytes(20_000_000)
+    problem = "the computer is too busy for this test"
+    for _ in range(20):
+        with server.connect() as visitor:
+            visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+            got, longest, last = bytearray(), 0, None
+            try:
+                while part := visitor.recv(1_000_000, socket.MSG_WAITALL):
+                    got += part
+                    time.sleep(0.25)
+                    now = time.monotonic()
+                    longest, last = max(longest, now - (last or now)), now
+            except OSError:
+                pass
+        if got.partition(b"\r\n\r\n")[2] == want:
+            problem = None
+            break
+        # Otherwise this program was too slow itself.
+        if longest < 1.5:
+            problem = f"somebody who reads slowly got only {len(got)} bytes"
+            break
+    return server.stop() or problem
+
+
+def stuck_visitors(program):
+    """Visitors who begin a request and then send nothing must not keep the others out, however many they are. Here only
+    5 tasks can live at once, so that a few visitors are enough on every computer."""
+    head, last = b"POST /echo/a HTTP/1.1\r\nhost: a\r\n", b"connection: close\r\n"
+    # What they send at first, and what is missing.
+    kinds = {
+        "a part of the first line": (b"PO", head[2:] + last + b"content-length: 3\r\n\r\nabc"),
+        "a part of a header": (head + b"x-some: th", b"ing\r\n" + last + b"content-length: 3\r\n\r\nabc"),
+        "a part of the body": (head + last + b"content-length: 3\r\n\r\na", b"bc"),
+        "a part of a chunk": (head + last + b"transfer-encoding: chunked\r\n\r\n3\r\nab", b"c\r\n0\r\n\r\n"),
+        "an empty line": (b"\r\n", head + last + b"content-length: 3\r\n\r\nabc"),
+        "a question": (head + last + b"expect: 100-continue\r\ncontent-length: 3\r\n\r\n", b"abc"),
+    }
+    server = RunningServer(program, tasks=5)
+    normal, problem, stuck = b"GET /echo/b HTTP/1.0\r\n\r\n", None, []
+    for name, (first, rest) in kinds.items():
+        for _ in range(12):
+            stuck.append((name, rest, server.connect()))
+            stuck[-1][2].sendall(first)
+        try:
+            if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
+                problem = f"a wrong answer while others have only sent {name}"
+        except OSError as err:
+            problem = f"no answer while others have only sent {name}: {err}"
+        if problem:
+            server.process.kill()
+            return problem
+    # Visitors who send one byte after the other must not keep a task either. If they did, a longer pause of this program
+    # would still free some tasks. So 50 others want an answer, which takes 3 seconds, and would take 35.
+    dripping, is_over = [server.connect() for _ in range(100)], threading.Event()
+    for visitor in dripping:
+        visitor.sendall(head + b"content-length: 1000000\r\n\r\n")
+
+    def drip():
+        end = time.monotonic() + 20
+        while not is_over.is_set() and time.monotonic() < end:
+            for visitor in dripping:
+                visitor.sendall(b"x")
+            time.sleep(0.0005)
+        is_over.set()
+
+    dripper = threading.Thread(target=drip)
+    dripper.start()
+    for _ in range(50):
+        time.sleep(0.05)
+        if not is_over.is_set():
+            server.ask(normal)
+    if is_over.is_set():
+        problem = "no answer while others send one byte after the other"
+    is_over.set()
+    dripper.join()
+    for visitor in dripping:
+        visitor.close()
+    # The rest arrives in two pieces with a pause, so each of them has to wait twice.
+    for _, rest, visitor in stuck:
+        visitor.sendall(rest[:1])
+    time.sleep(0.1)
+    for name, rest, visitor in stuck:
+        visitor.sendall(rest[1:])
+        got = receive_all(visitor)
+        visitor.close()
+        if not got.endswith(b"POST a  127.0.0.1 3\nabc") or got.count(b" 200 OK\r\n") != 1:
+            problem = f"a wrong answer after {name}: {got[:300]}"
+    # Visitors who don't close after the last answer. The server waits 1 second for them. If each of them kept a task
+    # for so long, this would take 75 seconds.
+    quiet = []
+    for _ in range(300):
+        quiet.append(server.connect())
+        quiet[-1].sendall(normal)
+    start = time.monotonic()
+    server.ask(normal)
+    if time.monotonic() - start > 40:
+        problem = problem or "visitors who don't close keep the others out"
+    for visitor in quiet:
+        visitor.close()
+    return server.stop() or problem
+
+
+def unread_replies(program):
+    """Visitors who don't read their answer must not keep the others out, and the server closes their connections after
+    about the limit. Others who only read late get everything, also if the server has to stop."""
+    # A busy Mac sometimes takes up to 1 MB more after 5 seconds, although nobody reads, and then the time starts again.
+    limit, size, want = 6, 8_000_000, some_bytes(8_000_000)
+    longest = limit + (8 if sys.platform == "darwin" else 2)
+    server = RunningServer(program, write=limit * 1000, tasks=5)
+    large, normal = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode(), b"GET /echo/b HTTP/1.0\r\n\r\n"
+    start = time.monotonic()
+    silent, late = ([server.connect() for _ in range(count)] for count in (30, 8))
+    for visitor in silent + late:
+        visitor.sendall(large)
+    problem = None
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        time.sleep(0.5)
+        try:
+            server.ask(normal)
+        except OSError as err:
+            problem = f"no answer while others don't read theirs: {err}"
+        if time.monotonic() - start > limit:
+            problem = "no answer while others don't read theirs"
+        time.sleep(max(0, start + 2 - time.monotonic()))
+        begin = time.monotonic()
+        got = list(pool.map(receive_all, late))
+        # Otherwise this program was too slow itself.
+        if begin - start < limit / 2 and any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
+            problem = problem or f"somebody who reads late got only {min(map(len, got))} bytes"
+        # A connection that is closed by now gives only what the system has kept.
+        time.sleep(max(0, start + longest - time.monotonic()))
+        held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if held:
+            problem = problem or f"after {longest} seconds, {held} of 30 connections were still open, although nobody read"
+        # Now the server has to stop while some still have to read.
+        for visitor in silent + late:
+            visitor.close()
+        last = [server.connect() for _ in range(8)]
+        for visitor in last:
+            visitor.sendall(large)
+        firsts = [visitor.recv(1000) for visitor in last]
+        time.sleep(0.2)
+        server.process.send_signal(signal.SIGTERM)
+        time.sleep(0.5)
+        begin = time.monotonic()
+        got = [first + rest for first, rest in zip(firsts, pool.map(receive_until_closed, last))]
+        if any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
+            problem = problem or f"at a stop, somebody got only {min(map(len, got))} bytes"
+    for visitor in last:
+        visitor.close()
+    return server.end() or problem
+
+
+def receive_until_closed(visitor):
+    """What arrives until the end, also if the other side has thrown the rest away."""
+    got = bytearray()
+    try:
+        while part := visitor.recv(1_000_000):
+            got += part
+    except OSError:
+        pass
+    return bytes(got)
+
+
+def stop_after_empty_lines(program):
+    """Somebody who has only sent an empty line has no request, so the server doesn't wait for one when it stops."""
+    server = RunningServer(program, shutdown=20_000)
+    visitors = [server.connect() for _ in range(20)]
+    server.count()
+    # It finds the empty lines and the signal at the same time.
+    server.process.send_signal(signal.SIGSTOP)
+    for visitor in visitors:
+        visitor.sendall(b"\r\n")
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGTERM)
+    server.process.send_signal(signal.SIGCONT)
+    problem = server.end()
+    for visitor in visitors:
+        visitor.close()
+    return problem
+
+
+def last_answers_at_stop(program):
+    """Visitors have 1 second to read their last answer, also if the server has to stop in this time."""
+    want = some_bytes(300_000)
+    for _ in range(20):
+        server = RunningServer(program)
+        visitors, got = [server.connect() for _ in range(10)], []
+        start = time.monotonic()
+        for visitor in visitors:
+            visitor.sendall(b"GET /large/300000 HTTP/1.0\r\n\r\n")
+        firsts = [visitor.recv(1000) for visitor in visitors]
+        time.sleep(0.2)
+        server.process.send_signal(signal.SIGTERM)
+        time.sleep(0.1)
+        for first, visitor in zip(firsts, visitors):
+            try:
+                # If the connection is closed already, this makes the system throw away what they haven't read.
+                visitor.sendall(b"x")
+                time.sleep(0.01)
+                got.append(first + receive_all(visitor))
+            except OSError as err:
+                got.append(str(err).encode())
+        took = time.monotonic() - start
+        for visitor in visitors:
+            visitor.close()
+        problem = server.end()
+        if problem:
+            return problem
+        if all(answer.partition(b"\r\n\r\n")[2] == want for answer in got):
+            return None
+        # Otherwise this program was too slow itself.
+        if took < 0.9:
+            return f"the server stopped, and visitors got only {sorted(map(len, got))} bytes of their last answer"
+    return "the computer is too busy for this test"
+
+
+def resident_bytes(pid):
+    if sys.platform == "linux":
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout) * 1024
 
 
 def rude_visitors(program, seed):
@@ -4697,7 +4962,7 @@ def rude_visitors(program, seed):
             if own.random() < 0.5:
                 # Ends the connection in a way that the other side gets an error.
                 visitor.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            request = own.choice([b"GET /large/3000000 HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /slow/20 HTTP/1.1\r\nhost: a\r\n\r\n", own.randbytes(200)])
+            request = own.choice([b"GET /large/3000000 HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /shared HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /slow/20 HTTP/1.1\r\nhost: a\r\n\r\n", own.randbytes(200)])
             try:
                 visitor.sendall(request[: own.randrange(len(request) + 1)] if own.random() < 0.5 else request)
                 if own.random() < 0.5:
@@ -4708,8 +4973,8 @@ def rude_visitors(program, seed):
                 pass
 
     def stays(size):
-        got = server.ask(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
-        if got.split(b"\r\n\r\n", 1)[1] != (bytes(range(251)) * (size // 251 + 1))[:size]:
+        got = server.ask(f"GET /{f'large/{size}' if size else 'shared'} HTTP/1.0\r\n\r\n".encode())
+        if got.split(b"\r\n\r\n", 1)[1] != some_bytes(size or SHARED_BYTES):
             bad.append(f"a wrong answer for {size} bytes")
 
     with concurrent.futures.ThreadPoolExecutor(20) as pool:
@@ -4792,13 +5057,6 @@ def crowded_server(program):
     if err.count("\n") > 5:
         return f"it repeats the same message\n{err[:2000]}"
     return None
-
-
-def resident_bytes(pid):
-    if sys.platform == "linux":
-        with open(f"/proc/{pid}/statm") as f:
-            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
-    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout) * 1024
 
 
 def memory_after_crashes(program):
@@ -5079,11 +5337,17 @@ def main():
                 jobs[f"random visitors {i + 1} ({kind})"] = pool.submit(random_visits, program, args.seed + i)
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
-            if kind == "fast":
-                # The others keep memory for some time to find mistakes.
-                jobs["memory after crashes"] = pool.submit(memory_after_crashes, program)
+            jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
+            jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
+            jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
+            jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
+            jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)
             jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
+            if kind == "fast":
+                # The others keep memory for some time to find mistakes.
+                jobs["shared content"] = pool.submit(shared_content, program)
+                jobs["memory after crashes"] = pool.submit(memory_after_crashes, program)
             jobs[f"rude visitors ({kind})"] = pool.submit(rude_visitors, program, args.seed)
             jobs[f"stopping server ({kind})"] = pool.submit(stopping_server, program, programs["server-fast"])
         jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])

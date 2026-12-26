@@ -1,5 +1,5 @@
 // Gets patterns and texts from run_tests.py in the file `regex.txt`, and prints all matches.
-import decode_hex from "encoding"
+import decode_hex from "std/encoding"
 import to_text from "http"
 import { Match, Regex, escape } from "regex"
 

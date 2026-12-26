@@ -33,7 +33,8 @@ REPO_DIR = os.path.abspath(os.path.join(FUZZ_DIR, "..", ".."))
 HARD_FAIL_RE = re.compile(
     r"MEMORY BUG|MEMORY\b|AddressSanitizer|ASAN |UBSAN |runtime error:|"
     r"LEAKED|LEAK \d|C ERROR|CERR |EMIT FAIL|\bEMIT\b|\bCRASH\b|"
-    r"O3 DIFFERS|OUTPUT want|panicked at|\bDIFF\b|\bTOOL\b|TIMEOUT|ACCEPTED"
+    r"O3 DIFFERS|OUTPUT want|panicked at|\bDIFF\b|\bTOOL\b|TIMEOUT|ACCEPTED|"
+    r"OUTPUT IS MISSING|NOTHING PRINTED|NO OUTPUT"
 )
 
 # Normal Kraken runtime panics (not memory errors or compiler bugs).
@@ -200,6 +201,31 @@ def check_filled(out):
     m = re.search(r"^(\d+) of (\d+) functions accepted", out, re.M)
     if m and int(m.group(1)) * 2 < int(m.group(2)):
         problems.append(f"only {m.group(1)} of {m.group(2)} functions were accepted")
+    return problems
+
+
+def check_crashes(out):
+    """For crashfuzz. Each program has to run, and some checks have to fail on purpose."""
+    m = re.search(r"^(\d+) of (\d+) programs ran, (\d+) checks failed on purpose, .*; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    ran, count, tried, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ ", l)]
+    if ran != count or not tried:
+        problems.append(f"{ran} of {count} programs ran, with {tried} checks that failed on purpose")
+    return problems
+
+
+def check_stored(out):
+    """For storefuzz.py, which writes three programs for each choice: two safe ones and a wrong one."""
+    m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    accepted, safe, refused, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    # About three in four safe programs are accepted, and more than half of the wrong ones have a safe twin that is accepted.
+    if accepted * 2 < safe or refused * 10 < safe:
+        problems.append(f"only {accepted} of {safe} safe programs were accepted, and only {refused} wrong ones say something")
     return problems
 
 
@@ -443,6 +469,16 @@ def main():
             "fillfuzz",
             [py, os.path.join(FUZZ_DIR, "fillfuzz.py"), kraken, os.path.join(tmp, "fill"), str(seed), str(cnt(13, 1))],
             check_filled,
+        ),
+        (
+            "crashfuzz",
+            [py, os.path.join(FUZZ_DIR, "crashfuzz.py"), kraken, os.path.join(tmp, "crash"), str(seed), str(cnt(12, 3))],
+            check_crashes,
+        ),
+        (
+            "storefuzz",
+            [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
+            check_stored,
         ),
         (
             "callfuzz",

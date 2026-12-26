@@ -707,6 +707,69 @@ Two limits, until a `kraken.toml` can say which folder is the top folder:
 
 ---
 
+### Calling C (`extern "C"`)
+
+```rust
+import "std/c"
+
+extern "C" from "sqlite3.h" {
+    struct sqlite3
+    fn sqlite3_open(path: *u8, db: *mut (*mut sqlite3?)) -> i32
+    fn sqlite3_errmsg(db: *mut sqlite3) -> *u8
+    fn sqlite3_close(db: *mut sqlite3) -> i32
+}
+
+pub struct Database {
+    handle: *mut sqlite3
+
+    auto fn close(self) { sqlite3_close(self.handle) }
+}
+
+pub fn open(path: &str) -> Database fails str {
+    let name = c.text(path) else { fail str("the path has a zero byte in it") }
+    let mut handle: *mut sqlite3? = none
+    let code = sqlite3_open(&name, &mut handle)
+    let db = Database(handle: handle else { fail str("out of memory") })
+    if code != 0 { fail c.read_text(sqlite3_errmsg(db.handle)) else str("unknown error") }
+    return db
+}
+```
+
+An `extern "C"` block declares functions and structs of C. Around them, a program normally has a small file like this one, and the rest of the program only sees `open` and `Database`.
+
+| C | Kraken |
+| --- | --- |
+| `int`, `unsigned int`, `long`, `size_t`, `double`, `_Bool` | `i32`, `u32`, `i64`, `usize`, `f64`, `bool` |
+| an `enum` | `i32` or `u32` |
+| `const char *`, `const void *` | `*u8` |
+| `char *`, `void *` | `*mut u8` |
+| `sqlite3 *` | `*mut sqlite3`, or `*mut sqlite3?` if it can be null, where null is `none` |
+| `sqlite3 **` | `*mut (*mut sqlite3?)` |
+
+- **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
+- **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
+- **A macro that is used like a function** can be declared like one, with the types that fit. If there is also a function with that name, Kraken calls the function.
+- **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
+- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
+- **Null:** if C gives null for a type without a `?`, that is a panic.
+- **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
+- **A value with a C pointer in it stays in its task**, because many C libraries don't allow anything else.
+- **What Kraken can't check:** that the C code itself is right, that a pointer still leads to something, that `read_text` and `read_bytes` don't read too far, and that C doesn't keep a pointer to a Kraken value after the call.
+
+The libraries and C files come from `kraken.toml`:
+
+```toml
+[c]
+link = ["sqlite3"]             # libraries
+sources = ["c/helper.c"]       # C files that are built with the program
+include = ["vendor/include"]   # folders with headers
+folders = ["vendor/lib"]       # folders with libraries
+```
+
+A header can also be in the folder of the Kraken file. Callbacks from C, structs with fields and constants of C aren't there yet. A small C file in `sources` can cover them.
+
+**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed.
+
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
 
 Kraken provides compile-time memory safety without a garbage collector and without Rust `'a` lifetime annotations.
