@@ -1834,6 +1834,19 @@ struct GenericCall {
     result: Ty,
 }
 
+/// The type whose `equals` decides whether two of these are the same. Two pointers are the same if
+/// their addresses are, but a `&[T]` compares its items.
+fn compared(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
+        Ty::Ref { mutable, inner } => match &**inner {
+            list @ Ty::List(_) if !mutable => compared(list),
+            _ => None,
+        },
+        _ => Some(ty),
+    }
+}
+
 impl GenericCall {
     /// Works out what the type parameters are, and whether a literal decided one of them. The order
     /// is the same as in `solve` in the checker: arguments, then the expected type, then literals.
@@ -4117,17 +4130,6 @@ impl Walker {
             }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-            // Two pointers are the same if their addresses are, but a `&[T]` compares its items.
-            fn compared(ty: &Ty) -> Option<&Ty> {
-                match ty {
-                    Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
-                    Ty::Ref { mutable, inner } => match &**inner {
-                        list @ Ty::List(_) if !mutable => compared(list),
-                        _ => None,
-                    },
-                    _ => Some(ty),
-                }
-            }
             let mut types = [&a, &b].into_iter().filter_map(compared);
             let equals = types.find_map(|ty| self.method_of(ty, "equals"));
             self.called.extend(equals.map(|id| (id, whole.span)));
@@ -5098,8 +5100,7 @@ impl Walker {
         }
         if method.name == "contains"
             && let Ty::List(item) | Ty::Array(item, _) = &target
-            && !matches!(item.as_ref(), Ty::Ref { .. })
-            && let Some(id) = self.method_of(item, "equals")
+            && let Some(id) = compared(item).and_then(|ty| self.method_of(ty, "equals"))
         {
             self.called.push((id, method.span));
         }
@@ -7016,6 +7017,10 @@ fn up() -> Up { return Up(n: 1) }
             (
                 "let xs = [up1]\nprint(xs[..1] != xs[1..], &xs == &xs, xs == xs)",
                 "xs[..1] != xs[1..] -> equals, &xs == &xs -> equals, xs == xs -> equals",
+            ),
+            (
+                "let xs = [[up1]]\nprint(xs.contains(&xs[0]), xs[0].contains(up2), [&up1].contains(&up2))",
+                "contains -> equals, contains -> equals",
             ),
             (
                 "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",
