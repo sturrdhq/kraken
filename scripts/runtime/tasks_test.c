@@ -477,6 +477,123 @@ static void full(void) {
     }
 }
 
+/* ---- Places ----
+ *
+ * Only a few tasks may live, so each start and each end is about the last free place. */
+
+static atomic_int places_used;
+static atomic_int places_most;
+
+static void uses_place(void) {
+    int most = atomic_load(&places_most);
+    CHECK(atomic_fetch_add(&places_used, 1) < most, "no more tasks than the limit");
+    CHECK(kr_tasks.live <= (size_t)most, "not even those that have not started yet");
+}
+
+/* Starts the next one, and ends. So at most one task of each chain waits in `spawn`. */
+static void place_chain(void* args) {
+    int more;
+    memcpy(&more, args, sizeof(more));
+    uses_place();
+    if (more-- > 0) kr_spawn(place_chain, &more, sizeof(more));
+    atomic_fetch_sub(&places_used, 1);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void place_thread(void* args) {
+    int n;
+    memcpy(&n, args, sizeof(n));
+    int none = 0;
+    for (int i = 0; i < n; i++) kr_spawn(place_chain, &none, sizeof(none));
+    atomic_fetch_add(&ended, 1);
+}
+
+static void places_are_free(void) {
+    kr_tasks_lock();
+    CHECK(kr_tasks.live == 0 && kr_tasks.waiting == 0, "all places are free");
+    CHECK(!kr_tasks.full && kr_tasks.spawn_first == NULL, "nobody waits for one");
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+static void waits_at_gate(void* args) {
+    (void)args;
+    gate_wait();
+    atomic_fetch_add(&ended, 1);
+}
+
+static void places(void) {
+    /* A thread waits for the only place. */
+    int one = 1;
+    atomic_store(&places_most, 1);
+    kr_tasks_limit(1);
+    kr_spawn(waits_at_gate, NULL, 0);
+    wait_for(&arrived, 1);
+    kr_spawn_os(place_thread, &one, sizeof(one));
+    while (!kr_tasks.full) kr_time_sleep_ms(1);
+    gate_open();
+    all_end(3);
+    places_are_free();
+
+    /* More tasks than a new limit allows. After them, no more threads than that may be awake. */
+    kr_tasks_limit(8);
+    for (int i = 0; i < 8; i++) kr_spawn(waits_at_gate, NULL, 0);
+    wait_for(&arrived, 8);
+    kr_tasks_limit(2);
+    gate_open();
+    all_end(8);
+    nobody_is_stuck();
+    places_are_free();
+
+    int links = SLOW ? 3000 : 30000;
+    int threads = links / 5;
+    for (int round = 0; round < 3; round++) {
+        /* With two chains and three places, one task can always go on. At the moment when a task
+         * has ended, but nobody has its place yet, it must not look as if all of them wait. */
+        atomic_store(&places_most, round == 2 ? 6 : 3);
+        kr_tasks_limit(3);
+        for (int i = 0; i < 2; i++) kr_spawn(place_chain, &links, sizeof(links));
+        for (int i = 0; i < 2 && round > 0; i++) kr_spawn_os(place_thread, &threads, sizeof(threads));
+        int all = 2 * (links + 1) + (round > 0 ? 2 * (threads + 1) : 0);
+        for (size_t most = 3; round == 2 && atomic_load(&ended) < all; most = most % 6 + 1) {
+            if (most >= 3) kr_tasks_limit(most);
+            kr_time_sleep_ms(1);
+        }
+        all_end(all);
+        places_are_free();
+    }
+}
+
+/* The third chain takes the last free place at any moment. Then all of them wait. */
+static void places_all_wait(void) {
+    int links = 1000000000;
+    alarm(100); /* if nobody finds out */
+    atomic_store(&places_most, 3);
+    kr_tasks_limit(3);
+    for (int i = 0; i < 2; i++) kr_spawn(place_chain, &links, sizeof(links));
+    kr_time_sleep_ms(kr_time_timer_ns() / 1000 % 20);
+    kr_spawn(place_chain, &links, sizeof(links));
+    kr_tasks_wait(-1);
+}
+
+/* Two wait, and then the last one that could go on ends. The new limit gives them no place. */
+static void places_after_the_last(void) {
+    int one = 1;
+    alarm(100);
+    atomic_store(&places_most, 3);
+    kr_tasks_limit(3);
+    kr_spawn(waits_at_gate, NULL, 0);
+    wait_for(&arrived, 1);
+    for (int i = 0; i < 2; i++) kr_spawn(place_chain, &one, sizeof(one));
+    for (size_t waiting = 0; waiting < 2; kr_time_sleep_ms(1)) {
+        kr_tasks_lock();
+        waiting = kr_tasks.waiting;
+        kr_sys_unlock(&kr_tasks.lock);
+    }
+    kr_tasks_limit(2);
+    gate_open();
+    kr_tasks_wait(-1);
+}
+
 /* ---- Limits ---- */
 
 static void sleeps(void* args) {
@@ -1068,6 +1185,8 @@ static void waits_for_all(void* args) {
 }
 
 static void panics(const char* what) {
+    if (strcmp(what, "places") == 0) places_all_wait();
+    if (strcmp(what, "last_place") == 0) places_after_the_last();
     if (strncmp(what, "os_", 3) == 0) {
         int which = strcmp(what, "os_arrays") == 0;
         if (strcmp(what, "os_wait") == 0) kr_spawn_os(waits_for_all, NULL, 0);
@@ -1105,6 +1224,8 @@ int main(int argc, char** argv) {
         blocked();
     } else if (strcmp(mode, "full") == 0) {
         full();
+    } else if (strcmp(mode, "places") == 0) {
+        places();
     } else if (strcmp(mode, "limits") == 0) {
         limits();
     } else if (strcmp(mode, "os_threads") == 0) {

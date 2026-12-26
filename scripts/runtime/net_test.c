@@ -1171,6 +1171,11 @@ static void park_crowd(int most) {
         pair(&a[i], &b[i]);
         park_it(a[i], 60000, &s[i]);
     }
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        CHECK(kr_limits[i].len < 10, "their limits are not all in the same few lists");
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
     for (int i = 0; i < 100; i++) CHECK(kr_net_write(b[i], lit("x"), 1000) == 0, "write");
     for (int i = 0; i < 100; i++) {
         starts_with(&s[i], 0);
