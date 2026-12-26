@@ -1247,7 +1247,7 @@ static void waits_for_the_free(void* args) {
 
 /* The others go on while it calculates or yields. */
 static void crowd_lets_others_go_on(bool one) {
-    free_yields = 1000;
+    free_yields = INT_MAX;
     for (int how = HOLDER_YIELDS; how <= HOLDER_CALCULATES; how++) {
         for (int k = 0; k < 4; k++) {
             CrowdHold h = {(CrowdHolder)how, 1000};
@@ -1257,8 +1257,42 @@ static void crowd_lets_others_go_on(bool one) {
         }
     }
     if (getenv("SHOW") != NULL) printf("%d yields\n", free_yields);
-    CHECK(!one || free_yields <= 2, "after it yields, all that are ready have their turn");
+#if defined(KR_CLEANS_UP)
+    int most = 1100 * 8 + 100; /* it has a lock, so the others have every eighth turn */
+#else
+    int most = 2;
+#endif
+    CHECK(!one || free_yields <= most, "after it yields, all that are ready have their turn");
 }
+
+#if defined(KR_CLEANS_UP)
+static int begun_while_yielding;
+
+static void yields_with_lock(void* args) {
+    int others = *(int*)args;
+    kr_mutex_lock(crowd_lock);
+    for (int i = 0; i < others; i++) kr_spawn(other_is_free, NULL, 0);
+    for (int i = 0; i < 160; i++) kr_task_yield();
+    begun_while_yielding = atomic_load(&crowd_free);
+    kr_mutex_unlock(crowd_lock);
+}
+
+/* With one worker. Whoever yields with a lock goes on before all the new tasks, but not all the time. */
+static void crowd_yields_with_lock(bool show) {
+    int least = 1000;
+    for (int round = 0; round < 10; round++) {
+        /* All of a few are in the queue of the worker. Of many, some are in the list for all workers. */
+        int others = round % 2 == 0 ? 100 : 1000;
+        atomic_store(&crowd_free, 0);
+        kr_spawn(yields_with_lock, &others, sizeof(others));
+        CHECK(kr_tasks_wait(60000), "all of them end");
+        CHECK(begun_while_yielding >= 10, "the others have a turn while somebody yields with a lock");
+        if (begun_while_yielding < least) least = begun_while_yielding;
+    }
+    if (show) printf("%d new tasks began while one yielded 160 times with a lock\n", least);
+    CHECK(least <= 40, "whoever yields with a lock is back soon");
+}
+#endif
 
 #define CROWD_TASKS 4000
 static KrMutex turns_lock;
@@ -1574,14 +1608,15 @@ static void crowd(void) {
     turns_lock = kr_mutex_new();
     bool show = getenv("SHOW") != NULL;
     for (int one = 0; one < 2; one++) {
-        /* Another program can stop a thread for some time, so the best of a few rounds counts here. */
+        /* Other programs can stop a thread for some time. On a very busy computer, that happens in two of three
+         * rounds. So the best of many counts here. */
         int least = 3000;
 #if defined(KR_TASKS_TSAN)
         crowd_goes_away(0); /* the lock is so slow here that everybody has to wait for it */
         least = 0;
 #endif
         for (int after_us = 0; after_us <= 300; after_us += 300) {
-            for (int round = 0; round < 8 && least > 400; round++) {
+            for (int round = 0; round < 24 && least >= 600; round++) {
                 int most = crowd_goes_away(after_us);
                 if (show) printf("one %d, after %d: at most %d at once\n", one, after_us, most);
                 if (most < least) least = most;
@@ -1616,6 +1651,9 @@ static void crowd(void) {
         if (one) {
             crowd_woken_in_turn();
             crowd_gives_the_lock(show);
+#if defined(KR_CLEANS_UP)
+            crowd_yields_with_lock(show);
+#endif
             crowd_given_is_ready();
             /* It also depends on when the worker has last looked at the others. So the worst of a few rounds
              * counts. */

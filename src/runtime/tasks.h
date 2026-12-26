@@ -209,6 +209,7 @@ typedef struct KrTask {
 typedef enum KrTaskStop {
     KR_STOP_WAITS,
     KR_STOP_YIELDS,
+    KR_STOP_YIELDS_WITH_LOCK,
     KR_STOP_ENDED,
 } KrTaskStop;
 
@@ -261,6 +262,7 @@ typedef struct KrWorker {
     KrTask* now;
     KrTaskStop stop;
     bool went_first; /* its last task was one of KR_FIRST */
+    unsigned holder_yields; /* so often a task with a lock has yielded here */
     uintptr_t low;   /* its own stack */
     uintptr_t high;
     uint8_t* spare; /* the stack of a task that has ended, see `kr_stack_end`, or NULL */
@@ -1261,6 +1263,11 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
         kr_task_clean_up(w, t);
     } else if (why == KR_STOP_YIELDS) {
         kr_task_ready_as(t, KR_IN_TURN);
+    } else if (why == KR_STOP_YIELDS_WITH_LOCK) {
+        /* Others may wait for its lock. So it goes on before new tasks begin, which could want the lock too.
+         * But every eighth time, one of the others is next, because it may wait for that one. */
+        if (++w->holder_yields % 8u != 0) w->went_first = false;
+        kr_task_ready_as(t, KR_FIRST);
     } else {
         /* From this moment on, somebody else can run it, so do not touch it again. Unless
          * it was already woken up while it was stopping. */
@@ -1628,8 +1635,12 @@ KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
 /* Lets others go first, if there are any. */
 KR_UNUSED static void kr_task_yield(void) {
     KrTask* t = kr_task_here();
+    bool has_lock = false;
+#if defined(KR_CLEANS_UP)
+    has_lock = t != NULL && t->crashes.off > 0;
+#endif
     if (t == NULL) sched_yield();
-    else kr_task_stop(t, KR_STOP_YIELDS);
+    else kr_task_stop(t, has_lock ? KR_STOP_YIELDS_WITH_LOCK : KR_STOP_YIELDS);
 }
 
 /* Like `kr_time_sleep_ms`, but a task does not keep its thread. */
