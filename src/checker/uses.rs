@@ -6,21 +6,31 @@ use super::*;
 pub(super) struct Uses<'a> {
     /// Every statement, in the order of the text. One inside another comes after it.
     stmts: Vec<StmtAt>,
-    /// The number of each statement in `stmts`, by its address.
-    numbers: HashMap<usize, usize>,
+    blocks: Vec<BlockAt>,
+    /// The numbers of the statements of the first block, then those of the second one, and so on.
+    numbers: Vec<u32>,
+    /// Where the statements of each block are in memory, in order, and the number of the block.
+    addresses: Vec<(usize, u32)>,
     /// The numbers of the innermost statements around each use of a name, in order.
-    names: HashMap<&'a str, Vec<usize>>,
-    /// Which statement of a block never gets to the next one, by the number of the block.
-    ends: HashMap<usize, usize>,
+    names: HashMap<&'a str, Vec<u32>>,
 }
 
 struct StmtAt {
-    /// The number of the first statement in the same block. No other block has the same one.
-    block: usize,
+    /// The number of the block that it is in.
+    block: u32,
     /// Which statement of that block it is.
-    index: usize,
-    /// The statement around that block.
-    around: Option<usize>,
+    index: u32,
+}
+
+/// A block that isn't empty.
+struct BlockAt {
+    /// Where its statements begin in `numbers`.
+    first: u32,
+    len: u32,
+    /// Which of its statements never gets to the next one.
+    end: Option<u32>,
+    /// The number of the statement around it.
+    around: Option<u32>,
 }
 
 impl<'a> Uses<'a> {
@@ -32,45 +42,60 @@ impl<'a> Uses<'a> {
             numbers.sort_unstable();
             numbers.dedup();
         }
+        uses.addresses.sort_unstable();
         uses
+    }
+
+    /// The block that the statements are in, and which one of that block comes first.
+    /// There is none if it isn't a part of the function that this is for.
+    fn place(&self, stmts: &[Stmt]) -> Option<StmtAt> {
+        let address = address(stmts.first()?);
+        let after = self.addresses.partition_point(|(start, _)| *start <= address);
+        let (start, block) = self.addresses[after.checked_sub(1)?];
+        let index = (address - start) / size_of::<Stmt>();
+        (index < self.blocks[block as usize].len as usize).then_some(StmtAt { block, index: index as u32 })
     }
 
     /// The first of `stmts` from `from` on that mentions `name`.
     fn next(&self, stmts: &[Stmt], from: usize, name: &str) -> Option<usize> {
-        let stmt = stmts.get(from)?;
-        let Some(&first) = self.numbers.get(&address(stmt)) else {
-            // Not a part of the function that this is for.
+        let rest = stmts.get(from..).filter(|rest| !rest.is_empty())?;
+        let Some(StmtAt { block, index }) = self.place(rest) else {
             return Some(from);
         };
+        let first = self.numbers[(self.blocks[block as usize].first + index) as usize];
         let numbers = self.names.get(name)?;
-        let mut at = *numbers.get(numbers.partition_point(|number| *number < first))?;
+        let use_at = *numbers.get(numbers.partition_point(|number| *number < first))?;
         // The use can be deep inside one of the statements, or behind the block.
-        while self.stmts[at].block != self.stmts[first].block {
-            at = self.stmts[at].around?;
+        let mut at = &self.stmts[use_at as usize];
+        while at.block != block {
+            at = &self.stmts[self.blocks[at.block as usize].around? as usize];
         }
-        let found = from + self.stmts[at].index - self.stmts[first].index;
+        let found = from + (at.index - index) as usize;
         (found < stmts.len()).then_some(found)
     }
 
     /// The first of `stmts` that never gets to the next one, like a `return`.
     pub(super) fn end(&self, stmts: &[Stmt]) -> Option<usize> {
-        let Some(&first) = self.numbers.get(&address(stmts.first()?)) else {
+        let Some(StmtAt { block, index }) = self.place(stmts) else {
             return end_of(stmts);
         };
-        let StmtAt { block, index, .. } = self.stmts[first];
-        let end = self.ends.get(&block)?.checked_sub(index)?;
+        let end = self.blocks[block as usize].end?.checked_sub(index)? as usize;
         (end < stmts.len()).then_some(end)
     }
 
-    fn add_block(&mut self, block: &'a Block, around: Option<usize>) {
-        let first = self.stmts.len();
-        if let Some(end) = end_of(&block.stmts) {
-            self.ends.insert(first, end);
-        }
+    fn add_block(&mut self, block: &'a Block, around: Option<u32>) {
+        let Some(start) = block.stmts.first() else {
+            return;
+        };
+        let (first, len, number_of_block) = (self.numbers.len(), block.stmts.len(), self.blocks.len() as u32);
+        let end = end_of(&block.stmts).map(|end| end as u32);
+        self.blocks.push(BlockAt { first: first as u32, len: len as u32, end, around });
+        self.addresses.push((address(start), number_of_block));
+        self.numbers.resize(first + len, 0);
         for (index, stmt) in block.stmts.iter().enumerate() {
-            let number = self.stmts.len();
-            self.stmts.push(StmtAt { block: first, index, around });
-            self.numbers.insert(address(stmt), number);
+            let number = self.stmts.len() as u32;
+            self.stmts.push(StmtAt { block: number_of_block, index: index as u32 });
+            self.numbers[first + index] = number;
             match &stmt.kind {
                 StmtKind::Let { name, value, .. } => {
                     self.add_name(&name.name, number);
@@ -92,12 +117,12 @@ impl<'a> Uses<'a> {
         }
     }
 
-    fn add_name(&mut self, name: &'a str, number: usize) {
+    fn add_name(&mut self, name: &'a str, number: u32) {
         self.names.entry(name).or_default().push(number);
     }
 
     /// Adds the names in an expression of the statement `number`.
-    fn add_expr(&mut self, expr: &'a Expr, number: usize) {
+    fn add_expr(&mut self, expr: &'a Expr, number: u32) {
         match &expr.kind {
             ExprKind::Ident(name) => self.add_name(name, number),
             ExprKind::Literal(_) => {}
