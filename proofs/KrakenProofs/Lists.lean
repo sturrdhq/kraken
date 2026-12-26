@@ -95,6 +95,77 @@ def callAll : List Stmt := keeper ++ [letv (borrow true strs (var 0 [])), letv (
 -- without `from xs` in the signature, the body is refused
 #guard !checkFn [] { allOf with ghosts := [kept strs [], kept muts []], params := [.new (.ref true strs) [mut0 0], .new (.ref true muts) [⟨1, [], false, false, true, false, []⟩]] }
 
+/-! ## Fields of the items of a `&mut` loop
+
+`for x in &mut xs { kept.push(&mut x.s) }`. At the end of a round, `x` is gone. What `kept` has was made from `x`, but it points
+into `xs`, and so only `xs` stays locked. The next `x` is another item. -/
+
+/-- struct Item { s: str, n: int } -/
+abbrev row := Ty.pair str .int
+/-- let xs = [Item("", 1), Item("", 2)], in variable 0; let kept: [&mut str] = [], in variable 7; let n = 9 -/
+def rows : List Stmt := [letv (new row), letv (new .int), letv (int 1), letv (pair 1 2), push (var 0 []) 3, letv (new .int), letv (int 2),
+  letv (pair 4 5), push (var 0 []) 6, letv (new (.ref true str)), letv (int 9)]
+/-- kept.push(&mut x.s), where the next variable is `n` -/
+def keepS (x n : Nat) : List Stmt := [letv (borrow true str (deref x [a])), push (var 7 []) n]
+/-- for x in &mut xs { body }, where `x` is variable 11 -/
+def overRows (body : List Stmt) : List Stmt := rows ++ [forIn true row (var 0 []) 9 body]
+/-- kept[i].push(5), where the next variable is `k`. This adds three variables. -/
+def useS (i : Int) (k : Nat) : List Stmt := [letv (int i), letv (item true (.ref true str) (var 7 []) k), letv (int 5), push (deref (k + 1) [go]) (k + 2)]
+/-- xs[i].s.len(). This adds three variables too. -/
+def readS (i : Int) (k : Nat) : List Stmt := [letv (int i), letv (item false row (var 0 []) k), letv (len (deref (k + 1) [a]))]
+
+#guard good (overRows (keepS 11 12) ++ useS 1 9 ++ useS 0 12 ++ readS 0 15 ++ readS 1 18)
+-- the list, while parts of its items are kept: xs = []; kept[0].push(n)
+#guard bad (overRows (keepS 11 12) ++ [letv (new row), assign 0 9] ++ useS 0 10) .fault
+-- also after a `break`, which can only come after a part was kept
+#guard good (overRows (keepS 11 12 ++ [.exit 1]) ++ useS 0 9 ++ readS 0 12)
+#guard bad (overRows (keepS 11 12 ++ [.exit 1]) ++ [letv (new row), assign 0 9] ++ useS 0 10) .fault
+-- if x.n .. { kept.push(&mut x.s); continue }; kept.push(&mut x.s)
+#guard good (overRows [letv (copy (deref 11 [b])), ite 12 (prog (keepS 11 13 ++ [.exit 1])) skip, prog (keepS 11 13)] ++ useS 0 9)
+#guard good (overRows [letv (copy (deref 11 [b])), .ite 12 (prog (keepS 11 13 ++ [.exit 0])) skip, prog (keepS 11 13)] ++ useS 1 9)
+-- the same part twice in one round: kept.push(&mut x.s); kept.push(&mut x.s)
+#guard badLast (overRows (keepS 11 12 ++ keepS 11 13))
+-- an inner loop has the same `x`: for i in 0..2 { kept.push(&mut x.s) }
+#guard badLast (overRows [letv (int 2), .while 12 (prog (keepS 11 13 ++ [letv (int (-1)), letv (add 12 14), assign 12 15]))])
+-- changing `x` after a part was kept: kept.push(&mut x.s); x.s.push(n)
+#guard badLast (overRows (keepS 11 12 ++ [push (deref 11 [a]) 8]))
+-- two parts of each item: kept.push(&mut x.s); more.push(&mut x.n)
+#guard good (rows ++ [letv (new (.ref true .int)), forIn true row (var 0 []) 10 (keepS 12 13 ++ [letv (borrow true .int (deref 12 [b])), push (var 9 []) 14])]
+  ++ useS 1 10 ++ [letv (int 0), letv (item true (.ref true .int) (var 9 []) 13), store (deref 14 [go]) 8] ++ readS 1 15)
+-- a `&` loop: for x in &xs { more.push(&x.s); more.push(&x.s) }, and then xs[0].s.len()
+#guard good (rows ++ [letv (new (.ref false str)), forIn false row (var 0 []) 10 [letv (borrow false str (deref 12 [a])), push (var 9 []) 13,
+  letv (borrow false str (deref 12 [a])), push (var 9 []) 14]] ++ readS 0 10 ++ [letv (item false (.ref false str) (var 9 []) 10), letv (len (deref 13 [go]))])
+
+/-- let ys = [move xs], in variable 9. `Item` lists in a list. -/
+def grid : List Stmt := rows ++ [letv (new (.own row)), push (var 9 []) 0]
+/-- for x in &mut ys { for y in &mut *x { kept.push(&mut y.s) }; after } -/
+def overGrid (after : List Stmt) : List Stmt := grid ++ [forIn true (.own row) (var 9 []) 10 (forIn true row (deref 12 []) 13 (keepS 15 16) :: after)]
+#guard good (overGrid [] ++ useS 1 10 ++ [letv (len (var 9 []))])
+#guard bad (overGrid [] ++ [letv (new (.own row)), assign 9 10] ++ useS 0 11) .fault
+-- *x = [], while parts of the items in it are kept
+#guard bad (overGrid [letv (new row), store (deref 12 []) 13] ++ useS 0 10) .fault
+
+-- fn all(xs: &mut [Item], out: &mut [&mut str] from xs) { for x in &mut *xs { out.push(&mut x.s) } }
+def allS : Fn where
+  ghosts := [kept (.own row) [], kept muts [{ mut0 0 with deep := true, src := [.inn, .hd] }]]
+  ret := nothing
+  params := [.new (.ref true (.own row)) [mut0 0], .new (.ref true muts) [⟨1, [], false, false, true, false, []⟩]]
+  body := forIn true row (deref 1 []) 3 [letv (borrow true str (deref 5 [a])), push (deref 2 []) 6]
+#guard checkFn [] allS
+#guard goodF [allS] (rows ++ [letv (borrow true (.own row) (var 0 [])), letv (borrow true muts (var 7 [])), call 0 [9, 10]] ++ useS 1 12 ++ readS 1 15)
+
+-- fn next(self: &mut Item) -> &mut Item gives the same item every time: loop { let x = next(&mut it); kept.push(&mut x.s) }
+def sameItem : Fn where
+  ghosts := [kept row []]
+  ret := .new (.ref true row) [mut0 0]
+  params := [.new (.ref true row) [mut0 0]]
+  body := .seq (letv (borrow true row (deref 1 []))) (assign 0 2)
+#guard checkFn [] sameItem
+#guard goodF [sameItem] [letv (new .int), letv (int 1), letv (pair 0 1), letv (int 2), .while 3 (prog [letv (borrow true row (var 2 [])), call 0 [4],
+  letv (len (deref 5 [a])), letv (int (-1)), letv (add 3 7), assign 3 8])]
+#guard badF [sameItem] (rows ++ [letv (new .int), letv (int 1), letv (pair 9 10), letv (int 2), .while 12 (prog ([letv (borrow true row (var 11 [])), call 0 [13]] ++
+  keepS 14 15 ++ [letv (int (-1)), letv (add 12 16), assign 12 17]))] ++ useS 0 13 ++ useS 1 16) .clean
+
 /-! ## `replace(&mut place, value)`
 
 For a place in a list or behind a pointer, this is `Stmt.swap`. For a variable `x`, it is `let old = x; x = value`. -/

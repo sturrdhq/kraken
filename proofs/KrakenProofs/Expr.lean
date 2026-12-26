@@ -302,6 +302,44 @@ theorem itemPath_apart {i j : Nat} (h : i ≠ j) : Apart (itemPath i) (itemPath 
       have := ih (j := j) fun h1 => h (by rw [h1])
       simpa only [itemPath, List.replicate_succ, List.cons_append, Apart.cons, true_implies] using this
 
+theorem itemPath_inj {i j : Nat} (h : itemPath i = itemPath j) : i = j :=
+  Classical.byContradiction fun hne => (itemPath_apart hne).1 (h ▸ List.prefix_refl _)
+
+/-- A part of a list of pointers is one too. It has nothing to free, and each pointer in it is in the list, `i` items further on. -/
+theorem slice_ok {xs : Val} {m : Bool} {t : Ty} (h : xs.wt true (.ref m t)) (i n : Nat) : (xs.slice i n).wt true (.ref m t) ∧
+    (∀ c, xs.cnt c = 0) ∧ (∀ c, (xs.slice i n).cnt c = 0) ∧ xs.onlyPtrs = true ∧
+    ∀ ρ q, (xs.slice i n).get ρ = some (.ptr q) → ∃ k, ρ = itemPath k ∧ xs.get (itemPath (i + k)) = some (.ptr q) := by
+  have next : ∀ {a b : Val} {k : Nat}, (Val.cons a b).get (itemPath (k + 1)) = b.get (itemPath k) := fun {a b k} => by
+    simp [itemPath, List.replicate_succ, Val.get]
+  induction xs generalizing i n with
+  | cons a b _ ih =>
+    simp only [Val.wt] at h
+    obtain ⟨ha, hb⟩ := h
+    cases a <;> simp only [Val.wt] at ha
+    rename_i p
+    cases i with
+    | succ i =>
+      obtain ⟨h1, h2, h3, h4, h5⟩ := ih hb i n
+      refine ⟨h1, fun c => by simp [Val.cnt, h2], h3, h4, fun ρ q hq => ?_⟩
+      obtain ⟨k, h6, h7⟩ := h5 ρ q hq
+      exact ⟨k, h6, by rw [show i + 1 + k = i + k + 1 by omega, next]; exact h7⟩
+    | zero => cases n with
+      | zero =>
+        obtain ⟨_, h2, _, h4, _⟩ := ih hb 0 0
+        exact ⟨trivial, fun c => by simp [Val.cnt, h2], fun _ => rfl, h4, fun ρ q hq => by cases ρ <;> simp [Val.slice, Val.get] at hq⟩
+      | succ n =>
+        obtain ⟨h1, h2, h3, h4, h5⟩ := ih hb 0 n
+        refine ⟨⟨ha, h1⟩, fun c => by simp [Val.cnt, h2], fun c => by simp [Val.slice, Val.cnt, h3], h4, fun ρ q hq => ?_⟩
+        rcases ρ with _ | ⟨s, ρ⟩
+        · cases hq
+        · cases s <;> simp only [Val.slice, Val.get, reduceCtorEq] at hq
+          · obtain ⟨rfl, h6⟩ := ptr_get hq
+            cases h6; exact ⟨0, rfl, rfl⟩
+          · obtain ⟨k, rfl, h6⟩ := h5 ρ q hq
+            exact ⟨k + 1, by simp [itemPath, List.replicate_succ], by rw [← Nat.add_assoc, next]; exact h6⟩
+  | nil => exact ⟨trivial, fun _ => rfl, fun _ => rfl, rfl, fun ρ q hq => by cases ρ <;> simp [Val.slice, Val.get] at hq⟩
+  | _ => simp only [Val.wt] at h
+
 /-- Something in a list or an enum that was reached. -/
 theorem Reach.into {k : Nat} {Γ : Env} {s : St} {m : Bool} {l : Loc} {F : Trail} {T : List Spot} {t t1 : Ty}
     (hr : Reach k Γ s m [] l F T t) {w : List Step} {u : Val} {c' : Nat}
@@ -683,6 +721,42 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
       · subst h5; simp [Val.cnt, p2, Mem.set, h.fresh _ (Nat.le_refl _)]
       · simp [Val.cnt, p2, Mem.set, h5, Ne.symm h5]
     · simp only [Mem.set]; rw [ite_eq_right (by omega)]; exact h.fresh c' (by omega)
+  | slice y i j =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨Γ1, h1, Γ2, h2, B0, h3, ⟨Γ3, inf⟩, h4, h5⟩ := hc
+    obtain ⟨e1, l1, _, inv1, n1, hn1⟩ := checkInt_ok hC h h1
+    obtain ⟨e2, l2, _, inv2, n2, hn2⟩ := checkInt_ok hC inv1 h2
+    obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC e2 inv2 h3 h4
+    dsimp only at h5
+    split at h5
+    case h_2 => cases h5
+    rename_i m t ht
+    obtain ⟨f1, f2, f3, f4⟩ := give_ok hC g1 h5
+    rw [ht] at hw
+    generalize s.vals (C.b + y) = v at t1 hw inv
+    cases v <;> simp only [Val.wt] at hw
+    rename_i c t' xs
+    obtain ⟨rfl, hw⟩ := hw
+    have hc : s.mem c = true := inv.buffer (x := (C.conc Γ3).length) (P := []) (c0 := 0) (c1 := 0) (t := .ref m t) (xs := xs) (by simp) (by
+      rw [hold_vals, ite_eq_left (by exact hn.symm)]; rfl)
+    obtain ⟨w1, w2, w3, w4, w5⟩ := slice_ok hw n1.toNat (n2 - n1).toNat
+    simp only [Rhs.shift, eval, hn1, hn2, t1, need, Out.bind, hc, w4, Bool.and_self, ite_true]
+    refine ⟨f1, by rw [f2, g2, ← l2.len, ← l1.len], ?_⟩
+    split
+    case isFalse => trivial
+    refine ⟨rfl, ?_⟩
+    rw [f4]
+    refine inv.reshape (w := .own c _ _) (j := .new inf.ty _) (m' := s.mem) (nx := s.next) (Nat.le_of_eq hn) (good_of_ok hok) rfl
+      (by rw [ht]; exact ⟨rfl, w1⟩) f3 (fun _ => by simp only [Val.cnt, w2, w3]; rfl) h.fresh (Nat.le_refl _)
+      (fun r r0 => ∃ k, r = .inn :: itemPath k ∧ r0 = .inn :: itemPath (n1.toNat + k)) (fun r q hq => ?_) ?_
+    · rcases r with _ | ⟨a, r⟩
+      · cases hq
+      · cases a <;> simp only [Val.get, reduceCtorEq] at hq
+        obtain ⟨k, rfl, h6⟩ := w5 r q hq
+        exact ⟨_, ⟨k, rfl, rfl⟩, h6, fun _ _ _ hd => hd.same (by simp)⟩
+    · rintro _ _ _ ⟨k, rfl, h6⟩ ⟨k', rfl, h7⟩
+      have := itemPath_inj (List.cons.inj (h6.symm.trans h7)).2
+      rw [show k = k' by omega]
   | pop pl =>
     simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
     obtain ⟨⟨Γ1, t', T⟩, h1, h2⟩ := hc
