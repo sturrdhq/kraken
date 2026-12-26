@@ -351,6 +351,8 @@ fn accept_one[A](
 fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     when reason {
         Ready {}
+        // A request can have arrived just before that, and it still gets an answer.
+        Stopped { stream.wait(0) else _ { return } }
         _ { return }
     }
     let mut stream = stream
