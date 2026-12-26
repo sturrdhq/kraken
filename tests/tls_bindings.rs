@@ -1,0 +1,364 @@
+//! `std/tls` with real connections, on this computer only.
+//!
+//! `tests/certificates` has two certificates that sign themselves, and their keys: `one` is for `localhost` and
+//! `127.0.0.1`, `two` for `*.kraken.test`. They are only for these tests, so the keys are no secret.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kraken_tls_{name}_{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn kraken(args: &[&str], src: &str, dir: &PathBuf) -> std::process::Output {
+    fs::write(dir.join("main.kr"), src).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_kraken"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run kraken")
+}
+
+#[test]
+fn clients_and_servers_talk() {
+    let dir = temp_dir("talk");
+    let src = r#"
+import "std/fs"
+import { TcpListener, TcpStream, WakeReason } from "std/net"
+import "std/net"
+import "std/os"
+import "std/sync"
+import { Channel } from "std/sync"
+import { TlsCert, TlsServer, TlsStream, Trust } from "std/tls"
+
+fn cert(dir: &str, name: &str) -> TlsCert fails str {
+    return TlsCert(
+        chain: try fs.read_file(&f"{dir}/{name}.pem"),
+        key: try fs.read_file(&f"{dir}/{name}.key"),
+    )
+}
+
+/// Answers one visitor: says hello, then sends back what it hears until the end.
+fn serve(server: TlsServer, stream: TcpStream, log: Channel[str]) {
+    let said = served(&server, stream) else _ {
+        let _ = log.send(str("refused"))
+        return
+    }
+    let _ = log.send(said)
+}
+
+fn served(server: &TlsServer, stream: TcpStream) -> str fails str {
+    let mut tls = try server.accept(stream, 5000)
+    let protocol = tls.protocol()
+    try tls.write_str("hello ", 5000)
+    let mut buf: [u8] = []
+    let mut total: usize = 0
+    while true {
+        let got = tls.read(&mut buf, 4096, 5000) else err { return f"{protocol}: {total} bytes, then {err}" }
+        if got == 0 { break }
+        total = total + got
+        try tls.write_all(&buf, 5000)
+        buf.clear()
+    }
+    try tls.shutdown_write(5000)
+    return f"{protocol}: {total} bytes, then the end"
+}
+
+struct Place {
+    server: TlsServer
+    listener: TcpListener
+    log: Channel[str]
+
+    /// Lets one visitor in, and answers them in a task of their own.
+    fn let_in(&self) fails str {
+        let visitor = try self.listener.accept(5000)
+        sync.spawn3(serve, self.server.clone_handle(), visitor, self.log.clone_handle())
+    }
+
+    fn heard(&self) -> str {
+        return self.log.recv_timeout(10000) else str("nothing")
+    }
+}
+
+/// Reads until the end.
+fn all(tls: &mut TlsStream) -> [u8] fails str {
+    let mut buf: [u8] = []
+    while (try tls.read(&mut buf, 4096, 5000)) > 0 {}
+    return buf
+}
+
+fn connect_first(visit: Visit, trust: Trust, out: Channel[str]) {
+    let said = connected(&visit.host, visit.port, &trust) else err {
+        let _ = out.send(f"failed: {err}")
+        return
+    }
+    let _ = out.send(said)
+}
+
+fn connected(host: &str, port: u16, trust: &Trust) -> str fails str {
+    let tcp = try TcpStream.connect("127.0.0.1", port, 5000)
+    let mut tls = try TlsStream.upgrade(tcp, host, "http/1.1", trust, 5000)
+    try tls.write_str("kraken", 5000)
+    try tls.shutdown_write(5000)
+    return f"{(try all(&mut tls)).len()} bytes from {tls.peer_ip}, {tls.protocol()}"
+}
+
+fn visit(place: &Place, host: &str, trust: &Trust) fails str {
+    let out = sync.channel[str](1)
+    sync.spawn3(connect_first, Visit(host: str(host), port: place.listener.port()), trust.clone_handle(), out.clone_handle())
+    try place.let_in()
+    print(host, "client:", out.recv_timeout(10000) else str("nothing"))
+    print(host, "server:", place.heard())
+}
+
+struct Visit {
+    host: str
+    port: u16
+}
+
+fn write_much(tls: TlsStream) {
+    let mut tls = tls
+    let mut data: [u8] = []
+    for _ in 0..200000 { data.push(107) }
+    tls.write_all(&data, 10000) else err {
+        print("write:", err)
+        return
+    }
+    tls.shutdown_write(5000) else err {
+        print("shutdown:", err)
+        return
+    }
+}
+
+fn woke(stream: TlsStream, out: Channel[str], reason: WakeReason) {
+    let mut stream = stream
+    let ready = when reason { Ready { true } _ { false } }
+    if !ready {
+        let _ = out.send(when reason { Stopped { str("stopped") } _ { str("something else") } })
+        return
+    }
+    let mut buf: [u8] = []
+    let got = stream.read(&mut buf, 100, 5000) else err {
+        let _ = out.send(f"{err}")
+        return
+    }
+    let _ = out.send(f"ready, {got} bytes")
+}
+
+fn woke_alone(stream: TlsStream, reason: WakeReason) {
+    print("alone:", when reason { TimedOut { "timed out" } _ { "something else" } })
+}
+
+fn work(dir: &str) fails str {
+    let first = [try cert(dir, "one")]
+    let place = Place(
+        server: try TlsServer.new(&first, "http/1.1"),
+        listener: try TcpListener.bind("127.0.0.1", 0),
+        log: sync.channel(4),
+    )
+    let port = place.listener.port()
+    let trust = try Trust.from_pem(&f"{first[0].chain}{(try cert(dir, "two")).chain}")
+
+    try visit(&place, "localhost", &trust)
+    try visit(&place, "127.0.0.1", &trust)
+    try visit(&place, "docs.kraken.test", &trust)
+
+    try not_trusted(&place, port)
+
+    // The new certificates count for the next visitor. Bad ones change nothing.
+    let mixed = [TlsCert(chain: first[0].chain.copy(), key: (try cert(dir, "two")).key)]
+    change(&place.server, &mixed)
+    try place.server.set_certs(&[try cert(dir, "one"), try cert(dir, "two")])
+    try visit(&place, "docs.kraken.test", &trust)
+    try visit(&place, "localhost", &trust)
+
+    try two_owners(&place, port, &trust)
+    try parked(&place, port, &trust)
+}
+
+/// This computer trusts nobody who has signed the certificate.
+fn not_trusted(place: &Place, port: u16) fails str {
+    let out = sync.channel[bool](1)
+    sync.spawn2(connect_system, port, out.clone_handle())
+    try place.let_in()
+    print("trusted by this computer:", out.recv_timeout(10000) else true)
+    let _ = place.heard()
+}
+
+fn connect_system(port: u16, out: Channel[bool]) {
+    let tls = TlsStream.connect("localhost", port, 5000) else _ {
+        let _ = out.send(false)
+        return
+    }
+    let _ = out.send(true)
+}
+
+fn change(server: &TlsServer, certs: &[TlsCert]) {
+    server.set_certs(certs) else err {
+        print("not changed:", err)
+        return
+    }
+}
+
+fn enter(place: &Place, port: u16, trust: &Trust) -> TlsStream fails str {
+    let out = sync.channel[TlsStream](1)
+    sync.spawn3(enter_later, port, trust.clone_handle(), out.clone_handle())
+    try place.let_in()
+    let tls = out.recv_timeout(10000) else { fail str("nobody came") }
+    return tls
+}
+
+fn enter_later(port: u16, trust: Trust, out: Channel[TlsStream]) {
+    let tls = TlsStream.connect_with("localhost", port, "http/1.1", &trust, 5000) else err {
+        print("connect:", err)
+        return
+    }
+    let _ = out.send(tls)
+}
+
+fn two_owners(place: &Place, port: u16, trust: &Trust) fails str {
+    let mut tls = try enter(place, port, trust)
+    sync.spawn1(write_much, tls.clone_handle())
+    print("two owners:", (try all(&mut tls)).len(), place.heard())
+    tls.close_now(1000)
+    tls.close_now(1000)
+    tls.write_str("late", 1000) else err {
+        print("after closing:", err)
+        return
+    }
+}
+
+fn parked(place: &Place, port: u16, trust: &Trust) fails str {
+    let out = sync.channel[str](1)
+    let mut tls = try enter(place, port, trust)
+    let mut buf: [u8] = []
+    // One byte of "hello ", so the others are already decrypted.
+    print("read:", try tls.read(&mut buf, 1, 5000))
+    try tls.park_with(5000, out.clone_handle(), woke)
+    print("parked:", out.recv_timeout(10000) else str("nothing"))
+    print("server:", place.heard())
+
+    let mut quiet = try enter(place, port, trust)
+    let mut rest: [u8] = []
+    print("read:", try quiet.read(&mut rest, 100, 5000))
+    try quiet.park(50, woke_alone)
+    print("server:", place.heard())
+
+    let mut last = try enter(place, port, trust)
+    print("read:", try last.read(&mut rest, 100, 5000))
+    try last.park_with(-1, out.clone_handle(), woke)
+    try net.stop()
+    print("parked:", out.recv_timeout(10000) else str("nothing"))
+    print("server:", place.heard())
+}
+
+fn main() {
+    let args = os.args()
+    work(&args[1]) else err {
+        print("failed:", err)
+        return
+    }
+    print(sync.wait_all(10000))
+}
+"#;
+    // The first time, this makes AWS-LC, which takes a while.
+    let built = kraken(&["build", "main.kr", "-o", "app"], src, &dir);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let certificates = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certificates");
+    let out = Command::new(dir.join("app"))
+        .arg(certificates)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "localhost client: 12 bytes from 127.0.0.1, http/1.1",
+            "localhost server: http/1.1: 6 bytes, then the end",
+            "127.0.0.1 client: 12 bytes from 127.0.0.1, http/1.1",
+            "127.0.0.1 server: http/1.1: 6 bytes, then the end",
+            "docs.kraken.test client: failed: The certificate is for another host",
+            "docs.kraken.test server: refused",
+            "trusted by this computer: false",
+            "not changed: The private key does not belong to the first certificate",
+            "docs.kraken.test client: 12 bytes from 127.0.0.1, http/1.1",
+            "docs.kraken.test server: http/1.1: 6 bytes, then the end",
+            "localhost client: 12 bytes from 127.0.0.1, http/1.1",
+            "localhost server: http/1.1: 6 bytes, then the end",
+            "two owners: 200006 http/1.1: 200000 bytes, then the end",
+            "after closing: Bad file descriptor",
+            "read: 1",
+            "parked: ready, 5 bytes",
+            "server: http/1.1: 0 bytes, then the end",
+            "read: 6",
+            "alone: timed out",
+            "server: http/1.1: 0 bytes, then the end",
+            "read: 6",
+            "parked: stopped",
+            "server: http/1.1: 0 bytes, then the end",
+            "true",
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_parked_connection_cannot_keep_a_borrow() {
+    let dir = temp_dir("borrow");
+    let src = r#"
+import { WakeReason } from "std/net"
+import { TlsStream } from "std/tls"
+
+fn woke(stream: TlsStream, held: &str, reason: WakeReason) {}
+
+fn leave(stream: TlsStream, name: &str) fails str {
+    try stream.park_with(1000, name, woke)
+}
+
+fn main() {}
+"#;
+    let out = kraken(&["check", "main.kr"], src, &dir);
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        text.contains("error: cannot send `&str` across tasks"),
+        "{text}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_programs_with_tls_have_it() {
+    let dir = temp_dir("unused");
+    let tls = |src: &str| {
+        let out = kraken(&["emit-c", "main.kr"], src, &dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("#define KR_STD_TLS\n")
+    };
+    assert!(!tls(
+        "import \"std/net\"\n\nfn main() { print(net.stopping()) }\n"
+    ));
+    assert!(tls(
+        "import { Trust } from \"std/tls\"\n\nfn main() {\n    let trust = Trust.system() else _ { return }\n    print(1)\n}\n"
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
