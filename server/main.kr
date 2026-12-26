@@ -7,20 +7,17 @@ fn main() {
     let cfg = Config.load(&args) else err {
         os.eprint(&f"error: {err}")
         os.exit(1)
-        return
     }
     if cfg.show_help {
         print(usage())
         return
     }
-    let mut server = Server.start(&cfg) else err {
+    let server = Server.start(&cfg) else err {
         os.eprint(&f"startup error: {err}")
         os.exit(1)
-        return
     }
     server.serve() else err {
         os.eprint(&f"server error: {err}")
         os.exit(1)
-        return
     }
 }

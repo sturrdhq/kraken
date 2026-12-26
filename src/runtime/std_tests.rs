@@ -2,8 +2,9 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
-//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c` and `sqlite_test.c` mostly
-//! check themselves, because they need real files, programs, threads and connections.
+//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c`, `sqlite_test.c` and
+//! `awslc_test.c` mostly check themselves, because they need real files, programs, threads
+//! and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
@@ -26,6 +27,7 @@ const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
+const AWSLC_TEST: &str = include_str!("../../scripts/runtime/awslc_test.c");
 
 /// All parts, in an order that works.
 const STD_PARTS: &[&str] = &[
@@ -1414,6 +1416,13 @@ fn arguments_environment_input_and_exit_codes_work() {
 /// up names for a report prints an error about the database file before it is hidden.
 const SQLITE_RACES: &str = "fun:unixOpen\nfun:walIndexRecover\n";
 
+/// A folder that stays there for the next run.
+fn kept_folder(name: &str) -> PathBuf {
+    // The tests are in target/debug/deps.
+    let tests = std::env::current_exe().unwrap();
+    tests.ancestors().nth(2).unwrap().join(name)
+}
+
 /// Compiles SQLite, or returns the object file from an earlier run. That is in Cargo's
 /// folder, because it takes about 15 seconds of processor time, or 35 with checks.
 fn sqlite_object(name: &str, flags: &[&str]) -> String {
@@ -1427,9 +1436,7 @@ fn sqlite_object(name: &str, flags: &[&str]) -> String {
         clang.stdout,
     )
         .hash(&mut hash);
-    // The tests are in target/debug/deps.
-    let tests = std::env::current_exe().unwrap();
-    let kept = tests.ancestors().nth(2).unwrap().join("sqlite");
+    let kept = kept_folder("sqlite");
     let object = kept.join(format!("{name}-{:016x}.o", hash.finish()));
     if !object.exists() {
         let dir = TempDir::new(&format!("sqlite_{name}"));
@@ -1550,4 +1557,220 @@ fn the_declarations_of_sqlite_are_right() {
     command.args(sqlite::FLAGS).arg("-fsyntax-only").arg(&file);
     let result = outcome(&mut command, b"");
     assert_eq!(result, (Some(0), String::new(), String::new()));
+}
+
+/// Compiles AWS-LC, or returns the folder from an earlier run. It has `libawslc.a` and
+/// `include`.
+fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
+    // Each build already uses all processors.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let clang = Command::new("clang").arg("--version").output().unwrap();
+    let platform = &awslc::this_platform();
+    let mut hash = DefaultHasher::new();
+    let key = awslc::key(platform);
+    (awslc::SOURCE, key, flags, clang.stdout).hash(&mut hash);
+    let kept = kept_folder("awslc");
+    let folder = kept.join(format!("{name}-{:016x}", hash.finish()));
+    if !folder.exists() {
+        let dir = TempDir::new(&format!("awslc_{name}"));
+        let files = dir.0.join("files");
+        let new = kept.join(format!("{name}-{}.new", std::process::id()));
+        std::fs::create_dir(&files).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        awslc::build(platform, &files, flags, &new.join("libawslc.a")).unwrap();
+        for (path, bytes) in awslc::unpack(awslc::SOURCE).unwrap() {
+            if path.starts_with("include/") {
+                std::fs::create_dir_all(new.join(&path).parent().unwrap()).unwrap();
+                std::fs::write(new.join(&path), bytes).unwrap();
+            }
+        }
+        // Another run can be faster. Then this one is not needed.
+        if std::fs::rename(&new, &folder).is_err() {
+            assert!(folder.exists(), "cannot keep {}", folder.display());
+            std::fs::remove_dir_all(&new).unwrap();
+        }
+    }
+    folder
+}
+
+#[test]
+fn the_tls_library_works() {
+    let dir = &TempDir::new("awslc");
+    let all = &["answers", "handshakes", "refuses", "ends", "shared"];
+    let check = |name: &str, flags: &[&str]| {
+        let folder = awslc_folder(name, flags);
+        let include = format!("-I{}", folder.join("include").display());
+        let library = folder.join("libawslc.a").display().to_string();
+        let mut all_flags = vec!["-D_GNU_SOURCE", &include, &library];
+        all_flags.extend(flags);
+        all_flags.extend(awslc::LINK);
+        let name = &format!("awslc_{name}");
+        check_modes(dir, name, AWSLC_TEST, &all_flags, all);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            check("fast", &[]);
+            // Nobody has to install a library to run the finished program.
+            let tool: &[&str] = if cfg!(target_os = "macos") {
+                &["otool", "-L"]
+            } else {
+                &["ldd"]
+            };
+            let mut command = Command::new(tool[0]);
+            command.args(&tool[1..]).arg(dir.0.join("awslc_fast"));
+            let (code, needs, _) = outcome(&mut command, b"");
+            assert_eq!(code, Some(0));
+            assert!(
+                needs.contains("libSystem") || needs.contains("libc.so"),
+                "{needs}"
+            );
+            for wrong in ["c++", "ssl", "crypto", "gcc", "unwind"] {
+                assert!(!needs.contains(wrong), "{needs}");
+            }
+        });
+        s.spawn(|| check("checked", SANITIZE));
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => check("threads", flags),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+#[test]
+fn the_source_of_the_tls_library_is_complete() {
+    // This also compares the checksum of everything.
+    let files = awslc::unpack(awslc::SOURCE).unwrap();
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, bytes)| bytes)
+    };
+    let mut platforms = Vec::new();
+    let mut count = 0;
+    for line in awslc::FILES.lines().filter(|line| !line.starts_with('#')) {
+        if line.starts_with('[') {
+            platforms.push(line);
+            continue;
+        }
+        let file = line.split(' ').next().unwrap();
+        assert!(find(file).is_some(), "`{file}` is not there");
+        count += 1;
+    }
+    let wanted = [
+        "[all]",
+        "[linux-aarch64]",
+        "[linux-x86_64]",
+        "[macos-aarch64]",
+        "[macos-x86_64]",
+    ];
+    platforms.sort();
+    assert_eq!(platforms, wanted);
+    assert!(count > 700, "{count}");
+    assert!(find("LICENSE").unwrap() == include_bytes!("awslc/LICENSE"));
+
+    let script = include_str!("../../scripts/runtime/awslc.py");
+    let about = include_str!("awslc/README.md");
+    let value = |name: &str| {
+        let line = script
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap();
+        line.trim_matches([' ', '=', '"']).to_string()
+    };
+    let version = value("VERSION");
+    assert!(about.starts_with(&format!("# AWS-LC {version}\n")));
+    assert!(about.contains(&format!("/v{version}.tar.gz>")));
+    assert!(about.contains(&format!("`{}`", value("SHA256"))));
+    let base = String::from_utf8_lossy(find("include/openssl/base.h").unwrap());
+    assert!(base.contains(&format!(
+        "#define AWSLC_VERSION_NUMBER_STRING \"{version}\""
+    )));
+
+    let dir = TempDir::new("awslc_none");
+    let error = awslc::build("windows-x86_64", &dir.0, &[], &dir.0.join("lib.a"));
+    assert_eq!(
+        error,
+        Err("TLS is not available for windows-x86_64".to_string())
+    );
+}
+
+/// A damaged file is an error, and nothing is written outside the folder.
+#[test]
+fn unpacking_the_tls_library_is_safe() {
+    fn crc(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |c, &b| {
+            (0..8).fold(c ^ u32::from(b), |c, _| (c >> 1) ^ (0xedb8_8320 * (c & 1)))
+        })
+    }
+    /// With `packed` as the packed form of `plain`.
+    fn gzip(packed: &[u8], plain: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        out.extend(packed);
+        out.extend(crc(plain).to_le_bytes());
+        out.extend((plain.len() as u32).to_le_bytes());
+        out
+    }
+    fn stored(plain: &[u8]) -> Vec<u8> {
+        let len = plain.len() as u16;
+        let mut out = vec![1];
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend(plain);
+        gzip(&out, plain)
+    }
+    fn tar(name: &str, kind: u8, size: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![0; 512];
+        out[..name.len()].copy_from_slice(name.as_bytes());
+        out[124..124 + size.len()].copy_from_slice(size.as_bytes());
+        out[156] = kind;
+        out.extend(bytes);
+        out.resize(out.len().next_multiple_of(512) + 1024, 0);
+        out
+    }
+    let damaged = || Err("the source of AWS-LC is damaged".to_string());
+    let good = tar("a/b.c", b'0', "00000000005", b"hello");
+    let files = Ok(vec![("a/b.c".to_string(), b"hello".to_vec())]);
+    assert_eq!(awslc::unpack(&stored(&good)), files);
+    for (name, kind, size) in [
+        ("/a.c", b'0', "00000000005"),
+        ("../a.c", b'0', "00000000005"),
+        ("a/../../b.c", b'0', "00000000005"),
+        ("a.c", b'2', "00000000005"),
+        ("a.c", b'0', "77777777777"),
+        ("a.c", b'0', "1777777777777777777777"),
+        ("a.c", b'0', "-0000000001"),
+    ] {
+        let bad = stored(&tar(name, kind, size, b"hello"));
+        assert_eq!(awslc::unpack(&bad), damaged(), "{name} {size}");
+    }
+
+    // Packed by zlib, with its fixed code.
+    let plain = b"abcabcabcabcabcabc, and then abcabc again. ".repeat(3);
+    let packed = [
+        75, 76, 74, 78, 68, 69, 58, 10, 137, 121, 41, 10, 37, 25, 169, 121, 10, 16, 1, 133, 196,
+        244, 196, 204, 60, 61, 133, 68, 154, 40, 5, 0,
+    ];
+    assert_eq!(awslc::gunzip(&gzip(&packed, &plain)), Some(plain.clone()));
+    let mut other = plain.clone();
+    other[7] ^= 1;
+    assert_eq!(awslc::gunzip(&gzip(&packed, &other)), None);
+
+    // Nothing makes it stop or read outside, however wrong the bytes are.
+    let mut random = Random::new();
+    let start = &awslc::SOURCE[10..5000];
+    for packed in [&packed[..], start] {
+        for len in 0..packed.len().min(300) {
+            assert_eq!(awslc::gunzip(&gzip(&packed[..len], &plain)), None);
+        }
+        for _ in 0..2000 {
+            let mut bad = packed.to_vec();
+            for _ in 0..1 + random.below(3) {
+                let at = random.below(bad.len().min(200));
+                bad[at] ^= 1 << random.below(8);
+            }
+            awslc::gunzip(&gzip(&bad, &plain));
+        }
+    }
 }
