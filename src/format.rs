@@ -1219,7 +1219,10 @@ impl<'a> Printer<'a> {
                 self.type_expr(ty),
             ]),
             ExprKind::Range { start, end } => {
-                concat(vec![self.expr(start), self.tok(), self.expr(end)])
+                let start = start.as_ref().map(|start| self.expr(start));
+                let dots = self.tok();
+                let end = end.as_ref().map(|end| self.expr(end));
+                concat(start.into_iter().chain([dots]).chain(end).collect())
             }
             ExprKind::Ternary {
                 cond,
@@ -1892,6 +1895,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -2073,6 +2077,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),

@@ -196,6 +196,20 @@ pub enum Type {
     Error,
 }
 
+/// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
+/// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.
+pub fn is_view(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
+}
+
+/// Adds what a pointer to a place of the type `ty` can point at. A `&[T]` can also point into a `[T; N]`.
+fn add_slot(ty: &Type, slots: &mut HashSet<Type>) {
+    if let Type::Array(item, _) = ty {
+        slots.insert(Type::List(item.clone()));
+    }
+    slots.insert(ty.clone());
+}
+
 impl Type {
     pub fn is_int(&self) -> bool {
         matches!(self, Self::Int(_))
@@ -1532,11 +1546,11 @@ impl TypeRegistry {
                 out.insert(Type::StrView);
             }
             Type::Ref { inner, .. } => {
-                out.insert((**inner).clone());
+                add_slot(inner, out);
                 self.reachable_borrowable_targets(inner, out, visited);
             }
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
-                out.insert(ty.clone());
+                add_slot(ty, out);
                 out.insert((**inner).clone());
                 self.reachable_borrowable_targets(inner, out, visited);
             }
@@ -1687,7 +1701,7 @@ impl TypeRegistry {
 
     /// The type of every place reachable from a `ty` without going through a `&T` or `&str`.
     fn owned_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
-        out.insert(ty.clone());
+        add_slot(ty, out);
         match ty {
             Type::Ref { mutable, inner } => {
                 if *mutable {
@@ -2105,7 +2119,7 @@ impl TypeRegistry {
             // The function can also store a new pointer in a field of it.
             held.remove(&name);
         }
-        slots.extend(whole);
+        whole.iter().for_each(|t| add_slot(t, &mut slots));
         if slots.contains(&Type::Unknown) || slots.contains(&Type::Error) {
             return None;
         }
@@ -2163,8 +2177,8 @@ impl TypeRegistry {
         sig.gives().all(|what| self.gives_no_more(&as_type, sig, what))
     }
 
-    /// What `==` looks at in a value of type `ty`. It doesn't follow pointers, and it doesn't look
-    /// inside a type with its own `equals`.
+    /// What `==` looks at in a value of type `ty`. It doesn't look inside a type with its own `equals`, and
+    /// the only pointer that it follows is a `&[T]`.
     pub fn compared(&self, ty: &Type) -> Compared {
         let mut found = Compared::default();
         self.add_compared(ty, &mut HashSet::new(), &mut found);
@@ -2177,6 +2191,7 @@ impl TypeRegistry {
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
             }
+            Type::Ref { inner, .. } if is_view(ty) => self.add_compared(inner, visited, found),
             _ => self.for_each_part(ty, visited, &mut |part, visited| self.add_compared(part, visited, found)),
         }
     }
@@ -2218,7 +2233,7 @@ impl TypeRegistry {
     }
 
     fn inline_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
-        out.insert(ty.clone());
+        add_slot(ty, out);
         self.for_each_part(ty, visited, &mut |part, visited| {
             self.inline_slots(part, out, visited);
         });
@@ -2482,6 +2497,7 @@ impl TypeRegistry {
             Type::Int(IntType::I32 | IntType::U32) | Type::Float(FloatType::F32) | Type::Char => {
                 Some(4)
             }
+            _ if is_view(ty) => Some(16),
             Type::Int(IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize)
             | Type::Float(FloatType::F64)
             | Type::Fn(_)
@@ -2491,7 +2507,7 @@ impl TypeRegistry {
             Type::Map(_, _) => Some(32),
             Type::Void | Type::Never | Type::Unknown | Type::Error => Some(1),
             Type::Optional(inner) => {
-                if matches!(inner.as_ref(), Type::Ref { .. }) || self.is_boxed_optional(inner) {
+                if (matches!(**inner, Type::Ref { .. }) && !is_view(inner)) || self.is_boxed_optional(inner) {
                     Some(8)
                 } else {
                     self.estimated_type_size_inner(inner, visiting, memo)?

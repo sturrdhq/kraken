@@ -415,14 +415,13 @@ impl<'a> FnChecker<'a> {
         if place != Span::default() {
             found = found.with_label(place, label).with_primary_label(types);
         }
-        if let (Type::Ref { mutable, inner: exp_in }, Type::Ref { inner: act_in, .. }) = (expected, &actual.ty)
+        if let (Type::Ref { mutable: true, inner: exp_in }, Type::Ref { inner: act_in, .. }) = (expected, &actual.ty)
             && let (Type::List(el), Type::Array(ae, len)) = (exp_in.as_ref(), act_in.as_ref())
             && el == ae
         {
-            let prefix = if *mutable { "&mut " } else { "&" };
             return found
                 .with_note(format!("`{expected}` points to a dynamic list, not a fixed array"))
-                .with_help(format!("use `{prefix}[{ae}; {len}]` as the parameter type"));
+                .with_help(format!("use `&mut [{ae}; {len}]` as the parameter type"));
         }
         if matches!((expected, &actual.ty), (Type::Fn(a), Type::Fn(b)) if a.types().eq(b.types())) {
             return found.with_note("this function can borrow or store more than the expected function type allows");

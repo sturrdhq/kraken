@@ -257,6 +257,18 @@ fn an_index_or_argument_cannot_change_what_the_object_points_at() {
     }
 }
 
+/// `xs[1..3]`, `xs.slice(1, 3)`, and a fixed array where a `&[T]` is wanted.
+#[test]
+fn parts_of_lists_are_checked() {
+    let all = programs(include_str!("../../tests/programs/slices_refused.txt"));
+    assert!(all.len() > 85);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// Loops over maps, text and types with their own `next`.
 #[test]
 fn loops_are_checked() {
@@ -1845,7 +1857,7 @@ fn main() {
         ),
         (
             "arr_ref_to_list_ref",
-            "fn f(xs: &[int]) { print(xs.len()) }\nfn main() { let a: [int; 3] = [1, 2, 3]; f(&a) }",
+            "fn f(xs: &mut [int]) { xs.push(1) }\nfn main() { let mut a: [int; 3] = [1, 2, 3]; f(&mut a) }",
         ),
         (
             "arr_no_push",
