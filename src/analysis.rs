@@ -65,6 +65,8 @@ pub enum On {
     Int,
     /// The type `char` itself, as in `char.from(65)`.
     CharType,
+    /// The type `str` itself, as in `str.from_utf8(bytes)`.
+    StrType,
 }
 
 pub struct Method {
@@ -92,7 +94,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 75] = [
+pub const METHODS: &[Method] = &[
     method(
         On::Text,
         "len",
@@ -220,6 +222,20 @@ pub const METHODS: [Method; 75] = [
         "The number that this text is, or `none`. All of the text has to be the number.",
     ),
     method(
+        On::Text,
+        "bytes",
+        "bytes() -> &[u8]",
+        false,
+        "The bytes of the text, without copying them.",
+    ),
+    method(
+        On::StrType,
+        "from_utf8",
+        "from_utf8(bytes: &[u8]) -> str?",
+        false,
+        "A new text with these bytes, or `none` if they aren't valid UTF-8.",
+    ),
+    method(
         On::CharType,
         "from",
         "from(n: u32) -> char?",
@@ -246,6 +262,14 @@ pub const METHODS: [Method; 75] = [
         "contains(value: T) -> bool",
         false,
         "True when the list holds this item. If the items are `str`, a `&str` works too.",
+    ),
+    method(
+        On::List,
+        "index_of",
+        "index_of(value: T) -> usize?",
+        false,
+        "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
+         `&str` works too.",
     ),
     method(
         On::TextList,
@@ -314,6 +338,13 @@ pub const METHODS: [Method; 75] = [
     ),
     method(
         On::List,
+        "extend",
+        "extend(items: &[T])",
+        true,
+        "Adds a copy of each item of another list, or of a part of one, to the end.",
+    ),
+    method(
+        On::List,
         "truncate",
         "truncate(len: usize)",
         true,
@@ -347,6 +378,14 @@ pub const METHODS: [Method; 75] = [
         "contains(value: T) -> bool",
         false,
         "True when the array holds this item. If the items are `str`, a `&str` works too.",
+    ),
+    method(
+        On::Array,
+        "index_of",
+        "index_of(value: T) -> usize?",
+        false,
+        "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
+         `&str` works too.",
     ),
     method(
         On::Array,
@@ -617,11 +656,15 @@ pub const METHODS: [Method; 75] = [
 ];
 
 /// The built-in methods that can be called on something of this type. A module and the name of a type
-/// aren't values, so they have none, except for `char.from`.
+/// aren't values, so they have none, except for `char.from` and `str.from_utf8`.
 pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
     let (on, is_value) = match ty {
         Ty::Module(_) => (None, false),
-        Ty::TypeName(name, _) => ((name == "char").then_some(On::CharType), false),
+        Ty::TypeName(name, _) => match &name[..] {
+            "char" => (Some(On::CharType), false),
+            "str" => (Some(On::StrType), false),
+            _ => (None, false),
+        },
         _ => (Some(ty.receiver()), true),
     };
     let is_text_list = matches!(
@@ -791,7 +834,7 @@ impl Ty {
         }
     }
 
-    fn named(name: &str) -> Ty {
+    pub fn named(name: &str) -> Ty {
         Ty::Named(name.to_string())
     }
 
@@ -805,7 +848,7 @@ impl Ty {
         }
     }
 
-    fn view() -> Ty {
+    pub fn view() -> Ty {
         Ty::reference(false, Ty::named("str"))
     }
 
@@ -878,7 +921,7 @@ impl Ty {
     }
 
     /// A number literal gets its usual type when it decides a type parameter.
-    fn settled(&self) -> Ty {
+    pub fn settled(&self) -> Ty {
         self.map(&|ty| match ty {
             Ty::AnyInt => Some(Ty::named("int")),
             Ty::AnyFloat => Some(Ty::named("float")),
@@ -1053,7 +1096,7 @@ impl Ty {
     }
 
     /// True for values that are copied when they're used. Everything else moves or is borrowed.
-    fn copies(&self) -> bool {
+    pub fn copies(&self) -> bool {
         match self {
             Ty::Ref { mutable, .. } => !mutable,
             Ty::Opt(inner) | Ty::Array(inner, _) => inner.copies(),
@@ -1071,7 +1114,7 @@ impl Ty {
     }
 
     /// True for values that this variable holds itself, rather than through a pointer.
-    fn is_owned(&self) -> bool {
+    pub fn is_owned(&self) -> bool {
         !matches!(
             self,
             Ty::Unknown
@@ -1304,6 +1347,7 @@ struct File<'a> {
     has_bodies: bool,
 }
 
+#[derive(Default)]
 pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub lints: Vec<Lint>,
@@ -1699,6 +1743,12 @@ impl Analysis {
         closes(&self.symbols, &self.types, ty, &mut Vec::new())
     }
 
+    /// True if `.copy()` works on a value of this type. Not if it closes itself or holds a `&mut`, because
+    /// there can only be one of those.
+    pub fn can_copy(&self, ty: &Ty) -> bool {
+        !is_one_only(&self.symbols, &self.types, ty, &mut Vec::new())
+    }
+
     /// True for a module, or for a type of a module that couldn't be read.
     pub fn is_unread(&self, ty: &Ty) -> bool {
         is_unread(&self.symbols, &self.globals, &self.types, ty)
@@ -1807,6 +1857,8 @@ struct Positions {
     /// Texts that were given to something that returns a `bool`, such as `is_ascii(text)`.
     checked: Vec<Place>,
     slices: Vec<Slice>,
+    /// The texts behind the variables that were made with `text.bytes()`.
+    bytes: HashMap<SymbolId, Vec<Place>>,
 }
 
 /// A part of a text with an end that only depends on its start, such as `text[i..i + 1]`.
@@ -2033,6 +2085,7 @@ impl Walker {
             labels: Vec::new(),
             help: None,
             fix: None,
+            more: Vec::new(),
             unused: false,
             notes: Vec::new(),
         });
@@ -3090,7 +3143,9 @@ impl Walker {
                 let kind = Kind::Let { mutable: *mutable };
                 let is_ascii = !mutable && self.is_ascii(value);
                 let function = self.function_in(value).filter(|_| !mutable);
+                let bytes = self.texts_of_bytes(value);
                 let id = self.declare_local(name, kind, stmt.span, found);
+                self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
                 self.held.extend(function.map(|function| (id, function)));
                 if is_ascii {
                     self.ascii.insert(id);
@@ -3223,6 +3278,10 @@ impl Walker {
         // While the loop reads a list, the list has to stay the same.
         let mut source = iter;
         loop {
+            if let Some(text) = self.text_of_bytes(source) {
+                source = text;
+                continue;
+            }
             source = match &source.kind {
                 ExprKind::Unary {
                     op: UnaryOp::Ref | UnaryOp::RefMut,
@@ -3455,12 +3514,15 @@ impl Walker {
             ExprKind::Ident(name) if name == "print" => return,
             ExprKind::Field { object, field } => {
                 self.add_places(object, &mut places);
-                if self.type_of_value(object).receiver() == On::Text {
+                let bytes = self.texts_of_bytes(object);
+                let is_text = self.type_of_value(object).receiver() == On::Text;
+                if is_text || bytes.is_some() {
+                    places.extend(bytes.into_iter().flatten());
                     // `text.is_empty()` says nothing about its characters.
                     is_check = false;
                     let number = args.last().map(|arg| split_number(&arg.value).1);
                     last = match field.name.as_str() {
-                        "byte" => number,
+                        "byte" | "get" => number,
                         "slice" => number.map(|end| end - 1),
                         _ => None,
                     };
@@ -3471,6 +3533,41 @@ impl Walker {
         if is_check {
             self.positions.checked.extend(places.iter().cloned());
         }
+        self.positions.calls.push((places, last));
+    }
+
+    /// The text in `text.bytes()`.
+    fn text_of_bytes<'e>(&self, expr: &'e Expr) -> Option<&'e Expr> {
+        let ExprKind::Call { callee, args } = &expr.kind else {
+            return None;
+        };
+        match &callee.kind {
+            ExprKind::Field { object, field } if field.name == "bytes" && args.is_empty() => {
+                let is_text = self.type_of_value(object).receiver() == On::Text;
+                is_text.then_some(&**object)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same for its places, also for a variable that was made with it.
+    fn texts_of_bytes(&self, expr: &Expr) -> Option<Vec<Place>> {
+        if let ExprKind::Ident(name) = &expr.kind {
+            return self.positions.bytes.get(&self.lookup(name)?).cloned();
+        }
+        self.text_of_bytes(expr).map(|text| self.places(text))
+    }
+
+    /// Remembers `text.bytes()[i]`, which looks at the text like `text.byte(i)`.
+    fn remember_byte(&mut self, bytes: &Expr, index: &Expr) {
+        let Some(mut places) = self.texts_of_bytes(bytes) else {
+            return;
+        };
+        self.add_places(index, &mut places);
+        let last = match &index.kind {
+            ExprKind::Range { end, .. } => end.as_ref().map(|end| split_number(end).1 - 1),
+            _ => Some(split_number(index).1),
+        };
         self.positions.calls.push((places, last));
     }
 
@@ -3647,15 +3744,17 @@ impl Walker {
 
     fn check_handled(&mut self, expr: &Expr, ty: &Ty) {
         if let Ty::Fails(_, err) = ty {
-            let err = err.to_string();
+            let can_pass_on = self.function.can_fail && self.function.error == **err;
+            let handle = format!("add `else err {{ ... }}` to handle the `{err}`");
             self.error(
                 "unhandled-error",
                 "this call can fail, and nothing handles the error",
                 expr.span,
             );
-            self.help(format!(
-                "add `else err {{ ... }}` to handle the `{err}`, or put `try` before the call"
-            ));
+            self.help(match can_pass_on {
+                true => format!("{handle}, or put `try` before the call to pass it on"),
+                false => handle,
+            });
         }
     }
 
@@ -3899,6 +3998,7 @@ impl Walker {
                 if ty.receiver() == On::Text {
                     self.remember_slice(expr.span, object, index);
                 }
+                self.remember_byte(object, index);
                 item
             }
             ExprKind::Try(inner) => {
@@ -3919,15 +4019,19 @@ impl Walker {
             ExprKind::ElseValue { expr, fallback } => {
                 let ty = self.expr(expr);
                 let other = self.expr_like(fallback, &unwrap(expr, ty.clone()));
-                if matches!(&ty, Ty::Fails(ok, _) if matches!(**ok, Ty::Opt(_))) {
+                if let Ty::Fails(ok, err) = &ty
+                    && matches!(**ok, Ty::Opt(_))
+                {
+                    let can_pass_on = self.function.can_fail && self.function.error == **err;
+                    let handle = if can_pass_on { "`try` or " } else { "" };
                     self.error(
                         "unhandled-error",
                         "a fallback value would hide the error here",
                         expr.span,
                     );
-                    self.help(
-                        "handle the error first with `try` or `else err { ... }`, then the `none`",
-                    );
+                    self.help(format!(
+                        "handle the error first with {handle}`else err {{ ... }}`, then the `none`"
+                    ));
                 }
                 either(unwrap(expr, ty), other)
             }
@@ -5112,10 +5216,14 @@ impl Walker {
             self.expect(&index.value, &Ty::named("usize"));
             self.expect(&value.value, item);
         }
+        let bytes = || Ty::reference(false, Ty::List(Box::new(Ty::named("u8"))));
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
-            ("contains", Ty::List(item) | Ty::Array(item, _)) => Some((**item).clone()),
+            ("extend", Ty::List(_)) => Some(Ty::reference(false, target.clone())),
+            ("contains" | "index_of", Ty::List(item) | Ty::Array(item, _)) => {
+                Some((**item).clone())
+            }
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
@@ -5123,11 +5231,12 @@ impl Walker {
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
             ("from", Ty::TypeName(..)) => Some(Ty::named("u32")),
+            ("from_utf8", Ty::TypeName(..)) => Some(bytes()),
             ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
             (
-                "min" | "max" | "clamp" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "checked_add"
-                | "checked_sub" | "checked_mul" | "saturating_add" | "saturating_sub"
-                | "saturating_mul",
+                "min" | "max" | "clamp" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                | "checked_add" | "checked_sub" | "checked_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul",
                 _,
             ) if is_num => Some(target.settled()),
             _ if is_text => Some(Ty::view()),
@@ -5140,7 +5249,7 @@ impl Walker {
             self.unknown_method(&target, method);
             return Ty::Unknown;
         }
-        if method.name == "contains"
+        if matches!(&method.name[..], "contains" | "index_of")
             && let Ty::List(item) | Ty::Array(item, _) = &target
             && let Some(id) = compared(item).and_then(|ty| self.method_of(ty, "equals"))
         {
@@ -5150,7 +5259,9 @@ impl Walker {
             ("copy", _) => ty.copied().clone(),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap", _) => Ty::Void,
-            ("insert" | "append" | "truncate" | "clear" | "reverse", Ty::List(_)) => Ty::Void,
+            ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
+                Ty::Void
+            }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
             ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
             ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
@@ -5166,10 +5277,12 @@ impl Walker {
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
-            ("find", _) => Ty::opt(Ty::named("usize")),
+            ("bytes", _) => bytes(),
+            ("find" | "index_of", _) => Ty::opt(Ty::named("usize")),
             ("parse_int", _) => Ty::opt(Ty::named("int")),
             ("parse_float", _) => Ty::opt(Ty::named("float")),
             ("from", _) => Ty::opt(Ty::named("char")),
+            ("from_utf8", _) => Ty::opt(Ty::named("str")),
             (
                 "abs" | "sqrt" | "floor" | "ceil" | "round" | "min" | "max" | "wrapping_add"
                 | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub"
@@ -5676,24 +5789,56 @@ fn is_unread(
 }
 
 /// True if a value of this type closes itself: it has an `auto fn close`, or it holds something that
-/// has one. A type can hold itself, so `seen` are the ones that were looked at already.
+/// has one.
 fn closes(
     symbols: &[Symbol],
     types: &HashMap<String, SymbolId>,
     ty: &Ty,
     seen: &mut Vec<Ty>,
 ) -> bool {
+    // Nothing is in an array without items. What is behind a pointer belongs to something else.
+    let has_none = |ty: &Ty| matches!(ty, Ty::Array(_, 0) | Ty::Ref { .. });
+    holds(symbols, types, ty, seen, &|ty| {
+        has_none(ty).then_some(false)
+    })
+}
+
+/// The same, or it holds a `&mut` pointer. The compiler doesn't make an exception for an empty array.
+fn is_one_only(
+    symbols: &[Symbol],
+    types: &HashMap<String, SymbolId>,
+    ty: &Ty,
+    seen: &mut Vec<Ty>,
+) -> bool {
+    let is_mut = |ty: &Ty| match ty {
+        Ty::Ref { mutable, .. } => Some(*mutable),
+        _ => None,
+    };
+    holds(symbols, types, ty, seen, &is_mut)
+}
+
+/// True if a value of this type has an `auto fn close`, or holds something that has one. `known` answers
+/// this for some types without a look inside. A type can hold itself, so `seen` are the ones that were
+/// looked at already.
+fn holds(
+    symbols: &[Symbol],
+    types: &HashMap<String, SymbolId>,
+    ty: &Ty,
+    seen: &mut Vec<Ty>,
+    known: &dyn Fn(&Ty) -> Option<bool>,
+) -> bool {
+    if let Some(answer) = known(ty) {
+        return answer;
+    }
     let id = match ty {
-        // Nothing is in there.
-        Ty::Array(_, 0) => return false,
         Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => {
-            return closes(symbols, types, inner, seen);
+            return holds(symbols, types, inner, seen, known);
         }
         Ty::Map(key, value) => {
-            return closes(symbols, types, key, seen) || closes(symbols, types, value, seen);
+            return holds(symbols, types, key, seen, known)
+                || holds(symbols, types, value, seen, known);
         }
         Ty::Named(name) | Ty::Generic(name, _) => types.get(name),
-        // What is behind a pointer belongs to something else.
         _ => return false,
     };
     // A generic type that holds a bigger version of itself never ends.
@@ -5710,7 +5855,7 @@ fn closes(
             _ => vec![&child.ty],
         }
         .into_iter();
-        parts.any(|part| closes(symbols, types, &part.fill(&filled), seen))
+        parts.any(|part| holds(symbols, types, &part.fill(&filled), seen, known))
     })
 }
 
@@ -5857,10 +6002,22 @@ fn either(a: Ty, b: Ty) -> Ty {
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
         // Two pointers, where the other one can be used as `b`.
-        (Ty::Ref { inner: from, mutable }, Ty::Ref { inner: to, mutable: false })
-            if mutable && from == to || matches!((&*from, &*to), (Ty::Array(a, _), Ty::List(b)) if a == b) =>
+        (
+            Ty::Ref {
+                inner: from,
+                mutable,
+            },
+            Ty::Ref {
+                inner: to,
+                mutable: false,
+            },
+        ) if mutable && from == to
+            || matches!((&*from, &*to), (Ty::Array(a, _), Ty::List(b)) if a == b) =>
         {
-            Ty::Ref { inner: to, mutable: false }
+            Ty::Ref {
+                inner: to,
+                mutable: false,
+            }
         }
         (a, _) => a,
     }
@@ -6429,7 +6586,8 @@ pub(crate) mod tests {
         for m in METHODS {
             let op = match m.on {
                 On::Text => TextOp::method(m.name),
-                On::CharType => Some(TextOp::CharFrom),
+                On::CharType => TextOp::of_type("char"),
+                On::StrType => TextOp::of_type("str"),
                 _ => continue,
             };
             let Some(op) = op else {
@@ -6452,7 +6610,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 13);
+        assert_eq!(found, 15);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
@@ -6465,7 +6623,8 @@ pub(crate) mod tests {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
                 let own = [
-                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "swap",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
@@ -6481,7 +6640,7 @@ pub(crate) mod tests {
             assert!(m.changes, "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 6);
+        assert_eq!(found, 7);
         let written = |name: &str, sig: FnSig| {
             let params = sig.params.iter().filter(|p| p.0 != "self");
             let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
@@ -6547,6 +6706,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -6775,6 +6935,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7258,6 +7419,7 @@ import "std/net"
 import "std/os"
 import "std/sqlite"
 import "std/sync"
+import "std/tls"
 
 fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
     while true {
@@ -7278,6 +7440,25 @@ fn talk(port: u16) fails str {
     let count = try stream.read(&mut buf, 10, 100)
     try stream.write_str("hello", 100)
     print(count)
+}
+
+fn secure(certs: &[tls.TlsCert]) fails str {
+    let trust = try tls.Trust.system()
+    let server = try tls.TlsServer.new(certs, "http/1.1")
+    let mut stream = try tls.TlsStream.connect_with("127.0.0.1", 1, "http/1.1", &trust, 100)
+    let chosen = stream.protocol()
+    let mut buf: [u8] = []
+    let count = try stream.read(&mut buf, 10, 100)
+    let port = stream.peer_port
+    print(chosen, count, port, buf.index_of(10))
+    server.close()
+}
+
+fn pieces() fails str {
+    let mut file = try fs.open("a")
+    let mut part: [u8] = []
+    let count = try file.read(&mut part, 65536)
+    print(count, part.len())
 }
 
 fn store() -> int fails str {
@@ -7315,6 +7496,8 @@ fn main() {
     let config = sync.shared([str("a")])
     let first = config.get()[0].len()
     talk(0) else { return }
+    secure(&[]) else { return }
+    pieces() else { return }
     let stored = store() else 0
     print(date, home, args, text, bytes, code, out, was_sent, name, next, is_done, stored, sum, first)
 }
@@ -7332,6 +7515,7 @@ fn main() {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
@@ -7708,16 +7892,18 @@ fn main() {
         assert_eq!((checked, functions), (181, 211));
     }
 
-    /// Values close themselves here exactly when they do in the compiler.
+    /// Values close themselves here exactly when they do in the compiler. They can also be copied when
+    /// the compiler can copy them.
     #[test]
     fn closing_matches_the_compiler() {
-        const MORE: &str = "struct L {\n    id: int\n\n    auto fn close(self) {}\n}\nstruct Holds[T] { val: T }\nstruct Tree { kids: [Tree], lock: L }\nstruct Plain { kids: [Plain], n: int }\nstruct Sees { lock: &L, make: fn(int) -> L }\nenum Slot {\n    Empty\n    Full(lock: L)\n}\nfn make(id: int) -> L { return L(id: id) }\nfn main() {\n    let a = make(1)\n    let b = &a\n    let c = Sees(lock: b, make: make)\n    let d: [L; 0] = []\n    let e: [L; 1] = [make(1)]\n    let f: [int: Slot] = [:]\n    let g: [Holds[Slot]?] = []\n    let h: Holds[&L] = Holds(val: b)\n    let i = Tree(kids: [], lock: make(2))\n    let j = Plain(kids: [], n: 1)\n    let k: Holds[Holds[[int]]] = Holds(val: Holds(val: [1]))\n    let l: L? = none\n    let m = make\n    let n: [str: int] = [:]\n}\n";
+        const MORE: &str = "struct L {\n    id: int\n\n    auto fn close(self) {}\n}\nstruct Holds[T] { val: T }\nstruct Tree { kids: [Tree], lock: L }\nstruct Plain { kids: [Plain], n: int }\nstruct Sees { lock: &L, make: fn(int) -> L }\nstruct Moves { n: &mut int, all: [Moves] }\nenum Way {\n    None2\n    Some2(m: Moves)\n}\nenum Slot {\n    Empty\n    Full(lock: L)\n}\nfn make(id: int) -> L { return L(id: id) }\nfn main() {\n    let a = make(1)\n    let b = &a\n    let c = Sees(lock: b, make: make)\n    let d: [L; 0] = []\n    let e: [L; 1] = [make(1)]\n    let f: [int: Slot] = [:]\n    let g: [Holds[Slot]?] = []\n    let h: Holds[&L] = Holds(val: b)\n    let i = Tree(kids: [], lock: make(2))\n    let j = Plain(kids: [], n: 1)\n    let k: Holds[Holds[[int]]] = Holds(val: Holds(val: [1]))\n    let l: L? = none\n    let m = make\n    let n: [str: int] = [:]\n    let mut o = 1\n    let p = &mut o\n    let q: [&mut int] = []\n    let r: Moves? = none\n    let s: [int: Way] = [:]\n    let t: Holds[&mut int]? = none\n    let u: &&mut int = &p\n    let v: [&Moves] = []\n    let w: [&mut int; 0] = []\n}\n";
         let files = [
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7729,22 +7915,27 @@ fn main() {
         let all = files.into_iter().flat_map(programs);
         let mut all: Vec<(&str, String)> = all.map(|(name, src, _)| (name, src)).collect();
         all.push(("more", MORE.to_string()));
-        let (mut closing, mut others) = (0, 0);
+        let (mut closing, mut others, mut single) = (0, 0, 0);
         for (name, src) in &all {
             let vars = compare_by(src, |analysis, ours, registry, real| {
                 let found = (analysis.closes(ours), !registry.closers(real).is_empty());
-                (ours.clone(), found)
+                let copies = (analysis.can_copy(ours), registry.can_explicit_copy(real));
+                (ours.clone(), found, copies)
             });
-            for (var, (ty, (ours, real))) in vars.unwrap_or_else(|| panic!("{name}")) {
-                // In one version of generic code, a `T` is a single name here, as in `Box[int]`.
-                if matches!(&ty, Ty::Named(name) if name.contains('[')) {
+            for (var, (ty, (ours, real), copies)) in vars.unwrap_or_else(|| panic!("{name}")) {
+                // In one version of generic code, a `T` is a single name here, as in `Box[int]` or
+                // `&mut User`.
+                if matches!(&ty, Ty::Named(name) if name.contains(['[', '&'])) {
                     continue;
                 }
                 assert_eq!(ours, real, "{var} in {name}: {ty}");
+                assert_eq!(copies.0, copies.1, "copying {var} in {name}: {ty}");
+                single += usize::from(!copies.1 && !real);
                 *if real { &mut closing } else { &mut others } += 1;
             }
         }
         assert!(closing > 100 && others > 700, "{closing} and {others}");
+        assert!(single > 20, "{single}");
     }
 
     /// `&mut o else ...` gives a pointer to what is inside `o`. A `&T` in there stays whole, because

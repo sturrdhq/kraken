@@ -13334,6 +13334,24 @@ pub(crate) mod tests {
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    /// `clang -include` puts this before a program, and it reports memory that is never freed. It is the first to include
+    /// a system header, so it has to ask for everything that the runtime needs. On Linux, a later `#define` does nothing.
+    const LEAK_TRACKER: &str = r#"#define _GNU_SOURCE 1
+#include <stdlib.h>
+#include <stdio.h>
+static long kr_live;
+static void kr_rep(void){ if(kr_live) fprintf(stderr,"LEAKED %ld blocks\n",kr_live); }
+__attribute__((constructor)) static void kr_ini(void){ atexit(kr_rep); }
+static inline void* t_malloc(size_t n){ void*p=malloc(n); if(p)kr_live++; return p; }
+static inline void* t_calloc(size_t a,size_t b){ void*p=calloc(a,b); if(p)kr_live++; return p; }
+static inline void* t_realloc(void*q,size_t n){ void*p=realloc(q,n); if(!q&&p)kr_live++; return p; }
+static inline void t_free(void*p){ if(p)kr_live--; free(p); }
+#define malloc t_malloc
+#define calloc t_calloc
+#define realloc t_realloc
+#define free t_free
+"#;
+
     /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
     pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
         let module = ir::lower(prog, reg);
@@ -14088,19 +14106,7 @@ aaaaaaaa\naaaaaaaa 1\n9\naaaaaaaa\naaaaaaaa\naaaaaaaa\nb\naaaaaaaa\ntrue\naaaaaa
         let h_path = std::env::temp_dir().join(format!("kraken_s45_track_{}_{id}.h", std::process::id()));
         let bin = std::env::temp_dir().join(format!("kraken_s45_bin_{}_{id}", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();
-        fs::write(
-            &h_path,
-            "#include <stdlib.h>\n#include <stdio.h>\n\
-             static long kr_live;\n\
-             static void kr_rep(void){ if(kr_live) fprintf(stderr,\"LEAKED %ld blocks\\n\",kr_live); }\n\
-             __attribute__((constructor)) static void kr_ini(void){ atexit(kr_rep); }\n\
-             static inline void* t_malloc(size_t n){ void*p=malloc(n); if(p)kr_live++; return p; }\n\
-             static inline void* t_calloc(size_t a,size_t b){ void*p=calloc(a,b); if(p)kr_live++; return p; }\n\
-             static inline void* t_realloc(void*q,size_t n){ void*p=realloc(q,n); if(!q&&p)kr_live++; return p; }\n\
-             static inline void t_free(void*p){ if(p)kr_live--; free(p); }\n\
-             #define malloc t_malloc\n#define calloc t_calloc\n#define realloc t_realloc\n#define free t_free\n",
-        )
-        .unwrap();
+        fs::write(&h_path, LEAK_TRACKER).unwrap();
         let cc = Command::new("clang")
             .args([
                 "-std=c11",
@@ -14598,19 +14604,7 @@ ok-value-long
         if run_asan {
             let h_path = std::env::temp_dir().join(format!("kraken_rec_track_{}_{id}.h", std::process::id()));
             let bin_plain = std::env::temp_dir().join(format!("kraken_rec_plain_{}_{id}", std::process::id()));
-            fs::write(
-                &h_path,
-                "#include <stdlib.h>\n#include <stdio.h>\n\
-                 static long kr_live;\n\
-                 static void kr_rep(void){ if(kr_live) fprintf(stderr,\"LEAKED %ld blocks\\n\",kr_live); }\n\
-                 __attribute__((constructor)) static void kr_ini(void){ atexit(kr_rep); }\n\
-                 static inline void* t_malloc(size_t n){ void*p=malloc(n); if(p)kr_live++; return p; }\n\
-                 static inline void* t_calloc(size_t a,size_t b){ void*p=calloc(a,b); if(p)kr_live++; return p; }\n\
-                 static inline void* t_realloc(void*q,size_t n){ void*p=realloc(q,n); if(!q&&p)kr_live++; return p; }\n\
-                 static inline void t_free(void*p){ if(p)kr_live--; free(p); }\n\
-                 #define malloc t_malloc\n#define calloc t_calloc\n#define realloc t_realloc\n#define free t_free\n",
-            )
-            .unwrap();
+            fs::write(&h_path, LEAK_TRACKER).unwrap();
             let cc3 = Command::new("clang")
                 .args(["-std=c11", "-include"])
                 .arg(&h_path)

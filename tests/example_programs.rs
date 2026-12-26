@@ -45,6 +45,7 @@ fn errors_in_c(file: &Path) -> String {
         .args([
             "-std=c11",
             "-fwrapv",
+            "-fexceptions",
             "-Wall",
             "-Wextra",
             "-Werror",

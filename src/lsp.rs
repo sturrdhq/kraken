@@ -2,6 +2,7 @@
 //! output, using the Language Server Protocol.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
@@ -11,21 +12,21 @@ use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 
 use crate::analysis::{
-    Analysis, BUILTIN_FUNCTIONS, Kind, Method, On, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
+    Analysis, BUILTIN_FUNCTIONS, Kind, Method, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
     Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
     ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
-use crate::format::{self, Comment, block_comment_end, format_source};
+use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
 use crate::lexer;
-use crate::lint::{self, Lint, Severity};
+use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -671,7 +672,8 @@ impl Server {
     fn check(&mut self, uri: &str, text: String) -> Json {
         let open = &self.open;
         let checked = panic::catch_unwind(AssertUnwindSafe(|| {
-            let doc = Doc::open(uri, text, open, Reach::Module);
+            let mut doc = Doc::open(uri, text, open, Reach::Module);
+            doc.earlier = self.docs.get(uri).and_then(Doc::last_check);
             let problems = match open.is_library(uri) {
                 true => Vec::new(),
                 false => doc.problems(),
@@ -931,18 +933,23 @@ impl Server {
                     .into(),
                 Err(_) => Json::Null,
             }),
+            "textDocument/rangeFormatting" if !is_library => {
+                Ok(doc.format_range(params.get("range")))
+            }
             "textDocument/codeAction" if !is_library => {
                 let only = params.get("context").get("only");
                 Ok(doc.code_actions(params.get("range"), only, &self.open))
             }
-            "textDocument/formatting" | "textDocument/codeAction" => Ok(Json::Null),
+            "textDocument/formatting"
+            | "textDocument/rangeFormatting"
+            | "textDocument/codeAction" => Ok(Json::Null),
             "textDocument/semanticTokens/full" => Ok(doc.semantic_tokens()),
             _ => Err((-32601, format!("`{method}` isn't supported"))),
         }
     }
 }
 
-fn capability_methods() -> [&'static str; 19] {
+fn capability_methods() -> [&'static str; 20] {
     [
         "textDocument/hover",
         "textDocument/definition",
@@ -961,6 +968,7 @@ fn capability_methods() -> [&'static str; 19] {
         "textDocument/completion",
         "textDocument/signatureHelp",
         "textDocument/formatting",
+        "textDocument/rangeFormatting",
         "textDocument/codeAction",
         "textDocument/semanticTokens/full",
     ]
@@ -1008,6 +1016,7 @@ fn capabilities() -> Json {
         ("inlayHintProvider", true.into()),
         ("workspaceSymbolProvider", true.into()),
         ("documentFormattingProvider", true.into()),
+        ("documentRangeFormattingProvider", true.into()),
         (
             "codeActionProvider",
             Json::obj([(
@@ -1269,6 +1278,11 @@ struct Doc {
     import_errors: Vec<Diagnostic>,
     analysis: Analysis,
     lints: OnceLock<Vec<Lint>>,
+    /// What the compiler found for this text, and for the last one before it that could be read.
+    checked: OnceLock<Arc<Checked>>,
+    earlier: Option<Arc<Checked>>,
+    /// The fixes that were tried, by the place of the mistake and the title: true if they help.
+    tried: Mutex<HashMap<(usize, String), bool>>,
     /// `None` if the file isn't on the disk, or can't be.
     project: Option<Project>,
     /// The files of the project after the first one, which is this one.
@@ -1467,7 +1481,16 @@ fn unmatched(text: &Text, tokens: &[Token]) -> (Vec<usize>, Vec<usize>) {
 impl Doc {
     /// Reads one file by itself.
     fn new(uri: &str, src: String) -> Doc {
+        let mut doc = Doc::parsed(uri, src).0;
+        doc.analysis = Analysis::new(&doc.program);
+        doc
+    }
+
+    /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors
+    /// that are about characters, and not about words.
+    fn parsed(uri: &str, src: String) -> (Doc, usize) {
         let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
+        let unreadable = syntax_errors.len();
         let (mut program, errors) = parser::parse_with_recovery(&tokens);
         let text = Text::new(uri.to_string(), src, 0);
         if !errors.is_empty() {
@@ -1475,19 +1498,22 @@ impl Doc {
             program.items = without_mistakes(&text, &tokens).0.items;
         }
         syntax_errors.extend(errors);
-        let analysis = Analysis::new(&program);
-        Doc {
+        let doc = Doc {
             text,
             tokens,
             program,
             syntax_errors,
             import_errors: Vec::new(),
-            analysis,
+            analysis: Analysis::default(),
             lints: OnceLock::new(),
+            checked: OnceLock::new(),
+            earlier: None,
+            tried: Mutex::default(),
             project: None,
             others: Vec::new(),
             reach: Reach::Module,
-        }
+        };
+        (doc, unreadable)
     }
 
     /// Reads a file with the other files of its program.
@@ -1497,10 +1523,10 @@ impl Doc {
             Reach::Program => modules::load_all,
         };
         let project = path_of(uri).and_then(|path| load(&path, &open.texts).ok());
-        let mut doc = Doc::new(uri, src);
         let Some(mut project) = project else {
-            return doc;
+            return Doc::new(uri, src);
         };
+        let (mut doc, unreadable) = Doc::parsed(uri, src);
         // Someone can leave a file unfinished, and go on in one that uses it.
         for file in project.files[1..].iter_mut().filter(|f| lint::is_broken(f)) {
             let text = Text::new(String::new(), file.source.src.clone(), 0);
@@ -1512,9 +1538,9 @@ impl Doc {
             file.program.items = parser::parse_with_recovery(&tokens).0.items;
         }
         // The loader starts with the same syntax errors, and then adds its own.
-        let syntax = match lexer::lex_with_recovery(&doc.text.src).1.len() {
+        let syntax = match unreadable {
             0 => doc.syntax_errors.len(),
-            unreadable => unreadable,
+            _ => unreadable,
         };
         doc.import_errors = project.files[0]
             .errors
@@ -1618,13 +1644,47 @@ impl Doc {
         Some(self.edit(span, &new[start..new.len() - tail]))
     }
 
+    /// Formats the lines that are selected. A selection that ends at the start of a line leaves that
+    /// line out.
+    fn format_range(&self, range: &Json) -> Json {
+        let (src, starts) = (&self.text.src, &self.text.line_starts);
+        let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
+        let first = self.text.line(start);
+        let mut last = self.text.line(end);
+        if last > first && starts[last] == end {
+            last -= 1;
+        }
+        let line = src[starts[last]..].split('\n').next().unwrap_or_default();
+        let end = starts[last] + line.trim_end_matches('\r').len();
+        match format_lines(src, Span::new(starts[first], end)) {
+            Ok(edits) => {
+                let edits = edits.iter().map(|(span, text)| self.edit(*span, text));
+                edits.collect::<Vec<_>>().into()
+            }
+            Err(_) => Json::Null,
+        }
+    }
+
     // --- problems and fixes ---
+
+    /// What the compiler found, for the next version of this file. While the file can't be read, that is
+    /// what it found before.
+    fn last_check(&self) -> Option<Arc<Checked>> {
+        self.checked.get().or(self.earlier.as_ref()).cloned()
+    }
 
     fn lints(&self) -> &[Lint] {
         // An editor asks for the fixes each time the cursor moves, so this is only done once.
         self.lints.get_or_init(|| match &self.project {
             _ if !self.syntax_errors.is_empty() => Vec::new(),
-            Some(project) => lint::check_project(project, &self.analysis),
+            Some(project) => {
+                let earlier = self.earlier.as_deref();
+                let (lints, checked) = lint::check_again(project, &self.analysis, earlier);
+                if let Some(checked) = checked {
+                    _ = self.checked.set(Arc::new(checked));
+                }
+                lints
+            }
             None => match self.program.imports.first() {
                 Some(import) => vec![lint::not_saved(import)],
                 None => lint::check(&self.text.src, &self.program, &self.analysis),
@@ -1703,10 +1763,12 @@ impl Doc {
     /// everything that is useful at this place.
     fn code_actions(&self, range: &Json, only: &Json, open: &OpenFiles) -> Json {
         let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
-        let is_formatted = format_source(&self.text.src).is_ok_and(|new| new == self.text.src);
+        // Mostly there is nothing to fix, so then nobody needs to know this.
+        let is_formatted =
+            LazyCell::new(|| format_source(&self.text.src).is_ok_and(|new| new == self.text.src));
         // The whole change to this file, formatted if the file was.
         let here = |edits: Vec<(Span, String)>| {
-            let new = if is_formatted {
+            let new = if *is_formatted {
                 let new = lint::apply(&self.text.src, edits);
                 format_source(&new).unwrap_or(new)
             } else {
@@ -1732,8 +1794,10 @@ impl Doc {
             if lint.span.start > end || start > lint.span.end {
                 continue;
             }
-            if let Some(fix) = &lint.fix {
-                actions.push(action(&fix.title, here(fix.edits.clone()), fix.safe));
+            let fixes = lint.fix.iter().chain(&lint.more).enumerate();
+            for (i, fix) in fixes.filter(|(_, fix)| self.helps(lint, fix, open)) {
+                let is_best = i == 0 && (fix.safe || !lint.more.is_empty());
+                actions.push(action(&fix.title, here(fix.edits.clone()), is_best));
             }
             let imports = self.ways_to_import(lint, open);
             let is_only = imports.len() == 1;
@@ -1776,6 +1840,77 @@ impl Doc {
             ]));
         }
         actions.into()
+    }
+
+    /// False for a `mut` that only turns this error into another one. After `return &xs` became
+    /// `return &mut xs`, the pointer can still be there for longer than `xs`. So this tries it.
+    fn helps(&self, lint: &Lint, fix: &Fix, open: &OpenFiles) -> bool {
+        let mut edits: Vec<&(Span, String)> = fix.edits.iter().collect();
+        if lint.severity != Severity::Error || !edits.iter().any(|(_, new)| new.contains("mut ")) {
+            return true;
+        }
+        let key = (lint.span.start, fix.title.clone());
+        let tried = || self.tried.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&known) = tried().get(&key) {
+            return known;
+        }
+        edits.sort_by_key(|(span, _)| span.start);
+        let mut after = self.with_edits(&fix.edits, open);
+        after.earlier = self.last_check();
+        // Where a place is afterwards, with what was written next to it.
+        let moved = |span: Span| {
+            let by = |pos: usize, is_before: &dyn Fn(&Span) -> bool| {
+                let before = edits.iter().filter(|(at, _)| is_before(at));
+                before.fold(pos, |pos, (at, new)| pos + new.len() + at.start - at.end)
+            };
+            Span::new(
+                by(span.start, &|at| at.end < span.start),
+                by(span.end, &|at| at.end <= span.end),
+            )
+        };
+        let here = moved(lint.span);
+        let (Some((old, _)), Some((new, body))) = (
+            function_around(&self.program, lint.span),
+            function_around(&after.program, here),
+        ) else {
+            return true;
+        };
+        // The first line can change what other functions have to do. Only the places in the body count.
+        let mut places = vec![here];
+        let in_body = edits.iter().map(|(at, _)| moved(*at));
+        places.extend(in_body.filter(|place| place.start > body.start));
+        let touches = |span: Span| {
+            let mut places = places.iter();
+            places.any(|place| span.start <= place.end && place.start <= span.end)
+        };
+        fn errors_in(doc: &Doc, function: Span) -> Vec<&Lint> {
+            let errors = doc.lints().iter();
+            let errors = errors.filter(|l| l.severity == Severity::Error);
+            errors
+                .filter(|l| function.start <= l.span.start && l.span.end <= function.end)
+                .collect()
+        }
+        let before = errors_in(self, old);
+        let mut left = errors_in(&after, new);
+        let same = |all: &[&Lint]| all.iter().filter(|l| l.message == lint.message).count();
+        let is_gone = after.syntax_errors.is_empty() && same(&left) < same(&before);
+        // The same text can also be about another place. Then it's a new error.
+        for error in before {
+            let place = moved(error.span);
+            let is_same = |l: &&Lint| {
+                l.message == error.message && place.start <= l.span.start && l.span.end <= place.end
+            };
+            if let Some(i) = left.iter().position(is_same) {
+                left.remove(i);
+            }
+        }
+        // A missing `from` is the next step, and it has a fix of its own.
+        left.retain(|l| !matches!(l.code, Some("missing-param-from" | "missing-result-from")));
+        let is_new =
+            |l: &&Lint| touches(l.span) || l.labels.iter().any(|label| touches(label.span));
+        let helps = is_gone && !left.iter().any(is_new);
+        tried().insert(key, helps);
+        helps
     }
 
     /// The change that turns this file into `new`.
@@ -4224,12 +4359,15 @@ impl Doc {
         }
         if *ty != Ty::Unknown {
             // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
-            // closes itself.
-            let copied = ty.copied();
-            let is_mut = |ty: &Ty| matches!(ty, Ty::Ref { mutable: true, .. });
-            let one_only = is_mut(ty) || is_mut(copied) || self.analysis.closes(copied);
-            let can_run =
-                |m: &&Method| !(one_only && m.on == On::Any || value.is_shared && m.changes);
+            // closes itself. `extend` copies the items, and it can change a list through a `&mut`.
+            let is_mut = matches!(ty, Ty::Ref { mutable: true, .. });
+            let can_copy = |ty: &Ty| self.analysis.can_copy(ty);
+            let can_run = |m: &&Method| match m.name {
+                _ if value.is_shared && m.changes => false,
+                "copy" => !is_mut && can_copy(ty.copied()),
+                "extend" => can_copy(ty.target()),
+                _ => true,
+            };
             let methods = methods_on(ty).filter(can_run);
             items.extend(methods.map(|m| built_in_item(m, 2, snippets)));
         }
@@ -5267,6 +5405,19 @@ impl Around<'_> {
     }
 }
 
+/// The function, method or test that this is in, and its body.
+fn function_around(program: &Program, at: Span) -> Option<(Span, Span)> {
+    let functions = |item: &Item| match item {
+        Item::Test(test) => vec![(test.span, test.body.span)],
+        _ => {
+            let functions = item.functions().iter();
+            functions.map(|f| (f.span, f.body.span)).collect()
+        }
+    };
+    let mut all = program.items.iter().flat_map(functions);
+    all.find(|(whole, _)| whole.start <= at.start && at.end <= whole.end)
+}
+
 fn action(title: &str, edit: Json, preferred: bool) -> Json {
     Json::obj([
         ("title", title.into()),
@@ -5405,7 +5556,7 @@ fn call_item(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::analysis::METHODS;
     use crate::ast::Import;
@@ -5827,6 +5978,170 @@ fn return_it() {}
             fixed.contains("        Circle(r) { print(r) }\n        Rect(w, h) {}\n    }"),
             "{fixed}"
         );
+    }
+
+    #[test]
+    fn every_way_to_handle_an_error_is_offered() {
+        let src = "fn get() -> int fails str { fail str(\"no\") }\n\nfn twice() -> int fails str { return get() }\n";
+        let offers = offered(src, &["quickfix"]);
+        let titles: Vec<&str> = offers.iter().map(|(title, ..)| &title[..]).collect();
+        let (pass_on, handle) = (
+            "Pass the error on with `try`",
+            "Handle the error with `else err { ... }`",
+        );
+        assert_eq!(titles, [pass_on, handle]);
+        assert!(
+            offers[0].2.ends_with("{ return try get() }\n"),
+            "{}",
+            offers[0].2
+        );
+        assert!(
+            offers[1]
+                .2
+                .ends_with("return get() else err {\n        fail err\n    }\n}\n"),
+            "{}",
+            offers[1].2
+        );
+        let doc = read(src.to_string());
+        let actions = doc.code_actions(
+            &doc.range(Span::new(0, src.len())),
+            &Json::Null,
+            &OpenFiles::default(),
+        );
+        let preferred = actions
+            .as_arr()
+            .iter()
+            .map(|a| a.get("isPreferred") == &Json::from(true));
+        assert_eq!(preferred.collect::<Vec<bool>>(), [true, false]);
+    }
+
+    /// A `mut` isn't offered if it only leads to another error.
+    #[test]
+    fn a_mut_is_tried_first() {
+        const START: &str = "struct R { a: &mut [int] }\nfn grow(xs: &mut [int]) { xs.push(1) }\nfn keep(xs: &mut [int]) -> &mut [int] { return xs }\nfn store(out: &mut [&mut [int]] from x, x: &mut [int]) { out.push(x) }\n";
+        let titles = |code: &str| -> Vec<String> {
+            let offers = offered(&format!("{START}{code}\nfn main() {{}}\n"), &["quickfix"]);
+            let titles = offers.into_iter().map(|(title, ..)| title);
+            titles.filter(|title| title.contains("mut")).collect()
+        };
+        for code in [
+            // Nothing can point at an owned variable after its block.
+            "fn f(xs: [int]) -> &mut [int] { return &xs }",
+            "fn f() -> &mut [int] { let xs = [1]; return &xs }",
+            "fn f(o: &mut [int]?, xs: [int]) -> &mut [int] { return o else &xs }",
+            "fn f(xs: [int], all: &mut [&mut [int]]) { all.push(&xs) }",
+            "fn f(xs: [int], out: &mut &mut [int]) { *out = &xs }",
+            "fn f(o: &mut [int], xs: [int]) -> &mut [int] from o { return keep(&xs) }",
+            "fn f(a: [int]) -> R { return R(a: &a) }",
+            "fn f(xs: [int]) -> &mut [int] { let p = &xs; return p }",
+            "fn f(xs: [int]) -> &mut [int] { let p: &[int] = &xs; return p }",
+            "fn f() -> &mut [int] { let xs = [1]; let p = &xs; return p }",
+            "fn f(xs: [int], out: &mut [&mut [int]]) { let p = &xs; out.push(p) }",
+            "fn f(xs: [int], out: &mut [&mut [int]]) { store(out, &xs) }",
+            "fn f(out: &mut [&mut [int]]) { for i in 0..3 { let xs = [i]; store(out, &xs) } }",
+            // The function already has the error that would come up, but at another place.
+            "fn f(a: bool) -> &mut [int] { let mut xs = [1]; if a { return &xs } return &mut xs }",
+            "fn f(a: bool) -> &mut [int] { let mut xs = [1]; if a { return &mut xs } return &xs }",
+            // The error comes up at another place than the first one.
+            "fn f(xs: [int]) -> &mut [int] { let p: &mut [int] = &xs; return p }",
+            // `p` can't change what `q` points at.
+            "fn f(q: &[int]) { let p = &q; p.push(1) }",
+        ] {
+            assert_eq!(titles(code), [""; 0], "{code}");
+        }
+        // The error goes away. Another one that has nothing to do with it can stay, or come up.
+        for (code, title) in [
+            (
+                "fn f(xs: [int]) { grow(&xs) }",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the function",
+            ),
+            (
+                "fn f(xs: [int], ys: [int]) -> &[int] { grow(&xs); return &ys }",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the function",
+            ),
+            (
+                "fn f(xs: &[int]) { grow(xs) }\nfn g(ys: &[int]) { f(ys) }",
+                "Take `xs` as `&mut [int]`",
+            ),
+            // Next, each of these needs a `from`. Two of those errors are at the same place.
+            (
+                "struct C { p: &int }\nfn f(c: &C, a: &int) { c.p = a }",
+                "Take `c` as `&mut C`",
+            ),
+            (
+                "fn point(o: &mut &mut [int], xs: &[int]) { *o = xs }",
+                "Take `xs` as `&mut [int]`",
+            ),
+            (
+                "fn one(a: &[int], b: &mut [int]) -> &mut [int] from b { return a }",
+                "Take `a` as `&mut [int]`",
+            ),
+            // The new parameter also matters for the call.
+            (
+                "fn f(xs: &[int]) { xs.push(1); let ys = [1]; f(&ys) }",
+                "Take `xs` as `&mut [int]`",
+            ),
+            // The other error is about the same place, but it was there before.
+            (
+                "fn size(xs: &mut [int]) -> int { return 1 }\nfn f() { let xs = [1]; let n: str = size(&xs); print(n) }",
+                "Write `&mut xs`, and declare `xs` with `let mut`",
+            ),
+            (
+                "test \"a\" { let xs = [1]; grow(&xs) }",
+                "Write `&mut xs`, and declare `xs` with `let mut`",
+            ),
+        ] {
+            assert!(
+                titles(code).contains(&title.to_string()),
+                "{code}: {:?}",
+                titles(code)
+            );
+        }
+    }
+
+    /// The second import is the one that goes away, from there as well as from the list of problems.
+    #[test]
+    fn a_repeated_import_can_go_away() {
+        let src = "import \"std/math\"\nimport { E, PI, E } from \"std/math\"\n\nfn main() { print(PI, E) }\n";
+        let server = opened(&[("main.kr", src)]);
+        let doc = &server.docs[&uri("main.kr")];
+        let at = src.find(", E }").expect("the second `E`") + 2;
+        let actions = |at: usize| {
+            doc.code_actions(
+                &doc.range(Span::new(at, at)),
+                &vec!["quickfix".into()].into(),
+                &OpenFiles::default(),
+            )
+        };
+        let offers = actions(at);
+        let action = offers
+            .as_arr()
+            .iter()
+            .find(|a| a.get("title").as_str() == Some("Remove `E` from this import"))
+            .expect("a fix");
+        let after = changed(src, action.get("edit").get("changes").get(&uri("main.kr")));
+        assert_eq!(after, src.replace(", E }", " }"));
+        assert_eq!(actions(src.len() - 2).as_arr().len(), 0);
+    }
+
+    #[test]
+    fn a_change_starts_from_the_last_check() {
+        let src =
+            |n: &str| format!("fn one() -> int {{ return {n} }}\n\nfn main() {{ print(one()) }}\n");
+        let mut server = opened(&[("main.kr", &src("1"))]);
+        let last = |server: &Server| {
+            let doc = &server.docs[&uri("main.kr")];
+            (doc.earlier.is_some(), doc.checked.get().is_some())
+        };
+        assert_eq!(last(&server), (false, true));
+        tell(&mut server, "didChange", "main.kr", &src("2"));
+        assert_eq!(last(&server), (true, true));
+        // A file that can't be read isn't checked, but the check before it still counts.
+        tell(&mut server, "didChange", "main.kr", &src("("));
+        assert_eq!(last(&server), (true, false));
+        tell(&mut server, "didChange", "main.kr", &src("\"a\""));
+        assert_eq!(last(&server), (true, true));
+        assert_eq!(server.docs[&uri("main.kr")].lints().len(), 1);
     }
 
     /// What the editor offers for the whole file: the title, the kind, and the file afterwards. `only`
@@ -6333,6 +6648,44 @@ fn return_it() {}
     }
 
     #[test]
+    fn formatting_a_selection() {
+        let src = "fn  f() {\n  print( \"é\" ,1);print(2)\n\n\n  g( )  \n}\n\nfn  g() {}\n";
+        let position = |line: usize, character: usize| {
+            Json::obj([("line", line.into()), ("character", character.into())])
+        };
+        let format = |src: &str, start: Json, end: Json| {
+            let range = Json::obj([("start", start), ("end", end)]);
+            let reply = ask(
+                &format!("{src}|"),
+                "rangeFormatting",
+                vec![("range", range)],
+            );
+            let edits = reply.get("result").clone();
+            (!edits.is_null()).then(|| edited(src, &edits))
+        };
+        let line = src.replace(
+            "  print( \"é\" ,1);print(2)",
+            "    print(\"é\", 1)\n    print(2)",
+        );
+        // A part of a line stands for all of it. Whole lines end at the start of the next one.
+        assert_eq!(
+            format(src, position(1, 5), position(1, 9)),
+            Some(line.clone())
+        );
+        assert_eq!(format(src, position(1, 0), position(2, 0)), Some(line));
+        let all = "fn f() {\n    print(\"é\", 1)\n    print(2)\n\n    g()\n}\n\nfn g() {}\n";
+        assert_eq!(
+            format(src, position(0, 0), position(9, 0)),
+            Some(all.to_string())
+        );
+        assert_eq!(
+            format(all, position(0, 0), position(9, 0)),
+            Some(all.to_string())
+        );
+        assert_eq!(format("fn f( {\n", position(0, 0), position(0, 1)), None);
+    }
+
+    #[test]
     fn semantic_tokens_are_relative() {
         let reply = ask(
             "|fn f(a: int) {\n    print(a)\n}",
@@ -6756,6 +7109,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7133,8 +7487,46 @@ fn return_it() {}
         // The length of an array is part of its type, so it has none of these.
         let array = labels("fn f(xs: &mut [int; 2]) {\n    xs.|\n}\n");
         assert!(array.contains(&"swap".to_string()), "{array:?}");
-        for name in ["insert", "remove", "append", "truncate", "clear", "reverse"] {
+        for name in [
+            "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
+        ] {
             assert!(!array.contains(&name.to_string()), "{name}");
+        }
+    }
+
+    /// `copy` and `extend` make copies, and there can only be one of some values.
+    #[test]
+    fn lists_that_cannot_be_copied() {
+        const TYPES: &str = "struct Door {\n    id: int\n\n    auto fn close(self) {}\n}\n\nstruct Wrap { p: &mut int }\n\nenum Way {\n    Shut\n    Open(d: Door)\n}\n\nstruct Sees { d: &Door }\n";
+        for (ty, copy, extend) in [
+            ("[int]", true, true),
+            ("&mut [int]", false, true),
+            ("[&Door]", true, true),
+            ("[Sees]", true, true),
+            ("[Door]", false, false),
+            ("&mut [Door]", false, false),
+            ("[&mut int]", false, false),
+            ("[Wrap]", false, false),
+            ("[[Way?]]", false, false),
+        ] {
+            let found = labels(&format!(
+                "{TYPES}\nfn f(mut_xs: {ty}) {{\n    let mut xs = mut_xs\n    xs.|\n}}\n"
+            ));
+            let has = |name: &str| found.contains(&name.to_string());
+            assert_eq!(
+                (has("copy"), has("extend")),
+                (copy, extend),
+                "{ty}: {found:?}"
+            );
+            assert!(has("append"), "{ty}: {found:?}");
+        }
+        let door = |line: &str| {
+            labels(&format!(
+                "{TYPES}\nfn f(m: [int: &mut int], d: &Door, o: Wrap?) {{\n    {line}\n}}\n"
+            ))
+        };
+        for line in ["m.|", "d.|", "o.|"] {
+            assert!(!door(line).contains(&"copy".to_string()), "{line}");
         }
     }
 
@@ -7143,7 +7535,9 @@ fn return_it() {}
     fn parts_of_lists() {
         const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
         let main = |line: &str| format!("{START}{line}\n}}\n");
-        let read = ["len", "is_empty", "contains", "get", "slice", "copy"];
+        let read = [
+            "len", "is_empty", "contains", "index_of", "get", "slice", "copy",
+        ];
         for value in [
             "xs[1..]",
             "xs[..n]",
@@ -7272,10 +7666,10 @@ fn return_it() {}
             ),
             (
                 "[int]",
-                &["len", "is_empty", "contains", "get", "slice"],
+                &["len", "is_empty", "contains", "index_of", "get", "slice"],
                 &[
-                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap", "insert",
-                    "remove", "append", "truncate", "clear", "reverse",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "swap", "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
                 ],
             ),
             (
@@ -7372,7 +7766,7 @@ fn return_it() {}
                 "{function}"
             );
         }
-        let shared = ["len", "is_empty", "contains", "get", "slice"];
+        let shared = ["len", "is_empty", "contains", "index_of", "get", "slice"];
         for (ty, value) in [
             ("&mut &[int]", "x"),
             ("&&mut [int]", "x"),
@@ -7685,6 +8079,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7697,6 +8092,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
+            include_str!("../tests/programs/bytes_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
@@ -7997,9 +8393,9 @@ fn return_it() {}
         assert_eq!(steps[..5], want);
     }
 
-    /// The methods of text, and `char.from`, which is the only function of a built-in type.
+    /// The methods of text, and the only functions of built-in types: `char.from` and `str.from_utf8`.
     #[test]
-    fn methods_of_text_and_the_function_of_char() {
+    fn methods_of_text_and_functions_of_types() {
         let at = |ty: &str, line: &str| labels(&format!("fn main(s: {ty}) {{\n    {line}\n}}\n"));
         let reads = [
             "len",
@@ -8018,6 +8414,7 @@ fn return_it() {}
             "to_upper",
             "parse_int",
             "parse_float",
+            "bytes",
         ];
         // Only text that can change has the two that add to it.
         for (ty, line, adds, copies) in [
@@ -8039,7 +8436,8 @@ fn return_it() {}
         }
         assert_eq!(at("&str", "let c = char.|"), ["from"]);
         assert_eq!(at("&str", "let c = char.fr|"), ["from"]);
-        assert_eq!(at("&str", "let c = str.|"), [""; 0]);
+        assert_eq!(at("&str", "let t = str.|"), ["from_utf8"]);
+        assert_eq!(at("&str", "let t = str.from|"), ["from_utf8"]);
         assert_eq!(at("&str", "let c = bool.|"), [""; 0]);
         // A variable can be called `char`.
         assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["copy"]);
@@ -8053,6 +8451,26 @@ fn return_it() {}
             ("let a| = s.byte(0)", "\nlet a: u8?\n"),
             ("let a| = s.find(\"b\") else 0", "\nlet a: usize\n"),
             ("let a| = char.from(65) else 'b'", "\nlet a: char\n"),
+            ("let a| = s.bytes()", "\nlet a: &[u8]\n"),
+            ("let a| = s.bytes()[1..]", "\nlet a: &[u8]\n"),
+            ("let a| = s.bytes().index_of(47)", "\nlet a: usize?\n"),
+            ("let a| = str.from_utf8(s.bytes())", "\nlet a: str?\n"),
+            (
+                "let t = str.from_u|tf8(&[97])",
+                "\nfrom_utf8(bytes: &[u8]) -> str?\n",
+            ),
+            (
+                "let xs| = [97]\n    let t = str.from_utf8(&xs)",
+                "\nlet xs: [int]\n",
+            ),
+            (
+                "let mut xs = [1]\n    let i| = xs.index_of(1) else 0",
+                "\nlet i: usize\n",
+            ),
+            (
+                "let mut xs = [1]\n    xs.ext|end(&xs.copy())",
+                "\nextend(items: &[T])\n",
+            ),
         ] {
             assert!(hovered(line).contains(want), "{line}: {}", hovered(line));
         }
@@ -8089,6 +8507,11 @@ fn return_it() {}
         let from = "from(n: u32) -> char?";
         assert_eq!(help("char.from(|"), (from.into(), Some(0)));
         assert_eq!(help("str.from(|"), (String::new(), None));
+        let from_utf8 = "from_utf8(bytes: &[u8]) -> str?";
+        assert_eq!(help("str.from_utf8(|"), (from_utf8.into(), Some(0)));
+        assert_eq!(help("xs.extend(|"), ("extend(items: &[T])".into(), Some(0)));
+        let index_of = "index_of(value: T) -> usize?";
+        assert_eq!(help("print(xs.index_of(|))"), (index_of.into(), Some(0)));
         assert_eq!(
             help("xs.swap(0, |)"),
             ("swap(i: usize, j: usize)".into(), Some(1))
@@ -8652,7 +9075,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     const TOP: &str = "/no-such-folder";
 
     /// The path and the text of each file.
-    type Files = Vec<(String, String)>;
+    pub(crate) type Files = Vec<(String, String)>;
 
     /// A program with a module in a file and one in a folder.
     const PROGRAM: [(&str, &str); 4] = [
@@ -11180,7 +11603,7 @@ fn main() {
     }
 
     /// The programs in several files that the compiler is tested with: name, files, and its messages.
-    fn programs_in(text: &'static str) -> Vec<(String, Files, String)> {
+    pub(crate) fn programs_in(text: &'static str) -> Vec<(String, Files, String)> {
         let programs = crate::checker::tests::programs(text).into_iter();
         let split = |file: &str| {
             let (path, text) = file.split_once('\n').unwrap_or((file, ""));
@@ -13228,6 +13651,44 @@ fn main() {
             .find(|b| b.0 == "assert")
             .expect("a function");
         assert_eq!(built_in("assert("), assert.2);
+    }
+
+    /// What is new in a module is known here by itself, because this reads the module.
+    #[test]
+    fn files_in_pieces_and_numbers_of_any_size() {
+        let main = |line: &str| {
+            format!(
+                "import \"std/fs\"\nimport {{ Json, BigInt }} from \"std/json\"\n\nfn f(file: &mut fs.File, big: &BigInt) {{\n    {line}\n}}\n\nfn main() {{}}\n"
+            )
+        };
+        for (line, wanted) in [
+            ("fs.|", &["open", "File", "read_file"][..]),
+            ("file.|", &["read"]),
+            ("Json.|", &["Int", "BigInt", "Num", "from_digits"]),
+            ("big.|", &["digits"]),
+        ] {
+            let found = labels(&main(line));
+            let mut left = wanted
+                .iter()
+                .filter(|name| !found.contains(&name.to_string()));
+            assert_eq!(left.next(), None, "{line}: {found:?}");
+        }
+        // It closes itself, so there can only be one.
+        assert!(!labels(&main("file.|")).contains(&"copy".to_string()));
+        for (line, wanted) in [
+            (
+                "let a = fs.op|en(\"a\")",
+                "(path: &str) -> fs.File fails str",
+            ),
+            (
+                "let a = Json.from_di|gits(\"1\")",
+                "from_digits(text: &str) -> ",
+            ),
+            ("let a = Json.In|t(1)", "Int(value: int)"),
+        ] {
+            let found = hover(&main(line));
+            assert!(found.contains(wanted), "{line}: {found}");
+        }
     }
 
     /// The standard library in a program that doesn't use it yet.

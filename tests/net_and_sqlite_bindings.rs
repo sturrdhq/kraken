@@ -637,7 +637,7 @@ udp stop: The program was asked to stop
             scope.spawn(move || {
                 let bin = dir.join(kind);
                 let mut clang = Command::new("clang");
-                clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror"]);
+                clang.args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror"]);
                 if kind == "fast" {
                     clang.args(["-O2", "-DKR_CHECK_ALLOC_SIZE"]);
                 } else {

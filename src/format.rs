@@ -5,8 +5,11 @@
 //! returning, the result is parsed again and compared with the original, so formatting can never
 //! change what a program means.
 
+use std::collections::HashMap;
+
 use crate::ast::*;
 use crate::lexer;
+use crate::lint::apply;
 use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -35,6 +38,190 @@ pub fn format_source(src: &str) -> Result<String, FormatError> {
         out = next;
     }
     Ok(out)
+}
+
+/// Formats only what is on some lines of the file: `lines` goes from the start of the first one to the
+/// end of the last one, without its line break. Returns what to write in which places.
+pub fn format_lines(src: &str, lines: Span) -> Result<Vec<(Span, String)>, FormatError> {
+    let mut new = format_source(src)?;
+    if src.contains("\r\n") {
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    let is_inside = |span: Span| lines.start <= span.start && span.end <= lines.end;
+    let parts = parts(src, &new)?;
+    // Words that change places stay as they are if one of them isn't on the lines. Then what is next to
+    // them stays too.
+    let stays = |i: usize| parts[i].is_moved && !is_inside(parts[i].old);
+    let is_free = |i: usize| !(i > 0 && stays(i - 1) || i + 1 < parts.len() && stays(i + 1));
+    let mut edits = Vec::new();
+    let mut add = |span: Span, text: &str| {
+        if src[span.start..span.end] != *text {
+            edits.push((span, text.to_string()));
+        }
+    };
+    let mut start = 0;
+    while start < parts.len() {
+        let len = parts[start..].iter().position(Part::is_fixed);
+        let end = len.map_or(parts.len(), |len| start + len.max(1));
+        let run = &parts[start..end];
+        // A comma can move over a comment: `1 // one` and then `, 2` becomes `1, // one`. Then everything
+        // from one word to the next has to change together.
+        let has_comma = run.iter().any(|part| part.commas.0 > 0);
+        if run.len() > 1 && has_comma && run.iter().any(|part| part.commas.0 != part.commas.1) {
+            let old = Span::new(run[0].old.start, run[run.len() - 1].old.end);
+            let to = Span::new(run[0].new.start, run[run.len() - 1].new.end);
+            if is_inside(old) && (start..end).all(is_free) {
+                add(old, &new[to.start..to.end]);
+            }
+        } else {
+            for i in start..end {
+                let (part, text) = (&parts[i], &new[parts[i].new.start..parts[i].new.end]);
+                if !part.is_gap && !stays(i) {
+                    add(part.old, text);
+                } else if part.is_gap && is_free(i) {
+                    let gap = gap_in(src, part.old, text, lines);
+                    gap.iter().for_each(|(gap, text)| add(*gap, text));
+                }
+            }
+        }
+        start = end;
+    }
+    let tokens = lexer::lex(src).map_err(FormatError::Syntax)?;
+    let program = parser::parse(&tokens).map_err(FormatError::Syntax)?;
+    match same_program(src, &tokens, &program, &apply(src, edits.clone())) {
+        true => Ok(edits),
+        false => Err(FormatError::Mismatch),
+    }
+}
+
+/// A piece of a file before and after formatting: a word, or what is between two of them.
+struct Part {
+    old: Span,
+    new: Span,
+    is_gap: bool,
+    is_comment: bool,
+    /// Several words that are in another order after formatting.
+    is_moved: bool,
+    /// How many commas and semicolons are in it, before and after.
+    commas: (usize, usize),
+}
+
+impl Part {
+    /// True for a word that no comma can move over.
+    fn is_fixed(&self) -> bool {
+        !self.is_gap && !self.is_comment && self.commas.0 == self.commas.1
+    }
+}
+
+/// Cuts a file and its formatted text into the same parts. It starts and ends with a gap.
+fn parts(src: &str, new: &str) -> Result<Vec<Part>, FormatError> {
+    let (old_words, new_words) = (words(src)?, words(new)?);
+    let spans = |words: &[(Span, bool)]| words.iter().map(|word| word.0).collect::<Vec<_>>();
+    let (old_spans, new_spans) = (spans(&old_words), spans(&new_words));
+    let commas = |text: &str| text.matches([',', ';']).count();
+    let between = |src: &str, words: &[Span]| -> usize {
+        let gaps = words.windows(2).map(|w| &src[w[0].end..w[1].start]);
+        gaps.map(commas).sum()
+    };
+    let gap = |old: Span, to: Span| Part {
+        old,
+        new: to,
+        is_gap: true,
+        is_comment: false,
+        is_moved: false,
+        commas: (
+            commas(&src[old.start..old.end]),
+            commas(&new[to.start..to.end]),
+        ),
+    };
+    let mut parts = Vec::new();
+    // These are the same words, except where a comment has moved over some of them.
+    let (mut old_end, mut new_end) = (0, 0);
+    let mut i = 0;
+    while i < old_spans.len().min(new_spans.len()) {
+        let count = same_words(src, &old_spans[i..], new, &new_spans[i..]);
+        let (from, to) = (&old_spans[i..i + count], &new_spans[i..i + count]);
+        parts.push(gap(
+            Span::new(old_end, from[0].start),
+            Span::new(new_end, to[0].start),
+        ));
+        (old_end, new_end) = (from[count - 1].end, to[count - 1].end);
+        parts.push(Part {
+            old: Span::new(from[0].start, old_end),
+            new: Span::new(to[0].start, new_end),
+            is_gap: false,
+            is_comment: old_words[i..i + count].iter().all(|word| word.1),
+            is_moved: count > 1,
+            commas: (between(src, from), between(new, to)),
+        });
+        i += count;
+    }
+    parts.push(gap(
+        Span::new(old_end, src.len()),
+        Span::new(new_end, new.len()),
+    ));
+    Ok(parts)
+}
+
+/// Everything that formatting keeps: the comments, and all tokens except commas and semicolons. The
+/// comments are marked with `true`.
+fn words(src: &str) -> Result<Vec<(Span, bool)>, FormatError> {
+    use TokenKind::{Comma, Eof, Newline, Semicolon};
+    let tokens = lexer::lex(src).map_err(FormatError::Syntax)?;
+    let comments = comments(src, &tokens).into_iter();
+    let mut words: Vec<(Span, bool)> = comments
+        .map(|c| (Span::new(c.start, c.start + c.text.len()), true))
+        .collect();
+    let kept = tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, Newline | Semicolon | Comma | Eof));
+    words.extend(kept.map(|t| (t.span, false)));
+    words.sort_by_key(|(word, _)| (word.start, word.end));
+    Ok(words)
+}
+
+/// How many words from here on are the same ones on both sides, in any order. Mostly it is one.
+fn same_words(old: &str, old_words: &[Span], new: &str, new_words: &[Span]) -> usize {
+    let mut left: HashMap<&str, isize> = HashMap::new();
+    for (i, (a, b)) in old_words.iter().zip(new_words).enumerate() {
+        *left.entry(&old[a.start..a.end]).or_default() += 1;
+        *left.entry(&new[b.start..b.end]).or_default() -= 1;
+        if left.values().all(|&n| n == 0) {
+            return i + 1;
+        }
+    }
+    old_words.len()
+}
+
+/// What to write between two words, if some of it is on these lines. Nothing outside of them changes,
+/// so a line break at the edge has to stay.
+fn gap_in(src: &str, gap: Span, new: &str, lines: Span) -> Option<(Span, String)> {
+    let (starts, ends) = (lines.start <= gap.start, gap.end <= lines.end);
+    if starts && ends {
+        return Some((gap, new.to_string()));
+    }
+    let has_comma = |text: &str| text.contains([',', ';']);
+    let breaks = |text: &str| text.matches('\n').count();
+    let new_line = if new.contains("\r\n") { "\r\n" } else { "\n" };
+    let first = new.find(new_line)?;
+    let last = new.rfind('\n')? + 1;
+    if ends && lines.start <= gap.end {
+        // The lines start in this gap.
+        let (outside, inside) = (&src[gap.start..lines.start], &src[lines.start..gap.end]);
+        let blank = breaks(new).saturating_sub(breaks(outside));
+        let text = new_line.repeat(blank) + &new[last..];
+        let fits = !has_comma(inside) && !has_comma(&text);
+        return fits.then(|| (Span::new(lines.start, gap.end), text));
+    }
+    if starts && gap.start <= lines.end {
+        // They end in it.
+        let outside = &src[lines.end..gap.end];
+        let blank = breaks(new).saturating_sub(breaks(outside));
+        let text = new[..first].to_string() + &new_line.repeat(blank);
+        let fits = !has_comma(outside) && !has_comma(&new[first..]);
+        return fits.then(|| (Span::new(gap.start, lines.end), text));
+    }
+    None
 }
 
 fn format_once(src: &str) -> Result<String, FormatError> {
@@ -493,6 +680,9 @@ impl<'a> Printer<'a> {
             if comment.newline_after || comment.is_line {
                 docs.push(Doc::Comment(comment.text));
                 docs.push(Doc::Hard);
+            } else if self.at(&TokenKind::Comma) {
+                // The comment belongs to what is in front of the comma.
+                docs.push(Doc::Comment(format!(" {}", comment.text)));
             } else {
                 docs.push(Doc::Comment(format!("{} ", comment.text)));
             }
@@ -1752,6 +1942,11 @@ mod tests {
             assert_eq!(fmt(&code), code);
         }
         assert_eq!(fmt("fn f() { a[b, c,] }"), "fn f() { a[b, c] }\n");
+        for code in ["g(1 /* c */, 2)", "[a /* b */ /* c */, d]"] {
+            let code = format!("fn f() {{\n    {code}\n}}\n");
+            assert_eq!(fmt(&code), code);
+            assert_eq!(fmt(&code.replace("*/,", "*/\n ,")), code);
+        }
         let comment = "fn f() { a[b, /* c */] }\n";
         assert_eq!(fmt("fn f() { a[b /* c */ ,] }"), comment);
         assert_eq!(fmt(comment), comment);
@@ -1922,6 +2117,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
@@ -2104,6 +2300,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -2144,6 +2341,241 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             body("let x = a + b // c\n.len()"),
             "let x = a + b.len() // c"
         );
+    }
+
+    /// The file after formatting only the lines from `first` to `last`.
+    fn some_lines(src: &str, first: usize, last: usize) -> String {
+        let starts = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1));
+        let starts: Vec<usize> = starts.collect();
+        let end = src[starts[last]..]
+            .find('\n')
+            .map_or(src.len(), |i| starts[last] + i);
+        let end = end - usize::from(src[..end].ends_with('\r'));
+        let edits = format_lines(src, Span::new(starts[first], end)).expect("formats");
+        for ((a, _), (b, _)) in edits.iter().zip(&edits[1.min(edits.len())..]) {
+            assert!(a.end <= b.start, "{edits:?}");
+        }
+        assert!(
+            edits
+                .iter()
+                .all(|(s, _)| starts[first] <= s.start && s.end <= end),
+            "{edits:?}"
+        );
+        crate::lint::apply(src, edits)
+    }
+
+    #[test]
+    fn formatting_some_lines() {
+        let src = "fn  a( ) {\n  let x=1;let y=2\n\n\n      print( x,y )   \n}\nfn  b( ) { }\n";
+        let lines = |first, last| some_lines(src, first, last);
+        assert_eq!(lines(0, 0), src.replace("fn  a( ) {", "fn a() {"));
+        assert_eq!(
+            lines(1, 1),
+            src.replace("  let x=1;let y=2", "    let x = 1\n    let y = 2")
+        );
+        assert_eq!(
+            lines(4, 4),
+            src.replace("      print( x,y )   ", "    print(x, y)")
+        );
+        // There is one blank line too many.
+        assert_eq!(
+            lines(1, 4),
+            src.replace(
+                "  let x=1;let y=2\n\n\n      print( x,y )   ",
+                "    let x = 1\n    let y = 2\n\n    print(x, y)"
+            )
+        );
+        assert_eq!(
+            lines(3, 4),
+            src.replace("\n\n\n      print( x,y )   ", "\n\n    print(x, y)")
+        );
+        // An empty line goes between two functions.
+        assert_eq!(lines(6, 6), src.replace("fn  b( ) { }", "\nfn b() {}"));
+        assert_eq!(lines(0, 7), fmt(src));
+        // Nothing to do, and nothing that can be done without another line.
+        assert_eq!(some_lines("fn a() {}\n", 0, 0), "fn a() {}\n");
+        assert_eq!(some_lines("fn a()\n{}\n", 0, 0), "fn a()\n{}\n");
+        assert_eq!(some_lines("fn a()\n{}\n", 0, 1), "fn a() {}\n");
+        assert_eq!(
+            some_lines("fn a() {\r\nb( )\r\n}\r\n", 1, 1),
+            "fn a() {\r\n    b()\r\n}\r\n"
+        );
+        assert!(format_lines("fn a( {", Span::new(0, 7)).is_err());
+    }
+
+    /// Whatever lines are selected, the program stays the same, and formatting the rest later gives
+    /// the same file as formatting all of it at once.
+    /// A comma at the start of a line can be outside of the lines, while the formatter puts it in them.
+    #[test]
+    fn formatting_some_lines_with_commas_between_them() {
+        let src = "fn main() {\n    print(\n        1\n        , 2\n        , 3\n    )\n    let xs = [\n        1\n        , 2 ]\n    print(xs); print(1)\n    print( [\n  1, 2\n ,\n] )\n}\n";
+        let words = |src: &str| -> Vec<TokenKind> {
+            let tokens = lexer::lex(src).expect("lexes").into_iter().map(|t| t.kind);
+            tokens.filter(|kind| *kind != TokenKind::Newline).collect()
+        };
+        let count = src.matches('\n').count();
+        for first in 0..count {
+            for last in first..count {
+                let some = some_lines(src, first, last);
+                assert_eq!(fmt(&some), fmt(src), "lines {first} to {last}:\n{some}");
+                let commas = |src: &str| {
+                    words(src)
+                        .iter()
+                        .filter(|kind| **kind == TokenKind::Comma)
+                        .count()
+                };
+                assert!(
+                    commas(&some) <= commas(src) + 2,
+                    "lines {first} to {last}:\n{some}"
+                );
+                // Lines end as they did.
+                let other = some_lines(&src.replace('\n', "\r\n"), first, last);
+                assert_eq!(other, some.replace('\n', "\r\n"), "lines {first} to {last}");
+            }
+        }
+    }
+
+    /// The formatter can put a comma on the other side of a comment. If only one of these places is on the
+    /// lines, both stay as they are.
+    #[test]
+    fn formatting_some_lines_with_comments_next_to_commas() {
+        let src = "fn main() {\n    let xs = [\n        1 // one\n        , 2 // two\n        , 3\n    ]\n}\n";
+        assert_eq!(some_lines(src, 2, 2), src);
+        let first = src.replace("1 // one\n        , 2", "1, // one\n        2");
+        assert_eq!(some_lines(src, 2, 3), first);
+        // A comma that is new doesn't need another line.
+        let src = "fn main() {\n    let xs = [\n        1,\n        2// two\n    ]\n}\n";
+        assert_eq!(some_lines(src, 3, 3), src.replace("2//", "2, //"));
+        let src = "fn f(e: E /* c\n */ , o: N) {}\n";
+        assert_eq!(some_lines(src, 1, 1), src.replace(" ,", ","));
+
+        const GAPS: [&str; 9] = [
+            "",
+            "\n",
+            " // c\n",
+            "\n// c\n",
+            " /* c */ ",
+            " /* c\n*/ ",
+            " /* c */\n",
+            "\n/* c */ ",
+            " // c\n// d\n",
+        ];
+        // `@` is the comma or the semicolon that has comments around it.
+        let programs = [
+            "fn f() {\n  let xs = [1@ 2, 3]\n}\n",
+            "fn f() { g(a, b@\n) }\n",
+            "fn f(e: E@ o: N?) {}\n",
+            "fn f() { let p = P(x: 1@ y: 2) }\n",
+            "fn f() { let m = [1: 2@ 3: 4] }\n",
+            "import { PI@ E } from \"math\"\n",
+            "struct P { x: int@ y: int }\n",
+            "enum E { A@ B(x: int) }\n",
+            "fn f() {\nlet x = 1; let y = 2\n}\n",
+        ];
+        let mut tried = 0;
+        for program in programs {
+            let (start, end) = program.split_once(['@', ';']).expect("a comma");
+            let mark = if program.contains('@') { ',' } else { ';' };
+            for (before, after) in GAPS.iter().flat_map(|a| GAPS.iter().map(move |b| (a, b))) {
+                let src = format!("{start}{before}{mark}{after}{end}");
+                let Ok(whole) = format_source(&src) else {
+                    continue;
+                };
+                let count = src.matches('\n').count();
+                for first in 0..count {
+                    for last in first..count {
+                        let some = some_lines(&src, first, last);
+                        assert_eq!(
+                            fmt(&some),
+                            whole,
+                            "lines {first} to {last} of:\n{src}\n----\n{some}"
+                        );
+                        tried += 1;
+                    }
+                }
+            }
+        }
+        assert!(tried > 5000, "{tried}");
+    }
+
+    #[test]
+    fn formatting_some_lines_of_every_program() {
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+        ];
+        let programs = files.into_iter().flat_map(crate::checker::tests::programs);
+        let mut all: Vec<String> = programs.map(|(_, src, _)| src).collect();
+        all.push(include_str!("../examples/showcase.kr").to_string());
+        all.push(crate::analysis::tests::GENERICS.to_string());
+        let (mut tried, mut seed) = (0, 7_usize);
+        let mut next = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % below.max(1)
+        };
+        for src in &all {
+            for _ in 0..2 {
+                let messy = untidy(src, &mut next);
+                let Ok(whole) = format_source(&messy) else {
+                    continue;
+                };
+                let count = messy.matches('\n').count();
+                let first = next(count + 1);
+                let last = first + next((count + 1 - first).min(6));
+                let some = some_lines(&messy, first, last);
+                assert_eq!(
+                    fmt(&some),
+                    whole,
+                    "lines {first} to {last} of:\n{messy}\n----\n{some}"
+                );
+                assert_eq!(some_lines(&messy, 0, count), whole);
+                tried += usize::from(some != messy);
+            }
+        }
+        assert!(tried > 60, "{tried}");
+    }
+
+    /// The same program with other spaces, lines and comments between its words.
+    fn untidy(src: &str, next: &mut dyn FnMut(usize) -> usize) -> String {
+        let tokens = lexer::lex(src).expect("lexes");
+        let mut out = String::new();
+        let mut end = 0;
+        for (i, token) in tokens.iter().enumerate() {
+            let gap = &src[end..token.span.start];
+            let is_text = |t: &Token| {
+                matches!(
+                    t.kind,
+                    TokenKind::FText(_) | TokenKind::FEnd | TokenKind::FSpec(_) | TokenKind::FStart
+                )
+            };
+            let is_open = !is_text(token) && (i == 0 || !is_text(&tokens[i - 1]));
+            let is_comma =
+                token.kind == TokenKind::Comma || i > 0 && tokens[i - 1].kind == TokenKind::Comma;
+            let new = match next(90) {
+                _ if !is_open || gap.contains("//") => gap.to_string(),
+                0 | 1 => format!("{gap}  "),
+                2 if !gap.is_empty() || token.kind == TokenKind::Comma => format!("{gap}\n   "),
+                3 => gap.replace("    ", " "),
+                4 if is_comma || next(4) == 0 => format!("{gap} /* c */ "),
+                5 if is_comma || next(4) == 0 => format!("{gap} // c\n"),
+                6..12 if is_comma => format!("{gap} // c\n"),
+                12..15 if is_comma => format!("{gap} /* c\n */ "),
+                _ => gap.to_string(),
+            };
+            let text = &src[token.span.start..token.span.end];
+            let more = format!("{out}{new}{text}");
+            out = more;
+            end = token.span.end;
+        }
+        // Not every change is allowed at every place.
+        out + &src[end..]
     }
 
     #[test]
