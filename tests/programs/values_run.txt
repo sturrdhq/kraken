@@ -597,3 +597,40 @@ fn main() {
     print("abcdef".slice(i, i + 1) else "none")
 }
 //> none
+
+=== numbers_clamp_and_trunc
+fn bump(x: &mut int) -> int {
+    *x += 100
+    return *x
+}
+
+fn main() {
+    let nan = f64.nan
+    print(2.7.trunc(), (-2.7).trunc(), nan.trunc(), f64.inf.trunc(), 2.5f32.trunc())
+    print(
+        5.clamp(0, 10),
+        (-5).clamp(0, 10),
+        50.clamp(0, 10),
+        0.clamp(0, 0),
+        7u8.clamp(8, 9),
+        i128.max.clamp(0, 5),
+    )
+    print(
+        0.5.clamp(0.0, 1.0),
+        (-0.5).clamp(0.0, 1.0),
+        1.5.clamp(0.0, 1.0),
+        nan.clamp(0.0, 1.0),
+        3.5f32.clamp(0.0, 1.25),
+    )
+    let x = 7
+    let p = &x
+    print(p.clamp(1, 5), p.clamp(*p, 9))
+    // The first end is read before the second one changes the variable.
+    let mut low = 1
+    print(50.clamp(low, bump(&mut low)), low)
+}
+//> 2 -2 nan inf 2
+//> 5 0 10 0 8 5
+//> 0.5 0 1 nan 1.25
+//> 5 7
+//> 50 101

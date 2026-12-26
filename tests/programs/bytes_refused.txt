@@ -743,3 +743,183 @@ fn main() {
     print(xs.index_of(grow(&mut xs)))
 }
 //> cannot mutably borrow `xs` while it is borrowed
+
+=== extend_with_text__points_at_an_inner_text
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    if true {
+        let s = str("short")
+        let c = [t(&s)]
+        es.extend(&c)
+    }
+    print(es)
+}
+//> `list.extend` may store a shorter-lived borrow into `es`
+
+=== extend_with_text__points_at_an_inner_text_literal
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    if true {
+        let s = str("short")
+        es.extend(&[t(&s)])
+    }
+    print(es)
+}
+//> `list.extend` may store a shorter-lived borrow into `es`
+
+=== extend_with_text__text_changes_inner_list
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut s = str("long")
+    let mut es: [T] = []
+    if true {
+        let c = [t(&s)]
+        es.extend(&c)
+    }
+    s.push('!')
+    print(es)
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== extend_with_text__text_moved
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let s = str("long")
+    let mut es: [T] = []
+    if true {
+        let c = [t(&s)]
+        es.extend(&c)
+    }
+    let u = s
+    print(es, u)
+}
+//> cannot move `s` while it is borrowed
+
+=== extend_with_text__items_point_into_the_other_list
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    if true {
+        let owner = [t("x")]
+        let c = [t(&owner[0].b)]
+        es.extend(&c)
+    }
+    print(es)
+}
+//> `list.extend` may store a shorter-lived borrow into `es`
+
+=== extend_with_text__owner_changes
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    let mut owner = [t("x")]
+    let c = [t(&owner[0].b)]
+    es.extend(&c)
+    owner.clear()
+    print(es)
+}
+//> cannot clear `owner` while it is borrowed
+
+=== extend_with_text__returned
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn f(more: &[T]) -> [T] {
+    let s = str("x")
+    let mut es: [T] = []
+    es.extend(&[t(&s)])
+    es.extend(more)
+    return es
+}
+
+fn main() {}
+//> cannot return a borrow of local variable `s`
+
+=== extend_with_text__returned_wrong_from
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn f(more: &[T], other: &[T]) -> [T] from other {
+    let mut es: [T] = []
+    es.extend(more)
+    return es
+}
+
+fn main() {}
+//> `f` can return a borrow from `more`
+
+=== extend_with_text__param_without_from
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn f(es: &mut [T], more: &[T]) { es.extend(more) }
+
+fn main() {}
+//> `f` stores a borrow from `more` in `es`
+
+=== extend_with_text__bytes_of_its_own_list
+struct B {
+    a: &[u8]
+    b: str
+}
+
+fn main() {
+    let mut es: [B] = []
+    if true {
+        let s = str("short")
+        let c = [B(a: s.bytes(), b: str("x"))]
+        es.extend(&c)
+    }
+    print(es)
+}
+//> `list.extend` may store a shorter-lived borrow into `es`

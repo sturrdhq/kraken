@@ -284,3 +284,150 @@ fn main() {
     t.push('c')
 }
 //> [[97, 98]]
+
+=== extend_with_text__itself_copied
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = [t("x")]
+    es.extend(&es.copy())
+    print(es)
+}
+//> [T(a: "x", b: "own"), T(a: "x", b: "own")]
+
+=== extend_with_text__inner_list_changed_after
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    let mut c = [t("x")]
+    es.extend(&c)
+    c.push(t("y"))
+    c[0].b.push('!')
+    print(es, c)
+}
+//> [T(a: "x", b: "own")] [T(a: "x", b: "own!"), T(a: "y", b: "own")]
+
+=== extend_with_text__inner_part
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    if true {
+        let c = [t("x"), t("y")]
+        es.extend(c[1..])
+    }
+    print(es)
+}
+//> [T(a: "y", b: "own")]
+
+=== extend_with_text__inner_array
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let mut es: [T] = []
+    if true {
+        let c: [T; 2] = [t("x"), t("y")]
+        es.extend(&c)
+    }
+    print(es)
+}
+//> [T(a: "x", b: "own"), T(a: "y", b: "own")]
+
+=== extend_with_text__points_at_a_longer_text
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let s = str("long")
+    let mut es: [T] = []
+    if true {
+        let c = [t(&s)]
+        es.extend(&c)
+    }
+    print(es)
+}
+//> [T(a: "long", b: "own")]
+
+=== extend_with_text__pointer_items_pointers_die
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+fn main() {
+    let c = [t("x")]
+    let mut es: [&T] = []
+    if true {
+        let ps = [&c[0]]
+        es.extend(&ps)
+    }
+    print(es)
+}
+//> [T(a: "x", b: "own")]
+
+=== extend_with_text__field_of_the_same
+struct T {
+    a: &str
+    b: str
+}
+
+fn t(a: &str) -> T { return T(a: a, b: str("own")) }
+
+struct H {
+    es: [T]
+    more: [T]
+}
+
+fn f(h: &mut H) { h.es.extend(&h.more) }
+
+fn main() {
+    let mut h = H(es: [], more: [t("x")])
+    f(&mut h)
+    h.more.clear()
+    print(h.es)
+}
+//> [T(a: "x", b: "own")]
+
+=== extend_with_text__bytes
+struct B {
+    a: &[u8]
+    b: str
+}
+
+fn main() {
+    let s = str("long")
+    let mut es: [B] = []
+    if true {
+        let c = [B(a: s.bytes(), b: str("x"))]
+        es.extend(&c)
+    }
+    print(es)
+}
+//> [B(a: [108, 111, 110, 103], b: "x")]

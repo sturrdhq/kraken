@@ -1811,3 +1811,133 @@ fn f(s: &mut S) -> &[str] {
 
 fn main() {}
 //> cannot mutate `s.arr` while it is borrowed
+
+=== choice_array_changes
+fn yes() -> bool { return true }
+
+fn f(v: &[int]) {
+    let mut a: [int; 2] = [1, 2]
+    let w: &[int] = yes() ? &a : v
+    a[0] = 5
+    print(w)
+}
+
+fn main() {}
+//> cannot mutate `a` while it is borrowed
+
+=== choice_without_a_type_array_changes
+fn yes() -> bool { return true }
+
+fn f(v: &[int]) {
+    let mut a: [int; 2] = [1, 2]
+    let w = yes() ? v : &a
+    a[0] = 5
+    print(w)
+}
+
+fn main() {}
+//> cannot mutate `a` while it is borrowed
+
+=== choice_list_grows
+fn yes() -> bool { return true }
+
+fn f(v: &[int]) {
+    let mut xs = [1]
+    let w: &[int] = yes() ? &mut xs : v
+    xs.push(2)
+    print(w)
+}
+
+fn main() {}
+//> cannot push into `xs` while it is mutably borrowed
+
+=== choice_moves_the_mut_pointer
+fn yes() -> bool { return true }
+
+fn f(v: &[int], p: &mut [int]) {
+    let w: &[int] = yes() ? v : p
+    p.push(2)
+    print(w)
+}
+
+fn main() {}
+//> `p` may have already been moved
+
+=== choice_returns_a_local
+fn yes() -> bool { return true }
+
+fn f(v: &[int]) -> &[int] {
+    let a: [int; 2] = [1, 2]
+    return yes() ? &a : v
+}
+
+fn main() {}
+//> cannot return a borrow of local variable `a`
+
+=== choice_left_out_of_from
+fn yes() -> bool { return true }
+
+fn f(v: &[int], a: &[int; 2]) -> &[int] from v { return yes() ? a : v }
+
+fn main() {}
+//> `f` can return a borrow from `a`
+
+=== choice_outlives_the_array
+fn yes() -> bool { return true }
+
+fn f(v: &[int]) {
+    let mut w: &[int] = v
+    if true {
+        let a: [int; 2] = [1, 2]
+        w = yes() ? &a : v
+    }
+    print(w)
+}
+
+fn main() {}
+//> cannot assign a shorter-lived borrow into `w`
+
+=== choice_of_two_arrays_without_a_type
+fn yes() -> bool { return true }
+
+fn main() {
+    let a: [int; 2] = [1, 2]
+    let b: [int; 3] = [1, 2, 3]
+    let w = yes() ? &a : &b
+    print(w)
+}
+//> branch types do not match: `&[i64; 2]` vs `&[i64; 3]`
+
+=== choice_is_read_only
+fn yes() -> bool { return true }
+
+fn f(p: &mut [int], v: &[int]) {
+    let w = yes() ? p : v
+    w.push(1)
+}
+
+fn main() {}
+//> cannot call `.push()` through a read-only `&` borrow
+
+=== choice_of_an_array_as_a_list
+fn yes() -> bool { return true }
+
+fn f(p: &mut [int]) {
+    let mut a: [int; 2] = [1, 2]
+    let w: &mut [int] = yes() ? &mut a : p
+    w.push(1)
+}
+
+fn main() {}
+//> branch types do not match: `&mut [i64; 2]` vs `&mut [i64]`
+
+=== choice_fallback_changes
+fn f(v: &[int]?) {
+    let mut a: [int; 2] = [1, 2]
+    let w = v else &a
+    a[0] = 5
+    print(w)
+}
+
+fn main() {}
+//> cannot mutate `a` while it is borrowed
