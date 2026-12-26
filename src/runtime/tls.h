@@ -19,7 +19,9 @@
  *   have cut it, so what has arrived may not be everything.
  *
  * Tasks
- * - Only the task waits, as in net.h. A connection is for one task at a time.
+ * - Only the task waits, as in net.h.
+ * - Two tasks can use one connection, one to read and one to write. Each of them needs an owner
+ *   of its own, see `kr_tls_share`.
  * ============================================================================ */
 #ifndef KR_STD_TLS
 #define KR_STD_TLS
@@ -82,6 +84,7 @@ X509_VERIFY_PARAM* SSL_get0_param(SSL*);
 long SSL_get_verify_result(const SSL*);
 int SSL_do_handshake(SSL*);
 int SSL_read(SSL*, void*, int);
+int SSL_peek(SSL*, void*, int);
 int SSL_write(SSL*, const void*, int);
 int SSL_shutdown(SSL*);
 int SSL_get_error(const SSL*, int);
@@ -685,22 +688,33 @@ KR_UNUSED static void kr_tls_server_drop(KrTlsServer** at) {
 
 #define KR_TLS_NOT_CHECKED 1
 
+/* One use of AWS-LC, and what happened. */
+typedef struct KrTlsTry {
+    bool writes;
+    bool must_ask;  /* do not rely on events.h */
+    KrNetSeen seen; /* before AWS-LC used the connection */
+    bool asked;     /* it was really tried, see `kr_tls_receive` */
+    bool again;     /* there may be more, so do not wait before the next try */
+    bool ended;     /* the system says that nothing more comes */
+    int system;     /* an error of the system, or 0 */
+    int what;       /* what AWS-LC says, see `SSL_get_error` */
+    int err;        /* why it can never work, or 0 */
+} KrTlsTry;
+
 typedef struct KrTls {
+    atomic_int users;
+    /* For AWS-LC and for everything here that changes. Nobody waits for the other side while
+     * holding it. */
+    pthread_mutex_t lock;
+    KrLock turn; /* for writing. One write has to end before the next one starts */
     SSL* ssl;
     KrTlsTrust* trust; /* of a client */
     KrTlsCerts* certs; /* of a server */
-    int fd;
-    /* Why nothing works any more, or 0. */
-    int failed;
-    bool said_goodbye; /* the other side, so nothing more comes */
+    int fd;            /* stays open until the last owner is gone */
+    int failed[2];     /* why reading and writing do not work any more, or 0 */
+    bool closed;       /* somebody has closed it for all owners */
     bool stops;        /* `kr_net_stop` ends waiting */
-
-    /* What happened when AWS-LC last used the connection. */
-    KrNetSeen seen; /* before that */
-    bool asked;     /* it was really tried, see `kr_tls_receive` */
-    bool must_ask;  /* next time, do not rely on events.h */
-    bool ended;     /* the system says that nothing more comes */
-    int err;        /* an error of the system, or 0 */
+    KrTlsTry* now;     /* while AWS-LC works */
 
     /* AWS-LC first wants 5 bytes, then the rest. We ask the system for everything and keep what
      * was too much here. An idle connection has nothing here. */
@@ -717,36 +731,41 @@ typedef struct KrTls {
 /* AWS-LC calls this to read. */
 KR_UNUSED static int kr_tls_receive(BIO* bio, char* to, int most) {
     KrTls* t = (KrTls*)BIO_get_data(bio);
+    KrTlsTry* now = t->now;
     BIO_clear_retry_flags(bio);
     if (most <= 0) return 0;
     if (t->ahead_used == t->ahead.len) {
-        t->seen = kr_net_seen(t->fd, t->stops);
-        t->asked = t->must_ask || !kr_poll_is_empty(t->seen.state[0]);
-        t->must_ask = false;
-        if (!t->asked) {
+        now->seen = kr_net_seen(t->fd, t->stops);
+        now->asked = now->must_ask || !kr_poll_is_empty(now->seen.state[0]);
+        now->must_ask = false;
+        if (!now->asked) {
             BIO_set_retry_read(bio);
             return -1;
         }
-        bool direct = most >= KR_TLS_DIRECT;
+        /* Only `kr_net_take` takes care of files that come with the bytes. */
+        bool direct = most >= KR_TLS_DIRECT && (KR_NET_FILES == 0 || !kr_poll_is_local(t->fd));
         size_t want = direct ? (size_t)most : KR_NET_PART;
         if (want > KR_SYS_MOST) want = KR_SYS_MOST;
-        ssize_t n;
-        do n = direct ? kr_sys_read(t->fd, to, want) : kr_net_take(t->fd, &t->ahead, want);
-        while (n < 0 && errno == EINTR);
+        ssize_t n = direct ? kr_sys_read(t->fd, to, want) : kr_net_take(t->fd, &t->ahead, want);
         if (n < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                t->err = errno;
+            if (errno == EINTR) {
+                now->again = true;
+                BIO_set_retry_read(bio);
                 return -1;
             }
-            kr_poll_has_read(t->fd, t->seen.state[0], SIZE_MAX);
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                now->system = errno;
+                return -1;
+            }
+            kr_poll_has_read(t->fd, now->seen.state[0], SIZE_MAX);
             BIO_set_retry_read(bio);
             return -1;
         }
         if (n == 0) {
-            t->ended = true;
+            now->ended = true;
             return 0;
         }
-        if ((size_t)n < want) kr_poll_has_read(t->fd, t->seen.state[0], (size_t)n);
+        if ((size_t)n < want) kr_poll_has_read(t->fd, now->seen.state[0], (size_t)n);
         if (direct) return (int)n;
     }
     size_t n = t->ahead.len - t->ahead_used;
@@ -772,13 +791,13 @@ KR_UNUSED static int kr_tls_send(BIO* bio, const char* data, int len) {
     BIO_clear_retry_flags(bio);
     if (len <= 0) return 0;
     size_t most = (size_t)len < KR_SYS_MOST ? (size_t)len : KR_SYS_MOST;
-    t->seen = kr_net_seen(t->fd, t->stops);
+    t->now->seen = kr_net_seen(t->fd, t->stops);
     ssize_t n;
     do n = send(t->fd, data, most, flags);
     while (n < 0 && errno == EINTR);
     if (n >= 0) return (int)n;
     if (errno == EAGAIN || errno == EWOULDBLOCK) BIO_set_retry_write(bio);
-    else t->err = errno;
+    else t->now->system = errno;
     return -1;
 }
 
@@ -805,6 +824,9 @@ KR_UNUSED static KrTls* kr_tls_new(int* fd, SSL_CTX* settings) {
     pthread_once(&once, kr_tls_method_start);
     KrTls* t = (KrTls*)kr_xmalloc(sizeof(KrTls));
     memset(t, 0, sizeof(*t));
+    atomic_init(&t->users, 1);
+    kr_mutex_start(&t->lock);
+    kr_mutex_start(&t->turn.lock);
     kr_tls_enter();
     t->ssl = (SSL*)kr_tls_need(SSL_new(settings));
     t->fd = *fd;
@@ -818,8 +840,15 @@ KR_UNUSED static KrTls* kr_tls_new(int* fd, SSL_CTX* settings) {
     return t;
 }
 
-/* Without the connection. */
+/* Another owner, for a second task. Each one ends with `kr_tls_finish` or `kr_tls_close`. */
+KR_UNUSED static KrTls* kr_tls_share(KrTls* t) {
+    atomic_fetch_add_explicit(&t->users, 1, memory_order_relaxed);
+    return t;
+}
+
+/* The last owner is gone. */
 KR_UNUSED static void kr_tls_free(KrTls* t) {
+    kr_net_close(&t->fd);
     kr_tls_enter();
     SSL_free(t->ssl);
     kr_tls_leave();
@@ -827,16 +856,25 @@ KR_UNUSED static void kr_tls_free(KrTls* t) {
     kr_tls_certs_drop(t->certs);
     kr_str_drop(&t->ahead);
     kr_str_drop(&t->host);
+    pthread_mutex_destroy(&t->turn.lock);
+    pthread_mutex_destroy(&t->lock);
     kr_free(t, sizeof(*t));
 }
 
-/* Closes it at once. The other side will take that for a cut. */
+/* Closes it at once, for all owners. Tasks that still wait for it get EBADF. The other side will
+ * take that for a cut. */
 KR_UNUSED static void kr_tls_close(KrTls** at) {
     KrTls* t = *at;
     *at = NULL;
     if (t == NULL) return;
-    kr_net_close(&t->fd);
-    kr_tls_free(t);
+    kr_sys_lock(&t->lock);
+    t->closed = true;
+    t->failed[0] = t->failed[1] = EBADF;
+    kr_sys_unlock(&t->lock);
+    /* This wakes up the others. The number of the connection stays ours until the last one is
+     * gone, so nobody can wait for somebody else's connection. */
+    if (atomic_load(&t->users) > 1) shutdown(t->fd, SHUT_RDWR);
+    if (atomic_fetch_sub(&t->users, 1) == 1) kr_tls_free(t);
 }
 
 /* What a certificate error of AWS-LC means. */
@@ -857,20 +895,19 @@ KR_UNUSED static int kr_tls_refusal(long why) {
 }
 
 /* Why AWS-LC gave up. */
-KR_UNUSED static int kr_tls_reason(const KrTls* t) {
+KR_UNUSED static int kr_tls_reason(const KrTls* t, const KrTlsTry* now) {
     int reason = 0;
-    kr_tls_enter();
     /* There can be several, the oldest first. A wrong signature comes before what that means for
      * the connection. This also removes them. */
     for (uint32_t e; (e = ERR_get_error()) != 0;) {
         if (reason == 0 && (e >> 24 & 0xff) == KR_ERR_LIB_SSL) reason = (int)(e & 0xfff);
     }
-    kr_tls_leave();
     if (reason == KR_SSL_R_CERTIFICATE_VERIFY_FAILED) {
-        return t->trust->by_system ? t->checked : kr_tls_refusal(SSL_get_verify_result(t->ssl));
+        if (!t->trust->by_system) return kr_tls_refusal(SSL_get_verify_result(t->ssl));
+        return t->checked == KR_TLS_NOT_CHECKED ? KR_ERR_TLS_CERT : t->checked;
     }
-    if (t->err != 0) return t->err;
-    if (t->ended) return KR_ERR_TLS_CUT;
+    if (now->system != 0) return now->system;
+    if (now->ended) return KR_ERR_TLS_CUT;
     switch (reason) {
     case KR_SSL_R_HTTPS_PROXY_REQUEST:
     case KR_SSL_R_HTTP_REQUEST:
@@ -888,24 +925,62 @@ KR_UNUSED static int kr_tls_reason(const KrTls* t) {
     }
 }
 
-/* `what` is from `SSL_get_error`, in the same thread and before anything else. If AWS-LC has to
- * wait, this waits, and returns 0. Then the same call has to be tried again. */
-KR_UNUSED static int kr_tls_wait(KrTls* t, int what, int64_t limit) {
-    if (what != KR_SSL_ERROR_WANT_READ && what != KR_SSL_ERROR_WANT_WRITE) {
-        t->failed = kr_tls_reason(t);
-        return t->failed;
+/* Before every use of AWS-LC for a connection. Returns false if it does not work any more. */
+KR_UNUSED static bool kr_tls_start(KrTls* t, KrTlsTry* now) {
+    kr_sys_lock(&t->lock);
+    now->system = 0;
+    now->ended = false;
+    now->err = t->failed[now->writes];
+    if (now->err != 0) {
+        kr_sys_unlock(&t->lock);
+        return false;
     }
+    t->now = now;
+    kr_tls_enter();
+    ERR_clear_error();
+    return true;
+}
+
+/* After it. `n` is what AWS-LC has returned. */
+KR_UNUSED static void kr_tls_end(KrTls* t, KrTlsTry* now, int n) {
+    now->what = SSL_get_error(t->ssl, n);
+    switch (now->what) {
+    case KR_SSL_ERROR_NONE:
+    case KR_SSL_ERROR_WANT_READ:
+    case KR_SSL_ERROR_WANT_WRITE:
+    case KR_SSL_ERROR_ZERO_RETURN:
+    case KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY: break;
+    default:
+        now->err = t->failed[now->writes] = kr_tls_reason(t, now);
+        /* After a failed write there can still be something to read. But if reading fails, nothing
+         * more may be written either. */
+        if (t->failed[1] == 0) t->failed[1] = now->err;
+        break;
+    }
+    kr_tls_leave();
+    t->now = NULL;
+    kr_sys_unlock(&t->lock);
+}
+
+/* After a try that did not work. If AWS-LC has to wait, this waits, and returns 0. Then the same
+ * has to be tried again. */
+KR_UNUSED static int kr_tls_wait(KrTls* t, KrTlsTry* now, int64_t limit) {
+    if (now->err != 0) return now->err;
     if (t->stops && kr_net_stopping()) return KR_ERR_STOPPED;
-    bool reads = what == KR_SSL_ERROR_WANT_READ;
-    bool asked = !reads || t->asked;
+    if (now->again) {
+        now->again = false;
+        return kr_time_left(limit) == 0 ? ETIMEDOUT : 0;
+    }
+    bool reads = now->what == KR_SSL_ERROR_WANT_READ;
+    bool asked = !reads || now->asked;
     /* Look at the clock every time, so somebody who sends a little at a time cannot get past the
      * limit. */
     int err = kr_time_left(limit) == 0
                   ? ETIMEDOUT
-                  : kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, t->seen);
+                  : kr_net_again(t->fd, reads ? POLLIN : POLLOUT, limit, t->stops, now->seen);
     /* Something can have arrived that nobody has heard about yet, so try once more. */
     if (err != 0 && (err != ETIMEDOUT || asked)) return err;
-    t->must_ask = true;
+    now->must_ask = true;
     return 0;
 }
 
@@ -1106,20 +1181,18 @@ KR_UNUSED static enum ssl_verify_result_t kr_tls_ask_system(SSL* ssl, uint8_t* a
 /* ---- Starting ---- */
 
 KR_UNUSED static int kr_tls_handshake(KrTls* t, int64_t limit) {
+    KrTlsTry now = {0};
     for (;;) {
-        kr_tls_enter();
-        ERR_clear_error();
-        int what = SSL_get_error(t->ssl, SSL_do_handshake(t->ssl));
-        kr_tls_leave();
-        if (what == KR_SSL_ERROR_NONE) return 0;
+        if (kr_tls_start(t, &now)) kr_tls_end(t, &now, SSL_do_handshake(t->ssl));
+        if (now.err == 0 && now.what == KR_SSL_ERROR_NONE) return 0;
 #if defined(__APPLE__)
-        if (what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
+        if (now.err == 0 && now.what == KR_SSL_ERROR_WANT_CERTIFICATE_VERIFY) {
             int err = kr_tls_check(t, limit);
             if (err != 0) return err;
             continue;
         }
 #endif
-        int err = kr_tls_wait(t, what, limit);
+        int err = kr_tls_wait(t, &now, limit);
         if (err != 0) return err;
     }
 }
@@ -1220,6 +1293,7 @@ KR_UNUSED static int kr_tls_accept(KrTlsServer* s, int* fd, int64_t timeout_ms, 
     int64_t limit = kr_time_limit(timeout_ms);
     *out = NULL;
     int err = kr_stop_open();
+    if (err == 0 && kr_net_stopping()) err = KR_ERR_STOPPED; /* so the visitor gets no answer at all */
     if (err != 0) {
         kr_net_close(fd);
         return err;
@@ -1251,28 +1325,24 @@ KR_UNUSED static KrStr kr_tls_alpn(const KrTls* t) {
 
 /* ---- Using a connection ---- */
 
-KR_UNUSED static int kr_tls_take_with(KrTls* t, KrStr* to, size_t most, uint8_t* part, int* what) {
-    ERR_clear_error();
+KR_UNUSED static int kr_tls_take_with(KrTls* t, KrStr* to, size_t most, uint8_t* part, KrTlsTry* now) {
+    if (!kr_tls_start(t, now)) return -1;
     int n = SSL_read(t->ssl, part, (int)most);
-    *what = SSL_get_error(t->ssl, n);
     if (n > 0) kr_text_add(to, (KrStrView){part, (size_t)n});
+    kr_tls_end(t, now, n);
     return n;
 }
 
 /* For threads that are not workers. */
-KR_UNUSED KR_NOINLINE static int kr_tls_take_alone(KrTls* t, KrStr* to, size_t most, int* what) {
+KR_UNUSED KR_NOINLINE static int kr_tls_take_alone(KrTls* t, KrStr* to, size_t most, KrTlsTry* now) {
     _Alignas(16) uint8_t part[KR_NET_PART];
-    return kr_tls_take_with(t, to, most, part, what);
+    return kr_tls_take_with(t, to, most, part, now);
 }
 
-KR_UNUSED static int kr_tls_take(KrTls* t, KrStr* to, size_t most, int* what) {
+KR_UNUSED static int kr_tls_take(KrTls* t, KrStr* to, size_t most, KrTlsTry* now) {
     KrWorker* w = kr_worker_here();
-    if (w == NULL) return kr_tls_take_alone(t, to, most, what);
-    uint8_t* part = kr_tls_parts[w - kr_workers];
-    kr_tls_enter();
-    int n = kr_tls_take_with(t, to, most, part, what);
-    kr_tls_leave();
-    return n;
+    if (w == NULL) return kr_tls_take_alone(t, to, most, now);
+    return kr_tls_take_with(t, to, most, kr_tls_parts[w - kr_workers], now);
 }
 
 /* Like `kr_net_read`. `got` is 0 when the other side has said goodbye. */
@@ -1280,66 +1350,171 @@ KR_UNUSED static int kr_tls_read(KrTls* t, KrStr* to, size_t most, int64_t timeo
     int64_t limit = kr_time_limit(timeout_ms);
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
-    if (t->said_goodbye) return 0;
-    if (t->failed != 0) return t->failed;
     if (most > KR_NET_PART) most = KR_NET_PART;
+    KrTlsTry now = {0};
     for (;;) {
-        int what;
-        int n = kr_tls_take(t, to, most, &what);
+        int n = kr_tls_take(t, to, most, &now);
         if (n > 0) {
             *got = (size_t)n;
             return 0;
         }
-        if (what == KR_SSL_ERROR_ZERO_RETURN) {
-            t->said_goodbye = true;
-            return 0;
-        }
-        int err = kr_tls_wait(t, what, limit);
+        if (now.err == 0 && now.what == KR_SSL_ERROR_ZERO_RETURN) return 0;
+        int err = kr_tls_wait(t, &now, limit);
         if (err != 0) return err;
     }
 }
 
-/* Like `kr_net_write`: writes everything, and after an error the connection is of no more use. */
-KR_UNUSED static int kr_tls_write(KrTls* t, KrStrView data, int64_t timeout_ms) {
-    int64_t limit = kr_time_limit(timeout_ms);
+/* Nothing can be written any more, but reading still works. The caller has the turn. */
+KR_UNUSED static void kr_tls_stop_writing(KrTls* t, int err) {
+    kr_sys_lock(&t->lock);
+    if (t->failed[1] == 0) t->failed[1] = err;
+    kr_sys_unlock(&t->lock);
+}
+
+KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
+    KrTlsTry now = {.writes = true};
     size_t done = 0;
-    if (t->failed != 0) return t->failed;
     while (done < data.len) {
         size_t rest = data.len - done;
-        kr_tls_enter();
-        ERR_clear_error();
-        int n = SSL_write(t->ssl, data.ptr + done, rest < KR_NET_PART ? (int)rest : (int)KR_NET_PART);
-        int what = SSL_get_error(t->ssl, n);
-        kr_tls_leave();
+        int n = -1;
         int err = 0;
+        if (kr_tls_start(t, &now)) {
+            n = SSL_write(t->ssl, data.ptr + done, rest < KR_NET_PART ? (int)rest : (int)KR_NET_PART);
+            kr_tls_end(t, &now, n);
+        }
         if (n > 0) done += (size_t)n;
-        else err = kr_tls_wait(t, what, limit);
+        else err = kr_tls_wait(t, &now, limit);
         if (err == 0 && done < data.len && n > 0 && kr_time_left(limit) == 0) err = ETIMEDOUT;
         if (err != 0) {
-            t->failed = err;
+            /* A part of a message may be on its way, so nothing else can follow. */
+            kr_tls_stop_writing(t, err);
             return err;
         }
     }
     return 0;
 }
 
-/* Says goodbye and closes, so that the other side can still read everything, and knows that it
- * was everything. It takes no longer than the limit. */
+/* Like `kr_net_write`: writes everything. After an error nothing more can be written, but what
+ * the other side has sent can still be read. If another task is writing, this first waits for
+ * its end, and the limit starts after that. */
+KR_UNUSED static int kr_tls_write(KrTls* t, KrStrView data, int64_t timeout_ms) {
+    KrMutex turn = {&t->turn};
+    kr_mutex_lock(turn);
+    int err = kr_tls_write_now(t, data, kr_time_limit(timeout_ms));
+    kr_mutex_unlock(turn);
+    return err;
+}
+
+KR_UNUSED static int kr_tls_goodbye(KrTls* t, int64_t limit) {
+    KrMutex turn = {&t->turn};
+    KrTlsTry now = {.writes = true};
+    int err = 0;
+    kr_mutex_lock(turn);
+    for (;;) {
+        int n = -1;
+        if (kr_tls_start(t, &now)) {
+            n = SSL_shutdown(t->ssl);
+            kr_tls_end(t, &now, n >= 0 ? 1 : n); /* 0 means that the other side has not answered yet */
+        }
+        if (n >= 0) break;
+        err = kr_tls_wait(t, &now, limit);
+        if (err != 0) break;
+    }
+    kr_tls_stop_writing(t, err != 0 ? err : EPIPE);
+    kr_mutex_unlock(turn);
+    return err;
+}
+
+/* Says goodbye, so the other side knows that nothing more will come. Reading still works. */
+KR_UNUSED static int kr_tls_end_writing(KrTls* t, int64_t timeout_ms) {
+    return kr_tls_goodbye(t, kr_time_limit(timeout_ms));
+}
+
+/* The last owner says goodbye and closes, so that the other side can still read everything, and
+ * knows that it was everything. It takes no longer than the limit. Before that, an owner only
+ * goes away. */
 KR_UNUSED static void kr_tls_finish(KrTls** at, int64_t timeout_ms) {
     KrTls* t = *at;
     int64_t limit = kr_time_limit(timeout_ms);
     *at = NULL;
-    if (t == NULL) return;
-    while (t->failed == 0) {
-        kr_tls_enter();
-        ERR_clear_error();
-        int n = SSL_shutdown(t->ssl);
-        int what = SSL_get_error(t->ssl, n);
-        kr_tls_leave();
-        if (n >= 0 || kr_tls_wait(t, what, limit) != 0) break;
+    if (t == NULL || atomic_fetch_sub(&t->users, 1) != 1) return;
+    if (!t->closed) {
+        kr_tls_goodbye(t, limit);
+        kr_net_finish_by(&t->fd, limit);
     }
-    kr_net_finish_by(&t->fd, limit);
     kr_tls_free(t);
+}
+
+/* ---- Quiet visitors ---- */
+
+/* What waits for a connection. The arguments for `run` follow. */
+typedef struct KrTlsNote {
+    int why; /* has to be the first, see `kr_net_park` */
+    KrTls* t;
+    int64_t limit;
+    void (*run)(void* args);
+    size_t size;
+    _Alignas(16) uint8_t args[];
+} KrTlsNote;
+
+/* Whether reading would give something, find the end, or fail. */
+KR_UNUSED static bool kr_tls_has(KrTls* t) {
+    KrTlsTry now = {0};
+    uint8_t first;
+    if (!kr_tls_start(t, &now)) return true;
+    kr_tls_end(t, &now, SSL_peek(t->ssl, &first, 1));
+    return now.err != 0 || now.what != KR_SSL_ERROR_WANT_READ;
+}
+
+KR_UNUSED static void kr_tls_wakes(void* args) {
+    KrTlsNote* n = (KrTlsNote*)args;
+    KrTls* t = n->t;
+    int why = n->why;
+    kr_sys_lock(&t->lock);
+    bool closed = t->closed;
+    kr_sys_unlock(&t->lock);
+    if (closed) {
+        why = EBADF;
+    } else if (why == 0 && !kr_tls_has(t)) {
+        /* That was only a part of a message, or a message of TLS itself. The limit stays the
+         * same, so nobody can stay for ever by sending a little at a time.
+         *
+         * If the system has no room for that, `run` starts now and reading waits instead. */
+        if (kr_time_left(n->limit) == 0) why = ETIMEDOUT;
+        else if (kr_net_park_by(t->fd, n->limit, false, kr_tls_wakes, n, sizeof(*n) + n->size) == 0) return;
+    }
+    /* Whoever parked it is still an owner. If not, `run` may not use it any more. */
+    if (atomic_fetch_sub(&t->users, 1) == 1) {
+        kr_tls_free(t);
+        why = EBADF;
+    }
+    memcpy(n->args, &why, sizeof(why));
+    n->run(n->args);
+}
+
+/* Like `kr_net_park`, for a connection that may be quiet for a long time: this task should end
+ * now, and `run` starts in a new one with a copy of `args`, which begins with an `int` that says
+ * why. 0 means that there is something to read, or the end, or an error.
+ *
+ * A visitor who has connected but not said anything yet can wait too: use `kr_net_park`, and
+ * then `kr_tls_accept` in `run`. */
+KR_UNUSED static int kr_tls_park(KrTls* t, int64_t timeout_ms, void (*run)(void* args), const void* args,
+                                 size_t size) {
+    if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
+    if (size > SIZE_MAX - sizeof(KrTlsNote)) kr_panic("out of memory");
+    size_t all = sizeof(KrTlsNote) + size;
+    KrTlsNote* n = (KrTlsNote*)kr_xmalloc(all);
+    memset(n, 0, sizeof(*n));
+    n->t = kr_tls_share(t);
+    n->limit = kr_time_limit(timeout_ms);
+    n->run = run;
+    n->size = size;
+    memcpy(n->args, args, size);
+    /* AWS-LC can already have something that the system does not know about any more. */
+    int err = kr_net_park_by(t->fd, n->limit, kr_tls_has(t), kr_tls_wakes, n, all);
+    if (err != 0) atomic_fetch_sub(&t->users, 1); /* the caller still has one */
+    kr_free(n, all);
+    return err;
 }
 
 #endif /* KR_STD_TLS */

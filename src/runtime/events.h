@@ -462,7 +462,8 @@ KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsign
         } else {
             f[i] = file;
             kr_poll_list_add(file, &w[i]);
-            if (kr_poll_ask(file, p[i].fd, w[i].what) != 0) won = KR_POLL_FAILED;
+            unsigned what = w[i].what & (KR_POLL_IN | KR_POLL_OUT);
+            if (kr_poll_ask(file, p[i].fd, what) != 0) won = KR_POLL_FAILED;
         }
         kr_sys_unlock(&file->lock);
     }
@@ -496,6 +497,7 @@ typedef struct KrNote {
     int fd;
     int won; /* 0 until there is a reason to start */
     bool counts;             /* `kr_tasks_wait` waits for it */
+    bool sure;               /* there is something to read, even if the system does not know it */
     const atomic_bool* stop; /* or NULL */
     _Alignas(16) uint8_t args[];
 } KrNote;
@@ -546,6 +548,7 @@ KR_UNUSED static int kr_note_wait(KrNote* n) {
     atomic_store(&w->won, 0);
     atomic_store(&n->task.state, KR_TASK_WAITS);
     if (n->stop != NULL && atomic_load(n->stop)) return KR_POLL_STOPPED;
+    if (n->sure) return KR_POLL_LOOK;
     if ((f->asked & KR_POLL_IN) == 0) {
         /* If there is something already, the system reports that first. */
         int err = kr_poll_ask(f, n->fd, KR_POLL_IN);
@@ -561,11 +564,11 @@ KR_UNUSED static int kr_note_wait(KrNote* n) {
 
 /* Starts `run` in a new task when there is something to read, at the end, after an error,
  * after the limit, or if `stop` is set and somebody calls `kr_poll_stop_all`. The first
- * bytes of `args` are an `int` that says why, see `kr_note_why`.
+ * bytes of `args` are an `int` that says why, see `kr_note_why`. With `sure` it starts at once.
  *
  * Returns 0, or an error of the system. Then nothing starts, and the arguments still belong
  * to the caller. */
-KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop, bool counts,
+KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop, bool counts, bool sure,
                                   void (*run)(void* args), const void* args, size_t size) {
     int err = kr_poll_open();
     if (err != 0) return err;
@@ -585,6 +588,7 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
     n->file = f;
     n->fd = fd;
     n->counts = counts;
+    n->sure = sure;
     n->stop = stop;
     kr_tasks_lock();
     if (counts) kr_tasks.left++;
@@ -646,7 +650,7 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
     }
     if (f->version != n->version) {
         won = KR_POLL_CLOSED;
-    } else if (!has_place && won == KR_POLL_LOOK) {
+    } else if (!has_place && won == KR_POLL_LOOK && !n->sure) {
         won = kr_poll_peek(n->fd);
         /* If the report came late, somebody has already read what it was about. */
         if (won == 0) won = kr_note_wait(n);

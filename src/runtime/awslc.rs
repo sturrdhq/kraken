@@ -98,7 +98,7 @@ fn compiled(platform: &str) -> Vec<(&'static str, Vec<&'static str>)> {
     for line in FILES.lines() {
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             wanted = name == "all" || name == platform;
-            known |= name == platform;
+            known |= name != "all" && name == platform;
         } else if wanted && !line.starts_with('#') {
             let mut parts = line.split(' ');
             all.extend(parts.next().map(|file| (file, parts.collect())));

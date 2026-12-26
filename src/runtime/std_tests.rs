@@ -1563,9 +1563,9 @@ fn the_declarations_of_sqlite_are_right() {
     assert_eq!(result, (Some(0), String::new(), String::new()));
 }
 
-/// ThreadSanitizer does not look at this function of AWS-LC. It sets `errno`, which belongs to
+/// ThreadSanitizer does not look at these functions of AWS-LC. They set `errno`, which belongs to
 /// the thread. Tasks share a thread, but for ThreadSanitizer each of them is one.
-const AWSLC_RACES: &str = "fun:ERR_clear_system_error\n";
+const AWSLC_RACES: &str = "fun:*clear_system_error*\nfun:fill_with_entropy\n";
 
 /// Compiles AWS-LC, or returns the folder from an earlier run. It has `libawslc.a` and
 /// `include`.
@@ -1677,6 +1677,8 @@ fn encrypted_connections_work() {
     all.extend(["many", "system", "texts"]);
     all.extend(["serve_talks", "serve_hosts", "serve_alpn", "serve_certs"]);
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
+    all.extend(["park_starts", "park_many", "park_stops", "files"]);
+    all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
     if cfg!(target_os = "macos") {
         all.extend(["system_many", "system_late"]);
     } else {
@@ -1695,7 +1697,15 @@ fn encrypted_connections_work() {
         "tls_steps",
         TLS_TEST,
         &flags,
-        &["refuses", "limits", "many", "serve_refuses", "serve_stops"],
+        &[
+            "refuses",
+            "limits",
+            "many",
+            "serve_refuses",
+            "serve_stops",
+            "park_starts",
+            "shared_ends",
+        ],
     );
 }
 
@@ -1762,6 +1772,9 @@ fn the_source_of_the_tls_library_is_complete() {
     platforms.sort();
     assert_eq!(platforms, wanted);
     assert!(count > 700, "{count}");
+    for unknown in ["all", "windows-x86_64"] {
+        assert_eq!(awslc::key(unknown), unknown, "it has no files");
+    }
     assert!(find("LICENSE").unwrap() == include_bytes!("awslc/LICENSE"));
 
     let script = include_str!("../../scripts/runtime/awslc.py");
