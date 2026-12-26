@@ -7,6 +7,7 @@
  *   sqlite_test search         search in text
  *   sqlite_test tasks          many tasks at the same time
  *   sqlite_test crash          a program that is killed while it writes
+ *   sqlite_test gives_up       waiting for longer than SQLite does by itself
  *   sqlite_test turns          with KR_TASKS: more tasks that want to write than threads
  */
 #include "kraken_rt.h"
@@ -18,6 +19,7 @@
 #endif
 #include "sqlite.h"
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 
 #define CHECK(ok, what)                                                                  \
@@ -477,6 +479,12 @@ static void transactions(void) {
     OK(kr_db_commit(c, &why));
     pthread_join(t, NULL);
 
+    /* The same without a transaction of its own. */
+    OK(kr_db_begin(a, true, &why));
+    CHECK(pthread_create(&t, NULL, commit_later, &a) == 0, "thread");
+    OK(kr_db_exec(c, S("UPDATE t SET n = n"), &why));
+    pthread_join(t, NULL);
+
     /* A read that turns into a write fails if somebody else wrote. The comment at
      * kr_db_begin promises that this does not wait. */
     OK(kr_db_begin(c, false, &why));
@@ -803,6 +811,75 @@ static void crash(void) {
     }
 }
 
+/* ---- When SQLite gives up ----
+ *
+ * If one connection writes, and the start of the file next to the database is damaged, nobody can
+ * start to read or write. SQLite tries that for about 10 seconds. */
+
+static atomic_int could_start;
+
+static void* starts_later(void* arg) {
+    KrDb* db = (KrDb*)arg;
+    if (db->open == NULL) OK(kr_db_open(S("up.db"), -1, db, &why));
+    OK(kr_db_begin(*db, true, &why));
+    OK(kr_db_exec(*db, S("UPDATE t SET n = n + 1"), &why));
+    OK(kr_db_commit(*db, &why));
+    atomic_fetch_add(&could_start, 1);
+    return NULL;
+}
+
+/* Its limit passes while SQLite still tries. */
+static void* starts_too_late(void* arg) {
+    KrDb* db = (KrDb*)arg;
+    FAILS(kr_db_begin(*db, true, &why), KR_KIND_TIMED_OUT, "locking protocol");
+    CHECK(!kr_db_in_transaction(*db), "it has not started");
+    return NULL;
+}
+
+#if defined(KR_TASKS)
+static void starts_in_task(void* args) { starts_later(*(void**)args); }
+#endif
+
+static void gives_up(void) {
+    KrDb writer = open_db("up.db");
+    OK(kr_db_exec(writer, S("CREATE TABLE t(n); INSERT INTO t VALUES (0)"), &why));
+    KrDb db[4] = {{NULL}, {NULL}, {NULL}, {NULL}}; /* the first one opens it later */
+    for (int i = 1; i < 4; i++) OK(kr_db_open(S("up.db"), i == 3 ? 200 : -1, &db[i], &why));
+    OK(kr_db_begin(writer, true, &why));
+    int fd = open("up.db-shm", O_RDWR);
+    uint8_t* start = (uint8_t*)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(fd >= 0 && start != MAP_FAILED, "the file next to the database");
+    start[0] ^= 1;
+
+    pthread_t t[4];
+    int n = 3;
+    CHECK(pthread_create(&t[0], NULL, starts_later, &db[0]) == 0, "thread");
+    CHECK(pthread_create(&t[1], NULL, starts_later, &db[1]) == 0, "thread");
+    CHECK(pthread_create(&t[2], NULL, starts_too_late, &db[3]) == 0, "thread");
+#if defined(KR_TASKS)
+    void* arg = &db[2];
+    kr_spawn(starts_in_task, &arg, sizeof(arg));
+#else
+    CHECK(pthread_create(&t[n++], NULL, starts_later, &db[2]) == 0, "thread");
+#endif
+    pthread_join(t[2], NULL);
+    kr_time_sleep_ms(3000); /* now SQLite has given up in the others too, and they try again */
+    CHECK(atomic_load(&could_start) == 0, "nobody can start yet");
+    start[0] ^= 1;
+    OK(kr_db_commit(writer, &why));
+    for (int i = 0; i < n; i++) {
+        if (i != 2) pthread_join(t[i], NULL);
+    }
+#if defined(KR_TASKS)
+    kr_tasks_wait(-1);
+#endif
+    CHECK(number(writer, "SELECT n FROM t") == 3, "all of them have started after that");
+    munmap(start, 4096);
+    close(fd);
+    for (int i = 0; i < 4; i++) kr_db_drop(&db[i]);
+    kr_db_drop(&writer);
+}
+
 #if defined(KR_TASKS)
 static atomic_int written;
 
@@ -893,6 +970,8 @@ int main(int argc, char** argv) {
         tasks();
     } else if (strcmp(mode, "crash") == 0) {
         crash();
+    } else if (strcmp(mode, "gives_up") == 0) {
+        gives_up();
 #if defined(KR_TASKS)
     } else if (strcmp(mode, "turns") == 0) {
         turns();

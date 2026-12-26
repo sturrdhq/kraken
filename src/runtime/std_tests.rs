@@ -1506,6 +1506,7 @@ fn databases_work() {
         "search",
         "tasks",
         "crash",
+        "gives_up",
     ];
     let check = |name: &str, sqlite: &str, flags: &[&str]| {
         std::thread::scope(|s| {
@@ -1513,7 +1514,7 @@ fn databases_work() {
             s.spawn(|| {
                 let name = &format!("{name}_turns");
                 let flags = &[flags, &["-DKR_TASKS=1", sqlite]].concat();
-                check_modes(dir, name, SQLITE_TEST, flags, &["turns"]);
+                check_modes(dir, name, SQLITE_TEST, flags, &["turns", "gives_up"]);
             });
         });
     };
