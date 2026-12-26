@@ -7,6 +7,8 @@
  *   tasks_test wakes       a task that comes just when the last worker goes to sleep
  *   tasks_test blocked     tasks that keep all threads
  *   tasks_test full        many tasks that wait in `spawn`
+ *   tasks_test places      starts and ends when only a few tasks may live
+ *   tasks_test lowered     a limit that gets lower just when a task starts or ends
  *   tasks_test limits      waits that end by themselves, and waits that others end
  *   tasks_test os_threads  tasks with a thread of their own
  *   tasks_test memory      stacks give back what they do not need
@@ -23,12 +25,27 @@
 #include "kraken_rt.h"
 #include "clock.h"
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 
 /* Counts how often a thread wakes up the watcher. */
 static atomic_int signals;
 #define pthread_cond_signal(c) \
     (atomic_fetch_add(&signals, (void*)(c) == (void*)&kr_tasks.look), pthread_cond_signal(c))
+
+/* Whoever comes to this place in tasks.h first stops there until `may_go_on`. */
+static atomic_int pause_at;
+static atomic_bool is_paused;
+static atomic_bool may_go_on;
+
+static void place_pause(int where) {
+    int wanted = where;
+    if (atomic_load(&pause_at) != where || !atomic_compare_exchange_strong(&pause_at, &wanted, 0)) return;
+    atomic_store(&is_paused, true);
+    while (!atomic_load(&may_go_on)) sched_yield();
+}
+#define KR_PLACE_PAUSE(where) place_pause(where)
+
 #include "sync.h"
 #include <sys/resource.h>
 #if defined(__APPLE__)
@@ -563,6 +580,74 @@ static void places(void) {
     }
 }
 
+/* Keeps its thread until another task has run. */
+static atomic_bool other_ran;
+
+static void needs_other(void* args) {
+    (void)args;
+    atomic_fetch_add(&arrived, 1);
+    while (!atomic_load(&other_ran)) sched_yield();
+    atomic_fetch_add(&ended, 1);
+}
+
+static void is_other(void* args) {
+    (void)args;
+    atomic_store(&other_ran, true);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void starts_other(void* args) {
+    (void)args;
+    kr_spawn(is_other, NULL, 0);
+    atomic_fetch_add(&ended, 1);
+}
+
+/* While somebody is at this place, the limit goes down to 1. */
+static void limit_falls(void) {
+    int64_t start = kr_time_timer_ns();
+    while (!atomic_load(&is_paused)) {
+        CHECK(ms_since(start) < STUCK_MS, "nobody comes to this place");
+        kr_time_sleep_ms(1);
+    }
+    kr_tasks_limit(1);
+    atomic_store(&may_go_on, true);
+}
+
+static void lowered(void) {
+    for (int round = 0; round < 10; round++) {
+        /* A new task has seen a free place. Now it lives although there is only one, and the other
+         * one needs it to go on. */
+        kr_tasks_limit(8);
+        atomic_store(&other_ran, false);
+        kr_spawn(needs_other, NULL, 0);
+        wait_for(&arrived, 1);
+        atomic_store(&arrived, 0);
+        atomic_store(&is_paused, false);
+        atomic_store(&may_go_on, false);
+        atomic_store(&pause_at, 1);
+        kr_spawn_os(starts_other, NULL, 0);
+        limit_falls();
+        all_end(3);
+        nobody_is_stuck();
+        places_are_free();
+
+        /* A task has ended, but it has not looked at the limit yet. */
+        kr_tasks_limit(8);
+        kr_spawn(waits_at_gate, NULL, 0);
+        wait_for(&arrived, 1);
+        atomic_store(&is_paused, false);
+        atomic_store(&may_go_on, false);
+        atomic_store(&pause_at, 2);
+        kr_spawn(is_other, NULL, 0);
+        limit_falls();
+        while (kr_tasks.live > 1) kr_time_sleep_ms(1);
+        gate_open();
+        all_end(2);
+        nobody_is_stuck();
+        places_are_free();
+    }
+}
+
 /* The third chain takes the last free place at any moment. Then all of them wait. */
 static void places_all_wait(void) {
     int links = 1000000000;
@@ -746,7 +831,20 @@ static void limits_spread(void) {
     CHECK(limits_left() == 0, "none are left");
 }
 
+/* Neighbours are spread over the lists, with a stack and without one. */
+static void limits_lists(void) {
+    static const size_t apart[] = {sizeof(KrNote) + 16, 512, 4096, KR_TASK_GUARD + KR_TASK_STACK};
+    for (size_t k = 0; k < sizeof(apart) / sizeof(apart[0]); k++) {
+        int len[KR_LIMITS_LISTS] = {0};
+        for (size_t i = 0; i < (size_t)KR_LIMITS_LISTS * 4; i++) {
+            const KrTask* t = (const KrTask*)(uintptr_t)(0x100000000u + i * apart[k]);
+            CHECK(++len[kr_limits_of(t) - kr_limits] <= 8, "no list has many more than the others");
+        }
+    }
+}
+
 static void limits(void) {
+    limits_lists();
     int64_t start = kr_time_timer_ns();
     kr_task_sleep_ms(20);
     CHECK(ms_since(start) >= 20, "on the main thread");
@@ -1226,6 +1324,8 @@ int main(int argc, char** argv) {
         full();
     } else if (strcmp(mode, "places") == 0) {
         places();
+    } else if (strcmp(mode, "lowered") == 0) {
+        lowered();
     } else if (strcmp(mode, "limits") == 0) {
         limits();
     } else if (strcmp(mode, "os_threads") == 0) {

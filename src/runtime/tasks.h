@@ -926,17 +926,37 @@ typedef struct KrSpawnWait {
     struct KrSpawnWait* next;
 } KrSpawnWait;
 
-/* Takes a place for one more task, if one is free. */
-KR_UNUSED static bool kr_place_take(void) {
+/* A test stops here, to change the limit in exactly this moment. */
+#ifndef KR_PLACE_PAUSE
+#define KR_PLACE_PAUSE(where) ((void)0)
+#endif
+
+/* Takes a place for one more task, if one is free. Returns how many tasks live then, or 0. */
+KR_UNUSED static size_t kr_place_take(void) {
     size_t live = atomic_load(&kr_tasks.live);
     do {
-        if (live >= atomic_load(&kr_tasks.most)) return false;
+        if (live >= atomic_load(&kr_tasks.most)) return 0;
+        KR_PLACE_PAUSE(1);
     } while (!atomic_compare_exchange_weak(&kr_tasks.live, &live, live + 1u));
-    return true;
+    return live + 1u;
 }
 
 /* The same without the lock. Whoever waits already comes first. */
-KR_UNUSED static bool kr_place_try(void) { return !atomic_load(&kr_tasks.full) && kr_place_take(); }
+KR_UNUSED static bool kr_place_try(void) {
+    if (atomic_load(&kr_tasks.full)) return false;
+    size_t live = kr_place_take();
+    if (live == 0) return false;
+    /* `kr_tasks_limit` may have made the limit lower in between. It sets the limit, and then
+     * `kr_tasks_allow` looks at `live`. This does it the other way round, so at least one of the two
+     * sees that there are more tasks than the limit. Each of them may need a thread. */
+    if (KR_UNLIKELY(live > atomic_load(&kr_tasks.most))) {
+        kr_sys_lock(&kr_tasks.lock);
+        kr_tasks_allow();
+        kr_sys_unlock(&kr_tasks.lock);
+        if (kr_tasks_ready() > 0) kr_tasks_look();
+    }
+    return true;
+}
 
 /* For when `kr_place_try` has found none. The caller holds the lock. Returns true if it has a place
  * after all. Otherwise `w` waits until `kr_spawn_admit` gives it one. */
@@ -949,7 +969,7 @@ KR_UNUSED static bool kr_place_wait(KrSpawnWait* w) {
         /* First say that somebody waits, and then look again. Whoever gives a place back does that
          * first, and then looks whether somebody waits. So at least one of the two sees the other. */
         atomic_store(&p->full, true);
-        if (kr_place_take()) {
+        if (kr_place_take() > 0) {
             atomic_store(&p->full, false);
             return true;
         }
@@ -965,7 +985,7 @@ KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
     KrTasks* p = &kr_tasks;
     KrSpawnWait* first = p->spawn_first;
     KrSpawnWait* last = NULL;
-    while (p->spawn_first != NULL && kr_place_take()) {
+    while (p->spawn_first != NULL && kr_place_take() > 0) {
         last = p->spawn_first;
         p->spawn_first = last->next;
         if (last->wait.task != NULL && last->wait.task->low != NULL) p->waiting--;
@@ -1079,9 +1099,12 @@ KR_UNUSED static void kr_task_clean_up(KrWorker* w, KrTask* t) {
 #endif
     kr_stack_end(w, t->low);
     /* Only these two need the lock: after `kr_tasks_limit` there were too many, or somebody waits.
-     * For the second one, the order counts, see `kr_place_wait`. */
+     * For both, the order counts: first `live`, then the others. See `kr_place_try` and
+     * `kr_place_wait`. */
     KrTasks* p = &kr_tasks;
-    bool too_many = atomic_fetch_sub(&p->live, 1u) > atomic_load(&p->most);
+    size_t live = atomic_fetch_sub(&p->live, 1u);
+    KR_PLACE_PAUSE(2);
+    bool too_many = live > atomic_load(&p->most);
     if (too_many || atomic_load(&p->full)) {
         kr_sys_lock(&p->lock);
         if (too_many) kr_tasks_allow();
@@ -1264,7 +1287,8 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
  * stack of its task, and the processor may not have seen that memory for a long time, so
  * putting the heap in order must not touch it. */
 
-#define KR_LIMITS_LISTS 64u /* a power of 2 */
+#define KR_LIMITS_BITS 6u
+#define KR_LIMITS_LISTS (1u << KR_LIMITS_BITS)
 #define KR_LIMITS_MANY 8u
 
 typedef struct KrLimit {
@@ -1294,9 +1318,10 @@ KR_UNUSED static void kr_limits_start(void) {
 }
 
 KR_UNUSED static KrLimits* kr_limits_of(const KrTask* t) {
-    /* A task without a stack is a small part of a page, so all bits of the address count. */
+    /* Tasks are 8 MB apart, or only a few bytes if they have no stack. The highest bits of this
+     * depend on all bits of the address. */
     uint64_t n = (uint64_t)(uintptr_t)t * 0x9e3779b97f4a7c15u;
-    return &kr_limits[(n >> 48) % KR_LIMITS_LISTS];
+    return &kr_limits[n >> (64u - KR_LIMITS_BITS)];
 }
 
 /* The earliest limit of all. */

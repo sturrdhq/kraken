@@ -28,6 +28,7 @@
 #include "sys.h"
 #include "clock.h"
 #include <poll.h>
+#include <sched.h>
 
 /* How often the runtime asks `poll`, see `wait_asks`. */
 static atomic_int polls;
@@ -37,6 +38,19 @@ static int counted_poll(struct pollfd* p, nfds_t n, int ms) {
     return poll(p, n, ms);
 }
 #define poll(p, n, ms) counted_poll(p, n, ms)
+
+/* Whoever comes to this place in tasks.h first stops there until `may_go_on`. */
+static atomic_int pause_at;
+static atomic_bool is_paused;
+static atomic_bool may_go_on;
+
+static void place_pause(int where) {
+    int wanted = where;
+    if (atomic_load(&pause_at) != where || !atomic_compare_exchange_strong(&pause_at, &wanted, 0)) return;
+    atomic_store(&is_paused, true);
+    while (!atomic_load(&may_go_on)) sched_yield();
+}
+#define KR_PLACE_PAUSE(where) place_pause(where)
 
 #include "sync.h"
 #include <netdb.h>
@@ -1214,6 +1228,62 @@ static void arrives_when_full(int a, int b, atomic_int* s) {
     waits(s);
 }
 
+/* A visitor gets its task just when the limit goes down to 1. That one keeps its thread until another
+ * task has run, which is ready but has no thread yet. */
+static _Atomic(KrWait*) lowered_wait;
+static atomic_bool lowered_ran;
+static atomic_int lowered_there;
+
+static void lowered_waits(void* args) {
+    (void)args;
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&lowered_wait, &w);
+    kr_wait(&w, KR_TIME_NEVER);
+    atomic_store(&lowered_ran, true);
+}
+
+static void lowered_spins(void* args) {
+    (void)args;
+    atomic_fetch_add(&lowered_there, 1);
+    int64_t start = kr_time_timer_ns();
+    while (!atomic_load(&lowered_ran)) {
+        CHECK(ms_since(start) < 60000, "the other task gets a thread");
+        sched_yield();
+    }
+}
+
+static void park_lowered(void) {
+    for (int round = 0; round < 10; round++) {
+        int a, b, why = 0;
+        pair(&a, &b);
+        kr_tasks_limit(8);
+        atomic_store(&lowered_wait, NULL);
+        atomic_store(&lowered_ran, false);
+        atomic_store(&lowered_there, 0);
+        kr_spawn(lowered_spins, NULL, 0);
+        kr_spawn(lowered_waits, NULL, 0);
+        while (atomic_load(&lowered_there) < 1 || atomic_load(&lowered_wait) == NULL) kr_time_sleep_ms(1);
+        kr_time_sleep_ms(20); /* the thread of the one that waits goes to sleep */
+        CHECK(kr_net_park(a, 60000, lowered_spins, &why, sizeof(why)) == 0, "park");
+        atomic_store(&is_paused, false);
+        atomic_store(&may_go_on, false);
+        atomic_store(&pause_at, 1);
+        CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+        while (!atomic_load(&is_paused)) kr_time_sleep_ms(1);
+        kr_tasks_limit(1);
+        KrWait* w = atomic_load(&lowered_wait);
+        CHECK(kr_wait_win(w, 1), "it still waits");
+        kr_wait_wake(w);
+        kr_time_sleep_ms(5);
+        atomic_store(&may_go_on, true);
+        CHECK(kr_tasks_wait(300000), "every task ends");
+        kr_net_close(&a);
+        kr_net_close(&b);
+    }
+    kr_tasks_limit(KR_TASKS_MOST_SAFE);
+}
+
 static void park_full(void) {
     int a;
     int b;
@@ -1335,6 +1405,7 @@ static void park(void) {
     park_high_number();
     park_large();
     park_quiet();
+    park_lowered();
     park_full();
     park_crowd(1);
     park_crowd(5);

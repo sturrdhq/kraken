@@ -1008,6 +1008,7 @@ fn many_tasks_share_a_few_threads() {
         "blocked",
         "full",
         "places",
+        "lowered",
         "limits",
         "os_threads",
         "memory",
@@ -1022,6 +1023,7 @@ fn many_tasks_share_a_few_threads() {
         "net_blocked",
         "net_full",
         "net_places",
+        "net_lowered",
         "net_limits",
         "net_quiet",
     ];
