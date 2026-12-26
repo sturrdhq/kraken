@@ -1406,3 +1406,142 @@ fn main() {
     print(n.len())
 }
 //> 2
+
+=== moved_before_a_return
+fn eat(x: [int]) { print("eaten", x.len()) }
+
+fn f(text: [int], stop: bool) {
+    let part = &text
+    if stop {
+        eat(text)
+        return
+    }
+    print(part.len())
+}
+
+fn main() {
+    f([1, 2], true)
+    f([1, 2, 3], false)
+}
+//> eaten 2
+//> 3
+
+=== changed_before_leaving_a_loop
+fn f(stop: int) -> usize {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    let mut sum: usize = 0
+    for i in 0..5 {
+        if i == stop {
+            text.push(5)
+            break
+        }
+        if i == 1 {
+            text.push(6)
+            part = &other
+            continue
+        }
+        sum += part.len()
+    }
+    other.push(7)
+    return sum + text.len()
+}
+
+fn main() { print(f(0), f(1), f(3), f(9)) }
+//> 2 3 6 9
+
+=== new_pointer_in_every_branch
+enum Step {
+    Same
+    Other
+    Stop
+}
+
+fn f(step: Step) -> usize {
+    let mut text = [1]
+    let other = [1, 2]
+    let more = [1, 2, 3]
+    let mut part = &text
+    print(part.len())
+    text.push(2)
+    when step {
+        Same { part = &text }
+        Other {
+            if other.len() > 1 { part = &other } else { part = &more }
+        }
+        Stop { return 0 }
+    }
+    return part.len()
+}
+
+fn main() { print(f(Step.Same), f(Step.Other), f(Step.Stop)) }
+//> 1
+//> 1
+//> 1
+//> 2 2 0
+
+=== changed_before_a_missing_value
+fn first(xs: &[int]) -> int fails int {
+    if xs.len() == 0 { fail 1 }
+    return xs[0]
+}
+
+fn f(xs: [int]) -> usize fails str {
+    let mut text = [1]
+    let part = &mut text
+    let n = first(&xs) else {
+        text.push(2)
+        fail f"none, {text.len()}"
+    }
+    part.push(n)
+    return part.len()
+}
+
+fn main() {
+    print(f([5]) else 0)
+    f([]) else err {
+        print(err)
+        return
+    }
+}
+//> 2
+//> none, 2
+
+=== field_gets_what_its_method_returns
+struct Inner { name: str }
+
+struct Counter {
+    last: int
+    n: int
+    name: str
+    inner: Inner
+
+    fn next(&mut self) -> int {
+        self.n += 1
+        self.last = 50
+        return self.n
+    }
+
+    fn rename(&mut self) -> str {
+        self.name = str("in between")
+        return f"{self.name}, {self.n}"
+    }
+
+    fn step(&mut self) {
+        self.last = self.next() + self.next()
+        self.name = self.rename()
+        self.inner.name = self.rename()
+    }
+}
+
+fn main() {
+    let mut c = Counter(last: 0, n: 0, name: str("first"), inner: Inner(name: str("inner")))
+    c.step()
+    print(c.last, c.n, c.name, c.inner.name)
+    let p = &mut c
+    p.last = p.next()
+    print(c.last, c.n)
+}
+//> 3 2 in between in between, 2
+//> 3 3

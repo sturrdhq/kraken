@@ -7,35 +7,42 @@
  *   hash_test attack     check that keys built to clash end up spread out
  */
 #include "kraken_rt.h"
+#include "map.h"
 
 #define ATTACK_KEYS 2500u
 #define TABLE_SIZE 4096u
 /* Keys that land at random need far fewer steps than this at this fill level.
- * Keys that all clash need about 2500. */
-#define MAX_STEPS 400u
+ * Keys that all clash need about 312, because a group has 8 slots. */
+#define MAX_STEPS 24u
+/* As full as a table can get. */
+#define FULL (TABLE_SIZE / 8u * 7u)
 
 static void fail(const char* what) {
     fprintf(stderr, "FAILED: %s\n", what);
     exit(1);
 }
 
-/* The most steps any one key takes to find a free slot. */
-static size_t worst_steps(const uint64_t* hashes, size_t n) {
-    static bool used[TABLE_SIZE];
-    memset(used, 0, sizeof(used));
-    size_t worst = 0;
+/* How many groups of slots a new key reads in the table of a map: for all keys together, and at most for one. */
+typedef struct Steps {
+    size_t all, worst;
+} Steps;
+
+static Steps steps(const size_t* starts, size_t n) {
+    static uint8_t marks[TABLE_SIZE];
+    memset(marks, KR_MAP_EMPTY, sizeof(marks));
+    size_t mask = kr_map_mask(TABLE_SIZE);
+    Steps s = {0, 0};
     for (size_t i = 0; i < n; i++) {
-        size_t idx = (size_t)hashes[i] & (TABLE_SIZE - 1u);
-        size_t steps = 1;
-        while (used[idx]) {
-            idx = (idx + 1u) & (TABLE_SIZE - 1u);
-            steps++;
-        }
-        used[idx] = true;
-        if (steps > worst) worst = steps;
+        size_t at = starts[i] & mask, mine = 1;
+        while (kr_map_open(kr_map_group(marks, at)) == 0) at = (at + 8u * mine++) & mask;
+        marks[at + kr_map_first(kr_map_open(kr_map_group(marks, at)))] = 0;
+        s.all += mine;
+        if (mine > s.worst) s.worst = mine;
     }
-    return worst;
+    return s;
 }
+
+static size_t start_of(uint64_t hash) { return kr_map_start(hash, kr_map_mask(TABLE_SIZE)); }
 
 static uint64_t old_fnv(const uint8_t* p, size_t n, uint64_t h) {
     for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ULL;
@@ -67,21 +74,54 @@ static uint64_t undo_old_int_hash(uint64_t h) {
     return h;
 }
 
-static void report(const char* name, size_t before, size_t now) {
-    printf("%-44s old hash %4zu steps, now %3zu\n", name, before, now);
-    if (before < ATTACK_KEYS) fail("the attack keys do not clash under the old hash");
-    if (now > MAX_STEPS) fail("the attack keys still clash");
+static void report(const char* name, const size_t* before, const size_t* now) {
+    size_t old_worst = steps(before, ATTACK_KEYS).worst, worst = steps(now, ATTACK_KEYS).worst;
+    printf("%-44s old hash %4zu steps, now %3zu\n", name, old_worst, worst);
+    if (old_worst < ATTACK_KEYS / 8u) fail("the attack keys do not clash under the old hash");
+    if (worst > MAX_STEPS) fail("the attack keys still clash");
+}
+
+/* Keys with the same distance between all of them, in a table that is as full as it gets. They must be spread as well
+ * as with SipHash. */
+static void even_keys(void) {
+    static size_t starts[FULL];
+    uint64_t gap = kr_hash_keys.sip[0] | 1u;
+    size_t worst = 0, most = 0;
+    for (unsigned round = 0; round < 512u; round++) {
+        /* Every power of two, then small numbers, then any numbers. */
+        uint64_t distance = round < 64u ? 1ULL << round : round < 256u ? round - 62u : (gap = old_int_hash(gap));
+        size_t n = round < 52u || round >= 64u ? FULL : (size_t)1 << (64u - round);
+        if (n > FULL) n = FULL;
+        for (size_t i = 0; i < n; i++) starts[i] = start_of(kr_hash_u64(i * distance, TABLE_SIZE));
+        Steps s = steps(starts, n);
+        if (s.worst > worst) worst = s.worst;
+        if (s.all > most) most = s.all;
+    }
+    size_t sip_worst = 0, sip_most = 0;
+    for (uint64_t round = 0; round < 512u; round++) {
+        uint64_t key[2] = {round, 0};
+        for (size_t i = 0; i < FULL; i++) {
+            key[1] = i;
+            starts[i] = start_of(kr_hash_key_bytes((const uint8_t*)key, sizeof(key), TABLE_SIZE));
+        }
+        Steps s = steps(starts, FULL);
+        if (s.worst > sip_worst) sip_worst = s.worst;
+        if (s.all > sip_most) sip_most = s.all;
+    }
+    printf("even gaps, a full table: %.2f steps for a key and %zu at most, with SipHash %.2f and %zu\n",
+           (double)most / FULL, worst, (double)sip_most / FULL, sip_worst);
+    if (most > sip_most * 5u / 4u || worst > sip_worst * 3u) fail("keys with even gaps are not spread well");
 }
 
 static void attack(void) {
-    static uint64_t before[ATTACK_KEYS], now[ATTACK_KEYS];
+    static size_t before[ATTACK_KEYS], now[ATTACK_KEYS];
 
     for (size_t i = 0; i < ATTACK_KEYS; i++) {
         uint64_t key = undo_old_int_hash((uint64_t)i << 32);
         before[i] = old_int_hash(key);
-        now[i] = kr_hash_u64(key);
+        now[i] = start_of(kr_hash_u64(key, TABLE_SIZE));
     }
-    report("integers built to clash", worst_steps(before, ATTACK_KEYS), worst_steps(now, ATTACK_KEYS));
+    report("integers built to clash", before, now);
 
     /* Try every ending on each start, so most of the work is three hash steps. */
     static const char letters[] = "abcdefghijklmnopqrstuvwxyz012345";
@@ -100,10 +140,10 @@ static void attack(void) {
             if ((h & (TABLE_SIZE - 1u)) != 0) continue;
             memcpy(key + len, tail, sizeof(tail));
             before[found] = h;
-            now[found++] = kr_hash_bytes((const uint8_t*)key, len + sizeof(tail));
+            now[found++] = start_of(kr_hash_key_bytes((const uint8_t*)key, len + sizeof(tail), TABLE_SIZE));
         }
     }
-    report("strings built to clash", worst_steps(before, ATTACK_KEYS), worst_steps(now, ATTACK_KEYS));
+    report("strings built to clash", before, now);
 
     /* Two 128-byte blocks that FNV-1a cannot tell apart in its low bits,
      * whatever value it starts from. Twelve in a row make 4096 clashing keys. */
@@ -118,16 +158,18 @@ static void attack(void) {
         uint8_t key[12 * 128];
         for (size_t j = 0; j < 12u; j++) memcpy(key + j * 128u, block[(i >> j) & 1u], 128u);
         before[i] = old_fnv(key, sizeof(key), kr_hash_keys.sip[0]);
-        now[i] = kr_hash_bytes(key, sizeof(key));
+        now[i] = start_of(kr_hash_key_bytes(key, sizeof(key), TABLE_SIZE));
     }
-    report("strings that clash for any FNV-1a seed", worst_steps(before, ATTACK_KEYS), worst_steps(now, ATTACK_KEYS));
+    report("strings that clash for any FNV-1a seed", before, now);
+
+    even_keys();
 }
 
 static void vectors(void) {
     KrHashKeys fixed = {
-        {0, 0},
-        (kr_u128)0x9e3779b97f4a7c15ULL << 64 | 0xf39cc0605cedc835ULL,
-        (kr_u128)0x8000000000000000ULL << 64 | 0xffffffffffffffffULL,
+        .int_mul = (kr_u128)0x9e3779b97f4a7c15ULL << 64 | 0xf39cc0605cedc835ULL,
+        .int_add = 0x8000000000000001ULL,
+        .int_mix = 0xd1342543de82ef95ULL,
     };
     kr_hash_keys = fixed;
     uint8_t buf[80];
@@ -140,21 +182,27 @@ static void vectors(void) {
         printf("%016" PRIx64 "\n", kr_hash_bytes(exact + 1, len));
         free(exact);
     }
-    printf("%016" PRIx64 "\n", kr_hash_u64(0));
-    printf("%016" PRIx64 "\n", kr_hash_u64(0x0123456789abcdefULL));
-    printf("%016" PRIx64 "\n", kr_hash_u64((uint64_t)(int64_t)-1));
+    for (size_t cap = 0; cap <= 4096u; cap += 4096u) {
+        printf("%016" PRIx64 "\n", kr_hash_u64(0, cap));
+        printf("%016" PRIx64 "\n", kr_hash_u64(0x0123456789abcdefULL, cap));
+        printf("%016" PRIx64 "\n", kr_hash_u64((uint64_t)(int64_t)-1, cap));
+    }
     printf("%016" PRIx64 "\n",
-           kr_hash_u128((kr_u128)0x0123456789abcdefULL << 64 | 0xfedcba9876543210ULL));
+           kr_hash_u128((kr_u128)0x0123456789abcdefULL << 64 | 0xfedcba9876543210ULL, 0));
 
-    uint64_t bytes = kr_hash_bytes(buf, 9), wide = kr_hash_u128(7), small = kr_hash_u64(7);
-    for (int i = 0; i < 2; i++) {
+    uint64_t bytes = kr_hash_bytes(buf, 9), wide = kr_hash_u128(7, 8), small = kr_hash_u64(7, 8);
+    if (kr_hash_key_bytes(buf, 9, 8) == bytes || kr_hash_u128(7, 16) == wide || kr_hash_u64(7, 16) == small) {
+        fail("the size of the table is not used");
+    }
+    for (int i = 0; i < 3; i++) {
         kr_hash_keys = fixed;
-        kr_hash_keys.sip[i] = 1;
-        if (kr_hash_bytes(buf, 9) == bytes || kr_hash_u128(7) == wide) fail("part of the key is not used");
+        kr_hash_keys.sip[i & 1] = 1;
+        if (kr_hash_bytes(buf, 9) == bytes || kr_hash_u128(7, 8) == wide) fail("part of the key is not used");
         kr_hash_keys = fixed;
         if (i == 0) kr_hash_keys.int_mul += (kr_u128)1 << 64;
-        else kr_hash_keys.int_add += (kr_u128)1 << 64;
-        if (kr_hash_u64(7) == small) fail("part of the integer key is not used");
+        else if (i == 1) kr_hash_keys.int_add += 1;
+        else kr_hash_keys.int_mix += 2;
+        if (kr_hash_u64(7, 8) == small) fail("part of the integer key is not used");
     }
 }
 
@@ -165,7 +213,12 @@ static void known(void) {
     kr_hash_keys.sip[1] = 0x0f0e0d0c0b0a0908ULL;
     static const size_t lens[] = {0, 1, 7, 8, 15, 63};
     for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
-        printf("%zu %016" PRIx64 "\n", lens[i], kr_hash_bytes(bytes, lens[i]));
+        uint64_t hash = kr_hash_bytes(bytes, lens[i]);
+        printf("%zu %016" PRIx64 "\n", lens[i], hash);
+        /* The size of a table is mixed into the first half of the key. */
+        kr_hash_keys.sip[0] ^= 4096u;
+        if (kr_hash_key_bytes(bytes, lens[i], 4096u) != hash) fail("the size of the table is used in another way");
+        kr_hash_keys.sip[0] ^= 4096u;
     }
 }
 

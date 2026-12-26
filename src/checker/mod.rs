@@ -24,6 +24,7 @@ mod library;
 mod lists;
 mod stmts;
 mod temporary;
+mod uses;
 mod wording;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -35,6 +36,7 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
+use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
     listed, or_similar, short, takes_no_self, takes_self,
@@ -335,6 +337,12 @@ struct PlaceInfo {
 }
 
 impl PlaceInfo {
+    /// True for `p.a`, where `p` is a `&mut` variable. It is always at the same place behind `p`.
+    fn is_field_behind_mut(&self) -> bool {
+        let only_fields = !self.deep && self.passed.is_empty() && self.key_borrows.is_empty();
+        self.deref_of_mut_var && !self.through_immutable_ref && only_fields
+    }
+
     /// True for a part of a new value that no variable holds, like `make().items`.
     fn is_temporary(&self) -> bool {
         self.root.is_none() && !self.through_ref && !self.is_const
@@ -642,6 +650,10 @@ struct FnChecker<'a> {
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
     remaining_scopes: Vec<RemainingScope<'a>>,
+    /// The body being checked, and which of its statements mention a name. That is only worked out if a
+    /// variable holds a pointer.
+    body: Option<&'a Block>,
+    uses: OnceCell<Uses<'a>>,
     /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
     skip_spans: Vec<Span>,
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
@@ -653,8 +665,6 @@ struct FnChecker<'a> {
     stand_ins: std::ops::Range<VarId>,
     /// The state each loop settled on when it was last checked, by where its body starts.
     settled_loops: HashMap<usize, Vec<VarInfo>>,
-    /// What `way_out` knows about the end of each block, by its last statement.
-    block_ends: RefCell<HashMap<*const Stmt, borrows::BlockEnd>>,
 
     templates: &'a Templates<'a>,
     /// What each type parameter stands for in this version.
@@ -723,9 +733,10 @@ impl<'a> FnChecker<'a> {
             path_goes_on: false,
             closing_now: None,
             remaining_scopes: Vec::new(),
+            body: None,
+            uses: OnceCell::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
-            block_ends: RefCell::default(),
             templates,
             env,
             kind,
