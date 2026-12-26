@@ -680,7 +680,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The `impl`s for a type, or the limits of a type parameter in this function.
-    fn impls_of(&self, owner: &str) -> impl Iterator<Item = &'a ImplDef> {
+    pub(super) fn impls_of(&self, owner: &str) -> impl Iterator<Item = &'a ImplDef> {
         let registry = self.registry;
         let is_param = registry.stand_ins.contains(owner);
         let limits: Vec<&str> =

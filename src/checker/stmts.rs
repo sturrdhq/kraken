@@ -890,8 +890,24 @@ impl<'a> FnChecker<'a> {
                     _ => "cannot-iterate",
                 };
                 let mut found = Diagnostic::error(format!("cannot iterate over `{}`", iter.ty), span).with_code(code);
-                if is_own {
-                    found = found.with_note("custom iterators need `fn next(&mut self) -> T?`");
+                if let Type::Struct(owner) | Type::Enum(owner) = inside {
+                    found = match self.trait_with_next(owner) {
+                        Some(of_trait) => {
+                            let call = "call it yourself: `while true { let x = value.next() else { break } .. }`";
+                            let help = match self.registry.stand_ins.contains(owner) {
+                                true => call.to_string(),
+                                false => {
+                                    let name = self.registry.declared_name(owner);
+                                    format!("write it in `{name}` instead of the `impl`, or {call}")
+                                }
+                            };
+                            let from = format!("this one is from the trait `{of_trait}`");
+                            found
+                                .with_note(format!("a loop only uses a `next` that is written in the type, and {from}"))
+                                .with_help(help)
+                        }
+                        None => found.with_note("custom iterators need `fn next(&mut self) -> T?`"),
+                    };
                 }
                 self.report(found);
                 return failed();
