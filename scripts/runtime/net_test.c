@@ -1487,6 +1487,19 @@ static void share_accept(void* args) {
     atomic_fetch_add(&shared_out, 1);
 }
 
+/* The system reports what arrives only after a task has waited for the connection. On a busy
+ * computer a short limit can be over before the task gets that far, so it tries again with
+ * more time. Nothing may be there to read. */
+static void wait_once(int fd) {
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    for (int64_t limit = 1; (kr_poll_file(fd)->asked & KR_POLL_IN) == 0; limit *= 2) {
+        CHECK(limit < 20000, "the system reports");
+        CHECK(kr_net_read(fd, &got, 1, limit, &n) == ETIMEDOUT, "nothing is there");
+    }
+    kr_str_drop(&got);
+}
+
 /* Something arrives after the task has tried to read, and before it waits. The system
  * reports that only once, and nobody waits for it at that moment. */
 static void share_late(void* args) {
@@ -1494,7 +1507,7 @@ static void share_late(void* args) {
     memcpy(ends, args, sizeof(ends));
     KrStr got = {NULL, 0, 0};
     size_t n;
-    CHECK(kr_net_read(ends[0], &got, 1, 1, &n) == ETIMEDOUT, "from now on the system reports");
+    wait_once(ends[0]);
     for (int i = 0; i < 20; i++) {
         KrNetSeen seen = kr_net_seen(ends[0], false);
         CHECK(kr_net_write(ends[1], lit("x"), 1000) == 0, "one byte");
@@ -1621,7 +1634,7 @@ static void ends_knows(void* args) {
     KrStr got = {NULL, 0, 0};
     size_t n;
     int knows = 0;
-    CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+    wait_once(a);
     unsigned long long before = kr_poll_state(a) / KR_POLL_CHANGE;
     for (int i = 0; i < ROUNDS; i++) {
         CHECK(kr_net_write(b, lit("question"), 1000) == 0, "write");
@@ -1647,8 +1660,7 @@ static void ends_urgent(void* args) {
         pair(&a, &b);
         KrStr got = {NULL, 0, 0};
         size_t n;
-        /* After it has waited once, the system reports what arrives. */
-        CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+        wait_once(a);
         CHECK(kr_net_write(b, lit("one"), 1000) == 0, "write");
         CHECK(send(b, "!", 1, MSG_OOB) == 1, "an urgent byte");
         CHECK(kr_net_write(b, lit("three"), 1000) == 0, "write");

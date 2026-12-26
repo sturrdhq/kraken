@@ -105,6 +105,20 @@ pub struct Response {
     }
 
     fn write(&self, is_head: bool, keep_open: bool) -> [u8] {
+        let mut out = self.start(keep_open)
+        if self.has_body() && !is_head {
+            for byte in &self.body { out.push(byte) }
+        }
+        return out
+    }
+
+    /// These two never have a body, and a length would confuse some programs.
+    fn has_body(&self) -> bool {
+        return self.status != Status.NoContent && self.status != Status.NotModified
+    }
+
+    /// Returns everything before the body.
+    fn start(&self, keep_open: bool) -> [u8] {
         let mut out = to_bytes(f"HTTP/1.1 {self.status.code()} {self.status.reason()}\r\n")
         for header in &self.headers.items {
             if is_written_by_us(&header.name) { continue }
@@ -113,16 +127,11 @@ pub struct Response {
             add_text(&mut out, &header.value)
             add_text(&mut out, "\r\n")
         }
-        // These two never have a body, and a length would confuse some programs.
-        let has_body = self.status != Status.NoContent && self.status != Status.NotModified
-        if has_body { add_text(&mut out, f"content-length: {self.body.len()}\r\n") }
+        if self.has_body() { add_text(&mut out, f"content-length: {self.body.len()}\r\n") }
         add_text(
             &mut out,
             keep_open ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n",
         )
-        if has_body && !is_head {
-            for byte in &self.body { out.push(byte) }
-        }
         return out
     }
 }

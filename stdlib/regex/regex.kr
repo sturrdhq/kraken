@@ -56,7 +56,7 @@ pub struct Regex {
     }
 
     /// Finds all matches. They don't overlap. One without any characters counts only if it doesn't come directly
-    /// after another one, so `a*` is twice in `baac`: before the `b`, and the `aa`.
+    /// after another one, so `a*` is three times in `baac`: before the `b`, the `aa`, and at the end.
     pub fn find_all(&self, text: &str) -> [Match] from self, text {
         let mut out: [Match] = []
         let mut search = Search.new(self, text, self.width())

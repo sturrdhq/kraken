@@ -1,0 +1,411 @@
+import "std/clock"
+import "std/net"
+import "std/os"
+import "std/sync"
+import { Shared } from "std/sync"
+
+/// How a server treats its visitors. Start with `ServerConfig.standard()`, and change what should be different.
+/// The times are in milliseconds, and one day at most.
+pub struct ServerConfig {
+    pub limits: Limits
+    // How long a request can take to arrive. A connection without a request is closed after the same time.
+    pub read_timeout_ms: int
+    // How long it can take to send a response. A large one is sent in parts of 64 KiB, and each has this time.
+    pub write_timeout_ms: int
+    // How much time the visitors who are being served still have when the server has to stop.
+    pub shutdown_timeout_ms: int
+    // How many requests can come over one connection. 0 is for any number.
+    pub max_requests_per_conn: int
+    // Whether the server stops cleanly after Ctrl+C, and when the system asks the program to end.
+    pub handle_signals: bool
+    // Whether each response gets the header `Date`, if it doesn't have it yet.
+    pub add_date_header: bool
+
+    pub fn standard() -> ServerConfig {
+        return ServerConfig(
+            limits: Limits.standard(),
+            read_timeout_ms: 60000,
+            write_timeout_ms: 15000,
+            shutdown_timeout_ms: 5000,
+            max_requests_per_conn: 0,
+            handle_signals: true,
+            add_date_header: true,
+        )
+    }
+
+    fn check(&self) fails str {
+        try check_time("read_timeout_ms", self.read_timeout_ms, 1)
+        try check_time("write_timeout_ms", self.write_timeout_ms, 1)
+        try check_time("shutdown_timeout_ms", self.shutdown_timeout_ms, 0)
+        if self.max_requests_per_conn < 0 {
+            fail str("`max_requests_per_conn` can't be less than 0")
+        }
+    }
+}
+
+fn check_time(name: &str, value: int, least: int) fails str {
+    if value < least || value > MOST_MS { fail f"`{name}` has to be from {least} to {MOST_MS}" }
+}
+
+/// Answers all requests with one function, until the program is asked to stop:
+///
+///     fn hello(request: &Request) -> Response {
+///         return Response.text(Status.Ok, &f"This is {request.path}\n")
+///     }
+///
+///     fn main() {
+///         serve("127.0.0.1", 8080u16, hello) else err {
+///             os.eprint(&err)
+///             os.exit(1)
+///             return
+///         }
+///     }
+///
+/// See `Server.listen` for what it does, and `Server` for more than one page.
+pub fn serve(host: &str, port: u16, handler: fn(&Request) -> Response) fails str {
+    try serve_with(host, port, ServerConfig.standard(), handler)
+}
+
+/// Does the same as `serve` with another configuration.
+pub fn serve_with(
+    host: &str,
+    port: u16,
+    config: ServerConfig,
+    handler: fn(&Request) -> Response,
+) fails str {
+    let listener = try net.TcpListener.bind(host, port)
+    try run(Site(app: handler, answer: answer_with_function, config: config), listener)
+}
+
+/// A server with a function for each kind of page:
+///
+///     fn user(request: &Request) -> Response {
+///         return Response.text(Status.Ok, request.param("name") else "")
+///     }
+///
+///     let mut server = Server.new()
+///     try server.get("/users/:name", user)
+///     try server.listen("127.0.0.1", 8080u16)
+///
+/// It answers with `404 Not Found` if there is no such page, and with `405 Method Not Allowed` if there is one,
+/// but not for this method. See `Router.add` for how a path is written. If the functions need something that
+/// they share, such as a database, use `ServerWith`.
+///
+/// Many requests are answered at the same time. A function that has to wait, such as for another server, doesn't
+/// hold up the others. But a panic, such as for a wrong index of a list, ends the whole program. So use `else`
+/// for everything that can go wrong with what a visitor sends, and let the system start the program again.
+pub struct Server {
+    config: ServerConfig
+    router: Router[fn(&Request) -> Response]
+    missing: fn(&Request) -> Response
+
+    pub fn new() -> Server { return Server.with_config(ServerConfig.standard()) }
+
+    pub fn with_config(config: ServerConfig) -> Server {
+        return Server(config: config, router: Router.new(), missing: nothing_here)
+    }
+
+    pub fn get(&mut self, path: &str, handler: fn(&Request) -> Response) fails str {
+        try self.route(Method.Get, path, handler)
+    }
+
+    pub fn post(&mut self, path: &str, handler: fn(&Request) -> Response) fails str {
+        try self.route(Method.Post, path, handler)
+    }
+
+    pub fn put(&mut self, path: &str, handler: fn(&Request) -> Response) fails str {
+        try self.route(Method.Put, path, handler)
+    }
+
+    pub fn patch(&mut self, path: &str, handler: fn(&Request) -> Response) fails str {
+        try self.route(Method.Patch, path, handler)
+    }
+
+    pub fn delete(&mut self, path: &str, handler: fn(&Request) -> Response) fails str {
+        try self.route(Method.Delete, path, handler)
+    }
+
+    /// Adds a function for a method and a path. It fails if the path is wrong or already has one, see
+    /// `Router.add`.
+    pub fn route(
+        &mut self,
+        method: Method,
+        path: &str,
+        handler: fn(&Request) -> Response,
+    ) fails str {
+        try self.router.add(method, path, handler)
+    }
+
+    /// Sets what answers if there is no such page. The status should still be `NotFound`.
+    pub fn not_found(&mut self, handler: fn(&Request) -> Response) { self.missing = handler }
+
+    /// Answers one request without a connection, which is useful for tests. See `Request.new`.
+    pub fn handle(&self, request: &mut Request) -> Response {
+        return when self.router.find(request) {
+            Route(handler, params) {
+                request.params = params
+                handler(request)
+            }
+            WrongMethod(allowed) { Response.wrong_method(&allowed) }
+            NotFound { (self.missing)(request) }
+        }
+    }
+
+    /// Answers requests until the program is asked to stop. Then it takes no new visitors, gives the others
+    /// `shutdown_timeout_ms` to finish, and returns. It fails if it can't use the port, or if this time wasn't
+    /// enough.
+    ///
+    /// With the host `127.0.0.1`, only programs on the same computer can reach it, and with an empty one,
+    /// everybody can. Call it from `main` and not from a task, because it waits for all tasks to end.
+    pub fn listen(self, host: &str, port: u16) fails str {
+        let listener = try net.TcpListener.bind(host, port)
+        try self.listen_on(listener)
+    }
+
+    /// Does the same as `listen` with a listener that is already there. For a test, bind the port 0, which picks
+    /// a free one, and ask `listener.port()` which one it is.
+    pub fn listen_on(self, listener: net.TcpListener) fails str {
+        let config = self.config.copy()
+        try run(Site(app: self, answer: answer_with_server, config: config), listener)
+    }
+}
+
+/// A `Server` with functions that share something, such as settings or a database:
+///
+///     struct App { greeting: str, visits: Mutex[int] }
+///
+///     fn hello(app: &App, request: &Request) -> Response {
+///         return Response.text(Status.Ok, &app.greeting)
+///     }
+///
+///     let mut server = ServerWith.new(App(greeting: str("Hello"), visits: sync.mutex(0)))
+///     try server.get("/", hello)
+///     try server.listen("127.0.0.1", 8080u16)
+///
+/// Many functions use it at the same time, so they can only read it. Put what they change in a `Mutex`.
+pub struct ServerWith[S] {
+    state: S
+    config: ServerConfig
+    router: Router[fn(&S, &Request) -> Response]
+    missing: fn(&S, &Request) -> Response
+
+    pub fn new(state: S) -> ServerWith[S] {
+        return ServerWith.with_config(state, ServerConfig.standard())
+    }
+
+    pub fn with_config(state: S, config: ServerConfig) -> ServerWith[S] {
+        return ServerWith(
+            state: state,
+            config: config,
+            router: Router.new(),
+            missing: nothing_here_with[S],
+        )
+    }
+
+    pub fn get(&mut self, path: &str, handler: fn(&S, &Request) -> Response) fails str {
+        try self.route(Method.Get, path, handler)
+    }
+
+    pub fn post(&mut self, path: &str, handler: fn(&S, &Request) -> Response) fails str {
+        try self.route(Method.Post, path, handler)
+    }
+
+    pub fn put(&mut self, path: &str, handler: fn(&S, &Request) -> Response) fails str {
+        try self.route(Method.Put, path, handler)
+    }
+
+    pub fn patch(&mut self, path: &str, handler: fn(&S, &Request) -> Response) fails str {
+        try self.route(Method.Patch, path, handler)
+    }
+
+    pub fn delete(&mut self, path: &str, handler: fn(&S, &Request) -> Response) fails str {
+        try self.route(Method.Delete, path, handler)
+    }
+
+    /// See `Server.route`.
+    pub fn route(
+        &mut self,
+        method: Method,
+        path: &str,
+        handler: fn(&S, &Request) -> Response,
+    ) fails str {
+        try self.router.add(method, path, handler)
+    }
+
+    /// See `Server.not_found`.
+    pub fn not_found(&mut self, handler: fn(&S, &Request) -> Response) { self.missing = handler }
+
+    /// See `Server.handle`.
+    pub fn handle(&self, request: &mut Request) -> Response {
+        return when self.router.find(request) {
+            Route(handler, params) {
+                request.params = params
+                handler(&self.state, request)
+            }
+            WrongMethod(allowed) { Response.wrong_method(&allowed) }
+            NotFound { (self.missing)(&self.state, request) }
+        }
+    }
+
+    /// See `Server.listen`.
+    pub fn listen(self, host: &str, port: u16) fails str {
+        let listener = try net.TcpListener.bind(host, port)
+        try self.listen_on(listener)
+    }
+
+    /// See `Server.listen_on`.
+    pub fn listen_on(self, listener: net.TcpListener) fails str {
+        let config = self.config.copy()
+        try run(Site(app: self, answer: answer_with_state[S], config: config), listener)
+    }
+}
+
+fn nothing_here(_request: &Request) -> Response { return Response.error(Status.NotFound) }
+
+fn nothing_here_with[S](_state: &S, _request: &Request) -> Response {
+    return Response.error(Status.NotFound)
+}
+
+fn answer_with_function(handler: &fn(&Request) -> Response, request: &mut Request) -> Response {
+    return handler(request)
+}
+
+fn answer_with_server(server: &Server, request: &mut Request) -> Response {
+    return server.handle(request)
+}
+
+fn answer_with_state[S](server: &ServerWith[S], request: &mut Request) -> Response {
+    return server.handle(request)
+}
+
+/// What all connections share. `A` is a server, or the function that was given to `serve`.
+struct Site[A] {
+    app: A
+    answer: fn(&A, &mut Request) -> Response
+    config: ServerConfig
+}
+
+fn run[A](site: Site[A], listener: net.TcpListener) fails str {
+    try site.config.check()
+    if listener.port() == 0u16 { fail str("the listener is closed") }
+    if site.config.handle_signals { try net.stop_on_signals() }
+    let last_ms = site.config.shutdown_timeout_ms
+    let shared = sync.shared(site)
+    let mut listener = listener
+    let mut is_failing = false
+    while !net.stopping() {
+        let stream = listener.accept(-1) else err {
+            if net.stopping() { break }
+            // This can be over in a moment, such as when too many files are open. So it says it once and goes on.
+            if !is_failing { os.eprint(&f"the server can't take new connections: {err}") }
+            is_failing = true
+            sync.sleep_ms(50)
+            continue
+        }
+        is_failing = false
+        sync.spawn2(serve_connection[A], shared.clone_handle(), stream)
+    }
+    listener.close_now()
+    if !sync.wait_all(last_ms) {
+        fail f"the server has stopped, but {last_ms} ms weren't enough for all visitors"
+    }
+}
+
+/// How long to wait for the other side after the last response, so that it can still read it.
+const LAST_MS: int = 1000
+// How much of a response is sent at once.
+const PART_BYTES: usize = 65536
+// The longest time that a server can wait for something: one day.
+const MOST_MS: int = 86400000
+
+fn serve_connection[A](shared: Shared[Site[A]], stream: net.TcpStream) {
+    let site = shared.get()
+    let config = &site.config
+    let mut stream = stream
+    let mut reader = RequestReader.new(config.limits.copy())
+    let mut count = 0
+    while true {
+        let next = read_request(&mut stream, &mut reader, config) else err {
+            let mut response = Response.error(err.status.copy())
+            add_date(&mut response, config)
+            send(&mut stream, &response, false, false, config.write_timeout_ms) else _ { return }
+            break
+        }
+        let mut request = next else { return }
+        let is_head = request.method == Method.Head
+        request.peer_ip = stream.peer_ip.copy()
+        let mut response = (site.answer)(&site.app, &mut request)
+        count += 1
+        if count == config.max_requests_per_conn || net.stopping() { response.close = true }
+        add_date(&mut response, config)
+        let keep_open = response.keeps_open(&request)
+        // Sending can take long, and nobody needs this any more.
+        request.body = []
+        send(&mut stream, &response, is_head, keep_open, config.write_timeout_ms) else _ { return }
+        if !keep_open || net.stopping() { break }
+    }
+    stream.close_now(LAST_MS)
+}
+
+fn add_date(response: &mut Response, config: &ServerConfig) {
+    if !config.add_date_header || response.headers.get("date").is_some() { return }
+    let date = clock.http_date(clock.now_ms())
+    response.headers.items.push(Header(name: str("date"), value: date))
+}
+
+/// Sends the response in parts, and each part has the whole time. So a large file has enough time, but somebody who
+/// takes nothing can't hold the connection for long.
+fn send(
+    stream: &mut net.TcpStream,
+    response: &Response,
+    is_head: bool,
+    keep_open: bool,
+    write_timeout_ms: int,
+) fails str {
+    let mut part = response.start(keep_open)
+    if response.has_body() && !is_head {
+        for byte in &response.body {
+            if part.len() >= PART_BYTES {
+                try stream.write_all(&part, write_timeout_ms)
+                part.truncate(0)
+            }
+            part.push(byte)
+        }
+    }
+    try stream.write_all(&part, write_timeout_ms)
+}
+
+/// Returns the next request, or `none` if the visitor has left or sends nothing any more.
+fn read_request(
+    stream: &mut net.TcpStream,
+    reader: &mut RequestReader,
+    config: &ServerConfig,
+) -> Request? fails RequestError {
+    let mut end = clock.monotonic_ns() + config.read_timeout_ms * 1000000
+    while true {
+        let request = try reader.read()
+        if request.is_some() { return request }
+        if !reader.has_started() {
+            // Most connections wait here most of the time, so they shouldn't keep the memory of old requests. This
+            // also ends when the server has to stop, so they don't hold it up.
+            reader.input = []
+            if net.stopping() { return none }
+            stream.wait(config.read_timeout_ms) else _ { return none }
+            // A request can arrive at the same moment.
+            if net.stopping() { return none }
+            // The time for a request starts with its first byte.
+            end = clock.monotonic_ns() + config.read_timeout_ms * 1000000
+        }
+        let go_ahead = reader.go_ahead()
+        if go_ahead.is_some() {
+            stream.write_str(go_ahead else "", config.write_timeout_ms) else _ { return none }
+        }
+        // This is rounded up, so that `read` can't give up before the time is over.
+        let left_ms = (end - clock.monotonic_ns() + 999999) / 1000000
+        let count = stream.read(&mut reader.input, 16384, left_ms > 0 ? left_ms : 0) else _ {
+            if clock.monotonic_ns() < end { return none }
+            fail refused(Status.RequestTimeout, "the request took too long to arrive")
+        }
+        if count == 0 { return none }
+    }
+}
