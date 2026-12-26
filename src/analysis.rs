@@ -898,7 +898,7 @@ impl Ty {
     }
 
     /// A number literal gets its usual type when it decides a type parameter.
-    fn settled(&self) -> Ty {
+    pub fn settled(&self) -> Ty {
         self.map(&|ty| match ty {
             Ty::AnyInt => Some(Ty::named("int")),
             Ty::AnyFloat => Some(Ty::named("float")),
@@ -1064,7 +1064,7 @@ impl Ty {
     }
 
     /// True for values that are copied when they're used. Everything else moves or is borrowed.
-    fn copies(&self) -> bool {
+    pub fn copies(&self) -> bool {
         match self {
             Ty::Ref { mutable, .. } => !mutable,
             Ty::Opt(inner) | Ty::Array(inner, _) => inner.copies(),

@@ -299,10 +299,14 @@ fn with_errors(
     };
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
+        // A `let mut` only helps if the compiler asks for it. It doesn't if a `&` is in the way, and both
+        // can have the same code.
+        let needs_mut = diag.message.ends_with("is not mutable");
+        let fits = |l: &Lint| l.rule != "not-mutable" || l.fix.is_none() || needs_mut;
         let closest = advice
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.span.start == start || l.span.end == end)
+            .filter(|(_, l)| (l.span.start == start || l.span.end == end) && fits(l))
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
         // What the checker says about a `from` is exact, so other advice for the same place is about

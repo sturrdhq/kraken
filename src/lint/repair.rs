@@ -5,7 +5,7 @@ use super::Fix;
 use crate::analysis::{Analysis, Kind, Symbol, SymbolId, Ty};
 use crate::ast::{
     Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind, Item,
-    Program, Stmt, StmtKind, UnaryOp,
+    Program, Stmt, StmtKind, TypeKind, UnaryOp,
 };
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -101,7 +101,7 @@ impl<'a> Repair<'a> {
         let text = match ty {
             Ty::AnyInt => "0",
             Ty::AnyFloat => "0.0",
-            Ty::Opt(_) => "none",
+            Ty::Opt(_) | Ty::None => "none",
             Ty::List(_) => "[]",
             Ty::Map(..) => "[:]",
             ty if *ty == Ty::view() => "\"\"",
@@ -114,14 +114,13 @@ impl<'a> Repair<'a> {
                 _ => return self.empty_item(ty, depth),
             },
             Ty::Generic(..) => return self.empty_item(ty, depth),
+            Ty::Array(_, 0) => "[]",
             Ty::Array(item, len) => {
-                let item = self.empty_value(item, depth)?;
+                let value = self.empty_value(item, depth)?;
                 // Only a value that can be copied can stand in front of the `;`.
-                let is_simple = !item.contains(['(', '[', '.']) || item == "0.0";
                 return match len {
-                    0 => Some("[]".to_string()),
-                    _ if is_simple => Some(format!("[{item}; {len}]")),
-                    1..=4 => Some(format!("[{}]", vec![item; *len].join(", "))),
+                    _ if item.copies() => Some(format!("[{value}; {len}]")),
+                    1..=4 => Some(format!("[{}]", vec![value; *len].join(", "))),
                     _ => None,
                 };
             }
@@ -163,11 +162,7 @@ impl<'a> Repair<'a> {
         // A variable can hide an earlier one.
         let variable = self.analysis.symbols.iter().rfind(is_same);
         // `let n = 4` makes an `int`.
-        let own = variable.map(|s| match s.ty {
-            Ty::AnyInt => Ty::named("int"),
-            Ty::AnyFloat => Ty::named("float"),
-            _ => s.ty.clone(),
-        });
+        let own = variable.map(|s| s.ty.settled());
         let own = match (&own, ty) {
             (Some(own), ty) if own == ty => name.to_string(),
             (
@@ -428,6 +423,9 @@ impl<'a> Repair<'a> {
     /// also needs a `from`, which only the author can choose.
     fn declare_fails(&self, value: Span, error: &Ty) -> Option<(&'a str, (Span, String))> {
         let function = self.function_at(value).filter(|f| f.error_type.is_none())?;
+        if is_equals(function) || is_next(function) {
+            return None;
+        }
         let is_main = function.name.name == "main"
             && self
                 .program
@@ -560,32 +558,24 @@ impl<'a> Repair<'a> {
         let is_same = [wanted, wanted.strip_suffix('?').unwrap_or(wanted)].contains(&inner)
             || wanted.strip_prefix('(').and_then(|w| w.strip_suffix(')')) == Some(inner);
         let value = self.expr_at(error.span, |_| true).filter(|_| is_same)?;
-        self.with_mut(value).or_else(|| self.source_of(value))
+        self.with_mut(value).or_else(|| {
+            let mut fix = self.source_of(value)?;
+            // `grow(&all[0])` needs more than another type for `all`. A pointer changes by itself.
+            if value.behind_ref().is_some() || !given.starts_with('&') {
+                let (edit, title) = self.add_mut(value)?;
+                fix.edits.push(edit);
+                fix.edits.sort_by_key(|(span, _)| span.start);
+                fix.title = format!("{}, and {}", fix.title, title.replacen('W', "w", 1));
+            }
+            Some(fix)
+        })
     }
 
-    /// Turns `&xs` or `xs` into `&mut xs`, and declares `xs` with `let mut` if it has to.
-    fn with_mut(&self, value: &Expr) -> Option<Fix> {
-        let is_borrowed = matches!(
-            value.kind,
-            ExprKind::Unary {
-                op: UnaryOp::Ref,
-                ..
-            }
-        );
-        let place = value.behind_ref().unwrap_or(value);
-        let (root, name) = root_of(place)?;
-        let symbol = &self.analysis.symbols[self.symbol(root)?];
-        // Nothing can change through a `&`.
-        if !symbol.kind.is_local()
-            || self.is_read_only(place)
-            || matches!(symbol.ty, Ty::Ref { mutable: false, .. })
-        {
-            return None;
-        }
-        let text = &self.src[place.span.start..place.span.end];
-        let mut title = format!("Write `&mut {text}`");
-        let mut edits = vec![match is_borrowed {
-            true => {
+    /// Turns `&xs` or `xs` into `&mut xs`.
+    fn add_mut(&self, value: &Expr) -> Option<((Span, String), String)> {
+        let place = value.behind_ref();
+        let edit = match place {
+            Some(_) => {
                 let first = self
                     .tokens
                     .partition_point(|t| t.span.start < value.span.start);
@@ -594,26 +584,92 @@ impl<'a> Repair<'a> {
                     .find(|t| t.kind != TokenKind::LParen)?;
                 (Span::new(amp.span.end, amp.span.end), "mut ".to_string())
             }
-            false => (
+            None => (
                 Span::new(value.span.start, value.span.start),
                 "&mut ".to_string(),
             ),
-        }];
-        if symbol.kind == (Kind::Let { mutable: false }) && symbol.ty.is_owned() {
-            edits.insert(
-                0,
-                (
-                    Span::new(symbol.span.start, symbol.span.start),
-                    "mut ".to_string(),
-                ),
-            );
-            title = format!("{title}, and declare `{name}` with `let mut`");
+        };
+        let place = place.unwrap_or(value).span;
+        let title = format!("Write `&mut {}`", &self.src[place.start..place.end]);
+        Some((edit, title))
+    }
+
+    /// Turns `&xs` or `xs` into `&mut xs`. If `xs` can't change yet, this also declares it with `let mut`,
+    /// or adds a variable that takes its place.
+    fn with_mut(&self, value: &Expr) -> Option<Fix> {
+        let place = value.behind_ref().unwrap_or(value);
+        let (root, name) = root_of(place)?;
+        let symbol = &self.analysis.symbols[self.symbol(root)?];
+        // Nothing can change through a `&`. Nothing can take the place of `self`.
+        let is_pointer = matches!(symbol.ty, Ty::Ref { .. });
+        if !symbol.kind.is_local()
+            || self.is_read_only(place)
+            || matches!(symbol.ty, Ty::Ref { mutable: false, .. })
+            || name == "self" && !is_pointer
+        {
+            return None;
+        }
+        // Nothing can point at an owned variable after its block.
+        if !is_pointer && self.is_kept(value.span, symbol.kind) {
+            return None;
+        }
+        let (edit, mut title) = self.add_mut(value)?;
+        let mut edits = vec![edit];
+        let more = match symbol.kind {
+            _ if is_pointer => None,
+            Kind::Let { mutable: false } => Some((
+                symbol.span.start,
+                "mut ".to_string(),
+                format!("declare `{name}` with `let mut`"),
+            )),
+            Kind::Param | Kind::Binding => {
+                let (block, start) = match symbol.kind {
+                    Kind::Param => ("function", self.function_at(root)?.body.span.start),
+                    _ => ("block", symbol.visible.start),
+                };
+                let line = format!("let mut {name} = {name}");
+                let title = format!("add `{line}` at the start of the {block}");
+                Some((start + 1, format!("\n{line}\n"), title))
+            }
+            _ => None,
+        };
+        if let Some((at, text, what)) = more {
+            edits.insert(0, (Span::new(at, at), text));
+            title = format!("{title}, and {what}");
         }
         Some(Fix {
             title,
             safe: false,
             edits,
         })
+    }
+
+    /// True if this pointer to a variable goes to a place that is there for longer than the variable.
+    fn is_kept(&self, at: Span, variable: Kind) -> bool {
+        // A variable that takes the place of a parameter is only there for its own block.
+        let is_new = matches!(variable, Kind::Param | Kind::Binding);
+        let gives_pointer = |f: &FnDecl| !f.return_from.is_empty();
+        let gives_pointer = is_new && self.function_at(at).is_some_and(gives_pointer);
+        let mut is_kept = false;
+        self.each_around(at, &mut |node| match node {
+            Node::Stmt(stmt) => match &stmt.kind {
+                StmtKind::Return(Some(value)) if has(value.span, at) => {
+                    is_kept |= gives_pointer || gives(value, at);
+                }
+                StmtKind::Assign { value, .. } => is_kept |= is_new && value.span == at,
+                _ => {}
+            },
+            Node::Expr(expr) => {
+                if let ExprKind::Call { callee, args } = &expr.kind
+                    && args.iter().any(|arg| arg.value.span == at)
+                {
+                    // `all.push(&mut xs)`. A declared function would say `from`.
+                    let name = name_of(callee);
+                    is_kept |= is_new && name.is_some_and(|name| self.symbol(name).is_none());
+                }
+            }
+        });
+        is_kept
     }
 
     /// True if a part of this place, such as the `b` in `a.b.c`, is behind a `&` of its own.
@@ -660,7 +716,7 @@ impl<'a> Repair<'a> {
         let (root, name) = root_of(place)?;
         let function = self.function_at(at);
         if name == "self" {
-            let function = function?;
+            let function = function.filter(|f| !is_equals(f))?;
             let mut header = self
                 .tokens
                 .iter()
@@ -691,7 +747,8 @@ impl<'a> Repair<'a> {
             return None;
         }
         if symbol.kind == Kind::Param {
-            let param = function?
+            let param = function
+                .filter(|f| !is_equals(f))?
                 .params
                 .iter()
                 .find(|p| p.name.span == symbol.span)?;
@@ -703,16 +760,19 @@ impl<'a> Repair<'a> {
             });
         }
         // `let all = &xs`, or `for x in &xs`.
-        let mut source = None;
+        let (mut source, mut written) = (None, None);
         self.each_around(at, &mut |node| match node {
             Node::Stmt(stmt) => match &stmt.kind {
-                StmtKind::Let { name, value, .. } if name.span == symbol.span => {
+                StmtKind::Let {
+                    name, ty, value, ..
+                } if name.span == symbol.span => {
                     source = Some(match &value.kind {
                         ExprKind::ElseBlock { expr, .. } | ExprKind::ElseValue { expr, .. } => {
                             &**expr
                         }
                         _ => value,
                     });
+                    written = ty.as_ref();
                 }
                 // Nothing can change the keys of a map.
                 StmtKind::For {
@@ -727,8 +787,36 @@ impl<'a> Repair<'a> {
             },
             Node::Expr(_) => {}
         });
-        self.with_mut(source.filter(|value| value.behind_ref().is_some())?)
+        let source = source?;
+        let place = source.behind_ref()?;
+        let mut fix = self.with_mut(source)?;
+        // The type in `let all: &[int] = &xs` needs the `mut` too. A `&mut [int; 2]` isn't a
+        // `&mut [int]`.
+        if let Some(ty) = written {
+            let is_same = self.type_at(place.span)?.settled() == inner.settled();
+            let amp = self.token_after(ty.span.start)?;
+            if !is_same || amp.kind != TokenKind::Amp {
+                return None;
+            }
+            let edit = (Span::new(amp.span.end, amp.span.end), "mut ".to_string());
+            fix.edits.push(edit);
+            fix.edits.sort_by_key(|(span, _)| span.start);
+            fix.title = format!("{}, and make `{name}` a `&mut {inner}`", fix.title);
+        }
+        Some(fix)
     }
+}
+
+/// True for the method that `==` calls. It only does that if both sides are a `&`, and it can't fail.
+fn is_equals(function: &FnDecl) -> bool {
+    function.has_self && function.name.name == "equals"
+}
+
+/// True for the method that a loop calls, which can't fail either. Another `next` is like any method.
+fn is_next(function: &FnDecl) -> bool {
+    let result = function.return_type.as_ref().map(|ty| &ty.kind);
+    let is_alone = function.has_self && function.params.len() == 1;
+    is_alone && function.name.name == "next" && matches!(result, Some(TypeKind::Optional(_)))
 }
 
 /// The second import of the same thing. It takes its line with it, or only its name and a comma.
@@ -812,7 +900,7 @@ fn joins(kind: &TokenKind) -> bool {
 }
 
 fn is_whole_number(name: &str) -> bool {
-    let sizes = ["8", "16", "32", "64", "size"];
+    let sizes = ["8", "16", "32", "64", "128", "size"];
     let rest = name.strip_prefix(['i', 'u']);
     name == "int" || rest.is_some_and(|rest| sizes.contains(&rest))
 }
@@ -825,6 +913,20 @@ fn name_of(callee: &Expr) -> Option<Span> {
         ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => name_of(object),
         _ => None,
     }
+}
+
+/// True if the value at this place is what the whole expression can give: `b` in `a else b`.
+fn gives(expr: &Expr, at: Span) -> bool {
+    expr.span == at
+        || match &expr.kind {
+            ExprKind::ElseValue { expr, fallback } => gives(expr, at) || gives(fallback, at),
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => gives(then_expr, at) || gives(else_expr, at),
+            _ => false,
+        }
 }
 
 /// True if nobody uses the value of the `if` or `when` at this place, because it's only a statement.
@@ -1161,6 +1263,19 @@ mod tests {
 
     const START: &str = "struct User { name: str, age: int }\nstruct Box[T] { item: T, next: Box[T]?, user: User }\nstruct Log { all: &mut [str], at: usize }\nenum Shape { Dot, Rect(w: int, h: f64) }\nfn risky(n: int) -> int fails str { if n > 1 { fail str(\"no\") } return n }\nfn find(n: int) -> int? fails str { return try risky(n) }\nfn quiet() fails str { fail str(\"no\") }\nfn grow(xs: &mut [int]) { xs.push(1) }\n";
 
+    /// The advice to declare a variable with `let mut` belongs to errors about that only.
+    #[test]
+    fn a_mut_that_would_not_help() {
+        for code in [
+            "fn f[T](x: T) { x.age = 3 }\nfn main() { f(&User(name: str(\"\"), age: 1)) }",
+            "fn f[T](x: T) { x.age = 3 }\nfn main() { let u = User(name: str(\"\"), age: 1); f(&u) }",
+        ] {
+            let answers = answers(&format!("{START}{code}"));
+            let is_let = |(title, _): &&(String, String)| title.contains("let mut x");
+            assert_eq!(answers.iter().find(is_let), None, "{code}");
+        }
+    }
+
     /// Applies the answer with this title, and compares what it writes. Every answer has to leave
     /// nothing wrong.
     #[track_caller]
@@ -1179,6 +1294,23 @@ mod tests {
     #[test]
     fn fields_get_a_value() {
         for (code, title, want) in [
+            (
+                "struct Big { a: i128, b: u128, n: int }\nfn main() { print(Big(n: 1).a) }",
+                "Add the 2 missing fields",
+                "struct Big { a: i128, b: u128, n: int }\nfn main() { print(Big(n: 1, a: 0, b: 0).a) }",
+            ),
+            // `[1]` is a list of `int`.
+            (
+                "fn main() { let mut all = [1]; let v = Two(at: 0); print(v.at) }\nstruct Two { at: usize, all: &mut [int] }",
+                "Add the missing field `all`",
+                "fn main() { let mut all = [1]; let v = Two(at: 0, all: &mut all); print(v.at) }\nstruct Two { at: usize, all: &mut [int] }",
+            ),
+            // Only a value that can be copied can stand in front of the `;`.
+            (
+                "struct Arr { a: [(str?); 3], b: [(int?); 3], c: [&str; 9], n: int }\nfn main() { print(Arr(n: 1).n) }",
+                "Add the 3 missing fields",
+                "struct Arr { a: [(str?); 3], b: [(int?); 3], c: [&str; 9], n: int }\nfn main() { print(Arr(n: 1, a: [none, none, none], b: [none; 3], c: [\"\"; 9]).n) }",
+            ),
             // Every missing field at once, in the order of the declaration.
             (
                 "fn main() { print(User().age) }",
@@ -1333,6 +1465,11 @@ mod tests {
     #[test]
     fn a_when_gets_all_of_its_arms() {
         for (code, title, want) in [
+            (
+                "fn f(b: bool) -> int? { return when b { true { none } } }\nfn main() { print(f(true)) }",
+                "Add a `false` arm",
+                "fn f(b: bool) -> int? { return when b { true { none }\nfalse { none } } }\nfn main() { print(f(true)) }",
+            ),
             (
                 "fn f(s: Shape) -> int { return when s { Dot { 1 } } }\nfn main() { print(f(Shape.Dot)) }",
                 "Add a `Rect(w, h)` arm",
@@ -1540,6 +1677,21 @@ mod tests {
         ));
         let titles: Vec<&String> = answers_here.iter().map(|(title, _)| title).collect();
         assert_eq!(titles, [HANDLE]);
+        // A method that `==` or a loop calls has to look like this.
+        for method in [
+            "fn equals(&self, o: &A) -> bool { quiet(); return self.n == o.n }",
+            "fn next(&mut self) -> int? { quiet(); return none }",
+        ] {
+            let code = format!("struct A {{\n    n: int\n    {method}\n}}\nfn main() {{}}");
+            let answers = answers(&format!("{START}{code}"));
+            let titles: Vec<&String> = answers.iter().map(|(title, _)| title).collect();
+            assert_eq!(titles, [HANDLE], "{method}");
+        }
+        gives(
+            "struct A {\n    n: int\n    fn next(&mut self) -> int { return risky(1) }\n}\nfn main() {}",
+            "Add `fails str` to `next` and use `try`",
+            "struct A {\n    n: int\n    fn next(&mut self) -> int fails str { return try risky(1) }\n}\nfn main() {}",
+        );
         // There is no error to pass on.
         assert_eq!(answers("fn f() -> int { return try 1 }\nfn main() {}"), []);
     }
@@ -1588,6 +1740,11 @@ mod tests {
                 "struct A {\n    n: int\n    fn up(&mut self) { self.n += 1 }\n}\nfn main() {}",
             ),
             (
+                "struct A {\n    n: int\n    fn next(&self) -> int? { self.n += 1; return none }\n}\nfn main() {}",
+                "Take `&mut self`",
+                "struct A {\n    n: int\n    fn next(&mut self) -> int? { self.n += 1; return none }\n}\nfn main() {}",
+            ),
+            (
                 "fn main() { let us = [User(name: str(\"\"), age: 1)]; for u in &us { u.age += 1 } }",
                 "Write `&mut us`, and declare `us` with `let mut`",
                 "fn main() { let mut us = [User(name: str(\"\"), age: 1)]; for u in &mut us { u.age += 1 } }",
@@ -1602,11 +1759,75 @@ mod tests {
                 "Write `&mut o`",
                 "fn main() { let mut o: [int]? = [1]; let xs = &mut o else { return }; xs.push(1) }",
             ),
+            // `r` itself stays the same.
+            (
+                "fn main() { let mut xs = [[1]]; let r = &mut xs; grow(&r[0]) }",
+                "Write `&mut r[0]`",
+                "fn main() { let mut xs = [[1]]; let r = &mut xs; grow(&mut r[0]) }",
+            ),
+            // A parameter and the names in an arm can't be `mut`, so a variable takes their place.
+            (
+                "fn f(xs: [int]) { grow(&xs) }\nfn main() {}",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the function",
+                "fn f(xs: [int]) {\nlet mut xs = xs\n grow(&mut xs) }\nfn main() {}",
+            ),
+            (
+                "fn f(xs: [int]) { grow(xs) }\nfn main() {}",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the function",
+                "fn f(xs: [int]) {\nlet mut xs = xs\n grow(&mut xs) }\nfn main() {}",
+            ),
+            (
+                "enum E { Many(xs: [int]), No }\nfn f(e: E) { when e { Many(xs) { grow(&xs) } No {} } }\nfn main() {}",
+                "Write `&mut xs`, and add `let mut xs = xs` at the start of the block",
+                "enum E { Many(xs: [int]), No }\nfn f(e: E) { when e { Many(xs) {\nlet mut xs = xs\n grow(&mut xs) } No {} } }\nfn main() {}",
+            ),
+            (
+                "fn main() { let mut xs = [1]; let p: &[int] = &xs; p.push(2) }",
+                "Write `&mut xs`, and make `p` a `&mut [int]`",
+                "fn main() { let mut xs = [1]; let p: &mut [int] = &mut xs; p.push(2) }",
+            ),
+            (
+                "fn main() { let a = 1; let p: & /* c */ int = &a; *p = 2 }",
+                "Write `&mut a`, and declare `a` with `let mut`, and make `p` a `&mut int`",
+                "fn main() { let mut a = 1; let p: &mut  /* c */ int = &mut a; *p = 2 }",
+            ),
+            (
+                "fn main() { let mut a: [int; 2] = [1, 2]; let p: &[int; 2] = &a; p[0] = 3 }",
+                "Write `&mut a`, and make `p` a `&mut [int; 2]`",
+                "fn main() { let mut a: [int; 2] = [1, 2]; let p: &mut [int; 2] = &mut a; p[0] = 3 }",
+            ),
+        ] {
+            gives(code, title, want);
+        }
+        // The place that the pointer leads to needs a `mut`, and the pointer too.
+        for (code, title, want) in [
+            (
+                "fn f(all: &[[int]]) { grow(&all[0]) }\nfn main() {}",
+                "Take `all` as `&mut [[int]]`, and write `&mut all[0]`",
+                "fn f(all: &mut [[int]]) { grow(&mut all[0]) }\nfn main() {}",
+            ),
+            (
+                "struct A {\n    xs: [int]\n    fn up(&self) { grow(self.xs) }\n}\nfn main() {}",
+                "Take `&mut self`, and write `&mut self.xs`",
+                "struct A {\n    xs: [int]\n    fn up(&mut self) { grow(&mut self.xs) }\n}\nfn main() {}",
+            ),
         ] {
             gives(code, title, want);
         }
         // Another `mut` wouldn't help here.
         for code in [
+            // Nothing can point at an owned variable after the function ends.
+            "fn f(xs: [int]) -> &mut [int] { return &xs }",
+            "fn f() -> &mut [int] { let xs = [1]; return &xs }",
+            "fn f(o: &mut [int]?, xs: [int]) -> &mut [int] { return o else &xs }",
+            "fn f(xs: [int], all: &mut [&mut [int]]) { all.push(&xs) }",
+            "fn f(xs: [int], out: &mut &mut [int]) { *out = &xs }",
+            "fn keep(xs: &mut [int]) -> &mut [int] { return xs }\nfn f(o: &mut [int], xs: [int]) -> &mut [int] from o { return keep(&xs) }",
+            "fn f() { let mut a: [int; 2] = [1, 2]; let p: &[int] = &a; p.push(3) }",
+            "fn f() { let mut a: [int; 2] = [1, 2]; let p: &[int] = &a; p[0] = 3 }",
+            "struct A { xs: [int]\n fn eat(self) { grow(&self.xs) } }",
+            "struct A { n: int\n fn equals(&self, o: &A) -> bool { self.n = 1; return self.n == o.n } }",
+            "struct A { n: int\n fn equals(&self, o: &A) -> bool { o.n = 1; return self.n == o.n } }",
             "fn f(us: &mut [&User]) { us[0].age = 1 }",
             "fn f(s: &str) { s.push('a') }",
             "fn f(m: &mut [str: int]) { for k in m { grow(k) } }",
