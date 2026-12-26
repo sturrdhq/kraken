@@ -8227,7 +8227,7 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Mutex,Shared}[T]` method.
+    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Sender,Receiver,Mutex,Shared}[T]` method.
     fn sync_owner_elem_type(&self, f: &IrFunction, is_ctor: bool) -> Option<Type> {
         let owner_ty = if is_ctor {
             &f.return_type
@@ -9646,22 +9646,20 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     KrChannel* _ch = kr_channel_new(v{0}, sizeof({elem_ct}));
     {ret_ct} _out;
     memset(&_out, 0, sizeof(_out));
-    _out.f_raw = (size_t)(uintptr_t)_ch;
+    _out.f_sender.f_raw = _out.f_receiver.f_raw = (size_t)(uintptr_t)_ch;
     return _out;",
                     p(0)
                 )
             }
-            "std/sync::Channel.send"
-            | "std/sync::Channel.try_send"
-            | "std/sync::Channel.send_timeout" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].send elem type");
+            "std/sync::Sender.send" | "std/sync::Sender.try_send" | "std/sync::Sender.send_timeout" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].send elem type");
                 let drop_v1 = self
                     .emit_drop_call(&elem_ty, &format!("&v{}", p(1)))
                     .map(|dc| format!("{dc}; "))
                     .unwrap_or_default();
                 let timeout = match template {
-                    "std/sync::Channel.send" => "-1".to_string(),
-                    "std/sync::Channel.try_send" => "0".to_string(),
+                    "std/sync::Sender.send" => "-1".to_string(),
+                    "std/sync::Sender.try_send" => "0".to_string(),
                     _ => format!("v{}", p(2)),
                 };
                 format!(
@@ -9675,14 +9673,12 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     p(1)
                 )
             }
-            "std/sync::Channel.recv"
-            | "std/sync::Channel.try_recv"
-            | "std/sync::Channel.recv_timeout" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].recv elem type");
+            "std/sync::Receiver.recv" | "std/sync::Receiver.try_recv" | "std/sync::Receiver.recv_timeout" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].recv elem type");
                 let elem_ct = self.c_type(&elem_ty);
                 let timeout = match template {
-                    "std/sync::Channel.recv" => "-1".to_string(),
-                    "std/sync::Channel.try_recv" => "0".to_string(),
+                    "std/sync::Receiver.recv" => "-1".to_string(),
+                    "std/sync::Receiver.try_recv" => "0".to_string(),
                     _ => format!("v{}", p(1)),
                 };
                 if self.registry.is_boxed_optional(&elem_ty) {
@@ -9712,25 +9708,36 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     )
                 }
             }
-            "std/sync::Channel.close_channel" => format!(
+            "std/sync::Receiver.has_ended" => format!(
                 "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL) kr_channel_close(_ch);",
+    return _ch == NULL || kr_channel_has_ended(_ch);",
                 p(0)
             ),
-            "std/sync::Channel.clone_handle" => format!(
-                "\
+            "std/sync::Sender.clone_handle" | "std/sync::Receiver.clone_handle" => {
+                let side = if template.starts_with("std/sync::Sender") { "sender" } else { "receiver" };
+                format!(
+                    "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL) kr_channel_keep(_ch);
+    if (_ch != NULL) kr_channel_keep_{side}(_ch);
     {ret_ct} _out;
     memset(&_out, 0, sizeof(_out));
     _out.f_raw = (size_t)(uintptr_t)_ch;
     return _out;",
+                    p(0)
+                )
+            }
+            "std/sync::Sender.close" => format!(
+                "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_ch != NULL && kr_channel_drop_sender(_ch)) kr_channel_free(_ch);",
                 p(0)
             ),
-            "std/sync::Channel.close" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].close elem type");
+            "std/sync::Receiver.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].close elem type");
                 let elem_ct = self.c_type(&elem_ty);
+                // What is left is closed without the lock, because it can have an end of this channel itself.
                 let drain = match self.emit_drop_call(&elem_ty, "&_item") {
                     Some(drop_item) => format!(
                         "\
@@ -9746,8 +9753,8 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
     v{0}.f_raw = 0;
-    if (_ch != NULL && kr_channel_release(_ch)) {{
-{drain}        kr_channel_free(_ch);
+    if (_ch != NULL && kr_channel_leave_receiver(_ch)) {{
+{drain}        if (kr_channel_receiver_done(_ch)) kr_channel_free(_ch);
     }}",
                     p(0)
                 )
