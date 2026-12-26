@@ -30,11 +30,14 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         items: Vec::new(),
     };
     let mut errors = Vec::new();
+    let c_items = c_items_of(project);
     for (file_idx, file) in project.files.iter().enumerate() {
         let mut names = Names {
             project,
             items: &items,
+            c_items: &c_items,
             module: file.module,
+            is_bundled: file.path.starts_with("<std>"),
             imports: HashMap::new(),
             type_params: Vec::new(),
             scopes: Vec::new(),
@@ -43,14 +46,22 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         for (import, module) in file.program.imports.iter().zip(&file.imports) {
             names.import(import, *module);
         }
+        for item in c_items_in(&file.program) {
+            names.add_c_item(file_idx, item);
+        }
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
             if file_idx > 0 && matches!(item, Item::Test(_)) {
                 continue;
             }
-            let mut item = item.clone();
-            names.item(&mut item);
-            program.items.push(item);
+            // After this, C functions and structs are ordinary items with a name of their own.
+            for part in with_c_items(std::slice::from_ref(item)) {
+                let mut part = part.clone();
+                names.item(&mut part);
+                if item_name(&part).is_none_or(|name| name.name != REPORTED) {
+                    program.items.push(part);
+                }
+            }
         }
         errors.append(&mut names.errors);
     }
@@ -66,7 +77,8 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
-            if module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}")) {
+            let is_built_in = module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}"));
+            if is_built_in || is_c_name(module) {
                 return Some(name.to_string());
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
@@ -166,26 +178,58 @@ fn item_name(item: &Item) -> Option<&Ident> {
         Item::Enum(e) => Some(&e.name),
         Item::Fn(f) => Some(&f.name),
         Item::Const(c) => Some(&c.name),
-        Item::Test(_) => None,
+        Item::Test(_) | Item::Extern(_) => None,
     }
+}
+
+/// The full name of a C function or struct, which only exists in one file: `__c2::sqlite3_open`.
+pub fn c_name(file: usize, name: &str) -> String {
+    format!("__c{file}::{name}")
+}
+
+/// Whether this comes before the `::` in the full name of a C function or struct.
+pub fn is_c_name(module: &str) -> bool {
+    module.strip_prefix("__c").is_some_and(|file| !file.is_empty() && file.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn c_items_in(program: &Program) -> impl Iterator<Item = &Item> {
+    program.items.iter().flat_map(|item| match item {
+        Item::Extern(block) => &block.items[..],
+        _ => &[],
+    })
+}
+
+/// The C functions and structs of all files, each with the first place that declares it.
+fn c_items_of(project: &Project) -> Items {
+    let mut found = Items::new();
+    for item in project.files.iter().flat_map(|file| c_items_in(&file.program)) {
+        if let Some((name, declared)) = declared(item) {
+            found.entry(name.name.clone()).or_insert(declared);
+        }
+    }
+    found
+}
+
+/// What an item declares, with its name.
+fn declared(item: &Item) -> Option<(&Ident, Declared)> {
+    let (kind, is_pub) = match item {
+        Item::Struct(s) => (ItemKind::Struct, s.is_pub),
+        Item::Enum(e) => (ItemKind::Enum, e.is_pub),
+        Item::Fn(f) => (ItemKind::Fn, f.is_pub),
+        Item::Const(c) => (ItemKind::Const, c.is_pub),
+        Item::Test(_) | Item::Extern(_) => return None,
+    };
+    let name = item_name(item)?;
+    Some((name, Declared { kind, is_pub, span: name.span }))
 }
 
 fn items_of(project: &Project, module: usize) -> Items {
     let mut items = Items::new();
     for &f in &project.modules[module].files {
         for item in &project.files[f].program.items {
-            let (kind, is_pub) = match item {
-                Item::Struct(s) => (ItemKind::Struct, s.is_pub),
-                Item::Enum(e) => (ItemKind::Enum, e.is_pub),
-                Item::Fn(f) => (ItemKind::Fn, f.is_pub),
-                Item::Const(c) => (ItemKind::Const, c.is_pub),
-                Item::Test(_) => continue,
-            };
-            let Some(Ident { name, span, .. }) = item_name(item) else {
-                continue;
-            };
-            let found = Declared { kind, is_pub, span: *span };
-            items.entry(name.clone()).or_insert(found);
+            if let Some((name, declared)) = declared(item) {
+                items.entry(name.name.clone()).or_insert(declared);
+            }
         }
     }
     items
@@ -224,8 +268,12 @@ struct Names<'a> {
     project: &'a Project,
     /// For every module.
     items: &'a [Items],
+    /// The C functions and structs of all files.
+    c_items: &'a Items,
     /// The module of this file.
     module: usize,
+    /// Whether this file is a part of the standard library.
+    is_bundled: bool,
     /// Each with the place of its name in the `import`.
     imports: HashMap<String, (Imported, Span)>,
     type_params: Vec<String>,
@@ -312,6 +360,28 @@ impl Names<'_> {
         }
     }
 
+    /// Adds a C function or struct that this file declares.
+    fn add_c_item(&mut self, file: usize, item: &Item) {
+        let Some((name, declared)) = declared(item) else { return };
+        let (text, kind) = (&name.name, declared.kind.name());
+        let earlier = self.items[self.module].get(text).map(|item| item.span);
+        let earlier = earlier.or_else(|| self.imports.get(text).map(|(_, span)| *span));
+        let mut problem = if let Some(earlier) = earlier {
+            let message = format!("the name of the C {kind} `{text}` is already used in this file");
+            Diagnostic::error(message, name.span).with_label(earlier, "also used here")
+        } else if is_builtin_type(text) || is_builtin_function(text) {
+            Diagnostic::error(format!("the C {kind} `{text}` has the name of something built in"), name.span)
+        } else {
+            let found = Imported::Item(c_name(file, text), declared);
+            self.imports.insert(text.clone(), (found, name.span));
+            return;
+        };
+        if earlier.is_none() {
+            problem = problem.with_help("write a small C function with another name that calls it");
+        }
+        self.errors.push(problem);
+    }
+
     /// Finds an item of another module, and reports it if it isn't there or is private.
     fn item_in(&mut self, module: usize, name: &Ident) -> Option<(String, Declared)> {
         let path = &self.project.modules[module].path;
@@ -390,6 +460,17 @@ impl Names<'_> {
             // The built-in one, and not a function with that name in the first module.
             None if name == "replace" && place != Place::Type && !self.items[self.module].contains_key(name) => {
                 REPLACE.to_string()
+            }
+            None if !self.items[self.module].contains_key(name) && self.c_items.contains_key(name) => {
+                let item = self.c_items[name];
+                let message = format!("the C {} `{name}` can only be used in the file that declares it", item.kind.name());
+                self.errors.push(
+                    Diagnostic::error(message, span)
+                        .with_code("c-in-another-file")
+                        .with_label(item.span, "declared here")
+                        .with_help("call it from a Kraken function in that file, and use that function here"),
+                );
+                REPORTED.to_string()
             }
             None => self.full(self.module, name),
         }
@@ -493,7 +574,7 @@ impl Names<'_> {
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
                 self.type_params.truncate(outer);
-                s.name.name = self.full(self.module, &s.name.name);
+                s.name.name = if s.is_c { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
             }
             Item::Enum(e) => {
                 let outer = self.add_type_params(&mut e.type_params);
@@ -506,7 +587,8 @@ impl Names<'_> {
             }
             Item::Fn(f) => {
                 self.function(f);
-                f.name.name = self.full(self.module, &f.name.name);
+                let name = &f.name.name;
+                f.name.name = if f.is_c { self.c_full(name) } else { self.full(self.module, name) };
             }
             Item::Const(c) => {
                 if let Some(ty) = &mut c.ty {
@@ -518,6 +600,15 @@ impl Names<'_> {
             Item::Test(t) => {
                 self.block(&mut t.body);
             }
+            Item::Extern(_) => {}
+        }
+    }
+
+    /// The full name of a C function or struct of this file. One that was refused has no full name.
+    fn c_full(&self, name: &str) -> String {
+        match self.imports.get(name) {
+            Some((Imported::Item(full, _), _)) if is_c_name(module_of(full)) => full.clone(),
+            _ => REPORTED.to_string(),
         }
     }
 
@@ -530,7 +621,7 @@ impl Names<'_> {
             Item::Enum(e) => (e.is_pub, &e.name.name),
             Item::Fn(f) => (f.is_pub, &f.name.name),
             Item::Const(c) => (c.is_pub, &c.name.name),
-            Item::Test(_) => return,
+            Item::Test(_) | Item::Extern(_) => return,
         };
         if !is_pub {
             return;
@@ -569,6 +660,17 @@ impl Names<'_> {
             TypeKind::Qualified { item, .. } => {
                 if let TypeKind::Generic { args, .. } = &item.kind {
                     args.iter().for_each(|a| self.check_shown(a, place));
+                }
+                return;
+            }
+            TypeKind::CPtr { .. } => {
+                if !self.is_bundled {
+                    self.errors.push(
+                        Diagnostic::error(format!("`{place}` is `pub`, but it has a C pointer in it"), ty.span)
+                            .with_code("c-pointer-in-public")
+                            .with_primary_label("C pointer")
+                            .with_help("put the pointer in a private field of a struct, and make the struct `pub`"),
+                    );
                 }
                 return;
             }
@@ -657,6 +759,7 @@ impl Names<'_> {
             TypeKind::List(inner)
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
+            | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => self.type_expr(inner),
             TypeKind::Map(k, v) => {
                 self.type_expr(k);

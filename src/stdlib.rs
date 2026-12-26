@@ -109,6 +109,29 @@ pub fn random_bytes(len: usize) -> [u8] {
 pub fn exit(code: int) {}
 "#;
 
+const STD_C_KR: &str = r#"/// Texts and bytes for functions that are written in C, which `extern "C"` declares.
+
+/// Returns `s` with the zero byte after it that ends every text in C. Pass it to a `*u8` with `&`.
+/// Returns `none` if `s` has a zero byte in it, because the text would end there for C.
+pub fn text(s: &str) -> [u8]? {
+    if s.contains("\0") { return none }
+    let mut bytes: [u8] = []
+    bytes.extend(s.bytes())
+    bytes.push(0)
+    return bytes
+}
+
+/// Copies a text that C made. It ends at its first zero byte. Returns `none` if it isn't valid UTF-8.
+pub fn read_text(p: *u8) -> str? {
+    return none
+}
+
+/// Copies `len` bytes that start at `p`.
+pub fn read_bytes(p: *u8, len: usize) -> [u8] {
+    return []
+}
+"#;
+
 const STD_CLOCK_KR: &str = r#"/// Wall clock, monotonic timer, sleeping, and UTC date formatting.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
@@ -1447,6 +1470,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 "#;
 
 const RUNTIME_FILES: &[(&str, &str, &str)] = &[
+    ("c", "c.kr", STD_C_KR),
     ("clock", "clock.kr", STD_CLOCK_KR),
     ("compress", "compress.kr", STD_COMPRESS_KR),
     ("encoding", "encoding.kr", STD_ENCODING_KR),
