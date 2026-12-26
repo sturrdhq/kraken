@@ -1721,6 +1721,32 @@ fn main() {
 }
 //> cannot store a borrow of `hs` into `hs` itself
 
+=== closes_a_view_into_an_item_of_a_list
+struct Both {
+    list: &mut [&[int]]
+    item: &[int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &*h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs[0]) }
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
 === closes_into_an_item_of_an_array
 struct Both {
     list: &mut [&[int]]
