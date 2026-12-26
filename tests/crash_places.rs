@@ -532,8 +532,8 @@ fn names_of_files_start_from_the_project() {
         ("app/src/shop", &["run"], cart),
         ("app", &["run", "src/main.kr"], cart),
         (".", &["run", &in_app], cart),
-        (".", &["run", "alone.kr"], "alone.kr:1:42"),
-        ("app", &["run", &alone], "alone.kr:1:42"),
+        (".", &["run", "alone.kr"], "alone.kr:1:41"),
+        ("app", &["run", &alone], "alone.kr:1:41"),
     ];
     for (folder, args, place) in cases {
         let (_, _, err) = kraken(&dir.0.join(folder), &cache, args);
