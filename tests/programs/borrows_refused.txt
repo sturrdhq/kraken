@@ -7077,3 +7077,120 @@ fn main() {
     }
 }
 //> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_change_before_while
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        text = long(2)
+        while (yes(n) else { break }) > 3 { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_in_block
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        if n == 1 {
+            text = long(2)
+            while (yes(n) else { break }) > 3 { print("i") }
+        }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_continue_before
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let mut n = 1
+    while n < 9 {
+        print(first)
+        n += 1
+        text = long(2)
+        while (yes(n) else { continue }) > 3 { print("i") }
+        return
+    }
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_new_value_skipped
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let mut first: &str = text[..9]
+    let mut n = 1
+    while n < 9 {
+        text = long(2)
+        while (yes(n) else { break }) > 3 { print("i") }
+        first = "x"
+        n += 1
+    }
+    print(first)
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_body_reads_it
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (yes(n) else {
+            text = long(2)
+            7
+        }) >
+            3
+        { print(first) }
+        return
+    }
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
