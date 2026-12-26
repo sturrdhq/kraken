@@ -173,7 +173,7 @@ def is_sure(c):
     """Does the compiler have to accept the program beside it? It is stricter than it has to be for the others, and may accept them later."""
     if c['use'] in VIEWS or c['use'] == 'two parameters': return True   # these say in their first line which pointer is stored
     # For the others, the FM is all that the compiler knows. It refuses more if a pointer in there could lead to an H in some other way.
-    if c['third'] or c['make'] == 'all' or 'pointer' in c['place'] or c['layers'][c['lent']:].count('mut') > 1: return False
+    if c['third'] or c['make'] == 'all' or 'pointer' in c['place']: return False
     return c['use'] in ('function', 'function value', 'loop') and not (c['one int'] and c['store'] == 'map')   # an `&int` could lead to a key
 
 
