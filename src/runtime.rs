@@ -1146,16 +1146,20 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
  * FNV-1a would not be enough, because some strings clash under FNV-1a whatever
  * value it starts from.
  *
- * Integers up to 64 bits use `(x * mul + add) >> 64` with 128-bit random `mul`
- * and `add`, then a fixed mixing step. Any two integers chosen without knowing
- * `mul` and `add` are no more likely to share a slot than two random numbers.
- * This is about twice as fast as SipHash for maps with integer keys.
+ * Integers up to 64 bits use the upper half of `x * mul`, and `add`, with a random
+ * `mul` of 128 bits and a random `add`. Then comes a mixing step that never gives two
+ * numbers the same result. Any two integers chosen without knowing `mul` and `add` are
+ * at most twice as likely to share a slot as two random numbers. This is much faster
+ * than SipHash.
  * ============================================================================ */
 
 typedef struct KrHashKeys {
     uint64_t sip[2];
     kr_u128 int_mul;
-    kr_u128 int_add;
+    uint64_t int_add;
+    uint64_t int_mix;
+    uint64_t loop_xor;
+    uint64_t loop_mul;
 } KrHashKeys;
 
 static KrHashKeys kr_hash_keys;
@@ -1208,6 +1212,11 @@ __attribute__((constructor)) static void kr_hash_keys_init(void) {
     uint8_t raw[sizeof(kr_hash_keys)];
     kr_random_bytes(raw, sizeof(raw));
     memcpy(&kr_hash_keys, raw, sizeof(raw));
+    kr_hash_keys.int_mix |= 1u;
+    /* For `kr_map_go`, which has bit 0 of each byte, and gets bit `i ^ loop_xor` of the top byte for byte `i`. */
+    kr_hash_keys.loop_xor &= 7u;
+    kr_hash_keys.loop_mul = 0;
+    for (unsigned i = 0; i < 8u; i++) kr_hash_keys.loop_mul |= 1ULL << (56u + (i ^ kr_hash_keys.loop_xor) - 8u * i);
 }
 
 typedef struct KrSip {
@@ -1292,13 +1301,11 @@ KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) 
 
 KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
     x ^= cap;
-    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
+    x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
+        kr_hash_keys.int_add;
+    x ^= x >> 32;
+    x *= kr_hash_keys.int_mix;
+    return x ^ x >> 32;
 }
 
 KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, size_t cap) {

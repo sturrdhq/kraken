@@ -1,0 +1,272 @@
+//! Maps: what they do, how much memory they take, and that no loop over them gets slow.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("kraken_maps_{name}_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create the folder");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The C code of a program.
+fn c_code(dir: &Path, program: &str) -> String {
+    let file = dir.join("maps.kr");
+    fs::write(&file, program).expect("write the program");
+    let out = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("emit-c").arg(&file).output().expect("run kraken");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("C code")
+}
+
+fn build(dir: &Path, name: &str, code: &str, flags: &[&str]) -> PathBuf {
+    let (file, program) = (dir.join(format!("{name}.c")), dir.join(name));
+    fs::write(&file, code).expect("write the C code");
+    let out = Command::new("clang")
+        .args(["-std=gnu11", "-fwrapv", "-fexceptions", "-w"])
+        .args(flags)
+        .arg(&file)
+        .arg("-o")
+        .arg(&program)
+        .arg("-lm")
+        .output()
+        .expect("run clang");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    program
+}
+
+fn run(program: &Path, args: &[&str]) -> String {
+    let out = Command::new(program).args(args).output().expect("run the program");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    text
+}
+
+const START: &str = r#"import "std/os"
+
+struct Tree {
+    n: int
+    sub: [str: Tree]
+}
+
+fn next(x: u64) -> u64 {
+    let mut x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    return x ^ (x << 17)
+}
+"#;
+
+/// Thousands of random steps with one kind of map. A plain list does the same, and both must agree.
+const KIND: &str = r#"
+struct Pair_NAME {
+    k: KEY
+    v: VAL
+}
+
+fn key_NAME(n: int) -> KEY { return MAKE_KEY }
+fn val_NAME(n: int) -> VAL { return MAKE_VAL }
+
+fn find_NAME(pairs: &[Pair_NAME], k: &KEY) -> usize? {
+    for i in 0..pairs.len() {
+        if pairs[i].k == *k { return i }
+    }
+    return none
+}
+
+fn check_NAME(m: &[KEY: VAL], pairs: &[Pair_NAME]) {
+    assert(m.len() == pairs.len())
+    let mut seen = 0usize
+    for k, v in m {
+        seen += 1
+        let i = find_NAME(pairs, KREF) else { os.exit(3) }
+        assert(VSTARv == pairs[i].v)
+    }
+    assert(seen == pairs.len())
+    for p in pairs {
+        let got = m.get(AMPp.k) else { os.exit(4) }
+        assert(*got == p.v)
+    }
+}
+
+fn test_NAME(keys: u64) {
+    let mut m: [KEY: VAL] = [:]
+    let mut pairs: [Pair_NAME] = []
+    let mut x = 88172645463325252u64
+    for step in 0..6000 {
+        x = next(x)
+        let n = ((x >> 20) % keys) as int
+        let k = key_NAME(n)
+        let at = find_NAME(&pairs, &k)
+        // First it mostly fills, then it mostly empties, and so on.
+        if (x % 10) as int < ((step / 700) % 2 == 0 ? 7 : 3) {
+            m[key_NAME(n)] = val_NAME(n + step)
+            let new = Pair_NAME(k: key_NAME(n), v: val_NAME(n + step))
+            if at.is_some() { pairs[at else 0] = new } else { pairs.push(new) }
+        } else {
+            let gone = m.remove(AMPk)
+            assert(gone.is_some() == at.is_some())
+            if at.is_some() {
+                let old = pairs.remove(at else 0) else { os.exit(5) }
+                assert((gone else { os.exit(6) }) == old.v)
+            }
+        }
+        assert(m.contains(AMPk) == find_NAME(&pairs, &k).is_some())
+        if step % 101 == 0 {
+            check_NAME(&m, &pairs)
+            let c = m.copy()
+            check_NAME(&c, &pairs)
+            assert(c == m)
+            let mut other: [KEY: VAL] = [:]
+            for k, v in &c { other[KCOPY] = VCOPY }
+            check_NAME(&other, &pairs)
+            assert(other == m)
+            if m.len() > 0 {
+                let first = pairs[0].KCOPY
+                let _ = other.remove(AMPfirst)
+                assert(other != m)
+            }
+        }
+    }
+    print("NAME", m.len())
+}
+"#;
+
+#[test]
+fn maps_do_the_same_as_a_plain_list() {
+    // Name, key, value, how to make both from a number, and how many keys there are.
+    let kinds = [
+        ("numbers", "int", "int", "n", "n * 3", 300),
+        ("texts", "str", "str", "f\"key {n}\"", "f\"value {n}\"", 300),
+        ("bytes", "u8", "bool", "(n % 256) as u8", "n % 3 == 0", 256),
+        ("chars", "char", "[int]", "(97 + n % 26) as u8 as char", "[n, n + 1]", 26),
+        ("large", "u128", "float", "n as u128 * 1000000007", "n as float * 0.5", 300),
+        ("trees", "str", "Tree", "f\"{n}\"", "Tree(n: n, sub: [f\"a{n}\": Tree(n: 1, sub: [:]), f\"b{n}\": Tree(n: 2, sub: [:])])", 300),
+    ];
+    let mut program = START.to_string();
+    let mut main = "\nfn main() {\n".to_string();
+    for (name, key, val, make_key, make_val, keys) in kinds {
+        let (key_is_text, val_is_small) = (key == "str", matches!(val, "int" | "bool" | "float"));
+        program += &KIND
+            .replace("MAKE_KEY", make_key)
+            .replace("MAKE_VAL", make_val)
+            .replace("NAME", name)
+            .replace("KEY", key)
+            .replace("VSTAR", if val_is_small { "" } else { "*" })
+            .replace("VAL", val)
+            .replace("KREF", if key_is_text { "k" } else { "&k" })
+            .replace("KCOPY", if key_is_text { "k.copy()" } else { "k" })
+            .replace("VCOPY", if val_is_small { "v" } else { "v.copy()" })
+            .replace("AMP", if key_is_text { "&" } else { "" });
+        main += &format!("    test_{name}({keys})\n");
+    }
+    let dir = TempDir::new("list");
+    let code = c_code(&dir.0, &(program + &main + "}\n"));
+    let checks = ["-O1", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"];
+    let out = run(&build(&dir.0, "checked", &code, &checks), &[]);
+    assert_eq!(out.lines().count(), kinds.len(), "{out}");
+}
+
+const COUNTED: &str = r#"import "std/os"
+
+fn main() {
+    let args = os.args()
+    let n = args[2].parse_int() else 0
+    let mut m: [int: int] = [:]
+    for i in 0..n { m[i * 7919] = i }
+    if args[1] == "loop" {
+        let mut other: [int: int] = [:]
+        for k, v in &m { other[k] = v }
+        assert(other.len() == m.len())
+    }
+    if args[1] == "copy" {
+        let mut other = m.copy()
+        for i in 0..n { other[i * 7919 + 1] = i }
+        assert(other.len() == 2 * m.len())
+    }
+    if args[1] == "remove" {
+        // As many are always there, but always others.
+        for i in 0..n {
+            let _ = m.remove(i * 7919)
+            m[(n + i) * 7919] = i
+        }
+        for i in 0..n { assert(!m.contains(i * 7919)) }
+    }
+}
+"#;
+
+/// Counts how many groups of slots a program reads, and how large the largest table is.
+fn counted(code: &str) -> String {
+    let mut code = code.to_string();
+    for (old, new) in [
+        ("    uint64_t group;\n    memcpy(&group", "    kr_groups++;\n    uint64_t group;\n    memcpy(&group"),
+        ("{ return cap * entry + cap; }", "{ size_t all = cap * entry + cap; if (all > kr_largest) kr_largest = all; return all; }"),
+        ("#define KR_MAP\n", "#define KR_MAP\nstatic size_t kr_groups, kr_largest;\n"),
+    ] {
+        assert_eq!(code.matches(old).count(), 1, "{old}");
+        code = code.replace(old, new);
+    }
+    code + "\n__attribute__((destructor)) static void kr_say(void) { printf(\"%zu %zu\\n\", kr_groups, kr_largest); }\n"
+}
+
+/// The most groups that one step reads, in the middle, of all these sizes.
+fn most_groups(program: &Path, how: &str) -> f64 {
+    let mut most = 0.0f64;
+    for slots in [4096, 32768, 262144] {
+        for full in (45..88).step_by(3) {
+            let n = slots * full / 100;
+            let out = run(program, &[how, &n.to_string()]);
+            let groups: f64 = out.split(' ').next().and_then(|n| n.parse().ok()).expect("a number");
+            most = most.max(groups / n as f64);
+        }
+    }
+    most
+}
+
+#[test]
+fn no_loop_over_a_map_takes_quadratic_time() {
+    let dir = TempDir::new("steps");
+    let code = counted(&c_code(&dir.0, COUNTED));
+    let program = build(&dir.0, "counted", &code, &["-O2"]);
+    for (how, limit) in [("loop", 8.0), ("copy", 12.0), ("remove", 14.0)] {
+        let most = most_groups(&program, how);
+        println!("{how}: {most:.1}");
+        assert!(most < limit, "{how}: {most:.1} groups for each entry");
+    }
+    // Without the size of the map in the hash, the loop reads far more. So this test does find it.
+    assert_eq!(code.matches("    x ^= cap;\n").count(), 1);
+    let wrong = build(&dir.0, "wrong", &code.replace("    x ^= cap;\n", ""), &["-O2"]);
+    let most = most_groups(&wrong, "loop");
+    println!("wrong: {most:.1}");
+    assert!(most > 16.0, "only {most:.1}");
+}
+
+#[test]
+fn a_map_takes_one_byte_for_each_slot() {
+    let dir = TempDir::new("memory");
+    let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, COUNTED)), &["-O2"]);
+    // Up to 7 of 8 slots can be full. Each has a key and a value of 8 bytes, and its mark.
+    for (n, slots) in [(1, 8), (7, 8), (8, 16), (14, 16), (15, 32), (100_000, 131_072), (114_688, 131_072), (114_689, 262_144)] {
+        let out = run(&program, &["nothing", &n.to_string()]);
+        assert_eq!(out.split_whitespace().nth(1), Some(&*(slots * 17).to_string()), "{n} entries");
+    }
+}
+
+#[test]
+fn the_order_of_a_small_map_is_random() {
+    let dir = TempDir::new("order");
+    let program = "fn main() {\n    let mut m: [int: int] = [:]\n    for i in 0..5 { m[i] = i }\n    for k, _ in m { print(k) }\n}\n";
+    let program = build(&dir.0, "order", &c_code(&dir.0, program), &["-O1"]);
+    let orders: std::collections::HashSet<String> = (0..30).map(|_| run(&program, &[])).collect();
+    // A run chooses one of 8 orders. The chance that 30 runs only have 1 or 2 of them is 1 to 40,000,000,000,000,000.
+    assert!(orders.len() >= 3, "{orders:?}");
+}

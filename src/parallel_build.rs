@@ -1080,7 +1080,10 @@ typedef struct KrRes_str_strview {
 typedef struct KrHashKeys {
     uint64_t sip[2];
     kr_u128 int_mul;
-    kr_u128 int_add;
+    uint64_t int_add;
+    uint64_t int_mix;
+    uint64_t loop_xor;
+    uint64_t loop_mul;
 } KrHashKeys;
 
 typedef struct KrSplit {
@@ -1286,10 +1289,11 @@ KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
 }
 KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
     x ^= cap;
-    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
-    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33; return x;
+    x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
+        kr_hash_keys.int_add;
+    x ^= x >> 32;
+    x *= kr_hash_keys.int_mix;
+    return x ^ x >> 32;
 }
 KR_UNUSED static inline int8_t kr_div_i8(int8_t a, int8_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);

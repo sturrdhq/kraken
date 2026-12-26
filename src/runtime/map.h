@@ -68,7 +68,43 @@ KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, ui
     }
 }
 
-/* The first full slot from `i` on, or `cap`. */
+/* The same for a new table that gets entry after entry. Up to 64 slots, `counts` has a byte for each group, which
+ * says how many are in it. Reading marks that were written just before is slow, and small maps grow often. */
+KR_UNUSED static inline size_t kr_map_place_next(const uint8_t* marks, size_t cap, uint64_t hash, uint64_t* counts) {
+    if (cap > 64u) return kr_map_place(marks, cap, hash);
+    size_t mask = cap - 8u;
+    size_t at = (size_t)hash & mask;
+    for (size_t step = 8u; KR_UNLIKELY(((*counts >> at) & 8u) != 0); step += 8u) at = (at + step) & mask;
+    size_t slot = at + ((*counts >> at) & 7u);
+    *counts += 1ULL << at;
+    return slot;
+}
+
+/* Goes to the next full slot. `pos` starts at 0. Its lowest 8 bits are the full slots of the group that are left, and
+ * above them is the number of groups so far.
+ *
+ * New entries take the lowest free slot of a group, so a small map has its entries in the order in which they came.
+ * Programs could then depend on that by accident, until the map grows. So each run of a program goes through the
+ * slots of a group in another order: bit `b` is for slot `b ^ loop_xor`, and `loop_mul` puts the bits there. */
+KR_UNUSED static inline bool kr_map_go(const void* entries, size_t entry, size_t cap, size_t* pos) {
+    size_t p = *pos;
+    if ((p & 0xFFu) != 0) p &= p - 1u;
+    while ((p & 0xFFu) == 0) {
+        size_t at = p >> 5;
+        if (at >= cap) return false;
+        uint64_t full = ~kr_map_group((const uint8_t*)entries + cap * entry, at) & KR_MAP_TOPS;
+        p = (p + 0x100u) | (size_t)(((full >> 7) * kr_hash_keys.loop_mul) >> 56);
+    }
+    *pos = p;
+    return true;
+}
+
+/* The slot at `pos`. */
+KR_UNUSED static inline size_t kr_map_at(size_t pos) {
+    return ((pos >> 8) - 1u) * 8u + ((size_t)__builtin_ctzll(pos) ^ kr_hash_keys.loop_xor);
+}
+
+/* The first full slot from `i` on, or `cap`. For types that contain themselves, which stop in the middle of a map. */
 KR_UNUSED static inline size_t kr_map_next(const void* entries, size_t entry, size_t cap, size_t i) {
     while (i < cap) {
         size_t at = i & ~(size_t)7;
