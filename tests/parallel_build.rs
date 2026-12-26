@@ -28,7 +28,7 @@ impl TempDir {
         &self.0
     }
 
-    /// Private TMPDIR so tests never read, mutate, or remove the shared `$TMPDIR/kraken-cache`.
+    /// For `TMPDIR` and `XDG_CACHE_HOME`, so tests never read, mutate, or remove the usual cache of this user.
     fn tmp_dir(&self) -> PathBuf {
         self.0.join("tmp")
     }
@@ -37,11 +37,11 @@ impl TempDir {
     /// private cache so SQLite integration tests don't spend minutes recompiling the 9.8 MB
     /// amalgamation from scratch while still keeping the global cache completely untouched.
     fn seed_sqlite_cache(&self) {
-        let src_dir = env::temp_dir().join("kraken-cache");
+        let src_dir = usual_cache();
         let Ok(entries) = fs::read_dir(&src_dir) else {
             return;
         };
-        let dst_dir = self.tmp_dir().join("kraken-cache");
+        let dst_dir = self.tmp_dir().join("kraken");
         if fs::create_dir_all(&dst_dir).is_err() {
             return;
         }
@@ -55,6 +55,12 @@ impl TempDir {
     }
 }
 
+/// Where `src/cache.rs` puts the cache when nothing is set for a test.
+fn usual_cache() -> PathBuf {
+    let own = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    own.or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cache"))).unwrap_or_default().join("kraken")
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -64,6 +70,7 @@ impl Drop for TempDir {
 fn build_with_args(tmp_dir: &Path, kr_path: &Path, out_bin: &Path, extra_args: &[&str]) {
     let out = Command::new(kraken_bin())
         .env("TMPDIR", tmp_dir)
+        .env("XDG_CACHE_HOME", tmp_dir)
         .arg("build")
         .args(extra_args)
         .arg(kr_path)
@@ -473,9 +480,9 @@ fn sharded_incremental_rebuild_after_single_function_edit() {
     }
 
     // Verify runtime, PCH, and shard cache directories were populated inside this test's private TMPDIR.
-    let cache_root = dir.tmp_dir().join("kraken-cache");
+    let cache_root = dir.tmp_dir().join("kraken");
     let has_runtime_o = fs::read_dir(&cache_root)
-        .expect("kraken-cache dir")
+        .expect("cache dir")
         .flatten()
         .any(|e| {
             let n = e.file_name();
@@ -487,7 +494,7 @@ fn sharded_incremental_rebuild_after_single_function_edit() {
     let pch_dir = cache_root.join("pch");
     if pch_dir.is_dir() {
         let has_pch = fs::read_dir(&pch_dir)
-            .expect("kraken-cache/pch dir")
+            .expect("cache/pch dir")
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with(".pch"));
         assert!(has_pch, "expected cached PCH in {}", pch_dir.display());
@@ -495,7 +502,7 @@ fn sharded_incremental_rebuild_after_single_function_edit() {
 
     let shards_dir = cache_root.join("shards");
     let shard_count = fs::read_dir(&shards_dir)
-        .expect("kraken-cache/shards dir")
+        .expect("cache/shards dir")
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".o"))
         .count();
@@ -533,6 +540,7 @@ test "second_sharded_test" {
     for flag in ["--debug", "--release"] {
         let out = Command::new(kraken_bin())
             .env("TMPDIR", dir.tmp_dir())
+            .env("XDG_CACHE_HOME", dir.tmp_dir())
             .args(["test", flag])
             .arg(&test_kr)
             .output()

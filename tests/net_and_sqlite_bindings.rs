@@ -244,10 +244,13 @@ fn main() {
         "ro-read: true 7\nro-refused: true\n"
     );
 
-    // Verify cached sqlite3-*.o exists in $TMPDIR/kraken-cache.
-    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    // Verify cached sqlite3-*.o exists in the cache of this user (see `src/cache.rs`).
+    let own = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let cache_dir = own
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"))
+        .join("kraken");
     let has_cached_obj = fs::read_dir(&cache_dir)
-        .expect("kraken-cache should exist")
+        .expect("the cache should exist")
         .flatten()
         .any(|e| {
             let name = e.file_name();

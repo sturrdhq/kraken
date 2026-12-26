@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
+use crate::cache;
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
@@ -143,18 +144,11 @@ pub(crate) fn cached_sqlite_object(
         fnv1a_128_update(&mut h, &[0]);
     }
 
-    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    let cache_dir = cache::folder()?;
     let obj_path = cache_dir.join(format!("sqlite3-{h:032x}.o"));
-    if obj_path.is_file() {
+    if cache::has(&obj_path) {
         return Ok(obj_path);
     }
-
-    fs::create_dir_all(&cache_dir).map_err(|e| {
-        format!(
-            "failed to create cache directory `{}`: {e}",
-            cache_dir.display()
-        )
-    })?;
 
     let pid = std::process::id();
     let seq = SQLITE_TMP_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +207,7 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
         None
     };
     let tls_library = if parallel_build::uses_tls(c_source) {
-        Some(parallel_build::cached_tls_library(&parallel_build::cache_root_dir())?)
+        Some(parallel_build::cached_tls_library(&cache::folder()?)?)
     } else {
         None
     };
