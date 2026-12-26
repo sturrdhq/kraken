@@ -320,7 +320,6 @@ const MOST_MS: int = 86400000
 
 /// Takes new visitors until the server has to stop.
 fn accept_all[A](site: Shared[Site[A]], listener: net.TcpListener, ended: Channel[bool]) {
-    let mut listener = listener
     let read_timeout_ms = site.get().config.read_timeout_ms
     let mut is_failing = false
     while !net.stopping() {
@@ -335,7 +334,6 @@ fn accept_all[A](site: Shared[Site[A]], listener: net.TcpListener, ended: Channe
         }
         is_failing = false
     }
-    listener.close_now()
     ended.close_channel()
 }
 
@@ -355,8 +353,6 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
         Ready {}
         _ { return }
     }
-    // A request can arrive at the same moment.
-    if net.stopping() { return }
     let mut stream = stream
     let mut visitor = visitor
     let pause = clock.monotonic_ns() - visitor.quiet_since
@@ -364,7 +360,6 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     let site = visitor.site.get()
     let quiet_ms = answer_all(&mut stream, site, &mut visitor.count, is_busy) else { return }
     let left_ms = site.config.read_timeout_ms - quiet_ms
-    if left_ms <= 0 { return }
     visitor.quiet_since = clock.monotonic_ns() - quiet_ms * 1000000
     stream.park_with(left_ms, visitor, go_on[A]) else _ { return }
 }
@@ -401,12 +396,9 @@ fn answer_all[A](
         if !keep_open || net.stopping() { break }
         if !reader.has_started() {
             if !is_busy { return 0 }
-            reader.input = []
-            // This also ends when the server has to stop.
             let wait_ms = config.read_timeout_ms < BUSY_MS ? config.read_timeout_ms : BUSY_MS
+            // This also ends when the server has to stop.
             stream.wait(wait_ms) else _ { return wait_ms }
-            // A request can arrive at the same moment.
-            if net.stopping() { return none }
         }
     }
     stream.close_now(LAST_MS)
@@ -440,17 +432,20 @@ fn send(
     is_head: bool,
     write_timeout_ms: int,
 ) fails str {
-    let mut part = start
-    if response.has_body() && !is_head {
-        for byte in &response.body {
-            if part.len() >= PART_BYTES {
-                try stream.write_all(&part, write_timeout_ms)
-                part.truncate(0)
-            }
-            part.push(byte)
-        }
+    if !response.has_body() || is_head {
+        try stream.write_all(&start, write_timeout_ms)
+        return
     }
-    try stream.write_all(&part, write_timeout_ms)
+    let mut first = start
+    let body = &response.body
+    let mut sent = body.len() < PART_BYTES ? body.len() : PART_BYTES
+    first.extend(body[0..sent])
+    try stream.write_all(&first, write_timeout_ms)
+    while sent < body.len() {
+        let end = body.len() - sent < PART_BYTES ? body.len() : sent + PART_BYTES
+        try stream.write_all(body[sent..end], write_timeout_ms)
+        sent = end
+    }
 }
 
 /// Returns the next request, or `none` if the visitor has left or sends nothing any more. Something has to be there
@@ -469,7 +464,6 @@ fn read_request(
         if !is_ready && !reader.has_started() {
             // There was only an empty line, which some programs send before a request.
             stream.wait(config.read_timeout_ms) else _ { return none }
-            if net.stopping() { return none }
             end = clock.monotonic_ns() + config.read_timeout_ms * 1000000
         }
         is_ready = false

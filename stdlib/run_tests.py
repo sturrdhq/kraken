@@ -4320,9 +4320,10 @@ def quiet_visitors(program):
         with server.connect() as visitor:
             for pause, sent, wants in parts:
                 time.sleep(pause)
-                for some in sent:
+                for some in sent[:-1]:
                     visitor.sendall(some)
                     time.sleep(0.05)
+                visitor.sendall(sent[-1])
                 problem = receives(visitor, b"".join(wants))
                 if problem:
                     return problem
@@ -4513,13 +4514,14 @@ def stopping_server(program, quick):
     """A server that is asked to stop while visitors are connected."""
     server = RunningServer(program)
     bad = []
-    quiet, waiting, busy, line, late = (server.connect() for _ in range(5))
+    quiet, waiting, busy, line, only_line, late = (server.connect() for _ in range(6))
     waiting.sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
     if not waiting.recv(1000):
         bad.append("no answer")
     line.sendall(LINE_AFTER_BODY)
     if DATE.sub(b"DATE\r\n", line.recv(1000)) != ANSWER_BEFORE_LINE:
         bad.append("a wrong answer before an empty line")
+    only_line.sendall(b"\r\n")
     # The server can't send all of the first response, so the second request has to wait.
     before = server.count()
     late.sendall(b"GET /large/8000000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
@@ -4533,12 +4535,12 @@ def stopping_server(program, quick):
     got = DATE.sub(b"DATE\r\n", receive_all(busy))
     if got != server_answer("200 OK", b"finished\n", False):
         bad.append(f"somebody who was served got {got}")
-    if receive_all(quiet) or receive_all(waiting) or receive_all(line):
+    if any(receive_all(visitor) for visitor in (quiet, waiting, line, only_line)):
         bad.append("somebody got an answer without a request")
     got = receive_all(late)
     if len(got) < 8_000_000 or b"GET b" in got:
         bad.append(f"somebody who asked for a large response got {len(got)} bytes, and at the end {got[-20:]}")
-    for visitor in (quiet, waiting, busy, line, late):
+    for visitor in (quiet, waiting, busy, line, only_line, late):
         visitor.close()
     problem = server.end()
     # Connections that nobody uses must not hold it up.
@@ -4549,6 +4551,35 @@ def stopping_server(program, quick):
         bad.append("it still takes visitors")
     except OSError:
         pass
+    # Requests that have arrived before the server knows that it has to stop. They still get an answer.
+    server = RunningServer(program)
+    visitors = [server.connect() for _ in range(60)]
+    ask = b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n"
+    for visitor in visitors[:30]:
+        visitor.sendall(ask)
+        if not visitor.recv(1000):
+            bad.append("no answer")
+    # The server takes the connections in order, so now it has all of them.
+    server.count()
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGSTOP)
+    for visitor in visitors:
+        visitor.sendall(ask)
+    server.process.send_signal(signal.SIGTERM)
+    server.process.send_signal(signal.SIGCONT)
+    # It can also answer before it gets the signal.
+    want = [server_answer("200 OK", b"GET a  127.0.0.1 0\n", stays) for stays in (True, False)]
+    answers = []
+    for visitor in visitors:
+        with visitor:
+            try:
+                answers.append(DATE.sub(b"DATE\r\n", receive_all(visitor)))
+            except OSError as e:
+                answers.append(repr(e))
+    wrong = [answer for answer in answers if answer not in want]
+    if wrong:
+        bad.append(f"{len(wrong)} of {len(answers)} requests from before the end got {wrong[0]}")
+    problem = problem or server.end()
     # If the time isn't enough, it says so.
     server = RunningServer(quick, shutdown=200)
     before = server.count()
