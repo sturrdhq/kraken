@@ -95,6 +95,7 @@ impl<'a> FnChecker<'a> {
                             kind: PlaceKind::Const,
                             fields: Vec::new(),
                             deep: false,
+                            behind: None,
                             through_ref: false,
                             deref_of_mut_var: false,
                             deref_of_imm_var: false,
@@ -282,6 +283,7 @@ impl<'a> FnChecker<'a> {
             kind: PlaceKind::DirectVar,
             fields: Vec::new(),
             deep: false,
+            behind: None,
             through_ref: false,
             deref_of_mut_var: false,
             deref_of_imm_var: false,
@@ -1882,7 +1884,9 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
-                if !p.deep {
+                if let Some((path, false)) = &mut p.behind {
+                    path.push(field.name.clone());
+                } else if !p.deep {
                     let before = p.fields.clone();
                     p.fields.push(field.name.clone());
                     // `p.a` of a parameter `p` only holds the pointers in that field.
@@ -1909,6 +1913,7 @@ impl<'a> FnChecker<'a> {
                 kind: PlaceKind::ThroughField,
                 fields: Vec::new(),
                 deep: true,
+                behind: None,
                 through_ref: false,
                 deref_of_mut_var: false,
                 deref_of_imm_var: false,
@@ -2075,7 +2080,7 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughIndex;
-                        p.deep = true;
+                        p.go_deep();
                         Some(p)
                     }
                     None => Some(PlaceInfo {
@@ -2083,6 +2088,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::ThroughIndex,
                         fields: Vec::new(),
                         deep: true,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
@@ -2120,7 +2126,7 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughArrayIndex;
-                        p.deep = true;
+                        p.go_deep();
                         Some(p)
                     }
                     None => Some(PlaceInfo {
@@ -2128,6 +2134,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::ThroughArrayIndex,
                         fields: Vec::new(),
                         deep: true,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
@@ -2156,7 +2163,7 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughIndex;
-                        p.deep = true;
+                        p.go_deep();
                         p.key_borrows.extend(key_borrows);
                         Some(p)
                     }
@@ -2165,6 +2172,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::ThroughIndex,
                         fields: Vec::new(),
                         deep: true,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,

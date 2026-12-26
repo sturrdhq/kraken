@@ -396,6 +396,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::DirectVar,
                         fields: Vec::new(),
                         deep: false,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,

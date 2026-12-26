@@ -863,10 +863,11 @@ impl<'a> FnChecker<'a> {
                     },
                 );
             }
+            let (path, deep) = place.after_pointer();
             for b in &place.ref_targets {
                 push_borrow_unique(
                     &mut out,
-                    self.sub_borrow(b, &place.fields, deep, flat, mutable && b.mutable, span),
+                    self.sub_borrow(b, path, deep || extra_deep, flat, mutable && b.mutable, span),
                 );
             }
         }
@@ -913,7 +914,8 @@ impl<'a> FnChecker<'a> {
             min_write_depth = min_write_depth.min(j.write_depth);
             let content = match inside {
                 Some(p) => {
-                    let part = self.sub_borrow(b, &p.fields, p.deep, false, b.mutable, b.span);
+                    let (path, deep) = p.after_pointer();
+                    let part = self.sub_borrow(b, path, deep, false, b.mutable, b.span);
                     self.content_of(&part)
                 }
                 None => self.content_of(b),
@@ -1252,10 +1254,11 @@ impl<'a> FnChecker<'a> {
             });
             return own.into_iter().collect();
         }
+        let (path, deep) = place.after_pointer();
         let behind = place.ref_targets.iter();
         behind
             .filter(|b| b.mutable && !b.from_mut_reborrow)
-            .map(|b| self.sub_borrow(b, &place.fields, place.deep, false, true, b.span))
+            .map(|b| self.sub_borrow(b, path, deep, false, true, b.span))
             .collect()
     }
 

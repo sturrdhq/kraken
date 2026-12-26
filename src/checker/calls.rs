@@ -1623,7 +1623,8 @@ impl<'a> FnChecker<'a> {
             let kept_in = if b.from_mut_reborrow {
                 b.clone()
             } else {
-                self.sub_borrow(b, &place.fields, place.deep, true, true, span)
+                let (path, deep) = place.after_pointer();
+                self.sub_borrow(b, path, deep, true, true, span)
             };
             push_borrow_unique(&mut out, kept_in.lock_only());
         }
@@ -1656,6 +1657,7 @@ impl<'a> FnChecker<'a> {
                 kind: PlaceKind::ThroughDeref,
                 fields: Vec::new(),
                 deep: false,
+                behind: None,
                 through_ref: true,
                 deref_of_mut_var: mutable,
                 deref_of_imm_var: !mutable,
@@ -1682,7 +1684,7 @@ impl<'a> FnChecker<'a> {
                     (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
                 } else {
                     let (mut cb, cd, cw) =
-                        self.collect_content_borrows(&prev.ref_targets, Some(prev), prev.place_depth, true);
+                        self.collect_content_borrows(&prev.ref_targets, Some(prev), prev.place_depth, false);
                     let wd = if prev.ref_targets.is_empty() {
                         prev.write_depth
                     } else {
@@ -1695,12 +1697,12 @@ impl<'a> FnChecker<'a> {
                     (cb, cd, wd)
                 }
             } else {
-                // Ref stored inside a non-ref container (`w.r` or `xs[0]`):
-                // mark entries `deep: true` so sub-fields of the pointee never narrow unrelated borrows in `w`.
+                // Ref stored inside a non-ref container (`w.r` or `xs[0]`). Entries for other pointers in `w` can
+                // be narrowed too: this pointer doesn't lead there.
                 let targets = obj
                     .borrowed_vars
                     .iter()
-                    .map(|b| BorrowEntry { deep: true, ..b.kept() })
+                    .map(BorrowEntry::kept)
                     .collect();
                 (targets, obj.value_depth, obj.write_depth)
             }
@@ -1712,11 +1714,13 @@ impl<'a> FnChecker<'a> {
             Some(prev) if mutable => self.pointers_passed(prev, span),
             _ => Vec::new(),
         };
+        let ref_targets: Vec<BorrowEntry> = ref_targets.into_iter().map(|b| self.at_pointer(b)).collect();
         let place = PlaceInfo {
             root: prev_place.and_then(|p| p.root),
             kind: PlaceKind::ThroughDeref,
             fields: prev_place.map(|p| p.fields.clone()).unwrap_or_default(),
             deep: true,
+            behind: Some((Vec::new(), false)),
             through_ref: true,
             deref_of_mut_var: false,
             deref_of_imm_var: false,
@@ -1731,6 +1735,15 @@ impl<'a> FnChecker<'a> {
             closer: None,
         };
         (place, ref_targets, val_depth, write_depth)
+    }
+
+    /// The data that a pointer leads to, for an entry of where that pointer is kept. A path in a parameter's data
+    /// that ends with a pointer says exactly where it leads, so the fields there have a path too.
+    fn at_pointer(&self, b: BorrowEntry) -> BorrowEntry {
+        let is_exact = self.stand_in_param(b.target).is_some()
+            && hops(&b.fields) < MAX_HOPS
+            && b.fields.last().is_some_and(|step| step == HOP);
+        BorrowEntry { deep: b.deep && !is_exact, ..b }
     }
 
     pub(super) fn auto_deref_place(&mut self, obj: &ExprInfo, span: Span) -> (Type, Option<PlaceInfo>) {
