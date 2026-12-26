@@ -7,6 +7,7 @@ without branches has to be refused if the interpreter stops.
 usage: movefuzz.py <kraken> <out> <seed> <count> [--whole]     --whole moves only whole variables"""
 import concurrent.futures as cf, os, random, re, subprocess, sys
 from padfuzz import run
+from jobs import JOBS
 WHOLE = '--whole' in sys.argv
 BITS = 3
 
@@ -298,7 +299,7 @@ def one(seed):
     return seed, 'ok', len(re.findall(r'[=(:?] ?[pv]\d+\.[a-d.]+', text))
 if __name__ == '__main__':
     K, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(OUT, exist_ok=True)
-    with cf.ThreadPoolExecutor(5) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
     for seed, s, _ in rs:
         if s != 'ok': print(seed, s[:400])
     good = sum(s == 'ok' for _, s, _ in rs)

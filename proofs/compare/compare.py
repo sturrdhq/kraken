@@ -21,6 +21,7 @@ Options: -f gives every function `from` lists that may leave something out, -s s
 """
 import concurrent.futures as cf, os, random, re, subprocess, sys, threading, time
 from collections import Counter
+JOBS = max(1, int(os.environ.get('KRAKEN_FUZZ_JOBS') or 3))   # programs at the same time, as in ../../tests/fuzz/jobs.py
 
 I = 'i'
 def own(t): return ('o', t)
@@ -190,7 +191,9 @@ class FnType(Fn):
 # ('in', x, t, body): the last statement of the body makes `x`, or is what this is about, and the values before it are written
 # inside it: `f(&xs[0], { xs.push(1); 0 })`. The other three are values that a body makes: ('pick', x, t, c, body, body) is
 # `if c != 0 { .. } else { .. }`, ('both', x, '&&', c, body) is `c != 0 && { .. }` as a number, and ('or', x, t, o, body) is `o else { .. }`.
-INSIDE = ('in', 'pick', 'both', 'or')
+# ('match', x, t, m, e, u, names, body, ..) is `when e { .. }` for an enum of type `u`, with a value at the end of each arm.
+INSIDE = ('in', 'pick', 'both', 'or', 'match')
+HEADS = ('for', 'when', 'match')   # these can begin with a new value: `for x in &[p] { .. }`. It has no name, and lasts until all of this is over
 def maker(n):
     """The variable that this statement makes, if its value could also be written without one."""
     return n[1] if n[0] in ('let', 'call', *INSIDE) or n[0] == 'fcall' and n[4] == 'try' else None
@@ -206,6 +209,7 @@ def operands(n):
         if q in ('move', 'some', 'shared', 'sync'): return [r[1]]
         if q == 'pair': return [*r[1:3]]
         if q == 'make': return [*r[2]]
+        if q == 'list': return [*r[1]]
         if q in ('swap', 'cut'): return root(r[1]) + [r[3]]
         if q in ('copy', 'clone', 'len', 'take', 'range', 'slice', 'copied'): return root(r[1])
         if q == 'borrow': return root(r[3])
@@ -218,6 +222,8 @@ def operands(n):
     if k == 'put': return root(n[2]) + [*n[4:6]]
     if k == 'set': return root(n[2]) + [*n[4:6]]
     if k == 'change': return root(n[2]) + [*n[4:]]
+    if k == 'for': return root(n[4])
+    if k in ('when', 'match'): (m, _), x = n[1:3] if k == 'when' else n[3:5]; return [x] if m == 'own' else root(x[0])
     return [n[3]] if k in ('pick', 'both', 'or') else []
 def times(x, n): return sum(times(x, y) for y in n) if isinstance(n, (tuple, list)) else int(n == x)
 def written_in(b, k, x):
@@ -225,10 +231,10 @@ def written_in(b, k, x):
     n = b[k]
     if maker(n) != x or sum(times(x, m) for m in b[k + 1:]) != 1: return False
     if n[0] == 'let' and (n[2][0] == 'f' or n[3][0] == 'lend' or n[3][0] == 'int' and n[3][1] < 0): return False
-    user = next(m for m in b[k + 1:] if times(x, m)); r = user[3] if user[0] == 'let' else user; at = next((p for p in r if isinstance(p, tuple) and p[:1] in (('v',), ('d',)) and p[1:] == (x,)), None)
+    user = next(m for m in b[k + 1:] if times(x, m)); r = user[3] if user[0] == 'let' else [*user, *(p[0] for p in user if user[0] in HEADS and isinstance(p, tuple) and p)]; at = next((p for p in r if isinstance(p, tuple) and p[:1] in (('v',), ('d',)) and p[1:] == (x,)), None)
     if not at: return not (user[0] == 'or' and n[0] == 'let' and n[3][0] in ('some', 'none'))   # Otherwise a place starts with it: `f(y).a`, or `&P(..)` for a value that closes at the end of the statement.
-    new = n[0] in ('call', 'fcall', *INSIDE) or n[0] == 'let' and n[3][0] in ('pair', 'make', 'clone', 'swap', 'range')
-    return new and (at[0] == 'd' or user[0] == 'let' and (r[0] in ('copy', 'clone', 'len') or r[0] == 'borrow' and not r[1] or n[3][0] == 'range' and r[0] in ('item', 'range', 'slice', 'copied')))
+    new = n[0] in ('call', 'fcall', *INSIDE) or n[0] == 'let' and n[3][0] in ('pair', 'make', 'list', 'clone', 'swap', 'range')
+    return new and (at[0] == 'd' or user[0] in HEADS or user[0] == 'let' and (r[0] in ('copy', 'clone', 'len') or r[0] == 'borrow' and not r[1] or n[3][0] == 'range' and r[0] in ('item', 'range', 'slice', 'copied')))
 def tree(b, k):
     """The statements that can be written inside `b[k]`: those right before it that make what it reads, in the same order. Gives them
     by name, each with its own, and the number of the last statement that isn't one of them."""
@@ -242,7 +248,7 @@ def ends_in(n):
     return [x for x in n[1:] if isinstance(x, list)] if n[0] in INSIDE else []
 
 class Gen:
-    kit = None; nests = False
+    kit = None; nests = False; help = {}
     def __init__(g, rnd, fns=(), name='v', fn=None, muts=False, rich=False, dics=False, close=None):
         g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics + SPANS + [t for t in SYNC + LEAKY * now.leaky if not closing(('h', t))] * now.tasks; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics + SPAN_MUTS; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.moved = []; g.loops = 0; g.leaving = 0
         if close:
@@ -969,11 +975,77 @@ class Gen:
             else: b.append(('put', L, ('v', xs), (), i, v) if k == 'put' else ('change', 'insert', ('v', xs), (), i, v))
         def block(go, x=None): b = []; go(b); return b[:-1] + [named(b[-1], x)] if x else b
         def value(b, t, go): x = g.new_name(); b.append(('in', x, t, block(go, x))); return x   # a block that ends with a value
-        def one(go): o.append(('in', None, None, block(go)))
+        def one(go):
+            o.append(('in', None, None, block(go)))
+            if k in (7, 8) and kept: change(o, new(o)); o.extend(read([kept] * (r.random() < .8)))
         def read(l): return [y for x in l for y in g.look([(x, RL)])]
         xs = make(o, LL, ('new', L), True); o.append(('push', ('v', xs), (), new(o))); y = make(o, L, ('new', I), True)
         def fresh(b): make(b, L, ('new', I))
-        closers = [n for n in g.close if RL in STRUCTS[n]]; k = r.choice([1, 2, 3, 5, 6] + [4] * bool(closers))
+        closers = [n for n in g.close if RL in STRUCTS[n]]; k = r.choice([1, 2, 3, 5, 6] + [4] * bool(closers) + [7, 8, 9, 10, 11] * 2)
+        def call(b, how, x): f = g.help[how]; y = g.new_name(); b.append(('call', y, f, [x])); return y
+        def hold(b, t, p):
+            """A new value of type `t` with the pointer `p` in it."""
+            if t == LR and g.help and coin(): return call(b, 'hold', p)
+            if t in (LRR, own(X)): return make(b, t, ('list', (hold(b, t[1], p),)))
+            if t == LR: return make(b, t, ('list', (p,) if coin() else (p, to(b, y))))
+            if t == X: return make(b, t, ('make', 0, (p,)) if coin() else ('make', 1, (p, new(b))))
+            return make(b, t, ('pair', p, new(b)))
+        def out_of(b, p):
+            """The pointer `p`, put into a new value and read out of it again."""
+            if g.help and coin(): return call(b, 'out', make(b, ref(R), ('borrow', 0, R, ('v', hold(b, R, p)), ())))
+            if g.help and coin(): q = call(b, 'first', make(b, ref(LR), ('borrow', 0, LR, ('v', hold(b, LR, p)), ()))); return make(b, RL, ('copy', ('d', q), ()))
+            return make(b, RL, ('copy', ('v', hold(b, R, p)), (0,)))
+        kept = to(o, y, True) if k in (7, 8) and r.random() < .4 else None   # a pointer that something reads after the statement
+        def later(b, l):
+            """`xs` changes, and then something reads what is in `l`. Or a pointer in `l` is kept for later."""
+            q = [n for n, t in l if t == RL and kept]
+            if q: b.append(('assign', kept, make(b, RL, ('copy', ('v', r.choice(q)), ()))))
+            if r.random() < (.2 if q else .8): change(b, new(b))
+            if r.random() < .8: b.extend(g.look(l))
+        def opened(b, own_, kind):
+            """`when E` or `when &E` for a new enum. `kind` writes an arm, with the names of the arm that have a pointer or a list."""
+            u = X if not own_ or coin() else E; h = hold(b, X, some(b)) if u == X else make(b, E, ('make', 0, (new(b),))); m = 'own' if own_ else 0; vs = ENUMS[u[1]]; names = tuple(tuple(g.new_name() for _ in fs) for _, fs in vs)
+            return (m, False), h if own_ else (('v', h), ()), u, names, *(block(lambda b2: kind(b2, [(n, t if m == 'own' or copies(t) else ref(t)) for n, t in zip(ns, fs)], u)) for ns, (_, fs) in zip(names, vs))
+        if k == 7:   # a loop over a new list: the list has no name, and the loop needs it until it is over
+            t = r.choice([LR, LR, LRR, own(X)]); w = g.new_name(); m = r.choice([0, 'own']); wt = t[1] if m == 'own' or copies(t[1]) else ref(t[1])
+            def go(b): h = hold(b, t, some(b)); b.append(('for', m, w, wt, ('v', h), (), block(lambda b2: later(b2, [(w, wt)]))))
+            g.loops += 1; one(go); g.loops -= 1; return o
+        if k == 8:   # `when` on a new enum, or on a pointer to one
+            one(lambda b: b.append(('when', *opened(b, coin(), lambda b2, l, _: later(b2, l))))); return o
+        if k == 9:   # a `when` that gives back a pointer. It leads into `xs`, or into what the arm took out of the enum
+            def arm(b, l, u):
+                q = [(n, t) for n, t in l if t in (L, RL, ref(L))]; n, t = r.choice(q) if q and r.random() < .7 else (y, L)   # not every arm leads to the same place
+                if t == L: to(b, n)
+                elif coin(): make(b, RL, ('copy', ('v', n), ()))
+                else: make(b, RL, ('borrow', 0, L, ('d', n), ()))
+            def go(b):
+                x = g.new_name(); how = opened(b, r.random() < .7, lambda b2, l, u: arm(b2, l, u)); how = (*how[:4], *([*a[:-1], named(a[-1], x)] for a in how[4:])); b.append(('match', x, RL, *how))
+                if r.random() < .3: b.append(('let', g.new_name(), I, ('len', ('d', x), ())))
+                else: z = value(b, L, lambda b: (change(b, new(b)) if r.random() < .8 else None, fresh(b))); b.append(('let', g.new_name(), ('p', 'R'), ('pair', x, z)))
+            one(go); return o
+        if k == 11:   # the condition of an `if` or a `while` reads a pointer. Its new values are gone before the body, the pointer may be needed in the next round
+            loop = coin(); short = coin(); c = make(o, I, ('int', 2 if loop else r.choice([0, 1])), True)
+            if short: n = new(o); o.append(('push', ('v', n), (), make(o, I, ('int', 7)))); i = make(o, I, ('int', 0)); o.append(('put', L, ('v', xs), (), i, n))
+            p = look(o, True) if r.random() < .7 else to(o, y, True); x = g.new_name()
+            def go(b):
+                q = out_of(b, make(b, RL, ('copy', ('v', p), ())) if r.random() < .7 else some(b)) if r.random() < .8 else p; n = ('len', ('d', q), ())
+                b.append(('let', x, I, n if short else ('add', make(b, I, n), c)))
+            def down(b): m = make(b, I, ('int', -1)); b.append(('assign', c, make(b, I, ('add', c, m))))
+            def body(b): later(b, []); b.append(('if', c, block(down), [('break',)])) if short else down(b)
+            if loop: g.loops += 1; o.append(('loop', x, block(go), block(body))); g.loops -= 1
+            else: o.append(('test', x, block(go), block(lambda b: later(b, [(p, RL)])), block(lambda b: later(b, [(p, RL)]))))
+            return o
+        if k == 10 and g.help and coin():   # a call gets a pointer to a new value that has a pointer into `xs`, and the list changes before the call
+            def go(b):
+                q = make(b, ref(LR), ('borrow', 0, LR, ('v', hold(b, LR, some(b))), ())); q = call(b, 'same', q) if r.random() < .7 else q
+                z = value(b, L, lambda b: (change(b, new(b)), fresh(b))); b.append(('call', None, g.help['show'], [q, z]))
+            one(go); return o
+        if k == 10:   # a pointer that is read out of a new value, and then the list changes, but something still uses the pointer
+            p = g.fresh(('p', 'R'), False)
+            def go(b):
+                x = out_of(b, some(b))
+                z = value(b, L, lambda b: (change(b, new(b)), fresh(b))); b.append(('let', p, ('p', 'R'), ('pair', x, z)))
+            o.append(('in', p, ('p', 'R'), block(go))); g.scopes[-1].append((p, ('p', 'R'))); return o + g.look([(p, ('p', 'R'))]) * (r.random() < .8)
         if k == 1:   # a part that only runs sometimes gives `p` a new value
             p = look(o, True); at = lambda b: b.append(('assign', p, to(b, y))); x = g.new_name()
             if coin(): c = make(o, I, ('int', r.choice([0, 1]))); one(lambda b: b.append(('both', x, r.choice(['&&', '||']), c, block(lambda b: (at(b), make(b, I, ('int', 1))), x))))
@@ -1093,7 +1165,7 @@ class Gen:
         if muts: ps += [SM, SM, mut(SM), span(M)]; rets += [SM]
         if close: ps += [P, R, NP, OP, KR, mut(NP), mut(R), mut(OP), Q]; rets += [P, R, NP, OP, R]
         if now.tasks:
-            ok = lambda l: [t for t in l if not closing(('h', t))]
+            ok = lambda l: [t for t in l if not closing(('h', t[1] if t[0] in 'rm' and sync(t[1]) else t))]
             ps += ok([chan(L), chan(L), ref(chan(L)), ref(chan(L)), mut(chan(L)), ref(mutex(L)), ref(mutex(L)), mutex(L), shared(P), ref(shared(P)), ref(shared(P)), CL, ref(CL), mut(CL), CS, ref(CS), CM, ref(CM)]) * 2 + ok(LEAKY) * now.leaky
             rets += ok([chan(L), shared(P), ref(P), ref(P), opt(L), opt(L), CL, CS])
         for t in [('p', n) for n in now.closers]:
@@ -1139,6 +1211,15 @@ class Gen:
         if f.ret: b, f.out = g.result(f.ret, g.val); f.body += b
         return f
     @staticmethod
+    def helpers(n):
+        """Functions that put a pointer into a new value, or read one out of it."""
+        def one(k, t, ret, *body): f = Fn(f'f{n + k}', [(f'f{n + k}_p0', t)], ret); f.body = [*body]; f.out = ret and f'f{n + k}_v1'; return f
+        a, b, c, d, e = (f'f{n + k}_p0' for k in range(5)); v, w, x, y, z = (f'f{n + k}_v1' for k in range(5))
+        show = one(4, ref(LR), None, ('let', z + 'i', I, ('int', 0)), ('let', z, ref(RL), ('item', 0, RL, ('d', e), (), z + 'i')), ('let', z + 'n', I, ('len', ('d', z), ('*',)))); show.params.append((e + 'b', L))
+        return {'hold': one(0, RL, LR, ('let', v, LR, ('new', RL)), ('push', ('v', v), (), a)), 'out': one(1, ref(R), RL, ('let', w, RL, ('copy', ('d', b), (0,)))),
+                'first': one(2, ref(LR), ref(RL), ('let', x + 'i', I, ('int', 0)), ('let', x, ref(RL), ('item', 0, RL, ('d', c), (), x + 'i'))),
+                'same': one(3, ref(LR), ref(LR), ('let', y, ref(LR), ('copy', ('v', d), ()))), 'show': show}
+    @staticmethod
     def new_kit(rnd, fns, muts, rich, dics, close):
         """Functions for a struct with two pointers into one value."""
         t, two = rnd.choice(JOINS); it = Kit(t, two, rnd.choice(HOMES[two])); n = len(fns)
@@ -1164,6 +1245,7 @@ class Gen:
         g = Gen(rnd, fns, muts=muts, rich=rich, dics=dics, close=shut); pick = random.Random(seed + .5)
         if muts and pick.random() < .5: g.kit, new = Gen.new_kit(pick, fns, muts, rich, dics, shut); fns += new; g.fns += new
         g.nests = pick.random() < .6
+        if g.nests and pick.random() < .7: g.help = Gen.helpers(len(fns)); fns += g.help.values(); g.fns += g.help.values()
         main = g.moving() if short else g.program(); before = {}
         for n, f in shut.items():
             if n not in now.generic:
@@ -1228,13 +1310,13 @@ def types_in(prog):
     o = {n: t for f in [*prog.close.values(), *prog.fns] for n, t in f.params}
     for n in (n for b in prog.bodies() for n in nodes(b)):
         k = n[0]
-        if k in ('let', 'in', 'pick', 'or', 'pop', 'both'): o[n[1]] = I if k == 'both' else n[2]
+        if k in ('let', 'pop', *INSIDE): o[n[1]] = I if k == 'both' else n[2]
         elif k in ('call', 'fcall', 'locked') and n[1]: o[n[1]] = n[2].ret
         elif k == 'for': o[n[2]] = n[3]
         elif k == 'unwrap': o[n[4]] = n[5]
-        elif k == 'when':
-            m = n[1][0]
-            for ys, (_, fs) in zip(n[4], ENUMS[n[3][1]]): o.update((y, u if m == 'own' or copies(u) else mut(u) if m else ref(u)) for y, u in zip(ys, fs))
+        if k in ('when', 'match'):
+            (m, _), _, u_, names = n[1:5] if k == 'when' else n[3:7]
+            for ys, (_, fs) in zip(names, ENUMS[u_[1]]): o.update((y, u if m == 'own' or copies(u) else mut(u) if m else ref(u)) for y, u in zip(ys, fs))
         if k == 'fcall' and n[4] != 'try': o[n[5]] = n[2].err
     return o
 def inline(t, seen=None):
@@ -1567,6 +1649,7 @@ class Kr:
         if k == 'mswap': return f'{kr_place(r[1], r[2], True)}.swap({r[3]})'
         if k == 'waitall': return 'sync.wait_all(1) as int'
         if k == 'add': return f'{r[1]} + {r[2]}'
+        if k == 'list': return f"[{', '.join(r[1])}]"
         if k == 'new': return '[:]' if t[0] == 'k' else '[]'
         if k == 'text': return f'str("{r[1]}")'
         if k == 'at': return ('&mut ' if r[1] else '&') + kr_place(r[3], r[4], True) + f'[{r[5]}]'
@@ -1636,6 +1719,12 @@ class Kr:
         if k == 'pick': return cat(put(f'if {n[3]} != 0 '), s.braces(n[4], d, n), ' else ', s.braces(n[5], d, n))
         if k == 'both': return cat(put(f'({n[3]} != 0 {n[2]} '), s.braces(n[4], d, n, ' != 0'), ') as int')
         if k == 'or': return cat(put(f'{n[3]} else ('), s.braces(n[4], d, n), ')')
+        lines = lambda b, d: [('{', at), *s.inside(lambda: s.block(b, d + 1)), ('    ' * d + '}', at)]
+        if k == 'for' and not (now.bytes and n[3] == VIEW): return cat(put(f"for {n[2]} in {'' if n[1] in (None, 'own') else '&mut ' if n[1] else '&'}{kr_place(n[4], n[5])} "), lines(n[6], d))
+        if k in ('when', 'match'):
+            (m, given), x, u, names, *bs = n[1:] if k == 'when' else n[3:]; o = cat(put(f'when {s.opened(m, given, x)} '), '{')
+            for (v, _), ys, b in zip(ENUMS[u[1]], names, bs): o += cat('    ' * (d + 1) + v + (f"({', '.join(ys)}) " if ys else ' '), lines(b, d + 1) if k == 'when' else s.braces(b, d + 1, n))
+            return o + [('    ' * d + '}', at)]
         return put(s.plain(n))
     def tail(s, b, d, at):
         """Write a body up to its last statement. Gives the lines of that one, and of the values in it."""
@@ -1644,7 +1733,16 @@ class Kr:
         for n in b[j + 1:] if s.makes else ():
             for c in s.made(n): s.out(d, f'print("makes {c}")')
         try: return s.whole(b[-1], sub, d, at)
-        except Unknown: s.block(b[-1:], d); return [('', at)]
+        except Unknown: s.block(b[j + 1:], d); return [('', at)]
+    def opened(s, m, given, x):
+        """What stands behind `when`."""
+        if m == 'own': return x
+        x = kr_place(*x); return x[1:] if given else ('&mut ' if m else '&') + x
+    def condition(s, word, n, d):
+        """`if` or `while`, with a whole statement as its condition."""
+        _, x, b = n[:3]; sub, j = tree(b, len(b) - 1) if b else ({}, -1); l = s.braces(b, d, n) if j >= 0 or not b or maker(b[-1]) != x or s.makes else s.whole(b[-1], sub, d, n)
+        l = [(f'{word} (' + l[0][0], n), *l[1:]]; l[-1] = (l[-1][0] + ') != 0 {', l[-1][1]); l[0] = ('    ' * d + l[0][0], n)
+        for text, m in l: s.lines.append(text); s.at[len(s.lines)] = m or n
     def braces(s, b, d, at, after=''):
         """`{ .. }` with a value at its end."""
         end = []; l = s.inside(lambda: end.extend(s.tail(b, d + 1, at)))
@@ -1690,9 +1788,11 @@ class Kr:
             elif k == 'change': s.out(d, f"{kr_place(n[2], n[3], True)}.{n[1]}({', '.join(n[4:])})", n)
             elif k == 'for' and now.bytes and n[3] == VIEW and n[4][1] in now.types and type_at(n[4], n[5])[1] == STR:   # it gives a `&str`
                 s.out(d, f"for {n[2]}_ in {'&' if n[1] == 0 else ''}{kr_place(n[4], n[5])} {{ let {n[2]} = {'&' if now.bytes == 'one' else ''}{n[2]}_.bytes(){'[0]' if now.bytes == 'one' else ''}", n); s.block(n[6], d + 1); s.out(d, '}')
-            elif k == 'for': s.out(d, f"for {n[2]} in {'' if n[1] is None else '&mut ' if n[1] else '&'}{kr_place(n[4], n[5])} {{", n); s.block(n[6], d + 1); s.out(d, '}')
+            elif k == 'for': s.out(d, f"for {n[2]} in {'' if n[1] in (None, 'own') else '&mut ' if n[1] else '&'}{kr_place(n[4], n[5])} {{", n); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'block': s.out(d, '{'); s.block(n[1], d + 1); s.out(d, '}')
             elif k == 'if': s.out(d, f'if {n[1]} != 0 {{', n); s.block(n[2], d + 1); s.out(d, '} else {'); s.block(n[3], d + 1); s.out(d, '}')
+            elif k == 'test': s.condition('if', n, d); s.block(n[3], d + 1); s.out(d, '} else {'); s.block(n[4], d + 1); s.out(d, '}')
+            elif k == 'loop': s.condition('while', n, d); s.block(n[3], d + 1); s.out(d, '}')
             elif k == 'while': s.out(d, f'while {n[1]} != 0 {{', n); s.block(n[2], d + 1); s.out(d, '}')
             elif k == 'unwrap':
                 x = n[2] if n[1] == 'own' else kr_place(*n[2])
@@ -1700,8 +1800,7 @@ class Kr:
                 if n[1] != 'own': how = int(re.search(r'\d+$', n[4])[0]) % 3; x = '&mut ' + x if n[1] else x[1:] if x[0] == '*' and how else '&' + x if not how or n[2][0][0] == 'v' and not n[2][1] else x
                 s.out(d, '{'); s.out(d + 1, f'let {n[4]}: {kr(n[5])} = {x} else {{', n); s.block(n[7], d + 2); s.out(d + 1, '}'); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'when':
-                m, given = n[1]; x = n[2] if m == 'own' else kr_place(*n[2])
-                s.out(d, 'when ' + (x if m == 'own' else x[1:] if given else ('&mut ' if m else '&') + x) + ' {', n)
+                s.out(d, f'when {s.opened(*n[1], n[2])} {{', n)
                 arms = list(zip([v for v, _ in ENUMS[n[3][1]]], n[4], n[5:]))
                 while arms:   # variants with the same body are one arm, with a `_` for what it doesn't use
                     b2 = arms[0][2]; one = [a for a in arms if a is arms[0] or a[2] == b2 and (b2 or len(arms) == 2)]; arms = [a for a in arms if a not in one]
@@ -1844,7 +1943,10 @@ def self_last(b):
     if i is None or x not in tree(b, len(b) - 1)[0]: return b
     first, last = early(b[i]); return [*b[:i], *first, *b[i + 1:-1], *last, b[-1]]
 def pointed(n, pre=' '):
-    """Give each argument that isn't a variable one. A method call makes its own pointer to `self`."""
+    """Give each argument that isn't a variable one. A method call makes its own pointer to `self`. A condition is a statement of its
+    own, before the `if`, or at the start of each round."""
+    if n[0] == 'test': return [('in', n[1], I, n[2]), ('if', n[1], n[3], n[4])]
+    if n[0] == 'loop': one = n[1] + ' one'; return [('let', one, I, ('int', 1)), ('while', one, [('in', n[1], I, n[2]), ('if', n[1], n[3], [('break',)])])]
     if n[0] not in ('call', 'fcall'): return [n]
     f = n[2]; new = []; args = [x if isinstance(x, str) else f'{pre}{i}' for i, x in enumerate(n[3])]
     if isinstance(f, FnType):   # the function is read before the arguments
@@ -1863,12 +1965,12 @@ def pointed(n, pre=' '):
 def unused(b):
     """The same body where nobody uses the value at the end. So it can point at a variable of the body. A variable doesn't move then."""
     if b and b[-1][0] == 'let' and (b[-1][3][0] in ('move', 'part') or b[-1][3][0] == 'copy' and b[-1][3][1][0] == 'v'): return b[:-1]
-    return [*b[:-1], (b[-1][0], None, *b[-1][2:])] if b and b[-1][0] in ('in', 'pick', 'or') else b
+    return [*b[:-1], (b[-1][0], None, *b[-1][2:])] if b and b[-1][0] in ('in', 'pick', 'or', 'match') else b
 def takes(n):
     """The variables that this statement takes as a whole, and other names."""
     k = n[0]; r = n[3] if k == 'let' else ()
-    if k == 'let': l = [] if r[0] in ('part', 'lend', 'fn') else [y for y in r[1:] if isinstance(y, str)] + [z for y in r[1:] if r[0] == 'make' and isinstance(y, tuple) for z in y]
-    else: l = n[1:2] if k in ('ret', 'fail') else n[2:3] if k in ('assign', 'when', 'unwrap') else n[3:4] if k in ('store', 'push', 'or') else n[4:] if k in ('put', 'set', 'change') else n[3] if k in ('call', 'fcall', 'spawn') else ()
+    if k == 'let': l = [] if r[0] in ('part', 'lend', 'fn') else [y for y in r[1:] if isinstance(y, str)] + [z for y in r[1:] if r[0] in ('make', 'list') and isinstance(y, tuple) for z in y]
+    else: l = n[1:2] if k in ('ret', 'fail') else n[2:3] if k in ('assign', 'when', 'unwrap') else n[3:4] if k in ('store', 'push', 'or') else n[4:5] if k == 'match' else n[4:] if k in ('put', 'set', 'change') else n[3] if k in ('call', 'fcall', 'spawn') else ()
     return [x for x in l if isinstance(x, str)]
 def spent(n):
     """The structs that this statement moves as a whole."""
@@ -1924,6 +2026,7 @@ def gone_after(n, fields):
     elif k == 'pop': end = meet([start, go(n[5], start)])
     elif k == 'unwrap': end = meet([go(n[6], start, (n[4],)), go(n[7], start)])
     elif k == 'when': end = meet([go(b, start, ys) for ys, b in zip(n[4], n[5:])])
+    elif k == 'match': end = meet([go(value(b), start, ys) for ys, b in zip(n[6], n[7:])])
     elif k == 'fcall' and n[4] == 'try': out['ret'].append(start)
     elif k == 'fcall': end = meet([start, go(n[6], start, (n[5],))])
     elif k in ('ret', 'fail'): out['ret'].append(start); end = None
@@ -1934,11 +2037,11 @@ def exits(b):
     for n in b:
         if n[0] in ('ret', 'fail') or n[0] == 'fcall' and n[4] == 'try': yield 'ret'
         if n[0] in ('break', 'continue'): yield n[0]
-        for x in n: yield from (k for k in exits(x) if k == 'ret' or n[0] not in ('for', 'while')) if isinstance(x, list) and n[0] != 'call' else ()
+        for x in n: yield from (k for k in exits(x) if k == 'ret' or n[0] not in ('for', 'while', 'loop')) if isinstance(x, list) and n[0] != 'call' else ()
 def leaves(n):
     """The code after this statement can never run."""
     k = n[0]; ends = lambda b: any(map(leaves, b))
-    return k in ('ret', 'fail', 'break', 'continue') or k == 'block' and ends(n[1]) or k == 'unwrap' and ends(n[6]) or k in ('if', 'when') and all(ends(b) for b in n[2 if k == 'if' else 5:]) or k == 'in' and ends(n[3]) or k == 'pick' and ends(n[4]) and ends(n[5])
+    return k in ('ret', 'fail', 'break', 'continue') or k == 'block' and ends(n[1]) or k == 'unwrap' and ends(n[6]) or k in ('if', 'when') and all(ends(b) for b in n[2 if k == 'if' else 5:]) or k == 'in' and ends(n[3]) or k == 'pick' and ends(n[4]) and ends(n[5]) or k == 'match' and all(map(ends, n[7:])) or k == 'test' and (ends(n[2]) or ends(n[3]) and ends(n[4]))
 def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
     """`at` has the function, the number of scopes around this block, the number of the scope that `break` leaves, and the moved fields at
     each way out. `to`: the place in `env` of a variable that gets the value of the last statement. `fields` are the moved fields at the
@@ -2088,12 +2191,34 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
         o.append('block ' + sub([], go))
     def each(m, y, w, pl_, f, b2):
         """A loop over a list: first a pointer to every item, and then each round takes the next one."""
-        u = type_at(pl_, f); ps = let(f'clone {pl(pl_, f)}' if m is None else f'all {m} {core_ty(u[1], True)} {pl(pl_, f)}'); one = let('int 1'); x = y if m or not copies(u[1]) else f' {len(env)}'
+        u = type_at(pl_, f)
+        if m == 'own': ps = pl_[1]; m = 1   # it takes the list, and each round gets an item itself
+        else: ps = let(f'clone {pl(pl_, f)}' if m is None else f'all {m} {core_ty(u[1], True)} {pl(pl_, f)}')
+        one = let('int 1'); x = y if m or not copies(u[1]) else f' {len(env)}'
         def go():
             if x != y: dup(f'{ix(x)} 1 *', u[1], y)
             o.append(core(b2, ids, env, (fn, depth + 2, depth + 1, {**ways, 'break': end_, 'continue': start}), None, start, start))
         last = 'exit 1' if end_ == start else sub([], lambda: (turn(start, end_), o.append('exit 1')))
         o.append(ending(f'while {ix(one)} scope first {ix(ps)} {sub([x], go)} {last}'))
+    def arms(how, x, t, names, bs, body):
+        """`when x`: one arm after the other, and `body` writes what is in it."""
+        m = how[0]; l = [payload(f) for _, f in ENUMS[t[1]]]
+        def arm(i, h):
+            fs = ENUMS[t[1]][i][1]; ys = names[i]; now.types |= {y: u if m == 'own' or copies(u) else mut(u) if m else ref(u) for y, u in zip(ys, fs)}
+            if m != 'own':
+                for j, (y, u) in enumerate(zip(ys, fs)): look(m, h, (j,) if len(fs) == 2 else (), u, False, y)
+            else:
+                if len(fs) == 2: o.append(f'split {ix(h)}'); hs = [f' {len(env)}', f' {len(env) + 1}']; env.extend(hs)
+                else: hs = [h]
+                for z, y, u in zip(hs, ys, fs): let(f'unbox {ix(z)}' if u in BOXED else f'move {ix(z)}', y)
+            body(bs[i])
+        def pick(i, h):
+            """Look at case `i` and the ones after it. `h` is a variable, or a place."""
+            if i == len(l) - 1: return arm(i, h)
+            w = f'when {ix(h)}' if m == 'own' else f'peek {m} {l[i]} {cases(l[i + 1:])} ' + (pl(*h) if i == 0 else ix(h) + ' 1 *')
+            v = f' {len(env)}'
+            o.append(f'{w} {sub([v], lambda: arm(i, v))} {sub([v], lambda: pick(i + 1, v))}')
+        pick(0, x)
     def ending(loop_):
         """A loop, in the scope that `break` leaves."""
         return 'scope ' + (loop_ if end_ == start else sub([], lambda: (o.append(loop_), turn(start, end_))))
@@ -2140,6 +2265,9 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             elif q == 'part': y = let('int 0'); o.append(f"swap {pl(('v', r[1]), r[2])} {ix(y)}"); env.append(n[1])
             elif q == 'cut': cut(n[1], t[1], pl(r[1], r[2]), r[3])
             elif q == 'new' and t[0] == 'k': let('new ' + entry(t), n[1])
+            elif q == 'list':
+                let('new ' + core_ty(t[1], True), n[1])
+                for x in r[1]: o.append(f'push {ix(n[1])} 0 {ix(x)}')
             elif q == 'text':
                 let('new i', n[1])
                 for c in r[1]: o.append(f'push {ix(n[1])} 0 ' + ix(let(f'int {ord(c)}')))
@@ -2175,6 +2303,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             if x: now.types[x] = t; o.append('decl ' + core_ty(t)); env.append(x); to_ = len(env) - 1
             into = lambda b2: core(self_last(b2 if x else unused(b2)), ids, env, at, to_, start, end_)
             if k == 'in': o.append('block ' + into(n[3]))
+            if k == 'match': arms(*n[3:7], n[7:], lambda b2: o.append('block ' + into(b2)))
             if k == 'pick': o.append(f'if {ix(n[3])} {into(n[4])} {into(n[5])}')
             if k == 'both': l = [into(n[4]), sub([], lambda: (o.append(f"assign {ix(x)} {ix(let(f'int {int(n[2] == chr(124) * 2)}'))}"), turn(start, end_)))]; o.append(f"if {ix(n[3])} {' '.join(l if n[2] == '&&' else l[::-1])}")
             if k == 'or':
@@ -2227,24 +2356,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
                 h = f' {len(env)}'
                 go = lambda: (look(m, h, (), u, True, y), body(b2))
                 o.append(f'peek {m} i {part(u)} {pl(*x)} {other()} {sub([h], go)}')
-        elif k == 'when':
-            _, (m, _), x, t, names, *bs = n; l = [payload(f) for _, f in ENUMS[t[1]]]
-            def arm(i, h):
-                fs = ENUMS[t[1]][i][1]; ys = names[i]; now.types |= {y: u if m == 'own' or copies(u) else mut(u) if m else ref(u) for y, u in zip(ys, fs)}
-                if m != 'own':
-                    for j, (y, u) in enumerate(zip(ys, fs)): look(m, h, (j,) if len(fs) == 2 else (), u, False, y)
-                else:
-                    if len(fs) == 2: o.append(f'split {ix(h)}'); hs = [f' {len(env)}', f' {len(env) + 1}']; env.extend(hs)
-                    else: hs = [h]
-                    for z, y, u in zip(hs, ys, fs): let(f'unbox {ix(z)}' if u in BOXED else f'move {ix(z)}', y)
-                body(bs[i])
-            def pick(i, h):
-                """Look at case `i` and the ones after it. `h` is a variable, or a place."""
-                if i == len(l) - 1: return arm(i, h)
-                w = f'when {ix(h)}' if m == 'own' else f'peek {m} {l[i]} {cases(l[i + 1:])} ' + (pl(*h) if i == 0 else ix(h) + ' 1 *')
-                v = f' {len(env)}'
-                o.append(f'{w} {sub([v], lambda: arm(i, v))} {sub([v], lambda: pick(i + 1, v))}')
-            pick(0, x)
+        elif k == 'when': arms(*n[1:5], n[5:], body)
         fields = then
     if to is not None and not gone:
         if not b or maker(b[-1]) != env[to]: raise Unknown(env[to])
@@ -2365,11 +2477,11 @@ def shrink(kraken, lean, f, ast, want, end):
     while (most > 1 or size(ast) != before) and time.time() < end:   # first many statements at once, then one at a time
         before = size(ast); all_ = [n for b in ast.bodies()[::-1] for n in list(nodes(b))[::-1] if n[0] != 'say']; most = max(1, most // 2)
         tries = [('fn', g) for g in [*ast.fns, *ast.close.values()]] + [('users', all_[i:i + most]) for i in range(0, len(all_), most)]
-        if most == 1: tries += [x for n in all_ for x in [('drop', n)] + [('open', n)] * (n[0] in ('block', 'if', 'while', 'for', 'when', 'unwrap', *INSIDE))]
+        if most == 1: tries += [x for n in all_ for x in [('drop', n)] + [('open', n)] * (n[0] in ('block', 'if', 'while', 'for', 'when', 'unwrap', 'test', 'loop', *INSIDE))]
         for i in range(0, len(tries), 4):
             if time.time() > end: break
             old = size(ast); q = [a for a in (change(*x) for x in tries[i:i + 4]) if size(a) < old]
-            with cf.ThreadPoolExecutor(4) as ex: q = [a for a, ok in zip(q, ex.map(same, zip(q, range(4)))) if ok]
+            with cf.ThreadPoolExecutor(JOBS) as ex: q = [a for a, ok in zip(q, ex.map(same, zip(q, range(4)))) if ok]
             if q: ast = min(q, key=size)
     ast.use(); open(f, 'w').write(Kr(ast).text()[0])
     return ast
@@ -2438,7 +2550,7 @@ def main():
     kraken, lean, out = map(os.path.abspath, sys.argv[1:4]); seed, count = int(sys.argv[4]), int(sys.argv[5])
     os.makedirs(out, exist_ok=True)
     if '-t' in sys.argv:
-        with cf.ThreadPoolExecutor(6) as ex: rs = [x for l in ex.map(lambda sd: pairs(kraken, lean, out, sd), range(seed, seed + count)) for x in l]
+        with cf.ThreadPoolExecutor(JOBS) as ex: rs = [x for l in ex.map(lambda sd: pairs(kraken, lean, out, sd), range(seed, seed + count)) for x in l]
         for x in rs:
             if isinstance(x, str): print(x)
             elif x[4] and not x[5] and not x[6] or '-v' in sys.argv and x[4] != x[5]: print(*x[:2], 'compiler says yes, the proof says no' if x[4] else 'compiler says no, the proof says yes', '\n  function', x[2], '\n  type    ', x[3])
@@ -2446,7 +2558,7 @@ def main():
         return print(f'{sum(n.values())} pairs of a function and a type: both say yes {n[True, True]}, both say no {n[False, False]}, only the compiler says yes {n[True, False]} and {n['known']} more with a known cause, only the proof says yes {n[False, True]}')
     why = Counter()
     def make(sd): return sd, accepted(kraken, f'{out}/{sd}.kr', sd, sd % 2 == 0, '-f' in sys.argv, why, '-m' in sys.argv)
-    with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(seed, seed + count)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(make, range(seed, seed + count)))
     good = [(sd, a) for sd, a in rs if isinstance(a, Prog)]
     for sd, a in rs:
         if isinstance(a, str): print(sd, a)
@@ -2458,7 +2570,7 @@ def main():
     if '-s' in sys.argv:
         bad = [(sd, a, l.split(' ')) for (sd, a), l in zip(good, res) if not l.startswith('accept') or l.split(' ')[1] in ('fault', 'leak')]
         end = time.time() + 20
-        with cf.ThreadPoolExecutor(6) as ex:
+        with cf.ThreadPoolExecutor(JOBS) as ex:
             for sd, a, l in ex.map(lambda b: (b[0], shrink(kraken, lean, f'{out}/{b[0]}.kr', b[1], b[2][:1] if b[2][1] not in ('fault', 'leak') else b[2][:2], end), b[2]), bad):
                 print(f'\n--- {sd} {" ".join(l[:2])}'); print('\n'.join(Kr(a).lines))
     calls = [n for _, a in good for b in a.bodies() for n in nodes(b) if n[0] in ('call', 'fcall')]

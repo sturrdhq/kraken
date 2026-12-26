@@ -21,6 +21,7 @@ from collections import Counter
 import fillfuzz
 from ask import ask
 from crashhooks import SANITIZE, compile_whole
+from jobs import JOBS
 
 HERE = os.path.dirname(os.path.abspath(__file__)); COMPARE = os.path.join(HERE, '..', '..', 'proofs', 'compare', 'compare.py')
 src = open(COMPARE).read(); compare = {'__file__': COMPARE}; exec(src[:src.rindex('\nmain()')], compare); accepted, Kr = compare['accepted'], compare['Kr']
@@ -246,7 +247,7 @@ def main():
     ONLY = sys.argv[sys.argv.index('-only') + 1] if '-only' in sys.argv else ''
     open(OUT + '/bin/clang', 'w').write(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}/crashhooks.py" "$@"\n'); os.chmod(OUT + '/bin/clang', 0o755)
     tried = ends = bad = 0; kinds = Counter()
-    with cf.ThreadPoolExecutor(3) as ex:
+    with cf.ThreadPoolExecutor(JOBS) as ex:
         for seed, (bads, t, e, kind) in zip(range(SEED, SEED + COUNT), ex.map(one, range(SEED, SEED + COUNT))):
             tried += t; ends += e; bad += bool(bads); kinds[kind] += bool(t)
             for x in bads: print(seed, x, flush=True)

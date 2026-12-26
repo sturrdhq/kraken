@@ -4,6 +4,7 @@ memory checks, and nothing may be left in memory at the end.
 Usage: listfuzz.py <kraken> <out> <seed> <count>, with 12 functions for each of `count`."""
 import concurrent.futures as cf,os,random,subprocess,sys
 from ask import ask,run, QUIET
+from jobs import JOBS
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=12
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 FLAGS=['clang','-std=c11','-fwrapv',*QUIET,'-include','stdlib.h','-include',TRACK,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']
@@ -240,7 +241,7 @@ def one(seed):
         for e in('.kr','.c',''): os.remove(name+e)
     return seed,''
 bad=0
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,wrong in ex.map(one,range(SEED,SEED+COUNT)):
         bad+=bool(wrong)
         if wrong: print(sd,wrong)
