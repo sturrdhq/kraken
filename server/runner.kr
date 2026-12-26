@@ -1,6 +1,8 @@
 import "std/clock"
 import "std/exec"
+import { Output } from "std/exec"
 import "std/fs"
+import "std/os"
 import "std/path"
 import "std/sync"
 import { Channel, Mutex } from "std/sync"
@@ -15,6 +17,8 @@ const FMT_TIMEOUT_MS: int = 5000
 const SANDBOX_COMPILE_TIMEOUT_MS: int = 15000
 
 const SANDBOX_RUN_TIMEOUT_MS: int = 10000
+
+const SANDBOX_FMT_TIMEOUT_MS: int = 10000
 
 const SANDBOX_UID_BASE: int = 20000
 
@@ -50,9 +54,7 @@ pub struct Runner {
 
     pub fn run_program(&self, program: &Program) -> Ran fails Trouble {
         try self.wait_for_turn()
-        // Only now, so that no other job that is running can have the same user.
-        let uid = self.next_uid.with_lock(take_uid)
-        return when try self.finish(Job.Run(program: program.copy(), uid: uid)) {
+        return when try self.finish(Job.Run(program: program.copy(), uid: self.take_user())) {
             Ran(ran) { ran }
             Formatted(_) { fail Trouble.Broken }
             Failed(trouble) { fail trouble }
@@ -61,7 +63,7 @@ pub struct Runner {
 
     pub fn format_program(&self, program: &Program) -> Formatted fails Trouble {
         try self.wait_for_turn()
-        return when try self.finish(Job.Format(program: program.copy())) {
+        return when try self.finish(Job.Format(program: program.copy(), uid: self.take_user())) {
             Ran(_) { fail Trouble.Broken }
             Formatted(formatted) { formatted }
             Failed(trouble) { fail trouble }
@@ -70,6 +72,12 @@ pub struct Runner {
 
     fn wait_for_turn(&self) fails Trouble {
         if !self.jobs.send_timeout(true, QUEUE_TIMEOUT_MS) { fail Trouble.Busy }
+    }
+
+    /// The user for a job in the sandbox. Call `wait_for_turn` first, so that no other job that is running can
+    /// have the same one.
+    fn take_user(&self) -> int {
+        return self.next_uid.with_lock(take_uid)
     }
 
     /// Does a job on a thread of its own, and lets the next one start. Call `wait_for_turn` first.
@@ -84,7 +92,7 @@ pub struct Runner {
 
 enum Job {
     Run(program: Program, uid: int)
-    Format(program: Program)
+    Format(program: Program, uid: int)
 }
 
 enum Done {
@@ -104,7 +112,7 @@ fn do_job(tools: Tools, job: Job, answer: Channel[Done]) {
 fn done_job(tools: &Tools, job: &Job) -> Done fails Trouble {
     return when job {
         Run(program, uid) { Done.Ran(try tools.run_program(program, uid)) }
-        Format(program) { Done.Formatted(try tools.format_program(program)) }
+        Format(program, uid) { Done.Formatted(try tools.format_program(program, uid)) }
     }
 }
 
@@ -122,7 +130,7 @@ struct Tools {
     sandbox_bin: str
 
     fn run_program(&self, program: &Program, uid: int) -> Ran fails Trouble {
-        let tmp = fs.make_temp_dir() else _ { fail Trouble.Broken }
+        let tmp = try make_folder()
         if self.sandbox_bin.is_empty() {
             let ran = self.run_direct(&tmp, program) else err {
                 remove_tree(&tmp)
@@ -139,24 +147,44 @@ struct Tools {
         return ran
     }
 
-    fn format_program(&self, program: &Program) -> Formatted fails Trouble {
-        let args = [str("fmt"), str("--stdin")]
-        let out = exec.run_with_input(
-            &self.kraken_bin,
-            &args,
-            &program.code,
-            "",
-            FMT_TIMEOUT_MS,
-        ) else _ { fail Trouble.Broken }
-        if out.timed_out { fail Trouble.Busy }
-        if out.code == 0 { return Formatted.Code(out.stdout.copy()) }
-        let msg = non_empty_error(&out.stderr, &out.stdout)
-        return Formatted.Wrong(msg.replace("<stdin>", &program.file))
+    fn format_program(&self, program: &Program, uid: int) -> Formatted fails Trouble {
+        if self.sandbox_bin.is_empty() {
+            let args = [str("fmt"), str("--stdin")]
+            return try formatted(
+                program,
+                &(try start(&self.kraken_bin, &args, &program.code, "", FMT_TIMEOUT_MS)),
+            )
+        }
+        let tmp = try make_folder()
+        let out = self.format_sandboxed(&tmp, program, uid) else err {
+            remove_tree(&tmp)
+            fail err
+        }
+        remove_tree(&tmp)
+        return try formatted(program, &out)
+    }
+
+    fn format_sandboxed(&self, tmp: &str, program: &Program, uid: int) -> Output fails Trouble {
+        try write_program(&path.join(tmp, "main.kr"), program)
+        let args = [str("format"), str(tmp), f"{uid}"]
+        return try self.start_sandbox(&args, SANDBOX_FMT_TIMEOUT_MS)
+    }
+
+    /// Runs one stage in the sandbox. If the sandbox itself does not work, the reason goes to the log of the server,
+    /// because it is not for visitors.
+    fn start_sandbox(&self, args: &[str], timeout_ms: int) -> Output fails Trouble {
+        let out = try start(&self.sandbox_bin, args, "", "", timeout_ms)
+        if out.code == 125 {
+            let reason = out.stderr.trim()
+            os.eprint(reason.is_empty() ? "sandbox: failed to start (exit 125)" : reason)
+            fail Trouble.Broken
+        }
+        return out
     }
 
     fn run_direct(&self, tmp: &str, program: &Program) -> Ran fails Trouble {
         let src_path = path.join(tmp, &program.file)
-        fs.write_file(&src_path, &program.code) else _ { fail Trouble.Broken }
+        try write_program(&src_path, program)
 
         let build_args = [
             str("build"),
@@ -165,13 +193,7 @@ struct Tools {
             str("-o"),
             str("prog"),
         ]
-        let compiled = exec.run_with_input(
-            &self.kraken_bin,
-            &build_args,
-            "",
-            tmp,
-            COMPILE_TIMEOUT_MS,
-        ) else _ { fail Trouble.Broken }
+        let compiled = try start(&self.kraken_bin, &build_args, "", tmp, COMPILE_TIMEOUT_MS)
 
         if compiled.timed_out {
             return Ran(
@@ -192,13 +214,7 @@ struct Tools {
 
         let prog_path = path.join(tmp, "prog")
         let empty_args: [str] = []
-        let executed = exec.run_with_input(
-            &prog_path,
-            &empty_args,
-            "",
-            tmp,
-            RUN_TIMEOUT_MS,
-        ) else _ { fail Trouble.Broken }
+        let executed = try start(&prog_path, &empty_args, "", tmp, RUN_TIMEOUT_MS)
 
         if executed.timed_out {
             return Ran(
@@ -227,20 +243,12 @@ struct Tools {
     fn run_sandboxed(&self, tmp: &str, program: &Program, uid: int) -> Ran fails Trouble {
         // `docker/sandbox/sandbox.c` expects `DIR/main.kr` -> `DIR/main`.
         let src_path = path.join(tmp, "main.kr")
-        fs.write_file(&src_path, &program.code) else _ { fail Trouble.Broken }
+        try write_program(&src_path, program)
 
         let uid_str = f"{uid}"
 
         let compile_args = [str("compile"), str(tmp), uid_str.copy()]
-        let compiled = exec.run_with_input(
-            &self.sandbox_bin,
-            &compile_args,
-            "",
-            "",
-            SANDBOX_COMPILE_TIMEOUT_MS,
-        ) else _ { fail Trouble.Broken }
-
-        if compiled.code == 125 { fail Trouble.Broken }
+        let compiled = try self.start_sandbox(&compile_args, SANDBOX_COMPILE_TIMEOUT_MS)
         if compiled.timed_out || compiled.code == 124 {
             return Ran(
                 outcome: Outcome.Timeout,
@@ -263,15 +271,7 @@ struct Tools {
         }
 
         let run_args = [str("run"), str(tmp), uid_str]
-        let executed = exec.run_with_input(
-            &self.sandbox_bin,
-            &run_args,
-            "",
-            "",
-            SANDBOX_RUN_TIMEOUT_MS,
-        ) else _ { fail Trouble.Broken }
-
-        if executed.code == 125 { fail Trouble.Broken }
+        let executed = try self.start_sandbox(&run_args, SANDBOX_RUN_TIMEOUT_MS)
         if executed.timed_out || executed.code == 124 {
             return Ran(
                 outcome: Outcome.Timeout,
@@ -302,6 +302,39 @@ struct Tools {
             error: str(""),
             cut: executed.cut,
         )
+    }
+}
+
+/// What the formatter has said about a program.
+fn formatted(program: &Program, out: &Output) -> Formatted fails Trouble {
+    // The sandbox ends with 124 after its time limit, and with 123 if there was too much output.
+    if out.timed_out || out.code == 124 { fail Trouble.Busy }
+    if out.cut || out.code == 123 { fail Trouble.Broken }
+    if out.code == 0 { return Formatted.Code(out.stdout.copy()) }
+    let msg = non_empty_error(&out.stderr, &out.stdout)
+    return Formatted.Wrong(msg.replace("<stdin>", &program.file))
+}
+
+// If one of these three does not work, the reason goes to the log of the server.
+
+fn start(bin: &str, args: &[str], input: &str, dir: &str, timeout_ms: int) -> Output fails Trouble {
+    return exec.run_with_input(bin, args, input, dir, timeout_ms) else err {
+        os.eprint(&f"could not start `{bin}`: {err}")
+        fail Trouble.Broken
+    }
+}
+
+fn make_folder() -> str fails Trouble {
+    return fs.make_temp_dir() else err {
+        os.eprint(&f"could not create job folder: {err}")
+        fail Trouble.Broken
+    }
+}
+
+fn write_program(file: &str, program: &Program) fails Trouble {
+    fs.write_file(file, &program.code) else err {
+        os.eprint(&f"could not write `{file}`: {err}")
+        fail Trouble.Broken
     }
 }
 
@@ -345,6 +378,37 @@ test "each job gets the next sandbox user, and the first one again after the las
     assert(next.with_lock(take_uid) == 29999)
     assert(next.with_lock(take_uid) == 20000)
     assert(next.with_lock(take_uid) == 20001)
+}
+
+/// For the test below: what a visitor gets if the formatter, or the sandbox, ends with `code`.
+fn shown(code: int, cut: bool) -> str {
+    let program = Program(file: str("a.kr"), code: str(""))
+    let out = Output(
+        code: code,
+        stdout: str("code"),
+        stderr: str("<stdin>:1"),
+        timed_out: false,
+        cut: cut,
+    )
+    let answer = formatted(&program, &out) else trouble {
+        return when trouble {
+            TooMany { str("too many") }
+            Busy { str("busy") }
+            Broken { str("broken") }
+        }
+    }
+    return when answer {
+        Code(text) { text }
+        Wrong(text) { text }
+    }
+}
+
+test "a visitor only sees what the formatter itself has said" {
+    assert(shown(0, false) == "code")
+    assert(shown(1, false) == "a.kr:1")
+    assert(shown(0, true) == "broken")
+    assert(shown(123, false) == "broken")
+    assert(shown(124, false) == "busy")
 }
 
 test "remove_tree deletes nested temporary files cleanly" {
