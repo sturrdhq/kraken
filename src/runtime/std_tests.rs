@@ -26,6 +26,7 @@ const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const CRASH_TEST: &str = include_str!("../../scripts/runtime/crash_test.c");
+const CRASH_ONE_TEST: &str = include_str!("../../scripts/runtime/crash_one_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 const COMPRESS_TEST: &str = include_str!("../../scripts/runtime/compress_test.c");
@@ -1098,6 +1099,27 @@ fn a_crash_ends_only_its_task() {
             Some(flags) => check("crash_threads", flags),
             None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         });
+    });
+}
+
+/// With only one function, clang knows which one `kr_crash_catch` calls. In `crash_test.c` there
+/// are many.
+#[test]
+fn a_crash_closes_everything_in_a_program_with_one_catch() {
+    let dir = &TempDir::new("crash_one");
+    std::thread::scope(|s| {
+        for level in ["-O0", "-O1", "-O2", "-O3", "-Os"] {
+            s.spawn(move || {
+                let flags = [&[level], CLEANS_UP].concat();
+                let bin = &dir.build(&format!("one{level}"), CRASH_ONE_TEST, &flags);
+                let (code, out, _) = outcome(&mut Command::new(bin), b"");
+                assert_eq!(
+                    (code, out.as_str()),
+                    (Some(0), "closed 2 and 1\n"),
+                    "{level}"
+                );
+            });
+        }
     });
 }
 
