@@ -98,6 +98,14 @@ fn main() {
 }
 K
 
+# The compiler builds a program with many functions in parts, with folders for them.
+kraken_test many_functions 0 "^500500" < <(awk 'BEGIN {
+    for (i = 1; i <= 1000; i++) printf "fn f%d(a: int) -> int { return a * %d }\n", i, i
+    print "fn main() {\n    let mut sum = 0"
+    for (i = 1; i <= 1000; i++) printf "    sum += f%d(1)\n", i
+    print "    print(sum)\n}"
+}')
+
 # ---- programs that use too much ----
 # On a busy machine, a loop reaches the time limit before the CPU limit.
 kraken_test endless_loop "137|124" "CPU or memory limit|after 5 seconds" <<'K'
