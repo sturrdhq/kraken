@@ -230,7 +230,7 @@ def is_sure(c, kind):
     if not part and (c['where'] == 'all' or 'mut' in c['around'] or gets_pointer(c)): return False
     if kind == 'number': return c['number'] != 'views' or c['view'] and not (part and (two or c['from h']))
     if points == '&int' and 'map' in [c['store'], *c['in a']]: return False   # it could point to a key of that map
-    return not two and not ('&mut' in points and (part or c['cut a'] and 'list' in (c['result'], c['holder'][:4])))
+    return not two and not ('&mut' in points and (part or c['cut a'] and (c['holder'] == 'enums' or 'list' in (c['result'], c['holder'][:4]))))
 
 def one(K, D, seed):
     r = random.Random(seed); cs = [pick(r) for _ in range(CHOICES)]; bad = []; n = collections.Counter(); why = []; kept = {}
