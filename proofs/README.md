@@ -166,6 +166,24 @@ written down in the right order. `compare.py` does that. This is the order in Kr
 The compiler had a bug in each of these. `Order.lean` has them as small programs: the steps in the right order, where the
 checker refuses them, and the steps as the compiler saw them, where it accepts them.
 
+### Values without a name
+
+`for x in [&xs[0]] { .. }` makes a list that has no name. In the small language, every value is in a variable. So the list is
+one more variable, in a block around the whole statement. Nothing new had to be proven for this, because the two results hold for
+every block. These rules follow from it:
+
+- **It lasts until the statement is over.** For a `for` or a `when`, that is after the body. What it borrows stays locked that long.
+  In the condition of an `if` or a `while`, it ends before the body starts.
+- **A pointer that was read out of it** leads to what the value borrowed, and not into the value. So it can be used after the
+  statement, and keeps the same things locked: `kept = out(&View(&text))` locks `text`.
+- **A name in a pattern** that takes something out, as in `when Some(str()) { Some(s) { .. } .. }`, ends with its arm. So the arm
+  can't give back a pointer to `s`. With `when &Some(str())`, `s` is a pointer into the value, and that lasts longer.
+- **A condition runs in every round of a `while`.** It is written as the first statement of the round. If it could leave the loop,
+  a value that it moved would be gone after the loop. The compiler refuses `break` and `continue` there.
+
+The rules were right in each of these cases, but the compiler had a bug in all of them. `Unnamed.lean` has them as small programs, in
+the same way as `Order.lean`.
+
 ### Structs that close themselves
 
 `auto fn close(self)` runs by itself when a value ends. The order is the one in DESIGN.md 5.1. The last variable closes
@@ -379,6 +397,13 @@ close at the end of the statement, or leaves the function. Many of these program
 the middle of it, often in one branch only. After that, the first list changes. The compiler once forgot there that the first
 list was still in use.
 
+Five more cases have new values without a name, which hold a pointer into a list. A `for` takes such a list or looks into it, a
+`when` opens such an enum and may give back a pointer (each arm its own), a call gets a pointer to one and reads the inner pointer
+out of it, and the condition of an `if` or a `while` does that too. The list changes in the middle of all this, or after it, and
+then something may read the pointer.
+Four of the five bugs in `Unnamed.lean` can come up here. The fifth, a condition that leaves its loop, can't: `compare.py`
+doesn't write that, because the compiler refuses all such programs now.
+
 About a third of the programs have tasks. They start some with `spawn`, and use channels, mutexes and `Shared` values, also in
 structs, lists and other channels: send, receive, close, lock, swap, take another handle, and point at what is in a `Shared`.
 Some of these programs try to do it with types that have pointers in them, which the compiler has to refuse. In the small
@@ -564,6 +589,7 @@ Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switc
 | `Closing.lean` | programs with values that close themselves, and the order in which they close |
 | `MovedFields.lean` | programs that move fields out of structs, also in only one branch or in a loop |
 | `Order.lean` | the order inside one statement: five bugs that the compiler had, as small steps |
+| `Unnamed.lean` | the same for values without a name: five more bugs that the compiler had |
 | `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `FnValues.lean` | what a function value can do, and programs that call functions through one |
 | `Tasks.lean` | the results for programs with many tasks |

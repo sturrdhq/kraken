@@ -2,6 +2,7 @@
 memory checks. Usage: iterfuzz.py <kraken> <out> <seed> <count>, with 40 functions for each of `count`."""
 import random,subprocess,sys,os,re,concurrent.futures as cf
 from ask import QUIET,ask,lost,run
+from jobs import JOBS
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 HEAD='''struct Words {
     text: &str
@@ -139,7 +140,7 @@ def batch(seed):
         for e in('','.c','.kr'): os.remove(p+e)
     return seed,len(ok),bad,msgs
 acc=0; allm={}; bads=[]
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,k,b,m in ex.map(batch,range(SEED,SEED+N)):
         acc+=k
         for x,y in m.items(): allm[x]=allm.get(x,0)+y

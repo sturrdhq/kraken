@@ -1,6 +1,7 @@
 # Generates random Kraken functions, keeps the ones the checker accepts, runs them together under ASan.
 import random,subprocess,sys,os,re,concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from jobs import JOBS
 from ask import QUIET,lost
 K,out,seed,n=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); os.makedirs(out,exist_ok=True)
 PRE='''struct U {
@@ -191,7 +192,7 @@ def run(b):
     if a.stdout!=o.stdout:return name,'O3 DIFFERS'
     return name,''
 from collections import Counter
-with cf.ThreadPoolExecutor(3) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     rs=list(ex.map(chk,range(seed,seed+n)))
     ok=[(s,b) for s,b,_ in rs if b]; print(f'{len(ok)} of {n} accepted')
     for s,_,e in rs:

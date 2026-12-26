@@ -1,0 +1,1243 @@
+The tests of Rust's borrow checker, written again in Kraken: README.md says how to read this file.
+From github.com/rust-lang/rust, folder tests/ui/regions, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25.
+Copyright (c) The Rust Project Contributors. MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
+
+=== init-res-into-things.rs
+# Kraken has no Cell: the counter is changed through a `&mut`. It has no Box either, so
+# `test_unique_rec` would be the same as `test_rec`. The tuple is a struct.
+struct R {
+    i: &mut int
+
+    auto fn close(self) {
+        *self.i += 1
+    }
+}
+
+struct BoxR { x: R }
+struct Tuple { r: R, n: int }
+enum T { T0(R), Nothing }
+
+fn test_rec() {
+    let mut i = 0
+    { let _a = BoxR(x: R(i: &mut i)) }
+    print(i)
+}
+
+fn test_tag() {
+    let mut i = 0
+    { let _a = T.T0(R(i: &mut i)) }
+    print(i)
+}
+
+fn test_tup() {
+    let mut i = 0
+    { let _a = Tuple(r: R(i: &mut i), n: 0) }
+    print(i)
+}
+
+fn test_unique() {
+    let mut i = 0
+    { let _a = R(i: &mut i) }
+    print(i)
+}
+
+fn main() {
+    test_rec()
+    test_tag()
+    test_tup()
+    test_unique()
+}
+//> 1
+//> 1
+//> 1
+//> 1
+
+=== issue-12470.rs
+=== regions-trait-variance.rs
+# Without the trait: `A` has a pointer to a `B`. The function gets a second `B`, because a pointer without a source
+# can't be named in Kraken.
+struct B {
+    i: int
+
+    auto fn close(self) {
+        print("drop", self.i)
+    }
+}
+
+struct A { p: &B }
+
+fn make_a(p: &B) -> A {
+    return A(p: p)
+}
+
+fn make_make_a(other: &B) -> A {
+    let b = B(i: 1)
+    let bb = &b
+    return make_a(bb)       //! E0515 cannot return a borrow of local variable `b`
+    return make_a(other)    //+
+}
+
+fn main() {
+    let other = B(i: 2)
+    let a = make_make_a(&other)
+    print(a.p.i)
+}
+//> drop 1
+//> 2
+//> drop 2
+
+=== issue-5243.rs
+struct S { v: &int }
+
+fn f(s: &S) -> int {
+    return *s.v
+}
+
+fn main() {
+    let n = 42
+    print(f(&S(v: &n)))
+}
+//> 42
+
+=== region-lifetime-bounds-on-fns-where-clause.rs
+=== regions-lifetime-bounds-on-fns.rs
+# The two originals differ only in where the bound stands. `e` is left out: `b` alone is refused already.
+fn a(x: &mut (&int) from y, y: &mut (&int)) {
+    *x = *y
+}
+
+fn b(x: &mut (&int), y: &mut (&int)) {              //-
+fn b(x: &mut (&int) from y, y: &mut (&int)) {       //+
+    *x = *y                                         //= - `b` stores a borrow from `y` in `x`
+}
+
+fn c(x: &mut (&int), y: &mut (&int)) {              //-
+fn c(x: &mut (&int) from y, y: &mut (&int)) {       //+
+    a(x, y)                                         //= - `c` stores a borrow from `y` in `x`
+}
+
+fn d() {
+    let f: fn(&mut (&int), &mut (&int)) = a         //! E0308 type mismatch: expected `fn(&mut &i64, &mut &i64)`, found `fn(a: &mut &i64 from b, b: &mut &i64)`
+    let one = 1                                     //+
+    let two = 2                                     //+
+    let mut x = &one                                //+
+    let mut y = &two                                //+
+    a(&mut x, &mut y)                               //+
+    print(*x, *y)                                   //+
+}
+
+fn main() {
+    let one = 3
+    let two = 4
+    let mut x = &one
+    let mut y = &two
+    b(&mut x, &mut y)
+    print(*x, *y)
+    y = &one
+    c(&mut x, &mut y)
+    print(*x, *y)
+    d()
+}
+//> 4 4
+//> 3 3
+//> 2 2
+
+=== region-multiple-lifetime-bounds-on-fns-where-clause.rs
+# `e` is left out: `b` alone is refused already.
+fn a(x: &mut (&int) from y, y: &mut (&int), z: &mut (&int) from y) {
+    *x = *y
+    *z = *y
+}
+
+fn b(x: &mut (&int), y: &mut (&int), z: &mut (&int) from y) {               //-
+fn b(x: &mut (&int) from y, y: &mut (&int), z: &mut (&int) from y) {        //+
+    *x = *y                                                                 //= - `b` stores a borrow from `y` in `x`
+    *z = *y
+}
+
+fn c(x: &mut (&int), y: &mut (&int), z: &mut (&int) from y) {               //-
+fn c(x: &mut (&int) from y, y: &mut (&int), z: &mut (&int) from y) {        //+
+    a(x, y, z)                                                              //= - `c` stores a borrow from `y` in `x`
+}
+
+fn d() {
+    let f: fn(&mut (&int), &mut (&int), &mut (&int)) = a                    //! E0308 type mismatch: expected `fn(&mut &i64, &mut &i64, &mut &i64)`, found `fn(a: &mut &i64 from b, b: &mut &i64, c: &mut &i64 from b)`
+    print("d")                                                              //+
+}
+
+fn main() {
+    let one = 1
+    let two = 2
+    let three = 3
+    let mut x = &one
+    let mut y = &two
+    let mut z = &three
+    b(&mut x, &mut y, &mut z)
+    print(*x, *y, *z)
+    y = &one
+    c(&mut x, &mut y, &mut z)
+    print(*x, *y, *z)
+    d()
+}
+//> 2 2 2
+//> 1 1 1
+//> d
+
+=== regions-addr-of-arg.rs
+# Without `foo`: `from` has no word for a pointer that lives forever.
+fn bar(a: int) {
+    let q = &a
+    print(*q)
+}
+
+fn zed(a: int, b: &int) -> &int {
+    return &a           //! E0515 cannot return a borrow of local variable `a`
+    print(a)            //+
+    return b            //+
+}
+
+fn main() {
+    bar(1)
+    let n = 3
+    print(*zed(2, &n))
+}
+//> 1
+//> 2
+//> 3
+
+=== regions-addr-of-interior-of-unique-box.rs
+struct Point { x: int, y: int }
+struct Character { pos: Point? }
+
+fn get_x(x: &Character) -> &int? {
+    let pos = &x.pos else { return none }
+    return &pos.x
+}
+
+fn main() {
+    let c = Character(pos: Point(x: 1, y: 2))
+    let x = get_x(&c) else { return }
+    print(*x)
+}
+//> 1
+
+=== regions-addr-of-ret.rs
+fn f(x: &int) -> &int {
+    return &*x
+}
+
+fn main() {
+    let three = 3
+    print(*f(&three))
+}
+//> 3
+
+=== regions-adjusted-lvalue-op.rs
+# Without the second mistake, the same with a trait on a slice.
+struct Data {
+    n: int
+
+    fn oh_no(&mut self, other: &[Data]) {
+        self.n += other.len() as int
+    }
+}
+
+fn main() {
+    let mut v = [Data(n: 0)]
+    v[0].oh_no(&v)              //! E0502 cannot borrow `v` while `.oh_no()` mutably borrows it
+    let other = v.copy()        //+
+    v[0].oh_no(&other)          //+
+    print(v)
+}
+//> [Data(n: 1)]
+
+=== regions-borrow-at.rs
+=== regions-borrow-uniq.rs
+# The two originals differ only in the number.
+struct Boxed { n: usize }
+
+fn foo(x: &usize) -> usize {
+    return *x
+}
+
+fn main() {
+    let p = Boxed(n: 22)
+    let r = foo(&p.n)
+    print(r)
+}
+//> 22
+
+=== regions-borrow-evec-fixed.rs
+fn foo(x: &[int]) -> int {
+    return x[0]
+}
+
+fn main() {
+    let p = [1, 2, 3, 4, 5]
+    print(foo(&p))
+}
+//> 1
+
+=== regions-borrow-evec-uniq.rs
+fn foo(x: &[int]) -> int {
+    return x[0]
+}
+
+fn main() {
+    let p = [1, 2, 3, 4, 5]
+    let r = foo(&p)
+    print(r)
+    let q = [5, 4, 3, 2, 1]
+    let s = foo(&q)
+    print(s)
+}
+//> 1
+//> 5
+
+=== regions-bounds.rs
+# Without the struct that has no names for its fields. The second pointer is the one that the result should come from.
+struct Struct { x: &int }
+
+fn a_fn3(e: Struct, _b: &int) -> Struct from _b {       //-
+fn a_fn3(e: Struct, _b: &int) -> Struct from e {        //+
+    return e                                            //= - `a_fn3` can return a borrow from `e`
+}
+
+fn main() {
+    let one = 1
+    let two = 2
+    print(*a_fn3(Struct(x: &one), &two).x)
+}
+//> 1
+
+=== regions-creating-enums.rs
+# The original gives a pointer without a source. Here `x` is the source, because Kraken needs one.
+enum Ast { Num(int), Add(&Ast, &Ast) }
+
+fn build() {
+    let x = Ast.Num(3)
+    let y = Ast.Num(4)
+    let z = Ast.Add(&x, &y)
+    print(compute(&z))
+}
+
+fn compute(x: &Ast) -> int {
+    when x {
+        Num(n) { return n }
+        Add(a, b) { return compute(a) + compute(b) }
+    }
+}
+
+fn map_nums(x: &Ast, f: fn(int) -> int) -> &Ast {
+    when x {
+        Num(n) {
+            return &Ast.Num(f(n))       //!1 E0515 cannot return a borrow of a local variable
+            print(f(n))                 //+
+            return x                    //+
+        }
+        Add(a, b) {
+            let m_a = map_nums(a, f)
+            let m_b = map_nums(b, f)
+            return &Ast.Add(m_a, m_b)   //!2 E0515 cannot return a borrow of a local variable
+            print(compute(m_a), compute(m_b))   //+
+            return x                    //+
+        }
+    }
+}
+
+fn double(n: int) -> int {
+    return n * 2
+}
+
+fn main() {
+    build()
+    let x = Ast.Num(3)
+    let y = Ast.Num(4)
+    let z = Ast.Add(&x, &y)
+    print(compute(map_nums(&z, double)))
+}
+//> 7
+//> 6
+//> 8
+//> 3 4
+//> 7
+
+=== regions-creating-enums2.rs
+enum Ast { Num(int), Add(&Ast, &Ast) }
+
+fn mk_add_ok(x: &Ast, y: &Ast) -> Ast from x, y {
+    return Ast.Add(x, y)
+}
+
+fn main() {
+    let x = Ast.Num(3)
+    let y = Ast.Num(4)
+    print(mk_add_ok(&x, &y))
+}
+//> Add(Num(3), Num(4))
+
+=== regions-creating-enums3.rs
+enum Ast { Num(int), Add(&Ast, &Ast) }
+
+fn mk_add_bad1(x: &Ast, y: &Ast) -> Ast from x {        //-
+fn mk_add_bad1(x: &Ast, y: &Ast) -> Ast from x, y {     //+
+    return Ast.Add(x, y)                                //= - `mk_add_bad1` can return a borrow from `y`
+}
+
+fn main() {
+    let x = Ast.Num(3)
+    let y = Ast.Num(4)
+    print(mk_add_bad1(&x, &y))
+}
+//> Add(Num(3), Num(4))
+
+=== regions-creating-enums4.rs
+# In the original the result comes from nothing at all, and here from `_z`.
+enum Ast { Num(int), Add(&Ast, &Ast) }
+
+fn mk_add_bad2(x: &Ast, y: &Ast, _z: &Ast) -> Ast from _z {         //-
+fn mk_add_bad2(x: &Ast, y: &Ast, _z: &Ast) -> Ast from x, y {       //+
+    return Ast.Add(x, y)                                            //= - `mk_add_bad2` can return a borrow from `x`
+}
+
+fn main() {
+    let x = Ast.Num(3)
+    let y = Ast.Num(4)
+    print(mk_add_bad2(&x, &y, &x))
+}
+//> Add(Num(3), Num(4))
+
+=== regions-creating-enums5.rs
+enum Ast { Num(int), Add(&Ast, &Ast) }
+
+fn mk_add_ok(x: &Ast, y: &Ast, _z: &Ast) -> Ast from x, y {
+    return Ast.Add(x, y)
+}
+
+fn sum(x: &Ast, y: &Ast) -> int {
+    let z = Ast.Num(5)
+    when mk_add_ok(x, y, &z) {
+        Num(n) { return n }
+        Add(_, _) { return 2 }
+    }
+}
+
+fn main() {
+    print(sum(&Ast.Num(3), &Ast.Num(4)))
+}
+//> 2
+
+=== regions-dependent-addr-of.rs
+# Without the two ways that only use another pattern for the same part.
+struct A { value: B }
+
+struct B {
+    v1: int
+    v2: [int; 3]
+    v3: [int]
+    v4: C
+    v6: C?
+}
+
+struct C { f: int }
+
+fn get_v1(a: &A) -> &int {
+    let foo = &a.value
+    return &foo.v1
+}
+
+fn get_v2(a: &A, i: usize) -> &int {
+    let foo = &a.value
+    return &foo.v2[i]
+}
+
+fn get_v3(a: &A, i: usize) -> &int {
+    let foo = &a.value
+    return &foo.v3[i]
+}
+
+fn get_v4(a: &A) -> &int {
+    let foo = &a.value
+    return &foo.v4.f
+}
+
+fn get_v6(a: &A) -> &int? {
+    let v = &a.value.v6 else { return none }
+    return &v.f
+}
+
+fn main() {
+    let a = A(value: B(v1: 22, v2: [23, 24, 25], v3: [26, 27, 28], v4: C(f: 29), v6: C(f: 31)))
+    let v6 = get_v6(&a) else { return }
+    print(*get_v1(&a), *get_v2(&a, 1), *get_v3(&a, 1), *get_v4(&a), *v6)
+}
+//> 22 24 27 29 31
+
+=== regions-dependent-autofn.rs
+fn subslice(v: fn()) -> fn() {
+    return v
+}
+
+fn both(v: fn()) -> fn() {
+    return subslice(subslice(v))
+}
+
+fn hello() {
+    print("hello")
+}
+
+fn main() {
+    let f = both(hello)
+    f()
+}
+//> hello
+
+=== regions-dependent-autoslice.rs
+fn subslice1(v: &[usize]) -> &[usize] {
+    return v
+}
+
+fn both(v: &[usize]) -> &[usize] {
+    return subslice1(subslice1(v))
+}
+
+fn main() {
+    let v: [usize] = [1, 2, 3]
+    print(both(&v))
+}
+//> [1, 2, 3]
+
+=== regions-escape-into-other-fn.rs
+fn foo(x: &usize) -> &usize {
+    return x
+}
+
+fn bar(x: &usize) -> usize {
+    return *x
+}
+
+fn main() {
+    let p: usize = 3
+    print(bar(foo(&p)))
+}
+//> 3
+
+=== regions-escape-method.rs
+# The closure of the original is a named function here, and `f` calls it. Kraken names the line in `f`, and Rust the
+# closure.
+struct S {
+    n: int
+
+    fn f[B](&self, g: fn(&int) -> B) -> B {
+        let n = self.n + 1
+        return g(&n)                            //= - cannot return a borrow of local variable `n`
+    }
+}
+fn same(p: &int) -> &int {                      //-
+    return p                                    //-
+fn same(p: &int) -> int {                       //+
+    return *p                                   //+
+}
+fn call_it(s: &S) {
+    let n = s.f(same)
+    print(n)
+}
+
+fn main() {
+    call_it(&S(n: 1))
+}
+//> 2
+
+=== regions-expl-self.rs
+struct Foo {
+    f: usize
+
+    fn foo(&self) -> usize {
+        return self.f
+    }
+}
+
+fn main() {
+    print(Foo(f: 3).foo())
+}
+//> 3
+
+=== regions-free-region-ordering-callee.rs
+# Without `ordering3` and `ordering5`: a type with a longer life can't be written for a variable in Kraken.
+fn ordering1(x: &(&int)) -> &int {
+    let y = &**x
+    return y
+}
+
+fn ordering2(x: &(&int), y: &int) -> &int from x {      //-
+fn ordering2(x: &(&int), y: &int) -> &int from y {      //+
+    print(**x)
+    return &*y                                          //= - `ordering2` can return a borrow from `y`
+}
+
+fn main() {
+    let one = 1
+    let two = 2
+    let p = &one
+    print(*ordering1(&p))
+    print(*ordering2(&p, &two))
+}
+//> 1
+//> 1
+//> 2
+
+=== regions-free-region-ordering-incorrect.rs
+struct Node[T] {
+    val: T
+    next: (&Node[T])?
+
+    fn get(&self) -> &T from self.next {        //-
+    fn get(&self) -> &T from self {             //+
+        let next = self.next else {
+            return &self.val                    //= - `get` can return a borrow from `self.val`
+        }
+        return next.get()
+    }
+}
+
+fn main() {
+    let last = Node(val: 2, next: none)
+    let first = Node(val: 1, next: &last)
+    print(*first.get(), *last.get())
+}
+//> 2 2
+
+=== regions-glb-free-free.rs
+struct Flag {
+    name: &str
+    desc: &str
+    max_count: int
+
+    fn set_desc(self, s: &str) -> Flag from self {          //-
+    fn set_desc(self, s: &str) -> Flag from self, s {       //+
+        return Flag(name: self.name, desc: s, max_count: self.max_count)        //= E0621 `set_desc` can return a borrow from `s`
+    }
+}
+
+fn flag(name: &str, desc: &str) -> Flag from name, desc {
+    return Flag(name: name, desc: desc, max_count: 1)
+}
+
+fn main() {
+    let f = flag("flag", "My flag")
+    let updated_flag = f.set_desc("My new flag")
+    print(updated_flag.name, updated_flag.desc)
+}
+//> flag My new flag
+
+=== regions-infer-borrow-scope-addr-of.rs
+fn main() {
+    let mut x = 4
+    for i in 0..3 {
+        let y = &x
+        print(i < *y)
+        let mut z = 4
+        z = replace(&mut x, z)
+        print(z)
+    }
+}
+//> true
+//> 4
+//> true
+//> 4
+//> true
+//> 4
+
+=== regions-infer-borrow-scope-too-big.rs
+# The original gives a pointer without a source. Here the function has a second point.
+struct Point { x: int, y: int }
+
+fn x_coord(p: &Point) -> &int {
+    return &p.x
+}
+
+fn foo(p: Point, other: &Point) -> &int {
+    let xc = x_coord(&p)
+    print(*xc)
+    return xc                   //! E0515 cannot return a borrow of local variable `p`
+    return x_coord(other)       //+
+}
+
+fn main() {
+    print(*foo(Point(x: 3, y: 4), &Point(x: 5, y: 6)))
+}
+//> 3
+//> 5
+
+=== regions-infer-borrow-scope-view.rs
+fn view[T](x: &[T]) -> &[T] {
+    return x
+}
+
+fn main() {
+    let v = [1, 2, 3]
+    let x = view(&v)
+    let y = view(x)
+    print(v[0] == x[0] && v[0] == y[0])
+}
+//> true
+
+=== regions-infer-borrow-scope-within-loop-ok.rs
+fn borrow[T](x: &T) -> &T {
+    return x
+}
+
+fn main() {
+    let x = str("three")
+    while true {
+        let y = borrow(&x)
+        print(x == *y)
+        break
+    }
+}
+//> true
+
+=== regions-infer-borrow-scope.rs
+struct Point { x: int, y: int }
+
+fn x_coord(p: &Point) -> &int {
+    return &p.x
+}
+
+fn main() {
+    let p = Point(x: 3, y: 4)
+    let xc = x_coord(&p)
+    print(*xc)
+}
+//> 3
+
+=== regions-infer-call.rs
+fn takes_two(x: &int, y: &int) -> int {
+    return *x + *y
+}
+
+fn has_two(x: &int, y: &int) -> int {
+    return takes_two(x, y)
+}
+
+fn main() {
+    print(has_two(&20, &2))
+}
+//> 22
+
+=== regions-infer-contravariance-due-to-ret.rs
+struct BoxedInt { f: &int }
+
+fn max(bi: &BoxedInt, f: &int) -> int {
+    return *bi.f > *f ? *bi.f : *f
+}
+
+fn with(bi: &BoxedInt) -> int {
+    let i = 22
+    return max(bi, &i)
+}
+
+fn main() {
+    let g = 21
+    let foo = BoxedInt(f: &g)
+    print(with(&foo))
+}
+//> 22
+
+=== regions-infer-not-param.rs
+# Without the two structs that hold a closure.
+struct Direct { f: &int }
+
+fn take_direct(p: Direct, _other: &int) -> Direct from _other {     //-
+fn take_direct(p: Direct, _other: &int) -> Direct from p {          //+
+    return p                                                        //= - `take_direct` can return a borrow from `p`
+}
+
+fn main() {
+    let one = 1
+    print(*take_direct(Direct(f: &one), &2).f)
+}
+//> 1
+
+=== regions-infer-paramd-indirect.rs
+# Without the trait: the two functions belong to the struct.
+struct B { a: &int }
+
+struct C {
+    f: B
+
+    fn set_f_ok(&mut self from b, b: B) {
+        self.f = b
+    }
+
+    fn set_f_bad(&mut self, b: B) {             //-
+    fn set_f_bad(&mut self from b, b: B) {      //+
+        self.f = b                              //= - `set_f_bad` stores a borrow from `b` in `self`
+    }
+}
+
+fn main() {
+    let one = 1
+    let two = 2
+    let three = 3
+    let mut c = C(f: B(a: &one))
+    c.set_f_ok(B(a: &two))
+    print(*c.f.a)
+    c.set_f_bad(B(a: &three))
+    print(*c.f.a)
+}
+//> 2
+//> 3
+
+=== regions-infer-reborrow-ref-mut-recurse.rs
+fn foo(x: &(&mut int)) -> &int {
+    let y = &*x
+    return &**y
+}
+
+fn main() {
+    let mut n = 3
+    let p = &mut n
+    print(*foo(&p))
+}
+//> 3
+
+=== regions-lifetime-of-struct-or-enum-variant.rs
+# The original gives a pointer without a source, so here there is a parameter.
+struct Test { n: int }
+enum MyEnum { Variant1, Variant2 }
+
+fn id[T](x: T) -> T {
+    return x
+}
+
+fn struct_lifetime(old: &Test) -> &Test {
+    let test_value = id(Test(n: 1))
+    return &test_value              //! E0515 cannot return a borrow of local variable `test_value`
+    print(test_value.n)             //+
+    return old                      //+
+}
+
+fn variant_lifetime(old: &MyEnum) -> &MyEnum {
+    let test_value = id(MyEnum.Variant1)
+    return &test_value              //! E0515 cannot return a borrow of local variable `test_value`
+    print(test_value)               //+
+    return old                      //+
+}
+
+fn main() {
+    print(struct_lifetime(&Test(n: 2)).n)
+    print(variant_lifetime(&MyEnum.Variant2))
+}
+//> 1
+//> 2
+//> Variant1
+//> Variant2
+
+=== regions-lub-ref-ref-rc.rs
+import "std/sync"
+import { Shared } from "std/sync"
+
+enum Cached {
+    Ref(&str)
+    Owned(Shared[str])
+
+    fn get_ref(&self) -> &str {
+        when self {
+            Ref(r) { return r }
+            Owned(rc) { return rc.get() }
+        }
+    }
+}
+
+fn main() {
+    let text = str("text")
+    let a = Cached.Ref(&text)
+    let b = Cached.Owned(sync.shared(str("shared")))
+    print(a.get_ref(), b.get_ref())
+}
+//> text shared
+
+=== regions-no-bound-in-argument-cleanup.rs
+# Without the trait for loops. `close` only reads the value: Kraken doesn't let it change its own fields.
+struct Foo[T] {
+    v: T?
+
+    fn next(&mut self) -> T? {
+        return self.v.take()
+    }
+
+    auto fn close(self) {
+        let v = &self.v else { return }
+        print(*v)
+    }
+}
+
+fn foo(_x: Foo[&int]) { }
+
+fn main() {
+    let n = 3
+    let mut f = Foo(v: &n)
+    let v = f.next() else { return }
+    print(*v)
+    f.v = &n
+    foo(f)
+}
+//> 3
+//> 3
+
+=== regions-nullary-variant.rs
+enum Roption { A, B(&usize) }
+
+fn mk(cond: bool, ptr: &usize) -> Roption {
+    if cond { return Roption.A }
+    return Roption.B(ptr)
+}
+
+fn main() {
+    print(mk(true, &3), mk(false, &4))
+}
+//> A B(4)
+
+=== regions-outlives-nominal-type.rs
+# The original only checks that such types are allowed. Here a value of each is made.
+struct Foo { x: &int }
+enum Bar { V(&Foo) }
+struct RevFoo { x: fn(&int) -> int }
+enum RevBar { V(&RevFoo) }
+struct FooOf[T] { x: T }
+enum BarOf { V(&FooOf[&int]) }
+struct BarStruct { f: &Foo }
+struct BarStructOf { f: &FooOf[&int] }
+
+fn get(n: &int) -> int {
+    return *n
+}
+
+fn main() {
+    let n = 1
+    let foo = Foo(x: &n)
+    let rev = RevFoo(x: get)
+    let of = FooOf(x: &n)
+    let a = Bar.V(&foo)
+    let b = RevBar.V(&rev)
+    let c = BarOf.V(&of)
+    let d = BarStruct(f: &foo)
+    let e = BarStructOf(f: &of)
+    when a { V(f) { print(*f.x) } }
+    when b {
+        V(f) {
+            let g = f.x
+            print(g(&n))
+        }
+    }
+    when c { V(f) { print(*f.x) } }
+    print(*d.f.x, *e.f.x)
+}
+//> 1
+//> 1
+//> 1
+//> 1 1
+
+=== regions-params.rs
+# The closure of the original uses nothing from outside, so it is a named function here.
+fn region_identity(x: &usize) -> &usize {
+    return x
+}
+
+fn apply(t: &usize, f: fn(&usize) -> &usize) -> &usize {
+    return f(t)
+}
+
+fn parameterized(x: &usize) -> usize {
+    let z = apply(x, region_identity)
+    return *z
+}
+
+fn main() {
+    print(parameterized(&3))
+}
+//> 3
+
+=== regions-pattern-typing-issue-19997.rs
+# Without the pattern: `b0` is a pointer to `a1`.
+fn drop[T](_x: T) { }
+
+fn main() {
+    let a0 = 0
+    let f = 1
+    let mut a1 = &a0
+    let b0 = &a1
+    drop(b0)            //+
+    a1 = &f             //= E0506 cannot reassign `a1` while it is borrowed
+    drop(b0)            //-
+    print(*a1)          //+
+}
+//> 1
+
+=== regions-reassign-let-bound-pointer.rs
+=== regions-reassign-match-bound-pointer.rs
+# In the second original `z` comes from a pattern.
+fn foo(x: &int) {
+    let a = 1
+    let mut z = x
+    print(*z)
+    z = &a
+    print(*z)
+}
+
+fn main() {
+    foo(&2)
+}
+//> 2
+//> 1
+
+=== regions-reborrow-from-shorter-mut-ref-mut-ref.rs
+=== regions-reborrow-from-shorter-mut-ref.rs
+# The type of the function in the original says that `y` is free again after the call, so Rust refuses the function. In
+# Kraken a function can't say that: the result borrows from `p`, and the caller is refused.
+fn copy_borrowed_ptr_2(p: &mut (&mut (&mut int))) -> &mut int {
+    return &mut ***p
+}
+
+fn copy_borrowed_ptr(p: &mut (&mut int)) -> &mut int {
+    return &mut **p
+}
+
+fn call_it() {
+    let mut x = 1
+    let mut y = &mut x
+    let z = copy_borrowed_ptr(&mut y)
+    *z += 1                 //+
+    *y += 1                 //= - cannot mutate `y` while it is mutably borrowed
+    *z += 1                 //-
+    print(x)                //+
+}
+
+fn main() {
+    call_it()
+    let mut x = 1
+    let mut y = &mut x
+    let mut w = &mut y
+    *copy_borrowed_ptr_2(&mut w) += 1
+    print(x)
+}
+//> 3
+//> 2
+
+=== regions-ret.rs
+fn id[T](x: T) -> T {
+    return x
+}
+
+fn f(x: &int) -> &int {
+    return &id(3)       //! E0515 cannot return a borrow of a local variable
+    print(id(3))        //+
+    return x            //+
+}
+
+fn main() {
+    print(*f(&1))
+}
+//> 3
+//> 1
+
+=== regions-ret-borrowed-1.rs
+=== regions-ret-borrowed.rs
+# The closure of the original is a named function here. Kraken names the line in `with`, and Rust the closure.
+fn with[R](f: fn(&int) -> R) -> R {
+    let n = 3
+    return f(&n)                    //= - cannot return a borrow of local variable `n`
+}
+fn same(o: &int) -> &int {          //-
+    return o                        //-
+fn same(o: &int) -> int {           //+
+    return *o                       //+
+}
+fn return_it() {
+    let x = with(same)
+    print("foo =", x)
+}
+
+fn main() {
+    return_it()
+}
+//> foo = 3
+
+=== regions-return-interior-of-option.rs
+fn get[T](opt: &(T?)) -> &T? {
+    let v = opt else { return none }
+    return v
+}
+
+fn main() {
+    let mut x: str? = str("23")
+    {
+        let y = get(&x) else { return }
+        print(y)
+    }
+    x = str("24")
+    {
+        let y = get(&x) else { return }
+        print(y)
+    }
+}
+//> 23
+//> 24
+
+=== regions-return-stack-allocated-vec.rs
+# In the original the result lives forever. Here `old` is the source.
+fn function(x: int, old: &[int]) -> &[int] {
+    return &[x]             //! E0515 cannot return a borrow of a local variable
+    print([x])              //+
+    return old              //+
+}
+
+fn main() {
+    let old = [2]
+    let x = function(1, &old)
+    print(x[0])
+}
+//> [1]
+//> 2
+
+=== regions-scope-chain-example.rs
+enum ScopeChain { Link(&ScopeChain), End }
+struct OuterContext { n: int }
+
+struct Context {
+    foo: &OuterContext
+
+    fn foo_it(&mut self, scope: &ScopeChain) {
+        if self.foo.n > 1 {
+            let l = ScopeChain.Link(scope)
+            self.take_scope(&l)
+        }
+        let link = ScopeChain.Link(scope)
+        self.take_scope(&link)
+    }
+
+    fn take_scope(&mut self, x: &ScopeChain) {
+        print(x)
+    }
+}
+
+fn main() {
+    let outer = OuterContext(n: 2)
+    let mut c = Context(foo: &outer)
+    c.foo_it(&ScopeChain.End)
+}
+//> Link(End)
+//> Link(End)
+
+=== regions-self-impls.rs
+# Without the trait: the function belongs to the struct.
+struct Clam {
+    chowder: &int
+
+    fn get_chowder(&self) -> &int from self.chowder {
+        return self.chowder
+    }
+}
+
+fn main() {
+    let n = 3
+    let clam = Clam(chowder: &n)
+    print(*clam.get_chowder())
+}
+//> 3
+
+=== regions-self-in-enums.rs
+enum IntWrapper { Ctor(&int) }
+
+fn main() {
+    let x = 3
+    let y = IntWrapper.Ctor(&x)
+    let zero = 0
+    let mut z = &zero
+    when y {
+        Ctor(zz) { z = zz }
+    }
+    print(*z)
+}
+//> 3
+
+=== regions-simple.rs
+fn main() {
+    let mut x = 3
+    let y = &mut x
+    *y = 5
+    print(*y)
+}
+//> 5
+
+=== regions-var-type-out-of-scope.rs
+# With `three` inside the `if`, `x` is never read after the end of `three`. Rust accepts that, and Kraken doesn't.
+fn id[T](x: T) -> T {
+    return x
+}
+
+fn foo(cond: bool) {
+    let zero = 0
+    let mut x = &zero
+    let three = id(3)       //+2
+    if cond {
+        x = &id(3)          //!1 E0716 cannot assign a shorter-lived borrow into `x`
+        let three = id(3)   //-2
+        x = &three          //=2 OK cannot assign a shorter-lived borrow into `x`
+        print(*x == 3)
+    }
+}
+
+fn main() {
+    foo(true)
+}
+//> true
+
+=== regions-variance-contravariant-use-contravariant.rs
+struct Contravariant { f: &int }
+
+fn collapse(x: &int, c: Contravariant) -> int {
+    return *x + *c.f
+}
+
+fn use_(c: Contravariant) -> int {
+    let x = 3
+    return collapse(&x, c)
+}
+
+fn main() {
+    let n = 1
+    print(use_(Contravariant(f: &n)))
+}
+//> 4
+
+=== regions-variance-contravariant-use-covariant-in-second-position.rs
+struct S { f: &int, g: &int }
+
+fn use_(c: S, _s: &int, _l: &int) -> S from c.f {               //-
+fn use_(c: S, _s: &int, _l: &int) -> S from c {                 //+
+    return c                                                    //= - `use_` can return a borrow from `c`
+}
+
+fn main() {
+    let one = 1
+    let two = 2
+    let s = use_(S(f: &one, g: &two), &one, &two)
+    print(*s.f, *s.g)
+}
+//> 1 2
+
+=== regions-variance-contravariant-use-covariant.rs
+struct Contravariant { f: &int }
+
+fn use_(c: Contravariant, _s: &int, _l: &int) -> Contravariant from _l {        //-
+fn use_(c: Contravariant, _s: &int, _l: &int) -> Contravariant from c {         //+
+    return c                                                                    //= - `use_` can return a borrow from `c`
+}
+
+fn main() {
+    let one = 1
+    print(*use_(Contravariant(f: &one), &2, &3).f)
+}
+//> 1
