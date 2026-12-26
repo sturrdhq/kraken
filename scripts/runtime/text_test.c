@@ -93,10 +93,14 @@ static void answer(char what, const KrStrView in[3], KrStr* out) {
     case 's': {
         KrSplit parts = kr_text_split(a, b);
         KrStrView part;
+        KrStrView same;
+        size_t at = 0;
         while (kr_split_next(&parts, &part)) {
             add_u64(out, part.len);
             kr_text_add(out, part);
+            CHECK(kr_split_part(a, b, &at, &same) && same.ptr == part.ptr && same.len == part.len, "split_part");
         }
+        CHECK(!kr_split_part(a, b, &at, &same), "split_part goes on after the end");
         CHECK(!kr_split_next(&parts, &part), "split goes on after the end");
         break;
     }
