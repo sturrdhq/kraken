@@ -4662,23 +4662,26 @@ def quiet_visitors(program):
     server = RunningServer(program, read=2000)
 
     def is_closed_in_time(requests):
+        # The clock starts before the last thing that the server can count from. Otherwise a busy computer makes the time
+        # look shorter than it was.
+        started = time.monotonic()
         with server.connect() as visitor:
             for i in range(requests):
                 if i:
                     time.sleep(1.2)
+                started = time.monotonic()
                 visitor.sendall(ask)
                 try:
                     receives(visitor, one)
                 except OSError:
                     return None
-            started = time.monotonic()
             try:
                 got = visitor.recv(1000)
             except OSError as e:
                 got = e
             took = time.monotonic() - started
         # It can take longer on a busy computer.
-        return None if got == b"" and 1.9 < took < 40 else f"after {requests} requests, the connection ended after {took} s with {got}"
+        return None if got == b"" and 2 <= took < 40 else f"after {requests} requests, the connection ended after {took} s with {got}"
 
     with concurrent.futures.ThreadPoolExecutor(60) as pool:
         bad += [problem for problem in pool.map(is_closed_in_time, [0, 1, 2, 3] * 10) if problem]
