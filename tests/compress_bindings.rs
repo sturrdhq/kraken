@@ -236,3 +236,16 @@ fn only_programs_that_pack_something_have_it() {
         "import \"std/compress\"\n\nfn main() { print(compress.gzip(&[]).len() > 0) }\n"
     ));
 }
+
+/// The first guess for the size of the result can be much too large.
+#[test]
+fn unpacking_gives_back_the_rest_of_its_memory() {
+    let folder = Folder::new("rest");
+    for name in ["gunzip", "unzlib", "inflate"] {
+        let main = format!("fn main() {{ print((compress.{name}(&[], 9) else []).len()) }}");
+        let src = format!("import \"std/compress\"\n\n{main}\n");
+        let c = text(folder.kraken(&["emit-c", "main.kr"], &src));
+        let gives_back = c.matches("_out.ptr = kr_xrealloc(_out.ptr, _out.cap, _out.len);");
+        assert_eq!(gives_back.count(), 1, "{name}");
+    }
+}

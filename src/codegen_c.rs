@@ -9702,9 +9702,16 @@ fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Op
         _ => return None,
     };
     let data = format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(0));
-    // Packing needs room for the worst case. A server may keep the result, so the rest goes back. It is never empty.
     let pack = |level: &str| format!("kr_pack({format}, {level}, {data}, &_out)");
+    // Packing needs room for the worst case, and unpacking begins with a guess. A program may keep the result, so the
+    // rest goes back. For an empty result, that is everything, and `_out.ptr` is NULL.
     let fit = "    _out.ptr = kr_xrealloc(_out.ptr, _out.cap, _out.len);\n    _out.cap = _out.len;\n";
+    let fitting = |call: &str| {
+        let body = fallible_bytes(ret_ct, call);
+        let done = "    _res.is_ok = true;\n";
+        assert!(body.contains(done));
+        body.replace(done, &format!("{fit}{done}"))
+    };
     let body = match name {
         "gzip" | "zlib" | "deflate" => format!(
             "\
@@ -9715,13 +9722,11 @@ fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Op
             pack("6")
         ),
         "gunzip" | "unzlib" | "inflate" => {
-            fallible_bytes(ret_ct, &format!("kr_unpack({format}, {data}, v{}, &_out)", p(1)))
+            fitting(&format!("kr_unpack({format}, {data}, v{}, &_out)", p(1)))
         }
         _ => {
             let level = p(1);
-            let packs = fallible_bytes(ret_ct, &pack(&format!("(int)v{level}")));
-            let done = "    _res.is_ok = true;\n";
-            assert!(packs.contains(done));
+            let packs = fitting(&pack(&format!("(int)v{level}")));
             let text = "Compression level must be from 1 to 12";
             format!(
                 "\
@@ -9733,7 +9738,7 @@ fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Op
     }}
 {}",
                 text.len(),
-                packs.replace(done, &format!("{fit}{done}"))
+                packs
             )
         }
     };
