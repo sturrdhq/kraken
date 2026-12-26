@@ -1182,6 +1182,7 @@ KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
 KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
+KR_CALM extern bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part);
 KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
 KR_CALM extern KrStr kr_rt_text_to_lower(KrStrView s);
 KR_CALM extern KrStr kr_rt_text_to_upper(KrStrView s);
@@ -1233,6 +1234,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_split_next kr_rt_split_next
+#define kr_split_part kr_rt_split_part
 #define kr_text_replace kr_rt_text_replace
 #define kr_text_to_lower kr_rt_text_to_lower
 #define kr_text_to_upper kr_rt_text_to_upper
@@ -1632,6 +1634,7 @@ void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
 KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
+bool kr_rt_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) { return kr_split_part(s, separator, at, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
 KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
@@ -1891,6 +1894,9 @@ mod tests {
 
     /// The header for the parts of a large program is written by hand. It needs each function of the runtime that
     /// the generated code can call, and its copies have to do the same as the ones in small programs.
+    ///
+    /// This doesn't see a function that is made by another macro than `KR_MIN_MAX`, a new `#define` that the generated
+    /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {
         let runtime = c_functions(&[KRAKEN_RUNTIME_H, PRINT_QUOTED_HELPERS, KRAKEN_TEXT_H].concat());
@@ -1898,6 +1904,12 @@ mod tests {
         assert!(runtime.len() > 160 && copies.len() > 60, "{} {}", runtime.len(), copies.len());
         let different: Vec<_> = copies.keys().filter(|name| runtime.get(*name) != copies.get(*name)).collect();
         assert!(different.is_empty(), "not the same as in the runtime: {different:?}");
+        let min_and_max = |c: &'static str| {
+            let start = c.find("#if defined(__aarch64__)\n#define KR_KNOWS_ZEROS").expect("the start of the macro");
+            let end = c[start..].find("\nKR_MIN_MAX(").expect("its first use");
+            &c[start..start + end]
+        };
+        assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
 
         // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
         let mut writers = vec![
