@@ -347,7 +347,7 @@ fn body_with<'a>(items: impl IntoIterator<Item = &'a Item>, error: &Diagnostic) 
     };
     let mut bodies = items.into_iter().flat_map(bodies);
     let is_inside = |b: &Span| b.start <= error.span.start && error.span.end <= b.end;
-    bodies.find(is_inside).filter(|_| error.origin.is_none())
+    bodies.find(is_inside)
 }
 
 /// The function or constant that nothing uses.
@@ -1153,6 +1153,10 @@ fn all() -> int fails str {
             ),
             (
                 "fn add[T](xs: T) { nope() }\nfn main() { let mut a = [1]; add(&a) }",
+                0,
+            ),
+            (
+                "struct Box[T] {\n    v: T\n    fn go(&self) { self.v.push(1) }\n}\nfn main() { let mut a = [1]; Box(v: &a).go() }",
                 0,
             ),
             // Nothing is said about a call of a function with a mistake in its signature.
