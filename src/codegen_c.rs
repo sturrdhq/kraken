@@ -13702,7 +13702,13 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     #[test]
     fn if_with_a_variable_runs() {
-        run_programs(include_str!("../tests/programs/if_let_run.txt"), 7);
+        run_programs(include_str!("../tests/programs/if_let_run.txt"), 15);
+        // The `xs` in the block has another length.
+        let src = "fn one() -> [int]? { return [7] }\nfn main() {\n    let xs = [1, 2, 3]\n    let k = xs.len()\n    \
+                   if let xs = one() { for i in 0..k { print(xs[i]) } }\n}";
+        let out = build_and_run(src, None);
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
     }
 
     /// `if let x = f(); x < 50 { .. }` costs nothing: it gives the same C code as the long form.

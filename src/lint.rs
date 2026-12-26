@@ -1843,6 +1843,22 @@ fn all() -> int fails str {
             let program = format!("fn f() -> bool {{ return true }}\nfn main() {{ {line} }}");
             assert_eq!(found(&program), [(want.0, want.1.to_string())], "{line}");
         }
+        for (line, want) in [
+            ("if let a = g() { print(a) }", None),
+            ("if let _ = g() { print(1) }", None),
+            ("if let mut a = g() { a += 1; print(a) }", None),
+            ("if let a = g() { print(1) }", Some(("unused-variable", "a"))),
+            ("if let mut a = g() { print(a) }", Some(("unused-mut", "a"))),
+            ("if let a = g() { a = 2; print(a) }", Some(("not-mutable", "a"))),
+            ("if let a = h() { print(a) }", Some(("unhandled-error", "h()"))),
+        ] {
+            let g = match line.contains("h()") {
+                true => "fn h() -> int? fails str { return 1 }",
+                false => "fn g() -> int? { return 1 }",
+            };
+            let want: Vec<_> = want.map(|(rule, at)| (rule, at.to_string())).into_iter().collect();
+            assert_eq!(found(&format!("{g}\nfn main() {{ {line} }}")), want, "{line}");
+        }
     }
 
     #[test]

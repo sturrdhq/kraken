@@ -3197,16 +3197,7 @@ impl Walker {
                 if let Ty::Fails(ok, _) = found {
                     found = *ok;
                 }
-                let kind = Kind::Let { mutable: *mutable };
-                let is_ascii = !mutable && self.is_ascii(value);
-                let function = self.function_in(value).filter(|_| !mutable);
-                let bytes = self.texts_of_bytes(value);
-                let id = self.declare_local(name, kind, stmt.span, found);
-                self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
-                self.held.extend(function.map(|function| (id, function)));
-                if is_ascii {
-                    self.ascii.insert(id);
-                }
+                self.declare_with(name, *mutable, value, stmt.span, found);
             }
             StmtKind::Assign { target, op, value } => {
                 let found = self.expr(value);
@@ -3855,6 +3846,55 @@ impl Walker {
         );
     }
 
+    /// Declares the variable of a `let` that gets this value.
+    fn declare_with(&mut self, name: &Ident, mutable: bool, value: &Expr, full: Span, ty: Ty) {
+        let is_ascii = !mutable && self.is_ascii(value);
+        let function = self.function_in(value).filter(|_| !mutable);
+        let bytes = self.texts_of_bytes(value);
+        let id = self.declare_local(name, Kind::Let { mutable }, full, ty);
+        self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
+        self.held.extend(function.map(|function| (id, function)));
+        if is_ascii {
+            self.ascii.insert(id);
+        }
+    }
+
+    /// Visits `if let x = value { .. }` up to the end of its first block, and returns the type of the block.
+    fn if_let(&mut self, cond: &Expr, block: &Block, is_value: bool) -> Ty {
+        let ExprKind::Let {
+            mutable,
+            name,
+            ty,
+            value,
+        } = &cond.kind
+        else {
+            self.expr(cond);
+            self.check_constant(cond);
+            return self.block(block, is_value);
+        };
+        self.remember(cond.span, &Ty::named("bool"));
+        let found = self.expr(value);
+        self.check_handled(value, &found);
+        self.check_else_exits(value);
+        let found = match found {
+            Ty::Fails(ok, _) => *ok,
+            found => found,
+        };
+        let mut found = unwrap(value, found);
+        if let Some(ty) = ty {
+            self.type_expr(ty);
+            found = self.ty(ty);
+            self.expect_call(value, &found, true);
+        }
+        self.scopes.push(HashMap::new());
+        self.block_ends.push(block.span.end);
+        self.declare_with(name, *mutable, value, cond.span, found);
+        let last = self.block(block, is_value);
+        self.block_ends.pop();
+        self.scopes.pop();
+        last
+    }
+
     fn check_else_exits(&mut self, value: &Expr) {
         if let ExprKind::ElseBlock { block, .. } = &value.kind
             && !block_exits(block, &self.function.ends)
@@ -3994,9 +4034,7 @@ impl Walker {
                 then_branch,
                 else_branch,
             } => {
-                self.expr(cond);
-                self.check_constant(cond);
-                let a = self.block(then_branch, is_value);
+                let a = self.if_let(cond, then_branch, is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
@@ -4114,6 +4152,8 @@ impl Walker {
                 unwrap(expr, ty)
             }
             ExprKind::Block(block) => self.block(block, is_value),
+            // Only the condition of an `if`, see `if_let`.
+            ExprKind::Let { .. } => Ty::named("bool"),
         }
     }
 
@@ -6353,12 +6393,14 @@ fn has_break(block: &Block) -> bool {
     fn in_expr(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Block(block) => has_break(block),
+            ExprKind::Let { value, .. } => in_expr(value),
             ExprKind::If {
+                cond,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                has_break(then_branch)
+                in_expr(cond)
+                    || has_break(then_branch)
                     || match else_branch.as_deref() {
                         Some(ElseBranch::If(nested)) => in_expr(nested),
                         Some(ElseBranch::Block(block)) => has_break(block),
@@ -6988,6 +7030,16 @@ pub(crate) mod tests {
             ("let a = o else { os.exit(1) }\nprint(a)", ""),
             ("let a = o else os.exit(1)\nprint(a)", ""),
             ("let a = c ? 5 : os.exit(1)\nprint(a)", ""),
+            (
+                "if let a = o { return a } else { return 1 }\nprint(2)",
+                "print(2)",
+            ),
+            ("if let a = o { return a }\nprint(2)", ""),
+            // A `break` in front of the block.
+            (
+                "while true { if let a = (o else { break }); a == 3 { m = 2 } }\nreturn m",
+                "",
+            ),
             ("let stop = 2\nprint(stop)", ""),
             ("os.eprint(\"a\")\nprint(2)", ""),
             // Another function with the same name.
