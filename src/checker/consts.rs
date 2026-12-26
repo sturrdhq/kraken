@@ -233,8 +233,9 @@ impl<'p> ProgramChecker<'p> {
             }
 
             ExprKind::Cast { expr: inner, ty } => {
-                let (src_ty, src_val) = self.eval_const_expr(inner, None, decls, resolving, done)?;
                 let dst_ty = self.resolve_value_type(ty);
+                let wanted = inner.cast_expects(&dst_ty);
+                let (src_ty, src_val) = self.eval_const_expr(inner, wanted, decls, resolving, done)?;
                 if dst_ty.is_error() {
                     return None;
                 }

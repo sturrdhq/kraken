@@ -121,9 +121,9 @@ impl<'a> FnChecker<'a> {
             }
 
             ExprKind::Cast { expr: inner, ty } => {
-                let mut src = self.check_expr(inner, None);
-                self.needs_value(&mut src, inner);
                 let dst = self.resolve_value_type(ty);
+                let mut src = self.check_expr(inner, inner.cast_expects(&dst));
+                self.needs_value(&mut src, inner);
                 if !src.ty.is_error() && !dst.is_error() && !self.is_valid_cast(&src.ty, &dst) {
                     self.report(Diagnostic::error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span).with_code("cannot-cast"));
                 }

@@ -430,6 +430,16 @@ impl Expr {
         matches!(&self.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
     }
 
+    /// The type that `self as ty` gives `self` from the start: a decimal literal becomes an `f32` in one step,
+    /// not by way of `f64`.
+    pub fn cast_expects<T>(&self, ty: T) -> Option<T> {
+        match &self.kind {
+            ExprKind::Literal(Literal::Float { suffix: None, .. }) => Some(ty),
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => expr.cast_expects(ty),
+            _ => None,
+        }
+    }
+
     /// The `x` of `&x`.
     pub fn behind_ref(&self) -> Option<&Expr> {
         match &self.kind {

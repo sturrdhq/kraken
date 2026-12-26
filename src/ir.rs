@@ -3941,7 +3941,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Cast { expr: inner, ty } => {
                 let mut dummy = Vec::new();
                 let dst_ty = resolve_type_for_ir(self.registry, ty, &mut dummy);
-                let val = self.lower_expr(inner, None)?;
+                let val = self.lower_expr(inner, inner.cast_expects(&dst_ty))?;
                 let dst = self.new_local("_cast", dst_ty.clone());
                 self.emit(IrInst::Cast {
                     dst,
