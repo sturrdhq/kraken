@@ -7360,6 +7360,9 @@ impl<'a> CGenerator<'a> {
             IrInst::LinesNext { found, line, pos, text } => {
                 writeln!(self.out, "    v{found} = kr_lines_next(v{text}, &v{pos}, &v{line});").unwrap();
             }
+            IrInst::SplitNext { found, part, pos, text, separator } => {
+                writeln!(self.out, "    v{found} = kr_split_part(v{text}, v{separator}, &v{pos}, &v{part});").unwrap();
+            }
             IrInst::StrFromView { dst, view } => {
                 writeln!(self.out, "    v{dst} = kr_str_from_view(v{view});").unwrap();
             }
@@ -11701,6 +11704,13 @@ fn classify_inst_for_hoist(
             disq!(*pos);
             disq!(*text);
         }
+        IrInst::SplitNext { found, part, pos, text, separator } => {
+            disq!(*found);
+            disq!(*part);
+            disq!(*pos);
+            disq!(*text);
+            disq!(*separator);
+        }
         IrInst::StrFromView { dst, view } | IrInst::ViewAsStr { dst, view } => {
             disq!(*dst);
             disq!(*view);
@@ -11910,6 +11920,11 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         IrInst::TextNext { found, ch, pos, .. } => {
             on_def(*found);
             on_def(*ch);
+            on_def(*pos);
+        }
+        IrInst::SplitNext { found, part, pos, .. } => {
+            on_def(*found);
+            on_def(*part);
             on_def(*pos);
         }
         IrInst::LinesNext {
@@ -13149,6 +13164,11 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         IrInst::TextNext { pos, text, .. } | IrInst::LinesNext { pos, text, .. } => {
             on_read(*pos);
             on_read(*text);
+        }
+        IrInst::SplitNext { pos, text, separator, .. } => {
+            on_read(*pos);
+            on_read(*text);
+            on_read(*separator);
         }
         IrInst::StrFromView { view, .. } | IrInst::ViewAsStr { view, .. } => on_read(*view),
         IrInst::StrAsView { str_val, .. } => on_read(*str_val),

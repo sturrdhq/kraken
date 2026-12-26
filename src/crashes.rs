@@ -220,6 +220,7 @@ impl<'a> Crashes<'a> {
             | IrInst::MapEntry { .. }
             | IrInst::TextNext { .. }
             | IrInst::LinesNext { .. }
+            | IrInst::SplitNext { .. }
             | IrInst::StrFromView { .. }
             | IrInst::StrAsView { .. }
             | IrInst::ViewAsStr { .. }

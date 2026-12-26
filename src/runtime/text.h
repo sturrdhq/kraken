@@ -156,6 +156,15 @@ KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
     return true;
 }
 
+/* The same without a `KrSplit`: `*at` is where the next part starts. After the last one it is `KR_NOT_FOUND`. */
+KR_UNUSED static bool kr_split_part(KrStrView s, KrStrView separator, size_t* at, KrStrView* part) {
+    if (*at == KR_NOT_FOUND) return false;
+    KrSplit it = {.text = s, .separator = separator, .at = *at, .done = false};
+    kr_split_next(&it, part);
+    *at = it.done ? KR_NOT_FOUND : it.at;
+    return true;
+}
+
 /* ---- Building text: `StringBuilder` is a `KrStr` that grows ---- */
 
 /* Makes room for `extra` more bytes. The size at least doubles each time, so
