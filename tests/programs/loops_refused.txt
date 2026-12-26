@@ -467,3 +467,707 @@ fn main() {
     print(kept.len())
 }
 //> cannot mutably borrow `x.s` while it is mutably borrowed
+
+=== jumps_and_conditions_held
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (yes(n) else {
+            text = long(2)
+            break
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_for_iter
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        for x in (lots(n) else {
+            text = long(2)
+            break
+        }) { print(x) }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_change_before_for
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        text = long(2)
+        for x in (lots(n) else { break }) { print(x) }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_continue
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let mut n = 1
+    while n < 9 {
+        print(first)
+        n += 1
+        while (yes(n) else {
+            text = long(2)
+            continue
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(text)
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_new_value_skipped_for
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let mut first: &str = text[..9]
+    let mut n = 1
+    while n < 9 {
+        text = long(2)
+        for x in (lots(n) else { break }) { print(x) }
+        first = "x"
+        n += 1
+    }
+    print(first)
+    print(text)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_two_deep
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (yes(
+            (yes(n) else {
+                text = long(2)
+                break
+            }),
+        ) else 1) >
+            3
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_when_in_condition
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (when n {
+            5 { 7 }
+            _ {
+                text = long(2)
+                break
+            }
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_loop_in_for
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    for q in 0..2 {
+        while (yes(q) else {
+            text = long(2)
+            break
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_sometimes_a_break
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (when n {
+            1 {
+                text = long(2)
+                if n == 1 { break }
+                7
+            }
+            _ { 8 }
+        }) >
+            9
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_sometimes_continue
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let mut n = 1
+    while n < 9 {
+        print(first)
+        n += 1
+        while (when n {
+            2 {
+                text = long(2)
+                if n == 2 { continue }
+                7
+            }
+            _ { 8 }
+        }) >
+            9
+        { print("i") }
+        return
+    }
+    print(text)
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_ok_unused
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    print(first)
+    while n < 9 {
+        while (yes(n) else {
+            text = long(2)
+            break
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_moved_then_break
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let n = 1
+    while n < 9 {
+        while (yes(n) else {
+            eat(text)
+            break
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_moved_then_continue
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let mut n = 1
+    while n < 9 {
+        print(text)
+        n += 1
+        while (yes(n) else {
+            eat(text)
+            continue
+        }) >
+            3
+        { print("i") }
+        return
+    }
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_pointer_then_break
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut k: &str = "z"
+    let mut text = long(1)
+    let n = 1
+    while n < 9 {
+        while (yes(n) else {
+            k = text[..9]
+            break
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    text = long(2)
+    print(k, text)
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_pointer_then_continue
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut k: &str = "z"
+    let mut text = long(1)
+    let mut n = 1
+    while n < 9 {
+        text = long(n)
+        print(k)
+        n += 1
+        while (yes(n) else {
+            k = text[..9]
+            continue
+        }) >
+            3
+        { print("i") }
+        return
+    }
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_while_true_no_return
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn f(n: int) -> str { while true { while (yes(n) else { break }) > 3 { return long(3) } } }
+
+fn main() { print(f(1)) }
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_no_loop_around_break
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn main() {
+    let n = 1
+    while (yes(n) else { break }) > 3 { print("i") }
+    print("end")
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_no_loop_around_continue
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn main() {
+    let n = 1
+    while (yes(n) else { continue }) > 3 { print("i") }
+    print("end")
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_ok_closes_on_break
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+struct D {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn main() {
+    let mut n = 1
+    while n < 3 {
+        let d = D(name: long(n))
+        while (yes(n) else {
+            let e = D(name: str("inner"))
+            print("leave", e.name)
+            break
+        }) >
+            3
+        {
+            let g = D(name: str("never"))
+            print("i")
+        }
+        n += 1
+        print("not here")
+    }
+    print("end")
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_ok_closes_on_continue
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+struct D {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn main() {
+    let mut n = 1
+    while n < 3 {
+        n += 1
+        let d = D(name: long(n))
+        while (yes(n) else {
+            let e = D(name: str("inner"))
+            print("leave", e.name)
+            continue
+        }) >
+            3
+        { print("i") }
+        print("not here")
+    }
+    print("end")
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_ok_moved_inner_state
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let mut n = 1
+    while n < 9 {
+        while (yes(n) else {
+            eat(text)
+            break
+        }) >
+            3
+        { print("i") }
+        print(text)
+        n += 1
+    }
+    print("end")
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_moved_in_for_iter
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let n = 1
+    while n < 9 {
+        for x in (lots(n) else {
+            eat(text)
+            break
+        }) { print(x) }
+        return
+    }
+    print(text)
+}
+//> `text` may have already been moved
+
+=== jumps_and_conditions_while_true_for_iter
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn f(n: int) -> str { while true { for x in (lots(n) else { break }) { return long(x) } } }
+
+fn main() { print(f(1)) }
+//> `f` does not return a value on every path
+
+=== jumps_and_conditions_moved_when_subject
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let n = 1
+    while n < 9 {
+        when (yes(n) else {
+            eat(text)
+            break
+        }) {
+            5 { print("i") }
+            _ {}
+        }
+        return
+    }
+    print(text)
+}
+//> `text` may have already been moved
+
+=== jumps_and_conditions_moved_if_condition
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let n = 1
+    while n < 9 {
+        if (yes(n) else {
+            eat(text)
+            break
+        }) >
+            3
+        {
+            print("i")
+        }
+        return
+    }
+    print(text)
+}
+//> `text` may have already been moved
+
+=== jumps_and_conditions_moved_in_body_then_cond
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn eat(s: str) { print("eat", s) }
+
+fn main() {
+    let text = long(1)
+    let n = 1
+    for q in 0..3 {
+        while (yes(n) else { continue }) > 3 { print("i") }
+        print(text)
+    }
+    eat(text)
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_a_value_that_closes
+struct Guard {
+    text: &str
+
+    auto fn close(self) { print("closes", self.text) }
+}
+
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn main() {
+    let mut text = str("one")
+    let n = 1
+    while n < 9 {
+        let guard = Guard(text: &text)
+        for x in (lots(n) else {
+            text = str("new")
+            break
+        }) { print(x) }
+        return
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== jumps_and_conditions_a_list_inside_a_condition
+fn lots(n: int) -> [int]? {
+    if n > 100 { return [n] }
+    return none
+}
+
+fn main() {
+    let mut n = 0
+    while n < 9 {
+        n += 1
+        while ({
+            for x in (lots(n) else { continue }) { print(x) }
+            n
+        }) > 3 { print("inner") }
+    }
+}
+//> `continue` in the condition of a `while`
+
+=== jumps_and_conditions_an_if_inside_a_condition
+fn main() {
+    let mut n = 0
+    while n < 9 {
+        n += 1
+        while ({
+            if n > 4 { break }
+            n
+        }) > 3 { print("inner") }
+    }
+}
+//> `break` in the condition of a `while`
+
+=== jumps_and_conditions_the_condition_of_a_loop_in_a_condition
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn main() {
+    let mut n = 0
+    while ({
+        while n < 3 {
+            n += 1
+            while (yes(n) else { break }) > 3 { print("inner") }
+        }
+        n
+    }) > 3 { print("outer") }
+}
+//> `break` in the condition of a `while`

@@ -627,6 +627,8 @@ struct FnChecker<'a> {
     block_depth: usize,
     /// Recorded `break` and `continue` states for active loops.
     loop_frames: Vec<LoopFrame>,
+    /// How many loops are around the `while` whose condition is being checked. A `break` can't leave one of them there.
+    condition_at: Option<usize>,
     /// Temporary locks held by `for` loops, multi-arg calls, and two-phase mutations.
     scoped_locks: Vec<ScopedLock>,
     next_lock: usize,
@@ -723,6 +725,7 @@ impl<'a> FnChecker<'a> {
             held_outside: Vec::new(),
             block_depth: 1,
             loop_frames: Vec::new(),
+            condition_at: None,
             scoped_locks: Vec::new(),
             next_lock: 0,
             open_temps: Vec::new(),
