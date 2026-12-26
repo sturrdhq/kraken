@@ -245,6 +245,17 @@ fn with_errors(
         .cloned()
         .partition(|l| l.severity == Severity::Error);
     remove_allowed(src, &mut lints);
+    // After `grow(&xs)`, which has to be `grow(&mut xs)`, `xs` does need its `mut`. So this has to
+    // wait until the function has no errors.
+    let is_open = |at: Span| {
+        let mut around = program.items.iter().flat_map(bodies);
+        let body = around.find(|body| body.start <= at.start && at.end <= body.end);
+        body.is_some_and(|body| {
+            let mut spans = errors.iter().map(|error| error.span);
+            spans.any(|span| body.start <= span.start && span.end <= body.end)
+        })
+    };
+    lints.retain(|lint| lint.rule != "unused-mut" || !is_open(lint.span));
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
@@ -300,6 +311,14 @@ fn with_errors(
         lint.fix = lint.fix.take().or(fix);
     }
     lints
+}
+
+/// The functions and tests in an item.
+fn bodies(item: &Item) -> Vec<Span> {
+    match item {
+        Item::Test(test) => vec![test.span],
+        _ => item.functions().iter().map(|f| f.span).collect(),
+    }
 }
 
 /// The function or constant that nothing uses.
@@ -821,6 +840,7 @@ impl Style {
 
 fn as_diagnostic(lint: &Lint) -> Diagnostic {
     Diagnostic {
+        code: lint.code,
         labels: lint.labels.clone(),
         notes: lint.notes.clone(),
         help: lint.help.clone(),
@@ -1053,6 +1073,35 @@ fn all() -> int fails str {
         let src = format!("{CLOSES}\nfn main() {{\n    let mut a = make(1)\n}}\n");
         let after = fixed(&src, "unused-mut");
         assert!(after.ends_with("    let a = make(1)\n}\n"), "{after}");
+    }
+
+    /// What has to change in a function with an error isn't known yet.
+    #[test]
+    fn mut_in_a_function_with_an_error() {
+        const START: &str = "fn grow(xs: &mut [int]) { xs.push(1) }\n\n";
+        let muts = |src: &str| {
+            let lints = lints(&format!("{START}{src}"));
+            lints.iter().filter(|l| l.rule == "unused-mut").count()
+        };
+        for (line, want) in [
+            ("grow(&mut xs)", 0),
+            ("grow(&xs)", 0),
+            ("grow(xs)", 0),
+            ("let all = &xs\n    all.push(2)", 0),
+            ("print(xs)", 1),
+        ] {
+            for start in ["fn main()", "test \"grows\""] {
+                let src = format!("{start} {{\n    let mut xs = [1]\n    {line}\n}}\n");
+                assert_eq!(muts(&src), want, "{src}");
+            }
+            let src = format!(
+                "struct A {{\n    fn go(&self) {{\n        let mut xs = [1]\n        {line}\n    }}\n}}\n"
+            );
+            assert_eq!(muts(&src), want, "{src}");
+        }
+        // An error in another function says nothing about this one.
+        let src = "fn main() {\n    let mut a = 1\n    print(a)\n}\n\nfn other() { let mut b = 1; print(b + \"\") }\n";
+        assert_eq!(muts(src), 1);
     }
 
     /// Nothing has to call an `auto fn close`, because it runs by itself.
@@ -1863,6 +1912,28 @@ fn all() -> int fails str {
         assert_eq!(of("nme", Some("a"), Some("b")), (some("a"), own.clone()));
         // Nobody needs to read the same thing twice.
         assert_eq!(of("nme", own.as_deref(), None), (None, own));
+    }
+
+    /// The same codes as in `kraken check`. A warning has a rule instead.
+    #[test]
+    fn errors_have_their_code_in_the_json() {
+        let src = "fn main() {\n    let a = 1\n    print(nothing)\n}\n";
+        let top = std::env::temp_dir().join(format!("kraken_codes_{}", std::process::id()));
+        fs::create_dir_all(&top).expect("a new folder");
+        let path = top.join("main.kr").to_string_lossy().into_owned();
+        fs::write(&path, src).expect("writes");
+        let report = run(&path, false, &Style { color: false });
+        let codes = report.json.iter().map(|json| {
+            let get = |key| json.get(key).as_str().unwrap_or("-").to_string();
+            (get("severity"), get("rule"), get("code"))
+        });
+        let want = [
+            ("warning", "unused-variable", "-"),
+            ("error", "-", "unknown-variable"),
+        ];
+        let want = want.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+        assert_eq!(codes.collect::<Vec<_>>(), want);
+        fs::remove_dir_all(&top).expect("can be removed");
     }
 
     /// The same words and codes as in the other commands.
