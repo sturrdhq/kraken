@@ -24,6 +24,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -56,12 +57,20 @@ NORMAL_PANIC_RE = re.compile(
 
 
 def run_cmd(cmd, cwd=None, timeout=600):
+    """Runs a fuzzer. If it takes too long, what it had already printed still counts."""
     t0 = time.time()
+    # In a group of its own, so that what it has started ends with it, also when this script is stopped.
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 1, "", f"it did not end in {timeout} s", time.time() - t0
-    return p.returncode, p.stdout, p.stderr, time.time() - t0
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return 1, out, f"it did not end in {timeout} s\n{err}", time.time() - t0
+    except BaseException:
+        os.killpg(p.pid, signal.SIGKILL)
+        raise
+    return p.returncode, out, err, time.time() - t0
 
 
 def check_output_for_failures(name, rc, out, err, extra_checks, count):
@@ -90,14 +99,15 @@ USUAL = {
     "methodfuzz": (RESULTS, 1, 0.5),
     "fnfuzz": (RESULTS, 1, 0.5),
     "fnfits": (r"^(?P<all>\d+) pairs of a function and a type", 1, 0),
-    "padfuzz": (RESULTS, 1, 0.1),
+    "padfuzz": (RESULTS, 1, 0.05),
     "closefuzz": (RESULTS, 1, 0.5),
     "takefuzz2": (SOME, 40, 0.2),
     "movefuzz": (SOME, 1, 0.8),
     "iterfuzz": (SOME, 40, 0.15),
     "eqfuzz": (SOME, 12, 0.8),
     "mixfuzz": (SOME, 80, 0.03),
-    "camefuzz": (SOME, 30, 0.03),
+    # It leaves out programs whose helpers the compiler refuses: 10 seeds gave 257 to 365.
+    "camefuzz": (SOME, 15, 0.03),
     "listfuzz": (SOME, 12, 0.8),
     "orderfuzz": (SOME, 80, 0.1),
     "partfuzz": (SOME, 80, 0.2),
@@ -224,7 +234,7 @@ def check_flowfuzz(out):
 def check_pairs(out):
     """For the fuzzers that write each program twice."""
     problems = []
-    m = re.search(r"^(\{.*\}) \| \d+ pairs compared", out, re.M)
+    m = re.search(r"^(\{.*\}) \| (\d+) pairs compared", out, re.M)
     if not m:
         problems.append("missing summary line")
     else:
@@ -235,6 +245,8 @@ def check_pairs(out):
         elif not accepted:
             # The others cut their programs down until they are accepted.
             problems.append("no program was accepted")
+        if int(m.group(2)) < accepted:
+            problems.append(f"only {m.group(2)} pairs compared in {accepted} programs")
     for line in out.splitlines():
         if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY|EXIT)", line):
             problems.append(line.strip())
@@ -442,6 +454,9 @@ def main():
         help="Keep temporary output directory after running",
     )
     args = ap.parse_args()
+    # Ctrl-C raises an exception already. These two would end this script, and leave the fuzzer running.
+    for stop in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(stop, lambda number, _: sys.exit(128 + number))
 
     kraken = os.path.abspath(args.kraken)
     if not os.path.isfile(kraken):
