@@ -1,13 +1,17 @@
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix, Token, TokenKind};
 
-/// Tokenizes Kraken source text, returning all tokens on success or all lex diagnostics on failure.
+mod invisible;
+
+pub use invisible::{INVISIBLE, first_invisible, made_visible};
+
+/// Tokenizes Kraken source text, returning all tokens on success or the lex diagnostics on failure.
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let (tokens, diagnostics) = lex_with_recovery(src);
     if diagnostics.is_empty() {
         Ok(tokens)
     } else {
-        Err(diagnostics)
+        Err(first_invisible(diagnostics))
     }
 }
 
@@ -394,7 +398,13 @@ impl<'a> Lexer<'a> {
                 // Unknown character
                 _ => {
                     let ch = self.bump_char().unwrap();
-                    self.error(format!("unexpected character `{ch}`"), start, self.pos);
+                    match invisible::diagnose(self.src, start, ch) {
+                        Some(problem) => {
+                            self.pos = problem.span.end;
+                            self.diagnostics.push(problem);
+                        }
+                        None => self.error(format!("unexpected character `{ch}`"), start, self.pos),
+                    }
                 }
             }
         }

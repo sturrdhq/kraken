@@ -324,6 +324,7 @@ impl Loader<'_> {
         if errors.is_empty() {
             errors = wrong;
         }
+        let errors = lexer::first_invisible(errors);
         LoadedFile {
             source: SourceFile::new(path.to_string_lossy(), text),
             path,

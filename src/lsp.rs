@@ -25,7 +25,7 @@ use crate::ast::{
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
-use crate::lexer;
+use crate::lexer::{self, INVISIBLE};
 use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
@@ -1490,8 +1490,12 @@ impl Doc {
     /// that are about characters, and not about words.
     fn parsed(uri: &str, src: String) -> (Doc, usize) {
         let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
-        let unreadable = syntax_errors.len();
-        let (mut program, errors) = parser::parse_with_recovery(&tokens);
+        let unreadable = lexer::first_invisible(syntax_errors.clone()).len();
+        let (mut program, mut errors) = parser::parse_with_recovery(&tokens);
+        // `us|er` with something invisible at the `|` is two names for the parser, but only one mistake.
+        let hidden = syntax_errors.iter().filter(|e| e.code == Some(INVISIBLE));
+        let cuts: HashSet<usize> = hidden.map(|e| e.span.end).collect();
+        errors.retain(|error| !cuts.contains(&error.span.start));
         let text = Text::new(uri.to_string(), src, 0);
         if !errors.is_empty() {
             // The imports have to be the ones that the loader found.
@@ -1818,6 +1822,20 @@ impl Doc {
                 let title = format!("Allow `{}` here", lint.rule);
                 let edits = vec![self.edit(Span::new(at, at), &comment)];
                 actions.push(action(&title, workspace_edit(&self.text.uri, edits), false));
+            }
+        }
+        if is_open || asks_for(QUICK_FIX) {
+            let mut all = Vec::new();
+            let mut titles = HashSet::new();
+            for (span, fix) in lint::invisible(&self.text.src, &self.syntax_errors) {
+                all.extend(fix.edits.iter().cloned());
+                if span.start <= end && start <= span.end && titles.insert(fix.title.clone()) {
+                    actions.push(action(&fix.title, here(fix.edits), true));
+                }
+            }
+            if !titles.is_empty() && all.len() > 1 {
+                let title = format!("Put all {} invisible characters in this file right", all.len());
+                actions.push(action(&title, here(all), false));
             }
         }
         // Two problems can have the same answer.
@@ -6267,6 +6285,49 @@ fn return_it() {}
         actions
             .map(|a| (text(a, "title"), text(a, "kind"), after(a)))
             .collect()
+    }
+
+    /// Code from a web page has spaces that look normal. One answer repairs one place, another the whole file.
+    #[test]
+    fn invisible_characters() {
+        let src = "fn main() {\n\u{A0} \u{A0} let user\u{200B}_name\u{A0}= \"a\u{A0}b\"\n    print(user_name)\u{2028}}\n";
+        let messages = |src: &str| {
+            let problems = read(src.to_string()).problems().into_iter();
+            let message = |p: Json| p.get("message").as_str().unwrap_or_default().to_string();
+            problems.map(message).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            messages(src),
+            [
+                "these are no-break spaces (U+00A0), not normal spaces\nhelp: replace them with normal spaces",
+                "this is a zero-width space (U+200B), which is invisible\nhelp: delete it",
+                "this is a no-break space (U+00A0), not a normal space\nhelp: replace it with a normal space",
+                "this is a line separator (U+2028), not a normal line break\nhelp: start a new line instead",
+            ]
+        );
+        let offers = offered(src, &[]);
+        let titles: Vec<&str> = offers.iter().map(|o| &o.0[..]).collect();
+        assert_eq!(
+            titles,
+            [
+                "Replace the no-break spaces",
+                "Delete the zero-width space",
+                "Replace the no-break space",
+                "Replace the line separator",
+                "Put all 5 invisible characters in this file right",
+            ]
+        );
+        let first = src.replacen("\u{A0} \u{A0} ", "    ", 1);
+        assert_eq!(offers[0].2, first);
+        // The one inside the text stays.
+        let all = "fn main() {\n    let user_name = \"a\u{A0}b\"\n    print(user_name)\n}\n";
+        assert_eq!(offers[4].2, all);
+        assert_eq!(messages(all), [""; 0]);
+        // With only one, there is only one answer. Other mistakes are still shown.
+        let one = "fn main() {\n    let\u{A0}x = \n}\n";
+        assert_eq!(offered(one, &["quickfix"]).len(), 1);
+        assert_eq!(messages(one).len(), 2);
+        assert_eq!(offered(one, &["source"]), []);
     }
 
     #[test]
