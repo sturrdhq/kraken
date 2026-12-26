@@ -4279,8 +4279,8 @@ fn to_refs(list: &mut List) -> [&mut [int]] {
     let mut place = Place(list: list)                                   //-
     let mut one = list                                                  //+
     while true {
-        result.push(&mut place.list.value)                              //! OK cannot use `place.list` while it is mutably borrowed | cannot mutably borrow `place.list` while it is mutably borrowed
-        let next = &mut place.list.next else { return result }          //! OK cannot use `place.list` while it is mutably borrowed | cannot mutably borrow `place.list` while it is mutably borrowed
+        result.push(&mut place.list.value)                              //! OK cannot use `place.list` while it is mutably borrowed
+        let next = &mut place.list.next else { return result }          //! OK cannot use `place.list` while it is mutably borrowed
         place.list = next                                               //! OK cannot mutate `place.list` while it is mutably borrowed | cannot store a borrow of `place` into `place` itself
         let now = one                                                   //+
         result.push(&mut now.value)                                     //+
