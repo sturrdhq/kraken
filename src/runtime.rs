@@ -123,6 +123,32 @@ KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t id
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
+    KR_PANIC_SHOW(at, "not enough memory for %zu more %s", more, more == 1u ? one : many);
+}
+
+/* False if the system refuses so much memory. It only refuses very large sizes: macOS gives a program far more than the
+ * computer has, as long as nobody writes to it. */
+KR_UNUSED KR_NOINLINE static bool kr_can_have(size_t bytes) {
+    if (bytes < (size_t)1 << 30) return true;
+    void* volatile p = malloc(bytes);
+    bool can = p != NULL;
+    free(p);
+    return can;
+}
+
+/* The new size of a list or a text with `len` of `cap` items that needs room for `more`. If it had room before, it gets at
+ * least twice as much, so that many small calls aren't slow. */
+KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) {
+    size_t most = SIZE_MAX / 2u / size;
+    if (len <= most && more <= most - len) {
+        size_t room = len + more;
+        if (cap <= most / 2u && room < cap * 2u) room = cap * 2u;
+        if (kr_can_have(room * size)) return room;
+    }
+    kr_panic_room(more, one, many, at);
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
 }
