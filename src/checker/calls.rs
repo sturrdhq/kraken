@@ -825,8 +825,12 @@ impl<'a> FnChecker<'a> {
             })
             .collect()
         };
+        // A new value goes away after the statement, so a built-in method without a result does nothing for it.
+        // What a method stores in it isn't followed, so it must not be able to hold a borrow.
+        let is_lost = sig.places.name == Span::default() && sig.return_type == Type::Void;
+        let can_change_new = !is_lost && !self.registry.contains_borrow(self_ty.behind_pointers());
         let Some(p) = &place else {
-            if mutable {
+            if mutable && !can_change_new {
                 let found = self.cannot_change(Change::Call(method), None, span);
                 self.report(found);
             }
@@ -841,7 +845,7 @@ impl<'a> FnChecker<'a> {
             };
         };
 
-        if mutable && !p.mutable {
+        if mutable && !p.mutable && !(p.is_temporary() && can_change_new) {
             let found = self.cannot_change(Change::Call(method), Some(p), span);
             // A generic method can be fine with other types.
             let code = if p.through_immutable_ref { "read-only-borrow" } else { "receiver-not-mutable" };
@@ -1961,17 +1965,12 @@ impl<'a> FnChecker<'a> {
             // In generic code, a copy of a `T` is a `T`, also where that is a pointer.
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
-            let out_ty = match &recv.ty {
-                ty if is_whole => ty.clone(),
-                Type::StrView => Type::Str,
-                Type::Ref {
-                    mutable: false,
-                    inner,
-                } => (**inner).clone(),
-                other => other.clone(),
-            };
+            let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
             if !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
+                let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
+                    if self.registry.can_explicit_copy(inner)));
+                let found = found.with_some_help(behind.map(|p| format!("to copy what is behind it, write `(*{p}).copy()`")));
                 self.report(found);
                 return ExprInfo::error();
             }
@@ -1980,8 +1979,14 @@ impl<'a> FnChecker<'a> {
                 self.check_place_not_locked(p, false, "copy", object.span);
             }
 
-            if matches!(recv.ty, Type::Ref { mutable: false, .. }) && !is_whole {
-                return self.copy_of_target(&recv, out_ty, object.span);
+            if out_ty != recv.ty || matches!(recv.ty, Type::Ref { .. }) && !is_whole {
+                let mut from = recv;
+                if let Type::Optional(pointer) = &from.ty {
+                    let pointer = (**pointer).clone();
+                    self.materialize_place_value(&mut from);
+                    from = ExprInfo { ty: pointer, place: None, ..from };
+                }
+                return self.copy_of_target(&from, out_ty, object.span);
             }
             let (value_depth, borrowed_vars) = if self.registry.contains_borrow(&out_ty) {
                 let mut val = recv.clone();
@@ -2003,6 +2008,7 @@ impl<'a> FnChecker<'a> {
         let can_mutate_recv = deref_place
             .as_ref()
             .is_some_and(|p| p.mutable && !p.through_immutable_ref);
+        let can_take_out = can_mutate_recv || deref_place.as_ref().is_none_or(PlaceInfo::is_temporary);
 
         if let Type::List(item) = &base_ty
             && let Some(op) = ListOp::method(&method.name)
@@ -2264,7 +2270,7 @@ impl<'a> FnChecker<'a> {
                     ExprInfo::void()
                 }
                 "pop" => {
-                    if !can_mutate_recv {
+                    if !can_take_out {
                         let found = self.cannot_change(Change::Call("pop"), deref_place.as_ref(), object.span);
                         self.report(found.with_code("read-only-borrow"));
                     }
@@ -2316,6 +2322,7 @@ impl<'a> FnChecker<'a> {
                     let ref_ty = Type::make_ref(false, *elem_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
+                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
                         value_depth: recv_borrow_depth,
                         borrowed_vars: recv_borrows,
                         ..ExprInfo::error()
@@ -2398,6 +2405,7 @@ impl<'a> FnChecker<'a> {
                     let ref_ty = Type::make_ref(false, *elem_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
+                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
                         value_depth: recv_borrow_depth,
                         borrowed_vars: recv_borrows,
                         ..ExprInfo::error()
@@ -2465,13 +2473,14 @@ impl<'a> FnChecker<'a> {
                     let ref_ty = Type::make_ref(false, *v_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
+                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
                         value_depth: recv_borrow_depth,
                         borrowed_vars: recv_borrows,
                         ..ExprInfo::error()
                     }
                 }
                 "remove" => {
-                    if !can_mutate_recv {
+                    if !can_take_out {
                         let found = self.cannot_change(Change::Call("remove"), deref_place.as_ref(), object.span);
                         self.report(found.with_code("read-only-borrow"));
                     }
@@ -2631,7 +2640,8 @@ impl<'a> FnChecker<'a> {
     pub(super) fn copy_of_target(&mut self, from: &ExprInfo, ty: Type, at: Span) -> ExprInfo {
         let mut found = (0, Vec::new());
         if self.registry.contains_borrow(&ty) {
-            found = (from.value_depth, from.borrowed_vars.clone());
+            // The pointers inside a temporary value can live longer than the value.
+            found = (from.beyond_depth.unwrap_or(from.value_depth), from.borrowed_vars.clone());
             let (_, target) = self.auto_deref_place(from, at);
             if let Some(p) = target.filter(|p| p.place_depth <= self.block_depth) {
                 let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(&p), false);

@@ -624,7 +624,7 @@ fn main() {
     let n = f(&U(name: &a, city: str("ccccccccccccccccccccccccccccccc")))
     print(n)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `n` still needs it
 
 === from_field_store
 struct U { name: str, city: str }

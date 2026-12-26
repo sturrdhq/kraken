@@ -253,7 +253,7 @@ fn main() {
     let x = id(f"a{1}")
     print(x)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `x` still needs it
 
 === formatted_text_changed_while_read
 fn change(s: &mut str) -> int {
@@ -443,3 +443,249 @@ fn main() { print(2.5.min()) }
 === trunc_of_an_integer
 fn main() { print(5.trunc()) }
 //> `i64` has no method `trunc`
+
+=== temporary__item_without_a_copy
+import "std/os"
+
+fn main() {
+    let x = os.args().get(1) else { return }
+    print(x)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__in_a_struct
+struct Keep {
+    text: str
+
+    fn all(&self) -> [&str] { return [&self.text] }
+
+    fn view(&self) -> View { return View(text: &self.text) }
+
+    fn find(&self) -> &str? { return &self.text }
+
+    fn grow(&mut self) -> &str {
+        self.text.push('x')
+        return &self.text
+    }
+}
+
+struct View { text: &str }
+
+fn keep() -> Keep { return Keep(text: str("some text")) }
+
+fn main() {
+    let x = keep().view()
+    print(x.text)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__in_an_optional
+struct Keep {
+    text: str
+
+    fn all(&self) -> [&str] { return [&self.text] }
+
+    fn view(&self) -> View { return View(text: &self.text) }
+
+    fn find(&self) -> &str? { return &self.text }
+
+    fn grow(&mut self) -> &str {
+        self.text.push('x')
+        return &self.text
+    }
+}
+
+struct View { text: &str }
+
+fn keep() -> Keep { return Keep(text: str("some text")) }
+
+fn main() {
+    let x = keep().find() else { return }
+    print(x)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__in_a_list
+struct Keep {
+    text: str
+
+    fn all(&self) -> [&str] { return [&self.text] }
+
+    fn view(&self) -> View { return View(text: &self.text) }
+
+    fn find(&self) -> &str? { return &self.text }
+
+    fn grow(&mut self) -> &str {
+        self.text.push('x')
+        return &self.text
+    }
+}
+
+struct View { text: &str }
+
+fn keep() -> Keep { return Keep(text: str("some text")) }
+
+fn main() {
+    let x = keep().all().copy()
+    print(x)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__copied_pointer_from_a_list
+struct Keep {
+    text: str
+
+    fn all(&self) -> [&str] { return [&self.text] }
+
+    fn view(&self) -> View { return View(text: &self.text) }
+
+    fn find(&self) -> &str? { return &self.text }
+
+    fn grow(&mut self) -> &str {
+        self.text.push('x')
+        return &self.text
+    }
+}
+
+struct View { text: &str }
+
+fn keep() -> Keep { return Keep(text: str("some text")) }
+
+fn main() {
+    let x = keep().all().get(0).copy() else { return }
+    print(x)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__popped_pointer
+struct Keep {
+    text: str
+
+    fn all(&self) -> [&str] { return [&self.text] }
+
+    fn view(&self) -> View { return View(text: &self.text) }
+
+    fn find(&self) -> &str? { return &self.text }
+
+    fn grow(&mut self) -> &str {
+        self.text.push('x')
+        return &self.text
+    }
+}
+
+struct View { text: &str }
+
+fn keep() -> Keep { return Keep(text: str("some text")) }
+
+fn main() {
+    let x = keep().all().pop() else { return }
+    print(x)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__result_of_a_change
+struct Keep {
+    text: str
+
+    fn all(&self) -> [&str] { return [&self.text] }
+
+    fn view(&self) -> View { return View(text: &self.text) }
+
+    fn find(&self) -> &str? { return &self.text }
+
+    fn grow(&mut self) -> &str {
+        self.text.push('x')
+        return &self.text
+    }
+}
+
+struct View { text: &str }
+
+fn keep() -> Keep { return Keep(text: str("some text")) }
+
+fn main() {
+    let x = keep().grow()
+    print(x)
+}
+//> this value is gone after this statement, but `x` still needs it
+
+=== temporary__keeps_a_borrow
+struct Names {
+    all: [&str]
+
+    fn add(&mut self from name, name: &str) -> &mut Names {
+        self.all.push(name)
+        return self
+    }
+
+    fn count(&self) -> usize { return self.all.len() }
+}
+
+fn eat(name: str) -> usize { return name.len() }
+
+fn main() {
+    let name = str("Ada")
+    print(Names(all: []).add(&name).count() + eat(name) + 1)
+}
+//> cannot call `.add()` on a temporary value
+
+=== temporary__open_while_its_error_is_used
+struct Guard {
+    names: &mut [str]
+
+    fn load(&self) -> int fails str { fail str("few") }
+
+    auto fn close(self) { self.names.push(str("closed")) }
+}
+
+fn main() {
+    let mut names = [str("a")]
+    let n = Guard(names: &mut names).load() else e {
+        names.push(e)
+        return
+    }
+    print(n)
+}
+//> cannot push into `names` while it is mutably borrowed
+
+=== copy__pointer_in_a_list_stays_a_pointer
+fn eat(text: str) { print(text) }
+
+fn main() {
+    let text = str("a b")
+    let words = text.split(" ")
+    let word = words.get(0).copy() else { return }
+    eat(text)
+    print(word)
+}
+//> cannot move `text` while it is borrowed
+
+=== copy__while_it_is_changed
+fn main() {
+    let mut names = [str("a")]
+    let first = &mut names[0]
+    let copied = names.get(0).copy() else { return }
+    first.push('b')
+    print(copied)
+}
+//> cannot use `names` while it is mutably borrowed
+
+=== copy__optional_mut_pointer
+fn f(name: &mut str?) -> bool { return name.copy() == none }
+
+fn main() {}
+//> cannot copy exclusive borrow `&mut str?`
+
+=== copy__optional_that_closes
+struct Log {
+    name: str
+
+    auto fn close(self) {}
+}
+
+fn main() {
+    let logs = [Log(name: str("a"))]
+    let log = logs.get(0).copy() else { return }
+    print(log.name)
+}
+//> cannot copy `&Log?`

@@ -634,3 +634,219 @@ fn main() {
 //> 0.5 0 1 nan 1.25
 //> 5 7
 //> 50 101
+
+=== copy_of_an_optional_pointer
+struct Node { name: str, next: Node? }
+
+struct Named { name: &str }
+
+fn first_of[T](xs: &[T]) -> T? { return xs.get(0).copy() }
+
+fn same[T](x: T?) -> T? { return x.copy() }
+
+fn found(xs: &[str], at: int) -> &str? { return xs.get(at) }
+
+fn main() {
+    let mut names = [str("first"), str("second")]
+    let name = names.get(1).copy() else { return }
+    let last = found(&names, 5).copy() else str("none")
+    let kept = found(&names, 0).copy()
+    names.clear()
+    print(name, last, kept == none)
+    let nodes = [Node(name: str("a"), next: Node(name: str("b"), next: none))]
+    let mut node = nodes.get(0).copy() else { return }
+    node.name = str("changed")
+    let next = &node.next else { return }
+    print(nodes[0].name, node.name, next.name)
+    let ages = [str("Ada"): 36]
+    print((ages.get("Ada").copy() else 0) + 1, ages.get("Bob").copy() else 0)
+    let line = "key=value"
+    let words = line.split("=")
+    let word = words.get(1).copy() else { return }
+    let view = [Named(name: line)].get(0).copy() else { return }
+    print(word, view.name, first_of(&words) else "", same(words.get(0).copy()) else "")
+    let rows = [[1, 2], [3]]
+    let mut row = rows.get(0).copy() else [0]
+    row.push(9)
+    print(rows, row)
+}
+//> second none false
+//> a changed b
+//> 37 0
+//> value key=value key key
+//> [[1, 2], [3]] [1, 2, 9]
+
+=== value_from_a_temporary
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Bag {
+    log: Log
+    items: [str]
+
+    fn first(&self) -> &str? { return self.items.get(0) }
+}
+
+fn bag(name: &str, n: int) -> Bag {
+    let mut items: [str] = []
+    for i in 0..n { items.push(f"{name}{i}") }
+    return Bag(log: Log(name: str(name)), items: items)
+}
+
+fn load(n: int) -> Bag fails str {
+    if n == 0 { fail str("empty") }
+    return bag("l", n)
+}
+
+fn returned(n: int) -> str { return bag("r", n).first().copy() else str("none") }
+
+fn tried(n: int) -> str fails str {
+    let name = (try load(n)).first().copy() else { fail str("nothing") }
+    return name
+}
+
+fn show(name: &str) { print("show", name) }
+
+fn main() {
+    let name = bag("a", 2).first().copy() else { return }
+    print(name)
+    for i in 0..2 {
+        let item = bag("b", i).items.get(0).copy() else {
+            print("no item")
+            continue
+        }
+        print(item)
+    }
+    show(bag("c", 1).first() else "none")
+    if bag("d", 1).first() != none { print("some") }
+    print(f"<{bag("e", 1).first().copy() else str("none")}>", returned(1), returned(0))
+    print(tried(1) else str("failed"), tried(0) else str("failed"))
+}
+//> close a
+//> a0
+//> close b
+//> no item
+//> close b
+//> b0
+//> show c0
+//> close c
+//> close d
+//> some
+//> close r
+//> close r
+//> <e0> r0 none
+//> close e
+//> close l
+//> l0 failed
+
+=== closed_before_the_else_block
+struct Out {
+    lines: [str]
+
+    fn take(&mut self) -> Taker { return Taker(out: self) }
+}
+
+struct Taker {
+    out: &mut Out
+
+    fn first(&self) -> str? { return self.out.lines.get(0).copy() }
+
+    fn load(&self) -> str fails &str {
+        if self.out.lines.len() < 3 { fail "few" }
+        return self.out.lines[2].copy()
+    }
+
+    auto fn close(self) { self.out.lines.push(str("closed")) }
+}
+
+fn taken(out: &mut Out) -> str {
+    let first = out.take().first() else {
+        out.lines.push(str("in else"))
+        return str("nothing")
+    }
+    return first
+}
+
+fn loaded(out: &mut Out) -> str {
+    let mut tries = 0
+    for i in 0..3 {
+        let line = out.take().load() else {
+            out.lines.push(f"try {i}")
+            tries += 1
+            continue
+        }
+        out.lines.push(f"after {tries}")
+        return line
+    }
+    return str("never")
+}
+
+fn main() {
+    let mut out = Out(lines: [])
+    print(taken(&mut out), out.lines)
+    print(taken(&mut out), out.lines)
+    let mut other = Out(lines: [])
+    print(loaded(&mut other), other.lines)
+}
+//> nothing ["closed", "in else"]
+//> closed ["closed", "in else", "closed"]
+//> closed ["closed", "try 0", "closed", "try 1", "closed", "after 2"]
+
+=== taken_out_of_a_temporary
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Counter {
+    n: int
+    names: [str]
+
+    fn next(&mut self) -> int {
+        self.n += 1
+        return self.n
+    }
+
+    fn add(&mut self, by: int) -> &mut Counter {
+        self.n += by
+        return self
+    }
+
+    fn show(&mut self) {
+        self.n += 1
+        print("count", self.n)
+    }
+}
+
+fn logs() -> [Log] {
+    return [Log(name: str("one")), Log(name: str("two")), Log(name: str("three"))]
+}
+
+fn counter() -> Counter { return Counter(n: 1, names: [str("a"), str("b")]) }
+
+fn ages() -> [str: int] { return [str("Ada"): 36] }
+
+fn main() {
+    let last = logs().pop() else { return }
+    print("have", last.name)
+    let middle = logs().remove(1) else { return }
+    print("have", middle.name)
+    print(counter().names.pop() else str("none"), ages().remove("Ada") else 0, [1, 2].pop() else 0)
+    print(counter().next(), counter().add(2).add(3).next())
+    counter().show()
+}
+//> close one
+//> close two
+//> have three
+//> close one
+//> close three
+//> have two
+//> b 36 2
+//> 2 7
+//> count 2
+//> close two
+//> close three
