@@ -338,8 +338,8 @@ fn main() {
     }
     print(n)
 }
-//> close h
 //> 2
+//> close h
 === a_name_that_is_used_outside_too
 struct Log {
     name: str
