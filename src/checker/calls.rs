@@ -973,7 +973,10 @@ impl<'a> FnChecker<'a> {
             let keeps = |b: &BorrowEntry| b.in_new > 0 && leads_to_more;
             borrows.extend(own.iter().filter_map(|b| if keeps(b) { Some(b.clone()) } else { self.borrow_or_lock(holder, b) }));
             if matches!(param_ty, Type::Ref { .. }) && !points_at_own {
-                depth = info.beyond_depth.unwrap_or(depth);
+                depth = match own.iter().any(|b| b.in_new > 0) {
+                    true => self.depth_behind(info),
+                    false => info.beyond_depth.unwrap_or(depth),
+                };
             }
         }
         let direct: Vec<Type> = if self.is_known_pointer(param_ty, info) {
@@ -1037,6 +1040,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn depth_behind(&self, info: &ExprInfo) -> usize {
         if let Some(depth) = info.beyond_depth {
             return depth;
+        }
+        if info.borrowed_vars.iter().any(|b| b.in_new > 0) {
+            return self.collect_content_borrows(&info.borrowed_vars, None, info.value_depth, false).1;
         }
         let targets = info.borrowed_vars.iter().filter(|b| !b.from_mut_reborrow);
         let depths = targets.map(|b| self.vars[b.target].value_depth);
