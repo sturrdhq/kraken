@@ -127,6 +127,7 @@ USUAL = {
     "newfuzz": (SOME, 80, 0),
     "libfuzz": (SOME, 80, 0),
     "jumpfuzz": (SOME, 60, 0.3),
+    "letfuzz": (SOME, 60, 0.3),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
@@ -337,16 +338,21 @@ def check_rust(out):
     return problems
 
 
-def check_jumps(out):
+def check_jumps(out, most=0.05):
     """For jumpfuzz.py. About half of its programs are right, and one in a hundred right ones is refused only by Kraken."""
     m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust, (\d+) are refused by both, (\d+) only by Kraken; (\d+) problems$", out, re.M)
     if not m:
         return ["missing summary line"]
     same, all_, both, only, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
-    if same < all_ * 0.3 or both < all_ * 0.1 or only > all_ * 0.05 or bad and not problems:
+    if same < all_ * 0.3 or both < all_ * 0.1 or only > all_ * most or bad and not problems:
         problems.append(m.group(0))
     return problems
+
+
+def check_lets(out):
+    """For letfuzz.py, where about two in a hundred programs are refused only by Kraken."""
+    return check_jumps(out, most=0.1)
 
 
 def check_split(out):
@@ -639,6 +645,11 @@ def main():
             "jumpfuzz",
             [py, os.path.join(FUZZ_DIR, "jumpfuzz.py"), kraken, os.path.join(tmp, "jump"), str(seed), str(cnt(12, 2))],
             check_jumps,
+        ),
+        (
+            "letfuzz",
+            [py, os.path.join(FUZZ_DIR, "letfuzz.py"), kraken, os.path.join(tmp, "let"), str(seed), str(cnt(12, 2))],
+            check_lets,
         ),
         (
             "libfuzz",

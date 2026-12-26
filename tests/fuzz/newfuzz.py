@@ -102,7 +102,8 @@ STEPS = {
     'closes': [('new', '(&E.v)', 'pointer'), ('any', 'E.look()', 'pointer'), ('pointer', '(&E.v)', 'pointer')],
     'list': [('any', '(&E[0])', 'pointer'), ('no name', '(E.pop() else { return })', 'new'), ('any', 'for X in E {', 'pointer'), ('new', 'for X in &E {', 'pointer'),
              ('any', 'for X in E[..] {', 'pointer'), ('any', '(&E[..][0])', 'pointer'), ('any', 'for X in try try_it(E) {', 'pointer'), ('any', 'for X in try_it(E) else { return } {', 'pointer')],
-    'optional': [('any', '(E else { return })', None), ('new', '((&E) else { return })', 'pointer'), ('any', 'let X = E else { return }; if yes() {', None)],
+    'optional': [('any', '(E else { return })', None), ('new', '((&E) else { return })', 'pointer'), ('any', 'let X = E else { return }; if yes() {', None),
+                 ('any', 'if let X = E {', None), ('new', 'if let X = &E {', 'pointer')],
     'enum': [('any', 'when E { Nil { } Has(X) {', None), ('new', 'when &E { Nil { } Has(X) {', 'pointer'), 
              ('any', '(when E { Nil { return } Has(X) { X } })', None), ('new', '(when &E { Nil { return } Has(X) { X } })', 'pointer')],
     'map': [('any', '(&E[1])', 'pointer'), ('any', 'for _, X in E {', 'pointer'), ('new', 'for _, X in &E {', 'pointer'), ('any', 'for _, X in try try_it(E) {', 'pointer'), ('no name', '(E.remove(1) else { return })', 'new')],
@@ -110,7 +111,8 @@ STEPS = {
 # These change nothing about the value.
 WRAPS = ['same(E)', 'same({ let q = E; q })', '(if yes() { E } else { E })', '(yes() ? E : E)', 'Two(v: E, w: 1).v', '([E].pop() else { return })', '(may(E) else { return })',
          '(try_it(E) else { return })', '(try try_it(E))', '(try_it(E) else err { fail err })', '(may(E) else { fail f"nothing {1 + 1}" })', '(when Ex.Has(E) { Has(q) { q } Nil { return } })', '{ let X = E; {', 'if yes() { let X = E; {',
-         'if let X = E; yes() {', 'if let X = E; !yes() { } else {', '(if let q = E; yes() { q } else { return })', '(if let n = 1; n > 0 { E } else { return })']
+         'if let X = E; yes() {', 'if let X = E; !yes() { } else {', '(if let q = E; yes() { q } else { return })', '(if let n = 1; n > 0 { E } else { return })',
+         'if let X = may(E) {', '(if let q = may(E) { q } else { return })']
 # How a function gives the value E back: what comes after the type, what its body does, and what the caller writes around the call. After
 # `fail` the value is the error, so it has a name in the block of the caller.
 LEAVES = {
@@ -159,6 +161,7 @@ READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 
          # A variable in front of a condition. The change is in the condition or in one of the blocks.
          'if let k = K; (I) >= 0 { print("<", k) }', 'if let k = K; (I) < 0 { } else { print("<", k) }', 'if let k = K; yes() { C; print("<", k) }', 'if let k = [K]; !yes() { } else if (I) >= 0 { print("<", k[0]) }',
          'print("<", (if let k = K; (I) >= 0 { k } else { "" }))', 'if let k = K; k.starts_with("the") { let n = I; print("<", k); m += n - n }',
+         'if let k = may(K) { C; print("<", k) }', 'print("<", (if let k = may(K) { C; k } else { "" }))',
          # The text methods and `when` over a text, with the change in an argument, or with a part of the text that is kept.
          'print("<", K.replace("zz", f"{(I)}"[..]))', 'print("<", K.replace(keep("zz", I), ""))', 'print("<", [K, keep("", I)].join(""))', 'print("<", [K, ""].join(keep("", I)))',
          'print("<", K.split(keep("zz", I))[0])', 'let k = K.trim(); C; print("<", k)', 'let k = K.split("zz"); C; print("<", k[0])', 'let k = K.lines(); C; for y in k { print("<", y) }',
@@ -172,7 +175,7 @@ READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 
 BRANCHES = ['(when E { Has(X) { B } Nil { $ } })', '(when E { Nil { return } Has(X) { let b = B; b } })', '(when Ex.Has(E) { Has(X) { B } Nil { $ } })', '(when Ex.Has(E) { Nil { $ } Has(X) { let b = B; b } })',
             '(when Ex.Has(Ex.Has(E)) { Has(o) { when o { Has(X) { B } Nil { $ } } } Nil { $ } })', '{ let X = E; B }', '(if yes() { let X = E; B } else { $ })', '(yes() ? { let X = E; B } : $)', '(when m { 0 { let X = E; B } _ { $ } })',
             '(yes() ? (when Ex.Has(E) { Has(X) { B } Nil { $ } }) : $)', '(when (may(Ex.Has(E)) else { return }) { Has(X) { B } Nil { $ } })', '(if let X = E; yes() { B } else { $ })', '(if let X = E; !yes() { $ } else { B })',
-            '(if let n = 0; n > 0 { $ } else if let X = E; n == 0 { B } else { $ })']
+            '(if let n = 0; n > 0 { $ } else if let X = E; n == 0 { B } else { $ })', '(if let X = may(E) { B } else { $ })']
 # More readers for what comes out of a branch.
 DIRECT = ['show(K, I)', 'print("<", K)', 'print("<", same(K))', 'print("<", (yes() ? K : ""))', 'for c in K { if c == \'t\' { print("<", "' + TEXT + '") }; break }', 'if K == "' + TEXT + '" { print("<", "' + TEXT + '") }', 'let k = [K]; print("<", k[0])']
 
@@ -206,7 +209,8 @@ def branch_program(c, kind, i):
 JOINS = ['(when s { 0 { A } _ { B } })', '(when s { 0 { A } 1 { B } _ { C } })', '(when arm(s) { One { A } Two { B } Three { C } })', '(when word(s) { "one" { A } "two" { B } _ { C } })', '(when (s == 0) { true { A } false { B } })',
          '(when (s == 0 ? Ex.Has(s) : Ex.Nil) { Has(n) { A } Nil { B } })', '(when &(s != 0 ? Ex.Has(s) : Ex.Nil) { Nil { A } Has(n) { B } })', '(when s { 0 | 7 { A } 1 | 8 { B } _ { C } })',
          '(if s == 0 { A } else { B })', '(if s == 0 { A } else if s == 1 { B } else { C })', '(if let n = s; n == 0 { A } else { B })', '(if let n = s; n == 0 { A } else if let j = n; j == 1 { B } else { C })',
-         '(s == 0 ? A : B)', '(s == 0 ? A : (s == 1 ? B : C))', '(gives(A, s == 0) else B)', '(gives(A, s == 0) else ({ B }))', '(gives(A, s == 0) else (gives(B, s == 1) else C))', '(tries(A, s == 0) else B)', '(tries(A, s == 0) else ({ B }))']
+         '(s == 0 ? A : B)', '(s == 0 ? A : (s == 1 ? B : C))', '(gives(A, s == 0) else B)', '(gives(A, s == 0) else ({ B }))', '(gives(A, s == 0) else (gives(B, s == 1) else C))', '(tries(A, s == 0) else B)', '(tries(A, s == 0) else ({ B }))',
+         '(if let n = gives(A, s == 0) { n } else { B })', '(if let n = gives(A, s == 0) { n } else if let k = gives(B, s == 1) { k } else { C })']
 arms = lambda j: re.findall(r'\b[ABC]\b', JOINS[j])
 in_braces = lambda j: all(f'{{ {a} }}' in JOINS[j] for a in arms(j))
 

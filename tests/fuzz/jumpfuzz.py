@@ -83,6 +83,7 @@ class Program:
     def movable(self):
         """The variables that can be moved here. What is from outside of a loop would be gone in the next round."""
         return [v for v in self.usable(self.notes) if v not in self.fixed and (v not in self.outer or self.r.random() < .04)]
+    def others(self): return []   # letfuzz.py has variables of more types
     def usable(self, names): return [v for v in names if v not in self.gone or self.r.random() < .04]
 
     def jump(self):
@@ -184,7 +185,7 @@ class Program:
 
     def block(self, k, s, loop=False, notes=(), ints=(), fixed=()):
         self.line(k, s); self.depth += 1; before = list(self.notes), list(self.lists), list(self.ints), set(self.fixed), self.outer; self.loops += loop
-        if loop: self.outer = {*self.notes}
+        if loop: self.outer = {*self.notes, *self.others()}
         self.notes += notes; self.ints += ints; self.fixed |= {*notes, *fixed}
         for _ in range(self.r.choice([1, 1, 2, 3])): self.statement()
         self.depth -= 1; self.notes, self.lists, self.ints, self.fixed, self.outer = before; self.loops -= loop
@@ -260,6 +261,9 @@ class Program:
         elif way < 5: self.moved_before_jump()
         else:
             while self.left > 0 or not self.jumps: self.statement()
+        return self.whole(i)
+
+    def whole(self, i):
         self.line('print("end", m)', 'println!("end {}", m);'); k, s = '\n'.join(self.k), '\n'.join(self.s)
         if self.fails:
             return f'fn run_{i}() fails int {{\n{k}\n}}\nfn go_{i}() {{ run_{i}() else err {{ print("failed", err); return }} }}\n', f'fn run_{i}() -> Result<(), i64> {{\n{s}\n    Ok(())\n}}\nfn go_{i}() {{ if let Err(e) = run_{i}() {{ println!("failed {{e}}") }} }}\n'
@@ -275,8 +279,8 @@ def rust_errors(f, starts):
     return found, x.returncode
 
 
-def one(K, D, seed):
-    r = random.Random(seed); all_ = {i: Program(r).write(i) for i in range(EACH)}; bad = []; n = collections.Counter(); why = []
+def one(K, D, seed, make, KRAKEN, RUST):
+    r = random.Random(seed); all_ = {i: make(r).write(i) for i in range(EACH)}; bad = []; n = collections.Counter(); why = []
     # Rust stops after the first kind of mistake: jumps in the condition of a `while` come before moves and borrows.
     wrong_in_rust = {}; left = dict(all_)
     while left:
@@ -328,9 +332,10 @@ def one(K, D, seed):
     return n, bad, why
 
 
-if __name__ == '__main__':
+def run_all(make, kraken, rust):
+    """Also for letfuzz.py, with its own programs."""
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
-    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s, make, kraken, rust), range(SEED, SEED + COUNT)))
     n = sum((x for x, _, _ in results), collections.Counter()); bad = [b for _, bs, _ in results for b in bs]
     for b in bad: print(b)
     if '-v' in sys.argv:
@@ -339,3 +344,6 @@ if __name__ == '__main__':
             for e, g in ws: seen[e].append(g)
         for e, gs in sorted(seen.items(), key=lambda x: -len(x[1])): print(f'{len(gs)} refused only by Kraken: {e}, such as {gs[0]}')
     print(f'{n["the same"]} of {COUNT * EACH} programs print the same as in Rust, {n["refused by both"]} are refused by both, {n["only refused by Kraken"]} only by Kraken; {len(bad)} problems')
+
+
+if __name__ == '__main__': run_all(Program, KRAKEN, RUST)
