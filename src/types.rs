@@ -202,7 +202,6 @@ pub fn is_view(ty: &Type) -> bool {
     matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
 }
 
-/// Adds what a pointer to a place of the type `ty` can point at. A `&[T]` can also point into a `[T; N]`.
 /// True for the data of a `&[u8]` or a `&u8`. Because of `text.bytes()`, such a pointer can also lead into
 /// a text.
 fn can_be_text(mutable: bool, data: &Type) -> bool {
@@ -210,6 +209,7 @@ fn can_be_text(mutable: bool, data: &Type) -> bool {
     !mutable && (is_byte(data) || matches!(data, Type::List(item) if is_byte(item)))
 }
 
+/// Adds what a pointer to a place of the type `ty` can point at. A `&[T]` can also point into a `[T; N]`.
 fn add_slot(ty: &Type, slots: &mut HashSet<Type>) {
     if let Type::Array(item, _) = ty {
         slots.insert(Type::List(item.clone()));
