@@ -1,4 +1,5 @@
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
+use super::library::{Calls, InVersion};
 use super::*;
 use crate::types::{SigPlaces, version_name};
 use std::collections::VecDeque;
@@ -21,9 +22,11 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) templates: Templates<'p>,
     /// Mistakes in versions of generic code. A mistake that every version has is reported once.
-    pub(super) in_versions: Vec<Diagnostic>,
+    pub(super) in_versions: Vec<InVersion>,
     /// The same for versions of types. They only matter if the program uses the type.
-    pub(super) in_types: HashMap<String, Vec<Diagnostic>>,
+    pub(super) in_types: HashMap<String, Vec<InVersion>>,
+    /// The calls of the versions, for mistakes in the library.
+    pub(super) calls: Calls,
     /// Every type written in the brackets of a call, as in `first[int](xs)`.
     pub(super) types_in_brackets: Vec<Type>,
     /// The place in ordinary code that led to the version being written out.

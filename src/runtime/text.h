@@ -225,7 +225,7 @@ KR_UNUSED static KrStr kr_text_to_upper(KrStrView s) {
 
 /* ---- Reading numbers ----
  *
- * The whole text has to be the number: no spaces, no `_`. */
+ * The whole text has to be the number: no spaces, no `_`. floats.h says where the way to read floats is from. */
 
 typedef enum KrParse {
     KR_PARSE_OK = 0,
@@ -343,35 +343,69 @@ KR_UNUSED static bool kr_float_round_up(const char* digits, size_t n, int64_t po
     return m % 2u == 1u; /* exactly halfway: the even one */
 }
 
-/* Such as 3, -3.5, .5, 5. or 6.02e23, rounded to the nearest float. "inf" and
- * "nan" are not numbers here. A number too close to 0 becomes 0. `out` is only
- * set for KR_PARSE_OK.
+/* Every power of ten that is exact as a float. */
+KR_UNUSED static const double kr_exact_powers[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
+/* The nearest float to w * 10^power, with an even last bit if two are equally near. inf if it is too large. */
+KR_UNUSED static inline double kr_nearest_float(uint64_t w, int64_t power) {
+    if (w <= UINT64_C(1) << 53 && power >= -22 && power <= 22) {
+        /* Both numbers are exact as a float, so this rounds only once. */
+        return power < 0 ? (double)w / kr_exact_powers[-power] : (double)w * kr_exact_powers[power];
+    }
+    if (w == 0 || power < -342) return 0.0;
+    if (power > 308) return INFINITY;
+    int zeros = __builtin_clzll(w);
+    w <<= zeros;
+    KrPower ten = kr_power_of_ten((int)power);
+    if (power < 0) { /* rounded up, so that a number that is exact is found below */
+        ten.low++;
+        ten.high += ten.low == 0;
+    }
+    kr_u128 all = (kr_u128)ten.high * w + (uint64_t)(((kr_u128)ten.low * w) >> 64);
+    uint64_t high = (uint64_t)(all >> 64);
+    uint64_t low = (uint64_t)all;
+    int top = (int)(high >> 63);
+    int shift = top + 9;
+    uint64_t m = high >> shift; /* the 53 bits of a float, and one more for rounding */
+    int e = kr_log2_of_ten((int)power) + 63 + top - zeros + 1023; /* as in the bits of a float */
+    if (e <= 0) {
+        /* Close to 0, where a float has fewer bits. */
+        if (e <= -63) return 0.0;
+        m >>= 1 - e;
+        m = (m + (m & 1u)) >> 1;
+    } else {
+        /* Exactly between two floats: only if nothing was cut off, and that needs a small power. */
+        if (low <= 1u && power >= -4 && power <= 23 && (m & 3u) == 1u && m << shift == high) m--;
+        m = (m + (m & 1u)) >> 1;
+        m += (uint64_t)(e - 1) << 52; /* the highest bit of m adds 1 to it */
+        if (m >= UINT64_C(0x7ff0000000000000)) return INFINITY;
+    }
+    double value;
+    memcpy(&value, &m, sizeof(value));
+    return value;
+}
+
+/* A number with more than 19 digits. `s` starts after its sign, and is known to be a number. `written` is what
+ * comes after its `e`.
  *
- * `strtod` only gets the first 19 digits, with no decimal point: 12.5 becomes
- * 125e-1. It reads "1.5" by the system's language settings, and on macOS 27 some
- * numbers with hundreds of digits make it stop the whole program.
- *
- * It always stays a function of its own, as it needs almost 2 KB of stack.
- * Inside a parser that calls itself, such as the one of std/json, every level
- * would need that much. Clang avoids that, but then the parser gets slower. */
-KR_UNUSED KR_NOINLINE static KrParse kr_parse_float(KrStrView s, double* out) {
-    if (s.len == 0) return KR_PARSE_EMPTY;
+ * It always stays a function of its own, as it needs almost 2 KB of stack. Inside a parser that calls itself,
+ * such as the one of std/json, every level would need that much. */
+KR_UNUSED KR_NOINLINE static double kr_nearest_float_long(KrStrView s, int64_t written) {
     char text[KR_FLOAT_DIGITS + 1u];
     size_t n = 0;
-    int64_t power = 0; /* the value is the kept digits, times 10 to this power */
-    bool negative = s.ptr[0] == '-';
-    size_t i = negative || s.ptr[0] == '+' ? 1u : 0u;
-    bool any_digit = false;
+    int64_t power = written; /* the value is the kept digits, times 10 to this power */
     bool point = false;
     bool left_out = false; /* a digit other than 0 did not fit */
-    for (; i < s.len; i++) {
+    for (size_t i = 0; i < s.len; i++) {
         uint8_t c = s.ptr[i];
-        if (c == '.' && !point) {
+        if (c == '.') {
             point = true;
             continue;
         }
         if (c < '0' || c > '9') break;
-        any_digit = true;
         if (n < KR_FLOAT_DIGITS) {
             if (n > 0 || c != '0') text[n++] = (char)c;
             if (point) power--;
@@ -380,43 +414,88 @@ KR_UNUSED KR_NOINLINE static KrParse kr_parse_float(KrStrView s, double* out) {
             if (!point) power++;
         }
     }
-    if (!any_digit) return KR_PARSE_BAD;
-
-    if (i < s.len) {
-        if (s.ptr[i] != 'e' && s.ptr[i] != 'E') return KR_PARSE_BAD;
-        i++;
-        bool negative_power = i < s.len && s.ptr[i] == '-';
-        if (i < s.len && (s.ptr[i] == '-' || s.ptr[i] == '+')) i++;
-        if (i == s.len) return KR_PARSE_BAD;
-        int64_t written = 0;
-        for (; i < s.len; i++) {
-            uint8_t c = s.ptr[i];
-            if (c < '0' || c > '9') return KR_PARSE_BAD;
-            /* Far more than any text has digits, so stopping here is safe. */
-            if (written < INT64_C(100000000000000000)) written = written * 10 + (c - '0');
-        }
-        power += negative_power ? -written : written;
-    }
-
-    double value = 0.0;
-    if (n > 0 && left_out) {
+    if (left_out) {
         /* Just above the kept digits. That is all that matters for rounding. */
         text[n++] = '1';
         power--;
     }
     /* Below 1e-324 the nearest float is 0. */
-    if (n > 0 && (int64_t)n + power >= -324) {
-        size_t first = n < 19u ? n : 19u;
-        int64_t first_power = power + (int64_t)(n - first);
-        char start[48];
-        memcpy(start, text, first);
-        snprintf(start + first, sizeof(start) - first, "e%d", first_power < 400 ? (int)first_power : 400);
-        value = strtod(start, NULL);
-        if (!isinf(value) && n > first && kr_float_round_up(text, n, power, value)) {
-            value = nextafter(value, INFINITY);
-        }
-        if (isinf(value)) return KR_PARSE_TOO_LARGE;
+    if ((int64_t)n + power < -324) return 0.0;
+    uint64_t start = 0;
+    for (size_t i = 0; i < 19u; i++) start = start * 10u + (uint64_t)(text[i] - '0');
+    int64_t start_power = power + (int64_t)n - 19;
+    double value = kr_nearest_float(start, start_power);
+    /* The number is between `start` and `start + 1`. */
+    if (value == kr_nearest_float(start + 1u, start_power)) return value;
+    return kr_float_round_up(text, n, power, value) ? nextafter(value, INFINITY) : value;
+}
+
+/* Reads digits, and adds them to the ones in `value`. */
+KR_UNUSED static inline const uint8_t* kr_read_digits(const uint8_t* at, const uint8_t* end, uint64_t* value) {
+    uint64_t v = *value;
+    while (end - at >= 8) {
+        uint64_t eight;
+        memcpy(&eight, at, 8);
+        uint64_t digits = eight - UINT64_C(0x3030303030303030);
+        if (((eight + UINT64_C(0x4646464646464646)) | digits) & UINT64_C(0x8080808080808080)) break;
+        digits = digits * 10u + (digits >> 8); /* pairs, then all of them */
+        uint64_t odd = (digits & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x000f424000000064);
+        uint64_t even = (digits >> 16 & UINT64_C(0x000000ff000000ff)) * UINT64_C(0x0000271000000001);
+        v = v * 100000000u + (uint32_t)((odd + even) >> 32);
+        at += 8;
     }
+    for (; at < end && (uint8_t)(*at - '0') <= 9u; at++) v = v * 10u + (uint8_t)(*at - '0');
+    *value = v;
+    return at;
+}
+
+/* Such as 3, -3.5, .5, 5. or 6.02e23, rounded to the nearest float. "inf" and
+ * "nan" are not numbers here. A number too close to 0 becomes 0. `out` is only
+ * set for KR_PARSE_OK. */
+KR_UNUSED static KrParse kr_parse_float(KrStrView s, double* out) {
+    if (s.len == 0) return KR_PARSE_EMPTY;
+    const uint8_t* at = s.ptr;
+    const uint8_t* end = at + s.len;
+    bool negative = *at == '-';
+    if (negative || *at == '+') at++;
+    const uint8_t* first = at;
+    uint64_t digits = 0; /* only right if there are at most 19 */
+    at = kr_read_digits(at, end, &digits);
+    ptrdiff_t count = at - first;
+    int64_t power = 0;
+    if (at < end && *at == '.') {
+        const uint8_t* after = ++at;
+        at = kr_read_digits(at, end, &digits);
+        power = after - at;
+        count += at - after;
+    }
+    if (count == 0) return KR_PARSE_BAD;
+
+    int64_t written = 0;
+    if (at < end) {
+        if (*at != 'e' && *at != 'E') return KR_PARSE_BAD;
+        at++;
+        bool negative_power = at < end && *at == '-';
+        if (at < end && (*at == '-' || *at == '+')) at++;
+        if (at == end) return KR_PARSE_BAD;
+        for (; at < end; at++) {
+            uint8_t digit = (uint8_t)(*at - '0');
+            if (digit > 9u) return KR_PARSE_BAD;
+            /* Far more than any text has digits, so stopping here is safe. */
+            if (written < INT64_C(100000000000000000)) written = written * 10 + digit;
+        }
+        if (negative_power) written = -written;
+        power += written;
+    }
+
+    if (KR_UNLIKELY(count > 19)) {
+        /* Zeros at the start don't count. */
+        for (const uint8_t* c = first; c < end && (*c == '0' || *c == '.'); c++) count -= *c == '0';
+    }
+    double value = KR_LIKELY(count <= 19)
+        ? kr_nearest_float(digits, power)
+        : kr_nearest_float_long((KrStrView){first, (size_t)(end - first)}, written);
+    if (isinf(value)) return KR_PARSE_TOO_LARGE;
     *out = negative ? -value : value;
     return KR_PARSE_OK;
 }

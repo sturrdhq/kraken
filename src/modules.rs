@@ -1410,7 +1410,7 @@ pub(crate) mod tests {
         assert!(!errors.is_empty());
         let rendered = project.render(&errors[0]);
         assert!(rendered.contains("<std>/collections/sort.kr:"), "{rendered}");
-        assert!(project.place(errors[0].span.start).starts_with("<std>/collections/sort.kr:"));
+        assert_eq!(project.place(errors[0].span.start), "/no-such-folder/main.kr:5:5");
 
         // Valid stdlib usage produces zero errors in `analysis` and `lint`.
         let clean = project_in(
