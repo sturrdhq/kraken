@@ -222,6 +222,7 @@ typedef struct KrWorker {
     KrTaskStop stop;
     uintptr_t low; /* its own stack */
     uintptr_t high;
+    uint8_t* spare; /* the stack of a task that has ended, see `kr_stack_end`, or NULL */
     unsigned turns;
     uint32_t random;
     bool searching; /* also set by whoever wakes it up */
@@ -430,15 +431,9 @@ KR_UNUSED static uint8_t* kr_stack_new(void) {
 /* The stacks that are kept only use this much memory each. That is one page on a Mac. */
 #define KR_STACK_WARM ((size_t)16 << 10)
 
-/* The task has ended, and its thread is back on its own stack. */
+/* Keeps the stack for any worker, or gives it back. */
 KR_UNUSED static void kr_stack_drop(uint8_t* low) {
     size_t lower = KR_TASK_STACK - KR_STACK_WARM;
-#if defined(KR_TASKS_ASAN)
-    __lsan_unregister_root_region(low, KR_TASK_STACK);
-    /* A function takes its marks away when it returns. Only the first few never return, and
-     * they are at the top. For the whole stack this would write 1 MB each time. */
-    __asan_unpoison_memory_region(low + lower, KR_STACK_WARM);
-#endif
     /* Give back what the task used of the lower part. */
 #if defined(__APPLE__)
     /* `madvise` is slower here, and the system then counts too little memory if a task
@@ -461,15 +456,58 @@ KR_UNUSED static void kr_stack_drop(uint8_t* low) {
     if (!keep) munmap(low - KR_TASK_GUARD, KR_TASK_GUARD + KR_TASK_STACK);
 }
 
+/* Even a busy worker cleans one of so many stacks. It chooses them at random, because the same
+ * stacks can come back in the same order again and again. Then some would never be cleaned. */
+#define KR_STACK_CLEAN_EACH 16u /* a power of 2 */
+
+KR_UNUSED static uint32_t kr_worker_random(KrWorker* w) {
+    w->random = w->random * 1103515245u + 12345u;
+    return w->random >> 8;
+}
+
+/* A task has ended, and its worker is back on its own stack. The worker keeps one stack as it is.
+ * A busy server starts a task for each request, and cleaning the stack needs the system. But if a
+ * task has used a lot, that may not stay for long. */
+KR_UNUSED static void kr_stack_end(KrWorker* w, uint8_t* low) {
+#if defined(KR_TASKS_ASAN)
+    __lsan_unregister_root_region(low, KR_TASK_STACK);
+    /* A function takes its marks away when it returns. Only the first few never return, and
+     * they are at the top. For the whole stack this would write 1 MB each time. */
+    __asan_unpoison_memory_region(low + KR_TASK_STACK - KR_STACK_WARM, KR_STACK_WARM);
+#endif
+    kr_order_take(&w->spare);
+    uint8_t* kept = w->spare;
+    if (kr_worker_random(w) % KR_STACK_CLEAN_EACH == 0) w->spare = NULL;
+    else if (kept == NULL) w->spare = low;
+    bool gives_kept = kept != NULL && w->spare == NULL;
+    bool gives_low = w->spare != low;
+    kr_order_give(&w->spare);
+    if (gives_kept) kr_stack_drop(kept);
+    if (gives_low) kr_stack_drop(low);
+}
+
+/* Takes the stack that the worker has kept, or returns NULL. */
+KR_UNUSED static uint8_t* kr_stack_spare(KrWorker* w) {
+    if (w == NULL) return NULL;
+    kr_order_take(&w->spare);
+    uint8_t* low = w->spare;
+    w->spare = NULL;
+    kr_order_give(&w->spare);
+    return low;
+}
+
 KR_UNUSED static uint8_t* kr_stack_get(void) {
-    kr_sys_lock(&kr_tasks.stacks_lock);
-    KrTask* t = kr_tasks.stacks;
-    if (t != NULL) {
-        kr_tasks.stacks = t->next;
-        kr_tasks.stacks_len--;
+    uint8_t* low = kr_stack_spare(kr_worker_here());
+    if (low == NULL) {
+        kr_sys_lock(&kr_tasks.stacks_lock);
+        KrTask* t = kr_tasks.stacks;
+        if (t != NULL) {
+            kr_tasks.stacks = t->next;
+            kr_tasks.stacks_len--;
+        }
+        kr_sys_unlock(&kr_tasks.stacks_lock);
+        low = t != NULL ? t->low : kr_stack_new();
     }
-    kr_sys_unlock(&kr_tasks.stacks_lock);
-    uint8_t* low = t != NULL ? t->low : kr_stack_new();
 #if defined(KR_TASKS_ASAN)
     __lsan_register_root_region(low, KR_TASK_STACK);
 #endif
@@ -975,12 +1013,12 @@ KR_HANDOVER static KrTaskStop kr_worker_switch(KrWorker* w, KrTask* t) {
 }
 
 /* The task has ended. Nothing uses its stack any more. */
-KR_UNUSED static void kr_task_clean_up(KrTask* t) {
+KR_UNUSED static void kr_task_clean_up(KrWorker* w, KrTask* t) {
     kr_order_take(t);
 #if defined(KR_TASKS_TSAN)
     __tsan_destroy_fiber(t->fiber);
 #endif
-    kr_stack_drop(t->low);
+    kr_stack_end(w, t->low);
     KrTasks* p = &kr_tasks;
     kr_sys_lock(&p->lock);
     if (p->live-- > p->most) kr_tasks_allow();
@@ -1014,7 +1052,7 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     atomic_fetch_add(&w->runs, 1u);
     if (atomic_load(&w->stuck)) kr_worker_not_stuck(w);
     if (why == KR_STOP_ENDED) {
-        kr_task_clean_up(t);
+        kr_task_clean_up(w, t);
     } else if (why == KR_STOP_YIELDS) {
         kr_task_ready(t);
     } else {
@@ -1112,8 +1150,7 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
                     if (kr_poll_look() > 0) t = kr_queue_pop(w);
                 }
                 size_t slots = atomic_load(&kr_tasks.slots);
-                w->random = w->random * 1103515245u + 12345u;
-                size_t start = (w->random >> 8) % slots;
+                size_t start = kr_worker_random(w) % slots;
                 for (size_t i = 0; i < slots && t == NULL; i++) {
                     KrWorker* from = &kr_workers[(start + i) % slots];
                     if (from != w) t = kr_queue_steal(w, from);
@@ -1124,6 +1161,9 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
                 return t;
             }
         }
+        /* While it waits, it may not keep what the last task has used. That can be a lot. */
+        uint8_t* spare = kr_stack_spare(w);
+        if (spare != NULL) kr_stack_drop(spare);
         if (!kr_worker_sleep(w)) return NULL;
     }
 }

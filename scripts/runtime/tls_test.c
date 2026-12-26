@@ -2103,6 +2103,136 @@ static void shared_writers(void) {
     meet_end();
 }
 
+/* The visitor wants new keys all the time, while a large answer is on its way. The task that reads
+ * makes them, and the one that writes has to use them for the right messages. */
+static atomic_int keys_read;
+
+static void keys_reads(void* args) {
+    KrTls* t;
+    memcpy(&t, args, sizeof(t));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    do {
+        IS(kr_tls_read(t, &got, 100, 60000, &n), 0, "read");
+        atomic_store(&keys_read, (int)got.len);
+    } while (n > 0);
+    for (size_t i = 0; i < got.len; i++) CHECK(got.ptr[i] == 'k', "what the visitor sends");
+    CHECK(got.len > 1010, "it has changed them often");
+    kr_str_drop(&got);
+    kr_tls_finish(&t, 20000);
+}
+
+static void shared_keys(void) {
+    meet_start();
+    Hand h;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    shared_little_room(t);
+    Shares sends = {kr_tls_share(t), 3};
+    kr_spawn(shared_sends, &sends, sizeof(sends));
+    kr_spawn(keys_reads, &t, sizeof(t));
+
+    /* If the visitor reads nothing, the answers must not use more and more memory. */
+    for (int i = 0; i < 1000; i++) {
+        CHECK(SSL_key_update(h.ssl, SSL_KEY_UPDATE_REQUESTED) == 1, "new keys");
+        KrStr message = hand_message(&h, lit("k"));
+        hand_sends(&h, message.ptr, message.len);
+        kr_str_drop(&message);
+    }
+    while (atomic_load(&keys_read) < 1000) kr_time_sleep_ms(1);
+    kr_sys_lock(&t->lock);
+    size_t kept = t->out.cap;
+    kr_sys_unlock(&t->lock);
+    CHECK(kept > 0 && kept < KR_TLS_GATHER + 4000, "it keeps only so much");
+
+    static uint8_t part[5000];
+    size_t done = 0;
+    size_t next = 0;
+    int n;
+    while ((n = SSL_read(h.ssl, part, sizeof(part))) > 0) {
+        for (size_t i = 0; i < (size_t)n; i++) CHECK(part[i] == shared_byte(3, done + i), "the right bytes");
+        done += (size_t)n;
+        if (done < next) continue;
+        next = done + 50000;
+        CHECK(SSL_key_update(h.ssl, SSL_KEY_UPDATE_REQUESTED) == 1, "new keys");
+        KrStr message = hand_message(&h, lit("k"));
+        hand_sends(&h, message.ptr, message.len);
+        kr_str_drop(&message);
+    }
+    CHECK(SSL_get_error(h.ssl, n) == SSL_ERROR_ZERO_RETURN && done == SHARED_BYTES, "all of them");
+    CHECK(SSL_shutdown(h.ssl) >= 0, "goodbye");
+    KrStr bye = hand_message(&h, lit(""));
+    hand_sends(&h, bye.ptr, bye.len);
+    kr_str_drop(&bye);
+    shutdown(h.fd, SHUT_WR); /* or the server waits for more */
+    CHECK(kr_tasks_wait(60000), "nobody is left");
+    hand_end(&h);
+    meet_end();
+}
+
+/* Reads what has arrived, without understanding it. */
+static size_t hand_drains(const Hand* h) {
+    static uint8_t part[65536];
+    size_t all = 0;
+    ssize_t n;
+    while ((n = recv(h->fd, part, sizeof(part), MSG_DONTWAIT)) > 0) all += (size_t)n;
+    CHECK(n < 0 ? errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNRESET : true, "drain");
+    return all;
+}
+
+static void gathers(void) {
+    static uint8_t much[5000000];
+    meet_start();
+    Hand h;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+
+    /* A few messages go out together, and after that nothing is kept. */
+    IS(kr_tls_write(t, (KrStrView){much, 60000}, 20000), 0, "write");
+    CHECK(t->out.cap == 0, "a connection that does not write keeps nothing");
+    for (size_t done = 0; done < 60000; done += n) {
+        int k = SSL_read(h.ssl, much, sizeof(much));
+        CHECK(k > 0, "read");
+        n = (size_t)k;
+    }
+
+    /* While something still has to be sent, everything else comes after it. */
+    hand_drains(&h);
+    KrTlsTry now = {.writes = true};
+    kr_text_add(&t->out, lit("first"));
+    CHECK(kr_tls_start(t, &now), "start");
+    n = (size_t)SSL_write(t->ssl, "second", 6);
+    kr_tls_end(t, &now, (int)n);
+    CHECK(n == 6 && t->out.len > 11 && hand_drains(&h) == 0, "it waits");
+    size_t all = t->out.len;
+    IS(kr_tls_flush(t, &now, kr_time_limit(20000)), 0, "flush");
+    char first[6] = {0};
+    CHECK(recv(h.fd, first, 5, MSG_WAITALL) == 5 && strcmp(first, "first") == 0, "in this order");
+    CHECK(hand_drains(&h) == all - 5, "and then the rest");
+    kr_tls_close(&t);
+    hand_end(&h);
+
+    /* After half a message, not even the news of an error may follow. */
+    t = hand_start(&h, TLS1_3_VERSION);
+    IS(kr_tls_write(t, (KrStrView){much, sizeof(much)}, 50), ETIMEDOUT, "nobody reads it");
+    CHECK(t->out.cap == 0, "nothing is kept");
+    CHECK(hand_drains(&h) > 1000, "a part of it");
+    hand_sends(&h, (const uint8_t*)"\x17\x03\x03\x00\x14" "01234567890123456789", 25);
+    IS(kr_tls_read(t, &got, 100, 20000, &n), KR_ERR_TLS_BROKEN, "nonsense");
+    kr_tls_finish(&t, 0);
+    CHECK(hand_drains(&h) == 0, "nothing more has come");
+    hand_end(&h);
+
+    /* Nobody is there any more. */
+    t = hand_start(&h, TLS1_3_VERSION);
+    hand_end(&h);
+    int err = kr_tls_write(t, (KrStrView){much, sizeof(much)}, 20000);
+    CHECK(err == EPIPE || err == ECONNRESET, "it is closed");
+    kr_tls_close(&t);
+    kr_str_drop(&got);
+    meet_end();
+}
+
 /* A task that waits without a limit, until somebody closes the connection. */
 typedef struct Blocked {
     KrTls* t;
@@ -2265,6 +2395,8 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "park_stops") == 0) park_stops();
     else if (strcmp(mode, "shared_both_ways") == 0) shared_both_ways();
     else if (strcmp(mode, "shared_writers") == 0) shared_writers();
+    else if (strcmp(mode, "shared_keys") == 0) shared_keys();
+    else if (strcmp(mode, "gathers") == 0) gathers();
     else if (strcmp(mode, "shared_ends") == 0) both(shared_ends);
     else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
