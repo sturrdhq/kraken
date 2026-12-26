@@ -4321,13 +4321,13 @@ class RunningServer:
             raise RuntimeError(f"the server didn't start: {first + self.process.stderr.read()}")
         self.port = int(first)
 
-    def connect(self, room=None):
-        """`room` is how many bytes the system should keep for this visitor. It takes several times as much."""
+    def connect(self):
         visitor = socket.socket()
         # A computer that is busy with other things can take very long, and that is no mistake of the server.
         visitor.settimeout(100)
-        if room:
-            visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, room)
+        # All connections of the computer share the memory of the system. If it is full, those who read get nothing for 10
+        # seconds or more, from any server. macOS keeps up to 3.3 MB for somebody who doesn't read, and 0.7 MB with this.
+        visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         visitor.connect(("127.0.0.1", self.port))
         return visitor
 
@@ -4838,8 +4838,6 @@ def stuck_visitors(program):
 def unread_replies(program):
     """Visitors who don't read their answer must not keep the others out, and the server closes their connections after
     the limit. Others who only read late get everything, also if the server has to stop."""
-    # All connections of the computer share the memory of the system. If it is full, those who read get nothing for 10
-    # seconds or more, from any server. macOS keeps 3.3 MB for each of these visitors, but only 0.7 MB with little room.
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         parts = [pool.submit(part, program) for part in (nobody_reads, some_read_late)]
         return next((part.result() for part in parts if part.result()), None)
@@ -4849,7 +4847,7 @@ def nobody_reads(program):
     limit, size, normal = 8, 8_000_000, b"GET /echo/b HTTP/1.0\r\n\r\n"
     server = RunningServer(program, write=limit * 1000, tasks=5)
     start, problem = time.monotonic(), None
-    silent = [server.connect(room=65536) for _ in range(30)]
+    silent = [server.connect() for _ in range(30)]
     for visitor in silent:
         visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
     time.sleep(0.5)
@@ -4904,7 +4902,7 @@ def some_read_late(program):
     large = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode()
     server = RunningServer(program, write=limit * 1000, tasks=5)
     start, problem = time.monotonic(), None
-    late = [server.connect(room=65536) for _ in range(8)]
+    late = [server.connect() for _ in range(8)]
     for visitor in late:
         visitor.sendall(large)
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
@@ -4917,7 +4915,7 @@ def some_read_late(program):
         # Now the server has to stop while some still have to read.
         for visitor in late:
             visitor.close()
-        last = [server.connect(room=65536) for _ in range(8)]
+        last = [server.connect() for _ in range(8)]
         for visitor in last:
             visitor.sendall(large)
         firsts = [visitor.recv(1000) for visitor in last]
