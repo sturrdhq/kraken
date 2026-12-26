@@ -394,7 +394,7 @@ pub enum WakeReason {
     /// Data arrived, the peer closed the connection, or an error is ready to read. After `park_writing_with`, there is
     /// room to write, or an error that `write_some` returns.
     Ready
-    /// Nothing of that happened before `timeout_ms` elapsed.
+    /// None of this happened before `timeout_ms` elapsed.
     TimedOut
     /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
     Stopped
@@ -1262,9 +1262,11 @@ pub struct TlsStream {
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
-    /// Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
-    /// bytes of both together that was, or `0` if there is no room. The next write must go on with exactly the bytes
-    /// after these. Only one task may write at a time, and after an error the connection is of no more use.
+    /// Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits.
+    /// Returns how many bytes of both together that was, or `0` if there is no room. The next write must go on with
+    /// exactly the bytes after these, and with at least 32768 of them, or all that are left. So many can be encrypted
+    /// already, and with fewer it fails. Only one task may write at a time, and after an error the connection is of no
+    /// more use.
     pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
         return 0
     }
