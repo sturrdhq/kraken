@@ -448,7 +448,36 @@ fn main() {
 - **If two traits give a type the same function**, `value.area()` is an error. `Shape.area(&value)` says which one is meant. This also works if the type has another function with that name: a function that is written in the type itself always comes first, and so does everything that the language gives to its own types: methods such as `len` on a `str`, constants such as `int.max`, and `char.from`. `Way.Near(3)` is always the variant `Near`, and `way.Near()` is the function of the trait.
 - `trait` and `impl` are only words of the language where a declaration can start. Everywhere else, they are ordinary names.
 
-Left for later: limits such as `[T: Shape]`, `Self` as a type, functions with code in the trait, type parameters on a trait, and traits for `==`, `print` and loops.
+#### Limits (`[T: Shape]`)
+
+A limit says which trait a type parameter must have, and then generic code can use its functions:
+
+```kraken
+fn total[T: Shape](shapes: &[T]) -> float {
+    let mut sum = 0.0
+    for shape in shapes { sum += shape.area() }
+    return sum
+}
+
+struct Sorted[T: Shape + Named] { items: [T] }
+
+impl Shape for Pair[T: Shape] {
+    fn area(&self) -> float { return self.a.area() + self.b.area() }
+
+    fn grow(&mut self, by: float) { self.a.grow(by) }
+}
+```
+
+- **A limit costs nothing at run time.** Each version of `total` calls the function of its type directly, as without a limit.
+- **The error is at the call.** `total(&["a"])` says that `&str` doesn't have the trait `Shape`, and points to the limit. Nobody has to read the code of `total`.
+- **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing.
+- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it.
+- **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
+- **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
+- **A pointer doesn't have the traits of its value.** `total(&[&circle])` is an error, because its `T` would be `&Circle`.
+- **`impl Shape for Pair[T: Shape]`** gives the trait only to a `Pair` of types that have it. A `Pair[str]` can still be used for everything else.
+
+Left for later: `Self` as a type, functions with code in the trait, type parameters on a trait, and traits for `==`, `print` and loops.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
@@ -573,7 +602,7 @@ fn main() {
 - **Working out the types.** Kraken uses the arguments first, then the type the result is expected to have, then literals: `Stack(items: [1, 2])`, `let s: Stack[str] = Stack.new()`. When none of these decide it, write the type: `Stack[int].new()`, `make[int]()`, `box.with[str](x)`, `Tree[int].Empty`. The expected type also counts for a call before `try` or `else`: `let xs: [int] = load(path) else { return }`.
 - **Methods** can use the type's own `T`, and can add type parameters of their own: `fn with[U](self, u: U) -> Pair[T, U] from self, u`.
 - **Names.** A type parameter can't have the name of a type, or repeat one from the type around it.
-- **What `T` can do.** There are no constraints to write. The body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
+- **What `T` can do.** Without a limit such as `[T: Shape]` (see Traits), the body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
 - **Unused code is checked too.** Mistakes that are wrong for every type show up even if nobody calls the function.
 
 **`from` in generic code.** `T` could be a borrow, such as `&str`. So a function that stores or returns a `T` needs the same `from` as one that stores or returns a `&str`. For types that hold no borrow, the `from` has no effect: pushing an `int` doesn't lock anything.
