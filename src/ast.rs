@@ -68,6 +68,50 @@ pub enum Item {
     Const(ConstDecl),
     Test(TestDecl),
     Extern(ExternDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+}
+
+/// The name of the type that a trait is written for, inside the trait.
+pub const SELF: &str = "Self";
+
+/// `trait Shape { fn area(&self) -> float }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    /// They have no body, and the type of `self` is `Self`.
+    pub functions: Vec<FnDecl>,
+    /// The files that can call its functions on a value: those of its module, and those that import it.
+    /// None if the program is a single file.
+    pub seen_in: Option<Vec<Span>>,
+    pub span: Span,
+}
+
+/// `impl Shape for Circle { ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    /// `Shape` or `shapes.Shape`.
+    pub of_trait: TypeExpr,
+    /// `Circle`, `geo.Circle`, `int`, or `Pair[T]`.
+    pub ty: TypeExpr,
+    /// The `T` in `Pair[T]`.
+    pub type_params: Vec<Ident>,
+    pub functions: Vec<FnDecl>,
+    /// The path of the module that it is written in. Empty for the one of the opened file.
+    pub module: String,
+    pub span: Span,
+}
+
+impl ImplDecl {
+    /// The name of the type, without its type parameters. None if only something else can stand there.
+    pub fn type_name(&self) -> Option<&str> {
+        self.ty.item_name()
+    }
+
+    pub fn trait_name(&self) -> Option<&str> {
+        self.of_trait.item_name()
+    }
 }
 
 /// `extern "C" from "sqlite3.h" { ... }`. Its functions and structs can only be used in the same file.
@@ -225,13 +269,15 @@ impl FnDecl {
 }
 
 impl Item {
-    /// Every function this item declares: the function itself, or the methods of a type.
+    /// Every function with code in this item: the function itself, or the methods of a type or an `impl`.
     pub fn functions(&self) -> &[FnDecl] {
         match self {
             Item::Struct(s) => &s.methods,
             Item::Enum(e) => &e.methods,
             Item::Fn(f) => std::slice::from_ref(f),
-            Item::Const(_) | Item::Test(_) | Item::Extern(_) => &[],
+            Item::Impl(i) => &i.functions,
+            // The functions of a trait have no code.
+            Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => &[],
         }
     }
 }
@@ -295,6 +341,16 @@ pub struct FnTypeExpr {
 }
 
 impl TypeExpr {
+    /// The name of a struct, enum or trait: `Stack` for `Stack[int]`, and `Client` for `http.Client`.
+    pub fn item_name(&self) -> Option<&str> {
+        match &self.kind {
+            TypeKind::Named(name) => Some(name),
+            TypeKind::Generic { name, .. } => Some(&name.name),
+            TypeKind::Qualified { item, .. } => item.item_name(),
+            _ => None,
+        }
+    }
+
     /// The types directly inside it.
     pub fn parts(&self) -> Vec<&TypeExpr> {
         match &self.kind {
@@ -972,6 +1028,14 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
             for item in &block.items {
                 fmt_item(out, item, indent + 1);
             }
+        }
+        Item::Trait(t) => {
+            writeln!(out, "{}Trait {}", fmt_pub(t.is_pub), t.name.name).unwrap();
+            fmt_methods(out, &t.functions, indent + 1);
+        }
+        Item::Impl(i) => {
+            writeln!(out, "Impl {} for {}", fmt_type(&i.of_trait), fmt_type(&i.ty)).unwrap();
+            fmt_methods(out, &i.functions, indent + 1);
         }
     }
 }

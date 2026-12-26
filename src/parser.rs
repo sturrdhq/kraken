@@ -236,6 +236,12 @@ impl<'a> Parser<'a> {
         self.at_word(at, "const") && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_))
     }
 
+    /// True at `trait Shape` or `impl Shape`. Anywhere else both words are normal names.
+    fn at_trait_or_impl(&self, at: usize) -> bool {
+        (self.at_word(at, "trait") || self.at_word(at, "impl"))
+            && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_))
+    }
+
     /// True at a contextual `test "name" { ... }` declaration starting at `at`.
     fn at_test_decl(&self, at: usize) -> bool {
         self.at_word(at, "test")
@@ -360,7 +366,7 @@ impl<'a> Parser<'a> {
 
     fn sync_top_level(&mut self) {
         while !self.is_eof() {
-            if self.at_const_decl(0) || self.at_test_decl(0) || self.at_extern(0) {
+            if self.at_const_decl(0) || self.at_test_decl(0) || self.at_extern(0) || self.at_trait_or_impl(0) {
                 return;
             }
             match self.peek_kind() {
@@ -370,7 +376,8 @@ impl<'a> Parser<'a> {
                     if matches!(
                         self.peek_at(1).kind,
                         TokenKind::Struct | TokenKind::Enum | TokenKind::Fn
-                    ) || self.at_const_decl(1) =>
+                    ) || self.at_const_decl(1)
+                        || self.at_trait_or_impl(1) =>
                 {
                     return;
                 }
@@ -607,6 +614,14 @@ impl<'a> Parser<'a> {
                     self.error("tests cannot be declared `pub`", pub_span);
                 }
                 Ok(Item::Test(self.parse_test()?))
+            }
+            _ if self.at_trait_or_impl(0) && self.at_word(0, "trait") => Ok(Item::Trait(self.parse_trait(public)?)),
+            _ if self.at_trait_or_impl(0) => {
+                if let Some(public) = public {
+                    let help = "remove `pub`: it can be used wherever its trait and its type can";
+                    self.error_with_help("an `impl` can't be `pub`", public, help);
+                }
+                Ok(Item::Impl(self.parse_impl()?))
             }
             _ if self.at_extern(0) => {
                 if let Some(public) = public {
@@ -912,6 +927,100 @@ impl<'a> Parser<'a> {
             is_c: false,
             span: start.merge(end),
         })
+    }
+
+    /// Parses `trait Shape { fn area(&self) -> float }`.
+    fn parse_trait(&mut self, public: Option<Span>) -> Result<TraitDecl, ()> {
+        let word = self.bump().span;
+        let name = self.expect_ident("trait name")?;
+        if matches!(self.peek_kind(), TokenKind::LBracket) {
+            let open = self.peek().span;
+            self.error("a trait can't have type parameters yet", open);
+            self.parse_type_params()?;
+        }
+        let mut functions = Vec::new();
+        let end = self.parse_only_functions("a trait", &mut functions, |parser| {
+            let f = parser.parse_signature(Some((SELF, &[])), None, None)?;
+            if matches!(parser.peek_kind(), TokenKind::LBrace) {
+                let help = "write only its signature here, and the code in each `impl`";
+                parser.error_with_help("a function in a trait can't have a body yet", parser.peek().span, help);
+                parser.parse_block()?;
+            }
+            Ok(f)
+        })?;
+        let span = public.unwrap_or(word).merge(end);
+        Ok(TraitDecl { is_pub: public.is_some(), name, functions, seen_in: None, span })
+    }
+
+    /// Parses `impl Shape for Circle { ... }`.
+    fn parse_impl(&mut self) -> Result<ImplDecl, ()> {
+        let word = self.bump().span;
+        let of_trait = self.parse_type()?;
+        if !self.eat(&TokenKind::For) {
+            let tok = self.peek().clone();
+            let message = format!("expected `for` and a type, found {}", tok.kind.describe());
+            self.error_with_help(message, tok.span, "write `impl Shape for Circle { ... }`");
+            return Err(());
+        }
+        let ty = self.parse_type()?;
+        let mut type_params = Vec::new();
+        if let TypeKind::Generic { args, .. } = &ty.kind {
+            for arg in args {
+                match &arg.kind {
+                    TypeKind::Named(name) => type_params.push(Ident::new(name.clone(), arg.span)),
+                    _ => {
+                        let help = "write a name for each type parameter, such as `Pair[T]`";
+                        self.error_with_help("an `impl` is for every version of a generic type", arg.span, help);
+                        return Err(());
+                    }
+                }
+            }
+        }
+        let owner = ty.item_name().unwrap_or_default().to_string();
+        let mut functions = Vec::new();
+        let end = self.parse_only_functions("an `impl`", &mut functions, |parser| {
+            parser.parse_fn(Some((&owner, &type_params)), None, None)
+        })?;
+        // `self` has the type as it is written after `for`, also if that is `geo.Circle` or `int`.
+        for f in functions.iter_mut().filter(|f| f.has_self) {
+            match &mut f.params[0].ty.kind {
+                TypeKind::Ref { inner, .. } => inner.kind = ty.kind.clone(),
+                kind => *kind = ty.kind.clone(),
+            }
+        }
+        Ok(ImplDecl { of_trait, ty, type_params, functions, module: String::new(), span: word.merge(end) })
+    }
+
+    /// Parses the block of a trait or an `impl`, in which there are only functions. Returns its `}`.
+    fn parse_only_functions(
+        &mut self,
+        place: &str,
+        functions: &mut Vec<FnDecl>,
+        parse: impl Fn(&mut Self) -> Result<FnDecl, ()>,
+    ) -> Result<Span, ()> {
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        self.skip_separators();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            if let Some(public) = self.parse_pub() {
+                let help = "remove `pub`: they are as public as the trait";
+                self.error_with_help(format!("a function in {place} can't be `pub`"), public, help);
+            }
+            self.parse_auto(false, None);
+            if !matches!(self.peek_kind(), TokenKind::Fn) {
+                let tok = self.peek().clone();
+                let message = format!("{place} only holds functions, found {}", tok.kind.describe());
+                self.error(message, tok.span);
+                return Err(());
+            }
+            match parse(self) {
+                Ok(f) => functions.push(f),
+                Err(()) if self.depth_exceeded => return Err(()),
+                Err(()) => self.sync_method(),
+            }
+            self.skip_separators();
+        }
+        Ok(self.expect(&TokenKind::RBrace, "`}`")?.span)
     }
 
     /// Parses one function inside a `struct` or `enum`.
@@ -3057,6 +3166,8 @@ fn item_head(item: &Item) -> Span {
         Item::Const(c) => head(c.span, &c.name),
         Item::Test(t) => head(t.span, &t.name),
         Item::Extern(e) => head(e.span, &e.header),
+        Item::Trait(t) => head(t.span, &t.name),
+        Item::Impl(i) => Span::new(i.span.start, i.ty.span.end),
     }
 }
 
