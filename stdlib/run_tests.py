@@ -4875,16 +4875,20 @@ def nobody_reads(program):
 def closed_in_time(server, visitors, limit):
     """Waits until the server has closed all connections. As in the server, the time starts again for a connection if the
     system takes 64 KB more. macOS sometimes takes 1 MB more after 6 seconds, although nobody reads."""
-    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-sTCP:ESTABLISHED", "-Tq", "-FnT"]
+    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
     numbers = {visitor.getsockname()[1]: visitor for visitor in visitors}
     taken = {}
     while True:
         found = subprocess.run(command, capture_output=True, text=True).stdout
         # What the system still holds for the server, for each connection by the number of the visitor.
-        unsent = {int(port): int(size) for port, size in re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)}
+        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
+        unsent = {int(port): int(size) for port, size in sizes if int(port) in numbers}
         now = time.monotonic()
         if not taken and len(unsent) != len(visitors):
             return f"lsof shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
+        # The server still listens. Otherwise lsof has failed, and that doesn't mean that all are closed.
+        if f"n127.0.0.1:{server.port}\n" not in found:
+            return f"lsof doesn't show the server any more: {found[:300]}"
         if not unsent:
             return None
         for port, size in unsent.items():
