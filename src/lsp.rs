@@ -1489,18 +1489,15 @@ impl Doc {
     /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors that
     /// the loader has for it. It says less about invisible characters.
     fn parsed(uri: &str, src: String) -> (Doc, usize) {
-        let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
-        let (mut program, mut errors) = parser::parse_with_recovery(&tokens);
-        let can_be_put_right = lexer::put_right(&src, &syntax_errors).is_some();
-        let of_loader = lexer::to_show(syntax_errors.clone(), errors.clone(), can_be_put_right).len();
-        lexer::without_cuts(&syntax_errors, &mut errors);
+        let (tokens, errors) = lexer::lex_with_recovery(&src);
+        let (mut program, wrong) = parser::parse_with_recovery(&tokens);
+        let repair = lexer::repair(&src, &errors);
+        let syntax_errors = lexer::all_mistakes(&errors, &wrong, &repair);
+        let of_loader = lexer::to_show(errors, &wrong, &repair).len();
         let text = Text::new(uri.to_string(), src, 0);
-        if !errors.is_empty() {
+        if !wrong.is_empty() {
             // The imports have to be the ones that the loader found.
             program.items = without_mistakes(&text, &tokens).0.items;
-        }
-        if !can_be_put_right {
-            syntax_errors.extend(errors);
         }
         let doc = Doc {
             text,
@@ -1823,7 +1820,12 @@ impl Doc {
         if is_open || asks_for(QUICK_FIX) {
             let mut all = Vec::new();
             let mut titles = HashSet::new();
-            let (src, errors) = (&self.text.src, lexer::lex_with_recovery(&self.text.src).1);
+            let src = &self.text.src;
+            // An editor asks for each move of the cursor, and most files have no such character.
+            let errors = match self.syntax_errors.iter().any(lexer::is_invisible) {
+                true => lexer::lex_with_recovery(src).1,
+                false => Vec::new(),
+            };
             for (span, fix) in lint::invisible(src, &errors) {
                 all.extend(fix.edits.iter().cloned());
                 if span.start <= end && start <= span.end && titles.insert(fix.title.clone()) {
@@ -1832,7 +1834,7 @@ impl Doc {
             }
             // In a file with other mistakes, everybody has to look at each place. With a quote missing, a text
             // looks like code.
-            if !titles.is_empty() && all.len() > 1 && lexer::put_right(src, &errors).is_some() {
+            if !titles.is_empty() && all.len() > 1 && matches!(lexer::repair(src, &errors), lexer::Repair::Works(..)) {
                 let title = format!("Put all {} invisible characters in this file right", all.len());
                 actions.push(action(&title, here(all), false));
             }
@@ -6376,6 +6378,9 @@ fn return_it() {}
         assert_eq!(offered(one, &["quickfix"]).len(), 1);
         assert_eq!(messages(one).len(), 2);
         assert_eq!(offered(one, &["source"]), []);
+        // A mistake right behind such a character is shown as well.
+        let web = "fn\u{A0}main()\u{A0}{\n    print(3\u{A0}4)\n}\n";
+        assert_eq!(messages(web)[3..], ["expected `,` or `)`, found integer literal"]);
     }
 
     #[test]

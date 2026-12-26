@@ -4,7 +4,7 @@ use crate::token::{FloatSuffix, IntSuffix, Token, TokenKind};
 
 mod invisible;
 
-pub use invisible::{made_visible, put_right, to_show, without_cuts};
+pub use invisible::{Repair, all_mistakes, is_invisible, made_visible, repair, to_show};
 
 /// Tokenizes Kraken source text, returning all tokens on success or the diagnostics to show on failure.
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
@@ -12,8 +12,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     if diagnostics.is_empty() {
         Ok(tokens)
     } else {
-        let can_be_put_right = put_right(src, &diagnostics).is_some();
-        Err(to_show(diagnostics, parser::parse_with_recovery(&tokens).1, can_be_put_right))
+        let repair = repair(src, &diagnostics);
+        Err(to_show(diagnostics, &parser::parse_with_recovery(&tokens).1, &repair))
     }
 }
 

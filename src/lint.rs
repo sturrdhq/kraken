@@ -813,9 +813,11 @@ pub fn put_characters_right(path: &str) -> usize {
     let Ok(src) = fs::read_to_string(path) else {
         return 0;
     };
-    let fixed = lexer::put_right(&src, &lexer::lex_with_recovery(&src).1);
-    // If the file can't be written, `run` says so.
-    fixed.filter(|(text, _)| fs::write(path, text).is_ok()).map_or(0, |(_, count)| count)
+    match lexer::repair(&src, &lexer::lex_with_recovery(&src).1) {
+        // If the file can't be written, `run` says so.
+        lexer::Repair::Works(text, count) if fs::write(path, &text).is_ok() => count,
+        _ => 0,
+    }
 }
 
 /// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
@@ -834,7 +836,10 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     if fix {
         let src = &project.files[0].source.src;
         let errors = lexer::lex_with_recovery(src).1;
-        let (src, count) = lexer::put_right(src, &errors).unwrap_or((src.clone(), 0));
+        let (src, count) = match lexer::repair(src, &errors) {
+            lexer::Repair::Works(new, count) => (new, count),
+            _ => (src.clone(), 0),
+        };
         let fixed = fix_all(&src, |text| {
             let unsaved = Unsaved::from([(PathBuf::from(path), text.to_string())]);
             match modules::load(Path::new(path), &unsaved) {

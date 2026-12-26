@@ -167,48 +167,90 @@ pub fn made_visible(src: &str, error: &Diagnostic) -> Option<(String, Vec<(Span,
     Some((format!("{verb} the {}{many}", without_article(name)), edits))
 }
 
-/// The file `src` with all its invisible characters put right, and how many there were. `errors` are the
-/// mistakes that the lexer found in it.
-///
-/// None if there is nothing to do, or if the syntax is still wrong after it. If a quote is missing, a part of
-/// a text looks like code, and nothing may change in a text. `"he said "hi" to me"` looks fine to the lexer,
-/// but not to the parser.
-pub fn put_right(src: &str, errors: &[Diagnostic]) -> Option<(String, usize)> {
-    if errors.is_empty() || !errors.iter().all(is_invisible) {
-        return None;
-    }
-    let fixes = errors.iter().filter_map(|error| made_visible(src, error));
-    let edits: Vec<_> = fixes.flat_map(|(_, edits)| edits).collect();
-    let count = edits.len();
-    let new = lint::apply(src, edits);
-    let (tokens, errors) = lex_with_recovery(&new);
-    let is_right = errors.is_empty() && parser::parse(&tokens).is_ok();
-    is_right.then_some((new, count))
+/// What comes out if all invisible characters in a file are put right.
+pub enum Repair {
+    /// There are none, or the lexer found other mistakes too.
+    Nothing,
+    /// The new file, and how many characters changed. Its syntax has no mistakes.
+    Works(String, usize),
+    /// The syntax is still wrong. These mistakes are in the new file, with their places in the old one.
+    ///
+    /// Then nothing may change. If a quote is missing, a part of a text looks like code, and
+    /// `"he said "hi" to me"` looks fine to the lexer, but not to the parser.
+    StillWrong(Vec<Diagnostic>),
 }
 
-fn is_invisible(error: &Diagnostic) -> bool {
+/// Puts the invisible characters in the file `src` right. `errors` are the mistakes that the lexer found in it.
+pub fn repair(src: &str, errors: &[Diagnostic]) -> Repair {
+    if errors.is_empty() || !errors.iter().all(is_invisible) {
+        return Repair::Nothing;
+    }
+    let fixes = errors.iter().filter_map(|error| made_visible(src, error));
+    let mut edits: Vec<_> = fixes.flat_map(|(_, edits)| edits).collect();
+    edits.sort_by_key(|(span, _)| span.start);
+    let new = lint::apply(src, edits.clone());
+    let (tokens, mut wrong) = lex_with_recovery(&new);
+    if wrong.is_empty() {
+        wrong = parser::parse_with_recovery(&tokens).1;
+    }
+    if wrong.is_empty() {
+        return Repair::Works(new, edits.len());
+    }
+    // Where each character that changed ends in the new file and in the old one, and how long both are.
+    let mut end = 0;
+    let mut old_end = 0;
+    let mut changes = Vec::with_capacity(edits.len());
+    for (old, text) in &edits {
+        end += old.start - old_end + text.len();
+        old_end = old.end;
+        changes.push((end, old_end, text.len(), old.end - old.start));
+    }
+    let old_place = |at: usize, is_end: bool| {
+        // The end of a place comes before a deleted character, and its start behind it.
+        let next = changes.partition_point(|&(end, _, len, _)| if is_end { end < at || end == at && len > 0 } else { end <= at });
+        let (end, old_end) = next.checked_sub(1).map_or((0, 0), |i| (changes[i].0, changes[i].1));
+        // Inside of a new `\u{202E}` there is no old place, so it is the start of the mark.
+        let limit = changes.get(next).map_or(src.len(), |&(_, old_end, _, old_len)| old_end - old_len);
+        (old_end + at - end).min(limit)
+    };
+    for error in &mut wrong {
+        error.each_place(|span| {
+            let start = old_place(span.start, false);
+            *span = Span::new(start, old_place(span.end, span.end > span.start).max(start));
+        });
+    }
+    Repair::StillWrong(wrong)
+}
+
+pub fn is_invisible(error: &Diagnostic) -> bool {
     matches!(error.code, Some(IN_CODE | IN_COMMENT | IN_TEXT))
 }
 
-/// Leaves out what the parser found right behind an invisible character. `us|er` with one at the `|` is two
-/// names for the parser, but only one mistake.
-pub fn without_cuts(errors: &[Diagnostic], wrong: &mut Vec<Diagnostic>) {
-    let cuts: HashSet<usize> = errors.iter().filter(|e| e.code == Some(IN_CODE)).map(|e| e.span.end).collect();
-    wrong.retain(|error| !cuts.contains(&error.span.start));
+/// All mistakes in the syntax of a file: `errors` of the lexer, and `wrong` of the parser.
+pub fn all_mistakes(errors: &[Diagnostic], wrong: &[Diagnostic], repair: &Repair) -> Vec<Diagnostic> {
+    // An invisible character makes the parser stumble too. `us|er` with one at the `|` is two names for it.
+    let wrong = match repair {
+        Repair::Works(..) => &[],
+        Repair::StillWrong(wrong) => &wrong[..],
+        Repair::Nothing => wrong,
+    };
+    let cuts: HashSet<usize> = match repair {
+        Repair::Nothing => errors.iter().filter(|e| e.code == Some(IN_CODE)).map(|e| e.span.end).collect(),
+        _ => HashSet::new(),
+    };
+    let wrong = wrong.iter().filter(|error| !cuts.contains(&error.span.start));
+    errors.iter().chain(wrong).cloned().collect()
 }
 
 /// The mistakes in the syntax of a file that the terminal shows: `errors` of the lexer and `wrong` of the
-/// parser. `can_be_put_right` says whether `put_right` gives something for this file.
+/// parser.
 ///
 /// Only the first invisible character is shown, with the number of the others. A program that is copied from
 /// a web page can have hundreds, and all of them have the same answer.
-pub fn to_show(mut errors: Vec<Diagnostic>, mut wrong: Vec<Diagnostic>, can_be_put_right: bool) -> Vec<Diagnostic> {
-    // A character that can't be read makes the parser stumble too, and says more by itself. But if only
-    // invisible ones are wrong, and it doesn't help to put them right, then there is another mistake.
-    if !can_be_put_right && errors.iter().all(is_invisible) {
-        without_cuts(&errors, &mut wrong);
-        errors.append(&mut wrong);
-    }
+pub fn to_show(errors: Vec<Diagnostic>, wrong: &[Diagnostic], repair: &Repair) -> Vec<Diagnostic> {
+    // Any other character that can't be read makes the parser stumble too, and says more by itself.
+    let is_unreadable = errors.iter().any(|error| !is_invisible(error));
+    let mut errors = if is_unreadable { errors } else { all_mistakes(&errors, wrong, repair) };
     let more = errors.iter().filter(|e| is_invisible(e)).count().saturating_sub(1);
     let mut is_first = true;
     errors.retain(|error| !is_invisible(error) || std::mem::take(&mut is_first));
@@ -217,9 +259,9 @@ pub fn to_show(mut errors: Vec<Diagnostic>, mut wrong: Vec<Diagnostic>, can_be_p
     {
         let places = if more == 1 { "1 more place".to_string() } else { format!("{more} more places") };
         first.notes.push(format!("there are invisible characters in {places} in this file"));
-        let help = match can_be_put_right {
-            true => "`kraken lint --fix` puts them all right",
-            false => "repair the other mistakes in this file first, then `kraken lint --fix` puts all of these right",
+        let help = match repair {
+            Repair::Works(..) => "`kraken lint --fix` puts them all right",
+            _ => "repair the other mistakes in this file first, then `kraken lint --fix` puts all of these right",
         };
         first.help = Some(help.to_string());
     }
@@ -235,6 +277,13 @@ mod tests {
     fn errors(src: &str) -> Vec<(&str, String, String)> {
         let found = lex_with_recovery(src).1.into_iter();
         found.map(|e| (&src[e.span.start..e.span.end], e.message, e.help.unwrap_or_default())).collect()
+    }
+
+    fn fixed(src: &str) -> Option<(String, usize)> {
+        match repair(src, &lex_with_recovery(src).1) {
+            Repair::Works(new, count) => Some((new, count)),
+            _ => None,
+        }
     }
 
     #[test]
@@ -301,8 +350,7 @@ mod tests {
         ] {
             assert_eq!(errors(src), [("\u{202E}", what.to_string(), help.to_string())], "{src}");
             let new = if help == delete { "" } else { "\\u{202E}" };
-            let fixed = put_right(src, &lex_with_recovery(src).1);
-            assert_eq!(fixed, Some((src.replace('\u{202E}', new), 1)));
+            assert_eq!(fixed(src), Some((src.replace('\u{202E}', new), 1)));
         }
         // The ones that belong between Arabic or Hebrew words turn nothing.
         assert_eq!(errors("// a\u{200E}b\u{200F}c\u{61C}\nconst X: &str = \"\\u{202E}\u{200F}\"\n"), []);
@@ -315,7 +363,6 @@ mod tests {
     #[test]
     fn only_in_a_file_without_other_mistakes() {
         const LATER: &str = "repair the other mistakes in this file first, then `kraken lint --fix` puts all of these right";
-        let fixed = |src: &str| put_right(src, &lex_with_recovery(src).1);
         let right = "const X: int = 1\nconst Y: &str = \"a\u{A0}b\"\n";
         let copied = "const\u{A0}X: int = \u{200B}1\u{2028}const Y: &str = \"a\u{A0}b\"\n";
         assert_eq!(fixed(copied), Some((right.to_string(), 3)));
@@ -334,6 +381,28 @@ mod tests {
             let hidden: Vec<_> = shown.iter().filter(|e| is_invisible(e)).collect();
             assert!(hidden.iter().all(|e| e.help.as_deref() == Some(LATER)), "{shown:?}");
             assert_eq!(shown.len() - hidden.len(), others, "{src}: {shown:?}");
+        }
+    }
+
+    /// Whoever has to repair another mistake first has to see it, at its place in the file as it is.
+    #[test]
+    fn other_mistakes_are_shown() {
+        for (src, message, place) in [
+            // With an invisible character before every word, each mistake is right behind one.
+            ("fn\u{A0}main()\u{A0}{\u{A0}print(3\u{A0}4)\u{A0}}", "expected `,` or `)`, found integer literal", "4"),
+            ("const A: &str = \"it is \"\u{A0}10\u{A0}km\" away\"", "", "10"),
+            // These are only wrong once the character is gone.
+            ("fn\u{200B}main()\u{A0}{}", "", "fn\u{200B}main"),
+            ("fn f() {\n    for i in\u{2028}0..2 {}\n}", "found end of line", "\u{2028}"),
+            // The new text is longer than the mark.
+            ("// \u{202E}\nconst A: &str = \"\u{202E}\u{202E}\" 5", "", "5"),
+            ("const\u{A0}A:\u{200B}\u{200B}int\u{A0}=\u{A0}", "", ""),
+        ] {
+            let shown = lex(src).expect_err(src);
+            let others: Vec<_> = shown.iter().filter(|e| !is_invisible(e)).collect();
+            let found = others.first().unwrap_or_else(|| panic!("{src}: {shown:?}"));
+            assert!(found.message.contains(message), "{found:?}");
+            assert_eq!(&src[found.span.start..found.span.end], place, "{src}: {found:?}");
         }
     }
 }
