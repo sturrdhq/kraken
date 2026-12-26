@@ -525,6 +525,9 @@ fn watch_manifests() -> Json {
 
 type Reply = Result<Json, (i32, String)>;
 
+/// One way to repair a mistake: its title, and each place that changes with its new text.
+type Way = (String, Vec<(Span, String)>);
+
 impl Server {
     /// Handles one message and returns everything to send back.
     fn handle(&mut self, message: &Json) -> Vec<Json> {
@@ -2093,7 +2096,7 @@ impl Doc {
 
     /// For a name that this file doesn't know: every way to import it from another module of the
     /// program, or to write it the way that it is already imported.
-    fn ways_to_import(&self, lint: &Lint, open: &OpenFiles) -> Vec<(String, Vec<(Span, String)>)> {
+    fn ways_to_import(&self, lint: &Lint, open: &OpenFiles) -> Vec<Way> {
         if lint.code == Some("trait-not-imported") {
             return self.ways_to_import_trait(lint).unwrap_or_default();
         }
@@ -2203,7 +2206,7 @@ impl Doc {
     }
 
     /// For `circle.area()`, where `area` is from a trait that this file doesn't import.
-    fn ways_to_import_trait(&self, lint: &Lint) -> Option<Vec<(String, Vec<(Span, String)>)>> {
+    fn ways_to_import_trait(&self, lint: &Lint) -> Option<Vec<Way>> {
         // `area` is a function of the trait `Shape`
         let name = lint.message.split('`').nth(3)?;
         let project = self.project.as_ref()?;
@@ -2215,13 +2218,7 @@ impl Doc {
     }
 
     /// The ways to use this item of a module where `span` is.
-    fn import_item(
-        &self,
-        path: &str,
-        name: &str,
-        span: Span,
-        ways: &mut Vec<(String, Vec<(Span, String)>)>,
-    ) {
+    fn import_item(&self, path: &str, name: &str, span: Span, ways: &mut Vec<Way>) {
         let own_name = path.rsplit('/').next().unwrap_or_default();
         let mut list = None;
         for import in self.program.imports.iter().filter(|i| i.path.name == path) {

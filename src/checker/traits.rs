@@ -546,11 +546,13 @@ pub(super) struct ByTrait {
     pub(super) name: Ident,
 }
 
+/// None if a function is one of the type itself, or if there is none. An error without a message is about an `impl`
+/// with a mistake, which is reported there.
+type Lookup = Result<Option<ByTrait>, Option<Box<Diagnostic>>>;
+
 impl<'a> FnChecker<'a> {
-    /// The function behind `value.name()`, if the type of the value has it because of an `impl`. None if it is one of
-    /// the type itself, or if there is none. An error without a message is about an `impl` with a mistake, which is
-    /// reported there.
-    pub(super) fn method_by_trait(&self, ty: &Type, name: &Ident) -> Result<Option<ByTrait>, Option<Diagnostic>> {
+    /// The function behind `value.name()`, if the type of the value has it because of an `impl`.
+    pub(super) fn method_by_trait(&self, ty: &Type, name: &Ident) -> Lookup {
         if self.registry.impls.is_empty() {
             return Ok(None);
         }
@@ -565,7 +567,7 @@ impl<'a> FnChecker<'a> {
 
     /// The same for `Type.name`, where `owner` is the full name of the type. `Shape.Circle(3.0)` is the variant, also if
     /// a trait has a function with that name.
-    pub(super) fn by_trait(&self, owner: &str, name: &Ident) -> Result<Option<ByTrait>, Option<Diagnostic>> {
+    pub(super) fn by_trait(&self, owner: &str, name: &Ident) -> Lookup {
         if self.is_variant(owner, &name.name) {
             return Ok(None);
         }
@@ -588,7 +590,7 @@ impl<'a> FnChecker<'a> {
         found
     }
 
-    fn of_impls(&self, owner: &str, name: &Ident) -> Result<Option<ByTrait>, Option<Diagnostic>> {
+    fn of_impls(&self, owner: &str, name: &Ident) -> Lookup {
         let registry = self.registry;
         let Some(all) = registry.impls.get(registry.declared_name(owner)) else {
             return Ok(None);
@@ -620,7 +622,7 @@ impl<'a> FnChecker<'a> {
                 found = found.with_label(other, format!("one is from `{}`", second.0.of_trait));
                 let help = sign
                     .map(|sign| format!("say which one: `{}.{}({sign}value)`", short(&first.0.of_trait), name.name));
-                Err(Some(found.with_some_help(help)))
+                Err(Some(Box::new(found.with_some_help(help))))
             }
             [] => {
                 // The private function of the type is the better thing to report.
@@ -636,7 +638,7 @@ impl<'a> FnChecker<'a> {
                 let found = Diagnostic::error(message, name.span)
                     .with_code("trait-not-imported")
                     .with_label(t.span, "the trait is defined here");
-                Err(Some(found.with_some_help(help)))
+                Err(Some(Box::new(found.with_some_help(help))))
             }
         }
     }
