@@ -16,7 +16,12 @@
 #if defined(__APPLE__)
 #include <Security/Security.h>
 #endif
+
+/* How often the runtime sends. */
+static atomic_int sends;
+#define send(fd, data, len, flags) (atomic_fetch_add(&sends, 1), send(fd, data, len, flags))
 #include "tls.h"
+#undef send
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -2205,7 +2210,8 @@ static void gathers(void) {
     kr_tls_end(t, &now, (int)n);
     CHECK(n == 6 && t->out.len > 11 && hand_drains(&h) == 0, "it waits");
     size_t all = t->out.len;
-    IS(kr_tls_flush(t, &now, kr_time_limit(20000)), 0, "flush");
+    KrNetPace pace = kr_net_pace(SIZE_MAX, 20000);
+    IS(kr_tls_flush(t, &now, &pace), 0, "flush");
     char first[6] = {0};
     CHECK(recv(h.fd, first, 5, MSG_WAITALL) == 5 && strcmp(first, "first") == 0, "in this order");
     CHECK(hand_drains(&h) == all - 5, "and then the rest");
@@ -2230,6 +2236,118 @@ static void gathers(void) {
     CHECK(err == EPIPE || err == ECONNRESET, "it is closed");
     kr_tls_close(&t);
     kr_str_drop(&got);
+    meet_end();
+}
+
+/* Takes bytes from the visitor's connection without understanding them. */
+typedef struct Taker {
+    int fd;
+    size_t step;   /* how much it reads before each pause */
+    int pause_ms;
+    int room;      /* of the one who writes, or 0 */
+    size_t all;
+    int64_t took_ms; /* how long the write took */
+} Taker;
+
+static void* takes(void* arg) {
+    Taker* t = arg;
+    static uint8_t part[65536];
+    for (;;) {
+        ssize_t n = recv(t->fd, part, t->step, MSG_WAITALL);
+        if (n <= 0) return NULL;
+        t->all += (size_t)n;
+        kr_time_sleep_ms(t->pause_ms);
+    }
+}
+
+static int write_to(Taker* taker, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
+    Hand h;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    CHECK(fcntl(h.fd, F_SETFL, 0) == 0, "it waits");
+    taker->fd = h.fd;
+    if (taker->room > 0) {
+        int small = 32768;
+        CHECK(setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &taker->room, sizeof(taker->room)) == 0, "room");
+        CHECK(setsockopt(h.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0, "room");
+    }
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, takes, taker) == 0, "thread");
+    int64_t from = kr_time_timer_ns();
+    int err = kr_tls_write_parts(t, first, rest, part, timeout_ms);
+    taker->took_ms = ms_since(from);
+    if (err != 0) IS(kr_tls_write_parts(t, lit("x"), lit("y"), 1, 20000), err, "nothing can follow");
+    kr_tls_close(&t);
+    CHECK(pthread_join(thread, NULL) == 0, "join");
+    hand_end(&h);
+    return err;
+}
+
+/* Somebody who reads slowly, but fast enough. A busy computer can stop one of the two threads for
+ * longer than the limit. So if it fails, it tries again with more time for each step. */
+static void slowly(KrStrView first, KrStrView rest, Taker how, size_t part, int64_t limit_ms) {
+    int err = ETIMEDOUT;
+    for (int times = 1; times <= 8 && err != 0; times++) {
+        Taker taker = how;
+        taker.pause_ms *= times;
+        int64_t timeout_ms = limit_ms * times;
+        err = write_to(&taker, first, rest, part, timeout_ms);
+        CHECK(err == 0 || err == ETIMEDOUT, "write");
+        CHECK(taker.took_ms >= timeout_ms, "longer than the limit");
+        CHECK(err != 0 || taker.all > first.len + rest.len, "everything has arrived");
+    }
+    IS(err, 0, "slow, but fast enough");
+}
+
+/* Two texts at once, with a limit for each part. */
+static void parts(void) {
+    enum { MOST = 3000000 };
+    static uint8_t much[MOST];
+    static uint8_t got[MOST];
+    for (size_t i = 0; i < MOST; i++) much[i] = (uint8_t)(i * 31 + (i >> 8));
+    meet_start();
+    Hand h;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    KrStrView none = {NULL, 0};
+
+    atomic_store(&sends, 0);
+    IS(kr_tls_write_parts(t, none, none, 1, 0), 0, "nothing at all");
+    IS(kr_tls_write_parts(t, lit("x"), lit("y"), 0, 20000), EINVAL, "parts of 0 bytes");
+    CHECK(atomic_load(&sends) == 0, "nothing was sent");
+    static const size_t lens[][2] = {{5, 10}, {5, 60000}, {60000, 5}, {20000, 20000}, {0, 100}, {100, 0}};
+    for (int i = 0; i < 6; i++) {
+        size_t all = lens[i][0] + lens[i][1];
+        KrStrView first = {lens[i][0] > 0 ? much : NULL, lens[i][0]};
+        KrStrView rest = {lens[i][1] > 0 ? much + lens[i][0] : NULL, lens[i][1]};
+        atomic_store(&sends, 0);
+        IS(kr_tls_write_parts(t, first, rest, 65536, 20000), 0, "write");
+        CHECK(atomic_load(&sends) == 1, "both go out together");
+        CHECK(t->out.cap == 0, "nothing is kept");
+        for (size_t done = 0; done < all;) {
+            int n = SSL_read(h.ssl, got + done, (int)(all - done));
+            CHECK(n > 0, "read");
+            done += (size_t)n;
+        }
+        CHECK(memcmp(got, much, all) == 0, "both texts in this order");
+    }
+    kr_tls_close(&t);
+    hand_end(&h);
+
+    /* All of it needs longer than the limit, but each part arrives in time. */
+    KrStrView first = {much, 100};
+    KrStrView rest = {much + 100, MOST - 100};
+    slowly(first, rest, (Taker){.step = 65536, .pause_ms = 25, .room = 32768}, 65536, 500);
+#if defined(__linux__)
+    /* Linux only reports room when a third is free, which takes longer than the limit. So each time the
+     * last try finds the room, and often it sends all that is left of the bytes that go out together. */
+    rest.len = 1500000;
+    slowly(first, rest, (Taker){.step = 16384, .pause_ms = 40, .room = 400000}, 16384, 250);
+    rest.len = MOST - 100;
+#endif
+
+    /* Now it takes less than a part within the limit, but it never stops. */
+    Taker taker = {.step = 1000, .pause_ms = 1};
+    IS(write_to(&taker, first, rest, 1000000, 200), ETIMEDOUT, "too slow");
+    CHECK(taker.took_ms >= 200 && taker.all > 0 && taker.all < MOST, "after the limit");
     meet_end();
 }
 
@@ -2397,6 +2515,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "shared_writers") == 0) shared_writers();
     else if (strcmp(mode, "shared_keys") == 0) shared_keys();
     else if (strcmp(mode, "gathers") == 0) gathers();
+    else if (strcmp(mode, "parts") == 0) parts();
     else if (strcmp(mode, "shared_ends") == 0) both(shared_ends);
     else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
