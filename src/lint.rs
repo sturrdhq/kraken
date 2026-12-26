@@ -1385,6 +1385,18 @@ fn all() -> int fails str {
                 "a second list",
             ),
             (
+                "let mut v = str(\"a\")\n    for x in v.bytes() { if x == 97 { v.push('b') } }",
+                "a second text",
+            ),
+            (
+                "let mut v = str(\"a\")\n    for x in v.bytes()[..1] { if x == 97 { v.push('b') } }",
+                "a second text",
+            ),
+            (
+                "let mut v = str(\"a\")\n    for x in v[..1].bytes() { if x == 97 { v.push('b') } }",
+                "a second text",
+            ),
+            (
                 "let mut v = str(\"a\")\n    for x in v[..1] { v.push(x) }",
                 "a second text",
             ),
@@ -1412,6 +1424,11 @@ fn all() -> int fails str {
             let found = second.into_iter().find(|part| help.contains(part));
             assert_eq!(found.unwrap_or_default(), want, "{line}: {:?}", errors[0]);
         }
+        // This `bytes` makes a new list, so the loop doesn't read `v`. Here `p` is in the way.
+        let own = "struct Raw {\n    n: u8\n\n    fn bytes(&self) -> [u8] { return [self.n] }\n}\n\nfn main() {\n    let mut v = Raw(n: 1)\n    let p = &v\n    for x in v.bytes() { v = Raw(n: x) }\n    print(p.n)\n}\n";
+        let found = lints(own);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].rule != "changed-in-loop", "{found:?}");
     }
 
     /// Text can be compared with a view of text, and a loop without an end never gets further.
@@ -2944,7 +2961,15 @@ fn use_all(l: L) {
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.slice(i, i + 1) else \"\"; print(c, t[i..i + 2]) }",
             "for i in 1..t.len() { if (t.byte(i - 1) else 0) == 58 { print(t[i..i + 1]) } }",
+            "for i in 0..t.len() { if t.bytes()[i] == 58 { print(t[i..i + 2]) } }",
+            "for i in 1..t.len() { if t.bytes()[i - 1] == 58 { print(t[i..i + 1]) } }",
+            "let b = t.bytes(); for i in 0..b.len() { if b[i] == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { print(t.bytes()[i..i + 1].len(), t[i..i + 2]) }",
+            "for i in 1..t.len() { let c = t.bytes().get(i - 1) else { return }; print(c, t[i..i + 1]) }",
             // These say nothing about the characters.
+            "let o = str(\"a\"); for i in 0..o.len() { print(o.bytes()[i], t[i..i + 1]) }",
+            "let b = [1, 2]; for i in 0..2 { print(b[i], t[i..i + 1]) }",
+            "for i in 0..t.len() { if !t.bytes().is_empty() { print(t[i..i + 1]) } }",
             "let o = str(\"a\"); for i in 0..t.len() { print(o.byte(i) else 0, t[i..i + 1]) }",
             "for i in 0..t.len() { print(i, t); if !t.is_empty() { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { print(t[i..i + 1]); print(t.byte(i) else 0) }",
@@ -2977,6 +3002,15 @@ fn use_all(l: L) {
             // Something looked at the character first.
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if (t.byte(i + 1) else 0) == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { if t.bytes()[i] < 128 { print(t[i..i + 1]) } }",
+            "for i in 0..t.len() { if t.bytes()[i + 1] == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { let c = t.bytes().get(i) else { return }; print(c, t[i..i + 1]) }",
+            "for i in 0..t.len() { let c = t.bytes().slice(i, i + 2) else { return }; print(c, t[i..i + 2]) }",
+            "for i in 0..t.len() { print(t.bytes()[i..i + 2].len(), t[i..i + 2]) }",
+            "for i in 0..t.len() { print(t.bytes()[i..].len(), t[i..i + 2]) }",
+            "let b = t.bytes(); for i in 0..b.len() { if b[i] == 58 { print(t[i..i + 1]) } }",
+            "let b = t.bytes(); for i in 0..b.len() { let c = b.get(i) else { return }; print(c, t[i..i + 1]) }",
+            "step: if self.text.bytes()[self.pos] == 58 { print(self.text[self.pos..self.pos + 1]) }; self.pos += 1",
             "for i in 0..t.len() { let c = t.slice(i, i + 2) else \"\"; print(c, t[i..i + 2]) }",
             "for i in 1..t.len() { let c = t.slice(i - 1, i + 2) else \"\"; print(c, t[i - 1..i - 1 + 3]) }",
             "for i in 2..t.len() { print(t.byte(i - 2) else 0, t[i - 2..i - 2 + \":\".len()]) }",

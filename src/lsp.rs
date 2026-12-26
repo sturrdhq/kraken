@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
 use crate::analysis::{
-    Analysis, BUILTIN_FUNCTIONS, Kind, Method, On, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
+    Analysis, BUILTIN_FUNCTIONS, Kind, Method, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
@@ -4284,12 +4284,15 @@ impl Doc {
         }
         if *ty != Ty::Unknown {
             // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
-            // closes itself.
-            let copied = ty.copied();
-            let is_mut = |ty: &Ty| matches!(ty, Ty::Ref { mutable: true, .. });
-            let one_only = is_mut(ty) || is_mut(copied) || self.analysis.closes(copied);
-            let can_run =
-                |m: &&Method| !(one_only && m.on == On::Any || value.is_shared && m.changes);
+            // closes itself. `extend` copies the items, and it can change a list through a `&mut`.
+            let is_mut = matches!(ty, Ty::Ref { mutable: true, .. });
+            let can_copy = |ty: &Ty| self.analysis.can_copy(ty);
+            let can_run = |m: &&Method| match m.name {
+                _ if value.is_shared && m.changes => false,
+                "copy" => !is_mut && can_copy(ty.copied()),
+                "extend" => can_copy(ty.target()),
+                _ => true,
+            };
             let methods = methods_on(ty).filter(can_run);
             items.extend(methods.map(|m| built_in_item(m, 2, snippets)));
         }
@@ -7312,6 +7315,42 @@ fn return_it() {}
             "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
         ] {
             assert!(!array.contains(&name.to_string()), "{name}");
+        }
+    }
+
+    /// `copy` and `extend` make copies, and there can only be one of some values.
+    #[test]
+    fn lists_that_cannot_be_copied() {
+        const TYPES: &str = "struct Door {\n    id: int\n\n    auto fn close(self) {}\n}\n\nstruct Wrap { p: &mut int }\n\nenum Way {\n    Shut\n    Open(d: Door)\n}\n\nstruct Sees { d: &Door }\n";
+        for (ty, copy, extend) in [
+            ("[int]", true, true),
+            ("&mut [int]", false, true),
+            ("[&Door]", true, true),
+            ("[Sees]", true, true),
+            ("[Door]", false, false),
+            ("&mut [Door]", false, false),
+            ("[&mut int]", false, false),
+            ("[Wrap]", false, false),
+            ("[[Way?]]", false, false),
+        ] {
+            let found = labels(&format!(
+                "{TYPES}\nfn f(mut_xs: {ty}) {{\n    let mut xs = mut_xs\n    xs.|\n}}\n"
+            ));
+            let has = |name: &str| found.contains(&name.to_string());
+            assert_eq!(
+                (has("copy"), has("extend")),
+                (copy, extend),
+                "{ty}: {found:?}"
+            );
+            assert!(has("append"), "{ty}: {found:?}");
+        }
+        let door = |line: &str| {
+            labels(&format!(
+                "{TYPES}\nfn f(m: [int: &mut int], d: &Door, o: Wrap?) {{\n    {line}\n}}\n"
+            ))
+        };
+        for line in ["m.|", "d.|", "o.|"] {
+            assert!(!door(line).contains(&"copy".to_string()), "{line}");
         }
     }
 
