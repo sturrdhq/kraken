@@ -4,7 +4,7 @@
  * Daniel Lemire, "Number Parsing at a Gigabyte per Second" (2021), and why it never fails with up to 19 digits:
  * Noble Mushtak and Daniel Lemire, "Fast Number Parsing Without Fallback" (2023). Both need the highest 128 bits
  * of a power of ten. A table of all 667 takes 10 KB. These two take 824 bytes, and multiplying one of each gives
- * every power exactly. scripts/runtime/float_powers.py makes and checks them. */
+ * every power exactly. scripts/runtime/float_powers.py makes them, and a test in std_tests.rs checks every power. */
 
 /* The highest 64 bits of 10^0 to 10^27. That is all of their bits. */
 KR_UNUSED static const uint64_t kr_small_powers[28] = {
@@ -88,11 +88,10 @@ KR_UNUSED static inline KrDecimal kr_shortest(uint64_t m, int e, bool below_is_c
     /* 10^k is just below the distance between two floats. */
     int k = (int)(((int64_t)e * 1262611 - (below_is_closer ? 524031 : 0)) >> 22);
     int shift = e + kr_log2_of_ten(-k) + 1;
+    /* Rounded up. For a power that is exact, this adds too little to change a result of `kr_scale`. */
     KrPower power = kr_power_of_ten(-k);
-    if (-k < 0 || -k > 55) { /* the others are exact */
-        power.low++;
-        power.high += power.low == 0;
-    }
+    power.low++;
+    power.high += power.low == 0;
     /* Four times the number, and four times the ends of what still reads back as this float. The ends belong to
      * it if m is even, because reading rounds to an even m. */
     uint64_t odd = m & 1u;

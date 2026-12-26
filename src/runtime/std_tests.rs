@@ -923,6 +923,61 @@ fn floats_have_the_shortest_text() {
     });
 }
 
+/// `number` * 5^`power`, with the lowest part first.
+fn times_power_of_five(number: u128, power: u32) -> Vec<u32> {
+    let mut parts: Vec<u32> = (0..4).map(|i| (number >> (32 * i)) as u32).collect();
+    for _ in 0..power {
+        let mut carry = 0;
+        for part in &mut parts {
+            let product = u64::from(*part) * 5 + carry;
+            *part = product as u32;
+            carry = product >> 32;
+        }
+        if carry > 0 {
+            parts.push(carry as u32);
+        }
+    }
+    parts
+}
+
+/// The position of the highest bit of a number, counted from 1.
+fn count_bits(parts: &[u32]) -> i32 {
+    let highest = parts.iter().rposition(|p| *p != 0).unwrap();
+    32 * highest as i32 + parts[highest].ilog2() as i32 + 1
+}
+
+/// The highest 128 bits of a power of ten are the ones of a power of five.
+#[test]
+fn every_power_of_ten_is_right() {
+    let dir = &TempDir::new("powers");
+    let bin = dir.build("powers", FLOAT_TEST, SANITIZE);
+    let out = Command::new(&bin).arg("powers").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 667);
+    for (power, line) in (-342..).zip(text.lines()) {
+        let (bits, log2) = line.split_once(' ').unwrap();
+        let bits = u128::from_str_radix(bits, 16).unwrap();
+        assert_eq!(bits.leading_zeros(), 0, "10^{power}: {line}");
+        if power >= 0 {
+            let five = times_power_of_five(1, power as u32);
+            let count = count_bits(&five);
+            let is_one = |at: i32| at >= 0 && five[at as usize / 32] >> (at % 32) & 1 == 1;
+            let right = (1..=128).fold(0, |all, i| all << 1 | u128::from(is_one(count - i)));
+            assert_eq!(bits, right, "10^{power}");
+            assert_eq!(log2, (power + count - 1).to_string(), "10^{power}");
+        } else {
+            // bits / 2^s is just below 1 / 5^n, and (bits + 1) / 2^s is above it. So a power of two is between
+            // bits * 5^n and (bits + 1) * 5^n.
+            let below = count_bits(&times_power_of_five(bits, -power as u32));
+            let above = count_bits(&times_power_of_five(bits + 1, -power as u32));
+            assert_eq!(above, below + 1, "10^{power}: {line}");
+            let five = count_bits(&times_power_of_five(1, -power as u32));
+            assert_eq!(log2, (power - five).to_string(), "10^{power}");
+        }
+    }
+}
+
 /// Takes some minutes: cargo test --release every_f32 -- --ignored
 #[test]
 #[ignore]

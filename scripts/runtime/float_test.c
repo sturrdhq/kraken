@@ -3,6 +3,7 @@
  *
  *   float_test f32 FROM STEP COUNT    the floats with the bits FROM, FROM + STEP and so on
  *   float_test f64 SEED COUNT         random bits, and random numbers with a few digits
+ *   float_test powers                 every power of ten: its highest 128 bits, and its logarithm to the base 2
  */
 #include "kraken_rt.h"
 #include "text.h"
@@ -47,6 +48,13 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "%s is read as %.17g\n", (const char*)text, back);
                 return 1;
             }
+        }
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "powers") == 0) {
+        for (int power = -342; power <= 324; power++) {
+            KrPower ten = kr_power_of_ten(power);
+            printf("%016" PRIx64 "%016" PRIx64 " %d\n", ten.high, ten.low, kr_log2_of_ten(power));
         }
         return 0;
     }
