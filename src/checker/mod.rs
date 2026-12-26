@@ -130,11 +130,18 @@ struct BorrowEntry {
     /// How many values without a name lie on the way to this data. In `&V(text: &t)` it is one: the
     /// pointer leads to the new `V`, and only what is in there leads to `t`.
     in_new: u8,
-    /// The type of the new value, if this points at one. `target` is then the variable that stands for
-    /// all new values of its block.
-    new_value: Option<Rc<Type>>,
+    /// The new value that this points at, if it points at one. `target` is then `FnChecker::new_values`.
+    new_value: Option<Rc<NewValue>>,
     mutable: bool,
     span: Span,
+}
+
+/// A value without a name. It is gone at the end of its statement.
+#[derive(Debug, PartialEq, Eq)]
+struct NewValue {
+    ty: Type,
+    /// How long it lives: one level less than the block it is made in.
+    depth: usize,
 }
 
 impl BorrowEntry {
@@ -474,14 +481,14 @@ struct VarInfo {
 }
 
 impl VarInfo {
-    /// A variable that no program can name. It only has a place where the data lives that it stands for.
-    fn hidden(name: &str, declared_depth: usize) -> Self {
+    /// A variable that no program can name.
+    fn hidden(name: &str) -> Self {
         Self {
             name: name.to_string(),
             ty: Type::Void,
             is_mut: false,
             decl_span: Span::default(),
-            declared_depth,
+            declared_depth: 0,
             value_depth: 0,
             write_depth: 0,
             move_state: MoveState::Available,
@@ -705,9 +712,8 @@ struct FnChecker<'a> {
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
     /// `&mut` parameter, because the caller can still use those after this function returns.
     caller_var: VarId,
-    /// For each open block, the variable that stands for the values without a name that are made in it.
-    /// They are gone at the end of their statement, so they live one level deeper than the block.
-    new_values: Vec<VarId>,
+    /// A hidden variable that stands for all values without a name.
+    new_values: VarId,
     /// One hidden variable per parameter, in order, right after the parameters. Each stands for the
     /// caller's data that the parameter points at, so a borrow can be traced back to where it came
     /// from and compared with `from`. They never lock anything.
@@ -799,7 +805,7 @@ impl<'a> FnChecker<'a> {
             guessed: false,
             closes_self: decl.is_auto,
             caller_var: 0,
-            new_values: Vec::new(),
+            new_values: 0,
             stand_ins: decl.params.len()..2 * decl.params.len(),
         };
 
@@ -867,7 +873,9 @@ impl<'a> FnChecker<'a> {
         }
 
         checker.caller_var = checker.vars.len();
-        checker.vars.push(VarInfo::hidden("the caller's data", 0));
+        checker.vars.push(VarInfo::hidden("the caller's data"));
+        checker.new_values = checker.vars.len();
+        checker.vars.push(VarInfo::hidden("a new value"));
 
         checker
     }
@@ -977,14 +985,11 @@ impl<'a> FnChecker<'a> {
         self.block_depth += 1;
         self.scopes.push(HashMap::new());
         self.scope_starts.push(self.vars.len());
-        self.new_values.push(self.vars.len());
-        self.vars.push(VarInfo::hidden("", self.block_depth + 1));
         self.held_outside.push(self.held());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
-        self.new_values.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
         for v in self.vars.iter_mut().skip(first) {
             v.holds_borrows.clear();

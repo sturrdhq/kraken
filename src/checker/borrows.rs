@@ -150,14 +150,19 @@ impl<'a> FnChecker<'a> {
 
     /// The type of the variable, or of the new value, that `b` points at.
     pub(super) fn ty_of_target<'b>(&'b self, b: &'b BorrowEntry) -> &'b Type {
-        b.new_value.as_deref().unwrap_or(&self.vars[b.target].ty)
+        b.new_value.as_ref().map_or(&self.vars[b.target].ty, |new| &new.ty)
+    }
+
+    /// How long the variable, or the new value, lives that `b` points at.
+    fn depth_of_target(&self, b: &BorrowEntry) -> usize {
+        b.new_value.as_ref().map_or(self.vars[b.target].declared_depth, |new| new.depth)
     }
 
     /// What a pointer to the new value `info` borrows: the value itself, and through it everything that the
     /// pointers in there lead to.
     pub(super) fn to_new_value(&self, info: &ExprInfo, mutable: bool, span: Span) -> Vec<BorrowEntry> {
-        let itself = self.new_values.last().map(|&target| BorrowEntry {
-            target,
+        let itself = BorrowEntry {
+            target: self.new_values,
             fields: Vec::new(),
             deep: true,
             flat: !self.registry.contains_borrow(&info.ty),
@@ -168,12 +173,12 @@ impl<'a> FnChecker<'a> {
             // When this value closes, it can change the data that the pointers in it lead to. So they can't be
             // used any longer than the value.
             in_new: u8::from(self.registry.closing_of(&info.ty).changes()),
-            new_value: Some(Rc::new(info.ty.clone())),
+            new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
             // Nothing else can point at it, so it needs no lock.
             mutable: false,
             span,
-        });
-        info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).chain(itself).collect()
+        };
+        info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).chain([itself]).collect()
     }
 
     /// The types of the data at a borrow.
@@ -894,11 +899,11 @@ impl<'a> FnChecker<'a> {
                 // What is read is in a new value, and it leads to `b` itself.
                 let depth = match b.points_at_target() {
                     _ if b.in_new > 1 => pointer_depth,
-                    true => j.declared_depth,
+                    true => self.depth_of_target(b),
                     false => j.value_depth,
                 };
                 max_depth = max_depth.max(depth);
-                min_write_depth = min_write_depth.min(j.declared_depth);
+                min_write_depth = min_write_depth.min(self.depth_of_target(b));
                 push_borrow_unique(&mut out, BorrowEntry { in_new: b.in_new - 1, ..b.clone() });
             }
             if b.from_mut_reborrow || b.flat {
