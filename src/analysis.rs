@@ -1349,6 +1349,9 @@ pub struct Probe {
     /// True if it can't be moved away: it is behind a pointer, in a list or a map, or part of something
     /// whose `close` gets all of it.
     pub has_to_stay: bool,
+    /// True for a part of a new value that no variable keeps, as in `names().pop()`. It is gone after the
+    /// statement, so a change only makes sense if it also gives something back.
+    pub is_new: bool,
 }
 
 impl Probe {
@@ -1356,6 +1359,7 @@ impl Probe {
     fn pass(&mut self, mut ty: &Ty) {
         while let Ty::Ref { mutable, inner } = ty {
             self.has_to_stay = true;
+            self.is_new = false;
             self.is_shared |= !mutable;
             ty = inner;
         }
@@ -4614,7 +4618,10 @@ impl Walker {
 
     /// Remembers what is known about this value, which has the type `ty`.
     fn probe_value(&mut self, value: &Expr, ty: Ty) {
-        let mut probe = Probe::default();
+        let mut probe = Probe {
+            is_new: is_made_here(value),
+            ..Probe::default()
+        };
         probe.pass(&ty);
         probe.has_to_stay |= self.function.is_auto && is_self(value);
         let mut place = value;
@@ -6211,6 +6218,15 @@ fn is_new(expr: &Expr) -> bool {
             ..
         } => is_new(then_expr) || is_new(else_expr),
         _ => false,
+    }
+}
+
+/// True for a new value, and for a part of one, such as `keep().names[0]`.
+fn is_made_here(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => is_made_here(object),
+        ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Format(_) => true,
+        _ => is_new(expr),
     }
 }
 
