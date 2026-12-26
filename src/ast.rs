@@ -67,6 +67,16 @@ pub enum Item {
     Fn(FnDecl),
     Const(ConstDecl),
     Test(TestDecl),
+    Extern(ExternDecl),
+}
+
+/// `extern "C" from "sqlite3.h" { ... }`. Its functions and structs can only be used in the same file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternDecl {
+    pub header: Ident,
+    /// `Item::Fn` and `Item::Struct`, both without a body.
+    pub items: Vec<Item>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +107,7 @@ impl TestDecl {
             error_type: None,
             error_from: Vec::new(),
             body: self.body.clone(),
+            is_c: false,
             span: self.span,
         }
     }
@@ -121,6 +132,8 @@ pub struct StructDecl {
     /// Functions written inside the declaration, after the fields.
     pub methods: Vec<FnDecl>,
     pub span: Span,
+    /// `struct sqlite3` inside `extern "C"`: only C knows what is in it.
+    pub is_c: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,6 +190,8 @@ pub struct FnDecl {
     /// `fails &str from a`: the parameters the error may borrow from.
     pub error_from: Vec<FromPath>,
     pub body: Block,
+    /// It is written in C, and has no body here.
+    pub is_c: bool,
     pub span: Span,
 }
 
@@ -216,7 +231,7 @@ impl Item {
             Item::Struct(s) => &s.methods,
             Item::Enum(e) => &e.methods,
             Item::Fn(f) => std::slice::from_ref(f),
-            Item::Const(_) | Item::Test(_) => &[],
+            Item::Const(_) | Item::Test(_) | Item::Extern(_) => &[],
         }
     }
 }
@@ -259,6 +274,11 @@ pub enum TypeKind {
         mutable: bool,
         inner: Box<TypeExpr>,
     },
+    /// `*T` or `*mut T`, a pointer that C uses.
+    CPtr {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
     Optional(Box<TypeExpr>),
     Fn(Box<FnTypeExpr>),
 }
@@ -284,6 +304,7 @@ impl TypeExpr {
             TypeKind::List(inner)
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
+            | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => vec![&**inner],
             TypeKind::Map(k, v) => vec![&**k, &**v],
             TypeKind::Fn(f) => f.types().collect(),
@@ -775,13 +796,21 @@ impl Program {
     }
 }
 
+/// The items of a file, and in place of each `extern "C"` block the ones in it.
+pub fn with_c_items(items: &[Item]) -> impl Iterator<Item = &Item> {
+    items.iter().flat_map(|item| match item {
+        Item::Extern(block) => &block.items[..],
+        other => std::slice::from_ref(other),
+    })
+}
+
 fn pad(out: &mut String, indent: usize) {
     for _ in 0..indent {
         out.push_str("  ");
     }
 }
 
-fn fmt_type(ty: &TypeExpr) -> String {
+pub fn fmt_type(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeKind::Named(name) => name.clone(),
         TypeKind::Generic { name, args } => {
@@ -794,6 +823,13 @@ fn fmt_type(ty: &TypeExpr) -> String {
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
         TypeKind::Ref { mutable, inner } => {
             let prefix = if *mutable { "&mut " } else { "&" };
+            match inner.kind {
+                TypeKind::Optional(_) => format!("{prefix}({})", fmt_type(inner)),
+                _ => format!("{prefix}{}", fmt_type(inner)),
+            }
+        }
+        TypeKind::CPtr { mutable, inner } => {
+            let prefix = if *mutable { "*mut " } else { "*" };
             match inner.kind {
                 TypeKind::Optional(_) => format!("{prefix}({})", fmt_type(inner)),
                 _ => format!("{prefix}{}", fmt_type(inner)),
@@ -883,6 +919,12 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
         Item::Fn(f) => fmt_fn(out, f, indent),
         Item::Const(c) => fmt_const(out, c, indent),
         Item::Test(t) => fmt_test(out, t, indent),
+        Item::Extern(block) => {
+            writeln!(out, "Extern {:?}", block.header.name).unwrap();
+            for item in &block.items {
+                fmt_item(out, item, indent + 1);
+            }
+        }
     }
 }
 

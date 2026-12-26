@@ -6,7 +6,7 @@ import {
     encode_base64,
     encode_base64_url,
     encode_hex,
-} from "encoding"
+} from "std/encoding"
 import { to_bytes, to_text } from "http"
 
 fn show(bytes: [u8]?) -> str {

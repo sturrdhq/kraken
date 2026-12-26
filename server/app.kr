@@ -223,7 +223,7 @@ fn post_json(srv: &Server, address: &str, body: &str) -> Response {
     return post(srv, address, "application/json", body)
 }
 
-fn body_of(response: &Response) -> str { return to_text(&response.body) else str("") }
+fn body_of(response: &Response) -> str { return to_text(response.body.bytes()) else str("") }
 
 fn header_of(response: &Response, name: &str) -> &str from response {
     return response.headers.get(name) else ""

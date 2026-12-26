@@ -1,3 +1,23 @@
+import Shared from "std/sync"
+
+/// The content of a response.
+pub enum Body {
+    Bytes(content: [u8])
+    /// The same bytes for many responses, so that none of them needs a copy. See `Response.shared_file`.
+    Shared(content: Shared[[u8]])
+
+    pub fn bytes(&self) -> &[u8] {
+        when self {
+            Bytes(content) { return content }
+            Shared(content) { return content.get() }
+        }
+    }
+
+    pub fn len(&self) -> usize { return self.bytes().len() }
+
+    pub fn is_empty(&self) -> bool { return self.bytes().is_empty() }
+}
+
 /// What a server sends back. `to_bytes` adds the headers that say how long it is and whether the
 /// connection stays open, and ignores such headers in `headers`.
 ///
@@ -5,12 +25,12 @@
 pub struct Response {
     pub status: Status
     pub headers: Headers
-    pub body: [u8]
+    pub body: Body
     // Closes the connection after this response, also if the other side could use it again.
     pub close: bool
 
     pub fn new(status: Status) -> Response {
-        return Response(status: status, headers: Headers.new(), body: [], close: false)
+        return Response(status: status, headers: Headers.new(), body: Body.Bytes([]), close: false)
     }
 
     pub fn text(status: Status, body: &str) -> Response {
@@ -33,6 +53,22 @@ pub struct Response {
     /// `Content-Disposition: attachment`, so that the browser saves it and doesn't open it.
     pub fn file(name: &str, content: [u8]) -> Response {
         return Response.with_type(Status.Ok, mime_type(name), content)
+    }
+
+    /// Like `file`, but all responses use the same bytes, and `file` needs a copy for each. This is much faster
+    /// for large content that is sent often. Keep it where the server has its other things:
+    ///
+    ///     struct App { logo: Shared[[u8]] }
+    ///
+    ///     fn logo(app: &App, _request: &Request) -> Response {
+    ///         return Response.shared_file("logo.png", &app.logo)
+    ///     }
+    ///
+    /// `sync.shared` makes it from the bytes.
+    pub fn shared_file(name: &str, content: &Shared[[u8]]) -> Response {
+        let mut response = Response.file(name, [])
+        response.body = Body.Shared(content.clone_handle())
+        return response
     }
 
     /// Sends the browser to another address. The status is `SeeOther` after a form, or
@@ -94,7 +130,7 @@ pub struct Response {
         let mut response = Response(
             status: status,
             headers: Headers.new(),
-            body: body,
+            body: Body.Bytes(body),
             close: false,
         )
         response.headers.items.push(Header(name: str("content-type"), value: str(kind)))
@@ -106,7 +142,7 @@ pub struct Response {
 
     fn write(&self, is_head: bool, keep_open: bool) -> [u8] {
         let mut out = self.start(keep_open, "")
-        if self.has_body() && !is_head { out.extend(&self.body) }
+        if self.has_body() && !is_head { out.extend(self.body.bytes()) }
         return out
     }
 

@@ -1,4 +1,4 @@
-import sha256_hex from "digest"
+import sha256_hex from "std/hash"
 import { Request, Response, Status, mime_type } from "std/http"
 
 /// A cacheable page or static asset tagged with a SHA-256 ETag.

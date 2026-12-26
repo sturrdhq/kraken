@@ -5,8 +5,8 @@
 import { BTreeMap, Deque, Pool, Set, sort, sort_by } from "collections"
 import Table from "csv"
 import Docs from "docs"
-import { decode_base64_url, encode_base64_url, encode_hex } from "encoding"
-import { constant_time_eq, hmac_sha256, sha256_hex } from "hash"
+import { decode_base64_url, encode_base64_url, encode_hex } from "std/encoding"
+import { constant_time_eq, hmac_sha256, sha256_hex } from "std/hash"
 import {
     Cookie,
     Limits,

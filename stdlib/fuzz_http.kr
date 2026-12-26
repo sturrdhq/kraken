@@ -1,6 +1,7 @@
 // Does what `http.txt` says and prints the results. `run_tests.py` works out the right answers in Python.
 // Each line is one step. Texts and bytes are in hexadecimal digits, so they can have anything in them.
 import {
+    Body,
     Cookie,
     FormLimits,
     Headers,
@@ -20,6 +21,7 @@ import {
     to_bytes,
     to_text,
 } from "http"
+import "std/sync"
 
 fn hex(bytes: &[u8]) -> str {
     let digits = "0123456789abcdef"
@@ -118,7 +120,10 @@ fn answer(parts: &[&str]) {
         _ { Status.Ok }
     }
     let mut response = Response.new(status)
-    response.body = unhex(parts[4])
+    // Both ways have to give the same answer.
+    response.body = parts.len() % 2 == 0 ?
+        Body.Bytes(unhex(parts[4])) :
+        Body.Shared(sync.shared(unhex(parts[4])))
     for i in 5..parts.len() {
         let at = parts[i].find("=") else 0
         let name = unhex_text(parts[i][0..at])
