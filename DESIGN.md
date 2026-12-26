@@ -638,6 +638,41 @@ kraken panic: list index out of bounds: index 5, len 2
 - **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it. In a program that starts tasks, the code that closes everything after a panic is beside the normal code and only runs then.
 - Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
 
+### Channels (`std/sync`)
+
+A channel is a queue between tasks with two ends. What goes into a `Sender[T]` comes out of a `Receiver[T]`, in the same order:
+
+```kraken
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+fn measure(words: Receiver[str], sizes: Sender[usize]) {
+    while true {
+        let word = words.recv() else { return }
+        if !sizes.send(word.len()) { return }
+    }
+}
+
+fn main() {
+    let words = sync.channel[str](8)
+    let sizes = sync.channel[usize](8)
+    sync.spawn2(measure, words.receiver, sizes.sender)
+    for word in ["one", "three"] {
+        if !words.sender.send(str(word)) { return }
+    }
+    words.sender.close()
+    while true { print(sizes.receiver.recv() else { break }) }
+}
+```
+
+- **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `clone_handle()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
+- **When the last sender is gone**, also because its task had a panic, the receivers get what is left, and then `recv()` gives `none`. That is how a loop over a channel ends. So close the sender that you don't need any more: a task that waits for the end and has a sender itself waits forever.
+- **When the last receiver is gone**, nothing can be sent any more, also by a task that already waits for room. What is still inside closes at once.
+- **`send`** waits while there is no room. It gives `false`, and drops the value, if nobody receives any more.
+- **`try_send`** doesn't wait, and **`send_timeout`** waits only for some time. Both `fails NotSent[T]`, which is `Full`, `TimedOut` or `NoReceiver`, and `value()` gives the value back. `send_timeout(value, -1)` waits like `send`, and gives the value back too.
+- **`recv`** waits for a value, `try_recv` doesn't, and `recv_timeout` waits for some time. All three give a `T?`. After a `none`, `has_ended()` says whether more can come. Once it is `true`, it stays `true`.
+- A value in a channel can't have a pointer to something else, as for every value that goes to another task.
+
 ### Modules (`import` and `pub`)
 
 A program can be split over files and folders. Each part is a module, and nothing in it is visible outside until it is marked `pub`.

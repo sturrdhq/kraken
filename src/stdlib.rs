@@ -973,7 +973,9 @@ pub fn set_task_limit(limit: usize) {}
 /// ```
 /// let jobs = sync.channel[str](8)
 /// sync.spawn1(work, jobs.receiver)
-/// for name in names { jobs.sender.send(str(name)) else { return } }
+/// for name in names {
+///     if !jobs.sender.send(str(name)) { return }
+/// }
 /// jobs.sender.close()
 /// ```
 ///

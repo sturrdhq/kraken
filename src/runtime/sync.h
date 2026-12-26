@@ -451,19 +451,6 @@ KR_UNUSED static bool kr_channel_leave_receiver(KrChannel* c) {
 /* After true, call `kr_channel_free`. */
 KR_UNUSED static bool kr_channel_receiver_done(KrChannel* c) { return kr_channel_side_done(c); }
 
-/* Until std/sync has the two sides, each of its channels is a sender and a receiver at once. */
-KR_UNUSED static KrChannel* kr_channel_keep(KrChannel* c) {
-    kr_channel_keep_sender(c);
-    return kr_channel_keep_receiver(c);
-}
-
-/* After true there are none left: take out and drop the values that are still inside, and then call
- * `kr_channel_free`. */
-KR_UNUSED static bool kr_channel_release(KrChannel* c) {
-    atomic_fetch_sub_explicit(&c->senders_left, 1u, memory_order_acq_rel);
-    return atomic_fetch_sub_explicit(&c->takers_left, 1u, memory_order_acq_rel) == 1u;
-}
-
 KR_UNUSED static void kr_channel_free(KrChannel* c) {
     pthread_mutex_destroy(&c->lock);
     if (c->items != NULL) kr_free(c->items, c->room * c->size);
