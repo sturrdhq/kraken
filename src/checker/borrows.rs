@@ -600,7 +600,8 @@ impl<'a> FnChecker<'a> {
         };
         let name = &self.vars[target].name;
         let label = place_name(name, fields);
-        let dup = self.diagnostics.last().is_some_and(|d| {
+        // One error for each place. In a loop, others can be reported between two passes.
+        let dup = self.diagnostics.iter().any(|d| {
             d.code == Some("borrow-conflict")
                 && [&label, name].iter().any(|place| d.message.contains(&format!("`{place}`")))
                 && d.span.start >= span.start
