@@ -719,7 +719,9 @@ impl<'a> CGenerator<'a> {
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
-            IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
+            IrInst::Call { callee: IrCallee::Text(op), .. } => {
+                !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8)
+            }
             _ => false,
         };
         if uses_sys || insts.any(uses_text_inst) {
@@ -1712,10 +1714,10 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(LINES_NEXT);
         }
         for elem in &list_contains {
-            self.emit_list_contains(elem);
+            self.emit_list_find(elem);
         }
         for (elem, len) in &array_contains {
-            self.emit_array_contains(elem, *len);
+            self.emit_array_find(elem, *len);
         }
 
         let maps = self.maps.clone();
@@ -1892,10 +1894,10 @@ impl<'a> CGenerator<'a> {
             }
         }
         for elem in &list_contains {
-            self.emit_list_contains(elem);
+            self.emit_list_find(elem);
         }
         for (elem, len) in &array_contains {
-            self.emit_array_contains(elem, *len);
+            self.emit_array_find(elem, *len);
         }
         for elem in &list_joins {
             self.emit_list_join(elem);
@@ -1903,110 +1905,59 @@ impl<'a> CGenerator<'a> {
         self.out.push('\n');
     }
 
-    fn emit_list_contains(&mut self, elem: &Type) {
+    fn emit_list_find(&mut self, elem: &Type) {
         let m = self.mangle(elem);
-        let list_ct = format!("KrList_{m}");
-        if *elem == Type::Str {
-            writeln!(
-                self.out,
-                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
-                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-                 \x20       if (kr_strview_eq(kr_str_as_view(&l->data[i]), val)) return true;\n\
-                 \x20   }}\n\
-                 \x20   return false;\n\
-                 }}\n"
-            )
-            .unwrap();
-        } else if *elem == Type::StrView {
-            writeln!(
-                self.out,
-                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
-                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-                 \x20       if (kr_strview_eq(l->data[i], val)) return true;\n\
-                 \x20   }}\n\
-                 \x20   return false;\n\
-                 }}\n"
-            )
-            .unwrap();
-        } else {
-            let ct = self.c_type(elem);
-            let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
-                format!("kr_eq_{m}(&l->data[i], val)")
-            } else {
-                self.emit_eq_expr(elem, "l->data[i]", "(*val)")
-            };
-            writeln!(
-                self.out,
-                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, {ct} const* val) {{\n\
-                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-                 \x20       if ({eq}) return true;\n\
-                 \x20   }}\n\
-                 \x20   return false;\n\
-                 }}\n"
-            )
-            .unwrap();
-        }
+        self.emit_find(&format!("kr_list_{m}_find"), &format!("KrList_{m}"), elem, "xs->len");
     }
 
-    fn emit_array_contains(&mut self, elem: &Type, len: usize) {
-        let arr_ty = Type::Array(Box::new(elem.clone()), len);
-        let m = self.mangle(&arr_ty);
-        let arr_ct = self.c_type(&arr_ty);
-        let em = self.mangle(elem);
-        if *elem == Type::Str || *elem == Type::StrView {
-            if len == 0 {
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
-                     \x20   (void)a; (void)val; return false;\n\
-                     }}\n"
-                )
-                .unwrap();
-            } else {
-                let cmp = if *elem == Type::Str {
-                    "kr_strview_eq(kr_str_as_view(&a->data[i]), val)"
-                } else {
-                    "kr_strview_eq(a->data[i], val)"
-                };
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
-                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
-                     \x20       if ({cmp}) return true;\n\
-                     \x20   }}\n\
-                     \x20   return false;\n\
-                     }}\n"
-                )
-                .unwrap();
+    fn emit_array_find(&mut self, elem: &Type, len: usize) {
+        let array = Type::Array(Box::new(elem.clone()), len);
+        let (m, ct) = (self.mangle(&array), self.c_type(&array));
+        self.emit_find(&format!("kr_arr_{m}_find"), &ct, elem, &format!("{len}ULL"));
+    }
+
+    /// The function behind `contains` and `index_of`: the position of the first item of `xs` that equals
+    /// `val`, or `SIZE_MAX`.
+    fn emit_find(&mut self, name: &str, holder: &str, elem: &Type, len: &str) {
+        let val = match elem {
+            Type::Str | Type::StrView => "KrStrView val".to_string(),
+            _ => format!("{} const* val", self.c_type(elem)),
+        };
+        let equal = match elem {
+            Type::Str => "kr_strview_eq(kr_str_as_view(&xs->data[i]), val)".to_string(),
+            Type::StrView => "kr_strview_eq(xs->data[i], val)".to_string(),
+            _ if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) => {
+                format!("kr_eq_{}(&xs->data[i], val)", self.mangle(elem))
             }
+            _ => self.emit_eq_expr(elem, "xs->data[i]", "(*val)"),
+        };
+        let code = match elem {
+            _ if len == "0ULL" => "    (void)xs; (void)val;\n    return SIZE_MAX;".to_string(),
+            Type::Int(IntType::U8 | IntType::I8) => format!(
+                "    if ({len} == 0) return SIZE_MAX;\n\
+                 \x20   void const* at = memchr(xs->data, (unsigned char)*val, {len});\n\
+                 \x20   return at == NULL ? SIZE_MAX : (size_t)((uint8_t const*)at - (uint8_t const*)xs->data);"
+            ),
+            _ => format!(
+                "    for (size_t i = 0; i < {len}; i++) {{\n\
+                 \x20       if ({equal}) return i;\n\
+                 \x20   }}\n\
+                 \x20   return SIZE_MAX;"
+            ),
+        };
+        writeln!(self.out, "KR_UNUSED static inline size_t {name}({holder} const* xs, {val}) {{\n{code}\n}}\n")
+            .unwrap();
+    }
+
+    /// Writes what `contains` or `index_of` gives. `found` is a call of a function from `emit_find`.
+    fn emit_found(&mut self, dst: LocalId, position: bool, found: &str) {
+        let code = if position {
+            let ty = self.c_type(&Type::Optional(Box::new(Type::Int(IntType::Usize))));
+            format!("{{ size_t at = {found}; v{dst} = at != SIZE_MAX ? ({ty}){{true, at}} : ({ty}){{false, 0}}; }}")
         } else {
-            let ct = self.c_type(elem);
-            if len == 0 {
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
-                     \x20   (void)a; (void)val; return false;\n\
-                     }}\n"
-                )
-                .unwrap();
-            } else {
-                let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
-                    format!("kr_eq_{em}(&a->data[i], val)")
-                } else {
-                    self.emit_eq_expr(elem, "a->data[i]", "(*val)")
-                };
-                writeln!(
-                    self.out,
-                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
-                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
-                     \x20       if ({eq}) return true;\n\
-                     \x20   }}\n\
-                     \x20   return false;\n\
-                     }}\n"
-                )
-                .unwrap();
-            }
-        }
+            format!("v{dst} = {found} != SIZE_MAX;")
+        };
+        writeln!(self.out, "    {code}").unwrap();
     }
 
     fn emit_list_join(&mut self, elem: &Type) {
@@ -2389,6 +2340,17 @@ impl<'a> CGenerator<'a> {
         let ct = self.c_type(elem);
         let list = format!("KrList_{m}");
         let opt = self.c_type(&Type::Optional(Box::new(elem.clone())));
+        // Makes room for the items of `other`.
+        let grow = format!(
+            "\x20   if (other.len > SIZE_MAX - l->len) kr_panic(\"out of memory\");\n\
+             \x20   size_t len = l->len + other.len;\n\
+             \x20   if (len > l->cap) {{\n\
+             \x20       size_t ncap = len > l->cap * 2u ? len : l->cap * 2u;\n\
+             \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
+             \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
+             \x20       l->cap = ncap;\n\
+             \x20   }}\n"
+        );
         let code = match op {
             ListOp::Insert => format!(
                 "void kr_list_{m}_insert({list}* l, size_t i, {ct} val) {{\n\
@@ -2411,18 +2373,28 @@ impl<'a> CGenerator<'a> {
             ),
             ListOp::Append => format!(
                 "void kr_list_{m}_append({list}* l, {list} other) {{\n\
-                 \x20   size_t len = l->len + other.len;\n\
-                 \x20   if (len > l->cap) {{\n\
-                 \x20       size_t ncap = len > l->cap * 2u ? len : l->cap * 2u;\n\
-                 \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
-                 \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
-                 \x20       l->cap = ncap;\n\
-                 \x20   }}\n\
+                 {grow}\
                  \x20   if (other.len != 0) memcpy(&l->data[l->len], other.data, other.len * sizeof({ct}));\n\
                  \x20   l->len = len;\n\
                  \x20   if (other.data != NULL) kr_free(other.data, other.cap * sizeof({ct}));\n\
                  }}"
             ),
+            // The other list stays as it is, so items with memory of their own are copied one by one.
+            ListOp::Extend => {
+                let copy = if self.needs_drop(elem) {
+                    let item = self.emit_clone_expr(elem, "other.data[i]");
+                    format!("for (size_t i = 0; i < other.len; i++) l->data[l->len + i] = {item};")
+                } else {
+                    format!("if (other.len != 0) memcpy(&l->data[l->len], other.data, other.len * sizeof({ct}));")
+                };
+                format!(
+                    "void kr_list_{m}_extend({list}* l, KrView_{m} other) {{\n\
+                     {grow}\
+                     \x20   {copy}\n\
+                     \x20   l->len = len;\n\
+                     }}"
+                )
+            }
             // The list is short already when the items go away, from the first one to the last.
             ListOp::Truncate | ListOp::Clear => {
                 let drop = self.emit_drop_call(elem, "&l->data[i]");
@@ -6270,6 +6242,10 @@ impl<'a> CGenerator<'a> {
             TextOp::CharFrom => format!(
                 "v{dst} = {args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu) ? ({ty}){{true, {args}}} : ({ty}){{false, 0}};"
             ),
+            TextOp::Bytes => format!("v{dst} = ({ty}){{ {args}.ptr, {args}.len }};"),
+            TextOp::FromUtf8 => format!(
+                "{{ KrStrView text = {{ {args}.data, {args}.len }}; v{dst}.is_some = kr_utf8_valid(text); if (v{dst}.is_some) v{dst}.val = kr_str_from_view(text); }}"
+            ),
             TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
         };
         writeln!(self.out, "    {code}").unwrap();
@@ -6395,6 +6371,10 @@ impl<'a> CGenerator<'a> {
                 let p = match (self.local_type(*dst), place) {
                     (view, IrPlace::Deref(id)) if is_view(view) && is_view(self.local_type(*id)) => format!("v{id}"),
                     (view, _) if is_view(view) => self.ref_to(behind_refs(view), &self.emit_place(place, *mutable)),
+                    // A `&mut` parameter is `restrict` in C, and a pointer to it isn't.
+                    (to, IrPlace::Local(id)) if matches!(self.local_type(*id), Type::Ref { mutable: true, .. }) => {
+                        format!("({})&({})", self.c_type(to), self.emit_place(place, *mutable))
+                    }
                     _ => format!("&({})", self.emit_place(place, *mutable)),
                 };
                 writeln!(self.out, "    v{dst} = {p};").unwrap();
@@ -6697,6 +6677,7 @@ impl<'a> CGenerator<'a> {
                     ListOp::Insert => format!("insert({lp}, {}, v{})", position(0), args[1]),
                     ListOp::Remove => format!("remove({lp}, {})", position(0)),
                     ListOp::Append => format!("append({lp}, v{})", args[0]),
+                    ListOp::Extend => format!("extend({lp}, v{})", args[0]),
                     ListOp::Truncate => format!("truncate({lp}, {})", position(0)),
                     ListOp::Clear => format!("truncate({lp}, 0)"),
                     ListOp::Reverse => format!("reverse({lp})"),
@@ -6741,6 +6722,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::ListContains {
                 dst,
+                position,
                 list,
                 val,
                 elem_ty,
@@ -6750,7 +6732,7 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 let lp = self.list_pointer(*list, *is_ref);
                 let vp = self.looked_for(*val, elem_ty, *val_is_ref);
-                writeln!(self.out, "    v{dst} = kr_list_{m}_contains({lp}, {vp});").unwrap();
+                self.emit_found(*dst, *position, &format!("kr_list_{m}_find({lp}, {vp})"));
             }
             IrInst::ListJoin {
                 dst,
@@ -6859,6 +6841,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::ArrayContains {
                 dst,
+                position,
                 arr_ptr,
                 val,
                 elem_ty,
@@ -6867,11 +6850,7 @@ impl<'a> CGenerator<'a> {
             } => {
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
                 let vp = self.looked_for(*val, elem_ty, *val_is_ref);
-                writeln!(
-                    self.out,
-                    "    v{dst} = kr_arr_{m}_contains(v{arr_ptr}, {vp});"
-                )
-                .unwrap();
+                self.emit_found(*dst, *position, &format!("kr_arr_{m}_find(v{arr_ptr}, {vp})"));
             }
             IrInst::ArraySwap {
                 arr,
@@ -13030,6 +13009,11 @@ mod tests {
     #[test]
     fn slices_run() {
         run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
+    }
+
+    #[test]
+    fn bytes_run() {
+        run_programs(include_str!("../tests/programs/bytes_run.txt"), 10);
     }
 
     #[test]

@@ -1,0 +1,745 @@
+// Programs that use the bytes of a text, or `extend`, in a way that must be refused.
+
+=== bytes method
+struct View {
+    data: &[u8]
+}
+
+struct Holder {
+    text: str
+    hits: int
+
+    fn raw(&self) -> &[u8] { return self.text.bytes() }
+
+    fn first(&self) -> &u8 { return &self.text.bytes()[0] }
+
+    fn both(&self) -> View { return View(data: self.text.bytes()) }
+}
+
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn main() {
+    let mut h = Holder(text: str("ab"), hits: 0)
+    let b = h.raw()
+    h.text.push('c')
+    print(b)
+}
+//> cannot mutably borrow `h.text` while it is borrowed
+
+=== bytes method other field
+struct View {
+    data: &[u8]
+}
+
+struct Holder {
+    text: str
+    hits: int
+
+    fn raw(&self) -> &[u8] { return self.text.bytes() }
+
+    fn first(&self) -> &u8 { return &self.text.bytes()[0] }
+
+    fn both(&self) -> View { return View(data: self.text.bytes()) }
+}
+
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn main() {
+    let mut h = Holder(text: str("ab"), hits: 0)
+    let b = h.text.bytes()
+    h.text = str("new")
+    print(b)
+}
+//> cannot mutate `h.text` while it is borrowed
+
+=== bytes one byte
+struct View {
+    data: &[u8]
+}
+
+struct Holder {
+    text: str
+    hits: int
+
+    fn raw(&self) -> &[u8] { return self.text.bytes() }
+
+    fn first(&self) -> &u8 { return &self.text.bytes()[0] }
+
+    fn both(&self) -> View { return View(data: self.text.bytes()) }
+}
+
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn main() {
+    let mut h = Holder(text: str("ab"), hits: 0)
+    let b = h.first()
+    h.text.push('c')
+    print(*b)
+}
+//> cannot mutably borrow `h.text` while it is borrowed
+
+=== bytes in struct
+struct View {
+    data: &[u8]
+}
+
+struct Holder {
+    text: str
+    hits: int
+
+    fn raw(&self) -> &[u8] { return self.text.bytes() }
+
+    fn first(&self) -> &u8 { return &self.text.bytes()[0] }
+
+    fn both(&self) -> View { return View(data: self.text.bytes()) }
+}
+
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn main() {
+    let mut h = Holder(text: str("ab"), hits: 0)
+    let v = h.both()
+    h.text.push('c')
+    print(v.data)
+}
+//> cannot mutably borrow `h.text` while it is borrowed
+
+=== bytes function one byte
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn main() {
+    let mut t = str("ab")
+    let b = first(&t)
+    t.push('c')
+    print(*b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes two sources
+fn pick(t: &str, d: &[u8]) -> &[u8] from t, d { return t.is_empty() ? d : t.bytes() }
+
+fn main() {
+    let mut t = str("ab")
+    let d = [1u8]
+    let b = pick(&t, &d)
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes two sources 2
+fn pick(t: &str, d: &[u8]) -> &[u8] from t, d { return t.is_empty() ? d : t.bytes() }
+
+fn main() {
+    let t = str("ab")
+    let mut d = [1u8]
+    let b = pick(&t, &d)
+    d.push(3)
+    print(b)
+}
+//> cannot push into `d` while it is borrowed
+
+=== bytes stored
+struct View {
+    data: &[u8]
+}
+
+fn set(v: &mut View from t, t: &str) { v.data = t.bytes() }
+
+fn main() {
+    let nothing: [u8] = []
+    let mut v = View(data: &nothing)
+    let mut t = str("ab")
+    set(&mut v, &t)
+    t.push('c')
+    print(v.data)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes stored short
+struct View {
+    data: &[u8]
+}
+
+fn set(v: &mut View from t, t: &str) { v.data = t.bytes() }
+
+fn main() {
+    let nothing: [u8] = []
+    let mut v = View(data: &nothing)
+    if true {
+        let t = str("ab")
+        set(&mut v, &t)
+    }
+    print(v.data)
+}
+//> `set` may store a shorter-lived borrow into `v`
+
+=== bytes mut text
+fn grow(t: &mut str) -> &[u8] {
+    t.push('x')
+    return t.bytes()
+}
+
+fn main() {
+    let mut t = str("ab")
+    let b = grow(&mut t)
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is mutably borrowed
+
+=== bytes function value
+fn use_it(f: fn(&str) -> &[u8], t: &str) -> &[u8] from t { return f(t) }
+
+fn tail(t: &str) -> &[u8] { return t.bytes()[1..] }
+
+fn main() {
+    let mut t = str("ab")
+    let b = use_it(tail, &t)
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes argument and mut
+fn count(b: &[u8], t: &mut str) -> int {
+    t.push('y')
+    return b.len() as int
+}
+
+fn main() {
+    let mut t = str("ab")
+    print(count(t.bytes(), &mut t))
+}
+//> cannot borrow `t` more than once in the same call when one borrow is `&mut`
+
+=== bytes list of parts
+fn main() {
+    let mut t = str("ab")
+    let mut all: [&[u8]] = []
+    all.push(t.bytes())
+    t.push('c')
+    print(all)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes map
+fn main() {
+    let mut t = str("ab")
+    let mut m: [int: &[u8]] = [:]
+    m[1] = t.bytes()
+    t.push('c')
+    print(m)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes optional
+fn main() {
+    let mut t = str("ab")
+    let b = t.bytes().slice(0, 1)
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes get
+fn main() {
+    let mut t = str("ab")
+    let b = t.bytes().get(0)
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes generic keeper
+struct Keeper[T] {
+    kept: [&T]
+}
+
+fn main() {
+    let mut t = str("ab")
+    let mut k = Keeper[u8](kept: [])
+    k.kept.push(&t.bytes()[0])
+    t.push('c')
+    print(*k.kept[0])
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes generic at
+fn at[T](xs: &[T], i: int) -> &T { return &xs[i] }
+
+fn main() {
+    let mut t = str("ab")
+    let b = at(t.bytes(), 1)
+    t.push('c')
+    print(*b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes loop
+fn main() {
+    let mut t = str("ab")
+    for b in t.bytes() {
+        if b == 97 { t.push('c') }
+    }
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes else
+fn yes() -> bool { return true }
+
+fn main() {
+    let mut t = str("ab")
+    let d = [1u8]
+    let b = yes() ? t.bytes() : &d
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes part of text
+fn main() {
+    let mut t = str("ab")
+    let b = t[0..1].bytes()
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes trim
+fn main() {
+    let mut t = str(" ab ")
+    let b = t.trim().bytes()
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== bytes walker text
+struct Walker {
+    text: &str
+    at: int
+
+    fn rest(&self) -> &[u8] { return self.text.bytes()[self.at..] }
+
+    fn next(&mut self) -> u8? {
+        let b = self.text.byte(self.at)
+        self.at += 1
+        return b
+    }
+}
+
+fn main() {
+    let mut t = str("abc")
+    let mut w = Walker(text: &t, at: 0)
+    let b = w.rest()
+    t.push('c')
+    print(b)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== extend views
+fn main() {
+    let mut t = str("ab")
+    let mut all: [&[u8]] = []
+    all.extend(&[t.bytes()])
+    t.push('c')
+    print(all)
+}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== extend itself behind mut
+fn main() {
+    let mut xs = [str("a")]
+    let r = &mut xs
+    r.extend(&*r)
+}
+//> cannot borrow `r` while `.extend()` mutably borrows it
+
+=== extend item of itself
+fn main() {
+    let mut xs = [[1], [2]]
+    xs[0].extend(&xs[1])
+}
+//> cannot borrow `xs` while `.extend()` mutably borrows it
+
+=== extend two fields
+struct Two {
+    a: [int]
+    b: [int]
+}
+
+fn main() {
+    let mut p = Two(a: [1], b: [2])
+    let r = &p.a
+    p.a.extend(&p.b)
+    print(r)
+}
+//> cannot mutably borrow `p.a` while it is borrowed
+
+=== extend bytes of own text
+struct Out {
+    text: str
+    out: [u8]
+}
+
+fn main() {
+    let mut h = Out(text: str("ab"), out: [])
+    let b = h.text.bytes()
+    h.out.extend(b)
+    h.text.push('c')
+    print(b)
+}
+//> cannot mutably borrow `h.text` while it is borrowed
+
+=== signature no from
+struct View {
+    data: &[u8]
+}
+
+fn set2(v: &mut View, t: &str) { v.data = t.bytes() }
+
+fn main() {}
+//> `set2` stores a borrow from `t` in `v`
+
+=== signature unclear source
+fn f(t: &str, d: &[u8]) -> &[u8] from d { return t.bytes()[1..] }
+
+fn main() {}
+//> `f` can return a borrow from `t`
+
+=== signature wrong source
+fn f(t: &str, d: &[u8]) -> &[u8] from d { return t.bytes() }
+
+fn main() {}
+//> `f` can return a borrow from `t`
+
+=== signature local text
+fn f(t: &str) -> &[u8] {
+    let u = str(t)
+    return u.bytes()
+}
+
+fn main() {}
+//> cannot return a borrow of local variable `u`
+
+=== signature owned text
+fn f(t: str) -> &[u8] { return t.bytes() }
+
+fn main() {}
+//> cannot return a borrow of local variable `t`
+
+=== signature mut out, text
+fn f(t: &str, out: &mut [u8]) -> &mut [u8] { return t }
+
+fn main() {}
+//> type mismatch: expected `&mut [u8]`, found `&str`
+
+=== signature text from bytes only
+fn f(t: &str, d: &[u8]) -> &str { return d }
+
+fn main() {}
+//> type mismatch: expected `&str`, found `&[u8]`
+
+=== signature change behind
+struct View {
+    data: &[u8]
+}
+
+struct Holder {
+    text: str
+    hits: int
+
+    fn raw(&self) -> &[u8] { return self.text.bytes() }
+
+    fn first(&self) -> &u8 { return &self.text.bytes()[0] }
+
+    fn both(&self) -> View { return View(data: self.text.bytes()) }
+}
+
+fn first(t: &str) -> &u8 { return &t.bytes()[0] }
+
+fn f(h: &mut Holder) -> &[u8] {
+    let b = h.text.bytes()
+    h.text.push('x')
+    return b
+}
+
+fn main() {}
+//> cannot mutably borrow `h.text` while it is borrowed
+
+=== signature struct method
+struct R {
+    name: str
+    data: &[u8]
+
+    fn f(&mut self) { self.data = self.name.bytes() }
+}
+
+fn main() {}
+//> cannot store a borrow of `self` into `self` itself
+
+=== signature taken out
+fn f(t: &mut str) -> &u8 {
+    let b = &t.bytes()[0]
+    t.push('c')
+    return b
+}
+
+fn main() {}
+//> cannot mutably borrow `t` while it is borrowed
+
+=== extend with itself
+fn main() {
+    let mut xs = [1, 2]
+    xs.extend(&xs)
+}
+//> cannot borrow `xs` while `.extend()` mutably borrows it
+
+=== extend with its own part
+fn main() {
+    let mut xs = [1, 2]
+    xs.extend(xs[1..])
+}
+//> cannot borrow `xs` while `.extend()` mutably borrows it
+
+=== extend a list that cannot change
+fn main() {
+    let xs = [1, 2]
+    xs.extend(&[3])
+}
+//> cannot call `.extend()` on `xs` because it is not mutable
+
+=== extend a part
+fn main() {
+    let mut xs = [1, 2]
+    xs[..].extend(&[3])
+}
+//> cannot call `.extend()` through a read-only `&` borrow
+
+=== extend a fixed array
+fn main() {
+    let mut xs: [int; 2] = [1, 2]
+    xs.extend(&[3])
+}
+//> `[i64; 2]` has no method `extend`
+
+=== extend with a list
+fn main() {
+    let mut xs = [1, 2]
+    let ys = [3]
+    xs.extend(ys)
+}
+//> type mismatch: expected `&[i64]`, found `[i64]`
+
+=== extend with another type
+fn main() {
+    let mut xs = [1, 2]
+    xs.extend(&[str("a")])
+}
+//> type mismatch: expected `i64`, found `str`
+
+=== extend with an item
+fn main() {
+    let mut xs = [1, 2]
+    xs.extend(3)
+}
+//> type mismatch: expected `&[i64]`, found `i64`
+
+=== extend with nothing
+fn main() {
+    let mut xs = [1, 2]
+    xs.extend()
+}
+//> `list.extend` takes 1 argument, found 0
+
+=== extend with items that close
+struct Door {
+    id: int
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+fn main() {
+    let mut xs = [Door(id: 1)]
+    let ys = [Door(id: 2)]
+    xs.extend(&ys)
+}
+//> cannot copy `Door`
+
+=== extend with exclusive pointers
+fn main() {
+    let mut a = 1
+    let mut b = 2
+    let mut xs = [&mut a]
+    let ys = [&mut b]
+    xs.extend(&ys)
+}
+//> cannot copy exclusive borrow `&mut i64`
+
+=== extend generic with items that close
+struct Door {
+    id: int
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+fn add_all[T](xs: &mut [T] from ys, ys: &[T]) { xs.extend(ys) }
+
+fn main() {
+    let mut xs = [Door(id: 1)]
+    let ys = [Door(id: 2)]
+    add_all(&mut xs, &ys)
+}
+//> cannot copy `Door`
+
+=== extend with short lived texts
+fn main() {
+    let mut out: [&str] = []
+    if true {
+        let text = str("a b")
+        let all = text.split(" ")
+        out.extend(&all)
+    }
+    print(out)
+}
+//> `list.extend` may store a shorter-lived borrow into `out`
+
+=== the text changes while the list has parts of it
+fn main() {
+    let mut text = str("a b")
+    let all = text.split(" ")
+    let mut out: [&str] = []
+    out.extend(&all)
+    text.push('c')
+    print(out)
+}
+//> cannot mutably borrow `text` while it is borrowed
+
+=== bytes of a temporary
+fn make() -> str { return str("made") }
+
+fn main() {
+    let b = make().bytes()
+    print(b)
+}
+//> cannot borrow a temporary value
+
+=== text moves while its bytes are used
+fn main() {
+    let text = str("ab")
+    let b = text.bytes()
+    let other = text
+    print(b, other)
+}
+//> cannot move `text` while it is borrowed
+
+=== change a byte
+fn main() {
+    let text = str("ab")
+    text.bytes()[0] = 1
+}
+//> cannot assign through a read-only `&` borrow
+
+=== push to bytes
+fn main() {
+    let mut text = str("ab")
+    text.bytes().push(1)
+}
+//> cannot call `.push()` through a read-only `&` borrow
+
+=== bytes with an argument
+fn main() {
+    print("ab".bytes(1))
+}
+//> `str.bytes` takes 0 arguments, found 1
+
+=== bytes of a number
+fn main() {
+    print(5.bytes())
+}
+//> `i64` has no method `bytes`
+
+=== from_utf8 of a text
+fn main() {
+    print(str.from_utf8("ab"))
+}
+//> type mismatch: expected `&[u8]`, found `&str`
+
+=== from_utf8 of a list
+fn main() {
+    let b = [97u8]
+    print(str.from_utf8(b))
+}
+//> type mismatch: expected `&[u8]`, found `[u8]`
+
+=== from_utf8 of numbers
+fn main() {
+    print(str.from_utf8(&[97, 98.5]))
+}
+//> type mismatch: expected `u8`, found `f64`
+
+=== from_utf8 of ints
+fn main() {
+    let xs = [97]
+    print(str.from_utf8(&xs))
+}
+//> type mismatch: expected `&[u8]`, found `&[i64]`
+
+=== from_utf8 without anything
+fn main() {
+    print(str.from_utf8())
+}
+//> `str.from_utf8` takes 1 argument, found 0
+
+=== another function of str
+fn main() {
+    print(str.from_bytes(&[97u8]))
+}
+//> `str` only has the function `str.from_utf8(bytes)`
+
+=== from_utf8 used as text
+fn main() {
+    let t: str = str.from_utf8(&[97u8])
+}
+//> type mismatch: expected `str`, found `str?`
+
+=== index_of another type
+fn main() {
+    print([1, 2].index_of("a"))
+}
+//> type mismatch: expected `i64`, found `&str`
+
+=== index_of nothing
+fn main() {
+    print([1, 2].index_of())
+}
+//> `.index_of(value)` expects 1 positional argument
+
+=== index_of functions
+fn make() -> str { return str("made") }
+
+fn main() {
+    let fs = [make]
+    print(fs.index_of(make))
+}
+//> cannot call `.index_of()` on `[fn() -> str]` because functions cannot be compared
+
+=== index_of as a number
+fn main() {
+    let i = [1, 2].index_of(2)
+    print([1, 2][i])
+}
+//> list index must be an integer, found `usize?`
+
+=== index_of while it changes
+fn grow(xs: &mut [int]) -> int {
+    xs.push(1)
+    return 1
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    print(xs.index_of(grow(&mut xs)))
+}
+//> cannot mutably borrow `xs` while it is borrowed
