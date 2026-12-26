@@ -1,0 +1,455 @@
+// What an entry of a table says besides the number of the next state. A match ends before the character that was
+// read, because `$` and `\b` have to know what comes next.
+const MATCH: u32 = 0x80000000
+// Nothing can match any more.
+const DEAD: u32 = 0x40000000
+// No match has started yet, so the search can go to the next place where one can start.
+const REST: u32 = 0x20000000
+const STATE: u32 = 0x1FFFFFFF
+// This entry isn't known yet.
+const UNKNOWN: u32 = 0xFFFFFFFF
+
+/// How large the table of a search can get, in numbers of 4 bytes. This is 4 MB.
+const MOST_NUMBERS: usize = 1000000
+
+/// How many steps are followed to make the tables when a pattern is read. It takes less than a millisecond.
+const MOST_WORK: usize = 20000
+
+// In the mark of a state: whether a match can still start.
+const IS_OPEN: u8 = 4
+
+/// Says for each state of a search and each class of characters what the next state is. So a search only looks up
+/// one number for each character. This is what the theory calls a deterministic automaton.
+///
+/// A state is a list of steps from which the search goes on, the best one first. All ways through the pattern that are
+/// at the same steps have the same future, whatever they have read before. In theory there can be more states than
+/// anybody can store, so only the states that a text needs are made.
+struct Table {
+    // The entries for each state, one state after the other, and in each the classes and then the end of the text.
+    // The number of a state is the place of its first entry.
+    next: [u32]
+    width: usize
+    // The states without a character read, for what is before them, such as `EDGE`.
+    starts: [u32; 4]
+    is_backward: bool
+    // Whether a match can start only at the start of the text.
+    is_fixed: bool
+    // Whether a match that has started already has all steps that another one could start with, as with `\w+`. Then the
+    // one that was found has started at the first place where one could.
+    is_simple: bool
+
+    // The steps of all states, where each one starts, and what is before it.
+    steps: [u32]
+    bounds: [usize]
+    marks: [u8]
+    // Finds a state by its steps. It has the state plus 1, and 0 where there is none.
+    places: [u32]
+
+    // Only for `fill`: the last round in which each step was seen, what is still to follow, and the result.
+    seen: [u64]
+    round: u64
+    open: [u32]
+    list: [u32]
+    work: usize
+
+    fn new(classes: usize, steps: usize, is_backward: bool, is_fixed: bool) -> Table {
+        let mut table = Table(
+            next: [],
+            width: classes + 1,
+            starts: [UNKNOWN; 4],
+            is_backward: is_backward,
+            is_fixed: is_fixed,
+            is_simple: true,
+            steps: [],
+            bounds: [0],
+            marks: [],
+            places: [],
+            seen: [],
+            round: 0,
+            open: [],
+            list: [],
+            work: 0,
+        )
+        for _ in 0..64 { table.places.push(0) }
+        for _ in 0..steps { table.seen.push(0) }
+        return table
+    }
+
+    /// Makes all states that any text can need. Returns `false` if that would be too much work.
+    fn complete(&mut self, pattern: &[Step], sets: &[CharSet], classes: &Classes) -> bool {
+        for kind in [EDGE, LINE_END, WORD_CHAR, OTHER] { self.start(pattern, kind) }
+        let mut state = 0usize
+        while state < self.next.len() {
+            for class in 0..self.width {
+                self.fill(pattern, sets, classes, state as u32, class)
+                if self.work > MOST_WORK { return false }
+            }
+            state += self.width
+        }
+        // Nobody needs these any more.
+        self.steps = []
+        self.bounds = []
+        self.marks = []
+        self.places = []
+        self.seen = []
+        self.open = []
+        self.list = []
+        return true
+    }
+
+    /// Returns the state before anything was read.
+    fn start(&mut self, pattern: &[Step], before: u8) -> u32 {
+        let known = self.starts[before as usize]
+        if known != UNKNOWN { return known }
+        self.new_round()
+        self.follow(pattern, 0, false, EDGE, EDGE)
+        let state = self.state_after(pattern, [0], before, !self.is_backward && !self.is_fixed)
+        self.starts[before as usize] = state
+        return state
+    }
+
+    /// Finds out what comes after a state for one class, and writes it into the table. The class after the last one
+    /// is for the end of the text.
+    fn fill(
+        &mut self,
+        pattern: &[Step],
+        sets: &[CharSet],
+        classes: &Classes,
+        state: u32,
+        class: usize,
+    ) -> u32 {
+        let number = state as usize / self.width
+        let before = self.marks[number] & 3
+        let is_open = self.marks[number] & IS_OPEN != 0
+        let is_end = class == classes.len()
+        let after = is_end ? EDGE : classes.kinds[class]
+
+        // The checks between the last character and this one can only be made now.
+        self.new_round()
+        let mut has_match = false
+        for i in self.bounds[number]..self.bounds[number + 1] {
+            if self.follow(pattern, self.steps[i], true, before, after) {
+                has_match = true
+                // The steps after this one are worse. A search backwards needs the longest match, so it goes on.
+                if !self.is_backward { break }
+            }
+        }
+        let now = replace(&mut self.list, [])
+
+        self.new_round()
+        let mut first_steps: [u32] = []
+        let mut is_done = is_end
+        for step in &now {
+            if is_done { break }
+            if !reads(&pattern[step as usize], sets, classes.examples[class]) { continue }
+            first_steps.push(step + 1)
+            // The steps after a sure match can't be the best ones any more.
+            is_done = self.follow(pattern, step + 1, false, before, after) && !self.is_backward
+        }
+        let can_start = is_open && !has_match && !is_end
+        let is_rest = can_start && !is_done && self.list.is_empty()
+        if can_start && !is_done {
+            first_steps.push(0)
+            let size = self.list.len()
+            self.follow(pattern, 0, false, before, after)
+            if size > 0 && self.list.len() > size { self.is_simple = false }
+        }
+
+        let mut entry = has_match ? MATCH : 0u32
+        if self.list.is_empty() {
+            entry |= DEAD
+        } else {
+            entry |= self.state_after(pattern, first_steps, after, can_start)
+            if is_rest { entry |= REST }
+        }
+        self.next[state as usize + class] = entry
+        return entry
+    }
+
+    fn new_round(&mut self) {
+        self.list.clear()
+        self.round += 1
+    }
+
+    /// Adds the steps that are the next ones to read a character, the best one first. Without `is_sure`, it stops at
+    /// checks such as `$`, because what comes after this place isn't known yet. Returns whether there is a match
+    /// here. In a search forwards, everything after that is worse, so it stops there.
+    fn follow(
+        &mut self,
+        pattern: &[Step],
+        first: u32,
+        is_sure: bool,
+        before: u8,
+        after: u8,
+    ) -> bool {
+        let mut has_match = false
+        self.open.push(first)
+        while true {
+            let mut step = self.open.pop() else { return has_match }
+            while self.seen[step as usize] != self.round {
+                self.seen[step as usize] = self.round
+                self.work += 1
+                when &pattern[step as usize] {
+                    Try(first, second) {
+                        self.open.push(second as u32)
+                        step = first as u32
+                    }
+                    Go(next) { step = next as u32 }
+                    Keep(_) { step += 1 }
+                    Check(check) {
+                        if !is_sure {
+                            self.list.push(step)
+                            break
+                        }
+                        let holds = self.is_backward ?
+                            is_between(check, after, before) :
+                            is_between(check, before, after)
+                        if !holds { break }
+                        step += 1
+                    }
+                    Done {
+                        has_match = true
+                        if !is_sure { self.list.push(step) }
+                        if self.is_backward { break }
+                        self.open.clear()
+                        return true
+                    }
+                    _ {
+                        self.list.push(step)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the state for the steps in `list`, which `follow` has reached from `first_steps`.
+    fn state_after(
+        &mut self,
+        pattern: &[Step],
+        first_steps: [u32],
+        before: u8,
+        is_open: bool,
+    ) -> u32 {
+        let mut has_check = false
+        for step in &self.list {
+            when &pattern[step as usize] {
+                Check(_) { has_check = true }
+                _ {}
+            }
+        }
+        // With a check, everything has to be followed again when the next character is known. Which steps are the best
+        // ones can depend on the loops that were on the way to the check.
+        if has_check { self.list = first_steps }
+        // What was before only matters if there is still a check to make.
+        return self.state_of((has_check ? before : OTHER) | (is_open ? IS_OPEN : 0u8))
+    }
+
+    /// Returns the state with the steps in `list`, and makes it if it is new.
+    fn state_of(&mut self, mark: u8) -> u32 {
+        if (self.marks.len() + 1) * 2 > self.places.len() { self.grow_places() }
+        let mut place = self.place_for(mark, &self.list)
+        while self.places[place] != 0 {
+            let state = self.places[place] as usize - 1
+            if self.marks[state] == mark && self.has_steps(state, &self.list) {
+                return (state * self.width) as u32
+            }
+            place = (place + 1) & (self.places.len() - 1)
+        }
+        let state = self.marks.len()
+        self.places[place] = state as u32 + 1
+        self.marks.push(mark)
+        self.steps.append(self.list.copy())
+        self.bounds.push(self.steps.len())
+        for _ in 0..self.width { self.next.push(UNKNOWN) }
+        return (state * self.width) as u32
+    }
+
+    fn has_steps(&self, state: usize, list: &[u32]) -> bool {
+        let start = self.bounds[state]
+        if self.bounds[state + 1] - start != list.len() { return false }
+        for i in 0..list.len() {
+            if self.steps[start + i] != list[i] { return false }
+        }
+        return true
+    }
+
+    /// Returns where to look first for a state.
+    fn place_for(&self, mark: u8, steps: &[u32]) -> usize {
+        let mut hash = mark as u64
+        for step in steps { hash = (hash ^ step as u64) * 0x9E3779B1 % 0xFFFFFFFB }
+        return hash as usize & (self.places.len() - 1)
+    }
+
+    fn grow_places(&mut self) {
+        let size = self.places.len() * 2
+        self.places.clear()
+        for _ in 0..size { self.places.push(0) }
+        for state in 0..self.marks.len() {
+            let steps = self.steps_of(state)
+            let mut place = self.place_for(self.marks[state], &steps)
+            while self.places[place] != 0 { place = (place + 1) & (size - 1) }
+            self.places[place] = state as u32 + 1
+        }
+    }
+
+    fn steps_of(&self, state: usize) -> [u32] {
+        let mut out: [u32] = []
+        for i in self.bounds[state]..self.bounds[state + 1] { out.push(self.steps[i]) }
+        return out
+    }
+
+    fn is_full(&self) -> bool { return self.next.len() + self.steps.len() > MOST_NUMBERS }
+
+    /// Forgets all states except for this one, and returns its new number.
+    fn empty(&mut self, state: u32) -> u32 {
+        let number = state as usize / self.width
+        let mark = self.marks[number]
+        let steps = self.steps_of(number)
+        self.next.clear()
+        self.steps.clear()
+        self.bounds.truncate(1)
+        self.marks.clear()
+        for i in 0..self.places.len() { self.places[i] = 0 }
+        self.starts = [UNKNOWN; 4]
+        self.list = steps
+        return self.state_of(mark)
+    }
+}
+
+/// Whether a step reads the characters of a class. One of them stands for all.
+fn reads(step: &Step, sets: &[CharSet], example: u32) -> bool {
+    return when step {
+        One(c) { c == example }
+        Set(set) { sets[set].contains(example) }
+        _ { false }
+    }
+}
+
+/// Whether a check is true between two characters.
+fn is_between(check: &Check, before: u8, after: u8) -> bool {
+    return when check {
+        TextStart { before == EDGE }
+        TextEnd { after == EDGE }
+        LineStart { before == EDGE || before == LINE_END }
+        LineEnd { after == EDGE || after == LINE_END }
+        WordEdge { (before == WORD_CHAR) != (after == WORD_CHAR) }
+        NoWordEdge { (before == WORD_CHAR) == (after == WORD_CHAR) }
+    }
+}
+
+/// Why a walk through a table has stopped.
+enum Stop {
+    // The table has no entry yet for the next character.
+    Unknown
+    // Nothing can match any more.
+    Dead
+    // No match has started, so there can be a faster way to go on.
+    Rest
+    // There is nothing left to read.
+    End
+}
+
+/// How far a walk has come.
+struct Walk {
+    state: u32
+    at: usize
+    // Before this place, no match has started that is still possible.
+    rest: usize
+    // The end of the best match, or the start of it in a walk backwards. `NOWHERE` if there is none yet.
+    found: usize
+    stop: Stop
+}
+
+/// Reads the text from `walk.at` on. With `is_short`, any match is enough.
+fn walk_on(
+    next: &[u32],
+    classes: &Classes,
+    text: &str,
+    walk: &Walk,
+    can_rest: bool,
+    is_short: bool,
+) -> Walk {
+    let mut state = walk.state
+    let mut at = walk.at
+    let mut rest = walk.rest
+    let mut found = walk.found
+    while at < text.len() {
+        let byte = text.byte(at) else 0
+        let mut size = 1usize
+        let mut class = 0usize
+        if byte < 0x80 {
+            class = classes.ascii[byte as usize] as usize
+        } else {
+            size = byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+            class = classes.numbers.len() == 1 ?
+                classes.numbers[0] as usize :
+                classes.of(char_at(text, at))
+        }
+        let entry = next[state as usize + class]
+        if entry < REST {
+            state = entry
+            at += size
+            continue
+        }
+        if entry == UNKNOWN {
+            return Walk(state: state, at: at, rest: rest, found: found, stop: Stop.Unknown)
+        }
+        if entry & MATCH != 0 {
+            found = at
+            if is_short {
+                return Walk(state: state, at: at, rest: rest, found: found, stop: Stop.Dead)
+            }
+        }
+        if entry & DEAD != 0 {
+            return Walk(state: state, at: at, rest: rest, found: found, stop: Stop.Dead)
+        }
+        state = entry & STATE
+        at += size
+        if entry & REST != 0 {
+            rest = at
+            if can_rest {
+                return Walk(state: state, at: at, rest: rest, found: found, stop: Stop.Rest)
+            }
+        }
+    }
+    return Walk(state: state, at: at, rest: rest, found: found, stop: Stop.End)
+}
+
+/// Reads the text backwards from `walk.at` to `low`.
+fn walk_back(next: &[u32], classes: &Classes, text: &str, walk: &Walk, low: usize) -> Walk {
+    let mut state = walk.state
+    let mut at = walk.at
+    let mut found = walk.found
+    while at > low {
+        let mut start = at - 1
+        let mut class = 0usize
+        let byte = text.byte(start) else 0
+        if byte < 0x80 {
+            class = classes.ascii[byte as usize] as usize
+        } else {
+            start = start_of_char(text, at)
+            class = classes.of(char_at(text, start))
+        }
+        let entry = next[state as usize + class]
+        if entry >= REST {
+            if entry == UNKNOWN {
+                return Walk(state: state, at: at, rest: low, found: found, stop: Stop.Unknown)
+            }
+            if entry & MATCH != 0 { found = at }
+            if entry & DEAD != 0 {
+                return Walk(state: state, at: at, rest: low, found: found, stop: Stop.Dead)
+            }
+        }
+        state = entry & STATE
+        at = start
+    }
+    return Walk(state: state, at: at, rest: low, found: found, stop: Stop.End)
+}
+
+/// Returns where the character before this place starts.
+fn start_of_char(text: &str, end: usize) -> usize {
+    let mut start = end - 1
+    while (text.byte(start) else 0) & 0xC0 == 0x80 { start -= 1 }
+    return start
+}

@@ -1,0 +1,82 @@
+/// How many tries a trace can have to remember. For more than that, which is only for long matches, `Ways` does it.
+const MOST_TRIES: usize = 1000000
+
+/// Something that a trace still has to do.
+enum Turn {
+    // Goes on from this step at this place in the text.
+    Follow(step: usize, at: usize)
+    // Puts back the place of a group, because the next way doesn't go through it.
+    Restore(place: usize, old: usize)
+}
+
+/// Finds the places of the groups in a match when it is known where it starts and ends. For the few characters of
+/// a match, it is faster to try one way after the other than to follow all of them at the same time. It never tries
+/// the same step twice at the same place, so it can't take long.
+struct Trace {
+    // One bit for each step at each place.
+    tried: [u64]
+    turns: [Turn]
+
+    fn new() -> Trace { return Trace(tried: [], turns: []) }
+
+    /// Returns the start and the end of the match and of each group, or `none` if the match is too long for this.
+    fn places_of(&mut self, regex: &Regex, text: &str, span: &Span) -> [usize]? {
+        let steps = &regex.steps
+        let tries = steps.len() * (span.end - span.start + 1)
+        if tries > MOST_TRIES { return none }
+        self.tried.clear()
+        for _ in 0..tries / 64 + 1 { self.tried.push(0) }
+        let mut places = filled(regex.names.len() * 2 + 2, NOWHERE)
+        places[0] = span.start
+        places[1] = span.end
+        self.turns.clear()
+        self.turns.push(Turn.Follow(step: 0, at: span.start))
+        while true {
+            let mut step = 0usize
+            let mut at = 0usize
+            when self.turns.pop() else { return none } {
+                Follow(next, place) {
+                    step = next
+                    at = place
+                }
+                Restore(place, old) {
+                    places[place] = old
+                    continue
+                }
+            }
+            while true {
+                let bit = (at - span.start) * steps.len() + step
+                if self.tried[bit / 64] >> (bit % 64) as u64 & 1 == 1 { break }
+                self.tried[bit / 64] |= 1u64 << (bit % 64) as u64
+                let c = at < span.end ? char_at(text, at) : NO_CHAR
+                when &steps[step] {
+                    One(wanted) {
+                        if c != wanted { break }
+                        at += size_of(c)
+                        step += 1
+                    }
+                    Set(set) {
+                        if !regex.sets[set].contains(c) { break }
+                        at += size_of(c)
+                        step += 1
+                    }
+                    Check(check) {
+                        if !is_true(check, text, at) { break }
+                        step += 1
+                    }
+                    Try(first, second) {
+                        self.turns.push(Turn.Follow(step: second, at: at))
+                        step = first
+                    }
+                    Go(next) { step = next }
+                    Keep(place) {
+                        self.turns.push(Turn.Restore(place: place, old: places[place]))
+                        places[place] = at
+                        step += 1
+                    }
+                    Done { return places }
+                }
+            }
+        }
+    }
+}

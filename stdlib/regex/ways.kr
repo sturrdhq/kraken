@@ -1,0 +1,265 @@
+/// The place of a group that didn't match anything.
+const NOWHERE: usize = usize.max
+
+/// Something that `add` still has to do.
+enum Task {
+    Follow(usize)
+    // Puts back the place of a group, because the next path doesn't go through it.
+    Restore(place: usize, old: usize)
+}
+
+/// The paths through the pattern that are possible at one place in the text, the best one first. There is at
+/// most one for each step, and this is why a search can't get slow.
+struct Paths {
+    steps: [usize]
+    // The places of the groups for each path, one path after the other.
+    places: [usize]
+}
+
+/// The steps that can't lead to a match any more, for each place in a part of the text.
+///
+/// To know that a match is the best one, a search sometimes has to read on to the end of the text. With
+/// `a[^b]*b|a` and a text of only `a`, it would do that again for each match, and a visitor could use this to
+/// keep a server busy. With this, all searches together follow each step only once at each place.
+struct DeadEnds {
+    // One bit for each step, and `width` numbers for each place.
+    bits: [u64]
+    width: usize
+    // The first place that is in `bits`.
+    from: usize
+
+    /// Forgets the places before this one, because no search will come back to them. It waits until that is at least
+    /// half of all, so each number is moved only a few times.
+    fn start_at(&mut self, at: usize) {
+        let old = (at - self.from) * self.width
+        if old * 2 < self.bits.len() { return }
+        let left = old < self.bits.len() ? self.bits.len() - old : 0
+        for i in 0..left { self.bits[i] = self.bits[old + i] }
+        self.bits.truncate(left)
+        self.from = at
+    }
+
+    fn add(&mut self, step: usize, at: usize) {
+        let start = (at - self.from) * self.width
+        // Without room for more, a search is still right. It can only take longer, and only until the searches have
+        // come this far.
+        if start + self.width > MAX_DEAD_ENDS { return }
+        while self.bits.len() < start + self.width { self.bits.push(0) }
+        self.bits[start + step / 64] |= 1u64 << (step % 64) as u64
+    }
+
+    fn has(&self, step: usize, at: usize) -> bool {
+        let bits = self.bits.get((at - self.from) * self.width + step / 64) else { return false }
+        return *bits >> (step % 64) as u64 & 1 == 1
+    }
+}
+
+/// How large `DeadEnds.bits` can get. This is 64 MB, which is enough for a pattern of 500 steps and a text of
+/// 1 MB. For more than that, it has only the next part of the text.
+const MAX_DEAD_ENDS: usize = 8000000
+
+/// Goes through a text once, and follows all paths through the pattern at the same time. This is slower than a
+/// table, but it needs little memory for every pattern, and it knows the places of the groups.
+struct Ways {
+    regex: &Regex
+    text: &str
+    // How many places each path keeps: two for the whole match and two for each group. With 0, the search only
+    // finds out whether there is a match.
+    width: usize
+    now: Paths
+    next: Paths
+    // The last round in which each step was seen.
+    seen: [usize]
+    round: usize
+    // The places of the path that `add` is following.
+    current: [usize]
+    tasks: [Task]
+    dead_ends: DeadEnds
+
+    fn new(regex: &Regex, text: &str, width: usize) -> Ways {
+        return Ways(
+            regex: regex,
+            text: text,
+            width: width,
+            now: Paths(steps: [], places: []),
+            next: Paths(steps: [], places: []),
+            seen: filled(regex.steps.len(), 0),
+            round: 0,
+            current: filled(width, NOWHERE),
+            tasks: [],
+            dead_ends: DeadEnds(bits: [], width: regex.steps.len() / 64 + 1, from: 0),
+        )
+    }
+
+    /// Finds the first match that starts at `from` or after it, and returns the places of its groups. The next
+    /// search can't start before the end of this match.
+    fn run(&mut self, from: usize) -> [usize]? { return self.search(from, none) }
+
+    /// Returns the places of the groups of a match when it is known where it starts and ends.
+    fn groups_of(&mut self, match_start: usize, match_end: usize) -> [usize]? {
+        return self.search(match_start, match_end)
+    }
+
+    fn search(&mut self, from: usize, match_end: usize?) -> [usize]? {
+        let is_known = match_end.is_some()
+        let last = match_end else 0
+        let text = self.text
+        let regex = self.regex
+        let start = &regex.start
+        let mut found: [usize]? = none
+        let mut at = from
+        self.now.steps.clear()
+        self.now.places.clear()
+        self.round += 1
+        self.dead_ends.start_at(from)
+        while true {
+            if self.now.steps.is_empty() {
+                if found.is_some() || start.is_fixed && at > 0 || is_known && at > from {
+                    return found
+                }
+                if start.size > 0 && !is_known {
+                    at = next_start(start, text, at) else { return none }
+                    // The steps that were seen in this round were seen at an earlier place.
+                    self.round += 1
+                }
+            }
+            // A match that starts here is only better than nothing, so its path is the last one.
+            if found.is_none() && (at == from || !is_known) && (at == 0 || !start.is_fixed) {
+                for i in 0..self.width { self.current[i] = NOWHERE }
+                if self.width > 0 { self.current[0] = at }
+                self.add(0, at)
+            }
+            let c = char_at(text, at)
+            let after = at + size_of(c)
+            self.round += 1
+            swap(&mut self.now, &mut self.next)
+            self.now.steps.clear()
+            self.now.places.clear()
+            let mut size = 0usize
+            for i in 0..self.next.steps.len() {
+                let step = self.next.steps[i]
+                let is_next = when &regex.steps[step] {
+                    One(wanted) { c == wanted }
+                    Set(set) { regex.sets[set].contains(c) }
+                    _ {
+                        // The pattern has matched. The paths after this one are worse, so they end here.
+                        if self.width == 0 { return [] }
+                        let mut places: [usize] = []
+                        for place in 0..self.width {
+                            places.push(self.next.places[i * self.width + place])
+                        }
+                        places[1] = at
+                        found = places
+                        break
+                    }
+                }
+                size += 1
+                if is_next {
+                    for place in 0..self.width {
+                        self.current[place] = self.next.places[i * self.width + place]
+                    }
+                    self.add(step + 1, after)
+                }
+            }
+            if is_known {
+                // Nothing after this place can change the groups.
+                if at == last { return found }
+            } else if found.is_some() {
+                // These paths are better than the match. So if this stays the match, they didn't lead to one. And if
+                // one of them does, no search will come back to this place.
+                for i in 0..size { self.dead_ends.add(self.next.steps[i], at) }
+            }
+            if c == NO_CHAR { return found }
+            at = after
+        }
+    }
+
+    /// Follows a path from a step up to the next steps that read a character.
+    fn add(&mut self, first: usize, at: usize) {
+        self.tasks.push(Task.Follow(first))
+        while true {
+            let task = self.tasks.pop() else { return }
+            let mut step = when task {
+                Follow(step) { step }
+                Restore(place, old) {
+                    self.current[place] = old
+                    continue
+                }
+            }
+            while self.seen[step] != self.round {
+                self.seen[step] = self.round
+                when &self.regex.steps[step] {
+                    Try(first, second) {
+                        self.tasks.push(Task.Follow(second))
+                        step = first
+                    }
+                    Go(next) { step = next }
+                    Keep(place) {
+                        if place < self.width {
+                            self.tasks.push(Task.Restore(place: place, old: self.current[place]))
+                            self.current[place] = at
+                        }
+                        step += 1
+                    }
+                    Check(check) {
+                        if !is_true(check, self.text, at) { break }
+                        step += 1
+                    }
+                    _ {
+                        if self.dead_ends.has(step, at) { break }
+                        self.now.steps.push(step)
+                        for place in &self.current { self.now.places.push(place) }
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn filled(size: usize, value: usize) -> [usize] {
+    let mut out: [usize] = []
+    for _ in 0..size { out.push(value) }
+    return out
+}
+
+fn swap(a: &mut Paths, b: &mut Paths) {
+    let old = replace(a, Paths(steps: [], places: []))
+    let other = replace(b, old)
+    *a = other
+}
+
+fn is_true(check: &Check, text: &str, at: usize) -> bool {
+    return when check {
+        TextStart { at == 0 }
+        TextEnd { at == text.len() }
+        LineStart { at == 0 || (text.byte(at - 1) else 0) == 0x0A }
+        LineEnd { at == text.len() || (text.byte(at) else 0) == 0x0A }
+        WordEdge { is_edge(text, at) }
+        NoWordEdge { !is_edge(text, at) }
+    }
+}
+
+/// Whether there is a letter, a digit or `_` on exactly one side.
+fn is_edge(text: &str, at: usize) -> bool {
+    let is_after = at > 0 && is_word_code(char_at(text, start_of_char(text, at)))
+    return is_after != is_word_code(char_at(text, at))
+}
+
+/// Stands for the end of the text. It is larger than every character, so no set has it.
+const NO_CHAR: u32 = u32.max
+
+/// Returns the character that starts here.
+fn char_at(text: &str, at: usize) -> u32 {
+    let first = (text.byte(at) else { return NO_CHAR }) as u32
+    if first < 0x80 { return first }
+    if first < 0xE0 { return (first & 0x1F) << 6 | rest_byte(text, at + 1) }
+    let second = rest_byte(text, at + 1) << 6 | rest_byte(text, at + 2)
+    if first < 0xF0 { return (first & 0x0F) << 12 | second }
+    return (first & 0x07) << 18 | second << 6 | rest_byte(text, at + 3)
+}
+
+fn rest_byte(text: &str, at: usize) -> u32 { return (text.byte(at) else 0) as u32 & 0x3F }
+
+/// Returns how many bytes a character has in UTF-8.
+fn size_of(c: u32) -> usize { return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4 }
