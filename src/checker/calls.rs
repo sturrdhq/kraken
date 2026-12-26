@@ -1905,7 +1905,7 @@ impl<'a> FnChecker<'a> {
                     self.materialize_place_value(&mut val);
                     let mut moved_borrows = val.borrowed_vars;
                     if let Some(place) = &recv.place {
-                        if !place.mutable {
+                        if !place.mutable && !place.is_temporary() {
                             let is_variable = place.root.is_some() && !place.through_immutable_ref;
                             let found = if is_variable {
                                 self.cannot_change(Change::Call("take"), Some(place), object.span)

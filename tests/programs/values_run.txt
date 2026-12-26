@@ -802,6 +802,11 @@ struct Log {
     auto fn close(self) { print("close", self.name) }
 }
 
+struct Named {
+    name: str?
+    last: str?
+}
+
 struct Counter {
     n: int
     names: [str]
@@ -830,11 +835,14 @@ fn counter() -> Counter { return Counter(n: 1, names: [str("a"), str("b")]) }
 
 fn ages() -> [str: int] { return [str("Ada"): 36] }
 
+fn named() -> Named { return Named(name: str("a name"), last: none) }
+
 fn main() {
     let last = logs().pop() else { return }
     print("have", last.name)
     let middle = logs().remove(1) else { return }
     print("have", middle.name)
+    print(named().name.take() else str("none"), named().last.take() == none)
     print(counter().names.pop() else str("none"), ages().remove("Ada") else 0, [1, 2].pop() else 0)
     print(counter().next(), counter().add(2).add(3).next())
     counter().show()
@@ -845,6 +853,7 @@ fn main() {
 //> close one
 //> close three
 //> have two
+//> a name true
 //> b 36 2
 //> 2 7
 //> count 2
