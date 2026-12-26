@@ -28,6 +28,7 @@ const OWN_FILES: &[&str] = &[
     "sqlite3_src_",
     "sqlite3_tmp_",
     "libawslc-",
+    "libdeflate-",
     "tmp_",
 ];
 

@@ -1761,7 +1761,6 @@ pub const KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
 
 /// `std/compress`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and the program has to be linked with
 /// `libdeflate::SOURCE`.
-#[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_COMPRESS_H: &str = include_str!("runtime/compress.h");
 
 pub mod sqlite;

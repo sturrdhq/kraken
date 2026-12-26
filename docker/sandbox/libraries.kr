@@ -1,12 +1,14 @@
 // Building this program makes the libraries that `Dockerfile` keeps.
+import "std/compress"
 import { Db } from "std/sqlite"
 import { Trust } from "std/tls"
 
-fn use_both() fails str {
+fn use_all() fails str {
+    let _ = compress.gzip(&[])
     let _ = try Db.open(":memory:")
     let _ = try Trust.system()
 }
 
 fn main() {
-    use_both() else _ { return }
+    use_all() else _ { return }
 }
