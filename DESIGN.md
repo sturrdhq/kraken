@@ -63,10 +63,11 @@ let ratio: f64 = 0.5
   - Every number: `x.min(other)`, `x.max(other)`, `x.clamp(low, high)`. `clamp` panics if `low` is above `high`. A `nan` stays a `nan`.
   - Floats and signed integers: `x.abs()`
   - Floats: `x.sqrt()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`
-- **The same result everywhere**: `+`, `-`, `*`, `/` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
+- **The same result everywhere**: `+`, `-`, `*`, `/`, `%` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
 
 ### Operators
 - Arithmetic: `+`, `-`, `*`, `/`, `%`
+  - `%` gives what is left after a division, with the sign of the left side: `-7 % 3` is `-1`, and `-7.5 % 2.0` is `-1.5`. For floats it is always exact, and `x % 0.0` is a `nan`.
 - Bitwise: `&`, `|`, `^`, `~` (bitwise NOT), `<<`, `>>`
 - Pointers: `&x` (immutable pointer/borrow), `&mut x` (mutable pointer/borrow), `*p` (dereference)
 - Assignment: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`

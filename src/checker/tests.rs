@@ -880,6 +880,13 @@ fn rejects_numeric_overflow_and_implicit_mixing() {
         "fn f(a: int, b: float) { let c = a + b }",
         "cannot apply `+` to `i64` and `f64`",
     );
+    check_err("fn f(a: float, b: int) { let c = a % b }", "cannot apply `%` to `f64` and `i64`");
+    check_err("fn f(a: f32, b: float) { let c = a % b }", "cannot apply `%` to `f32` and `f64`");
+    check_err("fn f(a: bool, b: bool) { let c = a % b }", "cannot apply `%` to `bool` and `bool`");
+    check_err("fn f(a: float) { let mut n = 5; n %= a }", "cannot apply `%=` to `i64` and `f64`");
+    check_err("fn f(a: float, b: float) { let c = a & b }", "cannot apply `&` to `f64` and `f64`");
+    check_err("fn f(a: float) { let mut x = a; x |= a }", "cannot apply `|=` to `f64` and `f64`");
+    check_err("const A: int = 5 % 2.0", "cannot apply `%`");
 }
 
 #[test]

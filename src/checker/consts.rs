@@ -620,7 +620,7 @@ impl<'p> ProgramChecker<'p> {
         };
 
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 if !lty.is_numeric() || lty != rty {
                     let message = format!("cannot apply `{}` to `{lty}` and `{rty}`", op.as_str());
                     self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
@@ -637,6 +637,7 @@ impl<'p> ProgramChecker<'p> {
                             BinaryOp::Sub => a - b,
                             BinaryOp::Mul => a * b,
                             BinaryOp::Div => a / b,
+                            BinaryOp::Rem => a % b,
                             _ => unreachable!(),
                         };
                         let out = if ft == FloatType::F32 { (raw as f32) as f64 } else { raw };
@@ -645,12 +646,7 @@ impl<'p> ProgramChecker<'p> {
                     _ => None,
                 }
             }
-            BinaryOp::Rem
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor
-            | BinaryOp::Shl
-            | BinaryOp::Shr => {
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
                 if !lty.is_int() || lty != rty {
                     let message = format!("cannot apply `{}` to `{lty}` and `{rty}`", op.as_str());
                     self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
