@@ -797,6 +797,141 @@ fn main() {
 //>   |           ---- called here
 //>   = note: in `less[User]` (`T` is `User`)
 
+=== one mistake at two places in generic code
+fn both[T](a: &T, b: &T) -> bool { return *a < *b || *b < *a }
+struct User { age: int }
+fn main() {
+    let u = User(age: 1)
+    print(both(&u, &u))
+}
+//> error: cannot compare `User` and `User` with `<`
+//>  --> main.kr:1:43
+//>   |
+//> 1 | fn both[T](a: &T, b: &T) -> bool { return *a < *b || *b < *a }
+//>   |                                           ^^^^^^^
+//> ...
+//> 5 |     print(both(&u, &u))
+//>   |           ---- called here
+//>   = note: in `both[User]` (`T` is `User`)
+//>
+//> error: cannot compare `User` and `User` with `<`
+//>  --> main.kr:1:54
+//>   |
+//> 1 | fn both[T](a: &T, b: &T) -> bool { return *a < *b || *b < *a }
+//>   |                                                      ^^^^^^^
+//> ...
+//> 5 |     print(both(&u, &u))
+//>   |           ---- called here
+//>   = note: in `both[User]` (`T` is `User`)
+
+=== one mistake at many places in the library
+import "std/collections"
+struct User { age: int }
+fn main() {
+    let mut a = [User(age: 1)]
+    collections.sort(&mut a)
+    let mut b = [User(age: 2)]
+    collections.sort(&mut b)
+}
+//> error: cannot compare `User` and `User` with `<`
+//>   --> <std>/collections/sort.kr:16:23
+//>    |
+//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
+//>    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>    |
+//>   ::: main.kr:5:5
+//>    |
+//>  5 |     collections.sort(&mut a)
+//>    |     ---------------- called here
+//>    = note: in `sort[User]` (`T` is `User`)
+
+=== borrows for other tasks
+import "std/sync"
+fn work(xs: &[int]) { print(xs) }
+fn start[T](x: T) { sync.spawn1(show[T], x) }
+fn show[T](x: T) { print(x) }
+fn main() {
+    let xs = [1]
+    sync.spawn1(work, &xs)
+    sync.spawn1(work, &xs)
+    start(&xs)
+}
+//> error: cannot send `&[i64]` across tasks
+//>  --> main.kr:7:5
+//>   |
+//> 7 |     sync.spawn1(work, &xs)
+//>   |     ^^^^^^^^^^^
+//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = help: send owned data without borrows instead
+//>
+//> error: cannot send `&[i64]` across tasks
+//>  --> main.kr:8:5
+//>   |
+//> 8 |     sync.spawn1(work, &xs)
+//>   |     ^^^^^^^^^^^
+//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = help: send owned data without borrows instead
+//>
+//> error: cannot send `&[i64]` across tasks
+//>  --> main.kr:3:21
+//>   |
+//> 3 | fn start[T](x: T) { sync.spawn1(show[T], x) }
+//>   |                     ^^^^^^^^^^^
+//> ...
+//> 9 |     start(&xs)
+//>   |     ----- called here
+//>   = note: `&[i64]` contains a borrow that may not outlive the task
+//>   = note: in `start[&[i64]]` (`T` is `&[i64]`)
+//>   = help: send owned data without borrows instead
+
+=== borrows out of a lock
+import { Mutex } from "std/sync"
+fn show(n: &mut int) -> &int { return n }
+fn main() {
+    let count = Mutex[int].new(1)
+    let a = count.with_lock(show)
+    let b = count.with_lock(show)
+}
+//> error: cannot return `&i64` from a mutex lock
+//>  --> main.kr:5:19
+//>   |
+//> 5 |     let a = count.with_lock(show)
+//>   |                   ^^^^^^^^^
+//>   = note: `&i64` contains a borrow that would outlive the lock
+//>   = help: return owned data without borrows instead
+//>
+//> error: cannot return `&i64` from a mutex lock
+//>  --> main.kr:6:19
+//>   |
+//> 6 |     let b = count.with_lock(show)
+//>   |                   ^^^^^^^^^
+//>   = note: `&i64` contains a borrow that would outlive the lock
+//>   = help: return owned data without borrows instead
+
+=== changing something inside catch_panic
+import "std/sync"
+fn add(n: &mut int) -> int { *n += 1; return *n }
+fn main() {
+    let mut n = 1
+    let a = sync.catch_panic(add, &mut n)
+    let b = sync.catch_panic(add, &mut n)
+}
+//> error: `&mut i64` can't be changed inside `catch_panic`
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let a = sync.catch_panic(add, &mut n)
+//>   |             ^^^^^^^^^^^^^^^^
+//>   = note: after a panic, the `i64` behind the `&mut` could be half changed
+//>   = help: move the value into the function, and return it together with the result
+//>
+//> error: `&mut i64` can't be changed inside `catch_panic`
+//>  --> main.kr:6:13
+//>   |
+//> 6 |     let b = sync.catch_panic(add, &mut n)
+//>   |             ^^^^^^^^^^^^^^^^
+//>   = note: after a panic, the `i64` behind the `&mut` could be half changed
+//>   = help: move the value into the function, and return it together with the result
+
 === generic method of a generic type
 struct Two[T] {
     a: T
