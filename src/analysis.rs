@@ -65,6 +65,8 @@ pub enum On {
     Int,
     /// The type `char` itself, as in `char.from(65)`.
     CharType,
+    /// The type `str` itself, as in `str.from_utf8(bytes)`.
+    StrType,
 }
 
 pub struct Method {
@@ -92,7 +94,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 72] = [
+pub const METHODS: [Method; 77] = [
     method(
         On::Text,
         "len",
@@ -220,6 +222,20 @@ pub const METHODS: [Method; 72] = [
         "The number that this text is, or `none`. All of the text has to be the number.",
     ),
     method(
+        On::Text,
+        "bytes",
+        "bytes() -> &[u8]",
+        false,
+        "The bytes of the text, without copying them.",
+    ),
+    method(
+        On::StrType,
+        "from_utf8",
+        "from_utf8(bytes: &[u8]) -> str?",
+        false,
+        "A new text with these bytes, or `none` if they aren't valid UTF-8.",
+    ),
+    method(
         On::CharType,
         "from",
         "from(n: u32) -> char?",
@@ -246,6 +262,14 @@ pub const METHODS: [Method; 72] = [
         "contains(value: T) -> bool",
         false,
         "True when the list holds this item. If the items are `str`, a `&str` works too.",
+    ),
+    method(
+        On::List,
+        "index_of",
+        "index_of(value: T) -> usize?",
+        false,
+        "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
+         `&str` works too.",
     ),
     method(
         On::TextList,
@@ -314,6 +338,13 @@ pub const METHODS: [Method; 72] = [
     ),
     method(
         On::List,
+        "extend",
+        "extend(items: &[T])",
+        true,
+        "Adds a copy of each item of another list, or of a part of one, to the end.",
+    ),
+    method(
+        On::List,
         "truncate",
         "truncate(len: usize)",
         true,
@@ -347,6 +378,14 @@ pub const METHODS: [Method; 72] = [
         "contains(value: T) -> bool",
         false,
         "True when the array holds this item. If the items are `str`, a `&str` works too.",
+    ),
+    method(
+        On::Array,
+        "index_of",
+        "index_of(value: T) -> usize?",
+        false,
+        "The position of the first item that is equal to this one, or `none`. If the items are `str`, a \
+         `&str` works too.",
     ),
     method(
         On::Array,
@@ -596,11 +635,15 @@ pub const METHODS: [Method; 72] = [
 ];
 
 /// The built-in methods that can be called on something of this type. A module and the name of a type
-/// aren't values, so they have none, except for `char.from`.
+/// aren't values, so they have none, except for `char.from` and `str.from_utf8`.
 pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
     let (on, is_value) = match ty {
         Ty::Module(_) => (None, false),
-        Ty::TypeName(name, _) => ((name == "char").then_some(On::CharType), false),
+        Ty::TypeName(name, _) => match &name[..] {
+            "char" => (Some(On::CharType), false),
+            "str" => (Some(On::StrType), false),
+            _ => (None, false),
+        },
         _ => (Some(ty.receiver()), true),
     };
     let is_text_list = matches!(
@@ -5087,10 +5130,14 @@ impl Walker {
             self.expect(&index.value, &Ty::named("usize"));
             self.expect(&value.value, item);
         }
+        let bytes = || Ty::reference(false, Ty::List(Box::new(Ty::named("u8"))));
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
-            ("contains", Ty::List(item) | Ty::Array(item, _)) => Some((**item).clone()),
+            ("extend", Ty::List(_)) => Some(Ty::reference(false, target.clone())),
+            ("contains" | "index_of", Ty::List(item) | Ty::Array(item, _)) => {
+                Some((**item).clone())
+            }
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
@@ -5098,6 +5145,7 @@ impl Walker {
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
             ("from", Ty::TypeName(..)) => Some(Ty::named("u32")),
+            ("from_utf8", Ty::TypeName(..)) => Some(bytes()),
             ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
             (
                 "min" | "max" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "checked_add"
@@ -5115,7 +5163,7 @@ impl Walker {
             self.unknown_method(&target, method);
             return Ty::Unknown;
         }
-        if method.name == "contains"
+        if matches!(&method.name[..], "contains" | "index_of")
             && let Ty::List(item) | Ty::Array(item, _) = &target
             && let Some(id) = compared(item).and_then(|ty| self.method_of(ty, "equals"))
         {
@@ -5125,7 +5173,9 @@ impl Walker {
             ("copy", _) => ty.copied().clone(),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap", _) => Ty::Void,
-            ("insert" | "append" | "truncate" | "clear" | "reverse", Ty::List(_)) => Ty::Void,
+            ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
+                Ty::Void
+            }
             ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
             ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
             ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
@@ -5141,10 +5191,12 @@ impl Walker {
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
             ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
-            ("find", _) => Ty::opt(Ty::named("usize")),
+            ("bytes", _) => bytes(),
+            ("find" | "index_of", _) => Ty::opt(Ty::named("usize")),
             ("parse_int", _) => Ty::opt(Ty::named("int")),
             ("parse_float", _) => Ty::opt(Ty::named("float")),
             ("from", _) => Ty::opt(Ty::named("char")),
+            ("from_utf8", _) => Ty::opt(Ty::named("str")),
             (
                 "abs" | "sqrt" | "floor" | "ceil" | "round" | "min" | "max" | "wrapping_add"
                 | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub"
@@ -6398,7 +6450,8 @@ pub(crate) mod tests {
         for m in METHODS {
             let op = match m.on {
                 On::Text => TextOp::method(m.name),
-                On::CharType => Some(TextOp::CharFrom),
+                On::CharType => TextOp::of_type("char"),
+                On::StrType => TextOp::of_type("str"),
                 _ => continue,
             };
             let Some(op) = op else {
@@ -6421,7 +6474,7 @@ pub(crate) mod tests {
             assert_eq!(m.changes, op.changes(), "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 13);
+        assert_eq!(found, 15);
     }
 
     /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
@@ -6434,7 +6487,8 @@ pub(crate) mod tests {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
                 let own = [
-                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "swap",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
@@ -6450,7 +6504,7 @@ pub(crate) mod tests {
             assert!(m.changes, "{}", m.name);
             found += 1;
         }
-        assert_eq!(found, 6);
+        assert_eq!(found, 7);
         let written = |name: &str, sig: FnSig| {
             let params = sig.params.iter().filter(|p| p.0 != "self");
             let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
@@ -6516,6 +6570,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -6744,6 +6799,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7227,6 +7283,7 @@ import "std/net"
 import "std/os"
 import "std/sqlite"
 import "std/sync"
+import "std/tls"
 
 fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
     while true {
@@ -7247,6 +7304,18 @@ fn talk(port: u16) fails str {
     let count = try stream.read(&mut buf, 10, 100)
     try stream.write_str("hello", 100)
     print(count)
+}
+
+fn secure(certs: &[tls.TlsCert]) fails str {
+    let trust = try tls.Trust.system()
+    let server = try tls.TlsServer.new(certs, "http/1.1")
+    let mut stream = try tls.TlsStream.connect_with("127.0.0.1", 1, "http/1.1", &trust, 100)
+    let chosen = stream.protocol()
+    let mut buf: [u8] = []
+    let count = try stream.read(&mut buf, 10, 100)
+    let port = stream.peer_port
+    print(chosen, count, port, buf.index_of(10))
+    server.close()
 }
 
 fn store() -> int fails str {
@@ -7284,6 +7353,7 @@ fn main() {
     let config = sync.shared([str("a")])
     let first = config.get()[0].len()
     talk(0) else { return }
+    secure(&[]) else { return }
     let stored = store() else 0
     print(date, home, args, text, bytes, code, out, was_sent, name, next, is_done, stored, sum, first)
 }
@@ -7301,6 +7371,7 @@ fn main() {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
@@ -7687,6 +7758,7 @@ fn main() {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),

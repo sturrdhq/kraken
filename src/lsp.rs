@@ -6930,6 +6930,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7307,7 +7308,9 @@ fn return_it() {}
         // The length of an array is part of its type, so it has none of these.
         let array = labels("fn f(xs: &mut [int; 2]) {\n    xs.|\n}\n");
         assert!(array.contains(&"swap".to_string()), "{array:?}");
-        for name in ["insert", "remove", "append", "truncate", "clear", "reverse"] {
+        for name in [
+            "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
+        ] {
             assert!(!array.contains(&name.to_string()), "{name}");
         }
     }
@@ -7317,7 +7320,9 @@ fn return_it() {}
     fn parts_of_lists() {
         const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
         let main = |line: &str| format!("{START}{line}\n}}\n");
-        let read = ["len", "is_empty", "contains", "get", "slice", "copy"];
+        let read = [
+            "len", "is_empty", "contains", "index_of", "get", "slice", "copy",
+        ];
         for value in [
             "xs[1..]",
             "xs[..n]",
@@ -7446,10 +7451,10 @@ fn return_it() {}
             ),
             (
                 "[int]",
-                &["len", "is_empty", "contains", "get", "slice"],
+                &["len", "is_empty", "contains", "index_of", "get", "slice"],
                 &[
-                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap", "insert",
-                    "remove", "append", "truncate", "clear", "reverse",
+                    "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
+                    "swap", "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
                 ],
             ),
             (
@@ -7546,7 +7551,7 @@ fn return_it() {}
                 "{function}"
             );
         }
-        let shared = ["len", "is_empty", "contains", "get", "slice"];
+        let shared = ["len", "is_empty", "contains", "index_of", "get", "slice"];
         for (ty, value) in [
             ("&mut &[int]", "x"),
             ("&&mut [int]", "x"),
@@ -7859,6 +7864,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -7871,6 +7877,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
+            include_str!("../tests/programs/bytes_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
@@ -8171,9 +8178,9 @@ fn return_it() {}
         assert_eq!(steps[..5], want);
     }
 
-    /// The methods of text, and `char.from`, which is the only function of a built-in type.
+    /// The methods of text, and the only functions of built-in types: `char.from` and `str.from_utf8`.
     #[test]
-    fn methods_of_text_and_the_function_of_char() {
+    fn methods_of_text_and_functions_of_types() {
         let at = |ty: &str, line: &str| labels(&format!("fn main(s: {ty}) {{\n    {line}\n}}\n"));
         let reads = [
             "len",
@@ -8192,6 +8199,7 @@ fn return_it() {}
             "to_upper",
             "parse_int",
             "parse_float",
+            "bytes",
         ];
         // Only text that can change has the two that add to it.
         for (ty, line, adds, copies) in [
@@ -8213,7 +8221,8 @@ fn return_it() {}
         }
         assert_eq!(at("&str", "let c = char.|"), ["from"]);
         assert_eq!(at("&str", "let c = char.fr|"), ["from"]);
-        assert_eq!(at("&str", "let c = str.|"), [""; 0]);
+        assert_eq!(at("&str", "let t = str.|"), ["from_utf8"]);
+        assert_eq!(at("&str", "let t = str.from|"), ["from_utf8"]);
         assert_eq!(at("&str", "let c = bool.|"), [""; 0]);
         // A variable can be called `char`.
         assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["copy"]);
@@ -8227,6 +8236,26 @@ fn return_it() {}
             ("let a| = s.byte(0)", "\nlet a: u8?\n"),
             ("let a| = s.find(\"b\") else 0", "\nlet a: usize\n"),
             ("let a| = char.from(65) else 'b'", "\nlet a: char\n"),
+            ("let a| = s.bytes()", "\nlet a: &[u8]\n"),
+            ("let a| = s.bytes()[1..]", "\nlet a: &[u8]\n"),
+            ("let a| = s.bytes().index_of(47)", "\nlet a: usize?\n"),
+            ("let a| = str.from_utf8(s.bytes())", "\nlet a: str?\n"),
+            (
+                "let t = str.from_u|tf8(&[97])",
+                "\nfrom_utf8(bytes: &[u8]) -> str?\n",
+            ),
+            (
+                "let xs| = [97]\n    let t = str.from_utf8(&xs)",
+                "\nlet xs: [int]\n",
+            ),
+            (
+                "let mut xs = [1]\n    let i| = xs.index_of(1) else 0",
+                "\nlet i: usize\n",
+            ),
+            (
+                "let mut xs = [1]\n    xs.ext|end(&xs.copy())",
+                "\nextend(items: &[T])\n",
+            ),
         ] {
             assert!(hovered(line).contains(want), "{line}: {}", hovered(line));
         }
@@ -8263,6 +8292,11 @@ fn return_it() {}
         let from = "from(n: u32) -> char?";
         assert_eq!(help("char.from(|"), (from.into(), Some(0)));
         assert_eq!(help("str.from(|"), (String::new(), None));
+        let from_utf8 = "from_utf8(bytes: &[u8]) -> str?";
+        assert_eq!(help("str.from_utf8(|"), (from_utf8.into(), Some(0)));
+        assert_eq!(help("xs.extend(|"), ("extend(items: &[T])".into(), Some(0)));
+        let index_of = "index_of(value: T) -> usize?";
+        assert_eq!(help("print(xs.index_of(|))"), (index_of.into(), Some(0)));
         assert_eq!(
             help("xs.swap(0, |)"),
             ("swap(i: usize, j: usize)".into(), Some(1))
