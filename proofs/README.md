@@ -89,6 +89,11 @@ accepted program never does any of that either. Only the value in a mutex can be
 
   A value can go on to a type that says more. Inside a list or behind a `&mut`, the two types have to be the same.
   Otherwise someone could put a function in there that does more than the first type says.
+- **Traits.** The signature in a trait is for its `impl`s what a function type is for its functions, so the same `fits` decides which
+  `impl` is right. A caller only knows what the trait says. The compiler knows the type, so it calls the function of the `impl`
+  directly: `trait_call_ok` proves that this is safe. `resolve_any_order` proves that the order of the `impl`s in a program doesn't
+  matter if no two are for the same trait and the same type. The proof has no names, no modules and no type parameters: each version
+  of a generic `impl` is a function of its own there.
 - **Saving a pointer for the caller.** If a function stores a pointer somewhere the caller can see, and
   made it from one of its own `&mut` parameters, that part of the parameter is locked until the function
   ends. After saving a `&mut w.a[0]`, the function can't use `w.a`. After saving a `&w.a[0]`, it can still
@@ -614,6 +619,7 @@ Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switc
 | `Unnamed.lean` | the same for values without a name: five more bugs that the compiler had |
 | `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `FnValues.lean` | what a function value can do, and programs that call functions through one |
+| `Traits.lean` | calls through a trait, and which `impl` counts |
 | `Tasks.lean` | the results for programs with many tasks |
 
 ## Add something new to the language
