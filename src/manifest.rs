@@ -1143,7 +1143,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
                 "invalid package name `a b`: use only ASCII letters, digits, `_`, and `-` >'a b'<",
             ),
             (
-                "tool = 1\nbiuld.x = 1\n[package]\nname = 'a'\nversion = ''",
+                "tool = 1\nbiuld.x = 1\n[package]\nname = 'a'\nversion = '0.1.0'",
                 "unknown key `tool` >tool<\nunknown key `biuld` >biuld.x< (did you mean `build`?)",
             ),
         ] {
