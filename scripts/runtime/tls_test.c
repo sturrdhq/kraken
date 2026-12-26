@@ -2345,7 +2345,7 @@ static void parts(void) {
 #endif
 
     /* Now it takes less than a part within the limit, but it never stops. */
-    Taker taker = {.step = 1000, .pause_ms = 1};
+    Taker taker = {.step = 1000, .pause_ms = 1, .room = 32768};
     IS(write_to(&taker, first, rest, 1000000, 200), ETIMEDOUT, "too slow");
     CHECK(taker.took_ms >= 200 && taker.all > 0 && taker.all < MOST, "after the limit");
     meet_end();
