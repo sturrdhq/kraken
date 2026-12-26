@@ -417,6 +417,30 @@ fn main() {
     }
 }
 
+/// `tests/maps/nothing.kr` and `nothing.rs` have to print the same: when such a value closes, and what sets do.
+#[test]
+fn values_with_nothing_in_them_do_the_same_as_in_rust() {
+    let dir = TempDir::new("nothing");
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/maps");
+    let rust = dir.0.join("rust");
+    let built = Command::new("rustc")
+        .args(["-O", "--edition", "2024", "-o"])
+        .arg(&rust)
+        .arg(programs.join("nothing.rs"))
+        .output()
+        .expect("rustc is needed for this test");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+
+    let code = c_code(&dir.0, &fs::read_to_string(programs.join("nothing.kr")).expect("the program"));
+    let checked = ["-O1", "-g", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"];
+    assert_eq!(run_checked(&build(&dir.0, "kraken", &code, &checked)), run(&rust, &[]));
+
+    // All entries share one value, so tasks with maps of their own would write to it at the same time.
+    let start = code.find("kr_fn_new_one(KrS_Bell* restrict v0) {").expect("the function in C");
+    let body = code[start..].split("\n}").next().unwrap();
+    assert!(body.contains("(*v1)") && !body.contains("(*v1) ="), "{body}");
+}
+
 #[test]
 fn the_order_of_a_small_map_is_random() {
     let dir = TempDir::new("order");
