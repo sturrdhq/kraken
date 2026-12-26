@@ -1132,7 +1132,8 @@ KR_CALM extern KrRes_str_strview kr_rt_read_file(KrStrView path);
 
 KR_CALM extern void kr_rt_random_bytes(uint8_t* out, size_t len);
 KR_CALM extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
-KR_CALM extern uint64_t kr_rt_hash_u128(kr_u128 x);
+KR_CALM extern uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, size_t cap);
+KR_CALM extern uint64_t kr_rt_hash_u128(kr_u128 x, size_t cap);
 
 KR_CALM extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
@@ -1181,6 +1182,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_read_file kr_rt_read_file
 #define kr_random_bytes kr_rt_random_bytes
 #define kr_hash_bytes kr_rt_hash_bytes
+#define kr_hash_key_bytes kr_rt_hash_key_bytes
 #define kr_hash_u128 kr_rt_hash_u128
 #define kr_fmt_u128 kr_rt_fmt_u128
 #define kr_fmt_i128 kr_rt_fmt_i128
@@ -1282,7 +1284,8 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
     return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
 }
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
+    x ^= cap;
     x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
     x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
     x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
@@ -1536,7 +1539,8 @@ KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
 
 void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }
 uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_bytes(data, len); }
-uint64_t kr_rt_hash_u128(kr_u128 x) { return kr_hash_u128(x); }
+uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, size_t cap) { return kr_hash_key_bytes(data, len, cap); }
+uint64_t kr_rt_hash_u128(kr_u128 x, size_t cap) { return kr_hash_u128(x, cap); }
 
 size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out) { return kr_fmt_u128(v, out); }
 size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out) { return kr_fmt_i128(v, out); }

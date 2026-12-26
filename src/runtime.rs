@@ -1231,11 +1231,12 @@ KR_UNUSED static inline void kr_sip_round(KrSip* s) {
     s->v2 = kr_rotl64(s->v2, 32u);
 }
 
-KR_UNUSED static inline KrSip kr_sip_start(void) {
+/* `cap` is the size of the map, see map.h. */
+KR_UNUSED static inline KrSip kr_sip_start(size_t cap) {
     KrSip s;
-    s.v0 = kr_hash_keys.sip[0] ^ 0x736f6d6570736575ULL;
+    s.v0 = kr_hash_keys.sip[0] ^ cap ^ 0x736f6d6570736575ULL;
     s.v1 = kr_hash_keys.sip[1] ^ 0x646f72616e646f6dULL;
-    s.v2 = kr_hash_keys.sip[0] ^ 0x6c7967656e657261ULL;
+    s.v2 = kr_hash_keys.sip[0] ^ cap ^ 0x6c7967656e657261ULL;
     s.v3 = kr_hash_keys.sip[1] ^ 0x7465646279746573ULL;
     return s;
 }
@@ -1275,8 +1276,8 @@ KR_UNUSED static inline uint64_t kr_load_le_tail(const uint8_t* p, size_t len) {
            (uint64_t)p[len - 1u] << (8u * (len - 1u));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) {
-    KrSip s = kr_sip_start();
+KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t len, size_t cap) {
+    KrSip s = kr_sip_start(cap);
     size_t left = len;
     while (left >= 8u) {
         kr_sip_add(&s, kr_load_le64(data));
@@ -1286,7 +1287,11 @@ KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) 
     return kr_sip_finish(&s, (uint64_t)len << 56 | kr_load_le_tail(data, left));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
+/* For everything that isn't a map. */
+KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_key_bytes(data, len, 0); }
+
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, size_t cap) {
+    x ^= cap;
     x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -1296,8 +1301,8 @@ KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
     return x;
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x) {
-    KrSip s = kr_sip_start();
+KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, size_t cap) {
+    KrSip s = kr_sip_start(cap);
     kr_sip_add(&s, (uint64_t)x);
     kr_sip_add(&s, (uint64_t)(x >> 64));
     return kr_sip_finish(&s, (uint64_t)16 << 56);
@@ -1757,6 +1762,9 @@ typedef struct KrAt {
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 
+/// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
+pub const KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
+
 /// `std/bytes`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
@@ -1847,6 +1855,7 @@ mod tests {
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
             for (name, code) in [
                 ("text.h", KRAKEN_TEXT_H),
+                ("map.h", KRAKEN_MAP_H),
                 ("bytes.h", KRAKEN_BYTES_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
