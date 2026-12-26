@@ -51,7 +51,7 @@ def one(seed):
 if __name__ == '__main__':
     KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4])
     LEAN = os.path.abspath(sys.argv[sys.argv.index('-l') + 1]) if '-l' in sys.argv else None
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True); try_slices(KRAKEN, OUT)
     with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
     for seed, s, _ in rs:
         if s not in ('ran', 'panic'): print(seed, s)

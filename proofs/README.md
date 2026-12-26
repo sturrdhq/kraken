@@ -23,9 +23,9 @@ what the type says (`value_has_function`). So a call through a value is as safe 
 The proofs use no `sorry`, and only Lean's three standard axioms.
 
 The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut` pointers, moving,
-copying, `push`, `pop`, `take()`, `if`, `when`, `while`, a pointer to every item of a list, nested blocks, `return`, `break`
-and `continue` anywhere, and functions, which may call themselves. A function can also be a value: in a variable, a field or
-a list, as an argument, or as a result. `fails`, `fail`, `try` and `else err` are written with these (see "Leaving early" and
+copying, `push`, `pop`, `take()`, `if`, `when`, `while`, a pointer to every item of a list, a part of a list, nested blocks,
+`return`, `break` and `continue` anywhere, and functions, which may call themselves. A function can also be a value: in a
+variable, a field or a list, as an argument, or as a result. `fails`, `fail`, `try` and `else err` are written with these (see "Leaving early" and
 "Errors" below). So are `for` loops, `replace`, `insert` and more (see "Loops over a list" and "List methods"). A struct can
 close itself. It also has `Mutex[T]`, `Shared[T]` and `spawn`, which the compiler doesn't have yet. Both kinds of pointer can
 be kept anywhere: in a struct, in a list, in an enum, in a `T?`, in a mutex, or behind another pointer.
@@ -96,13 +96,32 @@ accepted program never does any of that either. Only the value in a mutex can be
 - **Loops over a list.** `for x in &mut xs` gives a `&mut` to each item. These can be kept, in a list or in a variable from
   outside the loop, because each one leads to a different item. The list can't be used while one of them is in use, in the loop
   or after it. A `&mut` that is made in the loop, like `&mut xs[i]`, can't be kept this way, because the next round could make
-  the same one again. `for x in &xs` works the same with `&`. The proof also lets a program keep a part of an item, as in
-  `kept.push(&mut x.s)`. That is safe, but the compiler refuses it.
+  the same one again. `for x in &xs` works the same with `&`.
+- **Keeping a part of an item,** as in `for x in &mut xs { kept.push(&mut x.s) }`, or an item of a list in it, with a loop in the
+  loop. At the end of a round, `x` is gone, and what was kept only depends on `xs`. So `xs` stays locked as long as it is used,
+  also after a `break` or a `continue`. In one round, `x.s` can't be kept twice, and `x.s` can't be changed after it was kept. An
+  inner loop like `for i in 0..2 { kept.push(&mut x.s) }` is refused, because `x` is the same item in each of its rounds.
 - **`replace(&mut p, v)`** puts `v` in `p` and gives back the old value. The old value keeps the pointers it had, but it doesn't
   point into `p`. So `p` can be used and changed while the old value is there. Nothing may point into `p` when it is replaced.
 - **List methods.** `insert`, `append`, `remove`, `truncate`, `clear` and `reverse` change the list, so nothing may point into it.
   `insert` and `append` store a value in the list, like `push`. What `remove` gives back has the pointers it had, and doesn't
   point into the list. After `clear` on a variable, the list has no pointers any more, and what they led to is free.
+
+### Parts of lists
+
+`xs[a..b]` is a `&[T]`: the address of item `a`, and a length. `Slices.lean` has a small program for every rule below.
+
+- **How it is modelled.** A `&[T]` is a list with a `&` to each item of the part. "The address plus `i`" is the pointer to item
+  `a + i`, and the program never uses the address in another way. Each of these pointers can go bad by itself, for example when
+  the list grows and its items move. So the two results also hold for a `&[T]`: a program never reads an item that is gone.
+- **`xs[a..b]`** makes a pointer to every item, and then keeps those from `a` up to `b` (`slice`). A range that isn't in the list
+  stops the program. `xs.slice(a, b)` gives `none` then. A copy of a `&[T]`, or a part of it, has the same pointers.
+- **All of the list stays locked** while a part is used, because the checker doesn't know which items are in it. The list can be
+  read, but it can't grow, change, move or end. `xs.pop()` is refused, also if the last item isn't in the part.
+- **A part of a part** depends on the list, and not on the first part. So the first one can get a new value or end. The same goes
+  for a pointer to an item, `&v[0]`, and for what a function returns.
+- **`&fixed`,** where a `&[T]` is wanted, is a list with a pointer to each field: a fixed array is a struct in the small language.
+- **`&mut` parts** don't exist in Kraken. The proof covers them too: `slice` also works for a list of `&mut`.
 
 ### Moving a field out of a struct
 
@@ -275,7 +294,11 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   small steps that move one item at a time. The C code moves many at once. `../tests/fuzz/listfuzz.py` checks what that code
   does. It compares the results with Python's lists, and uses memory checks. It also covers `map.next_key`, which isn't in the
   proof.
-- Arrays, slices, and the C code that the compiler writes.
+- **How a `&[T]` is stored.** The C code has an address and a length, and the proof has a list of pointers.
+  `../tests/fuzz/slicefuzz.py` checks what the C code does. It compares the results with Python's lists, and uses memory checks.
+- **Fixed arrays.** The proof has no arrays of its own. A fixed array is like a struct where all fields have the same type, but in
+  Kraken all items count as one place. `compare.py` doesn't make any. `slicefuzz.py` does.
+- The C code that the compiler writes.
 
 ## Build it
 
@@ -330,6 +353,12 @@ Many programs move fields out of structs: in one branch, in both, in a loop, or 
 use the fields that are left, and often give the field or the whole struct a new value. `compare.py` works out which
 fields may be gone, and writes the flags into the small program. If it gets a field wrong, the types don't fit, and the
 proven checker refuses the program. With `-m`, the programs are shorter and mostly do this.
+
+If the compiler has parts of lists, most programs use them: `xs[a..b]` and `xs.slice(a, b)` of a list, or of another part. The
+parts are kept in variables, structs, lists and `T?`, passed to functions, returned, copied and looped over. Many loops also keep
+a field of an item, or an item of a list in it. In these programs, a `&[T]` that is a `&` to a whole list stays a `&` in the small
+program, and one that can be a part is a list of pointers there. `../tests/fuzz/keepfuzz.py` has more loops that keep parts of
+items, and runs them with memory checks.
 
 In half of the programs, some calls go through a function value. It is in a variable, a field, behind a `&`, or in a list with
 another function, or it comes from a parameter or a result. Its type often says more than the function does.
@@ -426,6 +455,16 @@ Two rules for moved fields were tested the same way, with `-m`: that nothing may
 field can't be used if one branch moved it. 60 programs were enough for each, with one `fault` for the first rule and 14 for the
 second.
 
+Five rules for parts of lists, and for loops that keep parts of items, were switched off in a copy of the compiler at `8b2095b`:
+
+- What a loop keeps of its items locks the list.
+- A part locks its list.
+- A pointer that is copied out of a part locks the data that it points at.
+- A part can't stay longer than its list.
+- A part can't be made while the list is changed through a `&mut`.
+
+80 programs were enough to find each of them. `slicefuzz.py` finds the last four too, and `keepfuzz.py` the first two.
+
 ## Files
 
 | File | What it has |
@@ -437,6 +476,7 @@ second.
 | `Examples.lean` | programs that must be accepted or rejected |
 | `TwoParts.lean` | the same for structs with two pointers into one value, where the compiler once had a bug |
 | `Lists.lean` | `for` loops, `replace` and the list methods, written with small steps, with good and bad uses of each |
+| `Slices.lean` | parts of lists, `xs[a..b]`: what is in them, and what they keep locked |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
 | `Steps.lean` | the basic steps: take, store, free, make one pointer or many, `pop`, `take()`, `lock`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
