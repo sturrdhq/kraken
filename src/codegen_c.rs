@@ -22,9 +22,8 @@ use crate::ir::{
 };
 use crate::parallel_build;
 use crate::runtime::{
-    KR_AT_TYPE,
-    KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
-    KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
+    KR_AT_TYPE, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H,
+    KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
 use crate::types::{is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
@@ -71,6 +70,7 @@ pub(crate) struct ShardedC {
     pub uses_net: bool,
     pub uses_sqlite: bool,
     pub uses_tls: bool,
+    pub uses_compress: bool,
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
@@ -99,6 +99,7 @@ pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
         || name.starts_with("std/sqlite::")
         || name.starts_with("std/sync::")
         || name.starts_with("std/tls::")
+        || name.starts_with("std/compress::")
 }
 
 fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
@@ -222,6 +223,11 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     } else {
         None
     };
+    let compress_obj = if parallel_build::uses_compress(c_source) {
+        Some(parallel_build::cached_compress_object(&cache::folder()?)?)
+    } else {
+        None
+    };
 
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
@@ -263,6 +269,7 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     if let Some(obj) = &sqlite_obj {
         cmd.arg(obj);
     }
+    cmd.args(&compress_obj);
     if let Some(tls) = &tls_library {
         cmd.arg(tls).args(crate::runtime::awslc::LINK);
     }
@@ -523,6 +530,10 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/tls::")
     }
 
+    fn uses_std_compress(&self) -> bool {
+        self.uses_std_module("std/compress::")
+    }
+
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::")
     }
@@ -558,8 +569,9 @@ impl<'a> CGenerator<'a> {
         let uses_tls = self.uses_std_tls();
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
+        let uses_compress = self.uses_std_compress();
         let uses_sync_mod = self.uses_std_sync();
-        let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
+        let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite || uses_compress;
         let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
         let uses_sync = uses_net || uses_sync_mod;
         let needs_std_shard = uses_sys || uses_clock || uses_sync;
@@ -619,6 +631,9 @@ impl<'a> CGenerator<'a> {
             }
             if uses_sqlite {
                 self.out.push_str(KRAKEN_SQLITE_H);
+            }
+            if uses_compress {
+                self.out.push_str(KRAKEN_COMPRESS_H);
             }
             self.out.push('\n');
             for f in &all_fns {
@@ -712,6 +727,7 @@ impl<'a> CGenerator<'a> {
             uses_net,
             uses_sqlite,
             uses_tls,
+            uses_compress,
         }
     }
 
@@ -725,8 +741,9 @@ impl<'a> CGenerator<'a> {
         let uses_tls = self.uses_std_tls();
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
+        let uses_compress = self.uses_std_compress();
         let uses_sync_mod = self.uses_std_sync();
-        let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
+        let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite || uses_compress;
         let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
         let uses_sync = uses_net || uses_sync_mod;
 
@@ -775,6 +792,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_sqlite {
             self.out.push_str(KRAKEN_SQLITE_H);
+        }
+        if uses_compress {
+            self.out.push_str(KRAKEN_COMPRESS_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
@@ -8969,6 +8989,16 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 body.replace("kr_err_text(", "kr_tls_err_text(")
             }
 
+            // ---- std/compress ----
+            name if name.starts_with("std/compress::") => {
+                let body = std_compress_body(&name["std/compress::".len()..], &ret_ct, &p);
+                let Some(body) = body else {
+                    return false;
+                };
+                // It has more errors than the other modules.
+                body.replace("kr_err_text(", "kr_pack_err_text(")
+            }
+
             // ---- std/sqlite ----
             "std/sqlite::Db.open" | "std/sqlite::Db.open_readonly" => {
                 let open_fn = if f.name == "std/sqlite::Db.open" {
@@ -9733,6 +9763,53 @@ fn escape(name: &str) -> String {
 /// item of another module, such as `net/http::Client`.
 fn needs_escape(name: &str) -> bool {
     name.contains(['[', ':'])
+}
+
+/// The body of a function of `std/compress`. `p` gives the number of a parameter in C.
+fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
+    let format = match name {
+        "gzip" | "gzip_level" | "gunzip" => "KR_PACKED_GZIP",
+        "zlib" | "zlib_level" | "unzlib" => "KR_PACKED_ZLIB",
+        "deflate" | "deflate_level" | "inflate" => "KR_PACKED_DEFLATE",
+        _ => return None,
+    };
+    let data = format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(0));
+    // Packing needs room for the worst case. A server may keep the result, so the rest goes back. It is never empty.
+    let pack = |level: &str| format!("kr_pack({format}, {level}, {data}, &_out)");
+    let fit = "    _out.ptr = kr_xrealloc(_out.ptr, _out.cap, _out.len);\n    _out.cap = _out.len;\n";
+    let body = match name {
+        "gzip" | "zlib" | "deflate" => format!(
+            "\
+    KrStr _out = {{ NULL, 0, 0 }};
+    (void){};
+{fit}\
+    return (KrList_u8){{ _out.ptr, _out.len, _out.cap }};",
+            pack("6")
+        ),
+        "gunzip" | "unzlib" | "inflate" => {
+            fallible_bytes(ret_ct, &format!("kr_unpack({format}, {data}, v{}, &_out)", p(1)))
+        }
+        _ => {
+            let level = p(1);
+            let packs = fallible_bytes(ret_ct, &pack(&format!("(int)v{level}")));
+            let done = "    _res.is_ok = true;\n";
+            assert!(packs.contains(done));
+            let text = "Compression level must be from 1 to 12";
+            format!(
+                "\
+    if (v{level} < 1 || v{level} > 12) {{
+        {ret_ct} _bad;
+        _bad.is_ok = false;
+        _bad.u.err = kr_str_from_view(kr_strview_lit(\"{text}\", {}));
+        return _bad;
+    }}
+{}",
+                text.len(),
+                packs.replace(done, &format!("{fit}{done}"))
+            )
+        }
+    };
+    Some(body)
 }
 
 /// The body of a function of `std/tls`. `p` gives the number of a parameter in C.
