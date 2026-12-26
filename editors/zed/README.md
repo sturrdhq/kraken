@@ -13,6 +13,8 @@ To open the file behind an import, hold Cmd (Ctrl on Linux) and click its path.
 
 Going to something in the standard library opens a read-only copy of its file.
 
+To format only some lines, select them and run `editor: format selections`.
+
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, add this to your
 Zed settings:
 

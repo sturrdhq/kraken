@@ -17,6 +17,8 @@ vim.api.nvim_create_autocmd("BufWritePre", {
 })
 ```
 
+To format only some lines, select them and press `gq`.
+
 To show the types of variables that don't say theirs:
 
 ```lua
