@@ -285,9 +285,7 @@ pub fn compile_c(
     let mut cmd = Command::new("clang");
     cmd.args(c_flags(werror));
     if release {
-        // `-fno-math-errno`: Kraken never inspects C `errno` after libm calls, so Clang can emit
-        // single hardware instructions (`fsqrt`, `frint*`).
-        cmd.arg("-O3").arg("-fno-math-errno");
+        cmd.args(parallel_build::FAST);
     } else {
         cmd.arg("-O0").arg("-g");
     }
