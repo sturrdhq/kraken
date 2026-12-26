@@ -3583,8 +3583,18 @@ impl Doc {
         }
     }
 
+    /// True between the first dot and the others in `xs[user...]`, where the name of a field is still
+    /// missing. The lexer reads the first two dots as one word.
+    fn is_before_range(&self, start: usize) -> bool {
+        let (before, after) = self.text.src.split_at(start);
+        before.ends_with('.') && !before.ends_with("..") && after.starts_with("..")
+    }
+
     /// Where the value before a dot begins: `users[0].name` in `print(users[0].name.`.
     fn value_before(&self, after_dot: usize) -> Option<usize> {
+        if self.is_before_range(after_dot) {
+            return None;
+        }
         let is_dot = |t: &Token| t.kind == TokenKind::Dot && t.span.end <= after_dot;
         let dot = self.tokens.iter().rposition(is_dot)?;
         self.value_start(self.word_before(dot)?)
@@ -3721,7 +3731,8 @@ impl Doc {
         // The dot can be on an earlier line, but not in a comment.
         let mut before = self.tokens.iter().rev().filter(|t| is_before(t, start));
         let last = before.find(|t| t.kind != TokenKind::Newline);
-        let items = if last.is_some_and(|t| t.kind == TokenKind::Dot) {
+        let is_dot = last.is_some_and(|t| t.kind == TokenKind::Dot) || self.is_before_range(start);
+        let items = if is_dot {
             let value = self.value_type_before(start);
             let mut items = self.members_of(&value, snippets);
             if value.ty == Ty::Unknown
@@ -7148,6 +7159,8 @@ fn return_it() {}
         // The ends are values of their own.
         for line in [
             "xs[us[0].|..]",
+            "print(us[0].tags, xs[us[0].|..n])",
+            "for i in us[0].|..n {}",
             "xs[..us[0].|]",
             "xs[1..us[0].|",
             "xs[..us[0].|",
@@ -7342,7 +7355,7 @@ fn return_it() {}
                 "{function}"
             );
         }
-        let shared = ["len", "is_empty", "contains", "get"];
+        let shared = ["len", "is_empty", "contains", "get", "slice"];
         for (ty, value) in [
             ("&mut &[int]", "x"),
             ("&&mut [int]", "x"),

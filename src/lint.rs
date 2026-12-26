@@ -1713,7 +1713,7 @@ fn all() -> int fails str {
     /// `xs[1..]` is a pointer already.
     #[test]
     fn extra_reference_to_a_part() {
-        let src = "fn f(xs: &[int], s: &str) {\n    print(xs.len(), s)\n}\n\nfn main() {\n    let xs = [1, 2]\n    f(&xs[1..], \"a\")\n    let part = &xs[..]\n    f(part, &\"ab\"[1..])\n}\n";
+        let src = "fn f(xs: &[int], s: &str) {\n    print(xs.len(), s)\n}\n\nfn main() {\n    let xs = [1, 2]\n    f(&xs[1..], \"a\")\n    let part = &xs[..]\n    let s = \"ab\"\n    print(&s[1..])\n    f(part, s)\n}\n";
         let (out, n) = fix_all(src).expect("parses");
         assert_eq!(n, 2);
         assert_eq!(
