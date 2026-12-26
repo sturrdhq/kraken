@@ -3369,3 +3369,36 @@ fn the_help_never_names_something_else() {
         assert_eq!(help(&src), (format!("`{name}` does not take `self`"), want), "{src}");
     }
 }
+
+/// A loop doesn't use the `next` of an `impl` yet, so the message says what to write instead.
+#[test]
+fn a_loop_over_a_type_with_next_from_a_trait_says_what_to_do() {
+    let found = |src: &str| {
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        let found = check_with_recovery(&program).1.remove(0);
+        (found.message, found.notes, found.help)
+    };
+    let call = "call it yourself: `while true { let x = value.next() else { break } .. }`";
+    let note = "a loop only uses a `next` that is written in the type, and this one is from the trait `Steps`";
+    let steps = "trait Steps { fn next(&mut self) -> int? }\nstruct Walk[T] { at: T }\n";
+    for (code, over, help) in [
+        (
+            "impl Steps for Walk[T] { fn next(&mut self) -> int? { return none } }\n\
+             fn main() { for x in Walk(at: 1) { print(x) } }",
+            "Walk[int]",
+            format!("write it in `Walk` instead of the `impl`, or {call}"),
+        ),
+        ("fn all[T: Steps](from: T) { for x in from { print(x) } }\nfn main() {}", "T", call.to_string()),
+        ("fn all[T: Steps](from: &mut T) { for x in from { print(x) } }\nfn main() {}", "&mut T", call.to_string()),
+    ] {
+        let want = (format!("cannot iterate over `{over}`"), vec![note.to_string()], Some(help));
+        assert_eq!(found(&format!("{steps}{code}")), want, "{code}");
+    }
+    // This `next` fits no loop, wherever it is written.
+    let (_, notes, help) = found(
+        "trait Steps { fn next(&mut self, by: int) -> int? }\nstruct Walk { at: int }\n\
+         impl Steps for Walk { fn next(&mut self, by: int) -> int? { return by } }\n\
+         fn main() { for x in Walk(at: 1) { print(x) } }",
+    );
+    assert_eq!((notes, help), (vec!["custom iterators need `fn next(&mut self) -> T?`".to_string()], None));
+}

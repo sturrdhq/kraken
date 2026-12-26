@@ -12,7 +12,7 @@ use super::library::{InVersion, number};
 use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::is_std;
-use crate::types::{NOTHING, version_name};
+use crate::types::{ImplDef, NOTHING, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -2577,12 +2577,23 @@ impl<'a> FnChecker<'a> {
 
     /// Whether a `for` loop can use the `next` of the type `owner`, if it has one.
     fn has_next(&self, owner: &str) -> Option<bool> {
-        if let Some(sig) = self.registry.functions.get(&format!("{owner}.next")) {
+        self.is_next(owner, "next")
+    }
+
+    /// The trait whose `impl` gives the type `owner` a `next` that would fit a `for` loop. A loop doesn't use it yet.
+    pub(super) fn trait_with_next(&self, owner: &str) -> Option<&'a str> {
+        let has_it = |i: &&'a ImplDef| i.functions.get("next").and_then(|name| self.is_next(owner, name)) == Some(true);
+        self.impls_of(owner).find(has_it).map(|i| i.of_trait.as_str())
+    }
+
+    /// Whether the function that the type `owner` has under `name` fits a `for` loop.
+    fn is_next(&self, owner: &str, name: &str) -> Option<bool> {
+        if let Some(sig) = self.registry.functions.get(&format!("{owner}.{name}")) {
             let by_pointer = matches!(sig.params.as_slice(), [(_, Type::Ref { mutable: true, .. }, _)]);
             let gives_item = matches!(sig.return_type, Type::Optional(_)) && sig.error_type.is_none();
             return Some(sig.has_self && by_pointer && gives_item);
         }
-        let template = self.templates.functions.get(&self.method_template(owner, "next")?)?;
+        let template = self.templates.functions.get(&self.method_template(owner, name)?)?;
         let decl = template.decl;
         let by_pointer = |ty: &TypeExpr| matches!(ty.kind, TypeKind::Ref { mutable: true, .. });
         let gives_item = decl.return_type.as_ref().is_some_and(|ty| matches!(ty.kind, TypeKind::Optional(_)));
