@@ -5458,7 +5458,13 @@ impl Walker {
             None => built_in_name(&owner).and_then(|name| self.built_in.get(name)),
         };
         let mut all = all.into_iter().flatten().copied();
-        let Some(id) = all.find(|&id| stands_for_it(&self.symbols[id])) else {
+        let of_impl = all.find(|&id| stands_for_it(&self.symbols[id]));
+        // In generic code, only the limit says that there is one.
+        let has_limit = || {
+            let param = self.type_param_of(&owner)?;
+            self.symbols[param].limits.contains(&of_trait).then_some(wanted)
+        };
+        let Some(id) = of_impl.or_else(has_limit) else {
             return Ty::Unknown;
         };
         self.called.push((id, name.span));
@@ -7720,12 +7726,17 @@ pub(crate) mod tests {
             None => s.name.clone(),
         };
         let mut ours: HashMap<(String, String), HashSet<Span>> = HashMap::new();
+        // The ones that a limit allows. The editor shows the function in the trait, and each version calls another one.
+        let mut by_limit: HashMap<(String, String), String> = HashMap::new();
         for &(callee, span) in &analysis.called {
             let is_around = |s: &&Symbol| {
                 s.is_function() && s.full.start <= span.start && span.end <= s.full.end
             };
             let caller = symbols.iter().find(is_around).expect("a caller");
             let pair = (full_name(caller), full_name(&symbols[callee]));
+            if symbols[callee].parent.is_some_and(|parent| symbols[parent].kind == Kind::Trait) {
+                by_limit.insert((pair.0.clone(), symbols[callee].name.clone()), pair.1.clone());
+            }
             ours.entry(pair).or_default().insert(span);
         }
         let mut real: HashMap<(String, String), usize> = HashMap::new();
@@ -7733,6 +7744,7 @@ pub(crate) mod tests {
         for f in ir::lower(&program, &registry).functions {
             // There is one for each version of a generic function.
             let mut here: HashMap<String, usize> = HashMap::new();
+            let caller = as_written(&f.name);
             let copied = second_copies(&f);
             let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
             for inst in blocks.flat_map(|block| &block.insts) {
@@ -7741,10 +7753,13 @@ pub(crate) mod tests {
                     ..
                 } = inst
                 {
-                    *here.entry(as_written(name)).or_default() += 1;
+                    let callee = as_written(name);
+                    let last = callee.rsplit('.').next().unwrap_or_default().to_string();
+                    let of_trait = by_limit.get(&(caller.clone(), last)).cloned();
+                    let is_ours = ours.contains_key(&(caller.clone(), callee.clone()));
+                    *here.entry(of_trait.filter(|_| !is_ours).unwrap_or(callee)).or_default() += 1;
                 }
             }
-            let caller = as_written(&f.name);
             compiled.insert(caller.clone());
             for (callee, count) in here {
                 let most = real.entry((caller.clone(), callee)).or_default();
