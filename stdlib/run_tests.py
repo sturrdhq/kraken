@@ -4582,6 +4582,8 @@ def stopping_server(program, quick):
     problem = problem or server.end()
     # If the time isn't enough, it says so.
     server = RunningServer(quick, shutdown=200)
+    # That time only starts when somebody asks it to stop.
+    time.sleep(1)
     before = server.count()
     with server.connect() as visitor:
         visitor.sendall(b"GET /slow/50000 HTTP/1.1\r\nhost: a\r\n\r\n")
