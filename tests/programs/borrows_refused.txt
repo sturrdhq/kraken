@@ -7977,3 +7977,94 @@ fn main() {
     print(book.page.lines)
 }
 //> `put` stores a borrow from `d` in `b`
+
+=== kept_pointer__a_call_leads_further_in
+// `lines` of the page can't hold a pointer. `head` says that it gives something in the page, so `lines` is another one.
+struct Part { lines: [&str] }
+
+struct Page {
+    lines: [int]
+    head: Part
+}
+
+struct Book { page: &mut Page }
+
+fn head(b: &mut Book) -> &mut Part from b.page { return &mut b.page.head }
+
+fn put(lines: &mut [&str] from text, text: &str) { lines.push(text) }
+
+fn note(b: &mut Book, text: &str) { put(&mut head(b).lines, text) }
+
+fn main() {
+    let mut page = Page(lines: [], head: Part(lines: []))
+    let mut book = Book(page: &mut page)
+    let mut text = str("a long text for the heap")
+    note(&mut book, &text)
+    text = str("new")
+    print(book.page.head.lines)
+}
+//> `note` stores a borrow from `text` in `b`
+
+=== kept_pointer__a_call_leads_further_in_from_a_holder
+// `lines` of the page can't hold a pointer. `head` says that it gives something in the page, so `lines` is another one.
+struct Part { lines: [&str] }
+
+struct Page {
+    lines: [int]
+    head: Part
+}
+
+struct Book { page: &mut Page }
+
+fn head(b: &mut Book) -> &mut Part from b.page { return &mut b.page.head }
+
+struct Hold { part: &mut Part }
+
+fn first(b: &mut Book, text: &str) -> &str from text {
+    let h = Hold(part: head(b))
+    return h.part.lines[0]
+}
+
+fn main() {
+    let mut page = Page(lines: [], head: Part(lines: []))
+    let mut book = Book(page: &mut page)
+    let mut text = str("a long text for the heap")
+    book.page.head.lines = [&text]
+    let line = first(&mut book, "")
+    book.page.head.lines = []
+    text = str("new")
+    print(line)
+}
+//> `first` can return a borrow from `b`
+
+=== kept_pointer__a_call_leads_further_in_from_another_parameter
+// `lines` of the page can't hold a pointer. `head` says that it gives something in the page, so `lines` is another one.
+struct Part { lines: [&str] }
+
+struct Page {
+    lines: [int]
+    head: Part
+}
+
+struct Book { page: &mut Page }
+
+fn head(b: &mut Book) -> &mut Part from b.page { return &mut b.page.head }
+
+struct Hold { part: &mut Part }
+
+fn note(h: &mut Hold from b.page, b: &mut Book, text: &str) {
+    h.part = head(b)
+    h.part.lines.push(text)
+}
+
+fn main() {
+    let mut page = Page(lines: [], head: Part(lines: []))
+    let mut book = Book(page: &mut page)
+    let mut text = str("a long text for the heap")
+    let mut other = Part(lines: [])
+    let mut h = Hold(part: &mut other)
+    note(&mut h, &mut book, &text)
+    text = str("new")
+    print(book.page.head.lines)
+}
+//> `note` stores a borrow from `text` in `h`
