@@ -1374,7 +1374,7 @@ pub fn decode_base64_url(text: &str) -> [u8]? {
 }
 "#;
 
-const STD_HASH_KR: &str = r#"/// SHA-256 and HMAC-SHA256, with the instructions that the processor has for them.
+const STD_HASH_KR: &str = r#"/// SHA-256 and HMAC-SHA256. They use the processor's own instructions for SHA-256, if it has them.
 // The implementations of the functions with a placeholder as their body live in the Kraken runtime.
 
 /// Returns the SHA-256 hash of the bytes. The same bytes always have the same hash, and nobody can find

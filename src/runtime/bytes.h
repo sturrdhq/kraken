@@ -244,11 +244,11 @@ KR_UNUSED static bool kr_sha256_look(void) {
 
 /* Four of the 64 rounds. All of it is one piece, so that clang makes the copy for the second
  * instruction and not for the first. The next rounds wait for the first one, so that is 10 % faster
- * on an M1 Pro. */
+ * on an M1 Pro. The & keeps `w` out of the registers that are written before its last use. */
 KR_SHA256_CODE void kr_sha256_rounds(KrFour s[2], KrFour w) {
     KrFour abcd;
     __asm__(".arch_extension sha2\n\tmov %2.16b, %0.16b\n\tsha256h %q0, %q1, %3.4s\n\tsha256h2 %q1, %q2, %3.4s"
-            : "+w"(s[0]), "+w"(s[1]), "=&w"(abcd)
+            : "+&w"(s[0]), "+w"(s[1]), "=&w"(abcd)
             : "w"(w));
 }
 
