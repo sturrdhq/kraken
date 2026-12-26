@@ -474,6 +474,7 @@ impl Shape for Pair[T: Shape] {
 - **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it.
 - **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
 - **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
+- **As a function value,** `T.area` or `Circle.area` is the one of that type. `Shape.area` works too, where the type of the function is known: with `f: fn(&Circle) -> float`, `apply(Shape.area)` means the one of `Circle`. So both functions can be written if a type has its own `area` as well.
 - **A pointer doesn't have the traits of its value.** `total(&[&circle])` is an error, because its `T` would be `&Circle`.
 - **`impl Shape for Pair[T: Shape]`** gives the trait only to a `Pair` of types that have it. A `Pair[str]` can still be used for everything else.
 

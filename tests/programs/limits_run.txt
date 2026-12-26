@@ -389,3 +389,67 @@ fn main() {
 //> 6 -1
 //> 106
 //> 6
+
+=== functions_of_a_trait_as_values
+trait Abs {
+    fn abs(&self) -> int
+
+    fn twice(&self) -> int
+
+    fn up(&mut self, by: int)
+
+    fn end(self) -> int
+
+    fn make(n: int) -> int
+}
+
+impl Abs for int {
+    fn abs(&self) -> int { return *self < 0 ? -*self : *self }
+
+    fn twice(&self) -> int { return *self * 2 }
+
+    fn up(&mut self, by: int) { *self += by }
+
+    fn end(self) -> int { return self + 100 }
+
+    fn make(n: int) -> int { return n }
+}
+
+struct Box1[T] { v: T }
+
+impl Abs for Box1[T: Abs] {
+    fn abs(&self) -> int { return self.v.abs() + 1 }
+
+    fn twice(&self) -> int { return self.v.twice() + 1 }
+
+    fn up(&mut self, by: int) { self.v.up(by) }
+
+    fn end(self) -> int { return self.v.end() + 1 }
+
+    fn make(n: int) -> int { return n + 1 }
+}
+
+fn apply(f: fn(&int) -> int, n: int) -> int { return f(&n) }
+
+fn sum[T](all: &[T], f: fn(&T) -> int) -> int {
+    let mut n = 0
+    for x in all { n += f(x) }
+    return n
+}
+
+fn all[T: Abs](xs: &[T]) -> int { return sum(xs, Abs.abs) + sum(xs, T.twice) }
+
+fn main() {
+    print(apply(Abs.abs, -5), apply(int.twice, 4))
+    let f: fn(&int) -> int = Abs.abs
+    let g: fn(&Box1[int]) -> int = Abs.abs
+    let h: fn(&mut int, int) = Abs.up
+    let e: fn(int) -> int = Abs.end
+    let mut n = 1
+    h(&mut n, 4)
+    print(f(&-3), g(&Box1(v: -3)), n, e(1))
+    print(sum(&[-1, -2], Abs.abs), all(&[-1, 2]), all(&[Box1(v: 1)]))
+}
+//> 5 8
+//> 3 4 5 101
+//> 3 5 5
