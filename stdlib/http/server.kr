@@ -11,9 +11,9 @@ pub struct ServerConfig {
     pub limits: Limits
     // How long a request can take to arrive. A connection without a request is closed after the same time.
     pub read_timeout_ms: int
-    // How long it can take to send a response. For a large one, the time starts again after every 64 KiB. But the
-    // system often says only after several hundred KiB that the other side has read something. So this has to be
-    // long enough for about 1 MiB, also with a slow visitor.
+    // How long it can take to send a response. For a large one, the time starts again and again while the visitor
+    // reads. But the system can wait until the other side has read 1 to 2 MB before it says so. So this has to be
+    // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.
@@ -327,7 +327,8 @@ const LAST_MS: int = 1000
 /// How long the server waits at the end in any case. The task that took new visitors and the connections without
 /// a request need a moment too.
 const ENDING_MS: int = 100
-// How much of a response has to get through in `write_timeout_ms`.
+// After how many bytes the time for sending starts again. This isn't how much a visitor has to read in this time,
+// because the system reports it in much larger steps. See `write_timeout_ms`.
 const PART_BYTES: usize = 65536
 // Up to this size, copying the body behind the headers takes less time than giving both to the system.
 const JOINED_BYTES: usize = 2048
