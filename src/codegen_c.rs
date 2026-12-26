@@ -8039,6 +8039,51 @@ impl<'a> CGenerator<'a> {
     return ({ret_ct}){{ true, _val }};",
                 p(0)
             ),
+            "std/os::env_all" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrs _names;
+    KrStrs _values;
+    int _err = kr_os_env_all(&_names, &_values);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    size_t _len = _names.len;
+    _res.is_ok = true;
+    _res.u.ok.data = NULL;
+    _res.u.ok.len = _len;
+    _res.u.ok.cap = _len;
+    if (_len > 0) {{
+        _res.u.ok.data = kr_xmalloc(_len * sizeof(*_res.u.ok.data));
+        for (size_t _i = 0; _i < _len; _i++) {{
+            _res.u.ok.data[_i].f_name = _names.data[_i];
+            _res.u.ok.data[_i].f_value = _values.data[_i];
+        }}
+        /* The list has the texts now. */
+        kr_free(_names.data, _names.cap * sizeof(KrStr));
+        kr_free(_values.data, _values.cap * sizeof(KrStr));
+    }}
+    return _res;"
+            ),
+            "std/os::cwd" => fallible_text(&ret_ct, "kr_os_cwd(&_out)"),
+            "std/os::chdir" => fallible_unit(&ret_ct, &format!("kr_os_chdir(v{})", p(0))),
+            "std/os::pid" => "    return kr_os_pid();".to_string(),
+            "std/os::cpu_count" => "    return kr_os_cpu_count();".to_string(),
+            "std/os::hostname" => fallible_text(&ret_ct, "kr_os_hostname(&_out)"),
+            "std/os::read_stdin" => {
+                fallible_text(&ret_ct, "kr_os_read_stdin_text((size_t)16u << 20, &_out)")
+            }
+            "std/os::read_stdin_max" => {
+                fallible_text(&ret_ct, &format!("kr_os_read_stdin_text(v{}, &_out)", p(0)))
+            }
+            "std/os::read_stdin_bytes" => {
+                fallible_bytes(&ret_ct, "kr_os_read_stdin((size_t)16u << 20, &_out)")
+            }
+            "std/os::read_stdin_bytes_max" => {
+                fallible_bytes(&ret_ct, &format!("kr_os_read_stdin(v{}, &_out)", p(0)))
+            }
             "std/os::read_line" => format!(
                 "\
     {ret_ct} _res;
@@ -8225,6 +8270,40 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
+            "std/fs::copy_file" => {
+                fallible_unit(&ret_ct, &format!("kr_fs_copy_file(v{}, v{})", p(0), p(1)))
+            }
+            "std/fs::metadata" | "std/fs::symlink_metadata" => format!(
+                "\
+    {ret_ct} _res;
+    KrFsInfo _info;
+    int _err = kr_fs_info(v{}, {}, &_info);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    /* `FileKind` has the same order as `KrFsKind`. */
+    _Static_assert(KR_FS_FILE == 0 && KR_FS_FOLDER == 1 && KR_FS_LINK == 2 && KR_FS_OTHER == 3, \"FileKind\");
+    _res.is_ok = true;
+    _res.u.ok.f_kind.tag = (int32_t)_info.kind;
+    _res.u.ok.f_size = (int64_t)_info.size;
+    _res.u.ok.f_modified_ms = _info.modified_ms;
+    _res.u.ok.f_mode = _info.mode;
+    _res.u.ok.f_is_symlink = _info.is_symlink;
+    return _res;",
+                p(0),
+                f.name == "std/fs::metadata"
+            ),
+            "std/fs::chmod" => fallible_unit(&ret_ct, &format!("kr_fs_chmod(v{}, v{})", p(0), p(1))),
+            "std/fs::mkdir" => fallible_unit(&ret_ct, &format!("kr_fs_make_folder(v{})", p(0))),
+            "std/fs::symlink" => {
+                fallible_unit(&ret_ct, &format!("kr_fs_symlink(v{}, v{})", p(0), p(1)))
+            }
+            "std/fs::read_link" => {
+                fallible_text(&ret_ct, &format!("kr_fs_read_link(v{}, &_out)", p(0)))
+            }
+            "std/fs::remove_all" => fallible_unit(&ret_ct, &format!("kr_fs_remove_all(v{})", p(0))),
             "std/fs::exists" => format!(
                 "\
     KrFsInfo _info;
@@ -9406,6 +9485,47 @@ fn escape(name: &str) -> String {
 /// item of another module, such as `net/http::Client`.
 fn needs_escape(name: &str) -> bool {
     name.contains(['[', ':'])
+}
+
+/// The body of a runtime function that `fails str` and returns nothing. `call` is a C function that returns an
+/// error number, or 0.
+fn fallible_unit(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    int _err = {call};
+    _res.is_ok = _err == 0;
+    _res.err = _err == 0 ? (KrStr){{ NULL, 0, 0 }} : kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// The same for one that returns a `str`, which `call` writes to `_out`.
+fn fallible_text(ret_ct: &str, call: &str) -> String {
+    fallible_out(ret_ct, call, "_out")
+}
+
+/// The same for one that returns a `[u8]`.
+fn fallible_bytes(ret_ct: &str, call: &str) -> String {
+    fallible_out(ret_ct, call, "(KrList_u8){ _out.ptr, _out.len, _out.cap }")
+}
+
+fn fallible_out(ret_ct: &str, call: &str, ok: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = {call};
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = {ok};
+    return _res;"
+    )
 }
 
 /// The C name of a struct or enum. The extra `G` keeps escaped names apart from ordinary ones:

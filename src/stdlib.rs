@@ -6,7 +6,7 @@ mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 }
 
-const STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, standard input, stderr, and process exit.
+const STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
@@ -19,6 +19,45 @@ pub fn env(name: &str) -> str? {
     return none
 }
 
+/// A single environment variable name and value.
+pub struct EnvVar {
+    /// The variable name.
+    pub name: str
+    /// The variable value.
+    pub value: str
+}
+
+/// Returns all environment variables sorted by name.
+/// Fails if any variable name or value is not valid UTF-8.
+pub fn env_all() -> [EnvVar] fails str {
+    return []
+}
+
+/// Returns the current working directory as an absolute path.
+pub fn cwd() -> str fails str {
+    return str("")
+}
+
+/// Changes the current working directory for the entire process.
+/// Avoid calling this while other tasks open files using relative paths.
+pub fn chdir(path: &str) fails str {}
+
+/// Returns the operating system process ID of this program.
+pub fn pid() -> int {
+    return 0
+}
+
+/// Returns the number of CPU cores available to this process (at least 1),
+/// respecting Linux CPU affinity and cgroup CPU limits (rounded down).
+pub fn cpu_count() -> int {
+    return 1
+}
+
+/// Returns the host name of this machine.
+pub fn hostname() -> str fails str {
+    return str("")
+}
+
 /// Reads one line from standard input (without its trailing newline), up to 16 MiB.
 /// Returns `none` at end of input.
 pub fn read_line() -> str? fails str {
@@ -29,6 +68,30 @@ pub fn read_line() -> str? fails str {
 /// Returns `none` at end of input.
 pub fn read_line_max(max: usize) -> str? fails str {
     return none
+}
+
+/// Reads all remaining standard input as UTF-8 text, up to 16 MiB.
+/// Fails if input exceeds 16 MiB (partial input is consumed).
+pub fn read_stdin() -> str fails str {
+    return str("")
+}
+
+/// Reads all remaining standard input as UTF-8 text, up to `max` bytes.
+/// Fails if input exceeds `max` bytes (partial input is consumed).
+pub fn read_stdin_max(max: usize) -> str fails str {
+    return str("")
+}
+
+/// Reads all remaining standard input as raw bytes, up to 16 MiB.
+/// Fails if input exceeds 16 MiB (partial input is consumed).
+pub fn read_stdin_bytes() -> [u8] fails str {
+    return []
+}
+
+/// Reads all remaining standard input as raw bytes, up to `max` bytes.
+/// Fails if input exceeds `max` bytes (partial input is consumed).
+pub fn read_stdin_bytes_max(max: usize) -> [u8] fails str {
+    return []
 }
 
 /// Writes `text` followed by a newline to standard error.
@@ -76,6 +139,32 @@ pub fn http_date(unix_ms: int) -> str {
 const STD_FS_KR: &str = r#"/// Files and directories on disk.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
+/// The kind of entry at a filesystem path.
+pub enum FileKind {
+    /// A regular file.
+    File
+    /// A directory.
+    Dir
+    /// A symbolic link (only returned when symbolic links are not followed).
+    Symlink
+    /// Another filesystem entry such as a socket, pipe, or device.
+    Other
+}
+
+/// Metadata about a file, directory, or symbolic link.
+pub struct FileInfo {
+    /// The kind of filesystem entry.
+    pub kind: FileKind
+    /// Size in bytes.
+    pub size: int
+    /// Last modification time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+    pub modified_ms: int
+    /// Unix permission bits (for example `0o644` or `0o755`).
+    pub mode: u32
+    /// True if the path itself is a symbolic link, even when links were followed.
+    pub is_symlink: bool
+}
+
 /// Reads an entire UTF-8 text file (up to 64 MiB).
 pub fn read_file(path: &str) -> str fails str {
     return str("")
@@ -98,6 +187,11 @@ pub fn append_file(path: &str, text: &str) fails str {}
 /// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
 pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
+/// Copies the regular file at `from` to `to`, replacing `to` if it exists.
+/// Preserves permissions when creating a new file and fails if both paths refer to the same file
+/// (including through symbolic links). If copying fails partway through, partial data may remain in `to`.
+pub fn copy_file(from: &str, to: &str) fails str {}
+
 /// Returns `true` if `path` exists (following symbolic links).
 pub fn exists(path: &str) -> bool {
     return false
@@ -113,10 +207,26 @@ pub fn is_dir(path: &str) -> bool {
     return false
 }
 
+/// Returns metadata for `path`, following symbolic links.
+pub fn metadata(path: &str) -> FileInfo fails str {
+    return FileInfo(kind: FileKind.Other, size: 0, modified_ms: 0, mode: 0, is_symlink: false)
+}
+
+/// Returns metadata for `path` without following a final symbolic link.
+pub fn symlink_metadata(path: &str) -> FileInfo fails str {
+    return FileInfo(kind: FileKind.Other, size: 0, modified_ms: 0, mode: 0, is_symlink: false)
+}
+
+/// Sets Unix permission bits on `path` (up to `0o7777`, such as `0o755`), following symbolic links.
+pub fn chmod(path: &str, mode: u32) fails str {}
+
 /// Returns the sorted entry names in the directory at `path` (excluding `.` and `..`).
 pub fn list_dir(path: &str) -> [str] fails str {
     return []
 }
+
+/// Creates a single new directory at `path`. Fails if it already exists or its parent is missing.
+pub fn mkdir(path: &str) fails str {}
 
 /// Creates the directory at `path` and any missing parent directories.
 pub fn mkdir_all(path: &str) fails str {}
@@ -131,8 +241,23 @@ pub fn real_path(path: &str) -> str fails str {
     return str("")
 }
 
+/// Creates a symbolic link at `path` pointing to `target` (`target` does not need to exist).
+/// Relative `target` paths are resolved relative to the link's parent directory.
+pub fn symlink(target: &str, path: &str) fails str {}
+
+/// Returns the target path stored in the symbolic link at `path`.
+pub fn read_link(path: &str) -> str fails str {
+    return str("")
+}
+
 /// Deletes the file or empty directory at `path`.
 pub fn remove(path: &str) fails str {}
+
+/// Deletes a file, symbolic link, or directory and all of its contents.
+/// Symbolic links are removed without deleting what they point to.
+/// Fails if `path` does not exist, or if `path` is `"/"` or ends in `"."` or `".."`.
+/// If deletion fails partway through, part of the directory may already be gone.
+pub fn remove_all(path: &str) fails str {}
 
 /// Moves or renames `from` to `to`.
 pub fn rename(from: &str, to: &str) fails str {}

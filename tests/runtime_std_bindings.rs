@@ -306,6 +306,244 @@ fn main() {
 }
 
 #[test]
+fn std_os_environment_folder_machine_and_whole_input() {
+    let dir = temp_dir("os_more");
+    let app = build_program(
+        &dir,
+        r#"
+import "std/os"
+
+fn about() fails str {
+    for v in &(try os.env_all()) { print(f"{v.name}={v.value}") }
+    print(try os.cwd())
+    try os.chdir("sub")
+    print(try os.cwd())
+    print(os.pid())
+    print(os.cpu_count() >= 1, !(try os.hostname()).is_empty())
+    try os.chdir("missing")
+}
+
+fn input(what: &str) fails str {
+    if what == "text" { print((try os.read_stdin()).len()) }
+    if what == "text5" { print(try os.read_stdin_max(5)) }
+    if what == "bytes" { print((try os.read_stdin_bytes()).len()) }
+    if what == "bytes5" { print(try os.read_stdin_bytes_max(5)) }
+    if what == "line" {
+        print((try os.read_line()) else str("nothing"))
+        print(try os.read_stdin())
+    }
+}
+
+fn main() {
+    let args = os.args()
+    if args.len() == 1 {
+        about() else err { print("failed:", err); return }
+        return
+    }
+    input(&args[1]) else err { print("failed:", err); return }
+}
+"#,
+    );
+
+    fs::create_dir(dir.join("sub")).unwrap();
+    let start = |arg: Option<&str>| {
+        let mut app = Command::new(&app);
+        app.args(arg)
+            .current_dir(&dir)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        app
+    };
+    let child = start(None)
+        .env("B", "x=y")
+        .env("A_LONG", "")
+        .env("A", "\u{e9}")
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    // macOS adds a variable to every program.
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.starts_with("__CF"))
+        .collect();
+    let real = fs::canonicalize(&dir).unwrap();
+    let (here, sub) = (
+        real.display().to_string(),
+        real.join("sub").display().to_string(),
+    );
+    let missing = "failed: No such file or directory";
+    assert_eq!(
+        lines,
+        [
+            "A=\u{e9}",
+            "A_LONG=",
+            "B=x=y",
+            &here,
+            &sub,
+            &pid,
+            "true true",
+            missing
+        ]
+    );
+
+    let give = |arg: &str, input: &[u8]| {
+        let mut child = start(Some(arg)).spawn().unwrap();
+        // The program can stop reading before the end, so this can fail.
+        let _ = child.stdin.take().unwrap().write_all(input);
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let mut seen = Vec::new();
+    for (arg, input) in [
+        ("text", &b""[..]),
+        ("text", &b"0123456789".repeat(100_000)),
+        ("text", b"a\xff"),
+        ("text", &vec![b'x'; (16 << 20) + 1]),
+        ("text5", b"12345"),
+        ("text5", b"123456"),
+        ("bytes", &[0xff; 70_000]),
+        ("bytes5", &[0, 255, 7]),
+        ("bytes5", b"123456"),
+        ("line", b"first\nsecond\nthird"),
+    ] {
+        seen.push(format!("{arg}: {}", give(arg, input).trim_end()));
+    }
+    assert_eq!(
+        seen,
+        [
+            "text: 0",
+            "text: 1000000",
+            "text: failed: Not valid UTF-8 text",
+            "text: failed: Larger than allowed",
+            "text5: 12345",
+            "text5: failed: Larger than allowed",
+            "bytes: 70000",
+            "bytes5: [0, 255, 7]",
+            "bytes5: failed: Larger than allowed",
+            "line: first\nsecond\nthird",
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn std_fs_metadata_copies_links_and_removing_folders() {
+    let dir = temp_dir("fs_more");
+    // Everything it deletes is in this folder. `scripts/runtime/os_test.c` tests which paths are refused.
+    let app = build_program(
+        &dir,
+        r#"
+import "std/fs"
+import { FileInfo, FileKind } from "std/fs"
+
+fn kind(info: &FileInfo) -> &str {
+    return when info.kind {
+        File { "file" }
+        Dir { "dir" }
+        Symlink { "symlink" }
+        Other { "other" }
+    }
+}
+
+fn show(name: &str, info: &FileInfo) {
+    print(name, kind(info), info.size, info.mode, info.is_symlink)
+}
+
+fn work() fails str {
+    try fs.mkdir("made")
+    try fs.write_file("made/a.txt", "hello")
+    try fs.chmod("made/a.txt", 0o750)
+    try fs.copy_file("made/a.txt", "made/b.txt")
+    print(try fs.read_file("made/b.txt"))
+    try fs.write_file("made/c.txt", "something longer")
+    try fs.copy_file("made/a.txt", "made/c.txt")
+    print(try fs.read_file("made/c.txt"))
+
+    try fs.symlink("a.txt", "made/link")
+    try fs.symlink("nowhere", "made/broken")
+    refused()
+    print(try fs.read_file("made/a.txt"))
+    print(try fs.read_link("made/link"), try fs.read_link("made/broken"))
+
+    show("a", &(try fs.metadata("made/a.txt")))
+    show("b", &(try fs.metadata("made/b.txt")))
+    show("link", &(try fs.metadata("made/link")))
+    let link = try fs.symlink_metadata("made/link")
+    print(kind(&link), link.size, link.is_symlink)
+    print(kind(&(try fs.metadata("made"))), kind(&(try fs.metadata("/dev/null"))))
+    print((try fs.metadata("old")).modified_ms)
+
+    try fs.remove_all("made/link")
+    print(fs.exists("made/a.txt"))
+    try fs.symlink("../keep", "made/keep")
+    try fs.mkdir_all("made/x/y/z")
+    try fs.remove_all("made")
+    print(fs.exists("made"), fs.exists("keep/file"))
+    try fs.remove_all("made")
+}
+
+fn refused() {
+    for step in 0..9 {
+        if step == 0 { fs.mkdir("made") else err { print("mkdir:", err); continue } }
+        if step == 1 { fs.mkdir("no/made") else err { print("mkdir:", err); continue } }
+        if step == 2 { fs.chmod("made/a.txt", 0o10000) else err { print("chmod:", err); continue } }
+        if step == 3 { fs.copy_file("made", "made/d") else err { print("copy:", err); continue } }
+        if step == 4 { fs.copy_file("made/a.txt", "made/link") else err { print("copy:", err); continue } }
+        if step == 5 { let _ = fs.read_link("made/a.txt") else err { print("read_link:", err); continue } }
+        if step == 6 { let _ = fs.metadata("made/broken") else err { print("metadata:", err); continue } }
+        if step == 7 { fs.symlink("a.txt", "made/link") else err { print("symlink:", err); continue } }
+        if step == 8 { fs.remove_all("keep/.") else err { print("remove_all:", err); continue } }
+        print("not refused:", step)
+    }
+}
+
+fn main() {
+    work() else err { print("failed:", err); return }
+}
+"#,
+    );
+
+    let work = dir.join("work");
+    fs::create_dir_all(work.join("keep")).unwrap();
+    fs::write(work.join("keep/file"), "").unwrap();
+    let old = fs::File::create(work.join("old")).unwrap();
+    old.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_234_567_890_123))
+        .unwrap();
+    let out = Command::new(&app).current_dir(&work).output().unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "hello",
+            "hello",
+            "mkdir: File exists",
+            "mkdir: No such file or directory",
+            "chmod: Invalid argument",
+            "copy: Is a directory",
+            "copy: Both names are the same file",
+            "read_link: Invalid argument",
+            "metadata: No such file or directory",
+            "symlink: File exists",
+            "remove_all: Invalid argument",
+            "hello",
+            "a.txt nowhere",
+            "a file 5 488 false",
+            "b file 5 488 false",
+            "link file 5 488 true",
+            "symlink 5 true",
+            "dir other",
+            "1234567890123",
+            "true",
+            "false true",
+            "failed: No such file or directory",
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn std_exec_stdout_stderr_input_dir_and_timeout() {
     let dir = temp_dir("exec");
     let bin = build_program(
@@ -411,7 +649,13 @@ fn unused_runtime_std_headers_are_not_emitted() {
         "import \"std/clock\"\nfn main() { print(clock.now_ms()) }\n",
     );
     assert!(clock_c.contains("KR_STD_CLOCK"));
-    for guard in ["KR_STD_TEXT", "KR_STD_SYS", "KR_STD_OS", "KR_STD_FS", "KR_STD_EXEC"] {
+    for guard in [
+        "KR_STD_TEXT",
+        "KR_STD_SYS",
+        "KR_STD_OS",
+        "KR_STD_FS",
+        "KR_STD_EXEC",
+    ] {
         assert!(
             !clock_c.contains(guard),
             "clock-only program unexpectedly emitted {guard}"
