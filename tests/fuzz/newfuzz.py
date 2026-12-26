@@ -19,11 +19,14 @@ goes back, or the `from` names another parameter. What was read at the end is pr
 In some programs the new value owns its text, and the mistake is to keep a pointer to it until the value is gone. Or the value lives
 only in a branch, because a `when` takes it out of its enum or a block gives it a name, and a pointer into it leaves as the value of the
 branch and is used at once: `show(when make() { Has(q) { &q.v } Nil { "" } })`.
+And in some, the value is one of several: a `when`, an `if`, a `? :` or an `else` gives it, and only one of the arms, the first, a middle
+or the last one, has the pointer to the text that changes. The others give another pointer or a plain text, or they leave:
+`let t = when n { 1 { "text" } _ { &a } }; a = str("new"); print(t)`.
 
 Each choice gives a wrong program, which the compiler has to refuse, and two safe ones that it has to accept:
 - beside: the same, but the change is made to another value, or the function has no mistake.
 - before: the change is made before the value is made.
-For a pointer that leaves a branch, the first is the same with a pointer to a value outside, and the second gives a copy of the text.
+For a pointer that leaves a branch, beside is the same with a pointer to a value outside, and before gives a copy of the text.
 
 Usage: newfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for each of `count`. `-v` shows why safe programs were refused.
 `-s` makes each wrong program that was accepted as small as it can, and shows each form once."""
@@ -76,6 +79,11 @@ fn may[T](x: T) -> T? from x { return x }
 fn try_it[T](x: T) -> T from x fails str { return x }
 fn bad[T](x: T) -> int fails T from x { fail x }
 fn show(t: &str, n: int) { print("<", t) }
+fn gives[T](x: T, yes: bool) -> T? from x { return yes ? x : none }
+fn tries[T](x: T, yes: bool) -> T from x fails str { if !yes { fail str("nothing") }; return x }
+enum Arm { One, Two, Three }
+fn arm(n: int) -> Arm { return when n { 0 { Arm.One } 1 { Arm.Two } _ { Arm.Three } } }
+fn word(n: int) -> &str { return when n { 0 { "one" } 1 { "two" } _ { "three" } } }
 '''
 # The layers: the type of one, and a new value of it. V is what is in it.
 LAYERS = {
@@ -191,8 +199,58 @@ def branch_program(c, kind, i):
     lines += [put(c['read'], K=K, C='m += 1', I='m'), 'print("m", m, z)']
     return top + f'fn go_{i}() {{\n' + ''.join(f'    {l}\n' for l in lines) + '}\n'
 
+# A value that is one of two or three. `s` says which one it is.
+JOINS = ['(when s { 0 { A } _ { B } })', '(when s { 0 { A } 1 { B } _ { C } })', '(when arm(s) { One { A } Two { B } Three { C } })', '(when word(s) { "one" { A } "two" { B } _ { C } })', '(when (s == 0) { true { A } false { B } })',
+         '(when (s == 0 ? Ex.Has(s) : Ex.Nil) { Has(n) { A } Nil { B } })', '(when &(s != 0 ? Ex.Has(s) : Ex.Nil) { Nil { A } Has(n) { B } })', '(when s { 0 | 7 { A } 1 | 8 { B } _ { C } })',
+         '(if s == 0 { A } else { B })', '(if s == 0 { A } else if s == 1 { B } else { C })', '(if let n = s; n == 0 { A } else { B })', '(if let n = s; n == 0 { A } else if let j = n; j == 1 { B } else { C })',
+         '(s == 0 ? A : B)', '(s == 0 ? A : (s == 1 ? B : C))', '(gives(A, s == 0) else B)', '(gives(A, s == 0) else ({ B }))', '(gives(A, s == 0) else (gives(B, s == 1) else C))', '(tries(A, s == 0) else B)', '(tries(A, s == 0) else ({ B }))']
+arms = lambda j: re.findall(r'\b[ABC]\b', JOINS[j])
+in_braces = lambda j: all(f'{{ {a} }}' in JOINS[j] for a in arms(j))
+
+
+def join_program(c, kind, i):
+    """A value from one of several arms. The one at `arm` leads to the text that changes."""
+    V = lambda t, l: re.sub(r'\bV\b', lambda _: t, l); T = c['core']; fill = lambda t, p: re.sub(r'\b[OPML]\b', lambda m: p['OPML'.index(m[0])], t); put = lambda t, **k: re.sub(r'\b[EXCIK]\b', lambda m: k.get(m[0], m[0]), t)
+    make, here = PLACES[c['place']]; own, plain = ('y', '&y', '&mut y', 'y'), (None, f'"{TEXT}"', '&mut y', None); inside = c['use'] == 'function'; e = {'&str': 'P', 'At': 'At(t: P)', 'Edit': 'Edit(t: M)'}[T]
+    for l in reversed(c['layers']): T = V(T, LAYERS[l][0]); e = V(e, LAYERS[l][1]).replace('text: P', 'text: "x"')
+    def join(level):
+        """The arms at this level. The one with the pointer can have another join in it."""
+        j, at, others, named = c['joins'][level]; o = JOINS[j]
+        for k, name in enumerate(arms(j)):
+            if k == at: v = join(level + 1) if level + 1 < len(c['joins']) else fill(e, ('p',) * 4 if inside else here)
+            else: how = others[k]; v = fill(e, ('o',) * 4 if inside else own) if how == 'other' else 'return' if how == 'return' else fill(e, ('o',) * 4 if inside and c['core'] == 'Edit' else plain)
+            if c['use'] == 'statement': v = v[1:-1] if k == at and level + 1 < len(c['joins']) else v if v == 'return' else f'x = {v}'
+            elif named == k and f'{{ {name} }}' in o and v != 'return': v = f'let q{level} = {v}; q{level}'
+            o = re.sub(rf'\b{name}\b', lambda _: v, o, count=1)
+        return re.sub(r'\bs\b', f's{level}', o).replace('(n)', f'(n{level})')
+    place = here if kind == 'wrong' and not inside else OTHER; C = fill(c['change'], place); I = 'change(%s)' % place[2] if 'change' in c['change'] else f'{{ {C}; 1 }}'; before = []; top = ''
+    if kind == 'before': before, C, I = [fill(c['change'], here), here[3] + f' = str("{TEXT}")'], 'm += 1', 'm'
+    s = [f'let s{level} = {at}' for level, (_, at, _, _) in enumerate(c['joins'])]
+    if inside:
+        P = '&mut str' if c['core'] == 'Edit' else '&str'; top = f'fn join_{i}(p: {P}, o: {P}, {", ".join(f"s{k}: int" for k in range(len(s)))}) -> {T} from {"o" if kind == "wrong" else "o, p"} {{ return {join(0)} }}\n'
+        E = f'join_{i}({fill("M" if c["core"] == "Edit" else "P", here)}, {"&mut y" if c["core"] == "Edit" else "&y"}, {", ".join(f"s{k}" for k in range(len(s)))})'
+    else: E = join(0)
+    lines = ['let mut m = 0', V(f'str("{TEXT}")', make), f'let mut y = str("{TEXT}")', 'let mut z = str("another text that goes to the heap")', *before, *s]
+    if c['use'] == 'statement': lines += [f'let mut x = {fill(e, plain)}', E[1:-1]]; E = 'x'
+    elif c['use'] == 'named' or inside: lines.append(f'let x = {E}'); E = 'x'
+    for l in c['layers']: E = {'struct': f'{E}.v', 'closes': f'{E}.v', 'list': f'{E}[0]', 'map': f'{E}[1]', 'optional': f'({E} else {{ return }})', 'enum': f'(when {E} {{ Has(r) {{ r }} Nil {{ return }} }})'}[l]
+    E += {'&str': '', 'At': '.t', 'Edit': '.text()'}[c['core']]
+    if c['use'] == 'direct': lines.append(put(c['read'], K=E, C=C, I=I))
+    elif c['use'] == 'kept': kept, store, read = KEPT[c['kept']]; lines += [kept, put(store, K=E), C, f'print("<", {read})']
+    else: lines += [C, f'print("<", {E})']
+    return top + f'fn go_{i}() {{\n' + ''.join(f'    {l}\n' for l in lines) + '    print("m", m, z, y)\n}\n'
+
 
 def pick(r):
+    if r.random() < .15:
+        # An `else` on an optional that can fail has two meanings. An arm that leaves needs braces.
+        layers = r.choices(['struct', 'closes', 'list', 'map'], [3, 1, 3, 1], k=r.choice([0, 0, 1, 1, 2])); layers = r.choice([[], [], [], ['optional'], ['enum']]) + layers; use = r.choice(['named', 'named', 'direct', 'direct', 'kept', 'statement', 'function']); joins = []
+        core = r.choice(['&str', '&str', 'At', 'Edit'] if use in ('named', 'statement', 'function') else ['&str', 'At'])
+        if core == 'Edit': layers = ['struct' if l == 'closes' else l for l in layers]
+        for _ in range(1 if core == 'Edit' and use == 'function' else r.choice([1, 1, 1, 2])):   # a function can give its `&mut` only once
+            j = r.choice([j for j in range(len(JOINS)) if not (use == 'statement' and not in_braces(j) or 'tries' in JOINS[j] and layers[:1] == ['optional'])]); n = len(arms(j))
+            joins.append((j, r.randrange(n), [r.choice(['text', 'text', 'other', 'other', 'return'] if in_braces(j) and use != 'function' else ['text', 'other']) for _ in range(n)], r.choice([None, None, *range(n)])))
+        return {'when': 'join', 'layers': layers, 'core': core, 'joins': joins, 'use': use, 'place': r.choice(list(PLACES)), 'change': r.choice(CHANGES), 'read': r.choice(READS), 'kept': r.choice(list(KEPT))}
     if r.random() < .15:
         layers = r.choices(list(LAYERS), [3, 1, 2, 2, 3, 1], k=r.choice([0, 1, 1, 2, 2, 3])); branch = r.randrange(len(BRANCHES)) if layers and layers[0] == 'enum' else r.randrange(2, len(BRANCHES))
         return {'when': 'branch', 'layers': layers, 'branch': branch, 'ways': [r.randrange(6) for _ in range(4)], 'made': r.choice(['here', 'function']), 'outside': r.random() < .3,
@@ -288,6 +346,7 @@ def fits(out):
     seen = [l[2:] for l in out.splitlines() if l.startswith('< ')]
     return '' if seen == [TEXT] else f'it printed {seen}'
 def programs(c):
+    if c['when'] == 'join': return lambda i: join_program(c, 'wrong', i), [(k, lambda i, k=k: join_program(c, k, i), True, fits) for k in ('beside', 'before')], True
     if c['when'] == 'branch': return lambda i: branch_program(c, 'wrong', i), [(k, lambda i, k=k: branch_program(c, k, i), True, fits) for k in ('beside', 'before')], True
     # What is read through a pointer into the new value can't be kept for longer than the pointer, although the text would still be there.
     sure = c['when'] in ('step', 'end', 'maker', 'gone') or not c['pointer'] and c['core'] != 'Edit'
@@ -298,6 +357,17 @@ def programs(c):
     return lambda i: program(c, 'wrong', i), [(k, lambda i, k=k: program(c, k, i), sure, fits) for k in ('beside', 'before')], c['when'] not in ('end', 'gone')
 def smaller(c):
     """The same choice with one thing less, or with one part that is simpler."""
+    if c['when'] == 'join':
+        yield from ({**c, 'layers': c['layers'][:k] + c['layers'][k + 1:]} for k in range(len(c['layers'])))
+        if len(c['joins']) > 1: yield from ({**c, 'joins': [j]} for j in c['joins'])
+        for k, (j, at, others, named) in enumerate(c['joins']):
+            less = lambda *new: {**c, 'joins': [*c['joins'][:k], new, *c['joins'][k + 1:]]}
+            if named is not None: yield less(j, at, others, None)
+            if set(others) != {'text'}: yield less(j, at, ['text'] * len(others), named)
+            if j != 0: yield less(0, min(at, 1), others[:2], named if named in (0, 1) else None)
+        for part, simple in (('core', '&str'), ('place', 'variable'), ('change', CHANGES[0]), ('kept', 'variable'), ('read', READS[0]), ('use', 'named')):
+            if c[part] != simple: yield {**c, part: simple}
+        return
     if c['when'] == 'branch':
         for k in range(len(c['layers'])):
             d = {**c, 'layers': c['layers'][:k] + c['layers'][k + 1:], 'ways': c['ways'][:k] + c['ways'][k + 1:] + [1]}
