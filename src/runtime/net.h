@@ -543,13 +543,71 @@ KR_UNUSED static int kr_net_connect(KrStrView host, uint16_t port, int64_t timeo
 
 /* ---- Using a connection ---- */
 
+/* There can be thousands of visitors who wait for their next request. If each of them also
+ * waited for the pipe, they would all need the lock of its list. So only this one does, and
+ * wakes up the others. */
+KR_UNUSED static void kr_net_stop_all(void* why) {
+    (void)why;
+    kr_poll_stop_all();
+}
+
+/* After this, `kr_stop_asked` works as `stop` for the functions in events.h. */
+KR_UNUSED static int kr_net_stop_reaches_all(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static atomic_bool done;
+    if (atomic_load(&done)) return 0;
+    int err = kr_stop_open();
+    if (err != 0) return err;
+    pthread_mutex_lock(&lock);
+    if (!atomic_load(&done)) {
+        int why = 0;
+        err = kr_poll_note(kr_stop_pipe[0], KR_TIME_NEVER, NULL, false, kr_net_stop_all, &why, sizeof(why));
+        atomic_store(&done, err == 0);
+    }
+    pthread_mutex_unlock(&lock);
+    return err;
+}
+
+/* `kr_net_wait` for a task. Most of the time there is nothing yet, and events.h knows that.
+ * Then the only question to the system is the one at the end, whether there really is
+ * something. A report can come late, when somebody has already read what it was about. */
+KR_UNUSED static int kr_net_wait_in_task(int fd, int64_t limit) {
+    struct pollfd p = {fd, POLLIN, 0};
+    bool last = false;
+    for (;;) {
+        unsigned long long seen = kr_poll_state(fd);
+        bool stops = kr_net_stopping();
+        /* At the end something can be there that has not been reported yet. */
+        bool looks = stops || last || !kr_poll_is_empty(seen);
+        if (looks) {
+            int there = kr_poll_peek(fd);
+            if (there != 0) return there == KR_POLL_CLOSED ? EBADF : 0;
+            if (stops) return KR_ERR_STOPPED;
+            if (kr_time_left(limit) == 0) return ETIMEDOUT;
+        } else if (kr_time_left(limit) == 0) {
+            last = true;
+            continue;
+        }
+        switch (kr_poll_park(&p, 1, &seen, limit, &kr_stop_asked)) {
+            case KR_POLL_LOOK:
+            case KR_POLL_STOPPED: break;
+            case KR_WAIT_TIMED_OUT: last = true; break;
+            case KR_POLL_CLOSED: return EBADF;
+            default: return kr_net_ready(fd, POLLIN, limit, true); /* it keeps the thread */
+        }
+    }
+}
+
 /* Waits until there is something to read, or the other side has ended. Between two
  * requests this is the place to wait: if somebody asks the program to stop, it
  * returns KR_ERR_STOPPED, and nothing is lost. */
 KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
     if (fd < 0) return EBADF; /* `poll` would skip it and wait */
-    int err = kr_stop_open();
-    return err != 0 ? err : kr_net_ready(fd, POLLIN, kr_time_limit(timeout_ms), true);
+    int64_t limit = kr_time_limit(timeout_ms);
+    bool task = kr_task_here() != NULL;
+    int err = task ? kr_net_stop_reaches_all() : kr_stop_open();
+    if (err != 0) return err;
+    return task ? kr_net_wait_in_task(fd, limit) : kr_net_ready(fd, POLLIN, limit, true);
 }
 
 /* Nobody knows how much will arrive, so this first goes to a place that is large enough. It
@@ -718,28 +776,6 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
 
 /* ---- Quiet visitors ---- */
 
-/* Everybody who waits hears about the end from the pipe. For the notes, this one does. */
-KR_UNUSED static void kr_net_stop_notes(void* why) {
-    (void)why;
-    kr_poll_stop_notes();
-}
-
-KR_UNUSED static int kr_net_stop_reaches_notes(void) {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static atomic_bool done;
-    if (atomic_load(&done)) return 0;
-    int err = kr_stop_open();
-    if (err != 0) return err;
-    pthread_mutex_lock(&lock);
-    if (!atomic_load(&done)) {
-        int why = 0;
-        err = kr_poll_note(kr_stop_pipe[0], KR_TIME_NEVER, NULL, false, kr_net_stop_notes, &why, sizeof(why));
-        atomic_store(&done, err == 0);
-    }
-    pthread_mutex_unlock(&lock);
-    return err;
-}
-
 /* For a visitor who may say nothing for a long time. Until something arrives there is no
  * task, so this one should end now. Then `run` starts in a new task, with a copy of these
  * bytes, as for `kr_spawn`. `args` has to start with an `int`, which says why it starts:
@@ -762,7 +798,7 @@ KR_UNUSED static int kr_net_park(int fd, int64_t timeout_ms, void (*run)(void* a
                                  size_t size) {
     _Static_assert(KR_NOTE_STOPPED == KR_ERR_STOPPED, "the same number for stopping");
     if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
-    int err = kr_net_stop_reaches_notes();
+    int err = kr_net_stop_reaches_all();
     if (err != 0) return err;
     return kr_poll_note(fd, kr_time_limit(timeout_ms), &kr_stop_asked, true, run, args, size);
 }

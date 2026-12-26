@@ -39,6 +39,31 @@ theorem fieldPath_bare {f : List Step} (hf : fieldPath f = true) : bare f = f :=
   have := List.all_eq_true.mp hf a ha
   cases a <;> simp_all
 
+/-- A path that starts like the one to a field leads into the field. -/
+theorem field_prefix {v u w : Val} {f ρ : List Step} (hf : fieldPath f = true) (hu : v.get f = some u) (hw : v.get ρ = some w)
+    (h : f <+: bare ρ) : f <+: ρ := by
+  induction f generalizing v ρ with
+  | nil => exact List.nil_prefix
+  | cons a f ih =>
+    simp only [fieldPath, List.all_cons, Bool.and_eq_true] at hf
+    have hf' : fieldPath f = true := hf.2
+    replace hf := hf.1
+    cases ρ with
+    | nil => simp at h
+    | cons b ρ =>
+      cases a <;> simp at hf <;> cases v <;> simp only [Val.get, reduceCtorEq] at hu <;> cases b <;>
+        simp only [Val.get, reduceCtorEq] at hw <;> simp [List.cons_prefix_cons] at h ⊢ <;> exact ih hf' hu hw h
+
+/-- What is known about a pointer that isn't in the field doesn't come from the entries for the field. -/
+theorem ent_rest {C : Ctx} {l : List Spot} {thr : Bool} {x : Nat} {f P ρ : List Step} {nr m : Bool} (hf : ¬ f <+: bare ρ)
+    (h : Ent (C.spots l) thr x P ρ nr m) : Ent (C.spots (l.filter fun a => !f.isPrefixOf a.src)) thr x P ρ nr m := by
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8⟩ := h
+  obtain ⟨a, h9, h10⟩ := spots_mem.mp h1
+  have hs : e.src = a.src := by rcases h10 with ⟨_, y, _, rfl⟩ | ⟨v, _, rfl⟩ <;> rfl
+  refine ⟨e, spots_mem.mpr ⟨a, List.mem_filter.mpr ⟨h9, ?_⟩, h10⟩, h2, h3, h4, h5, h6, h8⟩
+  simp only [Bool.not_eq_true', ← Bool.not_eq_true, List.isPrefixOf_iff_prefix]
+  exact fun h => hf (h.trans (hs ▸ h6))
+
 theorem checkPut_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y : Nat} (h : Inv s.n (C.conc A) s)
     (hc : checkPut C.G A (pl.shift C.m) (C.m + y) = some B) :
     (C.Fix B ∧ EnvOk 0 (C.conc B)) ∧ s.take (C.b + y) = some (s.vals (C.b + y), s.setVal (C.b + y) .moved) ∧ ∃ l F u,
@@ -89,16 +114,25 @@ theorem checkPut_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y :
   rw [b4]
   have hjc : (C.conc A5)[C.b + pl.x]? = some (C.info j) := by rw [conc_new, hj]; rfl
   have hget := conc_set (C := C) A5 pl.x { j with
-    ty := j.ty.put pl.f i.ty, tgt := j.tgt ++ (under pl.f i.tgt).filter fun a => !j.tgt.any (·.covers a) } ▸
+    ty := j.ty.put pl.f i.ty, tgt := (j.tgt.filter fun a : Spot => !pl.f.isPrefixOf a.src) ++ under pl.f i.tgt } ▸
       (List.getElem?_set_self (lookup_lt hjc) : ((C.conc A5).set (C.b + pl.x) _)[C.b + pl.x]? = some _)
-  refine (inv.swapTo (Nat.le_of_eq hsn) (good_of_ok hok) b3 (by simp [conc_len]) (fun {b k} hb => ?_) hr.room hat hu
+  refine (inv.swapTo (Nat.le_of_eq hsn) (good_of_ok hok) b3 (by simp [conc_len]) (fun {b k} hb => ?_) hr.room
+    (fun {b ρ i' k w} hi hb hn hw => ?_) hat hu
     (wt_not_moved hwt) (fun {b k} hb hm => ?_) (fun {q b ρ} hq h1 => ?_) rfl (fun r q hq thr x P hd => ?_)
     fun r q hq => hwas r q hq).declare (Nat.le_refl _) b3
   · rcases (Decidable.em (b = C.b + pl.x)).symm with hne | rfl
     · rw [conc_set, List.getElem?_set, ite_eq_right (Ne.symm hne)] at hb
-      exact ⟨k, hb, rfl, rfl, rfl, rfl, .of_sub fun _ h => h⟩
+      exact ⟨k, hb, rfl, rfl, rfl, rfl⟩
     · rw [hget] at hb; cases hb
-      exact ⟨C.info j, hjc, rfl, rfl, rfl, rfl, conc_cov (.of_sub fun _ h => List.mem_append_left _ h)⟩
+      exact ⟨C.info j, hjc, rfl, rfl, rfl, rfl⟩
+  · intro thr x P nr m he
+    rcases (Decidable.em (b = C.b + pl.x)).symm with hne | rfl
+    · rw [conc_set, List.getElem?_set, ite_eq_right (Ne.symm hne)] at hb
+      cases hi.symm.trans hb; exact he
+    · rw [hget] at hb; cases hb
+      cases hi.symm.trans hjc
+      exact (ent_rest (fun h => hn ⟨rfl, field_prefix hf (at_get hat) hw h⟩) he).mono
+        (conc_cov (.of_sub fun _ h => List.mem_append_left _ h))
   · rcases (Decidable.em (b = C.b + pl.x)).symm with hne | rfl
     · rw [conc_set, List.getElem?_set, ite_eq_right (Ne.symm hne)] at hb
       have hvo : ((s.setVal (C.b + y) .moved).write ⟨C.b + pl.x, pl.f, s.slot (C.b + pl.x)⟩ (s.vals (C.b + y))).vals b =
@@ -123,10 +157,7 @@ theorem checkPut_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y :
       simp only [St.write, setVal_vals, setVal_slot, hr', ite_true] at h9 ⊢
       rw [at_set_apart _ _ _ _ _ ha.symm]; exact h9
     · simpa [St.write, hr'] using h9
-  · refine (dep_of hget).mpr ((ent_under (fieldPath_bare hf) (dep_last.mp hd)).mono (conc_cov fun e he => ?_))
-    by_cases hc : j.tgt.any (·.covers e) = true
-    · obtain ⟨a, h9, h10⟩ := List.any_eq_true.mp hc
-      exact ⟨a, List.mem_append_left _ h9, h10⟩
-    · exact ⟨e, List.mem_append_right _ (List.mem_filter.mpr ⟨he, by simpa using hc⟩), e.covers_self⟩
+  · refine (dep_of hget).mpr ((ent_under (fieldPath_bare hf) (dep_last.mp hd)).mono (conc_cov (.of_sub fun _ h =>
+      List.mem_append_right _ h)))
 
 end Kraken

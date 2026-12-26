@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
 use crate::checker;
-use crate::diagnostics::{failure_to_json, to_json};
+use crate::diagnostics::{Failure, to_json, why};
 use crate::format::{Comment, comments, format_source};
 use crate::json::Json;
 use crate::lexer;
@@ -102,8 +102,13 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
             continue;
         };
         let place = project.place(error.span.start);
-        let types = error.notes.pop().map_or(String::new(), |note| format!("{note}, "));
-        error.notes.push(format!("{types}in the generic code at {place}"));
+        let types = error
+            .notes
+            .pop()
+            .map_or(String::new(), |note| format!("{note}, "));
+        error
+            .notes
+            .push(format!("{types}in the generic code at {place}"));
         let span = error.span;
         // The message itself is there now.
         error.labels.retain(|label| label.span != origin);
@@ -558,7 +563,9 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     };
     // The code at the very end of the help: "update the signature to `-> &str from a, b`".
     let help = diag.help.as_deref().unwrap_or_default();
-    let code = help.strip_suffix('`').and_then(|help| help.rsplit_once('`'));
+    let code = help
+        .strip_suffix('`')
+        .and_then(|help| help.rsplit_once('`'));
     let code = code.map_or("", |(_, code)| code);
 
     if let Some((before, sources)) = code.rsplit_once(" from ") {
@@ -589,7 +596,10 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     if diag.code == Some("from-not-mutable") {
         return Some(clause.rewrite("Remove this `from`".to_string(), &[]));
     }
-    if matches!(diag.code, Some("from-own-borrow" | "from-twice" | "from-cannot-hold")) {
+    if matches!(
+        diag.code,
+        Some("from-own-borrow" | "from-twice" | "from-cannot-hold")
+    ) {
         let source = sources.remove(bad);
         let title = match sources.is_empty() {
             true => "Remove this `from`".to_string(),
@@ -643,19 +653,25 @@ pub struct Report {
     pub fixed: usize,
 }
 
+impl Report {
+    /// For a file that can't be read or written.
+    fn failed(failure: &Failure) -> Self {
+        Self {
+            text: format!("{}\n", failure.render()),
+            json: vec![failure.to_json()],
+            errors: 1,
+            ..Self::default()
+        }
+    }
+}
+
 /// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
 /// is only about this file, because every other file gets its own.
 pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     let mut report = Report::default();
     let mut project = match modules::load(Path::new(path), &Unsaved::new()) {
         Ok(project) => project,
-        Err(err) => {
-            let message = format!("could not read `{path}`: {err}");
-            report.text = format!("error: {message}\n\n");
-            report.json.push(failure_to_json(Some(path), &message));
-            report.errors = 1;
-            return report;
-        }
+        Err(err) => return Report::failed(&Failure::unreadable(path, &err)),
     };
     let lints_of = |project: &Project| {
         let file = &project.files[0];
@@ -674,11 +690,8 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
             && n > 0
         {
             if let Err(err) = fs::write(path, &text) {
-                let message = format!("could not write `{path}`: {err}");
-                report.text = format!("error: {message}\n\n");
-                report.json.push(failure_to_json(Some(path), &message));
-                report.errors = 1;
-                return report;
+                let message = format!("could not write `{path}`: {}", why(&err));
+                return Report::failed(&Failure::new("unwritable-file", message).in_file(path));
             }
             report.fixed = n;
             if let Ok(new) = modules::load(Path::new(path), &Unsaved::new()) {
@@ -1808,8 +1821,7 @@ fn all() -> int fails str {
         );
         // A function with the name of a type is reported at the function, as in the compiler.
         let b = ("shapes/b.kr", "fn Part() {}");
-        let both =
-            "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`, shapes/a.kr:1:6 first defined here";
+        let both = "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`, shapes/a.kr:1:6 first defined here";
         assert_eq!(errors_in_first(&[b, A, MAIN]), [both]);
         assert_eq!(errors_in_first(&[A, b, MAIN]), [""; 0]);
         // Another module can use the name again, and so can a method.
@@ -1851,6 +1863,57 @@ fn all() -> int fails str {
         assert_eq!(of("nme", Some("a"), Some("b")), (some("a"), own.clone()));
         // Nobody needs to read the same thing twice.
         assert_eq!(of("nme", own.as_deref(), None), (None, own));
+    }
+
+    /// The same words and codes as in the other commands.
+    #[test]
+    fn files_that_cannot_be_read_or_written() {
+        let top = std::env::temp_dir().join(format!("kraken_unreadable_{}", std::process::id()));
+        fs::create_dir_all(top.join("folder.kr")).expect("a new folder");
+        fs::write(top.join("bytes.kr"), b"\xff\xfe").expect("writes");
+        let locked = top.join("locked.kr");
+        fs::write(&locked, "fn main() { let mut a = 1; print(a) }\n").expect("writes");
+        let mut rights = fs::metadata(&locked).expect("is there").permissions();
+        rights.set_readonly(true);
+        fs::set_permissions(&locked, rights).expect("changes");
+
+        let mut cases = vec![
+            ("gone.kr", "unreadable-file", "read", "file does not exist"),
+            (
+                "folder.kr",
+                "unreadable-file",
+                "read",
+                "it is a folder, not a file",
+            ),
+            (
+                "bytes.kr",
+                "unreadable-file",
+                "read",
+                "file is not valid UTF-8 text",
+            ),
+        ];
+        // An administrator can write to every file.
+        if fs::OpenOptions::new().append(true).open(&locked).is_err() {
+            cases.push(("locked.kr", "unwritable-file", "write", "permission denied"));
+        }
+        let found = cases.iter().map(|(name, ..)| {
+            let path = top.join(name).to_string_lossy().into_owned();
+            let report = run(&path, true, &Style { color: false });
+            (path, report)
+        });
+        let found: Vec<_> = found.collect();
+        fs::remove_dir_all(&top).expect("removes its own folder");
+
+        for ((_, code, action, why), (path, report)) in cases.into_iter().zip(found) {
+            let message = format!("could not {action} `{path}`: {why}");
+            assert_eq!(report.text, format!("error: {message}\n\n"));
+            assert_eq!((report.errors, report.warnings, report.fixed), (1, 0, 0));
+            let [json] = &report.json[..] else {
+                panic!("one error for {path}");
+            };
+            let values = ["message", "file", "code"].map(|key| json.get(key).as_str());
+            assert_eq!(values, [Some(&message[..]), Some(&path), Some(code)]);
+        }
     }
 
     /// The command reads real files. A mistake is only reported for the file it is in, and a file is
@@ -2170,6 +2233,8 @@ fn all() -> int fails str {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
         // The programs of the tests use nearly everything, so each one gets more to remove.
@@ -2349,6 +2414,8 @@ fn use_all(l: L) {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
@@ -2367,8 +2434,10 @@ fn use_all(l: L) {
                     let after = apply(src, fix.edits);
                     // What stays open also keeps what it borrows, so that can be missing later.
                     let is_kept = |e: &[Diagnostic]| {
-                        let closes = |note: &String| note.contains("still uses this borrow when it closes");
-                        lint.rule == "closes-right-away" && e.iter().all(|d| d.notes.iter().any(closes))
+                        let closes =
+                            |note: &String| note.contains("still uses this borrow when it closes");
+                        lint.rule == "closes-right-away"
+                            && e.iter().all(|d| d.notes.iter().any(closes))
                     };
                     if check(&after).is_err_and(|e| is_kept(&e)) {
                         continue;
@@ -2752,6 +2821,78 @@ fn use_all(l: L) {
         assert!(files > 40, "{files}");
     }
 
+    /// `A(n) | B(n)`, where both `n` are one variable.
+    #[test]
+    fn several_values_in_an_arm() {
+        let start = "enum E { A(n: int), B(n: int), C }\n";
+        let when = |arms: &str| format!("{start}fn f(e: E) {{\n    when e {{ {arms} }}\n}}\n");
+        assert_eq!(found(&when("A(n) | B(n) { print(n) } C {}")), []);
+        assert_eq!(found(&when("A(_) | B(_) | C {}")), []);
+
+        // Reading it once is enough, and otherwise both get the new name.
+        let src = when("A(n) | B(n) {} C {}");
+        assert_eq!(found(&src), [("unused-variable", "n".to_string())]);
+        let after = fixed(&src, "unused-variable");
+        assert_eq!(after, when("A(_n) | B(_n) {} C {}"));
+        assert_eq!(found(&after), []);
+
+        // Every value counts for what is missing.
+        let src = when("C | A(_) {}");
+        assert_eq!(fixed(&src, "missing-arm"), when("C | A(_) {}\nB(n) {}"));
+        let src = when("C | E.A(_) {}");
+        assert_eq!(fixed(&src, "missing-arm"), when("C | E.A(_) {}\nE.B(n) {}"));
+        let all = "fn f(b: bool, n: int) {\n    when b { true | false {} }\n    when n { 1 | 2 {} _ {} }\n}\n";
+        assert_eq!(found(all), []);
+    }
+
+    /// The compiler says which value it is, and one message in a place is enough.
+    #[test]
+    fn the_same_value_twice_in_a_when() {
+        let start = "enum E { A(int), B(int), C }\n";
+        for (arms, rule, at) in [
+            (
+                "when e { A(_) {} C | A(_) {} _ {} }",
+                "duplicate-arm",
+                "A(_)",
+            ),
+            ("when e { C | C {} _ {} }", "duplicate-arm", "C"),
+            ("when n { 1 {} 2 | 1 {} _ {} }", "duplicate-arm", "1"),
+            ("when n { 0 {} -0 {} _ {} }", "duplicate-arm", "-0"),
+            ("when n { 16 {} 0x10 {} _ {} }", "duplicate-arm", "0x10"),
+            (
+                "when s { \"a\" {} \"a\" {} _ {} }",
+                "duplicate-arm",
+                "\"a\"",
+            ),
+            (
+                "when o { none {} 1 | none {} _ {} }",
+                "duplicate-arm",
+                "none",
+            ),
+            ("when n { 1 {} _ {} 1 {} }", "duplicate-arm", "1"),
+            ("when n { 1 {} _ {} 2 | 2 {} }", "duplicate-arm", "2"),
+            ("when x { 0.0 {} -0.0 {} _ {} }", "duplicate-arm", "-0.0"),
+            ("when x { 1.5 {} 1.50 {} _ {} }", "duplicate-arm", "1.50"),
+            ("when n { 1 {} _ {} 2 | 3 {} }", "duplicate-arm", "2 | 3"),
+            ("when n { 1 {} _ {} _ {} }", "duplicate-arm", "_"),
+        ] {
+            let src = format!(
+                "{start}fn f(e: E, n: int, x: float, s: &str, o: int?) {{\n    {arms}\n}}\n"
+            );
+            let all = lints(&src);
+            let here = all
+                .iter()
+                .filter(|l| l.span.start > src.len() - arms.len() - 4);
+            let here: Vec<_> = here.collect();
+            assert_eq!(here.len(), 1, "{arms}: {here:?}");
+            let text = &src[here[0].span.start..here[0].span.end];
+            assert_eq!((here[0].rule, text), (rule, at), "{arms}");
+            // Only an arm after `_` is a warning.
+            let is_warning = ["2 | 3", "_"].contains(&at) && rule != "error";
+            assert_eq!(here[0].severity == Severity::Warning, is_warning, "{arms}");
+        }
+    }
+
     #[test]
     fn missing_arms_look_like_the_others() {
         let start = "enum E {\n    A\n    B(int, a: int, int)\n}\n";
@@ -2817,7 +2958,10 @@ fn use_all(l: L) {
         let all = lints(src);
         let lint = all.iter().find(|l| l.severity == Severity::Error);
         let lint = lint.expect("an error");
-        assert_eq!((lint.rule, lint.help.as_deref()), ("error", Some("remove this `from`")));
+        assert_eq!(
+            (lint.rule, lint.help.as_deref()),
+            ("error", Some("remove this `from`"))
+        );
         assert_eq!(
             fixed(src, "error"),
             "fn f(x: &str) {}\nfn main() { f(\"a\") }\n"

@@ -220,6 +220,14 @@ impl Type {
         ty
     }
 
+    /// True for `&(T?)`, also through several pointers.
+    pub fn points_at_optional(&self) -> bool {
+        match self {
+            Type::Ref { inner, .. } => matches!(**inner, Type::Optional(_)) || inner.points_at_optional(),
+            _ => false,
+        }
+    }
+
     /// The type of the numbers in a sum, where the sum itself has to give this type: `int` for
     /// `int?`, because a sum is never `none`.
     pub fn in_sum(&self) -> &Type {
@@ -548,6 +556,11 @@ pub struct SigPlaces {
 }
 
 impl FnSig {
+    /// True for `os.exit`: the program ends there, so nothing after it runs.
+    pub fn never_returns(&self) -> bool {
+        self.name == "std/os::exit"
+    }
+
     /// Something built in that is called like a declared function. A method has a first parameter `self`.
     fn built_in<'n>(name: &str, params: impl IntoIterator<Item = (&'n str, Type)>, return_type: Type) -> Self {
         let params = params.into_iter().map(|(name, ty)| (name.to_string(), ty, Span::default()));
@@ -846,6 +859,15 @@ pub fn version_name(template: &str, args: &[Type]) -> String {
     }
     let args: Vec<String> = args.iter().map(Type::to_string).collect();
     format!("{template}[{}]", args.join(", "))
+}
+
+/// The type to expect of `value` in `list.contains(value)`: `&u8` for `&2` in a list of `u8`.
+pub fn item_expected(value: &Expr, item: &Type) -> Type {
+    match (&value.kind, item) {
+        (_, Type::Ref { .. }) => item.clone(),
+        (ExprKind::Unary { op: UnaryOp::Ref, .. }, _) => Type::make_ref(false, item.clone()),
+        _ => item.clone(),
+    }
 }
 
 /// The type that `made` should have in `&made`, where the pointer should have the type `expected`:

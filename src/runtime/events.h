@@ -37,19 +37,19 @@
 
 #define KR_POLL_IN 1u
 #define KR_POLL_OUT 2u
-#define KR_POLL_NOTE 4u /* no task waits, but one will start, see `kr_poll_note` */
+#define KR_POLL_STOPS 4u /* also if the program should stop, see `kr_poll_stop_all` */
 
 typedef enum KrPollWin {
     KR_POLL_LOOK = 1, /* something may have changed */
     KR_POLL_CLOSED,   /* somebody closed it here */
     KR_POLL_FAILED,   /* the system could not tell us about it */
-    KR_POLL_STOPPED,  /* the program should stop. Only for notes */
+    KR_POLL_STOPPED,  /* the program should stop */
 } KrPollWin;
 
 /* One who waits for a file. The lock of the file guards it. */
 typedef struct KrPollWait {
     KrWait* wait;
-    unsigned what; /* KR_POLL_IN, KR_POLL_OUT or both */
+    unsigned what; /* KR_POLL_IN, KR_POLL_OUT, KR_POLL_STOPS */
     bool listed;
     struct KrPollWait* next;
     struct KrPollWait* before;
@@ -432,9 +432,10 @@ KR_UNUSED static bool kr_poll_is_empty(unsigned long long seen) { return (seen &
 
 /* Lets only this task wait until there are more changes than in `seen` for one of the
  * files. Returns a KrPollWin, or KR_WAIT_TIMED_OUT. After KR_POLL_FAILED the task has to
- * wait in another way. */
+ * wait in another way. `stop` can be NULL. Otherwise this also ends if it is set and somebody
+ * calls `kr_poll_stop_all`. */
 KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsigned long long* seen,
-                                  int64_t limit) {
+                                  int64_t limit, const atomic_bool* stop) {
     if (kr_poll_open() != 0) return KR_POLL_FAILED;
     KrWait wait;
     KrPollWait w[KR_POLL_MOST];
@@ -451,9 +452,13 @@ KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsign
         w[i] = (KrPollWait){.wait = &wait};
         if (p[i].events & POLLIN) w[i].what |= KR_POLL_IN;
         if (p[i].events & POLLOUT) w[i].what |= KR_POLL_OUT;
+        if (stop != NULL) w[i].what |= KR_POLL_STOPS;
         kr_sys_lock(&file->lock);
         if (atomic_load(&file->state) / KR_POLL_CHANGE != seen[i] / KR_POLL_CHANGE) {
             won = KR_POLL_LOOK;
+        } else if (stop != NULL && atomic_load(stop)) {
+            /* If it is set later, `kr_poll_stop_all` still has to get this lock. */
+            won = KR_POLL_STOPPED;
         } else {
             f[i] = file;
             kr_poll_list_add(file, &w[i]);
@@ -521,7 +526,8 @@ KR_UNUSED static int kr_poll_peek(int fd) {
     if (got >= 0) return KR_POLL_LOOK;
     if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
     if (errno == EBADF) return KR_POLL_CLOSED;
-    if (errno != ENOTSOCK) return KR_POLL_LOOK;
+    /* For something that is no connection, only `poll` knows. */
+    if (errno != ENOTSOCK && errno != ENOTCONN) return KR_POLL_LOOK;
 #endif
     struct pollfd p = {fd, POLLIN, 0};
     int n;
@@ -554,7 +560,7 @@ KR_UNUSED static int kr_note_wait(KrNote* n) {
 }
 
 /* Starts `run` in a new task when there is something to read, at the end, after an error,
- * after the limit, or if `stop` is set and somebody calls `kr_poll_stop_notes`. The first
+ * after the limit, or if `stop` is set and somebody calls `kr_poll_stop_all`. The first
  * bytes of `args` are an `int` that says why, see `kr_note_why`.
  *
  * Returns 0, or an error of the system. Then nothing starts, and the arguments still belong
@@ -575,7 +581,7 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
     n->place.wait.task = &n->task;
     n->place.wait.limit = limit;
     n->poll.wait = &n->place.wait;
-    n->poll.what = KR_POLL_IN | KR_POLL_NOTE;
+    n->poll.what = stop != NULL ? KR_POLL_IN | KR_POLL_STOPS : KR_POLL_IN;
     n->file = f;
     n->fd = fd;
     n->counts = counts;
@@ -604,14 +610,14 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
     return -won;
 }
 
-/* Starts all notes that wait, because the program should stop. */
-KR_UNUSED static void kr_poll_stop_notes(void) {
+/* Wakes up everybody who waits with a `stop`, because it is set now. */
+KR_UNUSED static void kr_poll_stop_all(void) {
     KrReady ready = {NULL, NULL, 0};
     for (size_t i = 0; i < KR_POLL_PARTS; i++) {
         KrPollFile* part = atomic_load(&kr_poll_all.parts[i]);
         for (size_t k = 0; part != NULL && k < KR_POLL_PART; k++) {
             kr_sys_lock(&part[k].lock);
-            KrPollWait* won = kr_poll_list_win(&part[k], KR_POLL_NOTE, KR_POLL_STOPPED);
+            KrPollWait* won = kr_poll_list_win(&part[k], KR_POLL_STOPS, KR_POLL_STOPPED);
             kr_sys_unlock(&part[k].lock);
             kr_poll_wake_all(won, &ready);
         }
@@ -704,7 +710,7 @@ KR_UNUSED static int kr_poll(struct pollfd* p, size_t n, int64_t limit, const un
         }
         if (kr_time_left(limit) == 0) return 0;
         if (!park) continue;
-        int won = kr_poll_park(p, n, seen != NULL ? seen : now, limit);
+        int won = kr_poll_park(p, n, seen != NULL ? seen : now, limit, NULL);
         if (won == KR_POLL_CLOSED) {
             p[0].revents = POLLNVAL;
             return 1;

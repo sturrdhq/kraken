@@ -113,10 +113,7 @@ struct FormReader {
                 left -= 1
                 self.at += 1
             }
-            let line = text_between(self.body, start, self.at) else {
-                fail bad_request("a header isn't valid UTF-8")
-            }
-            try read_header(&mut headers, &line)
+            try read_header(&mut headers, self.body, &Place(start: start, end: self.at))
             self.at += 2
         }
         return headers
