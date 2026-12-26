@@ -1456,3 +1456,107 @@ fn main() {
 }
 //> 1
 //> true
+
+// The type on the left side reaches the call before `else`, and new values close before the block, as in Rust.
+=== types_and_closing_before_else
+struct Box[T] {
+    items: [T]
+}
+
+struct Door {
+    name: str
+
+    fn open(name: &str) -> Door { return Door(name: str(name)) }
+
+    fn is_open(&self) -> bool { return self.name != "shut" }
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn load[T](door: &Door) -> Box[T] fails str {
+    if !door.is_open() { fail str("shut") }
+    return Box(items: [])
+}
+
+fn find[T](door: &Door) -> Box[T]? {
+    return door.is_open() ? Box(items: []) : none
+}
+
+fn take[T](door: Door) -> Box[T]? fails str {
+    if !door.is_open() { fail str("shut") }
+    return none
+}
+
+fn part[T](items: &[T], at: int) -> &T? from items {
+    return items.get(at as usize)
+}
+
+fn numbers() -> [int] { return [1, 2, 3] }
+
+fn left(name: &str) -> int {
+    let a: Box[str] = load(&Door.open(name)) else {
+        print("no a")
+        return 0
+    }
+    let b: Box[u8] = find(&Door.open(name)) else {
+        print("no b")
+        return 1
+    }
+    print("both", a.items.len() + b.items.len())
+    return 2
+}
+
+fn with_error(name: &str) -> int fails str {
+    let a: Box[str] = load(&Door.open(name)) else err {
+        print("no a:", err)
+        return 0
+    }
+    let b: Box[i8] = try load(&Door.open("try"))
+    let c: Box[i8] = (try take(Door.open("moved"))) else {
+        print("no c")
+        return 3
+    }
+    return (a.items.len() + b.items.len() + c.items.len()) as int
+}
+
+fn values(name: &str) {
+    let a: Box[u16] = load(&Door.open(name)) else find(&Door.open("second")) else Box(items: [7])
+    print(a.items)
+    let b: int = part(&numbers(), 1).copy() else { return }
+    let c: int = part(&numbers(), 9).copy() else {
+        print("no c")
+        return
+    }
+    print(b, c)
+}
+
+fn main() {
+    print(left("one"))
+    print(left("shut"))
+    print(with_error("one") else -1)
+    print(with_error("shut") else -1)
+    values("one")
+    values("shut")
+}
+//> close one
+//> close one
+//> both 0
+//> 2
+//> close shut
+//> no a
+//> 0
+//> close one
+//> close try
+//> close moved
+//> no c
+//> 3
+//> no a: shut
+//> close shut
+//> 0
+//> close one
+//> []
+//> no c
+//> close second
+//> close shut
+//> []
+//> no c

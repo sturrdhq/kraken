@@ -647,3 +647,40 @@ fn main() {
     let f = F(n: 1, kids: [:])
 }
 //> `F` requires infinitely many generic versions
+
+=== nothing_says_the_type_before_else
+fn make[T](n: int) -> [T] fails str { return [] }
+
+fn main() {
+    let xs = make(1) else { return }
+    print(xs.len())
+}
+//> cannot infer type parameter `T` for `make`
+
+=== arguments_against_the_type_before_else
+fn keep[T](x: T) -> T fails str { return x }
+
+fn main() {
+    let x: int = keep("a") else { return }
+    print(x)
+}
+//> type mismatch: expected `i64`, found `&str`
+
+=== arguments_against_the_type_after_try
+fn all[T](x: T) -> [T] fails str { return [x] }
+
+fn main() fails str {
+    let n = 5
+    let xs: [u8] = try all(n)
+    print(xs)
+}
+//> type mismatch: expected `[u8]`, found `[i64]`
+
+=== an_optional_that_can_fail_before_else
+fn read[T](text: &str) -> T fails str { fail str("no") }
+
+fn main() {
+    let x: int? = read("5") else { return }
+    print(x)
+}
+//> ambiguous `else` on `i64? fails str`
