@@ -147,8 +147,10 @@ impl<'a> FnChecker<'a> {
                 value,
             } => {
                 let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
-                self.let_else = value.let_else_block().map(|block| (block.span, self.temp_count));
+                let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
+                let around = std::mem::replace(&mut self.let_else, of_let);
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                self.let_else = around;
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {

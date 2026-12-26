@@ -8,6 +8,7 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
+use super::library::{InVersion, number};
 use super::stmts::is_assignable;
 use crate::types::{NOTHING, version_name};
 use std::collections::BTreeSet;
@@ -89,7 +90,7 @@ pub(super) struct Version {
     pub(super) env: HashMap<String, Type>,
     pub(super) origin: Origin,
     /// Mistakes in its signature. They only matter once something really calls this version.
-    pub(super) found: Vec<Diagnostic>,
+    pub(super) found: Vec<InVersion>,
 }
 
 /// What kind of function body is being checked.
@@ -685,6 +686,18 @@ fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
         .with_help("make the value in the task that uses it")
 }
 
+/// The errors for the types whose values can't go to another task.
+fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
+    let known = types.iter().filter(|ty| !ty.is_error() && !registry.mentions_stand_in(ty));
+    known
+        .filter_map(|ty| match ty {
+            _ if registry.contains_borrow(ty) => Some(cannot_send(ty, span)),
+            _ if registry.holds_c_pointer(ty) => Some(cannot_send_c(ty, span)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn cannot_send(ty: &Type, span: Span) -> Diagnostic {
     Diagnostic::error(format!("cannot send `{ty}` across tasks"), span)
         .with_code("borrow-in-task")
@@ -837,9 +850,16 @@ impl<'p> ProgramChecker<'p> {
         let outer = self.origin.replace(origin);
         let before = self.diagnostics.len();
         let result = f(self);
-        let found = self.diagnostics.split_off(before);
+        let mut found = self.diagnostics.split_off(before);
         let alone = self.alone;
-        self.in_versions.extend(found.into_iter().map(|d| if alone { d } else { in_version(d, name, env, origin) }));
+        // Only the first one of these is shown.
+        if !alone && name.starts_with("std/") {
+            let mut known = HashSet::new();
+            found.retain(|d| known.insert(d.message.clone()));
+        }
+        let function = self.registry.functions.contains_key(name).then(|| number(name));
+        let found = found.into_iter().map(|d| if alone { d } else { in_version(d, name, env, origin) });
+        self.in_versions.extend(found.map(|found| InVersion { found, function }));
         self.origin = outer;
         result
     }
@@ -904,7 +924,7 @@ impl<'p> ProgramChecker<'p> {
                 return true;
             };
             let mut all = self.diagnostics.clone();
-            add_new_places(&mut all, self.in_versions.iter().cloned());
+            self.add_version_mistakes(&mut all, self.in_versions.clone(), self.calls.clone());
             all.push(match self.origin {
                 Some(origin) if !self.alone => found.with_label(origin.span, origin.label).with_origin(origin.span),
                 _ => found,
@@ -1057,9 +1077,6 @@ impl<'p> ProgramChecker<'p> {
         walk_block(&mut decl.body, &mut r);
 
         let origin = self.origin.unwrap_or(origin);
-        if !self.alone {
-            self.check_std_sync_fn_send_safety(template, &all, origin.span);
-        }
         let before = self.in_versions.len();
         self.as_version(&env, &key, origin, |me| {
             me.record_signature(&decl);
@@ -1111,65 +1128,8 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        self.check_can_be_sent(&args, origin);
-    }
-
-    /// Reports the types whose values can't go to another task.
-    fn check_can_be_sent(&mut self, types: &[Type], origin: Span) {
-        for ty in types {
-            if ty.is_error() || self.registry.mentions_stand_in(ty) {
-                continue;
-            }
-            if self.registry.contains_borrow(ty) {
-                self.report(cannot_send(ty, origin));
-            } else if self.registry.holds_c_pointer(ty) {
-                self.report(cannot_send_c(ty, origin));
-            }
-        }
-    }
-
-    fn check_std_sync_fn_send_safety(&mut self, template: &str, args: &[Type], origin: Span) {
-        match template {
-            "std/sync::spawn1"
-            | "std/sync::spawn2"
-            | "std/sync::spawn3"
-            | "std/sync::spawn_os1"
-            | "std/sync::spawn_os2"
-            | "std/sync::spawn_os3"
-            | "std/net::TcpStream.park_with"
-            | "std/net::TcpStream.park_writing_with"
-            | "std/net::UnixStream.park_with"
-            | "std/tls::TlsStream.park_with"
-            | "std/tls::TlsStream.park_writing_with" => {
-                self.check_can_be_sent(args, origin);
-            }
-            // After a crash, the caller goes on, and it must not see something that is half changed.
-            "std/sync::catch_panic" | CATCH_PANIC_ONLY => {
-                if let Some(ty) = args.first()
-                    && let Some(changed) = self.registry.mut_ref_inner_types(ty).first()
-                {
-                    let found = Diagnostic::error(format!("`{ty}` can't be changed inside `catch_panic`"), origin)
-                        .with_code("borrow-in-catch")
-                        .with_note(format!("after a panic, the `{changed}` behind the `&mut` could be half changed"))
-                        .with_help("move the value into the function, and return it together with the result");
-                    self.report(found);
-                }
-            }
-            "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
-                if let Some(ret_ty) = args.last()
-                    && !ret_ty.is_error()
-                    && !self.registry.mentions_stand_in(ret_ty)
-                    && self.registry.contains_borrow(ret_ty)
-                {
-                    let found = Diagnostic::error(format!("cannot return `{ret_ty}` from a mutex lock"), origin)
-                        .with_code("borrow-out-of-lock")
-                        .with_note(format!("`{ret_ty}` contains a borrow that would outlive the lock"))
-                        .with_help("return owned data without borrows instead");
-                    self.report(found);
-                }
-            }
-            _ => {}
-        }
+        let found = wrong_to_send(&self.registry, &args, origin);
+        found.into_iter().for_each(|d| self.report(d));
     }
 
     fn settle_a_group(&mut self) {
@@ -1189,11 +1149,11 @@ impl<'p> ProgramChecker<'p> {
             found.extend(self.diagnostics.split_off(before));
             if !self.alone {
                 found = found.into_iter().map(|d| in_version(d, name, env, *origin)).collect();
-            }
-            self.in_types.entry(name.to_string()).or_default().extend(found);
-            if !self.alone {
                 self.check_std_sync_type_send_safety(name, origin.span);
+                found.extend(self.diagnostics.split_off(before).into_iter().map(|d| d.with_origin(origin.span)));
             }
+            let found = found.into_iter().map(|found| InVersion { found, function: None });
+            self.in_types.entry(name.to_string()).or_default().extend(found);
         }
         // A type that closes itself uses its `close` everywhere, so that one is written out as well.
         for (item, (_, origin)) in items.iter().zip(&new) {
@@ -1243,7 +1203,7 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if self.has_generics() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
-                    self.use_findings(findings);
+                    self.use_findings(&f.key(), kind, findings);
                 }
                 return decl;
             }
@@ -1293,7 +1253,7 @@ impl<'p> ProgramChecker<'p> {
         self.registry.expanded = Some(program);
     }
 
-    fn use_findings(&mut self, findings: Findings) {
+    fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
@@ -1303,6 +1263,13 @@ impl<'p> ProgramChecker<'p> {
         self.types_in_brackets.extend(findings.types_in_brackets);
         let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
         calls.sort_by_key(|(span, _)| span.start);
+        match kind {
+            BodyKind::Version => {
+                let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
+                self.calls.add_inside(caller, called.map(String::as_str));
+            }
+            BodyKind::Ordinary | BodyKind::Alone => self.calls.add(caller, &calls),
+        }
         for key in calls.into_iter().map(|(_, key)| key).chain(findings.equals) {
             if let Some(version) = self.waiting.remove(&key) {
                 if version.env.values().any(|ty| self.registry.nesting(ty) > DEEP) {
@@ -1345,7 +1312,10 @@ impl<'p> ProgramChecker<'p> {
         }
         let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
-        add_new_places(&mut self.diagnostics, std::mem::take(&mut self.in_versions));
+        let (mut found, in_versions) = (std::mem::take(&mut self.diagnostics), std::mem::take(&mut self.in_versions));
+        let calls = std::mem::take(&mut self.calls);
+        self.add_version_mistakes(&mut found, in_versions, calls);
+        self.diagnostics = found;
         if !self.diagnostics.is_empty() || self.over_limit.is_some() {
             return;
         }
@@ -1521,21 +1491,12 @@ impl<'p> ProgramChecker<'p> {
             alone.check_function(&v.decl, &v.env);
         }
         let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();
-        alone.diagnostics.extend(in_types);
-        alone.diagnostics.append(&mut alone.in_versions);
+        let found = in_types.chain(std::mem::take(&mut alone.in_versions));
+        alone.diagnostics.extend(found.map(|v| v.found));
         alone
             .diagnostics
             .sort_by(|a, b| (a.span.start, &a.message).cmp(&(b.span.start, &b.message)));
         alone
-    }
-}
-
-/// Adds the mistakes in versions, but only one for each place.
-fn add_new_places(all: &mut Vec<Diagnostic>, in_versions: impl IntoIterator<Item = Diagnostic>) {
-    for d in in_versions {
-        if !all.iter().any(|old| old.span == d.span) {
-            all.push(d);
-        }
     }
 }
 
@@ -2266,6 +2227,10 @@ impl<'a> FnChecker<'a> {
         };
         if let Some(sig) = self.registry.functions.get(&key) {
             let sig = sig.clone();
+            let of_owner = owner.and_then(|owner| self.registry.instances.get(owner));
+            let of_owner = of_owner.map(|(_, args)| args.clone()).unwrap_or_default();
+            let all: Vec<Type> = of_owner.into_iter().chain(types.iter().cloned()).collect();
+            self.check_what_leaves(template, &all, name.span);
             self.findings.calls.insert(name.span, key);
             if !types.is_empty() {
                 self.findings.names.insert(name.span, full);
@@ -2281,6 +2246,53 @@ impl<'a> FnChecker<'a> {
             });
         }
         None
+    }
+
+    /// Rejects values with borrows that a call gives to another task, or takes out of a lock, and a `&mut` inside
+    /// `catch_panic`. `args` are the types that this version is for.
+    fn check_what_leaves(&mut self, template: &str, args: &[Type], call: Span) {
+        match template {
+            "std/sync::spawn1"
+            | "std/sync::spawn2"
+            | "std/sync::spawn3"
+            | "std/sync::spawn_os1"
+            | "std/sync::spawn_os2"
+            | "std/sync::spawn_os3"
+            | "std/net::TcpStream.park_with"
+            | "std/net::TcpStream.park_writing_with"
+            | "std/net::UnixStream.park_with"
+            | "std/tls::TlsStream.park_with"
+            | "std/tls::TlsStream.park_writing_with" => {
+                let found = wrong_to_send(self.registry, args, call);
+                found.into_iter().for_each(|d| self.report(d));
+            }
+            // After a crash, the caller goes on, and it must not see something that is half changed.
+            "std/sync::catch_panic" | CATCH_PANIC_ONLY => {
+                if let Some(ty) = args.first()
+                    && let Some(changed) = self.registry.mut_ref_inner_types(ty).first()
+                {
+                    let found = Diagnostic::error(format!("`{ty}` can't be changed inside `catch_panic`"), call)
+                        .with_code("borrow-in-catch")
+                        .with_note(format!("after a panic, the `{changed}` behind the `&mut` could be half changed"))
+                        .with_help("move the value into the function, and return it together with the result");
+                    self.report(found);
+                }
+            }
+            "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
+                if let Some(ret_ty) = args.last()
+                    && !ret_ty.is_error()
+                    && !self.registry.mentions_stand_in(ret_ty)
+                    && self.registry.contains_borrow(ret_ty)
+                {
+                    let found = Diagnostic::error(format!("cannot return `{ret_ty}` from a mutex lock"), call)
+                        .with_code("borrow-out-of-lock")
+                        .with_note(format!("`{ret_ty}` contains a borrow that would outlive the lock"))
+                        .with_help("return owned data without borrows instead");
+                    self.report(found);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Handles a loop over a type with its own `next`. True if there is nothing more to check in it

@@ -859,3 +859,65 @@ fn main() {
 //> count 2
 //> close two
 //> close three
+
+=== else_block_inside_the_value_of_another
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Bag {
+    log: Log
+    items: [int]
+}
+
+fn bag(name: &str, n: int) -> Bag { return Bag(log: Log(name: str(name)), items: n > 0 ? [n] : []) }
+
+fn some(n: int) -> int? { return n == 0 ? none : n - 1 }
+
+fn nested(n: int) -> int {
+    let x = bag(
+        "outer",
+        {
+            let y = some(n) else { return 5 }
+            y
+        },
+    ).items.pop() else {
+        print("in else")
+        return 0
+    }
+    return x
+}
+
+fn twice(n: int) -> int {
+    let x = bag(
+        "outer",
+        {
+            let y = bag("inner", n).items.pop() else {
+                print("inner else")
+                return 5
+            }
+            y - 1
+        },
+    ).items.pop() else {
+        print("in else")
+        return 0
+    }
+    return x
+}
+
+fn main() { for i in 0..3 { print(nested(i), twice(i)) } }
+//> close inner
+//> inner else
+//> 5 5
+//> close outer
+//> in else
+//> close inner
+//> close outer
+//> in else
+//> 0 0
+//> close outer
+//> close inner
+//> close outer
+//> 1 1
