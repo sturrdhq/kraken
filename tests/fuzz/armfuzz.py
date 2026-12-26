@@ -51,6 +51,12 @@ def program(r, i):
     for p, v in r.sample([('One({})', a), ('Two({}, _)', b), ('Three({})', c)], r.choice([1, 1, 2, 3])): v = hide(v); arms.append((p.format(v), [v] if v != '_' else []))
     if r.random() < .3: arms.append(('Not', []))
     if len(arms) < 4: arms.append(('_', []))
+    if r.random() < .3:
+        # A text or a number, with every arm once, also what a new arm asks for.
+        texts = r.random() < .7; names = ['"one"', '"two"', '"three"'] if texts else ['1', '2 | 3', '4']; some = r.sample(names, r.randint(1, 3)) + ['_']; k = iter(range(100, 200)); v = f'n{next(n)}'
+        loop = f'for {v} in ' + ('["two", "zd", "one", "four", "three"]' if texts else '[2, 60, 1, 7, 4, 3]') + ' {'
+        body = [loop, f'    print(when {v} {{ {" ".join(f"{p} {{ {next(k)} }}" for p in some)} }})', f'    when {v} {{'] + [f'        {p} {{ {"; ".join([f"print({next(k)})", *does([], 2)])} }}' for p in some] + ['    }', '}'] + does([], 2)
+        return f'fn go_{i}() {{\n' + ''.join(f'    {l}\n' for l in ['let mut text = long(1)', 'let mut more = long(2)', f'let mut w = {value()}', *body]) + '}\n'
     how = r.choice(['w'] * 5 + ['&w', '&mut w', value()]); body = [f'when {how} {{'] + [f'    {p} {{ {"; ".join(does(names, 3))} }}' for p, names in arms] + ['}'] + does([], 2)
     if r.random() < .3: body = ['for _ in 0..2 {'] + ['    ' + l for l in body] + ['}']
     joined = '\n'.join(body); lists = [f'let mut {x}: [{t}] = []' for x, t in (('kept', '&str'), ('tags', 'Tag')) if x + '.' in joined]
@@ -67,6 +73,15 @@ def skip(t, i):
     if t[i] == '"': return after_text(t, i)[0]
     if m := re.compile(r"'(?:\\.|[^'\\])'|//.*").match(t, i): return m.end()
     return i + 1
+
+
+def last(t, i, end):
+    """The last statement of a body: what stands after the last `;` or new line outside of all brackets."""
+    s = i
+    while i < end:
+        if t[i] in ';\n': i += 1; s = i if t[i:end].strip() else s
+        else: i = skip(t, i)
+    return t[s:end].strip()
 
 
 def whens(t):
@@ -146,9 +161,11 @@ class Dead(Version):
         plain = [x for x, p in zip(arms, patterns) if not NAME.search(re.sub(r'"(?:\\.|[^"\\])*"|\b(?:none|true|false)\b', '', p))]
         if '_' not in patterns: return '_ at the end', [('_', '', r.choice(plain))] if plain else []
         rest = arms[patterns.index('_')]; seen = {w for p in patterns for w in re.findall(r'\b[A-Z]\w*', p)}
-        gives = [x for _, b, e in arms if (x := t[b + 1:e].strip()) and not x.endswith((';', '}')) and not re.search(r'(?:^|[;\n]) *(?:let |return\b|break\b|continue\b|print\(|[\w.*()]+ = |[\w.]+\.push\()[^;\n]*$', x)]
-        # The other arms can give a variable its value back. Then an empty one would need another error after this `when`.
-        if not gives and not re.search(r'[^=!<>]=(?![=>])', re.sub(r'\blet (?:mut )?\w+(?:: [^=]*)? =', '', t[rest[1] + 1:rest[2]])) and r.random() < .6: rest = None
+        gives = [x for _, b, e in arms if (x := last(t, b + 1, e)) and not x.endswith((';', '}')) and not re.match(r'(?:let |return\b|break\b|continue\b|print\(|[\w.*()]+ = |[\w.]+\.push\()[^;\n]*$', x)]
+        # The other arms can give a variable its value back, or leave. Then an empty one would need another error after this `when`.
+        if not gives and not re.search(r'\b(return|break|continue)\b', t[rest[1]:rest[2]]) and not re.search(r'[^=!<>]=(?![=>])', re.sub(r'\blet (?:mut )?\w+(?:: [^=]*)? =', '', t[rest[1] + 1:rest[2]])) and r.random() < .6: rest = None
+        # What another arm does, so the output tells which one ran. Not for an enum: in the arm of another variant, more can be borrowed.
+        elif re.match(r'["\d-]', patterns[0]) and r.random() < .5: rest = r.choice(plain)
         if seen and r.random() < .8:
             # The last enum before this place that has all of them.
             fits = [vs for at, vs in enums if seen <= set(vs) and at < arms[0][0]]; free = [(v, n) for v, n in (fits[-1] if fits else {}).items() if v not in seen]; out = []; took = False
