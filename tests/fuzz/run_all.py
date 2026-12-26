@@ -128,6 +128,7 @@ USUAL = {
     "libfuzz": (SOME, 80, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
+    "shiftfuzz": (SOME, 400, 0.3),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
@@ -363,6 +364,18 @@ def check_split(out):
     accepted, refused, tests, private, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
     if accepted * 3 < accepted + refused or not tests or not private or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_shifted(out):
+    """For shiftfuzz.py. Between half and three quarters of its functions have an error. The others have to be right, or it compares nothing there."""
+    m = re.search(r"^(\d+) of (\d+) functions have an error, each in (\d+) more versions; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    refused, all_, versions, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if refused > all_ * 0.9 or versions < 5 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -650,6 +663,11 @@ def main():
             "letfuzz",
             [py, os.path.join(FUZZ_DIR, "letfuzz.py"), kraken, os.path.join(tmp, "let"), str(seed), str(cnt(12, 2))],
             check_lets,
+        ),
+        (
+            "shiftfuzz",
+            [py, os.path.join(FUZZ_DIR, "shiftfuzz.py"), kraken, os.path.join(tmp, "shift"), str(seed), str(cnt(6, 1))],
+            check_shifted,
         ),
         (
             "libfuzz",
