@@ -198,8 +198,8 @@ local function is_condition(row)
     local header = blocks_closed:match(".*%f[%w_](if%s+let%f[^%w_].*)")
     local _, count = (header or blocks_closed):gsub(";", "")
     if header or count > 1 or blocks_closed:find("{[^}]") then
-      -- After a `}` at the end of a line, the `if` is over.
-      return header ~= nil and count == 1 and not header:find("{}%s*\n")
+      -- After a `}` at the end of a line, the `if` is over. After an open `{`, this is in its block.
+      return header ~= nil and count == 1 and not header:find("{}%s*\n") and not header:find("{[^}]")
     end
     at, _, code = code_line(at - 1)
   end

@@ -248,6 +248,18 @@ struct Reader {
         if let a = size; a > 1 {
             print(a)
         };
+        if let found = self.text.find("b") {
+            print(found);
+            print(size)
+        } else if let found = self.at {
+            print(found);
+            print(size)
+        }
+        if let found = self.text.find(
+            "c",
+        ) {
+            print(found)
+        }
         let after = kind;
         if let a = size; a > 1 {
         }
