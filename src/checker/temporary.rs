@@ -14,18 +14,16 @@ impl<'a> FnChecker<'a> {
                 .with_help("bind the value to a variable with `let` first");
         };
         let word = if mutable { "let mut" } else { "let" };
-        let help = if value.behind_ref().is_some_and(|behind| behind.span == new.span) {
-            let lines = new.text_with(None).map(|new| format!(":\n{word} {} = {new}", name.name));
-            format!("leave out the `&`, so that `{}` owns the value{}", name.name, lines.unwrap_or_default())
-        } else {
-            let keeper = self.name_for(new, &name.name);
-            // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
-            let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
-            let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
-            let own = if self.is_changed(value, new) { "let mut" } else { "let" };
-            let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\n{word} {} = {rest}", name.name));
-            format!("keep the value in a variable first{}", lines.unwrap_or_default())
-        };
+        let keeper = self.name_for(new, &name.name);
+        // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
+        let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
+        let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
+        let own = if self.is_changed(value, new) { "let mut" } else { "let" };
+        let is_if = self.remaining_scopes.last().is_some_and(|scope| if_let(scope.remaining).is_some());
+        let (start, end) = if is_if { ("if ", "; ..") } else { ("", "") };
+        let last = |rest| format!("{start}{word} {} = {rest}{end}", name.name);
+        let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\n{}", last(rest)));
+        let help = format!("keep the value in a variable first{}", lines.unwrap_or_default());
         Diagnostic::error(format!("this value is gone after this statement, but `{}` still needs it", name.name), new.span)
             .with_code(code)
             .with_primary_label("no variable keeps it")
@@ -144,12 +142,17 @@ impl Expr {
             );
             expr.text_with(new).map(|text| if is_simple { text } else { format!("({text})") })
         };
+        // After a `&`, and in front of a `.` or `[`, the new name needs no `&` of its own.
+        let place = |expr: &Expr| match new.filter(|(span, _)| *span == expr.span) {
+            Some((_, name)) => Some(name.trim_start_matches('&').to_string()),
+            None => object(expr),
+        };
         let all = |exprs: &[Expr]| exprs.iter().map(|e| e.text_with(new)).collect::<Option<Vec<_>>>();
         let end = |end: &Option<Box<Expr>>| end.as_ref().map_or(Some(String::new()), |end| end.text_with(new));
         let text = match &self.kind {
             ExprKind::Ident(name) => self.written_name(name)?,
-            ExprKind::Field { object: of, field } => format!("{}.{}", object(of)?, field.name),
-            ExprKind::Index { object: of, index } => format!("{}[{}]", object(of)?, index.text_with(new)?),
+            ExprKind::Field { object: of, field } => format!("{}.{}", place(of)?, field.name),
+            ExprKind::Index { object: of, index } => format!("{}[{}]", place(of)?, index.text_with(new)?),
             ExprKind::Range { start, end: to } => format!("{}..{}", end(start)?, end(to)?),
             ExprKind::Call { callee, args } => {
                 let args = args.iter().map(|arg| {
@@ -160,7 +163,7 @@ impl Expr {
             }
             ExprKind::Format(_) => "f\"..\"".to_string(),
             ExprKind::List(items) => format!("[{}]", all(items)?.join(", ")),
-            ExprKind::Unary { op: UnaryOp::Ref, expr } => format!("&{}", object(expr)?),
+            ExprKind::Unary { op: UnaryOp::Ref, expr } => format!("&{}", place(expr)?),
             ExprKind::Try(expr) => format!("try {}", object(expr)?),
             ExprKind::ElseValue { expr, fallback } => format!("{} else {}", object(expr)?, object(fallback)?),
             ExprKind::ElseBlock { expr, binding, .. } => {

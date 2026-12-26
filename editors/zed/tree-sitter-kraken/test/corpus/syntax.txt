@@ -977,3 +977,152 @@ fn main() {
               (identifier)
               (arguments
                 (identifier)))))))))
+
+================================================================================
+An `if` with a variable
+================================================================================
+
+fn main() {
+    if let count = 3; count > 2 {
+        print(count)
+    } else if let mut n: u8 = f(count);
+        n > 100
+    {
+        n += 5
+    }
+    let k = if let x = f(1) else 2; x < 50 { 1 } else { x }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (if
+          (let
+            (identifier)
+            (number))
+          (binary_expression
+            (identifier)
+            (number))
+          (block
+            (expression_statement
+              (call
+                (identifier)
+                (arguments
+                  (identifier)))))
+          (if
+            (let
+              (identifier)
+              (named_type
+                (identifier))
+              (call
+                (identifier)
+                (arguments
+                  (identifier))))
+            (binary_expression
+              (identifier)
+              (number))
+            (block
+              (assignment
+                (identifier)
+                (number))))))
+      (let
+        (identifier)
+        (if
+          (let
+            (identifier)
+            (else_expression
+              (call
+                (identifier)
+                (arguments
+                  (number)))
+              (number)))
+          (binary_expression
+            (identifier)
+            (number))
+          (block
+            (expression_statement
+              (number)))
+          (block
+            (expression_statement
+              (identifier))))))))
+
+================================================================================
+An `if` that asks if there is a value
+================================================================================
+
+fn main() {
+    if let user = find(7) {
+        print(user)
+    } else if let mut n: u8 = &o
+    {
+        n += 5
+    } else if let y = g(); y > 3 { 1 }
+    let k = if let x = f(1) else 2 { x } else { 0 }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (if
+          (let
+            (identifier)
+            (call
+              (identifier)
+              (arguments
+                (number))))
+          (block
+            (expression_statement
+              (call
+                (identifier)
+                (arguments
+                  (identifier)))))
+          (if
+            (let
+              (identifier)
+              (named_type
+                (identifier))
+              (unary_expression
+                (identifier)))
+            (block
+              (assignment
+                (identifier)
+                (number)))
+            (if
+              (let
+                (identifier)
+                (call
+                  (identifier)
+                  (arguments)))
+              (binary_expression
+                (identifier)
+                (number))
+              (block
+                (expression_statement
+                  (number)))))))
+      (let
+        (identifier)
+        (if
+          (let
+            (identifier)
+            (else_expression
+              (call
+                (identifier)
+                (arguments
+                  (number)))
+              (number)))
+          (block
+            (expression_statement
+              (identifier)))
+          (block
+            (expression_statement
+              (number))))))))

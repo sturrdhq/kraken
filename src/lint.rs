@@ -546,7 +546,10 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
     let inside: Vec<&Token> = inside.collect();
     if !text.is_empty() {
         let mut words = inside.iter().filter(|t| !is_paren(t));
-        if let (Some(word), None) = (words.next(), words.next()) {
+        // `(a)` is only the word `a`, but `a()` is more than that.
+        let is_call = (inside.windows(2))
+            .any(|pair| !is_paren(&pair[0]) && pair[1].kind == TokenKind::LParen);
+        if let (Some(word), None, false) = (words.next(), words.next(), is_call) {
             return vec![(word.span, text)];
         }
         let gaps = inside.windows(2).map(|w| (w[0].span.end, w[1].span.start));
@@ -1829,6 +1832,36 @@ fn all() -> int fails str {
         );
         expect("let mut a = 1\nprint(a)", &[("unused-mut", "a")]);
         expect("let mut a = 1\na += 1", &[("unused-variable", "a")]);
+        // The same for the variable of an `if`.
+        expect("if let a = 1; a < 5 { print(1) }", &[]);
+        expect(
+            "if let a = 1; true { print(a) }",
+            &[("constant-condition", "true")],
+        );
+        for (line, want) in [
+            ("if let a = 1; f() { print(1) }", ("unused-variable", "a")),
+            ("if let mut a = 1; f() { print(a) }", ("unused-mut", "a")),
+            ("if let a = 1; f() { a = 2; print(a) }", ("not-mutable", "a")),
+        ] {
+            let program = format!("fn f() -> bool {{ return true }}\nfn main() {{ {line} }}");
+            assert_eq!(found(&program), [(want.0, want.1.to_string())], "{line}");
+        }
+        for (line, want) in [
+            ("if let a = g() { print(a) }", None),
+            ("if let _ = g() { print(1) }", None),
+            ("if let mut a = g() { a += 1; print(a) }", None),
+            ("if let a = g() { print(1) }", Some(("unused-variable", "a"))),
+            ("if let mut a = g() { print(a) }", Some(("unused-mut", "a"))),
+            ("if let a = g() { a = 2; print(a) }", Some(("not-mutable", "a"))),
+            ("if let a = h() { print(a) }", Some(("unhandled-error", "h()"))),
+        ] {
+            let g = match line.contains("h()") {
+                true => "fn h() -> int? fails str { return 1 }",
+                false => "fn g() -> int? { return 1 }",
+            };
+            let want: Vec<_> = want.map(|(rule, at)| (rule, at.to_string())).into_iter().collect();
+            assert_eq!(found(&format!("{g}\nfn main() {{ {line} }}")), want, "{line}");
+        }
     }
 
     #[test]
@@ -2604,6 +2637,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
@@ -2787,6 +2821,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];

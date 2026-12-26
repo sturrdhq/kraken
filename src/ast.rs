@@ -340,6 +340,25 @@ pub struct Block {
     pub span: Span,
 }
 
+impl Block {
+    /// The two parts of a block that is written as `if let x = f(); x < 50 { .. }`.
+    pub fn if_let(&self) -> Option<(&Stmt, &Expr)> {
+        if_let(&self.stmts)
+    }
+}
+
+/// The `let` and the `if` of `if let x = f(); x < 50 { .. }`. For the parser, this is a block with both of
+/// them: `{ let x = f(); if x < 50 { .. } }`. Only in the short form, the `if` starts with its condition.
+pub fn if_let(stmts: &[Stmt]) -> Option<(&Stmt, &Expr)> {
+    let [first, Stmt { kind: StmtKind::Expr { expr, .. }, .. }] = stmts else {
+        return None;
+    };
+    let ExprKind::If { cond, .. } = &expr.kind else {
+        return None;
+    };
+    (expr.span.start == cond.span.start).then_some((first, expr))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {
     pub kind: StmtKind,
@@ -505,6 +524,14 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+    },
+    /// The `let x = value` of `if let x = value { .. }`, which is true if there is a value. It is only ever the
+    /// condition of an `if`, and `x` is only there in the first block.
+    Let {
+        mutable: bool,
+        name: Ident,
+        ty: Option<Box<TypeExpr>>,
+        value: Box<Expr>,
     },
     If {
         cond: Box<Expr>,
@@ -1010,6 +1037,13 @@ fn fmt_block(out: &mut String, block: &Block, indent: usize) {
     }
 }
 
+fn fmt_let(out: &mut String, mutable: bool, name: &Ident, ty: Option<&TypeExpr>, value: &Expr, indent: usize) {
+    let kw = if mutable { "LetMut" } else { "Let" };
+    let ty_str = ty.map(|t| format!(": {}", fmt_type(t))).unwrap_or_default();
+    writeln!(out, "{kw} {}{ty_str} =", name.name).unwrap();
+    fmt_expr(out, value, indent + 1);
+}
+
 fn fmt_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
     pad(out, indent);
     match &stmt.kind {
@@ -1018,15 +1052,7 @@ fn fmt_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             name,
             ty,
             value,
-        } => {
-            let kw = if *mutable { "LetMut" } else { "Let" };
-            let ty_str = ty
-                .as_ref()
-                .map(|t| format!(": {}", fmt_type(t)))
-                .unwrap_or_default();
-            writeln!(out, "{kw} {}{ty_str} =", name.name).unwrap();
-            fmt_expr(out, value, indent + 1);
-        }
+        } => fmt_let(out, *mutable, name, ty.as_ref(), value, indent),
         StmtKind::Assign { target, op, value } => {
             writeln!(out, "Assign ({})", op.as_str()).unwrap();
             fmt_expr(out, target, indent + 1);
@@ -1148,6 +1174,9 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             fmt_expr(out, cond, indent + 1);
             fmt_expr(out, then_expr, indent + 1);
             fmt_expr(out, else_expr, indent + 1);
+        }
+        ExprKind::Let { mutable, name, ty, value } => {
+            fmt_let(out, *mutable, name, ty.as_deref(), value, indent);
         }
         ExprKind::If {
             cond,

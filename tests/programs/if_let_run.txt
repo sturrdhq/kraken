@@ -1,0 +1,587 @@
+// `if let x = f(); x < 50 { ... }` and `if let x = f() { ... }`, each program with what it prints after `//>`.
+=== numbers
+fn f(n: int) -> int { return n * 10 }
+
+fn size(n: int) -> &str {
+    if let x = f(n); x < 50 {
+        return "small"
+    } else if x < 100 {
+        return "medium"
+    } else if let y = x / 100; y == 1 {
+        return "large"
+    } else {
+        return y < 5 && x > 0 ? "larger" : "largest"
+    }
+}
+
+fn main() { print(size(1), size(7), size(15), size(30), size(90)) }
+//> small medium large larger largest
+=== where_it_closes
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn log(name: &str) -> Log { return Log(name: str(name)) }
+
+fn give(n: int) -> int {
+    if let a = log("give"); n > 1 { return a.name.len() as int }
+    return 0
+}
+
+fn main() {
+    if let a = log("a"); a.name == "a" { print("in", a.name) }
+    if let b = log("b"); b.name == "a" { print("no") } else { print("else", b.name) }
+    if let c = log("c"); c.name == "a" {
+        print("no")
+    } else if let d = log("d"); d.name == "c" {
+        print("no")
+    } else if c.name == "c" {
+        print("both", c.name, d.name)
+    }
+    if let e = log("e"); e.name == "a" { print("no") }
+    print(give(1), give(2))
+    for i in 0..4 {
+        if let f = log(f"f{i}"); i == 0 { continue } else if i == 2 { break }
+        print("round", i)
+    }
+    print("end")
+}
+//> in a
+//> close a
+//> else b
+//> close b
+//> both c d
+//> close d
+//> close c
+//> close e
+//> close give
+//> close give
+//> 0 4
+//> close f0
+//> close f1
+//> round 1
+//> close f2
+//> end
+=== as_a_value
+fn f(n: int) -> int { return n * 10 }
+
+fn name(n: int) -> str { return f"name{n}" }
+
+fn main() {
+    let k = if let x = f(3); x < 50 { 1 } else { 2 }
+    let long = if let s = name(1000); s.len() > 5 { s } else { str("short") }
+    let short = if let s = name(1); s.len() > 5 {
+        s
+    } else if let t = name(22); t.len() > 5 {
+        t
+    } else {
+        str("short")
+    }
+    print(k, long, short, if let x = f(7); x < 50 { 1 } else { x })
+    let list = [if let x = f(1); x > 5 { x } else { 0 }, 2]
+    print(list, f"{if let x = f(2); x > 5 { x } else { 0 }}")
+}
+//> 1 name1000 name22 70
+//> [10, 2] 20
+=== borrows
+struct User { name: str, tags: [str] }
+
+fn main() {
+    let mut users = [User(name: str("Ada"), tags: [str("a"), str("b")])]
+    if let first = &users[0]; first.tags.len() > 1 { print(first.name) }
+    users.push(User(name: str("Bo"), tags: []))
+    if let last = &mut users[1]; last.tags.is_empty() { last.tags.push(str("new")) }
+    if let tag = users[1].tags.get(0); tag != none { print(tag else "") }
+    if let n = users.len(); n == 2 { users.push(User(name: str("Cy"), tags: [])) }
+    if let user = users.pop(); users.len() == 2 { print((user else { return }).name) }
+    let mut words = ["a": 1]
+    if let old = words["a"]; old == 1 { words["a"] = old + 1 }
+    print(words["a"], users.len())
+}
+//> Ada
+//> new
+//> Cy
+//> 2 2
+=== with_mut_and_a_type
+fn main() {
+    let x = 5
+    if let mut x: u8 = 250; x > 100 {
+        x += 5
+        print(x)
+    }
+    if let mut x = x; x == 5 {
+        while x > 0 { x -= 2 }
+        print(x)
+    } else {
+        x = 1
+    }
+    print(x)
+}
+//> 255
+//> -1
+//> 5
+=== errors
+fn load(n: int) -> int fails str {
+    if n > 5 { fail f"no {n}" }
+    return n
+}
+
+fn half(n: int) -> int? { return n % 2 == 0 ? n / 2 : none }
+
+fn all(n: int) -> int fails str {
+    if let x = try load(n); x > 3 { return x * 100 }
+    if let x = load(n + 3) else e { return e.len() as int }; x > 5 { return x }
+    if let x = half(n) else { return -1 }; x == 1 { fail str("one") }
+    return if let x = half(n) else 7; x < 7 { x } else { 0 - x }
+}
+
+fn main() {
+    for n in 0..7 {
+        print(
+            n,
+            all(n) else e {
+                print(e)
+                continue
+            },
+        )
+    }
+}
+//> 0 0
+//> 1 -1
+//> one
+//> 3 4
+//> 4 400
+//> 5 500
+//> no 6
+=== over_several_lines
+fn main() {
+    if let a = 3; a > 2 && a < 5 {
+        print(a)
+    }
+    if let b = 3; // a comment
+        b > 2
+    {
+        print(b)
+    } else if let c = 4; b > c {
+        print(c)
+    }
+    print("end")
+}
+//> 3
+//> 3
+//> end
+=== in_generic_code
+struct Stack[T] {
+    items: [T]
+
+    fn take(&mut self, wanted: usize) -> T? {
+        if let n = self.items.len(); n > wanted {
+            return self.items.pop()
+        } else if n == wanted {
+            return none
+        }
+        return none
+    }
+}
+
+fn largest[T](list: &[T], other: T) -> T {
+    return if let n = list.len(); n > 0 { list[n - 1].copy() } else { other }
+}
+
+fn main() {
+    let mut stack = Stack(items: [str("a"), str("b")])
+    print(stack.take(1) else str("none"), stack.take(1) else str("none"))
+    print(largest(&[1, 2], 3), largest(&[], 3), largest(&[str("x")], str("y")))
+}
+//> b none
+//> 2 3 x
+=== if_there_is_a_value
+struct User { name: str, nick: str?, age: int }
+
+fn find(n: int) -> User? {
+    return n > 0 ? User(name: f"user{n}", nick: n > 1 ? str("nick") : none, age: n) : none
+}
+
+fn half(n: int) -> int? { return n % 2 == 0 ? n / 2 : none }
+
+fn kind(n: int) -> &str {
+    if let h = half(n) {
+        return h > 5 ? "large" : "small"
+    } else if let n = half(n + 1); n == none {
+        return "never"
+    }
+    return "odd"
+}
+
+fn main() {
+    if let user = find(7) { print(user.name, user.age) } else { print("nobody") }
+    if let user = find(0) { print(user.name, user.age) } else { print("nobody") }
+    if let mut user = find(2) {
+        user.age += 1
+        if let nick = &mut user.nick { nick.push('!') }
+        if let nick = user.nick { print(nick, user.age) }
+    }
+    print(kind(4), kind(20), kind(3))
+    let k = if let x = half(8) { x } else { 0 }
+    let name = if let user = find(0) {
+        user.name
+    } else if let user = find(3) {
+        user.name
+    } else {
+        str("nobody")
+    }
+    print(k, name, f"<{if let x = half(3) { x } else { -1 }}>")
+    let small: u8? = 7
+    if let x: u8 = small { print(x) }
+    if let _ = find(1) { print("somebody") }
+}
+//> user7 7
+//> nobody
+//> nick! 3
+//> small large odd
+//> 4 user3 <-1>
+//> 7
+//> somebody
+=== a_value_that_closes
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn log(n: int) -> Log? { return n > 0 ? Log(name: f"{n}") : none }
+
+fn logs(n: int) -> [Log] { return n > 0 ? [Log(name: str("in a list"))] : [] }
+
+fn eat(log: Log) { print("eat", log.name) }
+
+fn get(n: int) -> Log? {
+    if let a = log(n) { return a } else if let b = log(n + 1) { print("only", b.name) }
+    return none
+}
+
+fn main() {
+    if let a = log(1) { print("has", a.name) } else { print("none") }
+    if let a = log(0) { print("has", a.name) } else { print("none") }
+    if let a = log(2) {
+        eat(a)
+        print("after")
+    }
+    // A new value that `x` points into closes after the block, or before `else`.
+    if let a = logs(1).get(0) { print("first", a.name) } else { print("empty") }
+    if let a = logs(1).get(5) { print("first", a.name) } else { print("empty") }
+    if let a = logs(1).pop() { print("popped", a.name) }
+    print(get(0).is_some(), get(3).is_some())
+    for i in 0..6 {
+        if let l = log(i - 1) {
+            if i == 3 { continue }
+            if i == 5 { break }
+            print("round", i)
+        }
+    }
+    print("end")
+}
+//> has 1
+//> close 1
+//> none
+//> eat 2
+//> close 2
+//> after
+//> first in a list
+//> close in a list
+//> close in a list
+//> empty
+//> popped in a list
+//> close in a list
+//> only 1
+//> close 1
+//> false true
+//> close 3
+//> round 2
+//> close 1
+//> close 2
+//> round 4
+//> close 3
+//> close 4
+//> end
+=== a_variable_that_moves
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn log(n: int) -> Log? { return n > 0 ? Log(name: f"{n}") : none }
+
+fn run(n: int) {
+    let o = log(n)
+    if let x = &o { print("there", x.name) }
+    // It only moves if there is something in it.
+    if let x = o {
+        print("moved", x.name)
+    } else {
+        let p = o
+        print("left", p.is_none())
+    }
+    let mut again = log(n)
+    if let x = again { again = log(x.name.len() as int + 8) }
+    print(again.is_some())
+    let mut two = log(n)
+    for i in 0..2 {
+        if let x = two {
+            print("round", i)
+            two = i == 0 ? log(5) : none
+        }
+    }
+}
+
+fn main() {
+    run(1)
+    run(0)
+}
+//> there 1
+//> moved 1
+//> close 1
+//> close 1
+//> true
+//> round 0
+//> close 1
+//> round 1
+//> close 5
+//> close 9
+//> left true
+//> false
+=== a_variable_that_is_filled_again
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn make(n: int) -> Log? { return n > 0 ? Log(name: f"log{n}") : none }
+
+fn fill(o: &mut (Log?), n: int) { *o = make(n) }
+
+fn in_else(n: int) {
+    let mut o = make(n)
+    if let x = o { print("has", x.name) } else { fill(&mut o, 7) }
+}
+
+fn with_a_pointer(n: int) {
+    let mut o = make(n)
+    if let x = o {
+        print("has", x.name)
+    } else if n == 0 {
+        let p = &mut o
+        *p = make(8)
+        fill(&mut o, 9)
+        if let y = o { print("now", y.name) } else { fill(&mut o, 1) }
+    }
+}
+
+fn after(n: int) {
+    let mut o = make(n)
+    if let x = o {
+        print("has", x.name)
+        return
+    }
+    fill(&mut o, 11)
+    print("after", o.is_some())
+}
+
+fn in_a_loop() {
+    let mut o = make(0)
+    for i in 12..15 {
+        if let x = o {
+            print("round", i, x.name)
+            o = none
+        } else {
+            fill(&mut o, i)
+        }
+    }
+}
+
+fn main() {
+    for n in 0..2 {
+        in_else(n)
+        with_a_pointer(n)
+        after(n)
+    }
+    in_a_loop()
+}
+//> close log7
+//> close log8
+//> now log9
+//> close log9
+//> after true
+//> close log11
+//> has log1
+//> close log1
+//> has log1
+//> close log1
+//> has log1
+//> close log1
+//> round 13 log12
+//> close log12
+//> close log14
+
+=== pointers_to_the_inside
+struct Log { name: str }
+
+struct Box {
+    log: Log?
+    n: int?
+
+    fn fill(&mut self) {
+        if let log = &mut self.log { log.name.push('+') } else { self.log = Log(name: str("new")) }
+        if let n = &mut self.n { *n += 1 } else { self.n = 1 }
+    }
+
+    fn name(&self) -> &str? {
+        if let log = &self.log { return &log.name }
+        return none
+    }
+}
+
+fn add(p: (&mut int)?) { if let x = p { *x += 10 } else { print("no pointer") } }
+
+fn longer(a: &str?, b: &str?) -> &str {
+    if let x = a {
+        if let y = b { return x.len() > y.len() ? x : y }
+        return x
+    }
+    return b else "neither"
+}
+
+fn main() {
+    let mut box = Box(log: none, n: none)
+    print(box.name() else "no name")
+    for _ in 0..3 { box.fill() }
+    if let name = box.name() { print(name, box.n) }
+    // A field gives a pointer, and `take` gives the value.
+    if let log = box.log { print(log.name) }
+    if let log = box.log.take() { print(log.name, box.log.is_none()) }
+    let mut n = 1
+    add(&mut n)
+    add(none)
+    print(n, longer("ab", "abc"), longer("ab", none), longer(none, none))
+    let mut list = [Box(log: none, n: 5), Box(log: Log(name: str("b")), n: none)]
+    for i in 0..list.len() {
+        if let n = &mut list[i].n {
+            *n += 1
+        } else if let log = &mut list[i].log {
+            log.name.push('?')
+        }
+    }
+    print(list[0].n, list[1].name())
+}
+//> no name
+//> new++ 3
+//> new++
+//> new++ true
+//> no pointer
+//> 11 abc ab neither
+//> 6 "b?"
+=== new_values_that_hold_pointers
+struct View { text: &str, more: &str }
+
+struct Pen {
+    out: &mut [int]
+
+    auto fn close(self) { self.out.push(9) }
+}
+
+fn view(a: &str, b: &str) -> View? { return a.len() > 0 ? View(text: a, more: b) : none }
+
+fn pen(out: &mut [int], yes: bool) -> Pen? { return yes ? Pen(out: out) : none }
+
+fn main() {
+    let s = str("kept")
+    let mut p = ""
+    if let v = view(&s, "fixed") { p = v.text }
+    if let v = view(&f"new{1}", &s) { print(v.text, v.more) }
+    if let v = view(&str(""), &s) { print(v.text, v.more) } else { print("empty") }
+    print(p)
+    let mut out = [1]
+    if let x = pen(&mut out, true) { x.out.push(2) }
+    print(out)
+    if let x = pen(&mut out, false) { x.out.push(2) } else { out.push(3) }
+    print(out)
+}
+//> new1 kept
+//> empty
+//> kept
+//> [1, 2, 9]
+//> [1, 2, 9, 3]
+=== names_that_are_used_again
+fn some(n: int) -> [int]? { return n > 0 ? [7, 8, 9, 7, 8] : none }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let k = xs.len()
+    let mut sum = 0
+    for n in 0..2 {
+        if let xs = some(n) {
+            for i in 0..k { sum += xs[i] }
+        } else {
+            for i in 0..k { sum += xs[i] }
+        }
+    }
+    print(sum)
+    let o: int? = 5
+    if let o = o { print(o + 1) } else { print(o) }
+    print(o)
+    if let o = &o { if let o = some(o) { print(o) } }
+}
+//> 30
+//> 6
+//> 5
+//> [7, 8, 9, 7, 8]
+=== errors_and_generics
+struct Box[T] {
+    val: T?
+
+    fn new() -> Box[T] { return Box(val: none) }
+}
+
+fn load(n: int) -> str? fails str {
+    if n > 5 { fail str("bad") }
+    return n > 0 ? f"text{n}" : none
+}
+
+fn maybe[T](n: int) -> Box[T]? fails str { return n > 0 ? Box.new() : none }
+
+fn pick[T](a: T?, b: T) -> T { return if let x = a { x } else { b } }
+
+fn length(n: int) -> usize fails str {
+    if let b: Box[u8] = try maybe(n) { if let _ = b.val { return 9 } }
+    if let x = try load(n) {
+        return x.len()
+    } else if let y = try load(n + 1) {
+        return y.len() + 100
+    }
+    return 0
+}
+
+fn main() {
+    for n in [3, 0, -1, 6] {
+        let len = length(n) else e {
+            print("error", e)
+            continue
+        }
+        print(len, pick(n > 0 ? n : none, 50))
+    }
+    if let x = (load(9) else e {
+        print("bad again", e)
+        return
+    }) {
+        print(x)
+    }
+}
+//> 5 3
+//> 105 50
+//> 0 50
+//> error bad
+//> bad again bad

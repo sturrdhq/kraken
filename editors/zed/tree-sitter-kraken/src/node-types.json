@@ -1090,6 +1090,10 @@
           {
             "type": "_expression",
             "named": true
+          },
+          {
+            "type": "let",
+            "named": true
           }
         ]
       },
@@ -1117,6 +1121,16 @@
           }
         ]
       }
+    },
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "let",
+          "named": true
+        }
+      ]
     }
   },
   {

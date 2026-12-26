@@ -188,6 +188,24 @@ for strength, operators in ipairs({
   end
 end
 
+-- True for the `x < 50` in `if let x = f();` and `x < 50 {`.
+local function is_condition(row)
+  local at, _, code = code_line(row - 1)
+  local text = ""
+  while at do
+    text = code .. "\n" .. text
+    local blocks_closed = text:gsub("%b{}", "{}")
+    local header = blocks_closed:match(".*%f[%w_](if%s+let%f[^%w_].*)")
+    local _, count = (header or blocks_closed):gsub(";", "")
+    if header or count > 1 or blocks_closed:find("{[^}]") then
+      -- After a `}` at the end of a line, the `if` is over. After an open `{`, this is in its block.
+      return header ~= nil and count == 1 and not header:find("{}%s*\n") and not header:find("{[^}]")
+    end
+    at, _, code = code_line(at - 1)
+  end
+  return false
+end
+
 -- For a line that belongs to the statement above it, how tightly: `.name()`, or what comes after an
 -- operator. For any other line, `nil`.
 local function goes_on(row)
@@ -196,6 +214,9 @@ local function goes_on(row)
     return math.huge
   end
   local _, _, above = code_line(row - 1)
+  if above and above:find(";%s*$") and is_condition(row) then
+    return 0
+  end
   local operator = above and above:match("%s([-+*/%%&|^<>=!?:]+)$")
   return operator and (strengths[operator] or math.huge)
 end

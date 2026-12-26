@@ -1349,6 +1349,9 @@ pub struct Probe {
     /// True if it can't be moved away: it is behind a pointer, in a list or a map, or part of something
     /// whose `close` gets all of it.
     pub has_to_stay: bool,
+    /// True for a part of a new value that no variable keeps, as in `names().pop()`. It is gone after the
+    /// statement, so a change only makes sense if it also gives something back.
+    pub is_new: bool,
 }
 
 impl Probe {
@@ -1356,6 +1359,7 @@ impl Probe {
     fn pass(&mut self, mut ty: &Ty) {
         while let Ty::Ref { mutable, inner } = ty {
             self.has_to_stay = true;
+            self.is_new = false;
             self.is_shared |= !mutable;
             ty = inner;
         }
@@ -3197,16 +3201,7 @@ impl Walker {
                 if let Ty::Fails(ok, _) = found {
                     found = *ok;
                 }
-                let kind = Kind::Let { mutable: *mutable };
-                let is_ascii = !mutable && self.is_ascii(value);
-                let function = self.function_in(value).filter(|_| !mutable);
-                let bytes = self.texts_of_bytes(value);
-                let id = self.declare_local(name, kind, stmt.span, found);
-                self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
-                self.held.extend(function.map(|function| (id, function)));
-                if is_ascii {
-                    self.ascii.insert(id);
-                }
+                self.declare_with(name, *mutable, value, stmt.span, found);
             }
             StmtKind::Assign { target, op, value } => {
                 let found = self.expr(value);
@@ -3855,6 +3850,55 @@ impl Walker {
         );
     }
 
+    /// Declares the variable of a `let` that gets this value.
+    fn declare_with(&mut self, name: &Ident, mutable: bool, value: &Expr, full: Span, ty: Ty) {
+        let is_ascii = !mutable && self.is_ascii(value);
+        let function = self.function_in(value).filter(|_| !mutable);
+        let bytes = self.texts_of_bytes(value);
+        let id = self.declare_local(name, Kind::Let { mutable }, full, ty);
+        self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
+        self.held.extend(function.map(|function| (id, function)));
+        if is_ascii {
+            self.ascii.insert(id);
+        }
+    }
+
+    /// Visits `if let x = value { .. }` up to the end of its first block, and returns the type of the block.
+    fn if_let(&mut self, cond: &Expr, block: &Block, is_value: bool) -> Ty {
+        let ExprKind::Let {
+            mutable,
+            name,
+            ty,
+            value,
+        } = &cond.kind
+        else {
+            self.expr(cond);
+            self.check_constant(cond);
+            return self.block(block, is_value);
+        };
+        self.remember(cond.span, &Ty::named("bool"));
+        let found = self.expr(value);
+        self.check_handled(value, &found);
+        self.check_else_exits(value);
+        let found = match found {
+            Ty::Fails(ok, _) => *ok,
+            found => found,
+        };
+        let mut found = unwrap(value, found);
+        if let Some(ty) = ty {
+            self.type_expr(ty);
+            found = self.ty(ty);
+            self.expect_call(value, &found, true);
+        }
+        self.scopes.push(HashMap::new());
+        self.block_ends.push(block.span.end);
+        self.declare_with(name, *mutable, value, cond.span, found);
+        let last = self.block(block, is_value);
+        self.block_ends.pop();
+        self.scopes.pop();
+        last
+    }
+
     fn check_else_exits(&mut self, value: &Expr) {
         if let ExprKind::ElseBlock { block, .. } = &value.kind
             && !block_exits(block, &self.function.ends)
@@ -3994,9 +4038,7 @@ impl Walker {
                 then_branch,
                 else_branch,
             } => {
-                self.expr(cond);
-                self.check_constant(cond);
-                let a = self.block(then_branch, is_value);
+                let a = self.if_let(cond, then_branch, is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
@@ -4114,6 +4156,8 @@ impl Walker {
                 unwrap(expr, ty)
             }
             ExprKind::Block(block) => self.block(block, is_value),
+            // Only the condition of an `if`, see `if_let`.
+            ExprKind::Let { .. } => Ty::named("bool"),
         }
     }
 
@@ -4574,7 +4618,10 @@ impl Walker {
 
     /// Remembers what is known about this value, which has the type `ty`.
     fn probe_value(&mut self, value: &Expr, ty: Ty) {
-        let mut probe = Probe::default();
+        let mut probe = Probe {
+            is_new: is_made_here(value),
+            ..Probe::default()
+        };
         probe.pass(&ty);
         probe.has_to_stay |= self.function.is_auto && is_self(value);
         let mut place = value;
@@ -6174,6 +6221,15 @@ fn is_new(expr: &Expr) -> bool {
     }
 }
 
+/// True for a new value, and for a part of one, such as `keep().names[0]`.
+fn is_made_here(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => is_made_here(object),
+        ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Format(_) => true,
+        _ => is_new(expr),
+    }
+}
+
 /// True for a field, an item, or what a pointer points at, rather than a whole variable.
 fn is_part(expr: &Expr) -> bool {
     matches!(
@@ -6353,12 +6409,14 @@ fn has_break(block: &Block) -> bool {
     fn in_expr(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Block(block) => has_break(block),
+            ExprKind::Let { value, .. } => in_expr(value),
             ExprKind::If {
+                cond,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                has_break(then_branch)
+                in_expr(cond)
+                    || has_break(then_branch)
                     || match else_branch.as_deref() {
                         Some(ElseBranch::If(nested)) => in_expr(nested),
                         Some(ElseBranch::Block(block)) => has_break(block),
@@ -6803,6 +6861,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
@@ -6987,6 +7046,16 @@ pub(crate) mod tests {
             ("let a = o else { os.exit(1) }\nprint(a)", ""),
             ("let a = o else os.exit(1)\nprint(a)", ""),
             ("let a = c ? 5 : os.exit(1)\nprint(a)", ""),
+            (
+                "if let a = o { return a } else { return 1 }\nprint(2)",
+                "print(2)",
+            ),
+            ("if let a = o { return a }\nprint(2)", ""),
+            // A `break` in front of the block.
+            (
+                "while true { if let a = (o else { break }); a == 3 { m = 2 } }\nreturn m",
+                "",
+            ),
             ("let stop = 2\nprint(stop)", ""),
             ("os.eprint(\"a\")\nprint(2)", ""),
             // Another function with the same name.
@@ -7032,6 +7101,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -7639,6 +7709,7 @@ fn main() {
             include_str!("../tests/programs/order_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -8024,6 +8095,7 @@ fn main() {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),

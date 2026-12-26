@@ -897,8 +897,8 @@ typedef enum KrLargeUse {
 } KrLargeUse;
 
 /* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
- * it soon needs the pages. One that keeps its size doesn't: when a map doubles its table, the smaller blocks have
- * to stay for the small tables of the next map. */
+ * it soon needs the pages. One that keeps its size only takes one that is at most a quarter too small: when a map
+ * doubles its table, the smaller blocks have to stay for the small tables of the next map. */
 KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     size_t size = kr_whole_pages(bytes);
     KrLarge* best = NULL;
@@ -907,7 +907,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     for (size_t i = 0; i < KR_KEPT; i++) {
         KrLarge* k = &kr_kept[i];
         if (k->ptr == NULL) continue;
-        if (use != KR_LARGE_GROWS && k->size < size) continue;
+        if (use != KR_LARGE_GROWS && k->size < size - size / 4u) continue;
         if (best == NULL || (best->size < size ? k->size > best->size
                                                : k->size >= size && k->size < best->size)) {
             best = k;
@@ -921,7 +921,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     kr_unlock(&kr_kept_lock);
     if (b.ptr == NULL) return kr_map(NULL, size);
     /* New pages are all zero already. */
-    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, size);
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size < size ? b.size : size);
     return kr_large_resize(b, size);
 }
 

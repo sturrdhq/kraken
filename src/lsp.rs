@@ -3642,6 +3642,9 @@ impl Doc {
     /// Where this value can stand without the rest of its line, and what has to be around it there. That
     /// is where its line starts, unless text over several lines goes on there.
     fn place_for(&self, value: usize) -> (usize, &'static str, &'static str) {
+        if let Some(start) = self.condition_after_let(value) {
+            return (start, " ", " {}");
+        }
         let (line, _) = self.line_column(value);
         let is_above = |t: &Token| self.text.line(t.span.start) < line;
         let mut place = (self.text.line_starts[line], "", "");
@@ -3668,6 +3671,35 @@ impl Doc {
             Some(brace) => (brace.span.end, "", "}"),
             _ => place,
         }
+    }
+
+    /// Where the condition with this value starts, if it can use the `x` of an `if let x = f();`. In an
+    /// `else if` after it, that is the condition there.
+    fn condition_after_let(&self, value: usize) -> Option<usize> {
+        let end = self.tokens.partition_point(|t| is_before(t, value));
+        let mut start = None;
+        let mut depth = 0;
+        for i in (0..end).rev() {
+            let next = self.tokens.get(i + 1).map(|t| &t.kind);
+            match self.tokens[i].kind {
+                TokenKind::RBrace if depth == 0 && next != Some(&TokenKind::Else) => return None,
+                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => depth += 1,
+                TokenKind::LBrace if depth == 0 => return None,
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket if depth > 0 => {
+                    depth -= 1;
+                }
+                _ if depth > 0 => {}
+                TokenKind::Let if i == 0 || self.tokens[i - 1].kind != TokenKind::If => {
+                    return None;
+                }
+                TokenKind::Let if start.is_some() => return start,
+                TokenKind::Semicolon | TokenKind::If => {
+                    start = start.or(Some(self.tokens[i].span.end));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The enum before the dot in a pattern, such as `http.Status.Ok`, or the module before it. A
@@ -4364,6 +4396,7 @@ impl Doc {
             let can_copy = |ty: &Ty| self.analysis.can_copy(ty);
             let can_run = |m: &&Method| match m.name {
                 _ if value.is_shared && m.changes => false,
+                _ if value.is_new && m.changes && !m.signature.contains("->") => false,
                 "copy" => !is_mut && can_copy(&ty.copied()),
                 "extend" => can_copy(ty.target()),
                 _ => true,
@@ -5368,6 +5401,10 @@ impl Around<'_> {
                 self.expr(then_expr);
                 self.expr(else_expr);
             }
+            ExprKind::Let { ty, value, .. } => {
+                ty.iter().for_each(|ty| self.ty(ty));
+                self.expr(value);
+            }
             ExprKind::If {
                 cond,
                 then_branch,
@@ -5853,6 +5890,79 @@ fn return_it() {}
             let end = src.find(line).expect("the line") + line.len();
             assert_eq!(labels(&src[..end]), ["name", "age", "copy"], "{line}");
         }
+    }
+
+    /// `if let x = f(); x < 50 { .. }` is `{ let x = f(); if x < 50 { .. } }`.
+    #[test]
+    fn if_with_a_variable() {
+        let program = |body: &str| format!("{TYPES}fn main(us: [User]) {{\n    {body}\n}}\n");
+        // In its condition and in every `else if`, also before the block is there.
+        for line in [
+            "if let u = &us[0]; u.|",
+            "if let u = &us[0]; u.| { print(1) }",
+            "if let u = &us[0]; 3 == f(1, u.|",
+            "if let u = &us[0]; true { print(1) } else if u.|",
+            "if let u = &us[0]; true { print({1}) } else if (us[0].age == 3) || u.|",
+            "if let u = &us[0]; true { print(1) } else if let a = u.|",
+            "if let u = &us[0]; true { print(1) } else if let a = 1; u.|",
+            "let a = if let u = &us[0]; true { u.| } else { 1 }",
+        ] {
+            let src = program(&line.replacen("||", "&&", 1));
+            assert_eq!(labels(&src), ["name", "age", "copy"], "{line}");
+        }
+        for (line, is_there) in [
+            ("if let user = &us[0]; |", true),
+            ("if let user = &us[0]; u|", true),
+            ("if let user = &us[0]; user.age > 1 { u| }", true),
+            ("if let user = &us[0]; true { print(1) } else if u|", true),
+            ("if let user = u|", false),
+            ("if let user = &us[0]; true { print(1) }\n    u|", false),
+            (
+                "if let user = &us[0]; true { print(1) } else if let other = 1; other > 1 { print(1) }; |",
+                false,
+            ),
+        ] {
+            let found = labels(&program(line));
+            assert_eq!(found.iter().any(|name| name == "user"), is_there, "{line}");
+        }
+        let used = "if let user = &us[0]; us|er.age > 1 { print(user.age) } else if user.age > 0 { print(user.name) }";
+        assert_eq!(hover(&program(used)), "```kraken\nlet user: &User\n```");
+        let renamed = used.replace("us|er", "user").replace("user", "first");
+        let reply = ask(&program(used), "rename", vec![("newName", "first".into())]);
+        let edits = reply.get("result").get("changes").get(URI);
+        assert_eq!(edited(&program(used), edits), program(&renamed));
+    }
+
+    /// `if let x = f() { .. }`, where `x` is only there in the first block.
+    #[test]
+    fn if_there_is_a_value() {
+        let program = |body: &str| format!("{TYPES}fn main(us: [User]) {{\n    {body}\n}}\n");
+        for line in [
+            "if let u = us.get(0) { u.| }",
+            "if let u = us.get(0) { u.",
+            "if let u = us.get(0) { print(u.|) }",
+            "if let a = us.get(1) { print(1) } else if let u = us.get(0) { u.| }",
+            "let a = if let u = us.get(0) { u.| } else { 1 }",
+        ] {
+            let line = if line.contains('|') { line.to_string() } else { format!("{line}|") };
+            assert_eq!(labels(&program(&line)), ["name", "age", "copy"], "{line}");
+        }
+        for (line, is_there) in [
+            ("if let user = us.get(0) { u| }", true),
+            ("if let user = u|", false),
+            ("if let user = us.get(0) { print(1) } else if u|", false),
+            ("if let user = us.get(0) { print(1) } else { u| }", false),
+            ("if let user = us.get(0) { print(1) }\n    u|", false),
+        ] {
+            let found = labels(&program(line));
+            assert_eq!(found.iter().any(|name| name == "user"), is_there, "{line}");
+        }
+        let used = "if let user = us.get(0) { print(us|er.age, user.name) } else { print(us.len()) }";
+        assert_eq!(hover(&program(used)), "```kraken\nlet user: &User\n```");
+        let renamed = used.replace("us|er", "user").replace("user", "first");
+        let reply = ask(&program(used), "rename", vec![("newName", "first".into())]);
+        let edits = reply.get("result").get("changes").get(URI);
+        assert_eq!(edited(&program(used), edits), program(&renamed));
     }
 
     /// A comment can end with a dot, and it can come after one.
@@ -7434,6 +7544,37 @@ fn return_it() {}
         first?.get("label").as_str().map(String::from)
     }
 
+    /// `names().push("b")` would add to a list that is gone after the statement. The compiler refuses it, but
+    /// `names().pop()` gives something back.
+    #[test]
+    fn methods_that_change_a_new_value() {
+        const START: &str = "struct Keep {\n    names: [str]\n    fn grow(&mut self) -> int { return 1 }\n}\nfn keep() -> Keep { return Keep(names: []) }\nfn names() -> [str] { return [] }\nfn same(xs: &mut [str]) -> &mut [str] { return xs }\n";
+        for (value, takes, is_new) in [
+            ("names()", true, true),
+            ("keep().names", true, true),
+            ("[str(\"a\")]", true, true),
+            ("(try load())", true, true),
+            ("names().get(0)", false, true),
+            ("xs", true, false),
+            ("same(&mut xs)", true, false),
+            ("ks[0].names", true, false),
+        ] {
+            let src = format!(
+                "{START}fn load() -> [str] fails str {{ return [] }}\nfn main() fails str {{\n    let mut xs = names()\n    let mut ks = [keep()]\n    {value}.|\n}}\n"
+            );
+            let found = labels(&src);
+            let has = |name: &str| found.iter().any(|l| l == name);
+            assert_eq!((has("pop"), has("remove")), (takes, takes), "{value}");
+            for name in [
+                "push", "insert", "append", "extend", "clear", "reverse", "truncate",
+            ] {
+                assert_eq!(has(name), !is_new, "{value}.{name}");
+            }
+        }
+        let own = labels(&format!("{START}fn main() {{\n    print(keep().|)\n}}\n"));
+        assert!(own.contains(&"grow".to_string()), "{own:?}");
+    }
+
     /// The methods that change a list, and the one that goes through the keys of a map.
     #[test]
     fn methods_that_change_a_list() {
@@ -8085,7 +8226,9 @@ fn return_it() {}
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
+            include_str!("../tests/programs/if_let_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
@@ -8417,7 +8560,8 @@ fn return_it() {}
             "parse_float",
             "bytes",
         ];
-        // Only text that can change has the two that add to it, and `reserve`.
+        // Only text that can change has the two that add to it, and `reserve`. A new value is gone after the
+        // statement, so adding to it does nothing.
         for (ty, line, adds, copies) in [
             ("str", "s.|", true, true),
             ("&mut str", "s.|", true, false),
@@ -8425,7 +8569,7 @@ fn return_it() {}
             ("&mut &str", "s.|", false, false),
             ("&[str]", "s[0].|", false, true),
             ("&str", "\"a,b\".|", false, true),
-            ("&str", "s.replace(from: \"a\", to: \"b\").|", true, true),
+            ("&str", "s.replace(from: \"a\", to: \"b\").|", false, true),
         ] {
             let mut found = at(ty, line);
             assert_eq!(found.last().is_some_and(|l| l == "copy"), copies, "{line}");
@@ -10588,10 +10732,14 @@ fn main() {
         }
         // Only the library itself can have a function with the name of a built-in one, or a public
         // function that takes a pointer of C.
-        let allowed = ["cannot redefine built-in function", "is `pub`, but it has a C pointer in it"];
+        let allowed = [
+            "cannot redefine built-in function",
+            "is `pub`, but it has a C pointer in it",
+        ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();
-            p.get("severity").as_usize() == Some(1) && !allowed.iter().any(|text| message.contains(text))
+            p.get("severity").as_usize() == Some(1)
+                && !allowed.iter().any(|text| message.contains(text))
         };
         let files = Mutex::new(library_files());
         let (warnings, shown) = (Mutex::new(0), Mutex::new(0));
