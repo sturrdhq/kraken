@@ -12,15 +12,21 @@ use super::stmts::is_assignable;
 use crate::types::{NOTHING, version_name};
 use std::collections::BTreeSet;
 
-/// How deep the types of one version can nest, how long its name can get, and how many versions one
-/// declaration can have. Only generics that would expand forever get this far.
+/// How deep the types of one version can nest, and how long its name can get. Generics that would expand
+/// forever always get this far, because there are only so many types up to a certain depth.
 const MAX_NESTING: usize = 48;
 const MAX_NAME: usize = 2000;
-const MAX_VERSIONS: usize = 2000;
-/// How much code all versions of a program can be together, in bytes. Many declarations that need new
-/// versions of each other would take all the memory before one of them has too many. The largest program
-/// of this project has 711 versions, and gets to 1.6 MB.
-const MAX_WRITTEN: usize = 20_000_000;
+/// How many versions of types can be inside each other, each as a field of the one before. The compiler
+/// goes as deep, and its stack has room for more than twice as many.
+const MAX_INSIDE: usize = 3000;
+/// Versions with deeper types than this are checked before all others. So a program that needs endless
+/// versions gets to the limit soon, and not after all the versions with fewer levels, which can be
+/// millions. A normal program doesn't have any that are this deep.
+const DEEP: usize = 8;
+/// How much code all versions of a program can be together, in bytes. This is only for a program that
+/// has an end, but far too many versions. One with 300 types, each of them in two collections and sorted,
+/// gets to 15 MB.
+pub(super) const MAX_WRITTEN: usize = 200_000_000;
 /// What a version needs besides its code, for its signature and its places in the lists.
 const VERSION_SIZE: usize = 500;
 /// What `sync.catch_panic` is for a function without a result.
@@ -853,37 +859,36 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// True if there is room for one more version, of the code at `code`. Reports generics that would
+    /// True if there is room for one more version, with `code` bytes of code. Reports generics that would
     /// expand forever.
-    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span, code: Span) -> bool {
+    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span, code: usize) -> bool {
         if self.registry.refused.contains(name) {
             return false;
         }
-        if self.too_many.is_some() {
-            self.registry.refused.insert(name.to_string());
-            return false;
-        }
-        let versions = self.versions.entry(template.to_string()).or_default();
-        *versions += 1;
-        let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
-        if deepest <= MAX_NESTING && name.len() <= MAX_NAME && *versions <= MAX_VERSIONS {
+        if self.over_limit.is_none() {
+            *self.versions.entry(template.to_string()).or_default() += 1;
             // Every expression keeps its type, so code with long types takes more memory.
-            let code = (code.end - code.start) * (1 + name.len() / 20);
-            self.written += VERSION_SIZE + name.len() + code;
-            if self.written > MAX_WRITTEN {
-                self.registry.refused.insert(name.to_string());
-                self.too_many = Some(self.too_many_versions(span));
-                return false;
-            }
-            return true;
+            self.written += VERSION_SIZE + name.len() + code * (1 + name.len() / 50);
+            let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
+            let is_endless = deepest > MAX_NESTING || name.len() > MAX_NAME || self.types_inside > MAX_INSIDE;
+            let found = if is_endless {
+                Diagnostic::error(format!("`{template}` requires infinitely many generic versions"), span)
+                    .with_code("endless-versions")
+                    .with_note("each version instantiates another with a deeper type")
+            } else if self.written > MAX_WRITTEN {
+                self.too_many_versions(span)
+            } else {
+                return true;
+            };
+            let mut all = self.diagnostics.clone();
+            add_new_places(&mut all, self.in_versions.iter().cloned());
+            all.push(match self.origin {
+                Some(origin) if !self.alone => found.with_label(origin.span, origin.label).with_origin(origin.span),
+                _ => found,
+            });
+            self.over_limit = Some(all);
         }
         self.registry.refused.insert(name.to_string());
-        if self.endless.insert(template.to_string()) {
-            let found = Diagnostic::error(format!("`{template}` requires infinitely many generic versions"), span)
-                .with_code("endless-versions")
-                .with_note("each version instantiates another with a deeper type");
-            self.report(found);
-        }
         false
     }
 
@@ -906,12 +911,18 @@ impl<'p> ProgramChecker<'p> {
         let Some(item) = self.templates.types.get(template).copied() else {
             return;
         };
-        let code = match item {
-            Item::Struct(s) => s.span,
-            Item::Enum(e) => e.span,
+        // The methods aren't a part of it. Each has versions of its own.
+        let size = |span: Span, methods: &[FnDecl]| {
+            let of_methods: usize = methods.iter().map(|m| m.span.end - m.span.start).sum();
+            (span.end - span.start).saturating_sub(of_methods)
+        };
+        let (code, declared) = match item {
+            Item::Struct(s) => (size(s.span, &s.methods), s.name.span),
+            Item::Enum(e) => (size(e.span, &e.methods), e.name.span),
             Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
         };
-        if !self.has_room(&name, template, &args, span, code) {
+        let place = if span == Span::default() { declared } else { span };
+        if !self.has_room(&name, template, &args, place, code) {
             return;
         }
         let params = self.registry.generic_types[template].clone();
@@ -940,7 +951,9 @@ impl<'p> ProgramChecker<'p> {
                     methods: Vec::new(),
                     span: s.span,
                 };
+                self.types_inside += 1;
                 self.as_version(&env, &name, origin, |me| me.resolve_fields(&decl));
+                self.types_inside -= 1;
                 Item::Struct(decl)
             }
             Item::Enum(e) => {
@@ -962,7 +975,9 @@ impl<'p> ProgramChecker<'p> {
                     methods: Vec::new(),
                     span: e.span,
                 };
+                self.types_inside += 1;
                 self.as_version(&env, &name, origin, |me| me.resolve_variants(&decl));
+                self.types_inside -= 1;
                 Item::Enum(decl)
             }
             Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
@@ -1003,7 +1018,8 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let all: Vec<Type> = owner_args.into_iter().chain(args).collect();
-        if !self.has_room(&key, template, &all, origin.span, decl.span) {
+        let place = if origin.span == Span::default() { decl.name.span } else { origin.span };
+        if !self.has_room(&key, template, &all, place, decl.span.end - decl.span.start) {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
@@ -1263,7 +1279,11 @@ impl<'p> ProgramChecker<'p> {
         calls.sort_by_key(|(span, _)| span.start);
         for key in calls.into_iter().map(|(_, key)| key).chain(findings.equals) {
             if let Some(version) = self.waiting.remove(&key) {
-                self.used.push_back(version);
+                if version.env.values().any(|ty| self.registry.nesting(ty) > DEEP) {
+                    self.used.push_front(version);
+                } else {
+                    self.used.push_back(version);
+                }
             }
         }
     }
@@ -1275,7 +1295,7 @@ impl<'p> ProgramChecker<'p> {
         let ordinary = functions.len();
         let used_types = loop {
             while let Some(mut v) = self.used.pop_front() {
-                if self.too_many.is_some() {
+                if self.over_limit.is_some() {
                     self.used.clear();
                     break;
                 }
@@ -1297,16 +1317,10 @@ impl<'p> ProgramChecker<'p> {
             self.in_versions
                 .extend(self.in_types.remove(name).unwrap_or_default());
         }
-        // Something was refused, so there is always an error, even if it was only for a wrong guess.
-        self.diagnostics.extend(self.too_many.take());
         let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
-        for d in std::mem::take(&mut self.in_versions) {
-            if !self.diagnostics.iter().any(|old| old.span == d.span) {
-                self.diagnostics.push(d);
-            }
-        }
-        if !self.diagnostics.is_empty() {
+        add_new_places(&mut self.diagnostics, std::mem::take(&mut self.in_versions));
+        if !self.diagnostics.is_empty() || self.over_limit.is_some() {
             return;
         }
         // The later stages go through the groups in the order that this gives them.
@@ -1381,24 +1395,42 @@ impl<'p> ProgramChecker<'p> {
     ///
     /// Mistakes that depend on the actual type are left for the versions that are used.
     pub(super) fn check_generics_alone(&mut self) {
-        let with_borrow = self.check_alone(true);
+        let mut with_borrow = self.check_alone(true);
+        if self.stopped_with(&mut with_borrow) {
+            return;
+        }
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
         self.registry.taken_out = with_borrow.registry.taken_out;
-        let plain = self.check_alone(false);
+        let mut plain = self.check_alone(false);
+        if self.stopped_with(&mut plain) {
+            return;
+        }
         let stand_ins = &plain.registry.stand_ins;
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        for d in missing_from.chain(certain).chain(plain.too_many) {
+        for d in missing_from.chain(certain) {
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
         }
     }
 
+    /// True if a check with stand-ins got to a limit. Then only that is reported, because the rest of the
+    /// generic code wasn't checked, and what was found before could be a mistake only for the stand-in.
+    fn stopped_with(&mut self, alone: &mut Self) -> bool {
+        let limit = alone.over_limit.take().and_then(|mut found| found.pop());
+        let is_over = limit.is_some();
+        if is_over {
+            self.over_limit = Some(self.diagnostics.iter().cloned().chain(limit).collect());
+        }
+        is_over
+    }
+
     fn check_alone(&self, holds_borrow: bool) -> Self {
         let mut alone = ProgramChecker {
             registry: self.registry.clone(),
             templates: self.templates.clone(),
+            written: self.written,
             alone: true,
             ..ProgramChecker::default()
         };
@@ -1469,6 +1501,15 @@ impl<'p> ProgramChecker<'p> {
             .diagnostics
             .sort_by(|a, b| (a.span.start, &a.message).cmp(&(b.span.start, &b.message)));
         alone
+    }
+}
+
+/// Adds the mistakes in versions, but only one for each place.
+fn add_new_places(all: &mut Vec<Diagnostic>, in_versions: impl IntoIterator<Item = Diagnostic>) {
+    for d in in_versions {
+        if !all.iter().any(|old| old.span == d.span) {
+            all.push(d);
+        }
     }
 }
 

@@ -39,11 +39,13 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) written_out: Vec<Item>,
     /// How many versions each generic declaration has.
     pub(super) versions: HashMap<String, usize>,
-    /// Generic declarations that would need endless versions.
-    pub(super) endless: HashSet<String>,
-    /// How much code all versions together are, and the error once that is too much.
+    /// How much code all versions together are.
     pub(super) written: usize,
-    pub(super) too_many: Option<Diagnostic>,
+    /// How many versions of types are being written out now, each for a field of the one before.
+    pub(super) types_inside: usize,
+    /// The error for the version that went over a limit, after every mistake that was found before it. No
+    /// other version is written out after that, so later mistakes can be consequences.
+    pub(super) over_limit: Option<Vec<Diagnostic>>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -116,6 +118,9 @@ impl<'p> ProgramChecker<'p> {
             self.finish_generics(program, checked);
         } else {
             self.finish_loops(program, checked);
+        }
+        if let Some(found) = self.over_limit.take() {
+            self.diagnostics = found;
         }
     }
 

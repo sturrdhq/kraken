@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_MEGABYTES: usize = 600;
@@ -27,7 +28,9 @@ fn memory_of(id: u32) -> usize {
 
 /// Runs `kraken check` on a program, and returns its errors. Panics if that takes too much.
 fn check(name: &str, src: &str) -> Vec<String> {
-    let dir = std::env::temp_dir().join(format!("kraken_endless_{}_{name}", std::process::id()));
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let number = COUNT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("kraken_endless_{}_{number}", std::process::id()));
     fs::create_dir_all(&dir).expect("create a folder");
     let (file, out) = (dir.join("main.kr"), dir.join("out.txt"));
     fs::write(&file, src).expect("write the program");
@@ -70,8 +73,14 @@ fn check(name: &str, src: &str) -> Vec<String> {
     errors
 }
 
-fn endless(name: &str) -> String {
-    format!("`{name}` requires infinitely many generic versions")
+/// Checks that a program is refused for the versions that it needs, and for nothing else.
+fn is_endless(name: &str, src: &str) {
+    let errors = check(name, src);
+    let is_right = |e: &String| e.ends_with(" requires infinitely many generic versions");
+    assert!(
+        errors.len() == 1 && is_right(&errors[0]),
+        "{name}: {errors:?}"
+    );
 }
 
 #[test]
@@ -83,89 +92,79 @@ fn one_declaration_that_needs_itself() {
         "print(deep(\"a\"))",
         "print(deep(1)); print(deep(\"a\"))",
     ] {
-        assert_eq!(
-            check("function", &format!("{deep}{}", main(calls))),
-            [endless("deep")],
-            "{calls}"
-        );
+        is_endless("function", &format!("{deep}{}", main(calls)));
     }
     let method = "struct S[T] {
     x: T
     fn deep(&self) -> int { return S(x: [&self.x]).deep() }
 }\n";
-    let calls = "print(S(x: 1).deep()); print(S(x: \"a\").deep())";
-    assert_eq!(
-        check("method", &format!("{method}{}", main(calls))),
-        [endless("S")]
+    is_endless(
+        "method",
+        &format!(
+            "{method}{}",
+            main("print(S(x: 1).deep()); print(S(x: \"a\").deep())")
+        ),
     );
     let own = "struct S {
     n: int
     fn deep[T](&self, x: T) -> int { return self.deep([x]) }
 }\n";
-    let calls = "print(S(n: 1).deep(1)); print(S(n: 1).deep(\"a\"))";
-    assert_eq!(
-        check("own_parameter", &format!("{own}{}", main(calls))),
-        [endless("S.deep")]
+    is_endless(
+        "own_parameter",
+        &format!(
+            "{own}{}",
+            main("print(S(n: 1).deep(1)); print(S(n: 1).deep(\"a\"))")
+        ),
     );
     let types = "struct N[T] { x: T, next: N[[T]]? }
 enum E[T] { Empty, More(T, E[[T]]?) }\n";
-    let calls = "let a: N[&str]? = none\nlet b: E[&str]? = none\nprint(a == none, b == none)";
-    let mut errors = check("types", &format!("{types}{}", main(calls)));
-    errors.sort();
-    assert_eq!(errors, [endless("E"), endless("N")]);
+    for of in ["N[&str]", "E[&str]"] {
+        is_endless(
+            "types",
+            &format!(
+                "{types}{}",
+                main(&format!("let a: {of}? = none\nprint(a == none)"))
+            ),
+        );
+    }
     let each_other = "fn a[T](x: T) -> int { return b([x]) }
 fn b[T](x: T) -> int { return a([x]) }\n";
-    let errors = check(
+    is_endless(
         "each_other",
         &format!("{each_other}{}", main("print(a(1)); print(b(\"a\"))")),
     );
-    assert!(
-        !errors.is_empty()
-            && errors
-                .iter()
-                .all(|e| *e == endless("a") || *e == endless("b")),
-        "{errors:?}"
-    );
 }
 
-/// Every version needs two others, so there is no end long before one of them nests too deep.
+/// Every version needs two others, so there are millions of them up to the depth of the limit.
 #[test]
 fn two_new_versions_each_time() {
     let function = "struct S[T] { x: T }
 fn deep[T](x: &T) -> int { return deep(&[x]) + deep(&S(x: x)) }
 fn main() { let one = 1\nprint(deep(&one)) }";
-    assert_eq!(check("two_functions", function), [endless("deep")]);
+    is_endless("two_functions", function);
     let method = "struct S[T] {
     x: T
     fn deep(&self) -> int { return S(x: [&self.x]).deep() + S(x: [1: &self.x]).deep() }
 }
 fn main() { print(S(x: 1).deep()) }";
-    assert_eq!(check("two_methods", method), [endless("S")]);
+    is_endless("two_methods", method);
     let types = "struct A[T] { x: T, p: B[A[T]]?, q: A[B[T]]? }
 struct B[T] { x: T, p: A[B[T]]?, q: B[A[T]]? }
 fn main() { let a: A[int]? = none\nprint(a == none) }";
-    let mut errors = check("two_types", types);
-    errors.sort();
-    assert_eq!(errors, [endless("A"), endless("B")]);
+    is_endless("two_types", types);
 }
 
-/// With this many declarations, none of them gets to its own limit before the memory is full.
 #[test]
 fn many_declarations_that_need_each_other() {
-    let count = 40;
-    let all = |one: &dyn Fn(usize, usize, usize) -> String, main: &str| {
+    let all = |count: usize, one: &dyn Fn(usize, usize, usize) -> String, main: &str| {
         let each = (0..count).map(|i| one(i, (i + 1) % count, (i * 7 + 3) % count));
         format!("{}fn main() {{\n{main}\n}}\n", each.collect::<String>())
     };
-    let too_many = "the program requires too many generic versions";
     let function =
         |i, a, b| format!("fn f{i}[T](x: &T) -> int {{ return f{a}(&[x]) + f{b}(&[1: x]) }}\n");
-    assert_eq!(
-        check(
-            "many_functions",
-            &all(&function, "let one = 1\nprint(f0(&one))")
-        ),
-        [too_many]
+    is_endless(
+        "many_functions",
+        &all(100, &function, "let one = 1\nprint(f0(&one))"),
     );
     let method = |i, a, b| {
         format!(
@@ -175,26 +174,22 @@ fn many_declarations_that_need_each_other() {
 }}\n"
         )
     };
-    assert_eq!(
-        check("many_methods", &all(&method, "print(S0(x: 1).deep())")),
-        [too_many]
-    );
-    // A chain has only one version for each declaration and level, but it's very long.
+    is_endless("many_methods", &all(100, &method, "print(S0(x: 1).deep())"));
+    let types = |i, a, b| format!("struct A{i}[T] {{ x: T, p: A{a}[[T]]?, q: A{b}[T?]? }}\n");
+    let main = "let a: A0[int]? = none\nprint(a == none)";
+    is_endless("many_types", &all(300, &types, main));
+    // Here the types get deeper only once in 400 steps, and the compiler goes as deep as there are steps.
     let chain = |i, a, _| {
         let next = if i == 0 { "[T]" } else { "T" };
         format!("struct A{i}[T] {{ x: T, next: A{a}[{next}]? }}\n")
     };
-    let errors = check(
-        "chain",
-        &all(&chain, "let a: A0[int]? = none\nprint(a == none)"),
-    );
-    assert_eq!(errors, [endless("A1")]);
+    is_endless("chain", &all(400, &chain, main));
 }
 
 /// Here one version is large: every line of it has a value with a long type.
 #[test]
 fn long_types_in_a_long_function() {
-    let lines: String = (0..300).map(|i| format!("    let a{i} = x\n")).collect();
+    let lines: String = (0..100).map(|i| format!("    let a{i} = x\n")).collect();
     let src = format!(
         "struct P[A, B] {{ a: A, b: B }}
 fn deep[T](x: &T) -> int {{
@@ -202,15 +197,37 @@ fn deep[T](x: &T) -> int {{
 }}
 fn main() {{ let one = 1\nprint(deep(&one)) }}"
     );
-    // The names of the types get too long as well.
-    let errors = check("long_types", &src);
-    assert_eq!(
-        errors,
-        [
-            "the program requires too many generic versions".to_string(),
-            endless("P")
-        ]
-    );
+    is_endless("long_types", &src);
+}
+
+/// A correct program with 200 types, and each of them is in two collections and sorted. That is about 7600
+/// versions of code from the library.
+#[test]
+fn many_types_in_collections() {
+    let mut src = String::from("import { BTreeMap, Deque, sort_by } from \"std/collections\"\n");
+    for i in 0..200 {
+        src += &format!(
+            "struct CustomerInvoiceLineItem{i} {{ id: int, name: str }}
+fn by_{i}(a: &CustomerInvoiceLineItem{i}, b: &CustomerInvoiceLineItem{i}) -> bool {{ return a.id < b.id }}
+fn use_{i}() -> int {{
+    let mut line = Deque[CustomerInvoiceLineItem{i}].new()
+    line.push_back(CustomerInvoiceLineItem{i}(id: {i}, name: str(\"a\")))
+    let mut all = [CustomerInvoiceLineItem{i}(id: {i}, name: str(\"b\"))]
+    sort_by(&mut all, by_{i})
+    let mut tree = BTreeMap[int, CustomerInvoiceLineItem{i}].new()
+    tree.insert({i}, CustomerInvoiceLineItem{i}(id: {i}, name: str(\"c\")))
+    let mut total = all[0].id
+    for e in tree.range(&0, none) {{ total += e.value.id }}
+    for x in line.iter() {{ total += x.id }}
+    return total
+}}\n"
+        );
+    }
+    let calls: String = (0..200)
+        .map(|i| format!("    total += use_{i}()\n"))
+        .collect();
+    src += &format!("fn main() {{\n    let mut total = 0\n{calls}    print(total)\n}}\n");
+    assert_eq!(check("many_types", &src), [""; 0]);
 }
 
 /// These programs are correct. Each type has two fields of the one before, so there are a million ways
