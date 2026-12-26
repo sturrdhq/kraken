@@ -253,6 +253,18 @@ def check_jumps(out):
     return problems
 
 
+def check_split(out):
+    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right."""
+    m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    accepted, refused, tests, private, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if accepted * 3 < accepted + refused or not tests or not private or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
 def check_deep(out):
     """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
     return check_stored(out, least=0.3)
@@ -538,6 +550,11 @@ def main():
             "rustfuzz",
             [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
             check_rust,
+        ),
+        (
+            "splitfuzz",
+            [py, os.path.join(FUZZ_DIR, "splitfuzz.py"), kraken, os.path.join(tmp, "split"), str(seed), str(cnt(15, 4))],
+            check_split,
         ),
         (
             "callfuzz",

@@ -46,6 +46,7 @@ fn bump(a: &mut Note, n: int) -> int { a.n += n; print("bump", a.n); return n }
 fn sum(xs: &[Note], n: int) -> int { let mut s = n; for x in xs { s += x.n }; print("sum", s); return s }
 fn eat(a: Note) { print("eat", a.n) }
 fn yes(n: int) -> bool { return n % 2 == 0 }
+fn step(w: &mut int) -> bool { *w += 1; print("step", *w); return *w < 4 }
 '''
 RUST = r'''#![allow(warnings)]
 struct Note { n: i64 }
@@ -66,6 +67,7 @@ fn bump(a: &mut Note, n: i64) -> i64 { a.n += n; println!("bump {}", a.n); n }
 fn sum(xs: &[Note], n: i64) -> i64 { let mut s = n; for x in xs { s += x.n } println!("sum {s}"); s }
 fn eat(a: Note) { println!("eat {}", a.n) }
 fn yes(n: i64) -> bool { n % 2 == 0 }
+fn step(w: &mut i64) -> bool { *w += 1; println!("step {}", *w); *w < 4 }
 '''
 
 
@@ -215,7 +217,10 @@ class Program:
             state = self.jumps, set(self.gone), self.n; self.in_while = wrong; k, s = self.bool(d); self.in_while = before[1]
             if (self.jumps > state[0]) == wrong and (not wrong or re.search(r'\b(break|continue) \}', k)): break
             self.jumps, self.gone, self.n = state
-        self.line(f'while {w} < 3 && {k} {{', f'while {w} < 3 && {s} {{'); self.depth += 1; self.line(f'{w} += 1', f'{w} += 1;'); self.depth -= 1
+        # The condition can also be only a call, or begin with `!`. A call that counts ends the loop.
+        o = self.r.randrange(6); step = f'step(&mut {w})'
+        if o < 2 or wrong: self.line(f'while {w} < 3 && {k} {{', f'while {w} < 3 && {s} {{'); self.depth += 1; self.line(f'{w} += 1', f'{w} += 1;'); self.depth -= 1
+        else: a, b = [[step, f'!!{step}', f'{step} && ({c} || !{c})', f'!(!{step} || {c})'][o - 2] for c in (k, s)]; self.line(f'while {a} {{', f'while {b} {{')
         self.block('', '', True); self.line('}', '}')
 
     def write(self, i):
@@ -253,7 +258,10 @@ def one(K, D, seed):
     if left:
         b = f'{D}/{seed}_rust'; x = subprocess.run(['rustc', '--edition', '2024', '-o', b, f], capture_output=True, text=True, errors='replace')
         if x.returncode: return n, [f'{seed} RUST refuses {f}: {x.stderr[:200]}'], why
-        x = subprocess.run([b], capture_output=True, text=True, timeout=60); os.remove(b); right = parts(x.stdout)
+        try: x = subprocess.run([b], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired: return n, [f'{seed} RUST does not end in 60 s: {f}'], why
+        finally: os.remove(b)
+        right = parts(x.stdout)
         if x.returncode: return n, [f'{seed} RUST stops in {f}: {x.stderr[:200]}'], why
     # Kraken gets all of them, and what it accepts runs. An error can hide another one, so what is accepted is checked again without the rest.
     mine = dict(all_); refused = {}

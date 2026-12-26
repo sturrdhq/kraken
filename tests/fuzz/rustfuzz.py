@@ -198,6 +198,8 @@ class Program:
             elif o == 2: k, s = self.text(d); self.line(f'{v} = str({k})', f'{v} = {s}.to_string();')
             elif o == 3: k, s = self.char(1); self.line(f'{v}.push({k})', f'{v}.push({s});')
             else: k, s = self.without(v, lambda: self.text(d)); self.line(f'{v}.push_str({k})', f'{v}.push_str({s});')
+            # A text that is put into itself again and again would soon be too long.
+            self.line(f'if {v}.len() > 60 {{ {v} = str("long") }}', f'if {v}.len() > 60 {{ {v} = "long".to_string(); }}')
         elif w < 12:
             T = r.choice([*INTS, 'float', 'bool', 'char', 'str', 'str', 'str']); v = self.name('v')
             k, s = self.int(T, d) if T in INTS else self.owned(d) if T == 'str' else getattr(self, T)(d)
@@ -223,12 +225,35 @@ class Program:
             i = self.name('j'); self.block(f'for {i} in 0..{(n := r.randrange(1, 4))} {{', f'for {i} in 0..{n}i64 {{', [('int', i)]); self.line('}', '}')
 
     def write(self, i):
+        ks, ss, names = constants(self.r, i) if self.r.random() < .4 else ('', '', [])
+        for n, T in names: self.vars[T].append(n)
+        if ks: self.vars['str'].append(f'C{i}_text')
         for T in ('int', 'str', 'str', self.r.choice(list(INTS)), 'float'):
             v = self.name('v'); k, s = self.int_literal(T) if T in INTS else self.owned(1) if T == 'str' else self.float(0); self.line(f'let mut {v} = {k}', f'let mut {v} = {s};'); self.vars[T].append(v)
         while self.left > 0: self.statement()
         for T, vs in self.vars.items():
             for v in vs: self.line(f'print("{"F" if T == "float" else v}", {v})', f'println!("{"F" if T == "float" else v} {{}}", {v});')
-        return tuple(f'fn go_{i}() {{\n' + '\n'.join(x) + '\n}\n' for x in (self.k, self.s))
+        return tuple(c + f'fn go_{i}() {{\n' + '\n'.join(x) + '\n}\n' for c, x in ((ks, self.k), (ss, self.s)))
+
+
+def constants(r, i):
+    """Some `const` at the top of the file, also from other ones that come later. Rust can't call most methods there, so only operators."""
+    p = Program(r); names = []; out = []
+    def number(T, d):
+        mine = [n for n, t in names if t == T]; rust, bits, _ = INTS[T]
+        if d == 0: return (lambda v: (v, v))(r.choice(mine)) if mine and r.random() < .6 else p.int_literal(T)
+        (k, s), (k2, s2), w = number(T, d - 1), number(T, d - 1), r.randrange(8)
+        if w < 3: o = r.choice('|^&'); return f'({k} {o} {k2})', f'({s} {o} {s2})'
+        if w == 3: return f'(~{k})', f'(!{s})'
+        if w == 4: o, n = r.choice(['<<', '>>']), r.randrange(bits); return f'({k} {o} {n})', f'({s} {o} {n})'
+        if w == 5: U = r.choice(list(INTS)); k, s = number(U, d - 1); return f'({k} as {T})', f'({s} as {rust})'
+        if w == 6: o = r.choice(['<', '==', '>=', '!=']); k3, s3 = number(T, 0); return f'({k} {o} {k2} ? {k3} : {k2})', f'(if {s} {o} {s2} {{ {s3} }} else {{ {s2} }})'
+        n = r.randrange(1, 100); o = r.choice('/%'); return f'({k} {o} {n})', f'({s} {o} {n})'
+    for j in range(5): T = r.choice(list(INTS)); k, s = number(T, 3); n = f'C{i}_{j}'; out.append((f'const {n}: {T} = {k}\n', f'const {n}: {INTS[T][0]} = {s};\n')); names.append((n, T))
+    T = r.choice(list(INTS)); items = [number(T, 1) for _ in range(3)]; n = f'C{i}_list'; out.append((f'const {n}: [{T}; 3] = [{", ".join(k for k, _ in items)}]\n', f'const {n}: [{INTS[T][0]}; 3] = [{", ".join(s for _, s in items)}];\n'))
+    t = quoted(r.choice(TEXTS)); out.append((f'const C{i}_text: &str = {t}\n', f'const C{i}_text: &str = {t};\n')); out.append((f'const C{i}_item: {T} = {n}[{(at := r.randrange(3))}]\n', f'const C{i}_item: {INTS[T][0]} = {n}[{at}];\n'))
+    # The order in the file makes no difference.
+    r.shuffle(out); return ''.join(k for k, _ in out), ''.join(s for _, s in out), names + [(f'C{i}_item', T)]
 
 
 def file_of(name, shared, programs, which):
@@ -259,7 +284,9 @@ def one(K, D, seed):
     f, starts = file_of(f'{D}/{seed}.rs', RUST, all_, 1); b = f'{D}/{seed}_rust'
     x = subprocess.run(['rustc', '--edition', '2024', '-C', 'opt-level=1', '-o', b, f], capture_output=True, text=True, errors='replace')
     if x.returncode: return 0, [f'{seed} RUST refuses {f}: ' + ' '.join(re.findall(r'^error.*', x.stderr, re.M))[:300]]
-    x = subprocess.run([b], capture_output=True, timeout=60); os.remove(b)
+    try: x = subprocess.run([b], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired: return 0, [f'{seed} RUST does not end in 60 s: {f}']
+    finally: os.remove(b)
     if x.returncode: return 0, [f'{seed} RUST stops in {f}: {x.stderr.decode(errors="replace")[:300]}']
     right = parts(x.stdout.decode()); left = dict(all_)
     # The output with the address checker is read as text, where Python makes one `\n` of each `\r\n` and `\r`.

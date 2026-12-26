@@ -16,11 +16,14 @@ a variable, a list, a map or a field outside.
 A function can make the value and give it back in many ways: with `return`, with `return try ..`, as an optional, or as an error with
 `fail`. The mistake can also be in there: the value points to a text of the function itself, or the text is changed before the value
 goes back, or the `from` names another parameter. What was read at the end is printed, or it leaves with `return` or `fail` as a text.
-In some programs the new value owns its text, and the mistake is to keep a pointer to it until the value is gone.
+In some programs the new value owns its text, and the mistake is to keep a pointer to it until the value is gone. Or the value lives
+only in a branch, because a `when` takes it out of its enum or a block gives it a name, and a pointer into it leaves as the value of the
+branch and is used at once: `show(when make() { Has(q) { &q.v } Nil { "" } })`.
 
 Each choice gives a wrong program, which the compiler has to refuse, and two safe ones that it has to accept:
 - beside: the same, but the change is made to another value, or the function has no mistake.
 - before: the change is made before the value is made.
+For a pointer that leaves a branch, the first is the same with a pointer to a value outside, and the second gives a copy of the text.
 
 Usage: newfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for each of `count`. `-v` shows why safe programs were refused.
 `-s` makes each wrong program that was accepted as small as it can, and shows each form once."""
@@ -150,8 +153,45 @@ READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 
          'if K.ends_with(f"{(I)}"[..].slice(1, 1) else "") { print("<", "' + TEXT + '") }', 'when keep(K, I) { "' + TEXT + '" { print("<", "' + TEXT + '") } _ { print("<", "another") } }',
          'when K[..] { "" { } _ { let k = K; C; print("<", k) } }', 'print("<", (K == keep("' + TEXT + '", I) ? "' + TEXT + '" : "another"))']
 
+# A branch in which the value E gets the name X, and B is what leaves it. The first two need an enum. `$` is what the other branch gives.
+BRANCHES = ['(when E { Has(X) { B } Nil { $ } })', '(when E { Nil { return } Has(X) { let b = B; b } })', '(when Ex.Has(E) { Has(X) { B } Nil { $ } })', '(when Ex.Has(E) { Nil { $ } Has(X) { let b = B; b } })',
+            '(when Ex.Has(Ex.Has(E)) { Has(o) { when o { Has(X) { B } Nil { $ } } } Nil { $ } })', '{ let X = E; B }', '(if yes() { let X = E; B } else { $ })', '(yes() ? { let X = E; B } : $)', '(when m { 0 { let X = E; B } _ { $ } })',
+            '(yes() ? (when Ex.Has(E) { Has(X) { B } Nil { $ } }) : $)', '(when (may(Ex.Has(E)) else { return }) { Has(X) { B } Nil { $ } })']
+# More readers for what comes out of a branch.
+DIRECT = ['show(K, I)', 'print("<", K)', 'print("<", same(K))', 'print("<", (yes() ? K : ""))', 'for c in K { if c == \'t\' { print("<", "' + TEXT + '") }; break }', 'if K == "' + TEXT + '" { print("<", "' + TEXT + '") }', 'let k = [K]; print("<", k[0])']
+
+
+def branch_program(c, kind, i):
+    """A pointer into a value that lives only in a branch."""
+    V = lambda t, l: re.sub(r'\bV\b', lambda _: t, l); e = f'str("{TEXT}")'; T = 'str'; put = lambda t, **k: re.sub(r'\b[EXCIKB]\b', lambda m: k.get(m[0], m[0]), t)
+    for l in reversed(c['layers']): e = V(e, LAYERS[l][1]).replace('text: P', 'text: "x"'); T = V(T, LAYERS[l][0])
+    top = '' if c['made'] == 'here' else f'fn made_{i}() -> {T} {{ return {e} }}\n'; e = f'made_{i}()' if top else e; layers = c['layers'][c['branch'] < 2:]
+    def inner(e, ptr, k):
+        # Goes from `e` through the layers from `k` on, to the text. `ptr` says that `e` is a pointer.
+        for k in range(k, len(layers)):
+            l, n, at = layers[k], c['ways'][k], lambda: e if ptr else f'&{e}'
+            if l in ('struct', 'closes'): e, ptr = (f'{e}.look()', True) if n % 3 == 0 else (f'{e}.v', False)
+            elif l == 'list': e, ptr = f'{e}[0]' if n % 3 else f'{e}[..][0]', False
+            elif l == 'map': e, ptr = f'{e}[1]', False
+            elif l == 'optional': e, ptr = f'(({at()}) else {{ return }})', True
+            else: return f'(when {at()} {{ Has(r{k}) {{ {inner(f"r{k}", True, k + 1)} }} Nil {{ "" }} }})'
+        n = c['ways'][-1]; return [f'{e}[..]', f'{e}[..]', e if ptr else f'&{e}', f'{e}.trim()', f'{e}.split("zz")[0]', f'({e}.slice(0, 36) else "")'][n]
+    lines = ['let mut m = 0', 'let mut z = 1']
+    if kind == 'beside' or c['outside']: lines.append(f'let own = {e}'); e = '&own' if kind == 'beside' else 'own'
+    b = inner('x', kind == 'beside', 0); other = '""'
+    if kind == 'before': b, other = f'str({b})', 'str("")'
+    K = put(BRANCHES[c['branch']], E=e, X='x', B=b).replace('$', other)
+    if kind == 'before': lines.append(f'let copy = {K}'); K = 'copy[..]'
+    K = put(c['wrap'], E=K, X='x')
+    lines += [put(c['read'], K=K, C='m += 1', I='m'), 'print("m", m, z)']
+    return top + f'fn go_{i}() {{\n' + ''.join(f'    {l}\n' for l in lines) + '}\n'
+
 
 def pick(r):
+    if r.random() < .15:
+        layers = r.choices(list(LAYERS), [3, 1, 2, 2, 3, 1], k=r.choice([0, 1, 1, 2, 2, 3])); branch = r.randrange(len(BRANCHES)) if layers and layers[0] == 'enum' else r.randrange(2, len(BRANCHES))
+        return {'when': 'branch', 'layers': layers, 'branch': branch, 'ways': [r.randrange(6) for _ in range(4)], 'made': r.choice(['here', 'function']), 'outside': r.random() < .3,
+                'wrap': r.choice(['E', 'E', 'E', 'same(E)', 'keep(E, 1)', '(may(E) else { return })', '(yes() ? E : "")', 'Two(v: E, w: 1).v']), 'read': r.choice(READS + DIRECT * 3)}
     layers = r.choices(list(LAYERS), [3, 1, 3, 2, 3, 2], k=r.choice([1, 1, 2, 2, 3])); c = {'layers': layers, 'core': r.choice(['&str', '&str', '&str', 'At', 'At', 'At', 'Edit', 'Edit', 'str']), 'place': r.choice(list(PLACES)), 'change': r.choice(CHANGES)}
     if c['core'] == 'Edit': layers[:] = ['struct' if l == 'closes' else l for l in layers]   # there is only one `&mut`
     # A function that makes it, or all of it in the program itself.
@@ -243,6 +283,7 @@ def fits(out):
     seen = [l[2:] for l in out.splitlines() if l.startswith('< ')]
     return '' if seen == [TEXT] else f'it printed {seen}'
 def programs(c):
+    if c['when'] == 'branch': return lambda i: branch_program(c, 'wrong', i), [(k, lambda i, k=k: branch_program(c, k, i), True, fits) for k in ('beside', 'before')], True
     # What is read through a pointer into the new value can't be kept for longer than the pointer, although the text would still be there.
     sure = c['when'] in ('step', 'end', 'maker', 'gone') or not c['pointer'] and c['core'] != 'Edit'
     # An `else` on a field gives a pointer into the value, so the value needs a name.
@@ -252,6 +293,13 @@ def programs(c):
     return lambda i: program(c, 'wrong', i), [(k, lambda i, k=k: program(c, k, i), sure, fits) for k in ('beside', 'before')], c['when'] not in ('end', 'gone')
 def smaller(c):
     """The same choice with one thing less, or with one part that is simpler."""
+    if c['when'] == 'branch':
+        for k in range(len(c['layers'])):
+            d = {**c, 'layers': c['layers'][:k] + c['layers'][k + 1:], 'ways': c['ways'][:k] + c['ways'][k + 1:] + [1]}
+            if c['branch'] > 1 or d['layers'][:1] == ['enum']: yield {**d, 'ways': [*d['ways'][:3], c['ways'][-1]]}
+        for part, simple in (('branch', 2), ('branch', 5), ('ways', [1, 1, 1, 0]), ('made', 'here'), ('outside', False), ('wrap', 'E'), ('read', DIRECT[0])):
+            if c[part] != simple and not (part == 'branch' and c['branch'] in (2, 5)): yield {**c, part: simple}
+        return
     def without(gone, **more):
         left = [k for k in range(len(c['steps'])) if k not in gone]; step = c['step'] and sum(k < c['step'] for k in left)
         return {**c, 'steps': [c['steps'][k] for k in left], 'of': [c['of'][k] for k in left], 'step': step, **more}
