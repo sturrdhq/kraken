@@ -39,7 +39,7 @@ td.when, td.time { font-variant-numeric: tabular-nums; }
 code, pre { font: 12.5px/1.5 ui-monospace, Menlo, monospace; }
 .run code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .passed { color: var(--good); } .failed, .lost { color: var(--bad); } .running { color: var(--busy); }
-.stopped { color: var(--soft); }
+.stopped, .ended { color: var(--soft); }
 .more td { padding: 4px 8px 20px; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0 12px; }
 dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -57,7 +57,7 @@ a { color: var(--busy); }
   <select id="agent" aria-label="Agent"><option value="">All agents</option></select>
   <select id="state" aria-label="Result">
     <option value="">All results</option><option value="running">Running</option><option value="passed">Passed</option>
-    <option value="failed">Failed</option><option value="stopped">Stopped</option><option value="lost">Cut off</option>
+    <option value="failed">Failed</option><option value="ended">Ended, no test results</option><option value="stopped">Stopped</option><option value="lost">Cut off</option>
   </select>
   <select id="machine" aria-label="Machine"><option value="">All machines</option></select>
   <input id="search" type="search" placeholder="Search commands, branches and failed tests" aria-label="Search">
@@ -72,7 +72,7 @@ a { color: var(--busy); }
 <script>
 const FREE = 6000 // Minutes of one processor that Blacksmith gives each month, the way `blacksmith usage` counts them.
 const MACHINES = { x64: "Linux Intel", arm64: "Linux ARM", mac: "Mac" }
-const WORDS = { running: "Running", passed: "Passed", failed: "Failed", stopped: "Stopped", lost: "Cut off" }
+const WORDS = { running: "Running", passed: "Passed", failed: "Failed", stopped: "Stopped", lost: "Cut off", ended: "Ended" }
 const at = id => document.getElementById(id)
 const open = new Set(), tails = {}
 let data = { runs: [], usage: {} }, shown = ""
@@ -92,8 +92,10 @@ const taken = run => (run.end || (run.state === "running" ? Date.now() / 1000 : 
 const day = run => new Date(run.start * 1000).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })
 function result(run) {
   const word = WORDS[run.state]
-  if (run.passed !== undefined) return `${word}: ${run.failed ? `${run.failed} of ${run.passed + run.failed}` : run.passed} tests`
-  return run.state === "failed" ? `${word}: exit code ${run.code}` : word
+  if (run.failed) return `${word}: ${run.failed} of ${run.passed + run.failed} tests`
+  if (run.state === "passed") return `${word}: ${run.passed} tests`
+  if (run.state === "failed") return `${word}: ${run.code ? `exit code ${run.code}` : "see the output"}`
+  return run.state === "ended" ? `${word}: exit code 0` : word
 }
 function matches(run) {
   const words = [run.command, run.branch, run.commit, run.agent, ...(run.failures || [])].join("\n").toLowerCase()
