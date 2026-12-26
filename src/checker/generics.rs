@@ -938,7 +938,7 @@ impl<'p> ProgramChecker<'p> {
         let (code, declared) = match item {
             Item::Struct(s) => (size(s.span, &s.methods), s.name.span),
             Item::Enum(e) => (size(e.span, &e.methods), e.name.span),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return,
         };
         let place = if span == Span::default() { declared } else { span };
         if !self.has_room(&name, template, &args, place, code) {
