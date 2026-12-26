@@ -204,6 +204,49 @@ fn main() {
 //>           let list = os.args()
 //>           let args = list.get(1) else { .. }
 
+=== pointer into a temporary value that a method changes
+struct Names {
+    all: [str]
+
+    fn sorted(&mut self) -> &mut Names {
+        self.all.reverse()
+        return self
+    }
+
+    fn copied(&self) -> Names { return Names(all: self.all.copy()) }
+
+    fn first(&self) -> &str? { return self.all.get(0) }
+}
+
+fn make() -> Names { return Names(all: [str("a"), str("b")]) }
+
+fn main() {
+    let a = make().sorted().first() else { return }
+    let b = make().copied().first() else { return }
+    print(a, b)
+}
+//> error: this value is gone after this statement, but `a` still needs it
+//>   --> main.kr:17:13
+//>    |
+//> 17 |     let a = make().sorted().first() else { return }
+//>    |         -   ^^^^^^ no variable keeps it
+//>    |         |
+//>    |         points into it
+//>    = help: keep the value in a variable first:
+//>            let mut value = make()
+//>            let a = value.sorted().first() else { .. }
+//>
+//> error: this value is gone after this statement, but `b` still needs it
+//>   --> main.kr:18:13
+//>    |
+//> 18 |     let b = make().copied().first() else { return }
+//>    |         -   ^^^^^^^^^^^^^^^ no variable keeps it
+//>    |         |
+//>    |         points into it
+//>    = help: keep the value in a variable first:
+//>            let value = make().copied()
+//>            let b = value.first() else { .. }
+
 === parameter without from
 fn keep(out: &mut [&str], s: &str) { out.push(s) }
 fn main() {}
