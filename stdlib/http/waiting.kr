@@ -39,7 +39,10 @@ enum Storage {
 /// The system reports only in steps of up to 1 to 2 MB what somebody has read. So a visitor with 50 KB/s can look
 /// silent for 20 seconds or more, and somebody who sends slowly can too. When there is too much, these shouldn't lose
 /// their loads because of others who fill the memory on purpose. So the loads are in groups by their size, and the
-/// group that needs the most memory loses some first. To be in another group, those others would have to fill that one.
+/// group that needs the most memory loses some first. That is nearly always the group of those others.
+///
+/// If simply the largest went first, a slow download would be lost as soon as others fill the memory with small answers.
+/// If the one that is silent for the longest time went first, a slow upload would be lost that began before them.
 struct Waiting {
     most: usize
     bytes: usize
