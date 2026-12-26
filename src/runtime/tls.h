@@ -691,7 +691,7 @@ KR_UNUSED static void kr_tls_server_drop(KrTlsServer** at) {
 /* One use of AWS-LC, and what happened. */
 typedef struct KrTlsTry {
     bool writes;
-    bool gathers;   /* what AWS-LC writes waits for `kr_tls_flush` */
+    size_t gathers; /* what AWS-LC writes waits for `kr_tls_flush`. About so many bytes, or 0. */
     bool must_ask;  /* do not rely on events.h */
     KrNetSeen seen; /* before AWS-LC used the connection */
     bool asked;     /* it was really tried, see `kr_tls_receive` */
@@ -784,7 +784,7 @@ KR_UNUSED static int kr_tls_receive(BIO* bio, char* to, int most) {
 }
 
 /* Large answers go to the system in parts of this size, and not one message (16 KB) at a time. */
-#define KR_TLS_GATHER ((size_t)65536)
+#define KR_TLS_GATHER ((size_t)131072)
 
 /* Returns how much the system has taken. -1 means that there is no room now, or an error in
  * `now->system`. */
@@ -810,9 +810,9 @@ KR_UNUSED static int kr_tls_send(BIO* bio, const char* data, int len) {
     /* Half a message may have been sent, so nothing can follow it. */
     if (t->failed[1] != 0) return len;
     /* The order has to stay the same. A task that reads can have something to send too. */
-    if (t->now->gathers || t->out.len > 0) {
+    if (t->now->gathers > 0 || t->out.len > 0) {
         /* A little more than the bytes themselves, because each message also has a head and an end. */
-        if (t->out.cap == 0) kr_text_reserve(&t->out, KR_TLS_GATHER + 1000);
+        if (t->out.cap == 0) kr_text_reserve(&t->out, t->now->gathers + 1000);
         kr_text_add(&t->out, (KrStrView){(const uint8_t*)data, (size_t)len});
         return len;
     }
@@ -1427,7 +1427,8 @@ KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, int64_t limit) {
 }
 
 KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
-    KrTlsTry now = {.writes = true, .gathers = data.len > KR_NET_PART};
+    KrTlsTry now = {.writes = true};
+    if (data.len > KR_NET_PART) now.gathers = data.len < KR_TLS_GATHER ? data.len : KR_TLS_GATHER;
     size_t done = 0;
     size_t flushed = 0;
     while (done < data.len) {
@@ -1440,7 +1441,7 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
         }
         if (n > 0) done += (size_t)n;
         else err = kr_tls_wait(t, &now, limit);
-        if (err == 0 && now.gathers && (done == data.len || done - flushed >= KR_TLS_GATHER)) {
+        if (err == 0 && now.gathers > 0 && (done == data.len || done - flushed >= KR_TLS_GATHER)) {
             err = kr_tls_flush(t, &now, limit);
             flushed = done;
         }
@@ -1451,7 +1452,7 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView data, int64_t limit) {
             return err;
         }
     }
-    if (now.gathers) {
+    if (now.gathers > 0) {
         kr_sys_lock(&t->lock);
         kr_tls_out_drop(t);
         kr_sys_unlock(&t->lock);

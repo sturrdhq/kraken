@@ -3,8 +3,8 @@
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
 //! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c`, `sqlite_test.c`,
-//! `awslc_test.c` and `tls_test.c` mostly check themselves, because they need real files,
-//! programs, threads and connections.
+//! `compress_test.c`, `awslc_test.c` and `tls_test.c` mostly check themselves, because they
+//! need real files, programs, threads and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
@@ -27,6 +27,7 @@ const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
+const COMPRESS_TEST: &str = include_str!("../../scripts/runtime/compress_test.c");
 const AWSLC_TEST: &str = include_str!("../../scripts/runtime/awslc_test.c");
 const TLS_TEST: &str = include_str!("../../scripts/runtime/tls_test.c");
 /// Both of them make their certificates with this.
@@ -1007,6 +1008,8 @@ fn many_tasks_share_a_few_threads() {
         "wakes",
         "blocked",
         "full",
+        "places",
+        "lowered",
         "limits",
         "os_threads",
         "memory",
@@ -1020,6 +1023,8 @@ fn many_tasks_share_a_few_threads() {
         "net_wakes",
         "net_blocked",
         "net_full",
+        "net_places",
+        "net_lowered",
         "net_limits",
         "net_quiet",
     ];
@@ -1114,6 +1119,23 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("os_stack", "stack overflow"),
             ("os_arrays", "stack overflow"),
             ("os_wait", "a task cannot wait until every task has ended"),
+            (
+                "last_place",
+                "too many tasks: all of them wait to start another one",
+            ),
+            // It is a different moment each time.
+            (
+                "places",
+                "too many tasks: all of them wait to start another one",
+            ),
+            (
+                "places",
+                "too many tasks: all of them wait to start another one",
+            ),
+            (
+                "places",
+                "too many tasks: all of them wait to start another one",
+            ),
         ] {
             s.spawn(move || {
                 let got = outcome(Command::new(moved).args(["panic", what]), b"");
@@ -1484,6 +1506,7 @@ fn databases_work() {
         "search",
         "tasks",
         "crash",
+        "gives_up",
     ];
     let check = |name: &str, sqlite: &str, flags: &[&str]| {
         std::thread::scope(|s| {
@@ -1491,7 +1514,7 @@ fn databases_work() {
             s.spawn(|| {
                 let name = &format!("{name}_turns");
                 let flags = &[flags, &["-DKR_TASKS=1", sqlite]].concat();
-                check_modes(dir, name, SQLITE_TEST, flags, &["turns"]);
+                check_modes(dir, name, SQLITE_TEST, flags, &["turns", "gives_up"]);
             });
         });
     };
@@ -1559,6 +1582,96 @@ fn the_declarations_of_sqlite_are_right() {
     std::fs::write(&file, test).unwrap();
     let mut command = Command::new("clang");
     command.args(sqlite::FLAGS).arg("-fsyntax-only").arg(&file);
+    let result = outcome(&mut command, b"");
+    assert_eq!(result, (Some(0), String::new(), String::new()));
+}
+
+/// Compiles libdeflate into this folder.
+fn libdeflate_object(dir: &TempDir, name: &str, flags: &[&str]) -> String {
+    let source = dir.0.join(format!("libdeflate_{name}.c"));
+    let object = source.with_extension("o");
+    std::fs::write(&source, libdeflate::SOURCE).unwrap();
+    let mut command = Command::new("clang");
+    command.args(libdeflate::FLAGS).args(flags).arg("-c");
+    command.arg(&source).arg("-o").arg(&object);
+    assert_eq!(
+        outcome(&mut command, b""),
+        (Some(0), String::new(), String::new())
+    );
+    object.into_os_string().into_string().unwrap()
+}
+
+#[test]
+fn packing_works() {
+    let dir = &TempDir::new("compress");
+    let all = &["there_and_back", "most", "broken", "others", "tasks"];
+    let check = |name: &str, flags: &[&str], library: &[&str], modes: &[&str]| {
+        let object = libdeflate_object(dir, name, library);
+        let flags = &[flags, &[&object]].concat();
+        check_modes(
+            dir,
+            &format!("compress_{name}"),
+            COMPRESS_TEST,
+            flags,
+            modes,
+        );
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check("fast", &["-O3"], &[], all));
+        s.spawn(|| check("sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"], &[], all));
+        s.spawn(|| check("checked", SANITIZE, SANITIZE, all));
+        s.spawn(|| match thread_sanitizer(dir) {
+            // The other modes have only one thread.
+            Some(flags) => check("threads", flags, flags, &["tasks"]),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+/// `compress.h` declares the functions of libdeflate itself. They have to be the real ones.
+#[test]
+fn the_declarations_of_libdeflate_are_right() {
+    let source = std::str::from_utf8(libdeflate::SOURCE).unwrap();
+    let find = |name: &str| {
+        let script = include_str!("../../scripts/runtime/libdeflate.py");
+        let start = script.find(&format!("\n{name} = \"")).unwrap() + name.len() + 5;
+        script[start..].split('"').next().unwrap()
+    };
+    let version = find("VERSION");
+    assert!(source.starts_with(&format!("/* libdeflate {version} in one file")));
+    assert!(source.contains(&format!(
+        "#define LIBDEFLATE_VERSION_STRING\t\"{version}\"\n"
+    )));
+    let about = include_str!("libdeflate/README.md");
+    assert!(about.starts_with(&format!("# libdeflate {version}\n")));
+    assert!(about.contains(&format!("/v{version}.tar.gz>")));
+    assert!(about.contains(&format!("`{}`", find("SHA256"))));
+
+    // The compiler refuses a second declaration that differs from the first.
+    let dir = TempDir::new("libdeflate_names");
+    std::fs::write(dir.0.join("libdeflate.c"), libdeflate::SOURCE).unwrap();
+    let mut test = String::from("#include \"libdeflate.c\"\n");
+    for part in ["kraken_rt", "text", "sys", "compress"] {
+        writeln!(test, "#include \"{part}.h\"").unwrap();
+    }
+    for (ours, real) in [
+        ("KR_DEFLATE_OK", "LIBDEFLATE_SUCCESS"),
+        ("KR_DEFLATE_NO_ROOM", "LIBDEFLATE_INSUFFICIENT_SPACE"),
+    ] {
+        writeln!(
+            test,
+            "_Static_assert((int){ours} == (int){real}, \"{ours}\");"
+        )
+        .unwrap();
+    }
+    test += "int main(void) { return 0; }\n";
+    let file = dir.0.join("names.c");
+    std::fs::write(&file, test).unwrap();
+    let mut command = Command::new("clang");
+    command
+        .args(libdeflate::FLAGS)
+        .args(["-D_GNU_SOURCE", "-fsyntax-only"])
+        .arg(&file);
     let result = outcome(&mut command, b"");
     assert_eq!(result, (Some(0), String::new(), String::new()));
 }

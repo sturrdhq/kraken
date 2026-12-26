@@ -71,6 +71,46 @@ c_test() {
 
 new_job other <<<'fn main() {}'
 
+# ---- programs that take the longest to compile ----
+# They run first, and two at a time. The server never has more jobs than that.
+at_once=${AT_ONCE:-100}
+[ "$at_once" -lt 2 ] || AT_ONCE=2
+
+# The compiler builds a program with many functions in parts, with folders for them.
+kraken_test many_functions 0 "^500500" < <(awk 'BEGIN {
+    for (i = 1; i <= 1000; i++) printf "fn f%d(a: int) -> int { return a * %d }\n", i, i
+    print "fn main() {\n    let mut sum = 0"
+    for (i = 1; i <= 1000; i++) printf "    sum += f%d(1)\n", i
+    print "    print(sum)\n}"
+}')
+
+# Both use a large library in C, which has to be finished already.
+kraken_test database 0 "^2 rows" <<'K'
+import { Db } from "std/sqlite"
+
+fn work() -> int fails str {
+    let db = try Db.open(":memory:")
+    try db.exec("CREATE TABLE words (word TEXT); INSERT INTO words VALUES ('a'), ('b');")
+    return db.changes()
+}
+
+fn main() { print(work() else -1, "rows") }
+K
+# The program runs, but it cannot use the network.
+kraken_test encrypted_connection 0 "^refused: Operation not permitted" <<'K'
+import { TlsStream } from "std/tls"
+
+fn main() {
+    let tls = TlsStream.connect("127.0.0.1", 443, 1000) else err {
+        print("refused:", err)
+        return
+    }
+    print("connected to", tls.peer_ip)
+}
+K
+wait
+AT_ONCE=$at_once
+
 # ---- programs that must work ----
 kraken_test hello 0 "^hello 42" <<'K'
 fn main() { print("hello", 42) }
@@ -97,14 +137,6 @@ fn main() {
     }
 }
 K
-
-# The compiler builds a program with many functions in parts, with folders for them.
-kraken_test many_functions 0 "^500500" < <(awk 'BEGIN {
-    for (i = 1; i <= 1000; i++) printf "fn f%d(a: int) -> int { return a * %d }\n", i, i
-    print "fn main() {\n    let mut sum = 0"
-    for (i = 1; i <= 1000; i++) printf "    sum += f%d(1)\n", i
-    print "    print(sum)\n}"
-}')
 
 # ---- programs that use too much ----
 # On a busy machine, a loop reaches the time limit before the CPU limit.

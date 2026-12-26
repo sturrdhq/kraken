@@ -1759,9 +1759,16 @@ pub const KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
 
+/// `std/compress`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and the program has to be linked with
+/// `libdeflate::SOURCE`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_COMPRESS_H: &str = include_str!("runtime/compress.h");
+
 pub mod sqlite;
 
 pub mod awslc;
+
+pub mod libdeflate;
 
 #[cfg(test)]
 mod std_tests;
@@ -1803,6 +1810,7 @@ mod tests {
                 ("net.h", KRAKEN_NET_H),
                 ("sqlite.h", KRAKEN_SQLITE_H),
                 ("tls.h", KRAKEN_TLS_H),
+                ("compress.h", KRAKEN_COMPRESS_H),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

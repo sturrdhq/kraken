@@ -203,7 +203,11 @@ pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
     }
     // A gzip file ends with a checksum of what is in it. That is much faster than reading all 5 MB for each build.
     key.update(&awslc::SOURCE[awslc::SOURCE.len() - 8..]);
-    let library = cache_root.join(format!("libawslc-{}.a", bytes_to_hex(&key.finalize())));
+    let name = format!("libawslc-{}.a", bytes_to_hex(&key.finalize()));
+    if let Some(finished) = cache::finished(&name) {
+        return Ok(finished);
+    }
+    let library = cache_root.join(name);
     make_tls_library_once(cache_root, &library, |dir, out| awslc::build(&platform, dir, &[], out))?;
     Ok(library)
 }

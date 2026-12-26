@@ -1,12 +1,19 @@
-"""Random types with their own `equals`, inside structs, enums, lists, maps, arrays and optionals. What `==` gives is compared
-with a model in Python. Usage: eqfuzz.py <kraken> <out> <seed> <count>, with 12 pairs of values for each of `count`."""
+"""Random types with their own `equals`, inside structs, enums, lists, maps, arrays and optionals, and numbers of every size,
+floats (also NaN and -0.0), `bool`, `char` and `&str`. What `==` gives is compared with a model in Python: for whole values, for
+parts of lists and of fixed arrays, and for copies, which must also stay the same when the other list changes. The programs run
+with memory checks. Usage: eqfuzz.py <kraken> <out> <seed> <count>, with 12 pairs of values for each of `count`."""
 import random,subprocess,sys,os,concurrent.futures as cf
 from ask import ask,run
+TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h'); NAN=float('nan')
+# Values that differ in a single byte, or that are equal with different bytes.
+PLAIN={'u8':[0,1,255],'i8':[0,-1,-128],'i16':[0,256,-1],'u32':[0,1<<24,1],'u64':[0,1<<56,(1<<64)-1],'i128':[0,1<<64,-(1<<127),1],'u128':[0,1<<120,(1<<128)-1],
+       'float':[0.0,-0.0,NAN,1.5,-1.5],'f32':[0.0,-0.0,NAN,1.5],'bool':[True,False],'char':['a','b','\u00e9','\U0001f600'],'&str':['','v0','v1']}
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 def gen_program(r):
     decls=[]; names=[]   # (name, fields, equals field or None, recursive?)
     def ty(d,rec=None):
         c=r.randrange(9 if d<3 else 3)
+        if r.random()<.3: return (r.choice(list(PLAIN)),)
         if rec and r.random()<.35: return r.choice([('opt',rec),('list',rec),('map',rec)])
         if c==0: return ('int',)
         if c==1: return ('str',)
@@ -25,12 +32,12 @@ def gen_program(r):
         kind='struct' if r.random()<.65 else 'enum'
         eq=r.randrange(len(fs)) if r.random()<.6 else None
         if kind=='enum' and eq is not None:
-            if fs[eq][1][0] not in('int','str','list','map') or r.random()<.4: eq='tag'
+            if fs[eq][1][0] not in('int','str','list','map',*PLAIN) or r.random()<.4: eq='tag'
         info[n]=(kind,fs,eq); names.append(n)
     return info
 def show(t):
     k=t[0]
-    if k in('int','str'): return k
+    if k in('int','str',*PLAIN): return k
     if k=='named': return t[1]
     s=show(t[1])
     if k=='list': return f'[{s}]'
@@ -40,6 +47,7 @@ def show(t):
 def val(r,info,t,d,small):
     k=t[0]
     if k=='int': return r.randrange(small)
+    if k in PLAIN: return r.choice(PLAIN[k][:max(2,small)] if r.random()<.6 else PLAIN[k])
     if k=='str': return 's'+str(r.randrange(small))
     if k=='named':
         kind,fs,eq=info[t[1]]
@@ -53,6 +61,7 @@ def val(r,info,t,d,small):
 def near(r,info,t,v,d=0):
     # A copy with a few changes, so that equal values are common.
     if r.random()<.12: return val(r,info,t,d,3)
+    if t[0] in('float','f32') and v==0 and r.random()<.5: return -v
     if not isinstance(v,list): return v
     k=v[0]
     if k in'SV':
@@ -64,6 +73,11 @@ def near(r,info,t,v,d=0):
     return v
 def lit(info,t,v,top=False):
     k=t[0]
+    if k in('float','f32'): return f'{k}.nan' if v!=v else str(v)+'f32'*(k=='f32')
+    if k=='bool': return str(v).lower()
+    if k=='char': return f"'{v}'"
+    if k=='&str': return f'"{v}"'
+    if k in PLAIN: return f'{v}{k}'
     if k=='int': return str(v)
     if k=='str': return f'str("{v}")'
     if v[0]=='S': return v[1]+'('+', '.join(f'{n}: {lit(info,f,x)}' for (n,f),x in zip(info[v[1]][1],v[2:]))+')'
@@ -75,7 +89,7 @@ def lit(info,t,v,top=False):
     return '['+', '.join(lit(info,t[1],x) for x in v[1:])+']'
 def eq(info,t,a,b):
     k=t[0]
-    if k in('int','str'): return a==b
+    if k in('int','str',*PLAIN): return a==b
     if k=='named':
         kind,fs,e=info[t[1]]
         if e=='tag': return (a[0]=='E')==(b[0]=='E')
@@ -103,31 +117,47 @@ def source(info,cases):
                     star='*' if fs[e][1][0] in('list','map') else ''; p=', '.join('a' if i==e else '_' for i in range(len(fs))); q=p.replace('a','b')
                     o+=['        when self {','            Empty {','                when other {','                    Empty { return true }','                    _ { return false }','                }','            }',f'            Full({p}) {{','                when other {','                    Empty { return false }',f'                    Full({q}) {{ return {star}a == {star}b }}','                }','            }','        }','    }']
         o+=['}','']
-    o+=['fn same[T](a: &T, b: &T) -> bool { return *a == *b }','']
+    o+=['fn same[T](a: &T, b: &T) -> bool { return *a == *b }','fn part[T](a: &[T], b: &[T]) -> bool { return a == b }','']
     for i,(t,a,b) in enumerate(cases):
         ty=show(t); o+=[f'fn a{i}() -> {ty} {{ return {lit(info,t,a)} }}',f'fn b{i}() -> {ty} {{ return {lit(info,t,b)} }}','']
-        o+=[f'fn c{i}() {{',f'    let a = a{i}()',f'    let b = b{i}()',f'    let l = [a{i}()]',f'    let m = [b{i}()]',f'    print(a == b, b != a, a{i}() == b{i}(), a == b{i}(), a{i}() == b, same(&a, &b), l == m, l[0] != m[0], a == a)','}','']
+        A,B=f'a{i}()',f'b{i}()'
+        o+=[f'fn c{i}() {{',f'    let a = {A}',f'    let b = {B}',f'    let l = [{A}]',f'    let m = [{B}]',f'    print(a == b, b != a, {A} == {B}, a == {B}, {A} == b, same(&a, &b), l == m, l[0] != m[0], a == a)']
+        # Parts of a list and of a fixed array, also two that overlap, and empty ones.
+        o+=[f'    let mut xs = [{A}, {B}, {A}]',f'    let ys: [{ty}; 3] = [{B}, {A}, {B}]',f'    let all: &[{ty}] = &ys']
+        o+=['    print(xs[..2] == ys[1..], xs[..2] == ys[..2], part(&xs, &ys), part(&ys, all), xs[..1] == xs[2..], xs[..2] == xs[1..], xs[0..0] == ys[3..3], xs[1..] != all[..1])']
+        # Copies. A change of one list must not change the other.
+        o+=['    let mut zs = xs.copy()','    let tail = xs[1..].copy()','    let of_fixed = all.copy()','    print(zs == xs, tail[..] == xs[1..], of_fixed[..] == all, tail[..] == all[..2])']
+        o+=[f'    zs[0] = {B}',f'    zs.push({A})',f'    xs[2] = {B}','    xs.reverse()',f'    print(zs[0] == b, zs[1..3] == all[1..], zs[2] == a, xs[..] == all, xs[2] == a, tail[1] == a)']
+        # Here `xs` is [b, b, a] and `ys` is [b, a, b].
+        o+=[f'    print(xs.index_of(&a), ys.index_of(&a), all[1..].index_of(&b), xs[..2].index_of({A}), xs[..0].index_of(&b), xs.contains(&a), ys.contains(&b), all[1..2].contains(&b))']
+        o+=[f'    xs.extend(all)','    xs.extend(ys[1..])',f'    let mut es: [{ty}] = []','    let nothing = es.copy()','    es.extend(&nothing)','    es.extend(&ys)','    let once = es.copy()','    es.extend(&once)','    print(xs.len(), xs[3..6] == all, xs[6..] == ys[1..], xs[2] == a, es[..3] == es[3..], es[3..] == all)','}','']
     o+=['fn main() {']+[f'    c{i}()' for i in range(len(cases))]+['}']
     return '\n'.join(o)+'\n'
 def batch(seed):
     r=random.Random(seed); info=gen_program(r); cases=[]
     for _ in range(12):
-        t=('named',r.choice(list(info)))
+        t=('named',r.choice(list(info))) if r.random()<.65 else (r.choice(['float','float','f32',*PLAIN]),)   # lists of numbers are compared in one go
         if r.random()<.3 and t[0]!='opt': t=(r.choice(['list','opt','map','arr']),t)
         a=val(r,info,t,0,3); b=near(r,info,t,a) if r.random()<.8 else val(r,info,t,0,3); cases.append((t,a,b))
     src=source(info,cases)
-    want='\n'.join(' '.join(str(x).lower() for x in(e,not e,e,e,e,e,e,not e,True)) for e in(eq(info,*c) for c in cases))
+    def wanted(t,a,b):
+        e,s,z=eq(info,t,a,b),eq(info,t,a,a),eq(info,t,b,b)   # NaN is not equal to itself
+        first=lambda *l: next((i for i,x in enumerate(l) if x),'none')
+        at=(first(e,e,s),first(e,s,e),first(e,z),first(e,e),'none',e or s,e or z,e)
+        return [(e,not e,e,e,e,e,e,not e,s),(s and z,e,e,s and z,s,e,True,True),(s and z,)*4,(z,e,s,e and z,s,s),at,(8,z and s,s and z,s,s and z,s and z)]
+    lines=[l for c in cases for l in wanted(*c)]; want='\n'.join(' '.join(str(x).lower() for x in l) for l in lines)
     p=D+f'{seed}'; open(p+'.kr','w').write(src)
     q,wrong=ask(K,'emit-c',p+'.kr')
     if wrong: return seed,0,0,wrong
     if q.returncode: return seed,0,0,'REFUSED '+q.stderr[:300]
     open(p+'.c','w').write(q.stdout)
-    c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
+    c=subprocess.run(['clang','-std=c11','-fwrapv','-w',r.choice(['-O0','-O1']),'-include','stdlib.h','-include','stdio.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,0,0,'CLANG '+c.stderr[:500]
     q,wrong=run(p)
     if wrong: return seed,0,0,wrong
     if q.returncode: return seed,0,0,f'RUN {q.returncode} '+q.stderr[:500]
-    if q.stdout.strip()!=want: return seed,0,0,'WRONG ANSWER\n'+'\n'.join(f'{i}: {x} | {y}' for i,(x,y) in enumerate(zip(q.stdout.strip().split('\n'),want.split('\n'))) if x!=y)
+    if 'LEAKED' in q.stderr: return seed,0,0,'LEAK '+q.stderr[:300]
+    if q.stdout.strip()!=want: return seed,0,0,'WRONG ANSWER\n'+'\n'.join(f'line {i%6} of c{i//6}: {x} | {y}' for i,(x,y) in enumerate(zip(q.stdout.strip().split('\n'),want.split('\n'))) if x!=y)
     for e in('','.c','.kr'): os.remove(p+e)
     return seed,len(cases),sum(eq(info,*c) for c in cases),''
 n=e=0; bads=[]
