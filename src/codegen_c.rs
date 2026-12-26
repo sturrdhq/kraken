@@ -9707,27 +9707,56 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     p(0)
                 )
             }
-            "std/sync::Sender.send" | "std/sync::Sender.try_send" | "std/sync::Sender.send_timeout" => {
+            "std/sync::Sender.send" => {
                 let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].send elem type");
                 let drop_v1 = self
                     .emit_drop_call(&elem_ty, &format!("&v{}", p(1)))
                     .map(|dc| format!("{dc}; "))
                     .unwrap_or_default();
-                let timeout = match template {
-                    "std/sync::Sender.send" => "-1".to_string(),
-                    "std/sync::Sender.try_send" => "0".to_string(),
-                    _ => format!("v{}", p(2)),
-                };
                 format!(
                     "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL && kr_channel_send(_ch, &v{1}, {timeout}) == KR_CHANNEL_OK) {{
+    if (_ch != NULL && kr_channel_send(_ch, &v{1}, -1) == KR_CHANNEL_OK) {{
         return true;
     }}
     {drop_v1}return false;",
                     p(0),
                     p(1)
                 )
+            }
+            "std/sync::Sender.offer" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].offer elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let send = format!(
+                    "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    KrChannelResult _sent = _ch == NULL ? KR_CHANNEL_CLOSED : kr_channel_send(_ch, &v{1}, v{2});
+    if (_sent != KR_CHANNEL_OK) *v{3} = _sent == KR_CHANNEL_CLOSED;
+",
+                    p(0),
+                    p(1),
+                    p(2),
+                    p(3)
+                );
+                if self.registry.is_boxed_optional(&elem_ty) {
+                    format!(
+                        "\
+{send}    if (_sent == KR_CHANNEL_OK) return NULL;
+    {elem_ct}* _box = ({elem_ct}*)kr_xmalloc(sizeof({elem_ct}));
+    *_box = v{0};
+    return _box;",
+                        p(1)
+                    )
+                } else {
+                    format!(
+                        "\
+{send}    {ret_ct} _res;
+    _res.is_some = _sent != KR_CHANNEL_OK;
+    if (_res.is_some) _res.val = v{0};
+    return _res;",
+                        p(1)
+                    )
+                }
             }
             "std/sync::Receiver.recv" | "std/sync::Receiver.try_recv" | "std/sync::Receiver.recv_timeout" => {
                 let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].recv elem type");

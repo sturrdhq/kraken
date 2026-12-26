@@ -989,25 +989,57 @@ pub struct Channel[T] {
     }
 }
 
+/// Why `try_send` or `send_timeout` could not send a value. The value is still in it: `value()` gives it back.
+pub enum NotSent[T] {
+    /// There was no room. Only `try_send` fails with this.
+    Full(value: T)
+    /// There was no room before the time was over. Only `send_timeout` fails with this.
+    TimedOut(value: T)
+    /// All receivers are gone, so nothing can be sent any more.
+    NoReceiver(value: T)
+
+    /// The value that was not sent.
+    pub fn value(self) -> T {
+        when self {
+            Full(value) { return value }
+            TimedOut(value) { return value }
+            NoReceiver(value) { return value }
+        }
+    }
+}
+
 /// The end of a channel that values go into. When the last one is gone, also because its task has crashed,
 /// the receivers get what is left and then `none`.
 pub struct Sender[T] {
     raw: usize
     _t: [T; 0]
 
-    /// Sends `val` into the channel, waiting if it is full.
+    /// Sends `val`, waiting while there is no room. Returns `false` if all receivers are gone, and then `val` is
+    /// dropped. `send_timeout(val, -1)` waits in the same way and gives the value back.
     pub fn send(&self, val: T) -> bool {
         return false
     }
 
-    /// Tries to send `val` without waiting.
-    pub fn try_send(&self, val: T) -> bool {
-        return false
+    /// Sends `val` if there is room now. If not, the error has the value: see `NotSent`.
+    pub fn try_send(&self, val: T) fails NotSent[T] {
+        let mut ended = false
+        let value = self.offer(val, 0, &mut ended) else { return }
+        if ended { fail NotSent.NoReceiver(value: value) }
+        fail NotSent.Full(value: value)
     }
 
-    /// Sends `val`, waiting up to `timeout_ms` (negative for no limit).
-    pub fn send_timeout(&self, val: T, timeout_ms: int) -> bool {
-        return false
+    /// Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). If it can't, the error has the
+    /// value: see `NotSent`.
+    pub fn send_timeout(&self, val: T, timeout_ms: int) fails NotSent[T] {
+        let mut ended = false
+        let value = self.offer(val, timeout_ms, &mut ended) else { return }
+        if ended { fail NotSent.NoReceiver(value: value) }
+        fail NotSent.TimedOut(value: value)
+    }
+
+    /// Gives `val` back if it was not sent. `ended` says whether that is because all receivers are gone.
+    fn offer(&self, val: T, timeout_ms: int, ended: &mut bool) -> T? {
+        return none
     }
 
     /// Returns another sender for the same channel, for another task. The receivers only get `none` when all
