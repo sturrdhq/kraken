@@ -1,0 +1,149 @@
+// Lengths of arrays that must be refused, each with its errors after `//>`.
+
+=== negative
+--- main.kr
+const N: int = 2 - 5
+fn main() { let a = [0; N] }
+//> main.kr:2:25 the length of an array can't be negative, but this is `-3`
+
+=== negative_literal
+--- main.kr
+fn main() { let a = [0; 2 - 5] }
+//> main.kr:1:25 the length of an array can't be negative, but this is `-3`
+
+=== too_large
+--- main.kr
+const N: usize = 16777217
+fn main() { let a = [0; N] }
+//> main.kr:2:25 array length `16777217` exceeds the maximum size of 16777216
+
+=== not_an_integer
+--- main.kr
+const N: f64 = 3.0
+fn main() { let a = [0; N] }
+//> main.kr:2:25 the length of an array must be an integer, but this is `f64`
+
+=== text_as_length
+--- main.kr
+const N: &str = "3"
+struct S { a: [int; N] }
+fn main() {}
+//> main.kr:2:21 the length of an array must be an integer, but this is `&str`
+
+=== needs_itself
+--- main.kr
+const N: int = N + 1
+fn main() { let a = [0; N] }
+//> main.kr:1:16 constant `N` depends on itself
+
+=== needs_itself_through_type
+--- main.kr
+const N: [int; N] = [1, 2]
+fn main() { print(N[0]) }
+//> main.kr:1:16 constant `N` depends on itself
+
+=== two_need_each_other
+--- main.kr
+const A: [int; B] = [1, 2]
+const B: int = A[0]
+fn main() { print(B) }
+//> main.kr:1:16 constant cycle: B -> A -> B
+
+=== variable
+--- main.kr
+fn main() {
+    let n = 4
+    let a = [0; n]
+}
+//> main.kr:3:17 the length of an array must be a constant, but `n` is a variable
+
+=== parameter_in_type
+--- main.kr
+fn f(n: int) { let a: [int; n] = [1, 2] }
+fn main() { f(2) }
+//> main.kr:1:29 the length of an array must be a constant, but `n` is a variable
+
+=== local_hides_const
+--- main.kr
+const N: int = 4
+fn main() {
+    let N = 3
+    let a = [0; N]
+}
+//> main.kr:4:17 the length of an array must be a constant, but `N` is a variable
+
+=== unknown
+--- main.kr
+fn main() { let a = [0; SIZE] }
+//> main.kr:1:25 cannot find constant `SIZE`
+
+=== function_call
+--- main.kr
+fn size() -> int { return 4 }
+fn main() { let a = [0; size()] }
+//> main.kr:2:25 constant value must be known at compile time
+
+=== type_as_length
+--- main.kr
+struct S { a: int }
+fn main() { let a = [0; S] }
+//> main.kr:2:25 `S` is a type, not a constant
+
+=== type_parameter
+--- main.kr
+fn f[N](a: [int; N]) {}
+fn main() {}
+//> main.kr:1:18 the length of an array can't be the type parameter `N`
+
+=== division_by_zero
+--- main.kr
+const Z: int = 0
+fn main() { let a = [0; 8 / Z] }
+//> main.kr:2:25 division by zero in constant expression
+
+=== other_length
+--- main.kr
+const N: int = 4
+fn f(a: [int; N]) {}
+fn main() { f([1, 2, 3]) }
+//> main.kr:3:15 expected fixed array of length 4, found 3 elements
+
+=== outside
+--- main.kr
+const N: int = 4
+fn main() {
+    let a = [0; N]
+    print(a[4])
+}
+//> main.kr:4:13 array index 4 is out of bounds for fixed array of length 4
+
+=== too_large_together
+--- main.kr
+const N: int = 5000
+fn main() { let a = [[0; N]; N] }
+//> main.kr:2:21 fixed array `[[i64; 5000]; 5000]` is too large for the stack (200000000 bytes, limit is 2097152)
+
+=== private_in_another_module
+--- main.kr
+import "sizes"
+
+fn main() { let a = [0; sizes.HALF] }
+--- sizes.kr
+const HALF: int = 2
+//> main.kr:3:31 constant `HALF` is private to "sizes"
+
+=== once_in_generic_code
+--- main.kr
+const N: int = 0 - 1
+
+struct Row[T] { items: [T; N] }
+
+fn first[T](xs: &[T; N]) -> &T { return &xs[0] }
+
+fn main() {
+    let a: Row[int]? = none
+    let b: Row[str]? = none
+    print(first(&[1]), first(&["a"]))
+}
+//> main.kr:3:28 the length of an array can't be negative, but this is `-1`
+//> main.kr:5:22 the length of an array can't be negative, but this is `-1`
