@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests the standard library in this folder.
 
-    python3 stdlib/run_tests.py [--kraken PATH] [--seed N] [--rounds N]
+    python3 stdlib/run_tests.py [--kraken PATH] [--seed N] [--rounds N] [--jobs N]
 
 It runs these checks side by side:
 - `kraken fmt --check` and `kraken lint` on every .kr file
@@ -31,6 +31,8 @@ It runs these checks side by side:
 - fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
   each place. If the folders `docs` and `site` are next to this one, it also makes the real pages, and
   all of their links have to go somewhere.
+- fuzz_server.kr, a server with real connections. Many visitors at the same time send random requests in
+  small pieces. Others are too slow, never read, leave in the middle, or are still there when it stops.
 - fuzz_website.kr, a server without sockets. It gets the bytes of random connections, and requests that
   try to get around each rule. Python has a second version of the website, and all bytes of the answers
   and all calls of functions have to be the same. If `docs` and `site` are there, it also follows each
@@ -44,6 +46,7 @@ on Linux and by `leaks` on a Mac.
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
 import argparse
+import atexit
 import base64
 import binascii
 import bisect
@@ -66,6 +69,9 @@ import posixpath
 import random
 import re
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -82,11 +88,11 @@ FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
 DEBUG = "kraken build --debug"
 MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
-DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "regex", "toml", "website"]
+DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "regex", "toml", "website", "server"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
-def run(command, cwd=HERE, timeout=120):
+def run(command, cwd=HERE, timeout=300):
     try:
         p = subprocess.run(
             command, cwd=cwd, env=ENV, capture_output=True, text=True, errors="replace", timeout=timeout
@@ -1225,7 +1231,8 @@ class HttpReader:
         except Refused as status:
             return [*self.lines, f"refused {status}"]
         except Unfinished:
-            return [*self.lines, "cut off" if start < len(self.data) else "done"]
+            # An empty line alone isn't a request yet.
+            return [*self.lines, "done" if self.data[start:] in (b"", b"\r\n") else "cut off"]
 
 
 def good_chunks(rng):
@@ -3965,15 +3972,15 @@ def build(kraken, path, out, flags):
     """Compiles a program, and returns what went wrong."""
     if flags == DEBUG:
         # Only `kraken build` can add the checks for numbers that get too large, and `emit-c` can't.
-        code, text, err = run([kraken, "build", path, "-o", out, "--debug"], timeout=400)
+        code, text, err = run([kraken, "build", path, "-o", out, "--debug"], timeout=1800)
         return None if code == 0 else err or text
     code, c_source, err = run([kraken, "emit-c", path])
     if code != 0:
         return err or c_source
     with open(f"{out}.c", "w") as f:
         f.write(c_source)
-    # This takes 8 seconds at most, but much longer on a computer that is busy with other things.
-    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"], timeout=400)
+    # This takes 8 seconds at most, but many minutes on a computer that is busy with other things.
+    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"], timeout=1800)
     return None if code == 0 else f"clang: {err[:2000]}"
 
 
@@ -4017,11 +4024,436 @@ def refused(kraken, folder, name, code, want):
     return None
 
 
+# ----------------------------------------------------------------------------------------------
+# The HTTP server
+# ----------------------------------------------------------------------------------------------
+
+
+class RunningServer:
+    """Runs fuzz_server.kr. The times are in milliseconds."""
+
+    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None):
+        command = [program, *map(str, (read, write, shutdown, most))]
+        if files:
+            command = ["sh", "-c", f'ulimit -n {files}; exec "$0" "$@"', *command]
+        self.has_leaks = program.endswith("-leaks")
+        if self.has_leaks:
+            command = ["leaks", "--quiet", "--atExit", "--", *command]
+        self.process = subprocess.Popen(command, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        # A test that fails halfway doesn't stop its server.
+        atexit.register(self.process.kill)
+        first = self.process.stdout.readline()
+        if not first.strip().isdigit():
+            raise RuntimeError(f"the server didn't start: {first + self.process.stderr.read()}")
+        self.port = int(first)
+
+    def connect(self):
+        # A computer that is busy with other things can take very long, and that is no mistake of the server.
+        return socket.create_connection(("127.0.0.1", self.port), timeout=100)
+
+    def ask(self, request):
+        """Sends all of this, and returns everything that comes back until the server ends the connection."""
+        with self.connect() as visitor:
+            visitor.sendall(request)
+            return receive_all(visitor)
+
+    def count(self):
+        """Returns how many requests functions have answered, with this one."""
+        return int(self.ask(b"GET /count HTTP/1.0\r\n\r\n").split(b"\r\n\r\n")[1])
+
+    def wait_for_function(self, before):
+        """Waits until one more function is being used. `before` is what `count` returned before that."""
+        while (now := self.count()) == before + 1:
+            before = now
+            time.sleep(0.02)
+
+    def end(self):
+        """Waits for the end, and returns what went wrong."""
+        try:
+            out, err = self.process.communicate(timeout=310)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            return "it doesn't stop"
+        # `leaks` also writes something if all is well.
+        if self.process.returncode == 0 and (self.has_leaks or not err):
+            return None
+        return f"exit {self.process.returncode}\n{(out + err)[:2000]}"
+
+    def stop(self):
+        if self.has_leaks:
+            # A signal would end `leaks` and not the server.
+            self.ask(b"POST /stop HTTP/1.0\r\n\r\n")
+        else:
+            self.process.send_signal(signal.SIGTERM)
+        return self.end()
+
+
+def receive_all(visitor):
+    got = b""
+    while True:
+        part = visitor.recv(1 << 16)
+        if not part:
+            return got
+        got += part
+
+
+DATE = re.compile(rb"date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d [A-Z][a-z][a-z] 20\d\d \d\d:\d\d:\d\d GMT\r\n")
+
+
+def server_answer(status, body, stays, allow=None, is_head=False):
+    """Returns the bytes of a response, with `DATE` in the place of the date."""
+    lines = [f"HTTP/1.1 {status}", "content-type: text/plain; charset=utf-8", "x-content-type-options: nosniff"]
+    lines += [f"allow: {allow}"] if allow else []
+    lines += ["DATE", f"content-length: {len(body)}", f"connection: {'keep-alive' if stays else 'close'}", "", ""]
+    return "\r\n".join(lines).encode() + (b"" if is_head else body)
+
+
+def random_visit(rng, most):
+    """Returns the bytes for one connection, all bytes that have to come back, and how many functions were used."""
+    sent, want, used = b"", b"", 0
+    count = rng.choice([1, 1, 2, 3, 6])
+    for i in range(count):
+        method = rng.choice(["GET", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+        name = "".join(rng.choices("ab /?%é", k=rng.randrange(1, 5)))
+        query = rng.choice(["", "", "a=1", "x=%20&y"])
+        kind = rng.choice(["echo", "echo", "echo", "options", "nothing"])
+        body = rng.randbytes(rng.choice([0, 1, 30, 3000])) if method not in ("GET", "HEAD") else b""
+        is_last = i == count - 1
+        asks_to_close = is_last or rng.random() < 0.1
+        headers = [f"{method} /{kind}/{urllib.parse.quote(name, safe='')}{'?' if query else ''}{query} HTTP/1.1", "host: a"]
+        headers += ["connection: close"] if asks_to_close else []
+        if rng.random() < 0.3 and body:
+            middle = rng.randrange(len(body))
+            parts = [part for part in (body[:middle], body[middle:]) if part]
+            headers.append("transfer-encoding: chunked")
+            data = b"".join(b"%x\r\n%s\r\n" % (len(part), part) for part in parts) + b"0\r\n\r\n"
+        else:
+            headers += [f"content-length: {len(body)}"] if body or rng.random() < 0.3 else []
+            data = body
+        sent += "\r\n".join([*headers, "", ""]).encode() + data
+        stays = not asks_to_close and i + 1 != most
+        is_head = method == "HEAD"
+        allowed = {"echo": "GET, HEAD, POST, PUT, PATCH, DELETE", "options": "OPTIONS", "nothing": ""}[kind]
+        if kind == "nothing":
+            want += server_answer("404 Not Found", b"404 Not Found\n", stays, is_head=is_head)
+        elif method not in allowed.split(", "):
+            want += server_answer("405 Method Not Allowed", b"405 Method Not Allowed\n", stays, allowed, is_head)
+        else:
+            used += 1
+            answer = f"{method} {name} {query} 127.0.0.1 {len(body)}\n".encode() + body
+            want += server_answer("200 OK", answer, stays, is_head=is_head)
+        if not stays:
+            break
+    else:
+        return sent, want, used
+    # What comes after the end isn't read.
+    return sent + rng.choice([b"", b"GET /count HTTP/1.1\r\nhost: a\r\n\r\n", b"\0"]), want, used
+
+
+def random_visits(program, seed):
+    """Many visitors at the same time, who send random requests in random pieces."""
+    rng = random.Random(seed)
+    most = rng.choice([0, 0, 1, 2, 4])
+    server = RunningServer(program, most=most)
+    visits = [random_visit(rng, most) for _ in range(120)]
+    bad = []
+
+    def visit(i):
+        sent, want, _ = visits[i]
+        own = random.Random(i)
+        with server.connect() as visitor:
+            at = 0
+            while at < len(sent):
+                size = own.choice([1, 7, 100, 5000, 1 << 20])
+                visitor.sendall(sent[at : at + size])
+                at += size
+                if own.random() < 0.1:
+                    time.sleep(0.01)
+            got = receive_all(visitor)
+        if DATE.sub(b"DATE\r\n", got) != want:
+            bad.append(f"sent {sent}\nwanted {want}\ngot    {got}")
+
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        for job in [pool.submit(visit, i) for i in range(len(visits))]:
+            job.result()
+    used = sum(used for _, _, used in visits) + 1
+    if not bad and server.count() != used:
+        bad.append(f"the functions weren't used {used} times")
+    problem = server.stop()
+    return problem or (bad[0][:3000] if bad else None)
+
+
+# Some programs send an empty line after a body. It isn't the start of a new request.
+LINE_AFTER_BODY = b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nhi\r\n"
+ANSWER_BEFORE_LINE = server_answer("200 OK", b"POST a  127.0.0.1 2\nhi", True)
+
+
+def silent_visitor(program):
+    """Asks for a large response and never takes it. The time is for each part, and not for each part again and again."""
+    server = RunningServer(program, write=3000)
+    before = server.count()
+    with server.connect() as visitor:
+        visitor.sendall(b"GET /large/20000000 HTTP/1.1\r\nhost: a\r\n\r\n")
+        server.wait_for_function(before)
+        started = time.monotonic()
+        try:
+            # This fails when the server has closed the connection.
+            while time.monotonic() - started < 40:
+                visitor.sendall(b"a")
+                time.sleep(0.1)
+            return server.stop() or "somebody who takes nothing can hold the connection"
+        except OSError:
+            return server.stop()
+
+
+def slow_visitors(program):
+    """Visitors who take too long. The server has to end their connections and go on."""
+    server = RunningServer(program, read=2000, write=20)
+    too_slow = server_answer("408 Request Timeout", b"408 Request Timeout\n", False)
+    no_post = server_answer("405 Method Not Allowed", b"405 Method Not Allowed\n", True, "OPTIONS")
+
+    def starts_with(data):
+        """Connects and sends this. On a busy computer, that alone can take too long, and then it tries again."""
+        while True:
+            started = time.monotonic()
+            visitor = server.connect()
+            try:
+                visitor.sendall(data)
+            except OSError:
+                # The server has closed the connection already. That is right if it took so long.
+                if time.monotonic() - started < 1:
+                    raise
+            if time.monotonic() - started < 1:
+                return visitor
+            visitor.close()
+
+    def stops_after(data, want):
+        with starts_with(data) as visitor:
+            got = DATE.sub(b"DATE\r\n", receive_all(visitor))
+        return None if got == want else f"after {data} it sent {got}"
+
+    def sends_a_little_at_a_time(pause):
+        # Each byte comes in time, but the request takes too long.
+        with starts_with(b"GET /echo/a HTTP/1.1\r\nhost: ") as visitor:
+            visitor.settimeout(pause)
+            for _ in range(10_000):
+                try:
+                    visitor.sendall(b"a")
+                    got = DATE.sub(b"DATE\r\n", visitor.recv(1000))
+                    return None if got == too_slow else f"somebody who sends one byte at a time got {got}"
+                except TimeoutError:
+                    pass
+                except OSError:
+                    return None
+        return "somebody can send one byte at a time for ever"
+
+    def waits_before_a_request():
+        # The time for a request starts with its first byte, so this one arrives in time.
+        while True:
+            with server.connect() as visitor:
+                started = time.monotonic()
+                time.sleep(1.4)
+                try:
+                    visitor.sendall(b"GET /echo/a HTTP/1.0\r\n")
+                    first = time.monotonic()
+                    time.sleep(1.2)
+                    visitor.sendall(b"\r\n")
+                    last = time.monotonic()
+                    got = receive_all(visitor)
+                except OSError as e:
+                    last, got = time.monotonic(), e
+            # Otherwise the computer was too busy, and it was too late.
+            if first - started < 1.8 and last - first < 1.8:
+                return None if str(got).endswith("GET a  127.0.0.1 0\\n'") else f"somebody who waited first got {got}"
+
+    def never_reads():
+        before = server.count()
+        with starts_with(b"GET /large/20000000 HTTP/1.1\r\nhost: a\r\n\r\n") as visitor:
+            # The response is ready when the function counts as used. It has 0.4 seconds to get through.
+            server.wait_for_function(before)
+            time.sleep(5)
+            size = 0
+            try:
+                size = len(receive_all(visitor))
+            except OSError:
+                pass
+        return "somebody can take the response as late as they want" if size >= 20_000_000 else None
+
+    with concurrent.futures.ThreadPoolExecutor(30) as pool:
+        jobs = [
+            pool.submit(stops_after, b"", b""),
+            pool.submit(stops_after, b"GET /echo/a HT", too_slow),
+            pool.submit(stops_after, b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nab", too_slow),
+            pool.submit(stops_after, b"GET /options/a HTTP/1.1\r\nhost: a\r\n\r\n", no_post),
+            pool.submit(stops_after, LINE_AFTER_BODY, ANSWER_BEFORE_LINE),
+            *[pool.submit(sends_a_little_at_a_time, 0.01 + i * 0.002) for i in range(20)],
+            pool.submit(waits_before_a_request),
+            pool.submit(never_reads),
+            pool.submit(silent_visitor, program),
+        ]
+        bad = [job.result() for job in jobs if job.result()]
+    return server.stop() or ("\n".join(bad)[:3000] if bad else None)
+
+
+def rude_visitors(program, seed):
+    """Visitors who leave at any time, and some who don't send HTTP. The others still have to get their answers."""
+    rng = random.Random(seed)
+    server = RunningServer(program)
+    bad = []
+
+    def leaves(seed):
+        own = random.Random(seed)
+        with server.connect() as visitor:
+            if own.random() < 0.5:
+                # Ends the connection in a way that the other side gets an error.
+                visitor.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            request = own.choice([b"GET /large/3000000 HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /slow/20 HTTP/1.1\r\nhost: a\r\n\r\n", own.randbytes(200)])
+            try:
+                visitor.sendall(request[: own.randrange(len(request) + 1)] if own.random() < 0.5 else request)
+                if own.random() < 0.5:
+                    # If the request isn't complete, no answer comes.
+                    visitor.settimeout(0.5)
+                    visitor.recv(own.choice([1, 1000, 100_000]))
+            except OSError:
+                pass
+
+    def stays(size):
+        got = server.ask(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+        if got.split(b"\r\n\r\n", 1)[1] != (bytes(range(251)) * (size // 251 + 1))[:size]:
+            bad.append(f"a wrong answer for {size} bytes")
+
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        jobs = [pool.submit(leaves, rng.random()) for _ in range(150)]
+        jobs += [pool.submit(stays, rng.choice([0, 1, 70_000, 2_000_000])) for _ in range(30)]
+        for job in jobs:
+            job.result()
+    # Somebody who waits until the server says that it wants the body.
+    with server.connect() as visitor:
+        visitor.sendall(b"POST /echo/a HTTP/1.1\r\nhost: a\r\nexpect: 100-continue\r\nconnection: close\r\ncontent-length: 2\r\n\r\n")
+        if visitor.recv(1000) != b"HTTP/1.1 100 Continue\r\n\r\n":
+            bad.append("it doesn't ask for the body")
+        visitor.sendall(b"hi")
+        if not receive_all(visitor).endswith(b"POST a  127.0.0.1 2\nhi"):
+            bad.append("a wrong answer after it asked for the body")
+    for request, status in [(b"\0\r\n\r\n", b"400"), (b"GET / HTTP/2.0\r\n\r\n", b"505"), (b"POST / HTTP/1.0\r\ncontent-length: 1048577\r\n\r\n", b"413")]:
+        got = server.ask(request)
+        if not got.startswith(b"HTTP/1.1 " + status) or not DATE.search(got) or b"connection: close" not in got:
+            bad.append(f"{request} got {got}")
+    # Somebody who hangs up. The server has to end the connection too, and not look for more again and again.
+    for sent in (b"", b"GET /echo/a HT", b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nab"):
+        with server.connect() as visitor:
+            visitor.sendall(sent)
+            visitor.shutdown(socket.SHUT_WR)
+            try:
+                got = receive_all(visitor)
+            except OSError as e:
+                got = e
+        if got != b"":
+            bad.append(f"somebody who sent {sent} and hung up got {got}")
+    if server.ask(b"GET /dated HTTP/1.0\r\n\r\n") != b"HTTP/1.1 204 No Content\r\ndate: yesterday\r\nconnection: close\r\n\r\n":
+        bad.append("a wrong answer from a function with its own date")
+    problem = server.stop()
+    return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
+def crowded_server(program):
+    """More visitors than the server can have open files. It has to go on when they have left."""
+    server = RunningServer(program, files=30)
+    visitors = []
+    for _ in range(60):
+        try:
+            visitors.append(server.connect())
+            visitors[-1].sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
+        except OSError:
+            pass
+    time.sleep(1)
+    for visitor in visitors:
+        visitor.close()
+    works = False
+    for _ in range(200):
+        try:
+            works = server.ask(b"GET /echo/a HTTP/1.0\r\n\r\n").endswith(b"GET a  127.0.0.1 0\n")
+        except OSError:
+            pass
+        if works:
+            break
+        time.sleep(0.1)
+    server.process.send_signal(signal.SIGTERM)
+    try:
+        _, err = server.process.communicate(timeout=310)
+    except subprocess.TimeoutExpired:
+        server.process.kill()
+        return "it doesn't stop"
+    if not works:
+        return f"it doesn't answer any more\n{err[:2000]}"
+    if server.process.returncode != 0 or not re.fullmatch(r"(the server can't take new connections: .*\n)+", err):
+        return f"exit {server.process.returncode}\n{err[:2000]}"
+    # It says it once, and again only if it could take somebody in between.
+    if err.count("\n") > 5:
+        return f"it repeats the same message\n{err[:2000]}"
+    return None
+
+
+def stopping_server(program, quick):
+    """A server that is asked to stop while visitors are connected."""
+    server = RunningServer(program)
+    bad = []
+    quiet, waiting, busy, line, late = (server.connect() for _ in range(5))
+    waiting.sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
+    if not waiting.recv(1000):
+        bad.append("no answer")
+    line.sendall(LINE_AFTER_BODY)
+    if DATE.sub(b"DATE\r\n", line.recv(1000)) != ANSWER_BEFORE_LINE:
+        bad.append("a wrong answer before an empty line")
+    # The server can't send all of the first response, so the second request has to wait.
+    before = server.count()
+    late.sendall(b"GET /large/8000000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
+    server.wait_for_function(before)
+    before = server.count()
+    busy.sendall(b"GET /slow/5000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
+    # The function counts as used before it waits.
+    server.wait_for_function(before)
+    started = time.monotonic()
+    server.process.send_signal(signal.SIGTERM)
+    got = DATE.sub(b"DATE\r\n", receive_all(busy))
+    if got != server_answer("200 OK", b"finished\n", False):
+        bad.append(f"somebody who was served got {got}")
+    if receive_all(quiet) or receive_all(waiting) or receive_all(line):
+        bad.append("somebody got an answer without a request")
+    got = receive_all(late)
+    if len(got) < 8_000_000 or b"GET b" in got:
+        bad.append(f"somebody who asked for a large response got {len(got)} bytes, and at the end {got[-20:]}")
+    for visitor in (quiet, waiting, busy, line, late):
+        visitor.close()
+    problem = server.end()
+    # Connections that nobody uses must not hold it up.
+    if time.monotonic() - started > 60:
+        bad.append("it took too long")
+    try:
+        server.connect().close()
+        bad.append("it still takes visitors")
+    except OSError:
+        pass
+    # If the time isn't enough, it says so.
+    server = RunningServer(quick, shutdown=200)
+    before = server.count()
+    with server.connect() as visitor:
+        visitor.sendall(b"GET /slow/50000 HTTP/1.1\r\nhost: a\r\n\r\n")
+        server.wait_for_function(before)
+        server.process.send_signal(signal.SIGTERM)
+        out, err = server.process.communicate(timeout=40)
+    if server.process.returncode != 1 or err != "the server has stopped, but 200 ms weren't enough for all visitors\n":
+        bad.append(f"exit {server.process.returncode}, {err}")
+    return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     args.add_argument("--kraken", default="kraken")
     args.add_argument("--seed", type=int, default=random.randrange(1 << 30))
     args.add_argument("--rounds", type=int, default=25, help="files of random steps (default 25)")
+    jobs = max(2, (os.cpu_count() or 2) - 2)
+    args.add_argument("--jobs", type=int, default=jobs, help=f"how many checks run side by side (default {jobs})")
     args = args.parse_args()
     kraken = shutil.which(args.kraken) or sys.exit(f"can't find {args.kraken}")
     kraken = os.path.abspath(kraken)
@@ -4032,9 +4464,7 @@ def main():
     if MAC and shutil.which("leaks"):
         modes["leaks"] = PLAIN
     failed = 0
-    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(
-        max(2, (os.cpu_count() or 2) - 2)
-    ) as pool:
+    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         jobs = {
             "format": pool.submit(tidy, kraken, ["fmt", "--check"]),
             "lint": pool.submit(tidy, kraken, ["lint"]),
@@ -4057,67 +4487,83 @@ def main():
         for name, code, want in sections(os.path.join(HERE, "refused.txt")):
             jobs[f"refused {name}"] = pool.submit(refused, kraken, folder, name, code, want)
         jobs |= {f"build {name}": job for name, job in builds.items()}
-        if not any(job.result() for job in builds.values()):
-            tested = {d: [programs[f"{d}-{mode}"] for mode in ("sanitized", "fast", "debug")] for d in DRIVERS}
-            for i in range(args.rounds):
-                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, tested["driver"], args.seed + i)
-                job = pool.submit(fuzz, tested["http"], args.seed + i, write_http, "http.txt")
-                jobs[f"random HTTP {i + 1}"] = job
-            for i in range(args.rounds // 5 + 1):
-                job = pool.submit(fuzz, tested["bytes"], args.seed + i, write_bytes, "bytes.txt")
-                jobs[f"random bytes {i + 1}"] = job
-                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, tested["docs"], args.seed + i)
-                job = pool.submit(fuzz, tested["csv"], args.seed + i, write_csv, "csv.txt")
-                jobs[f"random CSV {i + 1}"] = job
-                job = pool.submit(fuzz, tested["path"], args.seed + i, write_paths, "paths.txt")
-                jobs[f"random paths {i + 1}"] = job
-                regexes = [*tested["regex"], programs["small-regex"]]
-                job = pool.submit(fuzz, regexes, args.seed + i, write_regex, "regex.txt")
-                jobs[f"random regexes {i + 1}"] = job
-                job = pool.submit(fuzz, tested["json"], args.seed + i, write_texts, "texts.txt")
-                jobs[f"random JSON {i + 1}"] = job
-                jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, tested["markdown"], args.seed + i)
-                job = pool.submit(random_website, programs["docs-fast"], tested["website"], args.seed + i)
-                jobs[f"random website {i + 1}"] = job
-            for i in range(args.rounds // 5 + 1):
-                job = pool.submit(random_toml_files, tested["toml"], args.seed + i)
-                jobs[f"random TOML {i + 1}"] = job
-            for i in range(4):
-                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, tested["toml"], i, 4)
-            jobs["odd characters in TOML"] = pool.submit(random_toml_files, tested["toml"], None)
-            jobs["all short paths"] = pool.submit(fuzz, tested["path"], None, write_paths, "paths.txt")
-            for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
-                jobs[name] = pool.submit(fuzz, tested["csv"], make, write_csv, "csv.txt")
-            jobs["all short regexes"] = pool.submit(fuzz, tested["regex"], short_regexes, write_regex, "regex.txt")
-            # The other builds are slower, and here only the time matters.
-            hard = [programs["regex-fast"]]
-            jobs["hard regexes"] = pool.submit(fuzz, hard, hard_regexes, write_regex, "regex.txt")
-            jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
-            for program in tested["markdown"]:
-                jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
-            if os.path.exists(SUMMARY):
-                jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
-                job = pool.submit(real_website, programs["docs-fast"], programs["website-sanitized"])
-                jobs["real website"] = job
-            else:
-                print("docs and site aren't next to this folder, so the real pages are not checked")
-            jobs["all lengths of bytes"] = pool.submit(fuzz, tested["bytes"], None, write_bytes, "bytes.txt")
-            jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], tested["website"], None)
-            jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
-            for name, make in [("every byte in HTTP", every_byte), ("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]:
-                jobs[name] = pool.submit(fuzz, tested["http"], make, write_http, "http.txt")
-            jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
-            # Looking at the whole tree after each step takes longer, so this has fewer rounds.
+        concurrent.futures.wait(builds.values())
+        # A program that couldn't be built counts as a failure. The others are still tested.
+        tested = {
+            d: [p for mode in ("sanitized", "fast", "debug") if os.path.exists(p := programs[f"{d}-{mode}"])]
+            for d in DRIVERS
+        }
+        for i in range(args.rounds):
+            jobs[f"random steps {i + 1}"] = pool.submit(fuzz, tested["driver"], args.seed + i)
+            job = pool.submit(fuzz, tested["http"], args.seed + i, write_http, "http.txt")
+            jobs[f"random HTTP {i + 1}"] = job
+        for i in range(args.rounds // 5 + 1):
+            job = pool.submit(fuzz, tested["bytes"], args.seed + i, write_bytes, "bytes.txt")
+            jobs[f"random bytes {i + 1}"] = job
+            jobs[f"random docs {i + 1}"] = pool.submit(random_docs, tested["docs"], args.seed + i)
+            job = pool.submit(fuzz, tested["csv"], args.seed + i, write_csv, "csv.txt")
+            jobs[f"random CSV {i + 1}"] = job
+            job = pool.submit(fuzz, tested["path"], args.seed + i, write_paths, "paths.txt")
+            jobs[f"random paths {i + 1}"] = job
+            regexes = [*tested["regex"], programs["small-regex"]]
+            job = pool.submit(fuzz, regexes, args.seed + i, write_regex, "regex.txt")
+            jobs[f"random regexes {i + 1}"] = job
+            job = pool.submit(fuzz, tested["json"], args.seed + i, write_texts, "texts.txt")
+            jobs[f"random JSON {i + 1}"] = job
+            jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, tested["markdown"], args.seed + i)
+            job = pool.submit(random_website, programs["docs-fast"], tested["website"], args.seed + i)
+            jobs[f"random website {i + 1}"] = job
+        for i in range(args.rounds // 5 + 1):
+            job = pool.submit(random_toml_files, tested["toml"], args.seed + i)
+            jobs[f"random TOML {i + 1}"] = job
+        for i in range(4):
+            jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, tested["toml"], i, 4)
+        jobs["odd characters in TOML"] = pool.submit(random_toml_files, tested["toml"], None)
+        jobs["all short paths"] = pool.submit(fuzz, tested["path"], None, write_paths, "paths.txt")
+        for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
+            jobs[name] = pool.submit(fuzz, tested["csv"], make, write_csv, "csv.txt")
+        jobs["all short regexes"] = pool.submit(fuzz, tested["regex"], short_regexes, write_regex, "regex.txt")
+        # The other builds are slower, and here only the time matters.
+        hard = [programs["regex-fast"]]
+        jobs["hard regexes"] = pool.submit(fuzz, hard, hard_regexes, write_regex, "regex.txt")
+        jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
+        for program in tested["markdown"]:
+            jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
+        if os.path.exists(SUMMARY):
+            jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
+            job = pool.submit(real_website, programs["docs-fast"], programs["website-sanitized"])
+            jobs["real website"] = job
+        else:
+            print("docs and site aren't next to this folder, so the real pages are not checked")
+        jobs["all lengths of bytes"] = pool.submit(fuzz, tested["bytes"], None, write_bytes, "bytes.txt")
+        jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], tested["website"], None)
+        jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
+        for name, make in [("every byte in HTTP", every_byte), ("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]:
+            jobs[name] = pool.submit(fuzz, tested["http"], make, write_http, "http.txt")
+        for program in tested["server"]:
+            kind = program.rsplit("-")[-1]
             for i in range(args.rounds // 10 + 1):
-                job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
-                jobs[f"tree check {i + 1}"] = job
-            if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_csv, write_docs, write_http, write_texts, write_markdown, write_paths, write_regex, write_toml, write_website]
-                for name, write in zip(DRIVERS, writers):
-                    job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
-                    jobs[f"random input for {name} (leaks)"] = job
+                jobs[f"random visitors {i + 1} ({kind})"] = pool.submit(random_visits, program, args.seed + i)
+            jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
+            jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
+            jobs[f"rude visitors ({kind})"] = pool.submit(rude_visitors, program, args.seed)
+            jobs[f"stopping server ({kind})"] = pool.submit(stopping_server, program, programs["server-fast"])
+        jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
+        # Looking at the whole tree after each step takes longer, so this has fewer rounds.
+        for i in range(args.rounds // 10 + 1):
+            job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
+            jobs[f"tree check {i + 1}"] = job
+        if "leaks" in modes:
+            jobs["random visitors (leaks)"] = pool.submit(random_visits, programs["server-leaks"], args.seed)
+            writers = [write_steps, write_bytes, write_csv, write_docs, write_http, write_texts, write_markdown, write_paths, write_regex, write_toml, write_website]
+            for name, write in zip(DRIVERS, writers):
+                job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
+                jobs[f"random input for {name} (leaks)"] = job
         for name, job in jobs.items():
-            problem = job.result()
+            try:
+                problem = job.result()
+            except Exception as e:
+                problem = f"{type(e).__name__}: {e}"
             if problem:
                 failed += 1
                 print(f"FAILED  {name}: {problem}")

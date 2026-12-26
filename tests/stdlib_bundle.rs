@@ -656,3 +656,45 @@ fn main() {
         "128 true true true"
     );
 }
+
+#[test]
+fn bundled_std_http_server_works_standalone() {
+    let dir = TempDir::new("std_http_server_standalone");
+    let src = dir.write(
+        "server_demo.kr",
+        r#"
+import { Method, Request, Response, Server, Status } from "std/http"
+
+fn greet(req: &Request) -> Response {
+    let name = req.param("name") else "world"
+    return Response.text(Status.Ok, &f"hello {name}")
+}
+
+fn main() {
+    let mut server = Server.new()
+    server.get("/users/:name", greet) else _ { return }
+
+    let mut ok_req = Request.new(Method.Get, "/users/ada") else _ { return }
+    let ok_res = server.handle(&mut ok_req)
+
+    let mut wrong_req = Request.new(Method.Post, "/users/ada") else _ { return }
+    let wrong_res = server.handle(&mut wrong_req)
+
+    let mut miss_req = Request.new(Method.Get, "/nope") else _ { return }
+    let miss_res = server.handle(&mut miss_req)
+
+    print(ok_res.status.code(), wrong_res.status.code(), miss_res.status.code(), ok_res.body.len())
+}
+"#,
+    );
+    let out = run_kraken(&dir.path, &["run", src.to_str().expect("utf8")]);
+    assert!(
+        out.status.success(),
+        "std/http server standalone run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "200 405 404 9"
+    );
+}

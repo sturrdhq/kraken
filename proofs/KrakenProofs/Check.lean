@@ -471,7 +471,8 @@ def Ty.put : Ty → List Step → Ty → Ty
 
 /-- Put `y`'s value in a field of a struct that is in a variable, and take the old one out. The new value can have another type.
 So a field can be moved out of a struct: a number takes its place, and the type of the variable says so until the field has a
-value again. No other usable pointer leads to the field or to something around it. -/
+value again. No other usable pointer leads to the field or to something around it. Nothing is left of what the old value's
+pointers depend on. In a loop that moves the field out and in, it would add up otherwise. -/
 def checkPut (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
   let Γ ← takeVar G Γ y
   let (Γ, t, l) ← usePlace G Γ true pl
@@ -480,8 +481,8 @@ def checkPut (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
   let Γ ← norm G Γ
   let j ← Γ[pl.x]?
   if fieldPath pl.f then do
-    let new := (under pl.f i.tgt).filter fun a => !j.tgt.any (·.covers a)
-    let Γ ← norm G (Γ.set pl.x { j with ty := j.ty.put pl.f i.ty, tgt := j.tgt ++ new })
+    let rest := j.tgt.filter fun a => !pl.f.isPrefixOf a.src
+    let Γ ← norm G (Γ.set pl.x { j with ty := j.ty.put pl.f i.ty, tgt := rest ++ under pl.f i.tgt })
     give G Γ t old
   else none
 

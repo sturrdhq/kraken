@@ -404,6 +404,19 @@ impl Expr {
         matches!(self.kind, ExprKind::Literal(Literal::Bool(true)))
     }
 
+    /// True for a part of a list or a text, like `xs[a..b]`.
+    pub fn is_part(&self) -> bool {
+        matches!(&self.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
+    }
+
+    /// The `x` of `&x`.
+    pub fn behind_ref(&self) -> Option<&Expr> {
+        match &self.kind {
+            ExprKind::Unary { op: UnaryOp::Ref, expr } => Some(expr),
+            _ => None,
+        }
+    }
+
     /// How a short expression without calls is written, for a message that repeats it.
     pub fn short_text(&self) -> Option<String> {
         let is_plain = |text: &str| text.len() <= 40 && !text.contains(|c: char| c.is_control() || "\\\"{}`".contains(c));

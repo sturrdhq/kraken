@@ -164,6 +164,8 @@ impl<'a> FnChecker<'a> {
                             .with_code("text-in-view")
                             .with_note("formatted text creates a new owned `str`")
                             .with_help("remove the `&str` annotation so `let` owns the `str`")
+                    } else if value.behind_ref().is_some_and(Expr::is_part) {
+                        extra_ref(&Type::StrView, false, value.span)
                     } else {
                         Diagnostic::error("cannot borrow a temporary value", value.span)
                             .with_code("borrowed-temporary")

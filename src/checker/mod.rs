@@ -32,8 +32,8 @@ pub(crate) use generics::bracket_types;
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use wording::{
-    BUILTIN_TYPES, Change, OptionalUse, Wanted, count, how_to_fit, in_module_of, listed, or_similar, short,
-    takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of, listed,
+    or_similar, short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.

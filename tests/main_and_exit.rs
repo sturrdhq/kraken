@@ -32,6 +32,13 @@ fn main() fails &str { fail "short" }
             (1, "", "error: short\n"),
         ),
         (
+            "a long error",
+            r#"
+fn main() fails str { fail str("this error is too long to be kept anywhere but on the heap") }
+"#,
+            (1, "", "error: this error is too long to be kept anywhere but on the heap\n"),
+        ),
+        (
             "an empty error",
             r#"
 fn main() fails str { fail str("") }
@@ -230,4 +237,18 @@ fn main() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_frees_its_error() {
+    let file = std::env::temp_dir().join(format!("kraken-main-error-{}.kr", std::process::id()));
+    for (error, frees) in [("str", true), ("&str", false)] {
+        let text = if frees { "str(\"a\")" } else { "\"a\"" };
+        std::fs::write(&file, format!("fn main() fails {error} {{ fail {text} }}")).expect("a file");
+        let run = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("emit-c").arg(&file).output().expect("runs");
+        let c = String::from_utf8_lossy(&run.stdout);
+        assert!(c.contains("int main("), "{error}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(c.contains("kr_str_drop(&end.err);\n    return 1;"), frees, "{error}");
+    }
+    let _ = std::fs::remove_file(&file);
 }
