@@ -596,11 +596,14 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
     n->counts = counts;
     n->looks = looks;
     n->stop = stop;
-    kr_tasks_lock();
-    if (counts) kr_tasks.left++;
+    kr_tasks_open();
+    if (counts) atomic_fetch_add(&kr_tasks.left, 1u);
     /* If there was no task yet, nobody waits for connections or limits. */
-    if (!kr_tasks.watched) kr_tasks_add_worker();
-    kr_sys_unlock(&kr_tasks.lock);
+    if (!atomic_load(&kr_tasks.watched)) {
+        kr_sys_lock(&kr_tasks.lock);
+        if (!atomic_load(&kr_tasks.watched)) kr_tasks_add_worker();
+        kr_sys_unlock(&kr_tasks.lock);
+    }
     kr_sys_lock(&f->lock);
     n->version = f->version;
     int won = kr_note_wait(n);
@@ -611,11 +614,7 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
         kr_wait_wake(&n->place.wait);
         return 0;
     }
-    if (counts) {
-        kr_sys_lock(&kr_tasks.lock);
-        if (--kr_tasks.left == 0) pthread_cond_broadcast(&kr_tasks.ended);
-        kr_sys_unlock(&kr_tasks.lock);
-    }
+    if (counts) kr_tasks_ended();
     kr_free(n, sizeof(KrNote) + size);
     return -won;
 }
@@ -676,21 +675,17 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
         kr_free(n, sizeof(KrNote) + t->size);
         return NULL;
     }
-    if (!has_place) {
+    if (!has_place && !kr_place_try()) {
         n->won = won;
         kr_sys_lock(&p->lock);
-        if (p->live >= p->most) {
+        /* Nobody can give it a place before this ends, because that needs the lock too. */
+        has_place = kr_place_wait(&n->place);
+        if (!has_place) {
             atomic_store(&w->won, 0);
             atomic_store(&t->state, KR_TASK_WAITS);
-            n->place.next = NULL;
-            if (p->spawn_first == NULL) p->spawn_first = &n->place;
-            else p->spawn_last->next = &n->place;
-            p->spawn_last = &n->place;
-            kr_sys_unlock(&p->lock);
-            return NULL;
         }
-        p->live++;
         kr_sys_unlock(&p->lock);
+        if (!has_place) return NULL;
     }
     KrTask* started = kr_task_new(t->run, t->args, t->size);
     kr_free(n, sizeof(KrNote) + t->size);

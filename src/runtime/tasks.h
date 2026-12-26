@@ -288,12 +288,14 @@ typedef struct KrTasks {
     KrTask* last;
     atomic_size_t shared; /* how many those are */
 
-    size_t left;    /* all that have not ended, also those that `spawn` holds */
-    size_t live;    /* the same without those, and without those of `spawn_os` */
-    size_t waiting; /* tasks that wait in `spawn` */
+    /* A busy server changes `left` and `live` for each request, so that needs no lock. */
+    atomic_size_t left; /* all that have not ended, also those that `spawn` holds */
+    atomic_size_t live; /* the same without those, and without those of `spawn_os` */
+    atomic_size_t most; /* how many may live */
+    atomic_bool full;   /* somebody waits in `spawn`. Only changes with the lock. */
+    size_t waiting;     /* tasks that wait there */
     struct KrSpawnWait* spawn_first; /* all that wait there, also threads */
     struct KrSpawnWait* spawn_last;
-    size_t most;    /* how many may live */
 
     size_t threads;
     size_t most_threads;
@@ -308,7 +310,7 @@ typedef struct KrTasks {
     KrWorker* idle;      /* the newest first */
     int64_t idle_ms;     /* how long a worker sleeps before it ends */
 
-    bool watched; /* the watcher exists */
+    atomic_bool watched; /* the watcher exists. Only changes with the lock. */
 
     KrWorker* poller; /* sleeps until something arrives on a connection. Not in `idle`.
                        * It stays here until it has really stopped, also after it was woken
@@ -360,7 +362,9 @@ KR_UNUSED static void kr_tasks_allow(void) {
     size_t n = kr_tasks.processors + kr_tasks.stuck;
     /* After `kr_tasks_limit` more tasks can live than the limit, and each may need the
      * others to go on. */
-    size_t most = kr_tasks.live > kr_tasks.most ? kr_tasks.live : kr_tasks.most;
+    size_t live = atomic_load(&kr_tasks.live);
+    size_t most = atomic_load(&kr_tasks.most);
+    if (live > most) most = live;
     if (most > KR_THREADS_MOST) most = KR_THREADS_MOST;
     kr_tasks.most_threads = most;
     atomic_store(&kr_tasks.look_helps, n < most);
@@ -389,14 +393,18 @@ KR_UNUSED static void kr_tasks_start(void) {
     kr_cond_start(&kr_tasks.ended);
     kr_cond_start(&kr_tasks.look);
     kr_limits_start();
-    kr_tasks.most = kr_tasks_most_normal();
+    atomic_store(&kr_tasks.most, kr_tasks_most_normal());
     kr_tasks.idle_ms = KR_TASKS_IDLE_MS;
     kr_tasks.processors = kr_processors();
     kr_tasks_allow();
 }
 
-KR_UNUSED static pthread_mutex_t* kr_tasks_lock(void) {
+KR_UNUSED static void kr_tasks_open(void) {
     if (pthread_once(&kr_tasks_once, kr_tasks_start) != 0) kr_panic("could not set up tasks");
+}
+
+KR_UNUSED static pthread_mutex_t* kr_tasks_lock(void) {
+    kr_tasks_open();
     kr_sys_lock(&kr_tasks.lock);
     return &kr_tasks.lock;
 }
@@ -747,10 +755,10 @@ KR_UNUSED static void kr_watcher_ask(void) {
 
 /* Wakes up a worker, or starts one. The caller holds the lock. */
 KR_UNUSED static bool kr_tasks_add_worker(void) {
-    if (!kr_tasks.watched) {
+    if (!atomic_load(&kr_tasks.watched)) {
         /* Without the watcher, some waits would never end. */
         if (kr_thread_start(kr_watcher_run, NULL) != 0) kr_panic("could not start a thread");
-        kr_tasks.watched = true;
+        atomic_store(&kr_tasks.watched, true);
     }
     KrWorker* w = kr_tasks.idle;
     if (w == NULL && kr_tasks.poller != NULL && !kr_tasks.poller->woken) w = kr_tasks.poller;
@@ -918,19 +926,72 @@ typedef struct KrSpawnWait {
     struct KrSpawnWait* next;
 } KrSpawnWait;
 
+/* A test stops here, to change the limit in exactly this moment. */
+#ifndef KR_PLACE_PAUSE
+#define KR_PLACE_PAUSE(where) ((void)0)
+#endif
+
+/* Takes a place for one more task, if one is free. Returns how many tasks live then, or 0. */
+KR_UNUSED static size_t kr_place_take(void) {
+    size_t live = atomic_load(&kr_tasks.live);
+    do {
+        if (live >= atomic_load(&kr_tasks.most)) return 0;
+        KR_PLACE_PAUSE(1);
+    } while (!atomic_compare_exchange_weak(&kr_tasks.live, &live, live + 1u));
+    return live + 1u;
+}
+
+/* The same without the lock. Whoever waits already comes first. */
+KR_UNUSED static bool kr_place_try(void) {
+    if (atomic_load(&kr_tasks.full)) return false;
+    size_t live = kr_place_take();
+    if (live == 0) return false;
+    /* `kr_tasks_limit` may have made the limit lower in between. It sets the limit, and then
+     * `kr_tasks_allow` looks at `live`. This does it the other way round, so at least one of the two
+     * sees that there are more tasks than the limit. Each of them may need a thread. */
+    if (KR_UNLIKELY(live > atomic_load(&kr_tasks.most))) {
+        kr_sys_lock(&kr_tasks.lock);
+        kr_tasks_allow();
+        kr_sys_unlock(&kr_tasks.lock);
+        if (kr_tasks_ready() > 0) kr_tasks_look();
+    }
+    return true;
+}
+
+/* For when `kr_place_try` has found none. The caller holds the lock. Returns true if it has a place
+ * after all. Otherwise `w` waits until `kr_spawn_admit` gives it one. */
+KR_UNUSED static bool kr_place_wait(KrSpawnWait* w) {
+    KrTasks* p = &kr_tasks;
+    w->next = NULL;
+    if (p->spawn_first != NULL) {
+        p->spawn_last->next = w;
+    } else {
+        /* First say that somebody waits, and then look again. Whoever gives a place back does that
+         * first, and then looks whether somebody waits. So at least one of the two sees the other. */
+        atomic_store(&p->full, true);
+        if (kr_place_take() > 0) {
+            atomic_store(&p->full, false);
+            return true;
+        }
+        p->spawn_first = w;
+    }
+    p->spawn_last = w;
+    return false;
+}
+
 /* Gives the free places to those who have waited the longest. The caller holds the lock,
  * and wakes them up after that. */
 KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
     KrTasks* p = &kr_tasks;
     KrSpawnWait* first = p->spawn_first;
     KrSpawnWait* last = NULL;
-    while (p->spawn_first != NULL && p->live < p->most) {
+    while (p->spawn_first != NULL && kr_place_take() > 0) {
         last = p->spawn_first;
         p->spawn_first = last->next;
-        p->live++;
         if (last->wait.task != NULL && last->wait.task->low != NULL) p->waiting--;
         kr_wait_win(&last->wait, 1);
     }
+    if (p->spawn_first == NULL) atomic_store(&p->full, false);
     if (last == NULL) return NULL;
     last->next = NULL;
     return first;
@@ -942,6 +1003,24 @@ KR_UNUSED static void kr_spawn_wake(KrSpawnWait* w) {
         kr_wait_wake(&w->wait);
         w = next;
     }
+}
+
+/* The caller holds the lock. If a place is free here, a task has just ended, and gives it to somebody
+ * as soon as it has the lock. */
+KR_UNUSED static void kr_spawn_check(void) {
+    size_t live = atomic_load(&kr_tasks.live);
+    if (live > 0 && kr_tasks.waiting == live && live >= atomic_load(&kr_tasks.most)) {
+        kr_panic("too many tasks: all of them wait to start another one");
+    }
+}
+
+/* One of `left` has ended. */
+KR_UNUSED static void kr_tasks_ended(void) {
+    if (atomic_fetch_sub(&kr_tasks.left, 1u) != 1u) return;
+    /* Whoever waits for this looks at `left` with the lock. So with it, nobody misses the signal. */
+    kr_sys_lock(&kr_tasks.lock);
+    pthread_cond_broadcast(&kr_tasks.ended);
+    kr_sys_unlock(&kr_tasks.lock);
 }
 
 /* ---- Running a task ---- */
@@ -1019,16 +1098,22 @@ KR_UNUSED static void kr_task_clean_up(KrWorker* w, KrTask* t) {
     __tsan_destroy_fiber(t->fiber);
 #endif
     kr_stack_end(w, t->low);
+    /* Only these two need the lock: after `kr_tasks_limit` there were too many, or somebody waits.
+     * For both, the order counts: first `live`, then the others. See `kr_place_try` and
+     * `kr_place_wait`. */
     KrTasks* p = &kr_tasks;
-    kr_sys_lock(&p->lock);
-    if (p->live-- > p->most) kr_tasks_allow();
-    if (--p->left == 0) pthread_cond_broadcast(&p->ended);
-    KrSpawnWait* next = kr_spawn_admit();
-    if (p->live > 0 && p->waiting == p->live) {
-        kr_panic("too many tasks: all of them wait to start another one");
+    size_t live = atomic_fetch_sub(&p->live, 1u);
+    KR_PLACE_PAUSE(2);
+    bool too_many = live > atomic_load(&p->most);
+    if (too_many || atomic_load(&p->full)) {
+        kr_sys_lock(&p->lock);
+        if (too_many) kr_tasks_allow();
+        KrSpawnWait* next = kr_spawn_admit();
+        kr_spawn_check();
+        kr_sys_unlock(&p->lock);
+        kr_spawn_wake(next);
     }
-    kr_sys_unlock(&p->lock);
-    kr_spawn_wake(next);
+    kr_tasks_ended();
 }
 
 /* The task that was stuck has stopped, so one worker less is needed. */
@@ -1202,7 +1287,8 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
  * stack of its task, and the processor may not have seen that memory for a long time, so
  * putting the heap in order must not touch it. */
 
-#define KR_LIMITS_LISTS 64u /* a power of 2 */
+#define KR_LIMITS_BITS 6u
+#define KR_LIMITS_LISTS (1u << KR_LIMITS_BITS)
 #define KR_LIMITS_MANY 8u
 
 typedef struct KrLimit {
@@ -1232,8 +1318,11 @@ KR_UNUSED static void kr_limits_start(void) {
 }
 
 KR_UNUSED static KrLimits* kr_limits_of(const KrTask* t) {
-    uint32_t n = (uint32_t)((uintptr_t)t >> 12) * 2654435761u;
-    return &kr_limits[(n >> 16) % KR_LIMITS_LISTS];
+    /* Tasks are 8 MB apart, or a few hundred bytes if they have no stack. With only one step, some
+     * of these distances would leave most lists empty. */
+    uint64_t n = (uint64_t)(uintptr_t)t * 0x9e3779b97f4a7c15u;
+    n = (n ^ n >> 32) * 0x9e3779b97f4a7c15u;
+    return &kr_limits[n >> (64u - KR_LIMITS_BITS)];
 }
 
 /* The earliest limit of all. */
@@ -1520,23 +1609,20 @@ KR_UNUSED static KrTask* kr_task_new(void (*run)(void* args), const void* args, 
  * slowly, and does not run out of memory. */
 KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t size) {
     KrTasks* p = &kr_tasks;
-    kr_tasks_lock();
-    p->left++;
-    if (p->live < p->most) {
-        p->live++;
-        kr_sys_unlock(&p->lock);
-    } else {
+    kr_tasks_open();
+    atomic_fetch_add(&p->left, 1u);
+    if (!kr_place_try()) {
         KrSpawnWait w;
         kr_wait_start(&w.wait);
-        w.next = NULL;
-        if (w.wait.task != NULL && ++p->waiting == p->live) {
-            kr_panic("too many tasks: all of them wait to start another one");
+        kr_sys_lock(&p->lock);
+        bool has_place = kr_place_wait(&w);
+        if (!has_place && w.wait.task != NULL) {
+            p->waiting++;
+            kr_spawn_check();
         }
-        if (p->spawn_first == NULL) p->spawn_first = &w;
-        else p->spawn_last->next = &w;
-        p->spawn_last = &w;
         kr_sys_unlock(&p->lock);
-        kr_wait(&w.wait, KR_TIME_NEVER);
+        if (has_place) kr_wait_end(&w.wait);
+        else kr_wait(&w.wait, KR_TIME_NEVER);
     }
     kr_task_ready(kr_task_new(run, args, size));
 }
@@ -1563,9 +1649,7 @@ KR_UNUSED static void* kr_os_task_run(void* task) {
     t->run(t->args);
     kr_free(t, sizeof(KrOsTask) + t->size);
     kr_stack_guard_end();
-    kr_sys_lock(&kr_tasks.lock);
-    if (--kr_tasks.left == 0) pthread_cond_broadcast(&kr_tasks.ended);
-    kr_sys_unlock(&kr_tasks.lock);
+    kr_tasks_ended();
     return NULL;
 }
 
@@ -1576,9 +1660,8 @@ KR_UNUSED static void kr_spawn_os(void (*run)(void* args), const void* args, siz
     t->run = run;
     t->size = size;
     if (size > 0) memcpy(t->args, args, size);
-    kr_tasks_lock();
-    kr_tasks.left++;
-    kr_sys_unlock(&kr_tasks.lock);
+    kr_tasks_open();
+    atomic_fetch_add(&kr_tasks.left, 1u);
     if (kr_thread_start(kr_os_task_run, t) != 0) kr_panic("could not start a thread");
 }
 
@@ -1586,7 +1669,7 @@ KR_UNUSED static void kr_spawn_os(void (*run)(void* args), const void* args, siz
 KR_UNUSED static void kr_tasks_limit(size_t most) {
     if (most == 0) kr_panic("the limit has to allow at least one task");
     kr_tasks_lock();
-    kr_tasks.most = most;
+    atomic_store(&kr_tasks.most, most);
     kr_tasks_allow();
     KrSpawnWait* next = kr_spawn_admit();
     /* More threads than tasks are of no use, so some may have to end. */
@@ -1604,8 +1687,8 @@ KR_UNUSED static bool kr_tasks_wait(int64_t timeout_ms) {
     }
     int64_t limit = kr_time_limit(timeout_ms);
     kr_tasks_lock();
-    while (kr_tasks.left > 0 && kr_cond_wait(&kr_tasks.ended, &kr_tasks.lock, limit)) {}
-    bool all = kr_tasks.left == 0;
+    while (atomic_load(&kr_tasks.left) > 0 && kr_cond_wait(&kr_tasks.ended, &kr_tasks.lock, limit)) {}
+    bool all = atomic_load(&kr_tasks.left) == 0;
     kr_sys_unlock(&kr_tasks.lock);
     return all;
 }

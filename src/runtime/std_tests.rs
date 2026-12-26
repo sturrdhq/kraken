@@ -1008,6 +1008,8 @@ fn many_tasks_share_a_few_threads() {
         "wakes",
         "blocked",
         "full",
+        "places",
+        "lowered",
         "limits",
         "os_threads",
         "memory",
@@ -1021,6 +1023,8 @@ fn many_tasks_share_a_few_threads() {
         "net_wakes",
         "net_blocked",
         "net_full",
+        "net_places",
+        "net_lowered",
         "net_limits",
         "net_quiet",
     ];
@@ -1115,6 +1119,23 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("os_stack", "stack overflow"),
             ("os_arrays", "stack overflow"),
             ("os_wait", "a task cannot wait until every task has ended"),
+            (
+                "last_place",
+                "too many tasks: all of them wait to start another one",
+            ),
+            // It is a different moment each time.
+            (
+                "places",
+                "too many tasks: all of them wait to start another one",
+            ),
+            (
+                "places",
+                "too many tasks: all of them wait to start another one",
+            ),
+            (
+                "places",
+                "too many tasks: all of them wait to start another one",
+            ),
         ] {
             s.spawn(move || {
                 let got = outcome(Command::new(moved).args(["panic", what]), b"");
