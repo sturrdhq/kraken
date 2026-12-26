@@ -1,4 +1,4 @@
-import KrakenProofs.Expr
+import KrakenProofs.Fields
 /-!
 # Accepted programs are memory safe
 
@@ -157,7 +157,7 @@ theorem lend_le {g0 : Nat} (Γ : Env) (v : Nat) (g : Spot → Bool) : EnvLe g0 �
     exact ⟨i, h1, by split at hg <;> exact hg⟩
   simp only [lend, List.getElem?_mapIdx, Option.map_eq_some_iff] at hj
   obtain ⟨i, h1, rfl⟩ := hj
-  refine ⟨i, h1, by split <;> rfl, fun l hl => by split <;> exact List.mem_append_left _ hl, fun hg => .inr ⟨?_, ?_, ?_⟩⟩
+  refine ⟨i, h1, .inl (by split <;> rfl), fun l hl => by split <;> exact List.mem_append_left _ hl, fun hg => .inr ⟨?_, ?_, ?_⟩⟩
   · split at hg <;> exact hg
   · split <;> exact id
   · split
@@ -1112,7 +1112,6 @@ theorem exec_ok {fns : List Fn} (hF : Checked fns) (fuel : Nat) : ExecOk fns fue
       split at h5
       case isFalse => cases h5
       rename_i hq
-      simp only [Bool.and_eq_true] at hq
       obtain ⟨_, h5', h0⟩ := Option.bind_eq_some_iff.mp h5
       cases h0
       clear h5
@@ -1144,7 +1143,7 @@ theorem exec_ok {fns : List Fn} (hF : Checked fns) (fuel : Nat) : ExecOk fns fue
       have henv' : EnvOk 0 (C.conc (A3.set (C.m + x) i)) := conc_ok hC henv
       have hc3 := conc_set (C := C) A3 x i
       obtain ⟨m, b1, b2⟩ := hinv.put (x := C.b + x) (Nat.le_of_eq hsn) hx hdead (hc3 ▸ henv')
-      have hqx := hinv.quiet (x := C.b + x) (i := C.info j) (by rw [get_old hx, conc_new, h4]; rfl) hq.2
+      have hqx := hinv.quiet (x := C.b + x) (i := C.info j) (by rw [get_old hx, conc_new, h4]; rfl) hq
       rw [hold_vals, ite_eq_right (show C.b + x ≠ (s.setVal (C.b + y) .moved).n from Nat.ne_of_lt (hsn ▸ hx))] at hqx
       replace b1 := drop_of hqx b1
       simp only [Stmt.shift, exec, t1, need, Out.bind, setVal_n, show C.b + x < s.n from hsn ▸ hx, ite_true, b1]
@@ -1162,8 +1161,19 @@ theorem exec_ok {fns : List Fn} (hF : Checked fns) (fuel : Nat) : ExecOk fns fue
       exact ⟨⟨f1, f2⟩, b2, Nat.le_refl _⟩
     | swap pl y =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
-      obtain ⟨⟨B1, t, old⟩, hc, L, hL, B, h1, h0⟩ := hc
+      obtain ⟨B, hc, h0⟩ := hc
       cases h0
+      cases h1 : checkSwap C.G A (pl.shift C.m) (C.m + y) with
+      | none =>
+        rw [h1] at hc
+        obtain ⟨f1, a1, l, F, u, a2, a3⟩ := checkPut_ok hC h (show checkPut C.G A (pl.shift C.m) (C.m + y) = some B from hc)
+        simp only [Stmt.shift, exec, a1, need, Out.bind, a2]
+        exact ⟨f1, a3, Nat.le_succ _⟩
+      | some r =>
+      rw [h1] at hc
+      cases hc
+      simp only [checkSwap, Option.bind_eq_bind, Option.bind_eq_some_iff] at h1
+      obtain ⟨⟨B1, t, old⟩, hc, L, hL, h1⟩ := h1
       dsimp only at hL h1
       subst hL
       obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, a2⟩ := checkStore_ok hC h hc

@@ -104,6 +104,29 @@ accepted program never does any of that either. Only the value in a mutex can be
   `insert` and `append` store a value in the list, like `push`. What `remove` gives back has the pointers it had, and doesn't
   point into the list. After `clear` on a variable, the list has no pointers any more, and what they led to is free.
 
+### Moving a field out of a struct
+
+`let name = user.name` moves one field out. The other fields can still be used, and `user` as a whole can't, until
+`user.name = ..` puts a new value there. `MovedFields.lean` has a small program for every rule below.
+
+- **How it is modelled.** A number takes the place of the field, and the type of the variable says so. So the checker sees
+  from the type which fields are gone. At the end of the block, the struct is freed as usual, and a number is nothing to free.
+- **A field that only one branch moves.** Kraken has a flag for each moved field at run time (`src/parts.rs`). In the small language,
+  such a field is a `T?` from then on, and its tag is the flag: `none` once the value was moved. After the `if`, the field can't be
+  used, because nobody knows if it is there. It can get a new value: then the old one is freed, if there still is one.
+- **Loops and early exits.** At the start of every round, the fields have to be as they were in the first one. A field that
+  moves in a loop needs a new value before the next round, or the loop has to end.
+- **Pointers.** A pointer to `user.text` can still be used after `user.name` was moved. One to `user.name`, or to all of
+  `user`, can't.
+- **A new value for all of `user`** frees what was left in the old one. After that, every field is there again.
+- **Fields that close themselves.** The value that was moved out closes where it is then, and the struct closes the rest. With
+  a flag, each value still closes exactly once. Nothing can be moved out of a struct that has its own `close`, because `close`
+  gets all of it.
+
+The two results cover all of this. So a moved field is never used, freed twice or forgotten, for every way through the
+program. Only a field of a variable can be moved out this way, also a field in a field. For what is in a list or
+behind a pointer, the proof and the compiler both need `replace`, `pop` or `take()`.
+
 ### The order inside one statement
 
 In Kraken, `xs = { r = &xs[0]; [str()] }` is one statement. The small language has no such statements. Each part is a step
@@ -300,6 +323,11 @@ close at the end of the statement, or leaves the function. Many of these program
 the middle of it, often in one branch only. After that, the first list changes. The compiler once forgot there that the first
 list was still in use.
 
+Many programs move fields out of structs: in one branch, in both, in a loop, or right before a `break` or a `return`. Then they
+use the fields that are left, and often give the field or the whole struct a new value. `compare.py` works out which
+fields may be gone, and writes the flags into the small program. If it gets a field wrong, the types don't fit, and the
+proven checker refuses the program. With `-m`, the programs are shorter and mostly do this.
+
 In half of the programs, some calls go through a function value. It is in a variable, a field, behind a `&`, or in a list with
 another function, or it comes from a parameter or a result. Its type often says more than the function does.
 
@@ -352,6 +380,9 @@ checker is stricter than the compiler. The known causes:
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
 - A value closes in only one branch of an `if`, and that branch then changes what the value pointed at. After the `if`,
   the proven checker doesn't know that these two belong together, so it doesn't let the value close at the end.
+- One branch of an `if` moves a field out of a struct, and one of the two changes what the struct points at. `compare.py`
+  writes the flag at the end of each branch. If the struct can't be used there any more, it tries again with the flag
+  after the last use of the struct. In a few programs neither works, because a pointer into the field is still needed there.
 - A struct has a field that closes itself next to a field with a pointer that doesn't, and what the pointer leads to is
   gone or changed when the struct ends. The compiler sees that closing doesn't use that pointer. The proven checker only
   knows if a variable can be used as a whole. The random programs have this in one of 20 programs that close something.
@@ -388,6 +419,10 @@ one safe program, and none has a `fault`.
 The five rules for the order inside a statement were switched off in a copy of the compiler at `222d4f4`, one at a time. Each time,
 100 programs were enough to find the mistake, with at least one `fault`.
 
+Two rules for moved fields were tested the same way, with `-m`: that nothing may point into a field when it moves, and that a
+field can't be used if one branch moved it. 60 programs were enough for each, with one `fault` for the first rule and 14 for the
+second.
+
 ## Files
 
 | File | What it has |
@@ -403,9 +438,11 @@ The five rules for the order inside a statement were switched off in a copy of t
 | `Steps.lean` | the basic steps: take, store, free, make one pointer or many, `pop`, `take()`, `lock`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
 | `Eval.lean` | following a path like `w.r.a` through several pointers |
+| `Fields.lean` | why a field of a struct can get a value of another type, which is how a field is moved out |
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
 | `Auto.lean` | puts the closing of values into a program, and the results for such programs |
 | `Closing.lean` | programs with values that close themselves, and the order in which they close |
+| `MovedFields.lean` | programs that move fields out of structs, also in only one branch or in a loop |
 | `Order.lean` | the order inside one statement: five bugs that the compiler had, as small steps |
 | `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `FnValues.lean` | what a function value can do, and programs that call functions through one |

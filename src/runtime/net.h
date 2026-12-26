@@ -264,6 +264,9 @@ KR_UNUSED static int kr_net_find(KrStrView host, int64_t limit, struct addrinfo*
 
 /* ---- Waiting ---- */
 
+/* `kr_poll_file` in events.h needs a place for each number that a file can get. */
+_Static_assert(KR_SYS_FILES_MOST <= KR_POLL_PART * KR_POLL_PARTS, "a place for every file");
+
 /* Waits until `fd` is ready. Returns 0, ETIMEDOUT, or, if `stops` is set,
  * KR_ERR_STOPPED. With number -1 it only waits. */
 KR_UNUSED static int kr_net_ready_as(int fd, short events, int64_t limit, bool stops,
