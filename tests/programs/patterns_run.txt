@@ -381,3 +381,117 @@ fn main() {
 //> any number
 //> any text
 //> any T
+=== when__leaves_the_value_in_its_variable
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+enum Way {
+    One(a: Note)
+    Two(a: Note, k: int)
+    Num(n: int)
+    Not
+}
+
+struct Trip { way: Way, other: Note }
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn turn(w: &mut Way, n: int) { *w = Way.One(note(n)) }
+
+fn show(w: &Way) {
+    when w {
+        One(a) | Two(a, _) { print("has", a.text) }
+        Num(n) { print("is", n) }
+        Not { print("is nothing") }
+    }
+}
+
+fn last(w: Way) -> Note? {
+    when w {
+        One(a) { return a }
+        _ { show(&w) }
+    }
+    show(&w)
+    return none
+}
+
+fn main() {
+    let first = note(1)
+    let mut w = Way.Not
+    when w {
+        One(a) { print("took", a.text) }
+        Not { turn(&mut w, 2) }
+        _ { print("other") }
+    }
+    print("after the first")
+
+    let two = Way.Two(note(3), 7)
+    when two {
+        One(a) { print("took", a.text) }
+        _ { show(&two) }
+    }
+    print("after the second")
+
+    let named = Way.Two(note(4), 8)
+    when named {
+        One(a) { print("took", a.text) }
+        Two(_, k) {
+            print("two", k)
+            show(&named)
+        }
+        _ { print("other") }
+    }
+
+    let mut trip = Trip(way: Way.Num(5), other: note(5))
+    when trip.way {
+        One(a) | Two(a, _) { print("took", a.text) }
+        Num(_) | Not { turn(&mut trip.way, 6) }
+    }
+    print("after the third")
+
+    for i in 0..3 {
+        let mut round = i == 1 ? Way.One(note(7)) : Way.Num(i)
+        when round {
+            One(a) { print("took", a.text) }
+            Num(n) {
+                round = Way.Two(note(8 + n), n)
+                show(&round)
+            }
+            _ { print("other") }
+        }
+        print("end of round", i)
+    }
+    if let found = last(Way.One(note(11))) { print("found", found.text) }
+    if let found = last(Way.Two(note(12), 1)) { print("found", found.text) }
+    print("end", first.text)
+}
+//> after the first
+//> has note 3, a text for the heap
+//> after the second
+//> two 8
+//> has note 4, a text for the heap
+//> after the third
+//> has note 8, a text for the heap
+//> end of round 0
+//> close note 8, a text for the heap
+//> took note 7, a text for the heap
+//> close note 7, a text for the heap
+//> end of round 1
+//> has note 10, a text for the heap
+//> end of round 2
+//> close note 10, a text for the heap
+//> found note 11, a text for the heap
+//> close note 11, a text for the heap
+//> has note 12, a text for the heap
+//> has note 12, a text for the heap
+//> close note 12, a text for the heap
+//> end note 1, a text for the heap
+//> close note 6, a text for the heap
+//> close note 5, a text for the heap
+//> close note 4, a text for the heap
+//> close note 3, a text for the heap
+//> close note 2, a text for the heap
+//> close note 1, a text for the heap

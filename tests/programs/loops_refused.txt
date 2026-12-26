@@ -1542,3 +1542,47 @@ fn main() {
     }
 }
 //> cannot reassign `l` while it is borrowed
+
+=== loop__that_goes_on_after_the_change
+fn views(text: &str) -> [&str] from text { return [text, text] }
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    for v in views(&text) {
+        for w in views(v) {
+            print(w)
+            text = str("new")
+            break
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== loop__that_goes_on_outside
+fn views(text: &str) -> [&str] from text { return [text, text] }
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let v: &str = &text
+    while true {
+        for w in views(v) {
+            print(w)
+            text = str("new")
+            break
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== loop__that_tests_the_condition_again
+fn is_long(v: &str) -> bool { return v.len() > 3 }
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let v: &str = &text
+    while is_long(v) {
+        text = str("new")
+        if text.len() > 5 { break }
+    }
+}
+//> cannot reassign `text` while it is borrowed
