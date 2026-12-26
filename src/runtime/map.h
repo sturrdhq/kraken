@@ -38,10 +38,23 @@ KR_UNUSED static inline size_t kr_map_room(size_t cap) { return cap - (cap < 8u 
 
 KR_UNUSED static inline size_t kr_map_bytes(size_t cap, size_t entry) { return cap * entry + (cap < 8u ? 8u : cap); }
 
-/* All slots are empty. */
-KR_UNUSED static inline void kr_map_clear(uint8_t* marks, size_t cap) {
+/* How many slots the next table gets. If many slots are only removed and not full, the same number is enough. */
+KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len) {
+    if (cap == 0) return KR_MAP_FIRST_CAP;
+    return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
+}
+
+/* A table with only empty slots. This and `kr_map_free` aren't copied into the code of each kind of map. */
+KR_UNUSED KR_NOINLINE static void* kr_map_table(size_t cap, size_t entry) {
+    uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));
+    uint8_t* marks = entries + cap * entry;
     if (cap < 8u) memset(marks, KR_MAP_REMOVED, 8u);
     memset(marks, KR_MAP_EMPTY, cap);
+    return entries;
+}
+
+KR_UNUSED KR_NOINLINE static void kr_map_free(void* entries, size_t cap, size_t entry) {
+    if (cap != 0) kr_free(entries, kr_map_bytes(cap, entry));
 }
 
 /* To get the first slot of a group from a number. The top 4 bits of `cap` are never set. Leaving them out here tells
@@ -75,26 +88,34 @@ KR_UNUSED static inline uint64_t kr_map_empty(uint64_t group) { return group & (
 /* Empty or removed. */
 KR_UNUSED static inline uint64_t kr_map_open(uint64_t group) { return group & KR_MAP_TOPS; }
 
-/* Finds a place for a key that isn't in the table. */
-KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, uint64_t hash) {
+KR_UNUSED KR_NOINLINE static size_t kr_map_place_more(const uint8_t* marks, size_t cap, uint64_t hash) {
     size_t mask = kr_map_mask(cap);
     size_t at = kr_map_start(hash, mask);
     for (size_t step = 8u;; step += 8u) {
-        uint64_t open = kr_map_open(kr_map_group(marks, at));
-        if (KR_LIKELY(open != 0)) return at + kr_map_first(open);
         at = (at + step) & mask;
+        uint64_t open = kr_map_open(kr_map_group(marks, at));
+        if (open != 0) return at + kr_map_first(open);
     }
+}
+
+/* Finds a place for a key that isn't in the table. */
+KR_UNUSED static inline size_t kr_map_place(const uint8_t* marks, size_t cap, uint64_t hash) {
+    size_t at = kr_map_start(hash, kr_map_mask(cap));
+    uint64_t open = kr_map_open(kr_map_group(marks, at));
+    return KR_LIKELY(open != 0) ? at + kr_map_first(open) : kr_map_place_more(marks, cap, hash);
 }
 
 /* The same for a new table that gets entry after entry. Up to 64 slots, `counts` has a byte for each group, which
  * says how many are in it. Reading marks that were written just before is slow, and small maps grow often. */
 KR_UNUSED static inline size_t kr_map_place_next(const uint8_t* marks, size_t cap, uint64_t hash, uint64_t* counts) {
-    if (cap > 64u) return kr_map_place(marks, cap, hash);
-    size_t mask = kr_map_mask(cap);
-    size_t at = kr_map_start(hash, mask);
-    for (size_t step = 8u; KR_UNLIKELY(((*counts >> at) & 8u) != 0); step += 8u) at = (at + step) & mask;
-    size_t slot = at + ((*counts >> at) & 7u);
-    *counts += 1ULL << at;
+    /* So that the C compiler doesn't make two copies of the whole loop around this. */
+    size_t slots = cap;
+    __asm__("" : "+r"(slots));
+    if (slots > 64u) return kr_map_place(marks, cap, hash);
+    size_t at = kr_map_start(hash, kr_map_mask(cap));
+    size_t n = (*counts >> at) & 15u;
+    size_t slot = KR_LIKELY(n < 8u) ? at + n : kr_map_place_more(marks, cap, hash);
+    *counts += 1ULL << (slot & 56u);
     return slot;
 }
 
