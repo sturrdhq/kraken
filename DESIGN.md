@@ -982,6 +982,18 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
   let label = age >= 18 ? "adult" : "minor"
   let tier = if score >= 90 { "gold" } else { "standard" }
   ```
+- **A variable only for an `if`**: `if let x = value; condition { ... }`
+  ```kraken
+  if let count = words.len(); count > 100 {
+      print("long:", count)
+  } else if count > 0 {
+      print("short:", count)
+  }
+  ```
+  This is exactly `{ let count = words.len(); if count > 100 { ... } else if count > 0 { ... } }`, only shorter. So `count` is there in the condition, in the block, and in everything after `else`. After the last `}` it is gone, and that is also where it closes. The rules for borrows are the same, and so is the C code.
+  - It can be `let mut`, it can have a type (`if let n: u8 = 250; n > 100 { ... }`), and it also works after `else` and as a value: `let k = if let x = f(); x < 50 { 1 } else { 2 }`.
+  - Only one `let` fits in front of a condition. After the `;`, a new line can follow.
+  - Without a `;` and a condition, `if let x = f() { ... }` is an error. A `while` can't have a `let`.
 - **Loops**: `while cond { ... }`, `for item in &collection { ... }`, `for i in 0..10 { ... }`
   - `while true { ... }` without a `break` never ends by itself. So a function that ends with one needs no `return` after it.
 - **Jump controls**: `break`, `continue`, `return`, `fail`
