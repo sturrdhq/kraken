@@ -4,7 +4,7 @@
 
 1. **Simple and readable** — plain structure, 23 keywords, balanced words and symbols, one consistent syntax pattern reused across the language.
 2. **Compile-time memory safe** — no garbage collector, no `null` pointer crashes, no use-after-free, no data races, and no Rust `'a` lifetime annotations.
-3. **Rust-level native speed (and faster defaults for real workloads)** — compiles through a clean middle representation (IR) to optimized native code (`clang -O3` first, with room for a direct LLVM backend later). Matches Rust on tight CPU math, and targets beating idiomatic Rust on allocation-heavy and data-heavy workloads through a fast built-in size-class runtime allocator, compact value layouts, compile-time bounds-check elimination, `restrict` non-aliasing pointers, abort-on-panic, and planned `soa [T]` layouts.
+3. **Rust-level native speed (and faster defaults for real workloads)** — compiles through a clean middle representation (IR) to optimized native code (`clang -O3` first, with room for a direct LLVM backend later). Matches Rust on tight CPU math, and targets beating idiomatic Rust on allocation-heavy and data-heavy workloads through a fast built-in size-class runtime allocator, compact value layouts, compile-time bounds-check elimination, `restrict` non-aliasing pointers, cleaning code for crashes only in programs that start tasks, and planned `soa [T]` layouts.
 
 ---
 
@@ -620,7 +620,7 @@ let user = maybe else default_user     // unwraps `User?` -> `User`
 
 ### Panics
 
-Some mistakes stop the program at once, because it can't go on in a sensible way. This is a panic. The message says what went wrong and where:
+Some mistakes can't be handled in a sensible way where they happen. The code stops there, and this is a panic. The message says what went wrong and where:
 
 ```
 kraken panic: list index out of bounds: index 5, len 2
@@ -629,8 +629,11 @@ kraken panic: list index out of bounds: index 5, len 2
 
 - **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-` or `*` whose result is too large panics too. With `--release` it wraps.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
-- **Before the message**, everything that the program has printed comes out. A panic closes nothing and can't be caught.
-- **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it.
+- **Before the message**, everything that the program has printed comes out.
+- **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
+- **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
+- **The exit code** isn't 0 if any task had a panic, also if the program went on to its end.
+- **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it. In a program that starts tasks, the code that closes everything after a panic is beside the normal code and only runs then.
 - Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
 
 ### Modules (`import` and `pub`)
@@ -748,7 +751,7 @@ fn main() {
 - **No `.copy()`** for a type that closes itself, or that holds one, because a copy would close twice. That includes a copy through a pointer to it.
 - **Inside `close`** the fields can be used as always, and they are freed afterwards. `self` can't be moved away as a whole.
 - `auto` only goes before `fn close(self)` in a struct. A type that closes itself can't contain itself, but a type that contains itself can hold values that close. `fn close` without `auto` is a normal method. `pub auto fn close` lets other modules call it early. It runs by itself either way.
-- A panic ends the program without closing anything.
+- **After a panic** in a task, everything that the task owns closes too, in the same order as at a `return`. If the panic ends the whole program, nothing closes. See [Panics](#panics).
 
 **Closing is a use.** `close` can read and change whatever the value points at, so the borrow rules count it as one more use, right where the value goes away:
 
@@ -1082,14 +1085,14 @@ fn main() {
       |
       v
   [5. C Codegen]     --> C11 with `restrict`, stack unions, iterative recursive drop/copy/eq,
-      |                  abort-on-panic, fast size-class runtime allocator
+      |                  crash guards for tasks, fast size-class runtime allocator
       |                  --> clang -O3 --> Native binary
       |
       +--> (Future v0.2: direct LLVM / Cranelift backend from Middle IR)
 ```
 
 ### Concrete Performance Levers
-1. **Native code via `clang -O3` + abort-on-panic**: Full LLVM optimizer pipeline (inlining, DCE, register allocation, SIMD auto-vectorization) without Rust's default stack-unwinding table overhead.
+1. **Native code via `clang -O3`**: Full LLVM optimizer pipeline (inlining, DCE, register allocation, SIMD auto-vectorization). A program that never starts a task has no code for cleaning up after a panic, because the panic ends it.
 2. **`restrict` pointers on `&mut` borrows**: Compile-time exclusivity proves non-aliasing to the optimizer.
 3. **Fast headerless size-class runtime allocator**: Sized frees avoid per-block headers and recycle small objects on thread-local free lists in O(1), matching arena throughput on allocation-heavy workloads with zero special syntax.
 4. **Compact value layouts & bounds-check elimination**: Stack values by default, 24-byte `str`/`[T]` headers, null-pointer-optimized `&T?` and boxed recursive `T?`, stack tagged unions for `enum` and `fails`, and elided bounds checks on provably safe ranges (`0..list.len()`).

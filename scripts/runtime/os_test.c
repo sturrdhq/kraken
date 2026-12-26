@@ -13,6 +13,7 @@
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
  *   os_test more_files   exec and threads again, after raising the limit of open files
+ *   os_test starts       start programs in two ways at the same time
  *   os_test random       random bytes
  *   os_test closed       run a program while files 0, 1 and 2 are closed
  *   os_test interrupts   run fs and exec again while signals keep coming in
@@ -35,6 +36,7 @@ static int test_unlinkat(int in, const char* name, int flags);
 #include "os.h"
 #include "clock.h"
 #include "exec.h"
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #if defined(__linux__)
@@ -228,8 +230,92 @@ static void fs_folders(void) {
     for (size_t i = 0; i < 6; i++) CHECK(kr_fs_remove(lit(rest[i])) == 0, "remove the rest");
 }
 
+/* Makes a file of this size that takes no room on the disk. */
+static void make_large(const char* path, uint64_t size) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0 && ftruncate(fd, (off_t)size) == 0, "ftruncate");
+    close(fd);
+}
+
+static void fs_pieces(void) {
+    KrStr all = {NULL, 0, 0};
+    for (int i = 0; i < 40000; i++) kr_text_add_char(&all, (uint32_t)(i % 5000 + 1));
+    CHECK(kr_fs_write(lit("p"), view(&all)) == 0, "write");
+    size_t mosts[] = {1, 7, 4096, all.len - 1, all.len, all.len + 1, SIZE_MAX}; /* the last is "all" */
+    int fd;
+    size_t n;
+    for (size_t i = KR_SYS_MOST < 1000; i < sizeof(mosts) / sizeof(mosts[0]); i++) {
+        CHECK(kr_fs_open_read(lit("p"), &fd) == 0 && fd >= 0, "open");
+        KrStr got = {NULL, 0, 0};
+        kr_text_add(&got, lit("before"));
+        do {
+            size_t len = got.len;
+            CHECK(kr_fs_read_next(fd, &got, mosts[i], &n) == 0, "the next piece");
+            CHECK(n <= mosts[i] && got.len == len + n, "how much");
+        } while (n > 0);
+        CHECK(got.cap <= 3 * KR_FS_PIECE, "no more memory than it needs");
+        CHECK(got.len == 6 + all.len && memcmp(got.ptr, "before", 6) == 0, "all of it");
+        CHECK(memcmp(got.ptr + 6, all.ptr, all.len) == 0, "the same");
+        CHECK(kr_fs_read_next(fd, &got, 10, &n) == 0 && n == 0, "it is still the end");
+        CHECK(kr_fs_append(lit("p"), lit("!")) == 0, "it grows");
+        CHECK(kr_fs_read_next(fd, &got, 10, &n) == 0 && n == 1, "so there is more");
+        CHECK(got.ptr[got.len - 1] == '!', "the new one");
+        n = 5;
+        CHECK(kr_fs_read_next(fd, &got, 0, &n) == EINVAL && n == 0, "no room");
+        CHECK(kr_fs_write(lit("p"), view(&all)) == 0, "write");
+        kr_sys_close(&fd);
+        n = 5;
+        CHECK(fd == -1 && kr_fs_read_next(fd, &got, 10, &n) == EBADF && n == 0, "it is closed");
+        kr_str_drop(&got);
+    }
+    fd = 5;
+    CHECK(kr_fs_open_read(lit("missing"), &fd) == ENOENT && fd == -1, "missing");
+    fd = 5;
+    CHECK(kr_fs_open_read(lit("."), &fd) == EISDIR && fd == -1, "a folder");
+    CHECK(kr_fs_remove(lit("p")) == 0, "remove");
+    kr_str_drop(&all);
+}
+
+static void fs_whole(void) {
+    KrStr got;
+    CHECK(kr_fs_write(lit("w"), lit("caf\xc3\xa9")) == 0, "write");
+    CHECK(kr_fs_read(lit("w"), SIZE_MAX, &got) == 0 && is(got, "caf\xc3\xa9"), "bytes");
+    kr_str_drop(&got);
+    CHECK(kr_fs_read_text(lit("w"), SIZE_MAX, &got) == 0 && is(got, "caf\xc3\xa9"), "text");
+    kr_str_drop(&got);
+    CHECK(kr_fs_write(lit("w"), lit("caf\xc3")) == 0, "write");
+    CHECK(kr_fs_read_text(lit("w"), SIZE_MAX, &got) == KR_ERR_NOT_TEXT && got.ptr == NULL, "not text");
+    CHECK(kr_fs_read(lit("missing"), SIZE_MAX, &got) == ENOENT && got.ptr == NULL, "missing");
+    CHECK(kr_fs_read(lit("."), SIZE_MAX, &got) == EISDIR && got.ptr == NULL, "a folder");
+    size_t memory = kr_sys_memory();
+    CHECK(memory >= (size_t)1 << 28 && memory < (size_t)1 << 50, "the memory of this computer");
+    make_large("w", (uint64_t)memory / 2 + 1);
+    CHECK(kr_fs_read(lit("w"), SIZE_MAX, &got) == KR_ERR_TOO_LARGE && got.ptr == NULL, "too large");
+    CHECK(kr_fs_read_text(lit("w"), SIZE_MAX, &got) == KR_ERR_TOO_LARGE && got.ptr == NULL, "too large");
+    if (KR_SYS_MOST > 1000) { /* or it takes very long */
+        size_t size = KR_FS_UNKNOWN_MOST + 1000000;
+        size_t n;
+        int fd;
+        make_large("w", size);
+        CHECK(kr_fs_open_read(lit("w"), &fd) == 0, "open");
+        CHECK(kr_fs_read_next(fd, &got, 5, &n) == 0 && n == 5, "a small piece");
+        CHECK(kr_fs_read_next(fd, &got, SIZE_MAX, &n) == 0 && n == size - 5, "the rest in one piece");
+        CHECK(got.len == size && got.cap < size + size / 4, "no more memory than that");
+        kr_str_drop(&got);
+        kr_sys_close(&fd);
+        CHECK(kr_fs_append(lit("w"), lit("end")) == 0, "append");
+        CHECK(kr_fs_read_text(lit("w"), SIZE_MAX, &got) == 0 && got.len == size + 3, "a large file");
+        CHECK(memcmp(got.ptr + size, "end", 3) == 0 && got.cap < size + size / 4, "no more memory");
+        kr_str_drop(&got);
+        CHECK(kr_fs_read(lit("w"), KR_FS_UNKNOWN_MOST, &got) == KR_ERR_TOO_LARGE, "an own limit");
+        CHECK(kr_fs_read(lit("/dev/zero"), SIZE_MAX, &got) == KR_ERR_TOO_LARGE, "a file without an end");
+    }
+    CHECK(kr_fs_remove(lit("w")) == 0, "remove");
+}
+
 static void fs_names(void) {
     KrStrView bad = kr_strview_lit("file\0.png", 9);
+    int number;
     KrStr got;
     KrStrs names;
     KrFsInfo info;
@@ -243,6 +329,7 @@ static void fs_names(void) {
         kr_fs_copy_file(bad, lit("x")),   kr_fs_remove_all(bad),
         kr_fs_chmod(bad, 0700),           kr_fs_read_link(bad, &got),
         kr_fs_symlink(bad, lit("x")),     kr_fs_symlink(lit("x"), bad),
+        kr_fs_open_read(bad, &number),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
         CHECK(results[i] == KR_ERR_ZERO_BYTE, "a zero byte in a name");
@@ -574,6 +661,8 @@ static void errors(void) {
 static void fs(void) {
     int before = open_files();
     fs_files();
+    fs_pieces();
+    fs_whole();
     fs_folders();
     fs_names();
     fs_copies();
@@ -1215,6 +1304,80 @@ static void more_files(void) {
     CHECK(getrlimit(RLIMIT_NOFILE, &after) == 0 && after.rlim_cur == now.rlim_cur, "it did not change");
 }
 
+/* ---- starts ---- */
+
+#define STARTS 20 /* for each thread */
+#define STARTS_ALL (8 * STARTS)
+#define STARTS_WAIT_NS INT64_C(15000000000)
+
+static atomic_int* starts_done; /* two processes use it */
+
+static void* start_programs(void* arg) {
+    char* args[] = {(char*)(uintptr_t)self, "child", "exit", "7", NULL};
+    for (int i = 0; i < STARTS; i++) {
+        if ((uintptr_t)arg % 2u == 0) {
+            KrExecDone d = run("exit", "7", lit(""), EXEC_LIMIT_MS, 1000);
+            CHECK(ended_with(&d, 7, 0), "exit code");
+            kr_exec_done_drop(&d);
+        } else {
+            pid_t pid;
+            int status;
+            CHECK(posix_spawn(&pid, self, NULL, NULL, args, environ) == 0, "posix_spawn");
+            CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status), "waitpid");
+            CHECK(WEXITSTATUS(status) == 7, "exit code");
+        }
+        atomic_fetch_add(starts_done, 1);
+    }
+    /* Under Rosetta, a thread that ends while another one makes a process can stop them all, also
+     * without any code of ours. */
+    while (atomic_load(starts_done) < STARTS_ALL) kr_time_sleep_ms(20);
+    return NULL;
+}
+
+/* `posix_spawn` holds a lock of glibc for a moment. A process that `kr_exec` makes in this
+ * moment must not wait for it, because it could wait forever. Under an emulator all of this can
+ * take very long, so it only counts as stuck if no program has ended for a while. Another
+ * process watches that, because no thread here may be able to. */
+static void starts(void) {
+    if (FORK_CAN_HANG) return;
+    void* both = mmap(NULL, sizeof(*starts_done), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    CHECK(both != MAP_FAILED, "mmap");
+    starts_done = (atomic_int*)both;
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (pid == 0) {
+        pthread_t t[8];
+        struct rlimit few;
+        CHECK(getrlimit(RLIMIT_NOFILE, &few) == 0, "getrlimit");
+        few.rlim_cur = 200;
+        CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0, "setrlimit");
+        kr_sys_more_files();
+        CHECK(atomic_load(&kr_sys_files_before) == 200, "`kr_exec` must not use `posix_spawn` now");
+        for (size_t i = 0; i < 8; i++) {
+            CHECK(pthread_create(&t[i], NULL, start_programs, (void*)(uintptr_t)i) == 0, "start");
+        }
+        for (size_t i = 0; i < 8; i++) pthread_join(t[i], NULL);
+        exit(0);
+    }
+    int64_t since = kr_time_timer_ns();
+    int before = 0;
+    int status;
+    while (waitpid(pid, &status, WNOHANG) == 0) {
+        int done = atomic_load(starts_done);
+        if (done != before) since = kr_time_timer_ns();
+        before = done;
+        if (kr_time_timer_ns() - since > STARTS_WAIT_NS) {
+            kill(pid, SIGKILL);
+            fprintf(stderr, "FAILED: stuck after %d of %d programs\n", done, STARTS_ALL);
+            exit(1);
+        }
+        kr_time_sleep_ms(20);
+    }
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "all threads");
+    CHECK(atomic_load(starts_done) == STARTS_ALL, "all programs");
+    munmap(both, sizeof(*starts_done));
+}
+
 /* ---- Random bytes ---- */
 
 #define IDS 4096
@@ -1352,6 +1515,40 @@ static int64_t limit_of(const char* mine) {
     return kr_os_cpu_limit("groups", "mine");
 }
 
+static int64_t memory_of(const char* mine) {
+    small_file("mine", mine);
+    return kr_sys_memory_limit("groups", "mine");
+}
+
+static void memory_limits(void) {
+    const int64_t none = INT64_MAX;
+    CHECK(kr_sys_memory_limit("groups", "nothing") == none, "a system without groups");
+    CHECK(memory_of("0::/m/n\n") == none, "no files");
+    /* v2 */
+    small_file("groups/m/n/memory.max", "max\n");
+    CHECK(memory_of("0::/m/n\n") == none, "no limit");
+    small_file("groups/m/memory.max", "5368709120\n");
+    CHECK(memory_of("0::/m/n\n") == INT64_C(5368709120), "the group around it");
+    small_file("groups/m/n/memory.max", "1000");
+    CHECK(memory_of("0::/m/n\n") == 1000 && memory_of("0::/m") == INT64_C(5368709120), "the least of them");
+    /* v1 */
+    const char* both = "7:cpuset:/a\n5:memory:/o/p\n4:cpu,cpuacct:/c/d\n0::/m/n\n";
+    CHECK(memory_of(both) == none, "v1 has it, and no limit");
+    small_file("groups/memory/o/p/memory.limit_in_bytes", "9223372036854771712\n");
+    small_file("groups/memory/o/memory.limit_in_bytes", "2000\n");
+    CHECK(memory_of(both) == 2000, "v1");
+    CHECK(memory_of("5:memory:\n0::/m/n\n") == 1000, "a line without a group");
+    /* A file that is too large says nothing. Half of it could say something else. */
+    char text[9000];
+    memset(text, '\n', sizeof(text));
+    memcpy(text, "0::/m/n\n", 8);
+    text[8191] = 0;
+    CHECK(memory_of(text) == 1000, "it just fits");
+    text[8191] = '\n';
+    text[8192] = 0;
+    CHECK(memory_of(text) == none, "it does not fit");
+}
+
 /* The limits of a container, in the two ways that Linux has for it. */
 static void cpu_limits(void) {
     const int64_t none = INT64_MAX;
@@ -1460,6 +1657,7 @@ static void here(void) {
     CPU_SET(one, &set);
     CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && kr_os_cpu_count() == 1, "only one");
     cpu_limits();
+    memory_limits();
 #endif
 }
 
@@ -1472,6 +1670,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "clock") == 0) clocks();
     else if (strcmp(mode, "exec") == 0) exec_all();
     else if (strcmp(mode, "more_files") == 0) more_files();
+    else if (strcmp(mode, "starts") == 0) starts();
     else if (strcmp(mode, "random") == 0) random_all();
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();

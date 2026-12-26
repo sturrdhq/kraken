@@ -3,6 +3,7 @@ mod ast;
 mod cache;
 mod checker;
 mod codegen_c;
+mod crashes;
 mod diagnostics;
 mod doctor;
 mod format;
@@ -25,6 +26,7 @@ mod stdlib;
 mod test_runner;
 mod token;
 mod types;
+mod unused;
 
 use std::env;
 use std::fs;
@@ -514,6 +516,7 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
         }
         process::exit(1);
     }
+    unused::remove_unused_std(&mut module);
     (module, registry)
 }
 
