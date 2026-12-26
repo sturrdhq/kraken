@@ -1244,6 +1244,15 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ("[[tool]]", "unknown table `[tool]` >[[tool]]<"),
             ("[dependencies]\nhttp = '1'\njson = '1'", "dependencies are not supported yet >http<"),
             ("[dependencies.http]", "dependencies are not supported yet >[dependencies.http]<"),
+            ("[c]\nlink = 'z'", "`link` must be a list of strings, such as `[\"a\", \"b\"]` >'z'<"),
+            ("[c]\nlink = ['z', 1]", "`link` can only have strings >1<"),
+            ("[c]\nlink = ['-lz']", "`link` needs only the name of a library >'-lz'< (write a name such as `\"sqlite3\"`)"),
+            ("[c]\nlink = ['libz.a']", "`link` needs only the name of a library >'libz.a'< (write `\"z\"`)"),
+            ("[c]\nlink = ['']", "`link` needs only the name of a library >''< (write a name such as `\"sqlite3\"`)"),
+            ("[c]\nsources = ['a.c']", "the file `/no-such-folder/a.c` in `sources` does not exist >'a.c'<"),
+            ("[c]\ninclude = ['a']", "the folder `/no-such-folder/a` in `include` does not exist >'a'<"),
+            ("[c]\nfolders = ['a']", "the folder `/no-such-folder/a` in `folders` does not exist >'a'<"),
+            ("[c]\nlibs = ['z']", "unknown key `libs` in `[c]` >libs<"),
         ] {
             assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
         }
@@ -1457,7 +1466,11 @@ k = 'last'
         ] {
             assert_eq!(find(path), Value::Str(text.to_string()), "{path}");
         }
-        assert_eq!((find("n"), find("n2")), (Value::Other, Value::Other));
+        let Value::List(values) = find("n") else { panic!("`n` is a list") };
+        assert_eq!(values.len(), 7);
+        assert!(matches!(&values[6].0, Value::List(inner) if inner.len() == 2));
+        assert!(values[..6].iter().all(|(value, _)| *value == Value::Other));
+        assert_eq!(find("n2"), Value::Other);
         assert!(matches!((find("p/q"), find("t/w")), (Value::Table(_), Value::Inline(_))));
     }
 }

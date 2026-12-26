@@ -368,7 +368,7 @@ impl Names<'_> {
         let earlier = earlier.or_else(|| self.imports.get(text).map(|(_, span)| *span));
         let mut problem = if let Some(earlier) = earlier {
             let message = format!("the name of the C {kind} `{text}` is already used in this file");
-            Diagnostic::error(message, name.span).with_label(earlier, "used here first")
+            Diagnostic::error(message, name.span).with_label(earlier, "also used here")
         } else if is_builtin_type(text) || is_builtin_function(text) {
             Diagnostic::error(format!("the C {kind} `{text}` has the name of something built in"), name.span)
         } else {

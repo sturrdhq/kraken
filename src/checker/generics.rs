@@ -522,6 +522,10 @@ fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
             mutable: *mutable,
             inner: inner(t),
         },
+        Type::CPtr { mutable, inner: t } => TypeKind::CPtr {
+            mutable: *mutable,
+            inner: inner(t),
+        },
         Type::StrView => TypeKind::Ref {
             mutable: false,
             inner: inner(&Type::Str),
@@ -622,6 +626,11 @@ fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
             expr: e,
         } => TypeKind::Ref {
             mutable: *op == UnaryOp::RefMut,
+            inner: inner(e)?,
+        },
+        // `*mut T` is in `TypeArgs`, because it can't be a value.
+        ExprKind::Unary { op: UnaryOp::Deref, expr: e } => TypeKind::CPtr {
+            mutable: false,
             inner: inner(e)?,
         },
         ExprKind::Index { object, index } => generic(object, vec![expr_to_type(index)?])?,
@@ -1619,6 +1628,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             (TypeKind::Ref { inner, .. }, Type::Ref { inner: t, .. }) => self.fit(inner, t, params, found),
+            (TypeKind::CPtr { inner, .. }, Type::CPtr { inner: t, .. }) => self.fit(inner, t, params, found),
             (TypeKind::Ref { inner, .. }, Type::StrView) => self.fit(inner, &Type::Str, params, found),
             (TypeKind::Ref { inner, .. }, t) => self.fit(inner, t, params, found),
             (TypeKind::Optional(inner), Type::Optional(t)) => self.fit(inner, t, params, found),

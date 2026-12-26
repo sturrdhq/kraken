@@ -128,7 +128,8 @@ impl<'p> ProgramChecker<'p> {
                         self.error(message, s.name.span);
                         continue;
                     }
-                    if !self.is_first_type(&s.name) {
+                    // A second struct of C with the same name is reported with the imports.
+                    if s.is_c && self.registry.type_places.contains_key(&s.name.name) || !self.is_first_type(&s.name) {
                         continue;
                     }
                     if !s.type_params.is_empty() {

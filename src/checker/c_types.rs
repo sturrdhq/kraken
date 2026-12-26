@@ -69,6 +69,13 @@ pub(super) fn pointer_type(
     }
 }
 
+/// `*p` or `p.field`, where `p` is a C pointer.
+pub(super) fn only_c_reads(ty: &Type, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("only C can read what `{ty}` points to"), span)
+        .with_code("c-pointer-read")
+        .with_help("pass it to a C function that gives the value")
+}
+
 /// The mistake of using a struct of C by itself.
 pub(super) fn struct_without_pointer(name: &str, span: Span) -> Diagnostic {
     Diagnostic::error(format!("`{name}` is a struct of C, so only a pointer to it can be used"), span)
@@ -155,6 +162,11 @@ impl<'a> FnChecker<'a> {
             }
             Type::Optional(_) if is_optional(given) => {
                 Some("it can be `none`, so use `else` first to get the pointer".to_string())
+            }
+            Type::Ref { mutable, inner }
+                if matches!(&**inner, Type::Optional(inner) if fits_c(wanted, &Type::make_ref(*mutable, (**inner).clone()))) =>
+            {
+                Some("it can be `none`, so use `else` first to get the value".to_string())
             }
             Type::Ref { mutable: false, inner: given } if changes && fits_c(wanted, &Type::make_ref(true, (**given).clone())) => {
                 Some("C can change it, so pass it with `&mut`".to_string())

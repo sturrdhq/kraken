@@ -1,0 +1,26 @@
+extern "C" from "store.h" {
+    struct store
+    struct entry
+    fn store_open(path: *u8, db: *mut store) -> i32
+    fn store_close(s: *mut store) -> i32
+    fn store_name(s: *store) -> *mut u8
+    fn store_add(s: *mut store, items: *i32, n: i32)
+    fn store_total(s: *store) -> i32
+    fn store_copy(s: *store, out: *mut i64) -> usize
+    fn store_bytes(s: *mut store, len: *mut usize) -> *u8
+    fn store_entry(s: *mut entry, number: i32) -> *mut store
+    fn next_color(c: i32) -> *u8
+    fn turn(w: *i32) -> i32
+    fn by_value(e: *entry) -> i32
+    fn each(f: *u8)
+    fn sum_long(items: *i64, n: i32) -> i64
+    fn half(x: f64)
+    fn halff(x: f64) -> f64
+    fn is_even(n: i64) -> bool
+    fn make_txt(out: *mut (*mut u8?)) -> i32
+    fn free_text(p: *mut u8, n: i32)
+    fn TWICE(x: i32) -> u8
+    fn fill() -> i32
+}
+
+fn main() {}

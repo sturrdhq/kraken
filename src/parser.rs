@@ -665,16 +665,22 @@ impl<'a> Parser<'a> {
             }
             other => {
                 self.error_with_help("`extern` needs the language \"C\"", other.span, EXAMPLE);
+                if other.kind == TokenKind::Fn {
+                    let _ = self.parse_signature(None, None, None);
+                }
                 return Err(());
             }
         }
-        if !self.at_word(0, "from") {
-            let place = self.peek().span;
-            self.error_with_help("the C header is missing", place, format!("{EXAMPLE}, so that the types can be checked"));
-            return Err(());
+        let has_header = self.at_word(0, "from");
+        if has_header {
+            self.bump();
         }
-        self.bump();
         let header = match self.peek().clone() {
+            other if !has_header => {
+                let help = format!("{EXAMPLE}, so that the types can be checked");
+                self.error_with_help("the C header is missing", other.span, help);
+                Ident::new("", other.span)
+            }
             Token { kind: TokenKind::Str(header), span } => {
                 self.bump();
                 let is_odd = |c: char| c.is_control() || matches!(c, '"' | '\\' | '<' | '>');
@@ -761,6 +767,14 @@ impl<'a> Parser<'a> {
 
     /// Parses `fn sqlite3_open(path: *u8, db: *mut (*mut sqlite3?)) -> i32`.
     fn parse_c_fn(&mut self) -> Result<FnDecl, ()> {
+        let params = self.tokens[self.pos..].iter().take_while(|token| {
+            !matches!(token.kind, TokenKind::RParen | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof)
+        });
+        if let Some(dots) = params.into_iter().find(|token| token.kind == TokenKind::DotDot).map(|token| token.span) {
+            let help = "write a small C function with fixed parameters that calls it";
+            self.error_with_help("a C function with `...` can't be called yet", dots, help);
+            return Err(());
+        }
         let mut f = self.parse_signature(None, None, None)?;
         for (what, place) in [
             ("no type parameters", f.type_params.first().map(|param| param.span)),
@@ -1181,7 +1195,7 @@ impl<'a> Parser<'a> {
     }
 
     /// True when the brackets at the `[` ahead can only hold types, because no index has a comma, a
-    /// `?` with nothing after it, a `&&` with no value before it, or a `fn`: `Pair[int, str]`,
+    /// `?` with nothing after it, a `&&` with no value before it, a `fn` or a `*mut`: `Pair[int, str]`,
     /// `Stack[int?]`.
     fn at_type_args(&self) -> bool {
         let mut depth = 0usize;
@@ -1210,6 +1224,7 @@ impl<'a> Parser<'a> {
                 || matches!(kind, TokenKind::AmpAmp) && starts_type
                 || matches!(kind, TokenKind::Comma) && depth == 1
                 || matches!(kind, TokenKind::Fn)
+                || matches!((before, kind), (TokenKind::Star, TokenKind::Mut))
             {
                 return true;
             }
@@ -3208,6 +3223,92 @@ fn build() -> [int] {
         // Each function here has its own missing `}`.
         let src = "fn a() {\n    print(1)\n\nfn b() {\n    print(1)\n\nfn c() {}\n";
         assert_eq!(places(src), ["4: unclosed `{`, from 1", "7: unclosed `{`, from 4"]);
+    }
+
+    #[test]
+    fn mistakes_in_declarations_of_c() {
+        let src = r#"extern "C" {
+    fn a()
+}
+extern "D" from "x.h" {}
+extern fn b()
+extern "C" from "x.h" {
+    struct S { n: i32 }
+}
+extern "C" from "x.h" {
+    fn c() { return }
+}
+extern "C" from "x.h" {
+    fn d(p: *u8, ...) -> i32
+}
+extern "C" from "x.h" {
+    let n = 1
+}
+extern "C" from "x.h" {
+    fn e(n: i32) fails str
+    fn f[T](t: T)
+}
+fn main() {}
+"#;
+        let want = r#"error: the C header is missing
+ --> main.kr:1:12
+  |
+1 | extern "C" {
+  |            ^
+  = help: write `extern "C" from "stdio.h" { ... }`, so that the types can be checked
+
+error: only functions of C can be declared here
+ --> main.kr:4:8
+  |
+4 | extern "D" from "x.h" {}
+  |        ^^^
+  = help: write `extern "C" from "stdio.h" { ... }`
+
+error: `extern` needs the language "C"
+ --> main.kr:5:8
+  |
+5 | extern fn b()
+  |        ^^
+  = help: write `extern "C" from "stdio.h" { ... }`
+
+error: a struct of C can't have fields here yet
+ --> main.kr:7:14
+  |
+7 |     struct S { n: i32 }
+  |              ^
+  = help: write only `struct S`, and read its fields with a small C function
+
+error: a function of C has no body here
+  --> main.kr:10:12
+   |
+10 |     fn c() { return }
+   |            ^
+
+error: a C function with `...` can't be called yet
+  --> main.kr:13:18
+   |
+13 |     fn d(p: *u8, ...) -> i32
+   |                  ^^
+   = help: write a small C function with fixed parameters that calls it
+
+error: expected `struct` or `fn`, found `let`
+  --> main.kr:16:5
+   |
+16 |     let n = 1
+   |     ^^^
+
+error: a function of C has no `fails`
+  --> main.kr:19:24
+   |
+19 |     fn e(n: i32) fails str
+   |                        ^^^
+
+error: a function of C has no type parameters
+  --> main.kr:20:10
+   |
+20 |     fn f[T](t: T)
+   |          ^"#;
+        assert_eq!(shown(src), want);
     }
 
     #[test]

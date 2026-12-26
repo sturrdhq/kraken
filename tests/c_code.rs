@@ -1,0 +1,296 @@
+//! Programs that call C: every declaration in an `extern "C"` block is compared with the header, and a mistake
+//! in it stops the build with the place and a line that is right.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const HEADER: &str = include_str!("c_code/store.h");
+const LIBRARY: &str = include_str!("c_code/store.c");
+/// Calls every function of the library.
+const PROGRAM: &str = include_str!("c_code/main.kr");
+const PROGRAM_OUT: &str = include_str!("c_code/main.out");
+/// Declares most functions of the library in a wrong way.
+const WRONG: &str = include_str!("c_code/wrong.kr");
+const WRONG_OUT: &str = include_str!("c_code/wrong.out");
+
+const MANIFEST: &str = r#"[package]
+name = "store"
+version = "0.1.0"
+
+[c]
+sources = ["c/store.c"]
+include = ["c"]
+"#;
+
+/// A new project, which is removed at the end.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let project = Self(env::temp_dir().join(format!("kraken_c_code_{}_{count}", std::process::id())));
+        files.iter().for_each(|(path, text)| project.write(path, text));
+        project
+    }
+
+    /// The library, and a program in `src/main.kr`.
+    fn with_library(program: &str) -> Self {
+        Self::new(&[("kraken.toml", MANIFEST), ("c/store.h", HEADER), ("c/store.c", LIBRARY), ("src/main.kr", program)])
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("a new folder");
+        fs::write(path, text).expect("a new file");
+    }
+
+    fn kraken(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_kraken"))
+            .args(args)
+            .current_dir(&self.0)
+            .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .output()
+            .expect("kraken runs")
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = self.kraken(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        text(&out.stdout)
+    }
+
+    /// What a build that has to fail writes about it.
+    fn build_error(&self, args: &[&str]) -> String {
+        let out = self.kraken(&[&["build"], args].concat());
+        assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+        text(&out.stderr)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Without the spaces at the ends of lines.
+fn text(bytes: &[u8]) -> String {
+    let text = String::from_utf8(bytes.to_vec()).expect("UTF-8");
+    text.lines().map(|line| format!("{}\n", line.trim_end())).collect()
+}
+
+/// The program with so many functions that it is compiled in parts.
+fn with_more_functions(program: &str) -> String {
+    let mut src = program.replace("fn main() {\n", "fn main() {\n    if more_0(1) != 1 { print(all()) }\n");
+    (0..70).for_each(|i| src += &format!("fn more_{i}(n: int) -> int {{ return n * {i} + 1 }}\n"));
+    let all: Vec<String> = (0..70).map(|i| format!("more_{i}(2)")).collect();
+    src + &format!("fn all() -> int {{ return {} }}\n", all.join(" + "))
+}
+
+#[test]
+fn every_kind_of_c_function_can_be_called() {
+    let project = Project::with_library(PROGRAM);
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), PROGRAM_OUT, "{mode}");
+    }
+    project.write("src/main.kr", &with_more_functions(PROGRAM));
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode]), PROGRAM_OUT, "{mode}, in parts");
+    }
+}
+
+#[test]
+fn a_wrong_declaration_stops_the_build() {
+    let project = Project::with_library(WRONG);
+    assert_eq!(project.build_error(&["--debug"]), WRONG_OUT);
+    project.write("src/main.kr", &with_more_functions(WRONG));
+    assert_eq!(project.build_error(&["--release"]), WRONG_OUT);
+    // `check` doesn't need a C compiler or the header.
+    project.run(&["check"]);
+
+    let json = Command::new(env!("CARGO_BIN_EXE_kraken"))
+        .args(["build", "--error-format=json"])
+        .current_dir(&project.0)
+        .output()
+        .expect("kraken runs");
+    let json = text(&json.stdout) + &text(&json.stderr);
+    assert!(json.contains(r#""code":"c-declaration""#) && json.contains(r#""line":4,"column":34"#), "{json}");
+}
+
+#[test]
+fn a_change_in_c_is_seen() {
+    let project = Project::with_library(
+        "extern \"C\" from \"store.h\" {\n    fn half(x: f64) -> f64\n}\nfn main() { print(half(3.0)) }\n",
+    );
+    assert_eq!(project.run(&["run"]), "1.5\n");
+    project.write("c/store.c", &LIBRARY.replace("return x / 2;", "return x / 4;"));
+    assert_eq!(project.run(&["run"]), "0.75\n");
+    let (old, new) = ("double half(double x)", "double half(float x)");
+    project.write("c/store.h", &HEADER.replace(old, new));
+    project.write("c/store.c", &LIBRARY.replace(old, new));
+    let error = project.build_error(&[]);
+    assert!(error.contains("C has `float`") && error.contains("write `fn half(x: f32) -> f64`"), "{error}");
+}
+
+#[test]
+fn a_mistake_in_the_c_code_is_shown() {
+    let project = Project::with_library(PROGRAM);
+    project.write("c/store.c", "#include \"store.h\"\nint fill(void *out, int c, size_t n) { return wrong; }\n");
+    let error = project.build_error(&[]);
+    assert!(error.contains("c/store.c") && error.contains("'wrong'"), "{error}");
+    assert!(!error.contains("panicked"), "{error}");
+}
+
+#[test]
+fn missing_headers_and_functions_have_help() {
+    let cases = [
+        (
+            "extern \"C\" from \"not_there.h\" {\n    fn f(x: i32) -> i32\n}\nfn main() { print(f(1)) }\n",
+            r#"error: the C header "not_there.h" wasn't found
+ --> main.kr:1:17
+  |
+1 | extern "C" from "not_there.h" {
+  |                 ^^^^^^^^^^^^^
+  = help: install the library that it belongs to, or add its folder to `include` in `[c]` inside `kraken.toml`
+
+"#,
+        ),
+        (
+            "extern \"C\" from \"broken.h\" {\n    fn f(x: i32) -> i32\n}\nfn main() { print(f(1)) }\n",
+            r#"error: clang found a mistake in "broken.h"
+ --> main.kr:1:17
+  |
+1 | extern "C" from "broken.h" {
+  |                 ^^^^^^^^^^
+  = note: ./broken.h:2:7: error: unknown type name 'number'
+  = help: if it needs another header before it, add an empty block for that one: `extern "C" from "stdio.h" {}`
+
+"#,
+        ),
+        (
+            "extern \"C\" from \"some.h\" {\n    struct sone\n    struct kind\n}\nfn main() {}\n",
+            r#"error: C has no type `sone` in "some.h"
+ --> main.kr:2:12
+  |
+2 |     struct sone
+  |            ^^^^
+
+error: `kind` is an `enum` in C
+ --> main.kr:3:12
+  |
+3 |     struct kind
+  |            ^^^^
+  = help: write `i32` where C has it
+
+"#,
+        ),
+        (
+            "extern \"C\" from \"some.h\" {\n    fn one(x: i32) -> i32\n}\nfn main() { print(one(1)) }\n",
+            "error: the code of the C function `one` wasn't found, only its declaration in \"some.h\"
+help: add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`
+",
+        ),
+        (
+            "extern \"C\" from \"some.h\" {\n    fn one(x: i32) -> i32\n    fn two(x: i32) -> i32\n}\nfn main() { print(one(1) + two(2)) }\n",
+            "error: the code of these C functions wasn't found, only their declarations: `one`, `two`
+help: add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`
+",
+        ),
+    ];
+    for (program, want) in cases {
+        let project = Project::new(&[
+            ("main.kr", program),
+            ("broken.h", "int g(int x);\nint f(number x);\n"),
+            ("some.h", "struct some;\nenum kind { A, B };\nint one(int x);\nint two(int x);\n"),
+        ]);
+        assert_eq!(project.build_error(&["main.kr"]), want);
+    }
+    // Another block with its header is enough here.
+    let project = Project::new(&[
+        ("main.kr", "extern \"C\" from \"types.h\" {}\nextern \"C\" from \"needs.h\" {\n    fn f(x: i32) -> i32\n}\nfn main() { print(f(1)) }\n"),
+        ("types.h", "typedef int number;\n"),
+        ("needs.h", "static inline int f(number x) { return x + 1; }\n"),
+    ]);
+    assert_eq!(project.run(&["run", "main.kr"]), "2\n");
+}
+
+#[test]
+fn c_pointers_are_values() {
+    let program = r#"extern "C" from "stdlib.h" {
+    fn malloc(n: usize) -> *mut u8?
+    fn free(p: *mut u8?)
+}
+
+struct Room { start: *mut u8, name: str }
+struct Rooms { all: [*mut u8], last: *mut u8?, maybe: (*mut u8?)? }
+struct Pair[A, B] { a: A, b: B }
+
+fn same[T](x: T) -> T { return x }
+fn first[T](items: &[T]) -> T? {
+    for x in items { return x.copy() }
+    return none
+}
+fn only_read(p: *u8) -> *u8 { return p }
+
+fn main() {
+    let p = malloc(4) else { return }
+    let q = malloc(4) else { return }
+    let mut last: *mut u8? = none
+    print(p == p.copy(), p == q, last == none)
+    last = p
+    print(last == none, only_read(p) == only_read(p), only_read(p) != only_read(q))
+    print(Room(start: p, name: str("a")) == Room(start: p, name: str("a")))
+    let rooms = Rooms(all: [p, q], last: none, maybe: none)
+    print(rooms == rooms.copy(), rooms.all.contains(q), rooms.all.len())
+    let pair = Pair[*mut u8, int](a: same[*mut u8](p), b: 3)
+    print(pair == Pair(a: same(p), b: 3))
+    let found = first(&[q, p]) else { return }
+    print(found == q, found == p)
+    free(p)
+    free(q)
+    free(none)
+}
+"#;
+    let project = Project::new(&[("main.kr", program)]);
+    let want = "true false true\nfalse true true\ntrue\ntrue true 2\ntrue\ntrue false\n";
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.run(&["run", mode, "main.kr"]), want, "{mode}");
+    }
+}
+
+#[test]
+fn null_from_c_without_a_question_mark_stops_the_program() {
+    let program = r#"import "std/c"
+
+extern "C" from "stdlib.h" {
+    fn getenv(name: *u8) -> *u8
+}
+
+fn main() {
+    let name = c.text("KRAKEN_IS_NOT_SET") else { return }
+    print("before")
+    print(c.read_text(getenv(&name)) else str("?"))
+}
+"#;
+    let project = Project::new(&[("main.kr", program)]);
+    for mode in ["--debug", "--release"] {
+        let out = project.kraken(&["run", mode, "main.kr"]);
+        assert_eq!((out.status.code(), text(&out.stdout).as_str()), (Some(1), "before\n"), "{mode}");
+        let error = "kraken panic: the C function `getenv` gave null, but its type has no `?`\n  --> main.kr:10:23\n";
+        assert_eq!(text(&out.stderr), error, "{mode}");
+    }
+    project.write("main.kr", &program.replace("-> *u8", "-> *u8?").replace("getenv(&name))", "getenv(&name) else { return })"));
+    assert_eq!(project.run(&["run", "main.kr"]), "before\n");
+}
+
+#[test]
+fn tests_can_call_c() {
+    let test = "\ntest \"C\" {\n    assert(half(3.0) == 1.5)\n    assert(TWICE(4) == 8)\n}\n";
+    let project = Project::with_library(&format!("{PROGRAM}{test}"));
+    let out = project.run(&["test"]);
+    assert!(out.contains("1 passed, 0 failed"), "{out}");
+}
