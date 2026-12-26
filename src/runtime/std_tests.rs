@@ -991,6 +991,7 @@ fn tasks_locks_channels_and_shared_values_work() {
         "shared",
         "lock",
         "channel",
+        "sides",
         "tasks",
         "changes",
         "no_threads",

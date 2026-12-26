@@ -204,7 +204,9 @@ typedef struct KrChannel {
     pthread_mutex_t lock;
     KrChannelList senders; /* they only wait while it is full */
     KrChannelList takers;  /* they only wait while it is empty */
-    atomic_size_t owners;
+    atomic_size_t senders_left;
+    atomic_size_t takers_left;
+    atomic_bool one_side_done; /* one side is gone, and does not use this any more */
     size_t most;  /* how many it may hold */
     size_t size;  /* of one value */
     uint8_t* items;
@@ -225,7 +227,9 @@ KR_UNUSED static KrChannel* kr_channel_new(size_t most, size_t size) {
     KrChannel* c = (KrChannel*)kr_xmalloc(sizeof(KrChannel));
     memset(c, 0, sizeof(*c));
     kr_mutex_start(&c->lock);
-    atomic_init(&c->owners, 1u);
+    atomic_init(&c->senders_left, 1u);
+    atomic_init(&c->takers_left, 1u);
+    atomic_init(&c->one_side_done, false);
     c->most = most;
     c->size = size;
     return c;
@@ -360,7 +364,7 @@ KR_UNUSED static KrChannelResult kr_channel_take(KrChannel* c, void* value, int6
     return kr_channel_use(c, false, value, timeout_ms);
 }
 
-/* No more values can go in. Everybody who waits stops waiting. */
+/* No more values can go in. Everybody who waits stops waiting, and a sender keeps its value. */
 KR_UNUSED static void kr_channel_close(KrChannel* c) {
     KrChannelWait* all = NULL;
     kr_sys_lock(&c->lock);
@@ -380,17 +384,76 @@ KR_UNUSED static void kr_channel_close(KrChannel* c) {
     }
 }
 
-/* Adds an owner. */
-KR_UNUSED static KrChannel* kr_channel_keep(KrChannel* c) {
-    size_t before = atomic_fetch_add_explicit(&c->owners, 1u, memory_order_relaxed);
+/* Whether nothing more will come: it is closed, and nothing is left inside. This stays so. */
+KR_UNUSED static bool kr_channel_has_ended(KrChannel* c) {
+    kr_sys_lock(&c->lock);
+    bool ended = c->closed && c->len == 0;
+    kr_sys_unlock(&c->lock);
+    return ended;
+}
+
+/* The two sides of a channel. A new one has one sender and one receiver, and there can be more of
+ * both. When the last one of a side goes away, the channel is closed. So nobody waits for a side that
+ * is gone.
+ *
+ * Both sides can go away at the same moment, and each has something to do after that. So the memory
+ * belongs to the one that has finished last, and not to the one that sees that both are gone. */
+
+KR_UNUSED static KrChannel* kr_channel_keep_on(KrChannel* c, atomic_size_t* side) {
+    size_t before = atomic_fetch_add_explicit(side, 1u, memory_order_relaxed);
     if (before > SIZE_MAX / 2u) kr_fatal("too many owners of one channel");
     return c;
 }
 
-/* Takes an owner away. After true there are none left: take out and drop the values
- * that are still inside, and then call `kr_channel_free`. */
+/* Returns whether that was the last one. */
+KR_UNUSED static bool kr_channel_leave(KrChannel* c, atomic_size_t* side) {
+    if (atomic_fetch_sub_explicit(side, 1u, memory_order_acq_rel) != 1u) return false;
+    kr_channel_close(c);
+    return true;
+}
+
+/* Returns whether the other side was done before. */
+KR_UNUSED static bool kr_channel_side_done(KrChannel* c) {
+    return atomic_exchange_explicit(&c->one_side_done, true, memory_order_acq_rel);
+}
+
+/* One more sender. */
+KR_UNUSED static KrChannel* kr_channel_keep_sender(KrChannel* c) {
+    return kr_channel_keep_on(c, &c->senders_left);
+}
+
+/* One more receiver. */
+KR_UNUSED static KrChannel* kr_channel_keep_receiver(KrChannel* c) {
+    return kr_channel_keep_on(c, &c->takers_left);
+}
+
+/* A sender goes away. After the last one, the receivers get what is left, and then
+ * KR_CHANNEL_CLOSED. After true, call `kr_channel_free`. */
+KR_UNUSED static bool kr_channel_drop_sender(KrChannel* c) {
+    return kr_channel_leave(c, &c->senders_left) && kr_channel_side_done(c);
+}
+
+/* A receiver goes away. After the last one, every send gets KR_CHANNEL_CLOSED, also those that wait.
+ * Then this returns true: take out and drop the values that are still inside, and after that call
+ * `kr_channel_receiver_done`. One of them can be a sender of this same channel. */
+KR_UNUSED static bool kr_channel_leave_receiver(KrChannel* c) {
+    return kr_channel_leave(c, &c->takers_left);
+}
+
+/* After true, call `kr_channel_free`. */
+KR_UNUSED static bool kr_channel_receiver_done(KrChannel* c) { return kr_channel_side_done(c); }
+
+/* Until std/sync has the two sides, each of its channels is a sender and a receiver at once. */
+KR_UNUSED static KrChannel* kr_channel_keep(KrChannel* c) {
+    kr_channel_keep_sender(c);
+    return kr_channel_keep_receiver(c);
+}
+
+/* After true there are none left: take out and drop the values that are still inside, and then call
+ * `kr_channel_free`. */
 KR_UNUSED static bool kr_channel_release(KrChannel* c) {
-    return atomic_fetch_sub_explicit(&c->owners, 1u, memory_order_acq_rel) == 1u;
+    atomic_fetch_sub_explicit(&c->senders_left, 1u, memory_order_acq_rel);
+    return atomic_fetch_sub_explicit(&c->takers_left, 1u, memory_order_acq_rel) == 1u;
 }
 
 KR_UNUSED static void kr_channel_free(KrChannel* c) {

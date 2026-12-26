@@ -3,6 +3,7 @@
  *   sync_test shared       values with several owners
  *   sync_test lock         locks
  *   sync_test channel      channels
+ *   sync_test sides        what happens when all senders or all receivers of a channel are gone
  *   sync_test tasks        tasks, their limit, and threads that end
  *   sync_test changes      tasks while their limit goes up and down
  *   sync_test no_threads   tasks when the system refuses new threads
@@ -125,7 +126,6 @@ typedef struct Message {
 } Message;
 
 #define MESSAGES 3000
-static atomic_int senders_left;
 static atomic_llong total;
 static atomic_int next_thread;
 
@@ -140,7 +140,7 @@ static void* send_or_take(void* arg) {
             m = (Message){me, i, kr_str_from_view(kr_strview_lit("text", 4))};
             CHECK(kr_channel_send(c, &m, -1) == KR_CHANNEL_OK, "send");
         }
-        if (atomic_fetch_sub(&senders_left, 1) == 1) kr_channel_close(c);
+        CHECK(!kr_channel_drop_sender(c), "the test is still there");
     } else {
         while (kr_channel_take(c, &m, -1) == KR_CHANNEL_OK) {
             CHECK(m.number > last[m.from], "one sender's messages stay in order");
@@ -149,8 +149,8 @@ static void* send_or_take(void* arg) {
             kr_str_drop(&m.text);
             atomic_fetch_add(&total, m.number + 1);
         }
+        CHECK(!kr_channel_leave_receiver(c), "the test is still there");
     }
-    CHECK(!kr_channel_release(c), "the test still owns it");
     return NULL;
 }
 
@@ -172,8 +172,11 @@ static void* close_soon(void* arg) {
     return NULL;
 }
 
+/* The test has the last sender and the last receiver. */
 static void channel_free(KrChannel* c) {
-    CHECK(kr_channel_release(c), "the last owner");
+    CHECK(!kr_channel_drop_sender(c), "a receiver is left");
+    CHECK(kr_channel_leave_receiver(c), "the last receiver");
+    CHECK(kr_channel_receiver_done(c), "nobody is left");
     kr_channel_free(c);
 }
 
@@ -263,15 +266,306 @@ static void channel(void) {
     /* Many senders and receivers. */
     for (int k = 0; k < 2; k++) {
         c = kr_channel_new(k == 0 ? 5 : KR_CHANNEL_NO_LIMIT, sizeof(Message));
-        atomic_store(&senders_left, THREADS / 2);
         atomic_store(&total, 0);
         atomic_store(&next_thread, 0);
-        for (int i = 0; i < THREADS; i++) kr_channel_keep(c);
+        for (int i = 0; i < THREADS / 2; i++) {
+            kr_channel_keep_sender(c);
+            kr_channel_keep_receiver(c);
+        }
+        CHECK(!kr_channel_drop_sender(c), "only the threads send");
         on_threads(send_or_take, c);
         int64_t wanted = (int64_t)(THREADS / 2) * MESSAGES * (MESSAGES + 1) / 2;
         CHECK(atomic_load(&total) == wanted, "every message arrives once");
-        channel_free(c);
+        CHECK(kr_channel_leave_receiver(c) && kr_channel_receiver_done(c), "nobody is left");
+        kr_channel_free(c);
     }
+}
+
+/* ---- The two sides of a channel ---- */
+
+static atomic_int parts_live;  /* how many Parts there are */
+static atomic_int parts_left;  /* how many were dropped with the channel */
+static atomic_int parts_taken;
+static atomic_int parts_back;  /* how many a sender has kept */
+static atomic_int channels_freed;
+
+/* A value that can have a sender of a channel in it. */
+typedef struct Part {
+    int64_t number;
+    void* memory; /* so that a checker sees a second drop, or none */
+    KrChannel* sender;
+} Part;
+
+static Part part_new(int64_t number, KrChannel* sender) {
+    atomic_fetch_add(&parts_live, 1);
+    return (Part){number, kr_xmalloc(24), sender};
+}
+
+static void side_free(KrChannel* c) {
+    atomic_fetch_add(&channels_freed, 1);
+    kr_channel_free(c);
+}
+
+static void sender_drop(KrChannel* c) {
+    if (kr_channel_drop_sender(c)) side_free(c);
+}
+
+static void part_drop(Part* p) {
+    atomic_fetch_sub(&parts_live, 1);
+    kr_free(p->memory, 24);
+    if (p->sender != NULL) sender_drop(p->sender);
+}
+
+static void receiver_drop(KrChannel* c) {
+    if (!kr_channel_leave_receiver(c)) return;
+    Part p;
+    while (kr_channel_take(c, &p, 0) == KR_CHANNEL_OK) {
+        part_drop(&p);
+        atomic_fetch_add(&parts_left, 1);
+    }
+    if (kr_channel_receiver_done(c)) side_free(c);
+}
+
+static void sides_start(void) {
+    CHECK(atomic_load(&parts_live) == 0, "no value is left from before");
+    atomic_store(&parts_left, 0);
+    atomic_store(&parts_taken, 0);
+    atomic_store(&parts_back, 0);
+    atomic_store(&channels_freed, 0);
+}
+
+/* How somebody waits. With an even number it is a task, with an odd one a thread. */
+enum { WAITS_LONG, WAITS_WITH_LIMIT = 2, WAITS_IN_SELECT = 4, WAITS_END = 6 };
+
+typedef struct Side {
+    KrChannel* c;
+    int how;
+} Side;
+
+static KrChannelResult side_use(const Side* s, bool send, Part* p) {
+    if (s->how / 2 * 2 != WAITS_IN_SELECT) {
+        int64_t ms = s->how / 2 * 2 == WAITS_LONG ? -1 : 60000;
+        return send ? kr_channel_send(s->c, p, ms) : kr_channel_take(s->c, p, ms);
+    }
+    KrChannelResult r;
+    const KrCase one = {.channel = s->c, .send = send, .value = p};
+    KrCase cases[2] = {one, one};
+    CHECK(kr_select(cases, 2, -1, &r) >= 0, "select");
+    return r;
+}
+
+/* Takes until nothing more can come. */
+static void side_takes(void* args) {
+    Side s = *(Side*)args;
+    Part p;
+    while (side_use(&s, false, &p) == KR_CHANNEL_OK) {
+        part_drop(&p);
+        atomic_fetch_add(&parts_taken, 1);
+    }
+    CHECK(kr_channel_has_ended(s.c), "it has ended for good");
+    CHECK(kr_channel_take(s.c, &p, 0) == KR_CHANNEL_CLOSED, "and stays so");
+    receiver_drop(s.c);
+}
+
+/* Sends until nobody can take it any more. Then it still has its last value. */
+static void side_sends(void* args) {
+    Side s = *(Side*)args;
+    Part p;
+    int64_t number = 0;
+    do p = part_new(++number, NULL);
+    while (side_use(&s, true, &p) == KR_CHANNEL_OK);
+    CHECK(p.number == number && p.sender == NULL, "the value is still there");
+    CHECK(kr_channel_send(s.c, &p, 0) == KR_CHANNEL_CLOSED, "it stays closed");
+    part_drop(&p);
+    atomic_fetch_add(&parts_back, 1);
+    sender_drop(s.c);
+}
+
+static void side_start(void (*run)(void*), KrChannel* c, int how) {
+    Side s = {c, how};
+    (how % 2 == 0 ? kr_spawn : kr_spawn_os)(run, &s, sizeof(s));
+}
+
+/* Until so many wait in one of the lists. A `select` with the same channel twice is there twice. */
+static void side_waits(KrChannel* c, const KrChannelList* list, int wanted) {
+    int64_t start = kr_time_timer_ns();
+    for (int n = -1; n != wanted; kr_time_sleep_ms(1)) {
+        CHECK(ms_since(start) < 60000, "they have to wait");
+        kr_sys_lock(&c->lock);
+        n = 0;
+        for (const KrChannelWait* w = list->first; w != NULL; w = w->next) n++;
+        kr_sys_unlock(&c->lock);
+    }
+}
+
+/* The last sender goes away. */
+static void sides_no_sender(void) {
+    for (int waiting = 0; waiting < 2; waiting++) {
+        sides_start();
+        KrChannel* c = kr_channel_new(6, sizeof(Part));
+        KrChannel* second = kr_channel_keep_sender(c);
+        if (waiting) {
+            for (int how = 0; how < WAITS_END; how++) side_start(side_takes, kr_channel_keep_receiver(c), how);
+            side_waits(c, &c->takers, WAITS_END + 2);
+        }
+        for (int i = 0; i < 5; i++) {
+            Part p = part_new(i, NULL);
+            CHECK(kr_channel_send(c, &p, 0) == KR_CHANNEL_OK, "send");
+        }
+        CHECK(!kr_channel_has_ended(c), "two senders are left");
+        sender_drop(c);
+        Part p = part_new(5, NULL);
+        CHECK(kr_channel_send(second, &p, 0) == KR_CHANNEL_OK, "one is left");
+        CHECK(!c->closed, "one is left");
+        if (!waiting) {
+            sender_drop(second);
+            CHECK(!kr_channel_has_ended(c), "there are values left");
+            for (int how = 0; how < WAITS_END; how++) side_start(side_takes, kr_channel_keep_receiver(c), how);
+        } else {
+            sender_drop(second);
+        }
+        CHECK(kr_tasks_wait(60000), "nobody waits for a sender who is gone");
+        CHECK(atomic_load(&parts_taken) == 6, "they still got what was left");
+        CHECK(kr_channel_has_ended(c) && atomic_load(&channels_freed) == 0, "one receiver is left");
+        receiver_drop(c);
+        CHECK(atomic_load(&channels_freed) == 1 && atomic_load(&parts_left) == 0, "nobody is left");
+    }
+}
+
+/* The last receiver goes away. */
+static void sides_no_receiver(void) {
+    sides_start();
+    KrChannel* c = kr_channel_new(3, sizeof(Part));
+    KrChannel* second = kr_channel_keep_receiver(c);
+    for (int how = 0; how < WAITS_END; how++) side_start(side_sends, kr_channel_keep_sender(c), how);
+    side_waits(c, &c->senders, WAITS_END + 2);
+    receiver_drop(second);
+    CHECK(!c->closed && c->len == 3, "one is left");
+    receiver_drop(c);
+    CHECK(atomic_load(&parts_left) == 3, "what was inside is dropped at once");
+    CHECK(kr_tasks_wait(60000), "nobody waits for a receiver who is gone");
+    CHECK(atomic_load(&parts_back) == WAITS_END, "every sender keeps its value");
+    Part p = part_new(1, NULL);
+    CHECK(kr_channel_send(c, &p, -1) == KR_CHANNEL_CLOSED, "nobody can take it");
+    part_drop(&p);
+    CHECK(atomic_load(&channels_freed) == 0, "one sender is left");
+    sender_drop(c);
+    CHECK(atomic_load(&channels_freed) == 1, "nobody is left");
+}
+
+/* A value inside has a sender, of this channel or of another one. */
+static void sides_inside(void) {
+    sides_start();
+    KrChannel* c = kr_channel_new(4, sizeof(Part));
+    KrChannel* other = kr_channel_new(1, sizeof(Part));
+    side_start(side_takes, other, WAITS_LONG);
+    Part p = part_new(1, kr_channel_keep_sender(c));
+    CHECK(kr_channel_send(c, &p, 0) == KR_CHANNEL_OK, "send");
+    p = part_new(2, other);
+    CHECK(kr_channel_send(c, &p, 0) == KR_CHANNEL_OK, "send");
+    p = part_new(3, c); /* the last one outside goes in too */
+    CHECK(kr_channel_send(c, &p, 0) == KR_CHANNEL_OK, "send");
+    CHECK(!c->closed && !other->closed, "their senders are still there");
+    receiver_drop(c);
+    CHECK(kr_tasks_wait(60000), "the other channel ends too");
+    CHECK(atomic_load(&parts_left) == 3 && atomic_load(&channels_freed) == 2, "both are gone");
+}
+
+/* The last sender and the last receiver go away at the same moment. */
+static _Atomic(KrChannel*) sides_now;
+static atomic_bool sides_enough;
+static atomic_int sides_gone;
+
+static void side_drop(KrChannel* c, bool send) {
+    if (send) sender_drop(c);
+    else receiver_drop(c);
+}
+
+static void* sides_other_thread(void* unused) {
+    for (int i = 0;; i++) {
+        KrChannel* c;
+        while ((c = atomic_load(&sides_now)) == NULL && !atomic_load(&sides_enough)) {}
+        if (c == NULL) return unused;
+        atomic_store(&sides_now, NULL);
+        side_drop(c, i % 2 == 0);
+        atomic_fetch_add(&sides_gone, 1);
+    }
+}
+
+static void sides_at_once(void) {
+    sides_start();
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, sides_other_thread, NULL) == 0, "thread");
+    int64_t start = kr_time_timer_ns();
+    for (int i = 0; i < 200 || (i < 100000 && ms_since(start) < 500); i++) {
+        KrChannel* c = kr_channel_new(2, sizeof(Part));
+        for (int k = 0; k < i % 3; k++) {
+            Part p = part_new(k, NULL);
+            CHECK(kr_channel_send(c, &p, 0) == KR_CHANNEL_OK, "send");
+        }
+        atomic_store(&sides_now, c);
+        while (atomic_load(&sides_now) != NULL) {}
+        side_drop(c, i % 2 != 0);
+        while (atomic_load(&sides_gone) <= i) sched_yield();
+        CHECK(atomic_load(&channels_freed) == i + 1, "one of the two frees it");
+        CHECK(atomic_load(&parts_live) == 0, "nothing is left inside");
+    }
+    atomic_store(&sides_enough, true);
+    pthread_join(t, NULL);
+}
+
+/* Everybody comes and goes at any time. Every value ends in exactly one place. */
+#define SIDES_TASKS 12
+static atomic_int sides_sent;
+
+static void sides_coming(void* args) {
+    Side s = *(Side*)args;
+    bool send = s.how % 2 == 0;
+    uint32_t x = (uint32_t)s.how * 7919u + 1u;
+    for (int left = 20 + s.how * 5; left > 0; left--) {
+        x = x * 1103515245u + 12345u;
+        int64_t ms = (int64_t)(x >> 16) % 3 - 1;
+        KrChannel* one = send ? kr_channel_keep_sender(s.c) : kr_channel_keep_receiver(s.c);
+        Part p;
+        if (send) p = part_new(left, NULL);
+        KrChannelResult r = send ? kr_channel_send(s.c, &p, ms) : kr_channel_take(s.c, &p, ms);
+        if (send && r == KR_CHANNEL_OK) atomic_fetch_add(&sides_sent, 1);
+        if (!send && r == KR_CHANNEL_OK) atomic_fetch_add(&parts_taken, 1);
+        if (send ? r != KR_CHANNEL_OK : r == KR_CHANNEL_OK) part_drop(&p);
+        /* The new one stays, and the one from before goes. */
+        side_drop(s.c, send);
+        s.c = one;
+        if (r == KR_CHANNEL_CLOSED) break;
+    }
+    side_drop(s.c, send);
+}
+
+static void sides_storm(void) {
+    int64_t start = kr_time_timer_ns();
+    int round = 0;
+    for (; round < 20 || (round < 400 && ms_since(start) < 1000); round++) {
+        sides_start();
+        atomic_store(&sides_sent, 0);
+        KrChannel* c = kr_channel_new((size_t)(round % 4) + 1u, sizeof(Part));
+        for (int i = 0; i < SIDES_TASKS; i++) {
+            Side s = {i % 2 == 0 ? kr_channel_keep_sender(c) : kr_channel_keep_receiver(c), i};
+            (i % 6 < 4 ? kr_spawn : kr_spawn_os)(sides_coming, &s, sizeof(s));
+        }
+        sender_drop(c);
+        receiver_drop(c);
+        CHECK(kr_tasks_wait(60000), "nobody waits for a side that is gone");
+        CHECK(atomic_load(&channels_freed) == 1, "it is freed once");
+        CHECK(atomic_load(&parts_taken) + atomic_load(&parts_left) == atomic_load(&sides_sent), "every value");
+    }
+    sides_start();
+}
+
+static void sides(void) {
+    sides_no_sender();
+    sides_no_receiver();
+    sides_inside();
+    sides_at_once();
+    sides_storm();
 }
 
 /* ---- Tasks ---- */
@@ -1030,6 +1324,8 @@ int main(int argc, char** argv) {
         lock();
     } else if (strcmp(mode, "channel") == 0) {
         channel();
+    } else if (strcmp(mode, "sides") == 0) {
+        sides();
     } else if (strcmp(mode, "tasks") == 0) {
         tasks();
     } else if (strcmp(mode, "changes") == 0) {
