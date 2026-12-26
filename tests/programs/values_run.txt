@@ -1046,3 +1046,68 @@ fn main() {
 //> ["text number 2 that is long enough for the heap"]
 //> text number 1 that is long enough for the heap text number 3 that is long enough for the heap
 //> text number 4 that is long enough for the heap
+
+=== when_arm__pointers_that_stay
+struct Log {
+    name: str
+    tag: &str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+enum Entry {
+    One(Log)
+    Two(Log)
+    None
+}
+
+fn entry(tag: &str) -> Entry {
+    return Entry.One(Log(name: f"a long name for the heap, {tag}", tag: tag))
+}
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    let text = str("first")
+    // The new value stays until the end of the statement, so a pointer into it can leave the arm.
+    show(
+        when &entry(&text) {
+            One(log) { &log.name }
+            _ { "" }
+        },
+    )
+    // Here the arm takes the value out. What it only points to stays.
+    show(
+        when entry(&text) {
+            One(log) | Two(log) { log.tag }
+            _ { "" }
+        },
+    )
+    let kept = entry("second")
+    show(
+        when &kept {
+            One(log) { log.name[..6] }
+            _ { "" }
+        },
+    )
+    let name = when kept {
+        One(log) { log.name.copy() }
+        _ { str("") }
+    }
+    print(name)
+    show(
+        when entry("third") {
+            One(_) { &text }
+            _ { "" }
+        },
+    )
+}
+//> show a long name for the heap, first
+//> close a long name for the heap, first
+//> close a long name for the heap, first
+//> show first
+//> show a long
+//> close a long name for the heap, second
+//> a long name for the heap, second
+//> close a long name for the heap, third
+//> show first
