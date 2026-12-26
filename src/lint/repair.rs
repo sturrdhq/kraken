@@ -1815,6 +1815,11 @@ mod tests {
                 "Write `&mut c.p`, and add `let mut c = c` at the start of the function",
                 "fn f(c: C, a: &int) {\nlet mut c = c\n set(&mut c.p, a) }\nfn main() {}",
             ),
+            (
+                "fn f(c: &C, a: &int) { set(&c.p, a) }\nfn main() {}",
+                "Take `c` as `&mut C`, and write `&mut c.p`",
+                "fn f(c: &mut C, a: &int) { set(&mut c.p, a) }\nfn main() {}",
+            ),
             // `c` stays the same, because `o` leads to another place.
             (
                 "fn f(c: C) { let o = &*c.o; o.push(1) }\nfn main() {}",
@@ -1852,6 +1857,8 @@ mod tests {
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { self.n = 1; return self.n == o.n } }",
             "struct A { n: int\n fn equals(&self, o: &A) -> bool { o.n = 1; return self.n == o.n } }",
             "fn f(us: &mut [&User]) { us[0].age = 1 }",
+            "fn f(us: &[&User]) { us[0].age = 1 }",
+            "struct Q { r: &[[int]] }\nfn f(q: Q) { grow(&q.r[0]) }",
             "fn f(s: &str) { s.push('a') }",
             "fn f(m: &mut [str: int]) { for k in m { grow(k) } }",
         ] {

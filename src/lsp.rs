@@ -6028,6 +6028,8 @@ fn return_it() {}
             "fn f(xs: [int], out: &mut [&mut [int]]) { let p = &xs; out.push(p) }",
             "fn f(xs: [int], out: &mut [&mut [int]]) { store(out, &xs) }",
             "fn f(out: &mut [&mut [int]]) { for i in 0..3 { let xs = [i]; store(out, &xs) } }",
+            // The error comes up at another place than the first one.
+            "fn f(xs: [int]) -> &mut [int] { let p: &mut [int] = &xs; return p }",
             // `p` can't change what `q` points at.
             "fn f(q: &[int]) { let p = &q; p.push(1) }",
         ] {
@@ -6047,9 +6049,15 @@ fn return_it() {}
                 "fn f(xs: &[int]) { grow(xs) }\nfn g(ys: &[int]) { f(ys) }",
                 "Take `xs` as `&mut [int]`",
             ),
+            // The new parameter also matters for the call.
             (
-                "fn f(xs: &[int]) { xs.push(1); f(xs) }",
+                "fn f(xs: &[int]) { xs.push(1); let ys = [1]; f(&ys) }",
                 "Take `xs` as `&mut [int]`",
+            ),
+            // The other error is about the same place, but it was there before.
+            (
+                "fn size(xs: &mut [int]) -> int { return 1 }\nfn f() { let xs = [1]; let n: str = size(&xs); print(n) }",
+                "Write `&mut xs`, and declare `xs` with `let mut`",
             ),
             (
                 "test \"a\" { let xs = [1]; grow(&xs) }",

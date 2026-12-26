@@ -2416,6 +2416,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         assert_eq!(some_lines(src, 2, 2), src);
         let first = src.replace("1 // one\n        , 2", "1, // one\n        2");
         assert_eq!(some_lines(src, 2, 3), first);
+        // A comma that is new doesn't need another line.
+        let src = "fn main() {\n    let xs = [\n        1,\n        2// two\n    ]\n}\n";
+        assert_eq!(some_lines(src, 3, 3), src.replace("2//", "2, //"));
         let src = "fn f(e: E /* c\n */ , o: N) {}\n";
         assert_eq!(some_lines(src, 1, 1), src.replace(" ,", ","));
 
