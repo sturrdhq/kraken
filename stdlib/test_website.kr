@@ -102,7 +102,7 @@ fn show(website: &Website[State], state: &mut State, start: &str, more: &str, bo
         line.push_str(&f" {name}={value}")
     }
     print(line)
-    let content = to_text(&response.body) else str("?")
+    let content = to_text(response.body.bytes()) else str("?")
     let is_page = content.starts_with("<!doctype")
     for part in content.lines() {
         // The top of these pages is always the same.

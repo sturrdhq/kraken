@@ -157,20 +157,15 @@ KR_UNUSED static bool kr_base64_decode(KrStrView text, bool url, KrStr* out) {
 
 /* ---- SHA-256 (FIPS 180-4) ----
  *
- *     KrSha256 h = kr_sha256_start();
- *     kr_sha256_add(&h, part);          any number of times
- *     kr_sha256_finish(&h, hash);       writes 32 bytes; `h` is used up */
+ * A hash that goes on has three parts, and whoever works it out keeps them: the state, the number
+ * of bytes until now, and in `rest` the bytes after the last full block of 64.
+ *
+ *     memcpy(state, kr_sha256_first, 32);          and `len` is 0
+ *     kr_sha256_add(state, &len, rest, part);      any number of times
+ *     kr_sha256_finish(state, len, rest, hash);    writes 32 bytes. More parts can still follow */
 
-typedef struct KrSha256 {
-    uint32_t state[8];
-    uint64_t len; /* bytes added so far */
-    uint8_t block[64];
-} KrSha256;
-
-KR_UNUSED static KrSha256 kr_sha256_start(void) {
-    return (KrSha256){.state = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu,
-                                0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u}};
-}
+KR_UNUSED static const uint32_t kr_sha256_first[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                                      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
 
 KR_UNUSED static inline uint32_t kr_rotr32(uint32_t x, unsigned r) {
     return x >> r | x << (32u - r);
@@ -188,7 +183,8 @@ KR_UNUSED static const uint32_t kr_sha256_numbers[64] = {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
     0xc67178f2u};
 
-KR_UNUSED static void kr_sha256_blocks_plain(uint32_t state[8], const uint8_t* p, size_t count) {
+/* Not inline, so that the fast way needs no room for the numbers of this one. */
+KR_UNUSED __attribute__((noinline)) static void kr_sha256_blocks_plain(uint32_t state[8], const uint8_t* p, size_t count) {
     for (; count > 0; count--, p += 64) {
         uint32_t w[64];
         for (size_t i = 0; i < 16; i++) {
@@ -233,6 +229,7 @@ KR_UNUSED static void kr_sha256_blocks_plain(uint32_t state[8], const uint8_t* p
 #define KR_SHA256_FAST 1
 
 typedef uint32_t KrFour __attribute__((vector_size(16)));
+typedef uint8_t KrFourBytes __attribute__((vector_size(16)));
 
 #if defined(__aarch64__)
 #define KR_SHA256_CODE KR_UNUSED static inline
@@ -245,11 +242,14 @@ KR_UNUSED static bool kr_sha256_look(void) {
 #endif
 }
 
-/* Four of the 64 rounds. */
+/* Four of the 64 rounds. All of it is one piece, so that clang makes the copy for the second
+ * instruction and not for the first. The next rounds wait for the first one, so that is 10 % faster
+ * on an M1 Pro. The & keeps `w` out of the registers that are written before its last use. */
 KR_SHA256_CODE void kr_sha256_rounds(KrFour s[2], KrFour w) {
-    KrFour abcd = s[0];
-    __asm__(".arch_extension sha2\n\tsha256h %q0, %q1, %2.4s" : "+w"(s[0]) : "w"(s[1]), "w"(w));
-    __asm__(".arch_extension sha2\n\tsha256h2 %q0, %q1, %2.4s" : "+w"(s[1]) : "w"(abcd), "w"(w));
+    KrFour abcd;
+    __asm__(".arch_extension sha2\n\tmov %2.16b, %0.16b\n\tsha256h %q0, %q1, %3.4s\n\tsha256h2 %q1, %q2, %3.4s"
+            : "+&w"(s[0]), "+w"(s[1]), "=&w"(abcd)
+            : "w"(w));
 }
 
 /* The next four words, from the last 16. */
@@ -298,15 +298,23 @@ KR_SHA256_CODE void kr_sha256_store(uint32_t to[8], const KrFour s[2]) {
 KR_SHA256_CODE void kr_sha256_blocks_fast(uint32_t state[8], const uint8_t* p, size_t count) {
     KrFour s[2];
     kr_sha256_load(s, state);
+    /* Clang would load each of the constants from a place of its own. Now it takes them all from the list. */
+    const uint32_t* all = kr_sha256_numbers;
+    __asm__("" : "+r"(all));
     for (; count > 0; count--, p += 64) {
         const KrFour before[2] = {s[0], s[1]};
         KrFour w[4];
-        memcpy(w, p, sizeof(w));
-        for (size_t i = 0; i < 16; i++) w[i / 4u][i % 4u] = __builtin_bswap32(w[i / 4u][i % 4u]);
+#pragma clang loop unroll(full)
+        for (size_t i = 0; i < 4; i++) {
+            /* The first byte of each word is its highest one. */
+            KrFourBytes b;
+            memcpy(&b, p + i * 16u, sizeof(b));
+            w[i] = (KrFour)__builtin_shufflevector(b, b, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        }
 #pragma clang loop unroll(full)
         for (size_t i = 0; i < 16; i++) {
             KrFour numbers;
-            memcpy(&numbers, kr_sha256_numbers + i * 4u, sizeof(numbers));
+            memcpy(&numbers, all + i * 4u, sizeof(numbers));
             kr_sha256_rounds(s, w[i % 4u] + numbers);
             if (i < 12) w[i % 4u] = kr_sha256_next(w[i % 4u], w[(i + 1u) % 4u], w[(i + 2u) % 4u], w[(i + 3u) % 4u]);
         }
@@ -334,43 +342,79 @@ KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size
     kr_sha256_blocks_plain(state, p, count);
 }
 
-KR_UNUSED static void kr_sha256_add(KrSha256* h, KrStrView data) {
-    if (data.len == 0) return;
+KR_UNUSED static void kr_sha256_add(uint32_t state[8], uint64_t* len, uint8_t rest[64], KrStrView data) {
     const uint8_t* p = data.ptr;
     size_t left = data.len;
-    size_t used = (size_t)(h->len % 64u);
-    h->len += left;
+    size_t used = (size_t)(*len % 64u);
+    *len += left;
     if (used > 0) {
         size_t take = left < 64u - used ? left : 64u - used;
-        memcpy(h->block + used, p, take);
+        if (take > 0) memcpy(rest + used, p, take);
+        if (used + take < 64u) return;
+        kr_sha256_blocks(state, rest, 1);
         p += take;
         left -= take;
-        if (used + take < 64u) return;
-        kr_sha256_blocks(h->state, h->block, 1);
     }
-    kr_sha256_blocks(h->state, p, left / 64u);
-    memcpy(h->block, p + left / 64u * 64u, left % 64u);
+    if (left >= 64u) {
+        kr_sha256_blocks(state, p, left / 64u);
+        p += left / 64u * 64u;
+        left %= 64u;
+    }
+    if (left > 0) memcpy(rest, p, left);
 }
 
-KR_UNUSED static void kr_sha256_finish(KrSha256* h, uint8_t out[32]) {
-    size_t used = (size_t)(h->len % 64u);
-    h->block[used++] = 0x80u;
-    if (used > 56u) {
-        memset(h->block + used, 0, 64u - used);
-        kr_sha256_blocks(h->state, h->block, 1);
-        used = 0;
-    }
-    memset(h->block + used, 0, 56u - used);
-    uint64_t bits = h->len * 8u;
-    for (size_t i = 0; i < 8; i++) h->block[56u + i] = (uint8_t)(bits >> (56u - i * 8u));
-    kr_sha256_blocks(h->state, h->block, 1);
-    for (size_t i = 0; i < 32; i++) out[i] = (uint8_t)(h->state[i / 4u] >> (24u - i % 4u * 8u));
+/* The last part of a text of `len` bytes: `used` bytes, at most 119. The others are in the state. */
+KR_UNUSED static void kr_sha256_end(const uint32_t state[8], uint64_t len, const uint8_t* rest, size_t used, uint8_t out[32]) {
+    /* After the bytes come a 1 bit, zeros up to the end of a block, and the number of bits. */
+    uint8_t last[128] = {0};
+    size_t size = used < 56u ? 64u : 128u;
+    if (used > 0) memcpy(last, rest, used);
+    last[used] = 0x80u;
+    uint64_t bits = __builtin_bswap64(len * 8u);
+    memcpy(last + size - sizeof(bits), &bits, sizeof(bits));
+
+    uint32_t s[8];
+    memcpy(s, state, sizeof(s));
+    kr_sha256_blocks(s, last, size / 64u);
+    for (size_t i = 0; i < 8; i++) s[i] = __builtin_bswap32(s[i]);
+    memcpy(out, s, sizeof(s));
+}
+
+KR_UNUSED static void kr_sha256_finish(const uint32_t state[8], uint64_t len, const uint8_t rest[64], uint8_t out[32]) {
+    kr_sha256_end(state, len, rest, (size_t)(len % 64u), out);
 }
 
 KR_UNUSED static void kr_sha256(KrStrView data, uint8_t out[32]) {
-    KrSha256 h = kr_sha256_start();
-    kr_sha256_add(&h, data);
-    kr_sha256_finish(&h, out);
+    if (data.len < 120u) {
+        kr_sha256_end(kr_sha256_first, data.len, data.ptr, data.len, out);
+        return;
+    }
+    uint32_t state[8];
+    memcpy(state, kr_sha256_first, sizeof(state));
+    kr_sha256_blocks(state, data.ptr, data.len / 64u);
+    kr_sha256_end(state, data.len, data.ptr + data.len / 64u * 64u, data.len % 64u, out);
+}
+
+/* HMAC (RFC 2104): the hash of the key and the data, and then the hash of the key and that hash. */
+KR_UNUSED static void kr_hmac_sha256(KrStrView key, KrStrView data, uint8_t out[32]) {
+    uint8_t text[120] = {0};
+    if (key.len > 64u) kr_sha256(key, text);
+    else if (key.len > 0) memcpy(text, key.ptr, key.len);
+    for (size_t i = 0; i < 64; i++) text[i] ^= 0x36u;
+    uint8_t* inner = text + 64;
+    if (data.len < 56u) {
+        if (data.len > 0) memcpy(inner, data.ptr, data.len);
+        kr_sha256((KrStrView){text, 64u + data.len}, inner);
+    } else {
+        uint32_t state[8];
+        memcpy(state, kr_sha256_first, sizeof(state));
+        kr_sha256_blocks(state, text, 1);
+        size_t full = data.len / 64u;
+        if (full > 0) kr_sha256_blocks(state, data.ptr, full);
+        kr_sha256_end(state, 64u + (uint64_t)data.len, data.ptr + full * 64u, data.len % 64u, inner);
+    }
+    for (size_t i = 0; i < 64; i++) text[i] ^= 0x36u ^ 0x5cu;
+    kr_sha256((KrStrView){text, 96}, out);
 }
 
 #endif

@@ -668,14 +668,14 @@ fn main() {
 //> cannot construct `template.Values` here because field `items` is private
 
 === hash_with_a_size_that_is_not_true
-import Sha256 from "hash"
+import Sha256 from "std/hash"
 
 fn main() {
     let mut hash = Sha256.new()
     hash.size = 64
     print(hash.finish()[0])
 }
-//> field `size` of `hash.Sha256` is private
+//> field `size` of `std/hash.Sha256` is private
 
 === http_headers_made_without_checks
 import { Header, Headers } from "http"

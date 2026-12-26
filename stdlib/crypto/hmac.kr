@@ -1,15 +1,7 @@
-/// Computes the RFC 2104 / RFC 4231 HMAC-SHA256 authentication tag for `data` under `key`.
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut ipad_state = SHA256_IV
-    let mut opad_state = SHA256_IV
-    hmac_sha256_init_states(key, &mut ipad_state, &mut opad_state)
+import "std/hash"
 
-    let mut inner = FastSha256.from_state(ipad_state, 64)
-    inner.update(data)
-    let inner_words = inner.finish_words()
-    let outer_words = sha256_compress_32byte_msg(opad_state, &inner_words)
-    return sha256_words_to_bytes(&outer_words)
-}
+/// Computes the RFC 2104 / RFC 4231 HMAC-SHA256 authentication tag for `data` under `key`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] { return hash.hmac_sha256(key, data) }
 
 /// Verifies an HMAC-SHA256 `tag` against `key` and `data` in constant time.
 pub fn hmac_sha256_verify(key: &[u8], data: &[u8], tag: &[u8]) -> bool {
@@ -85,30 +77,16 @@ pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], len: usize) -> [u8] fails
     }
     if len == 0 { return [] }
 
-    let mut key_block = [0u8; 64]
-    for i in 0usize..32 { key_block[i] = prk[i] }
-    let mut ipad = [0u8; 64]
-    let mut opad = [0u8; 64]
-    for i in 0usize..64 {
-        ipad[i] = key_block[i] ^ 0x36u8
-        opad[i] = key_block[i] ^ 0x5cu8
-    }
-    let mut ipad_state = SHA256_IV
-    let mut opad_state = SHA256_IV
-    sha256_compress_block(&mut ipad_state, &ipad)
-    sha256_compress_block(&mut opad_state, &opad)
-
+    let keyed = KeyedSha256.new(prk)
     let blocks = (len + 31) / 32
     let mut out: [u8] = []
     let mut prev = [0u8; 32]
     for counter in 1usize..blocks + 1 {
-        let mut inner = FastSha256.from_state(ipad_state, 64)
-        if counter > 1 { inner.update_fixed32(&prev) }
-        inner.update(info)
-        inner.update_byte(counter as u8)
-        let inner_words = inner.finish_words()
-        let outer_words = sha256_compress_32byte_msg(opad_state, &inner_words)
-        prev = sha256_words_to_bytes(&outer_words)
+        let mut text = keyed.inner.copy()
+        if counter > 1 { text.update(&prev) }
+        text.update(info)
+        text.update(&[counter as u8])
+        prev = keyed.sign(&text)
         let rem = len - out.len()
         let take = rem < 32 ? rem : 32
         for j in 0..take { out.push(prev[j]) }
@@ -137,45 +115,28 @@ pub fn pbkdf2_hmac_sha256(
     if out_len == 0 { fail str("pbkdf2_hmac_sha256: out_len must be at least 1") }
     if out_len / 32 > 0xffff_fffeusize { fail str("pbkdf2_hmac_sha256: out_len is too large") }
 
-    let mut ipad_state = SHA256_IV
-    let mut opad_state = SHA256_IV
-    hmac_sha256_init_states(password, &mut ipad_state, &mut opad_state)
-
-    let mut salt_base = FastSha256.from_state(ipad_state, 64)
-    salt_base.update(salt)
+    let keyed = KeyedSha256.new(password)
+    let mut salted = keyed.inner.copy()
+    salted.update(salt)
 
     let blocks = (out_len + 31) / 32
     let mut out: [u8] = []
-    let mut w = [0u32; 64]
-    w[8] = 0x8000_0000u32
-    w[15] = 768u32
     for block_idx in 1usize..blocks + 1 {
-        let mut h = salt_base.copy()
         let bi = block_idx as u32
-        h.update_byte((bi >> 24) as u8)
-        h.update_byte((bi >> 16) as u8)
-        h.update_byte((bi >> 8) as u8)
-        h.update_byte(bi as u8)
-        let u1_inner = h.finish_words()
-        let mut u = sha256_compress_32byte_reuse(opad_state, &u1_inner, &mut w)
-        let mut acc = u
+        let mut first = salted.copy()
+        first.update(&[(bi >> 24) as u8, (bi >> 16) as u8, (bi >> 8) as u8, bi as u8])
+        let mut u = keyed.sign(&first)
+        let mut bytes = u
 
         let mut it = 1u32
         while it < iterations {
-            let inner_w = sha256_compress_32byte_reuse(ipad_state, &u, &mut w)
-            u = sha256_compress_32byte_reuse(opad_state, &inner_w, &mut w)
-            acc[0] ^= u[0]
-            acc[1] ^= u[1]
-            acc[2] ^= u[2]
-            acc[3] ^= u[3]
-            acc[4] ^= u[4]
-            acc[5] ^= u[5]
-            acc[6] ^= u[6]
-            acc[7] ^= u[7]
+            let mut text = keyed.inner.copy()
+            text.update(&u)
+            u = keyed.sign(&text)
+            for i in 0usize..32 { bytes[i] ^= u[i] }
             it += 1
         }
 
-        let bytes = sha256_words_to_bytes(&acc)
         let rem = out_len - out.len()
         let take = rem < 32 ? rem : 32
         for j in 0..take { out.push(bytes[j]) }
@@ -183,330 +144,35 @@ pub fn pbkdf2_hmac_sha256(
     return out
 }
 
-const SHA256_IV: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-]
+/// HMAC-SHA256 with a key that is already worked in, so it takes no more time for each text.
+struct KeyedSha256 {
+    /// Hashes the text, which comes after the key.
+    inner: hash.Sha256
+    /// Hashes the result of `inner`, also after the key.
+    outer: hash.Sha256
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]
-
-struct FastSha256 {
-    state: [u32; 8]
-    block: [u8; 64]
-    buf_len: usize
-    total: u64
-
-    fn from_state(state: [u32; 8], total: u64) -> FastSha256 {
-        return FastSha256(state: state, block: [0u8; 64], buf_len: 0, total: total)
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        let n = data.len()
-        if n == 0 { return }
-        self.total = self.total.wrapping_add(n as u64)
-        let mut pos = 0usize
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len
-            if n < need {
-                for i in 0..n { self.block[self.buf_len + i] = data[i] }
-                self.buf_len += n
-                return
-            }
-            for i in 0..need { self.block[self.buf_len + i] = data[i] }
-            sha256_compress_block(&mut self.state, &self.block)
-            self.buf_len = 0
-            pos = need
-        }
-        if n - pos >= 64 {
-            let mut blk = [0u8; 64]
-            let mut w = [0u32; 64]
-            while n - pos >= 64 {
-                for k in 0usize..64 { blk[k] = data[pos + k] }
-                sha256_compress_block_reuse(&mut self.state, &blk, &mut w)
-                pos += 64
-            }
-        }
-        let rem = n - pos
-        for i in 0..rem { self.block[i] = data[pos + i] }
-        self.buf_len = rem
-    }
-
-    fn update_fixed32(&mut self, data: &[u8; 32]) {
-        self.total = self.total.wrapping_add(32)
-        let mut pos = 0usize
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len
-            if 32 < need {
-                for i in 0usize..32 { self.block[self.buf_len + i] = data[i] }
-                self.buf_len += 32
-                return
-            }
-            for i in 0..need { self.block[self.buf_len + i] = data[i] }
-            sha256_compress_block(&mut self.state, &self.block)
-            self.buf_len = 0
-            pos = need
-        }
-        let rem = 32 - pos
-        for i in 0..rem { self.block[i] = data[pos + i] }
-        self.buf_len = rem
-    }
-
-    fn update_byte(&mut self, byte: u8) {
-        self.block[self.buf_len] = byte
-        self.buf_len += 1
-        self.total = self.total.wrapping_add(1)
-        if self.buf_len == 64 {
-            sha256_compress_block(&mut self.state, &self.block)
-            self.buf_len = 0
-        }
-    }
-
-    fn finish_words(&self) -> [u32; 8] {
-        let mut state = self.state
-        let mut pad = self.block
-        let mut blen = self.buf_len
-        pad[blen] = 0x80u8
-        blen += 1
-        if blen > 56 {
-            for i in blen..64 { pad[i] = 0u8 }
-            sha256_compress_block(&mut state, &pad)
-            for i in 0usize..56 { pad[i] = 0u8 }
+    fn new(key: &[u8]) -> KeyedSha256 {
+        let mut block = [0u8; 64]
+        if key.len() > 64 {
+            let short = hash.sha256(key)
+            for i in 0usize..32 { block[i] = short[i] }
         } else {
-            for i in blen..56 { pad[i] = 0u8 }
+            for i in 0..key.len() { block[i] = key[i] }
         }
-        let bits = self.total.wrapping_mul(8)
-        pad[56] = (bits >> 56) as u8
-        pad[57] = (bits >> 48) as u8
-        pad[58] = (bits >> 40) as u8
-        pad[59] = (bits >> 32) as u8
-        pad[60] = (bits >> 24) as u8
-        pad[61] = (bits >> 16) as u8
-        pad[62] = (bits >> 8) as u8
-        pad[63] = bits as u8
-        sha256_compress_block(&mut state, &pad)
-        return state
-    }
-}
 
-fn hmac_sha256_init_states(key: &[u8], ipad_state: &mut [u32; 8], opad_state: &mut [u32; 8]) {
-    let mut key_block = [0u8; 64]
-    let klen = key.len()
-    if klen > 64 {
-        let mut h = FastSha256.from_state(SHA256_IV, 0)
-        h.update(key)
-        let hashed = sha256_words_to_bytes(&h.finish_words())
-        for i in 0usize..32 { key_block[i] = hashed[i] }
-    } else {
-        for i in 0..klen { key_block[i] = key[i] }
-    }
-    let mut pad = [0u8; 64]
-    for i in 0usize..64 { pad[i] = key_block[i] ^ 0x36u8 }
-    sha256_compress_block(ipad_state, &pad)
-    for i in 0usize..64 { pad[i] = key_block[i] ^ 0x5cu8 }
-    sha256_compress_block(opad_state, &pad)
-}
-
-fn sha256_compress_32byte_reuse(init: [u32; 8], msg: &[u32; 8], w: &mut [u32; 64]) -> [u32; 8] {
-    let mut state = init
-    w[0] = msg[0]
-    w[1] = msg[1]
-    w[2] = msg[2]
-    w[3] = msg[3]
-    w[4] = msg[4]
-    w[5] = msg[5]
-    w[6] = msg[6]
-    w[7] = msg[7]
-    sha256_compress_words(&mut state, w)
-    return state
-}
-
-/// Compresses a single padded 32-byte message (words `msg[0..8]`) after a 64-byte HMAC key block
-/// (total bit length = (64 + 32) * 8 = 768).
-fn sha256_compress_32byte_msg(init: [u32; 8], msg: &[u32; 8]) -> [u32; 8] {
-    let mut w = [0u32; 64]
-    w[8] = 0x8000_0000u32
-    w[15] = 768u32
-    return sha256_compress_32byte_reuse(init, msg, &mut w)
-}
-
-fn sha256_words_to_bytes(words: &[u32; 8]) -> [u8; 32] {
-    let mut out = [0u8; 32]
-    for i in 0usize..8 {
-        let w = words[i]
-        let off = i * 4
-        out[off] = (w >> 24) as u8
-        out[off + 1] = (w >> 16) as u8
-        out[off + 2] = (w >> 8) as u8
-        out[off + 3] = w as u8
-    }
-    return out
-}
-
-fn load_be32_64(b: &[u8; 64], o: usize) -> u32 {
-    return (b[o] as u32 << 24) |
-        (b[o + 1] as u32 << 16) |
-        (b[o + 2] as u32 << 8) |
-        (b[o + 3] as u32)
-}
-
-fn sha256_compress_block_reuse(state: &mut [u32; 8], block: &[u8; 64], w: &mut [u32; 64]) {
-    w[0] = load_be32_64(block, 0)
-    w[1] = load_be32_64(block, 4)
-    w[2] = load_be32_64(block, 8)
-    w[3] = load_be32_64(block, 12)
-    w[4] = load_be32_64(block, 16)
-    w[5] = load_be32_64(block, 20)
-    w[6] = load_be32_64(block, 24)
-    w[7] = load_be32_64(block, 28)
-    w[8] = load_be32_64(block, 32)
-    w[9] = load_be32_64(block, 36)
-    w[10] = load_be32_64(block, 40)
-    w[11] = load_be32_64(block, 44)
-    w[12] = load_be32_64(block, 48)
-    w[13] = load_be32_64(block, 52)
-    w[14] = load_be32_64(block, 56)
-    w[15] = load_be32_64(block, 60)
-    sha256_compress_words(state, w)
-}
-
-fn sha256_compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64]
-    sha256_compress_block_reuse(state, block, &mut w)
-}
-
-fn sha256_compress_words(state: &mut [u32; 8], w: &mut [u32; 64]) {
-    for i in 16usize..64 {
-        let x = w[i - 15]
-        let y = w[i - 2]
-        let s0 = ((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3)
-        let s1 = ((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10)
-        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1)
+        let mut inner = hash.Sha256.new()
+        let mut outer = hash.Sha256.new()
+        for i in 0usize..64 { block[i] ^= 0x36 }
+        inner.update(&block)
+        for i in 0usize..64 { block[i] ^= 0x36 ^ 0x5c }
+        outer.update(&block)
+        return KeyedSha256(inner: inner, outer: outer)
     }
 
-    let mut a = state[0]
-    let mut b = state[1]
-    let mut c = state[2]
-    let mut d = state[3]
-    let mut e = state[4]
-    let mut f = state[5]
-    let mut g = state[6]
-    let mut h = state[7]
-
-    let mut i = 0usize
-    while i < 64 {
-        // Round i + 0
-        let mut t1 = h
-            .wrapping_add(((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7)))
-            .wrapping_add((e & f) ^ (~e & g))
-            .wrapping_add(SHA256_K[i])
-            .wrapping_add(w[i])
-        let mut t2 = (((a >> 2) | (a << 30)) ^
-            ((a >> 13) | (a << 19)) ^
-            ((a >> 22) | (a << 10))).wrapping_add((a & b) ^ (a & c) ^ (b & c))
-        d = d.wrapping_add(t1)
-        h = t1.wrapping_add(t2)
-
-        // Round i + 1
-        t1 = g
-            .wrapping_add(((d >> 6) | (d << 26)) ^ ((d >> 11) | (d << 21)) ^ ((d >> 25) | (d << 7)))
-            .wrapping_add((d & e) ^ (~d & f))
-            .wrapping_add(SHA256_K[i + 1])
-            .wrapping_add(w[i + 1])
-        t2 = (((h >> 2) | (h << 30)) ^
-            ((h >> 13) | (h << 19)) ^
-            ((h >> 22) | (h << 10))).wrapping_add((h & a) ^ (h & b) ^ (a & b))
-        c = c.wrapping_add(t1)
-        g = t1.wrapping_add(t2)
-
-        // Round i + 2
-        t1 = f
-            .wrapping_add(((c >> 6) | (c << 26)) ^ ((c >> 11) | (c << 21)) ^ ((c >> 25) | (c << 7)))
-            .wrapping_add((c & d) ^ (~c & e))
-            .wrapping_add(SHA256_K[i + 2])
-            .wrapping_add(w[i + 2])
-        t2 = (((g >> 2) | (g << 30)) ^
-            ((g >> 13) | (g << 19)) ^
-            ((g >> 22) | (g << 10))).wrapping_add((g & h) ^ (g & a) ^ (h & a))
-        b = b.wrapping_add(t1)
-        f = t1.wrapping_add(t2)
-
-        // Round i + 3
-        t1 = e
-            .wrapping_add(((b >> 6) | (b << 26)) ^ ((b >> 11) | (b << 21)) ^ ((b >> 25) | (b << 7)))
-            .wrapping_add((b & c) ^ (~b & d))
-            .wrapping_add(SHA256_K[i + 3])
-            .wrapping_add(w[i + 3])
-        t2 = (((f >> 2) | (f << 30)) ^
-            ((f >> 13) | (f << 19)) ^
-            ((f >> 22) | (f << 10))).wrapping_add((f & g) ^ (f & h) ^ (g & h))
-        a = a.wrapping_add(t1)
-        e = t1.wrapping_add(t2)
-
-        // Round i + 4
-        t1 = d
-            .wrapping_add(((a >> 6) | (a << 26)) ^ ((a >> 11) | (a << 21)) ^ ((a >> 25) | (a << 7)))
-            .wrapping_add((a & b) ^ (~a & c))
-            .wrapping_add(SHA256_K[i + 4])
-            .wrapping_add(w[i + 4])
-        t2 = (((e >> 2) | (e << 30)) ^
-            ((e >> 13) | (e << 19)) ^
-            ((e >> 22) | (e << 10))).wrapping_add((e & f) ^ (e & g) ^ (f & g))
-        h = h.wrapping_add(t1)
-        d = t1.wrapping_add(t2)
-
-        // Round i + 5
-        t1 = c
-            .wrapping_add(((h >> 6) | (h << 26)) ^ ((h >> 11) | (h << 21)) ^ ((h >> 25) | (h << 7)))
-            .wrapping_add((h & a) ^ (~h & b))
-            .wrapping_add(SHA256_K[i + 5])
-            .wrapping_add(w[i + 5])
-        t2 = (((d >> 2) | (d << 30)) ^
-            ((d >> 13) | (d << 19)) ^
-            ((d >> 22) | (d << 10))).wrapping_add((d & e) ^ (d & f) ^ (e & f))
-        g = g.wrapping_add(t1)
-        c = t1.wrapping_add(t2)
-
-        // Round i + 6
-        t1 = b
-            .wrapping_add(((g >> 6) | (g << 26)) ^ ((g >> 11) | (g << 21)) ^ ((g >> 25) | (g << 7)))
-            .wrapping_add((g & h) ^ (~g & a))
-            .wrapping_add(SHA256_K[i + 6])
-            .wrapping_add(w[i + 6])
-        t2 = (((c >> 2) | (c << 30)) ^
-            ((c >> 13) | (c << 19)) ^
-            ((c >> 22) | (c << 10))).wrapping_add((c & d) ^ (c & e) ^ (d & e))
-        f = f.wrapping_add(t1)
-        b = t1.wrapping_add(t2)
-
-        // Round i + 7
-        t1 = a
-            .wrapping_add(((f >> 6) | (f << 26)) ^ ((f >> 11) | (f << 21)) ^ ((f >> 25) | (f << 7)))
-            .wrapping_add((f & g) ^ (~f & h))
-            .wrapping_add(SHA256_K[i + 7])
-            .wrapping_add(w[i + 7])
-        t2 = (((b >> 2) | (b << 30)) ^
-            ((b >> 13) | (b << 19)) ^
-            ((b >> 22) | (b << 10))).wrapping_add((b & c) ^ (b & d) ^ (c & d))
-        e = e.wrapping_add(t1)
-        a = t1.wrapping_add(t2)
-
-        i += 8
+    /// Returns the signature of a text that was added to a copy of `inner`.
+    fn sign(&self, text: &hash.Sha256) -> [u8; 32] {
+        let mut outer = self.outer.copy()
+        outer.update(&text.finish())
+        return outer.finish()
     }
-
-    state[0] = state[0].wrapping_add(a)
-    state[1] = state[1].wrapping_add(b)
-    state[2] = state[2].wrapping_add(c)
-    state[3] = state[3].wrapping_add(d)
-    state[4] = state[4].wrapping_add(e)
-    state[5] = state[5].wrapping_add(f)
-    state[6] = state[6].wrapping_add(g)
-    state[7] = state[7].wrapping_add(h)
 }
