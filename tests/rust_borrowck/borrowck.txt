@@ -4750,10 +4750,10 @@ fn main() {
 
 === moved-value-in-thread-loop-12041.rs
 # The thread is a named function, and the loop ends here.
-import { Channel } from "std/sync"
+import { Sender } from "std/sync"
 import "std/sync"
 
-fn work(tx: Channel[int]) {
+fn work(tx: Sender[int]) {
     for n in 0..2 {
         let one = tx                    //! E0382 `tx` may have already been moved
         let one = &tx                   //+
@@ -4762,11 +4762,10 @@ fn work(tx: Channel[int]) {
 }
 
 fn main() {
-    let tx: Channel[int] = sync.channel(2)
-    let other = tx.clone_handle()
-    sync.spawn1(work, other)
+    let c = sync.channel[int](2)
+    sync.spawn1(work, c.sender)
     sync.wait_all(5000)
-    print(tx.recv(), tx.recv())
+    print(c.receiver.recv(), c.receiver.recv())
 }
 //> sent true
 //> sent true

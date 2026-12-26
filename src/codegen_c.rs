@@ -8329,7 +8329,7 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Mutex,Shared}[T]` method.
+    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Sender,Receiver,Mutex,Shared}[T]` method.
     fn sync_owner_elem_type(&self, f: &IrFunction, is_ctor: bool) -> Option<Type> {
         let owner_ty = if is_ctor {
             &f.return_type
@@ -9772,28 +9772,21 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     KrChannel* _ch = kr_channel_new(v{0}, sizeof({elem_ct}));
     {ret_ct} _out;
     memset(&_out, 0, sizeof(_out));
-    _out.f_raw = (size_t)(uintptr_t)_ch;
+    _out.f_sender.f_raw = _out.f_receiver.f_raw = (size_t)(uintptr_t)_ch;
     return _out;",
                     p(0)
                 )
             }
-            "std/sync::Channel.send"
-            | "std/sync::Channel.try_send"
-            | "std/sync::Channel.send_timeout" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].send elem type");
+            "std/sync::Sender.send" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].send elem type");
                 let drop_v1 = self
                     .emit_drop_call(&elem_ty, &format!("&v{}", p(1)))
                     .map(|dc| format!("{dc}; "))
                     .unwrap_or_default();
-                let timeout = match template {
-                    "std/sync::Channel.send" => "-1".to_string(),
-                    "std/sync::Channel.try_send" => "0".to_string(),
-                    _ => format!("v{}", p(2)),
-                };
                 format!(
                     "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL && kr_channel_send(_ch, &v{1}, {timeout}) == KR_CHANNEL_OK) {{
+    if (_ch != NULL && kr_channel_send(_ch, &v{1}, -1) == KR_CHANNEL_OK) {{
         return true;
     }}
     {drop_v1}return false;",
@@ -9801,14 +9794,46 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     p(1)
                 )
             }
-            "std/sync::Channel.recv"
-            | "std/sync::Channel.try_recv"
-            | "std/sync::Channel.recv_timeout" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].recv elem type");
+            "std/sync::Sender.offer" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].offer elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let send = format!(
+                    "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    KrChannelResult _sent = _ch == NULL ? KR_CHANNEL_CLOSED : kr_channel_send(_ch, &v{1}, v{2});
+    if (_sent != KR_CHANNEL_OK) *v{3} = _sent == KR_CHANNEL_CLOSED;
+",
+                    p(0),
+                    p(1),
+                    p(2),
+                    p(3)
+                );
+                if self.registry.is_boxed_optional(&elem_ty) {
+                    format!(
+                        "\
+{send}    if (_sent == KR_CHANNEL_OK) return NULL;
+    {elem_ct}* _box = ({elem_ct}*)kr_xmalloc(sizeof({elem_ct}));
+    *_box = v{0};
+    return _box;",
+                        p(1)
+                    )
+                } else {
+                    format!(
+                        "\
+{send}    {ret_ct} _res;
+    _res.is_some = _sent != KR_CHANNEL_OK;
+    if (_res.is_some) _res.val = v{0};
+    return _res;",
+                        p(1)
+                    )
+                }
+            }
+            "std/sync::Receiver.recv" | "std/sync::Receiver.try_recv" | "std/sync::Receiver.recv_timeout" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].recv elem type");
                 let elem_ct = self.c_type(&elem_ty);
                 let timeout = match template {
-                    "std/sync::Channel.recv" => "-1".to_string(),
-                    "std/sync::Channel.try_recv" => "0".to_string(),
+                    "std/sync::Receiver.recv" => "-1".to_string(),
+                    "std/sync::Receiver.try_recv" => "0".to_string(),
                     _ => format!("v{}", p(1)),
                 };
                 if self.registry.is_boxed_optional(&elem_ty) {
@@ -9838,25 +9863,36 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     )
                 }
             }
-            "std/sync::Channel.close_channel" => format!(
+            "std/sync::Receiver.has_ended" => format!(
                 "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL) kr_channel_close(_ch);",
+    return _ch == NULL || kr_channel_has_ended(_ch);",
                 p(0)
             ),
-            "std/sync::Channel.clone_handle" => format!(
-                "\
+            "std/sync::Sender.clone_handle" | "std/sync::Receiver.clone_handle" => {
+                let side = if template.starts_with("std/sync::Sender") { "sender" } else { "receiver" };
+                format!(
+                    "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL) kr_channel_keep(_ch);
+    if (_ch != NULL) kr_channel_keep_{side}(_ch);
     {ret_ct} _out;
     memset(&_out, 0, sizeof(_out));
     _out.f_raw = (size_t)(uintptr_t)_ch;
     return _out;",
+                    p(0)
+                )
+            }
+            "std/sync::Sender.close" => format!(
+                "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_ch != NULL && kr_channel_drop_sender(_ch)) kr_channel_free(_ch);",
                 p(0)
             ),
-            "std/sync::Channel.close" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].close elem type");
+            "std/sync::Receiver.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].close elem type");
                 let elem_ct = self.c_type(&elem_ty);
+                // What is left is closed without the lock, because it can have an end of this channel itself.
                 let drain = match self.emit_drop_call(&elem_ty, "&_item") {
                     Some(drop_item) => format!(
                         "\
@@ -9872,8 +9908,8 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
     v{0}.f_raw = 0;
-    if (_ch != NULL && kr_channel_release(_ch)) {{
-{drain}        kr_channel_free(_ch);
+    if (_ch != NULL && kr_channel_leave_receiver(_ch)) {{
+{drain}        if (kr_channel_receiver_done(_ch)) kr_channel_free(_ch);
     }}",
                     p(0)
                 )
@@ -16505,7 +16541,7 @@ fn main() {
         let project = crate::modules::tests::project_in(
             r#"--- main.kr
 import "std/sync"
-import { Channel, Mutex, Shared } from "std/sync"
+import { Channel, Mutex, Sender, Shared } from "std/sync"
 
 struct Config {
     tag: str
@@ -16533,7 +16569,7 @@ fn list_len(xs: &mut [str]) -> usize {
     return xs.len()
 }
 
-fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
+fn fiber_worker(id: int, ch: Sender[str], m: Mutex[int]) {
     if id % 2 == 0 {
         sync.yield_now()
     }
@@ -16541,16 +16577,22 @@ fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
     let _ = ch.send(f"fiber-{id}-heap-payload-0123456789")
 }
 
-fn os_worker(ch: Channel[str], logs: Mutex[[str]], cfg: Shared[Config]) {
+fn os_worker(ch: Sender[str], logs: Mutex[[str]], cfg: Shared[Config]) {
     let c = cfg.get()
     logs.update_with(f"os:{c.tag}:{c.factor}", push_msg)
     let _ = ch.send(f"os-done-{c.tag}-heap-payload")
 }
 
-fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Channel[int]) {
+fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Sender[int]) {
     let c = cfg.get()
     let t = text.get()
     let _ = out.send(c.factor + (t.len() as int))
+}
+
+/// How long the text is that comes back, or 0 if it was sent.
+fn len_of_returned(out: &Sender[str], text: str) -> usize {
+    out.try_send(text) else back { return back.value().len() }
+    return 0
 }
 
 fn main() {
@@ -16562,16 +16604,16 @@ fn main() {
     let logs = Mutex[[str]].new([])
 
     for i in 0..32 {
-        sync.spawn3(fiber_worker, i, ch.clone_handle(), counter.clone_handle())
+        sync.spawn3(fiber_worker, i, ch.sender.clone_handle(), counter.clone_handle())
     }
-    sync.spawn_os3(os_worker, ch.clone_handle(), logs.clone_handle(), cfg.clone_handle())
+    sync.spawn_os3(os_worker, ch.sender, logs.clone_handle(), cfg.clone_handle())
     for _ in 0..8 {
-        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.clone_handle())
+        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.sender.clone_handle())
     }
 
     let mut received = 0
     while received < 33 {
-        let msg = ch.recv() else { break }
+        let msg = ch.receiver.recv() else { break }
         if msg.len() > 0 {
             received += 1
         }
@@ -16579,29 +16621,31 @@ fn main() {
 
     let mut sum = 0
     for _ in 0..8 {
-        let v = nums.recv() else { break }
+        let v = nums.receiver.recv() else { break }
         sum += v
     }
 
     let all_done = sync.wait_all(10000)
 
-    // Exercise closed-channel failed send drop + unread queued item drop + recursive boxed optional channel.
+    // A text that is dropped because nobody receives any more, one that comes back, two that are still inside, and
+    // a type that contains itself.
     let drop_ch = Channel[str].new(4)
-    let _ = drop_ch.try_send(str("unread-heap-string-one-0123456789"))
-    let _ = drop_ch.try_send(str("unread-heap-string-two-0123456789"))
-    drop_ch.close_channel()
-    let failed_send = drop_ch.send(str("rejected-on-closed-0123456789"))
+    drop_ch.sender.try_send(str("unread-heap-string-one-0123456789")) else { return }
+    drop_ch.sender.try_send(str("unread-heap-string-two-0123456789")) else { return }
+    drop_ch.receiver.close()
+    let failed_send = drop_ch.sender.send(str("rejected-on-closed-0123456789"))
+    let returned = len_of_returned(&drop_ch.sender, str("returned-on-closed-0123456789"))
 
     let node_ch = Channel[Node].new(2)
-    let _ = node_ch.try_send(Node(val: 10, next: Node(val: 20, next: none)))
-    let popped = node_ch.try_recv() else { return }
+    node_ch.sender.try_send(Node(val: 10, next: Node(val: 20, next: none))) else { return }
+    let popped = node_ch.receiver.try_recv() else { return }
     let inner_val = popped.next else { return }
 
     let prev = counter.swap(100)
     counter.set(prev)
     let final_count = counter.with_lock(read_int)
     let final_logs = logs.with_lock(list_len)
-    print(all_done, received, sum, final_count, final_logs, failed_send, popped.val, inner_val.val)
+    print(all_done, received, sum, final_count, final_logs, failed_send, returned, popped.val, inner_val.val)
 }
 "#,
         );
@@ -16613,7 +16657,7 @@ fn main() {
         ir::verify(&module).expect("ir verify failed");
         let c_src = emit_c(&module, &reg);
 
-        let expected = "true 33 288 32 1 false 10 20\n";
+        let expected = "true 33 288 32 1 false 29 10 20\n";
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let c_path = std::env::temp_dir().join(format!("kraken_sync_{}_{id}.c", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();

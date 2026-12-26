@@ -80,6 +80,46 @@ static void end_well(void* arg) {
     OWN(t, *(Log**)arg, 7);
 }
 
+/* A task that crashes had the last sender or the last receiver of a channel. */
+static void sender_drop(KrChannel** c) {
+    if (kr_channel_drop_sender(*c)) kr_channel_free(*c);
+}
+
+static void receiver_drop(KrChannel** c) {
+    int v;
+    if (!kr_channel_leave_receiver(*c)) return;
+    while (kr_channel_take(*c, &v, 0) == KR_CHANNEL_OK) {}
+    if (kr_channel_receiver_done(*c)) kr_channel_free(*c);
+}
+
+static void crash_with_sender(void* arg) {
+    __attribute__((cleanup(sender_drop))) KrChannel* c = *(KrChannel**)arg;
+    CHECK(kr_channel_send(c, &(int){1}, -1) == KR_CHANNEL_OK, "send");
+    kr_task_sleep_ms(20); /* so that somebody waits */
+    crash();
+}
+
+static void crash_with_receiver(void* arg) {
+    __attribute__((cleanup(receiver_drop))) KrChannel* c = *(KrChannel**)arg;
+    kr_task_sleep_ms(20);
+    crash();
+}
+
+static void sides_of_channel(void) {
+    int v = 0;
+    KrChannel* c = kr_channel_new(1, sizeof(int));
+    kr_spawn(crash_with_sender, &c, sizeof(c));
+    CHECK(kr_channel_take(c, &v, 60000) == KR_CHANNEL_OK && v == 1, "what it had sent");
+    CHECK(kr_channel_take(c, &v, 60000) == KR_CHANNEL_CLOSED, "nobody waits for a task that has crashed");
+    receiver_drop(&c);
+    c = kr_channel_new(1, sizeof(int));
+    kr_spawn(crash_with_receiver, &c, sizeof(c));
+    CHECK(kr_channel_send(c, &v, 60000) == KR_CHANNEL_OK, "send");
+    CHECK(kr_channel_send(c, &v, 60000) == KR_CHANNEL_CLOSED, "nobody can take it any more");
+    sender_drop(&c);
+    CHECK(kr_tasks_wait(60000), "both tasks have ended");
+}
+
 static void closes(void) {
     static Log log;
     static const int want[] = {3, 2, 1};
@@ -99,6 +139,8 @@ static void closes(void) {
     Log* p = &log;
     kr_spawn_os(crash_with_two, &p, sizeof(p));
     CHECK(kr_tasks_wait(60000) && log.len == 3, "a thread of its own ends in the same way");
+
+    sides_of_channel();
 }
 
 /* ---- catches ---- */

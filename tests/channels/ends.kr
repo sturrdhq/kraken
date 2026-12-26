@@ -1,0 +1,219 @@
+// What happens when the ends of a channel go away. `ends.rs` is the same in Rust, and prints the same.
+import "std/sync"
+import { Mutex, NotSent, Receiver, Sender } from "std/sync"
+
+/// Says when it goes away, if it has a name.
+struct Loud {
+    name: str
+
+    auto fn close(self) { if self.name != "" { print("closed", self.name) } }
+}
+
+fn loud(name: &str) -> Loud { return Loud(name: str(name)) }
+
+/// Can be a value of the channel that it sends to.
+struct Knot {
+    name: str
+    own: Sender[Knot]?
+
+    auto fn close(self) { print("closed", self.name) }
+}
+
+fn show(n: int?) -> str {
+    let n = n else { return str("none") }
+    return f"{n}"
+}
+
+fn sends_and_crashes(out: Sender[int]) {
+    let _ = out.send(1)
+    sync.sleep_ms(50)
+    let list = [1]
+    let _ = out.send(list[list.len()])
+}
+
+fn a_sender_crashes() {
+    let numbers = sync.channel[int](2)
+    sync.spawn1(sends_and_crashes, numbers.sender)
+    print(show(numbers.receiver.recv()), show(numbers.receiver.recv()))
+    print("has ended:", numbers.receiver.has_ended())
+}
+
+fn takes_and_crashes(jobs: Receiver[str]) {
+    let list = [1]
+    let first = jobs.recv() else { return }
+    sync.sleep_ms(20)
+    print(list[first.len()])
+}
+
+fn a_receiver_crashes() {
+    let jobs = sync.channel[str](1)
+    sync.spawn1(takes_and_crashes, jobs.receiver)
+    // The first ones go in. Then this waits, until nobody receives any more.
+    let mut sent = 0
+    while jobs.sender.send(f"job {sent}") { sent += 1 }
+    print("sent", sent > 0 && sent < 3)
+}
+
+fn waits_to_send(out: Sender[Loud], said: Sender[str]) {
+    let was_sent = out.send(loud("second"))
+    let _ = said.send(was_sent ? str("sent") : str("not sent"))
+}
+
+fn waits_and_gets_it_back(out: Sender[Loud], said: Sender[str]) {
+    out.send_timeout(loud("third"), -1) else back {
+        let _ = said.send(tell(back))
+        return
+    }
+    let _ = said.send(str("sent"))
+}
+
+/// The value goes away here.
+fn tell(back: NotSent[Loud]) -> str {
+    let why = when &back {
+        Full(_) { "no room" }
+        TimedOut(_) { "too late" }
+        NoReceiver(_) { "nobody" }
+    }
+    let value = back.value()
+    return f"{why} for {value.name}"
+}
+
+fn the_last_receiver_goes() {
+    let out = sync.channel[Loud](1)
+    let said = sync.channel[str](1)
+    let _ = out.sender.send(loud(""))
+    sync.spawn2(waits_to_send, out.sender.clone_handle(), said.sender.clone_handle())
+    sync.sleep_ms(50)
+    let other = out.receiver.clone_handle()
+    out.receiver.close()
+    print("one receiver is left")
+    other.close()
+    print(said.receiver.recv() else str("nothing"))
+
+    let out = sync.channel[Loud](1)
+    let _ = out.sender.send(loud(""))
+    sync.spawn2(waits_and_gets_it_back, out.sender, said.sender)
+    sync.sleep_ms(50)
+    out.receiver.close()
+    print(said.receiver.recv() else str("nothing"))
+    print(sync.wait_all(60000))
+}
+
+fn a_sender_inside_its_own_channel() {
+    let knots = sync.channel[Knot](4)
+    let _ = knots.sender.send(Knot(name: str("a"), own: knots.sender.clone_handle()))
+    let _ = knots.sender.send(Knot(name: str("b"), own: none))
+    knots.sender.close()
+    // Both are still in there, and one of them has a sender.
+    assert(!knots.receiver.has_ended())
+    knots.receiver.close()
+    print("all gone")
+}
+
+fn tries(out: &Sender[Loud], name: &str) -> str {
+    out.try_send(loud(name)) else back { return tell(back) }
+    return str("sent")
+}
+
+fn waits(out: &Sender[Loud], name: &str, timeout_ms: int) -> str {
+    out.send_timeout(loud(name), timeout_ms) else back { return tell(back) }
+    return str("sent")
+}
+
+fn a_value_comes_back() {
+    let out = sync.channel[Loud](1)
+    print(tries(&out.sender, "a"))
+    print(tries(&out.sender, "b"))
+    print(waits(&out.sender, "c", 5))
+    print(waits(&out.sender, "d", 0))
+    out.receiver.close()
+    print(tries(&out.sender, "e"))
+    print(waits(&out.sender, "f", 5))
+    print(waits(&out.sender, "g", -1))
+    print(out.sender.send(loud("h")))
+}
+
+fn add(total: &mut int, n: int) { *total += n }
+
+fn read(total: &mut int) -> int { return *total }
+
+fn add_up(numbers: Receiver[int], total: Mutex[int], done: Sender[bool]) {
+    let mut sum = 0
+    while true { sum += numbers.recv() else { break } }
+    total.update_with(sum, add)
+    // `done` ends here, when the last one is through.
+}
+
+fn count_up(numbers: Sender[int], from: int) {
+    for i in from..from + 1000 { if !numbers.send(i) { print("nobody") } }
+}
+
+fn many_senders_and_receivers() {
+    let numbers = sync.channel[int](8)
+    let done = sync.channel[bool](1)
+    let total = sync.mutex(0)
+    for i in 0..3 {
+        sync.spawn3(
+            add_up,
+            numbers.receiver.clone_handle(),
+            total.clone_handle(),
+            done.sender.clone_handle(),
+        )
+        sync.spawn_os2(count_up, numbers.sender.clone_handle(), i * 1000)
+    }
+    numbers.receiver.close()
+    numbers.sender.close()
+    done.sender.close()
+    print(done.receiver.recv() == none, total.with_lock(read))
+}
+
+fn nothing_yet_or_nothing_any_more() {
+    let numbers = sync.channel[int](1)
+    print(
+        show(numbers.receiver.try_recv()),
+        show(numbers.receiver.recv_timeout(5)),
+        numbers.receiver.has_ended(),
+    )
+    let _ = numbers.sender.send(6)
+    numbers.sender.close()
+    assert(!numbers.receiver.has_ended())
+    print(show(numbers.receiver.try_recv()), numbers.receiver.has_ended())
+    print(
+        show(numbers.receiver.try_recv()),
+        show(numbers.receiver.recv()),
+        show(numbers.receiver.recv_timeout(-1)),
+    )
+}
+
+fn sends_some(out: Sender[str]) {
+    for i in 0..3 { if !out.send(f"a text for the heap that nobody may forget {i}") { return } }
+}
+
+/// Both ends go away at about the same time.
+fn at_the_same_time() {
+    for i in 0..2000 {
+        let texts = sync.channel[str](2)
+        sync.spawn1(sends_some, texts.sender)
+        for _ in 0..i % 4 { let _ = texts.receiver.recv() }
+    }
+    print(sync.wait_all(60000))
+}
+
+fn main() {
+    print("a sender crashes")
+    a_sender_crashes()
+    print("a receiver crashes")
+    a_receiver_crashes()
+    print("the last receiver goes")
+    the_last_receiver_goes()
+    print("a sender inside its own channel")
+    a_sender_inside_its_own_channel()
+    print("a value comes back")
+    a_value_comes_back()
+    print("many senders and receivers")
+    many_senders_and_receivers()
+    print("nothing yet, or nothing any more")
+    nothing_yet_or_nothing_any_more()
+    print("both ends at the same time")
+    at_the_same_time()
+}
