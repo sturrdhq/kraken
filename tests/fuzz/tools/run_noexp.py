@@ -1,5 +1,6 @@
 import sys,os,re,subprocess,concurrent.futures as cf
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from jobs import JOBS
 from ask import QUIET
 K,src,out=map(os.path.abspath,sys.argv[1:4]); os.makedirs(out,exist_ok=True)
 CL='/usr/bin/clang'; TR=os.path.dirname(os.path.abspath(__file__))+'/track.h'
@@ -51,7 +52,7 @@ def go(p):
         if r.returncode and not res: res.append(f'exit {r.returncode} '+r.stderr[:200])
         return name,'BAD' if res else 'ok','; '.join(res)
     except subprocess.TimeoutExpired as x: return name,'TIMEOUT',str(x.cmd[0:2])
-with cf.ThreadPoolExecutor(6) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     rs=list(ex.map(go,progs))
 for n,s,d in rs:
     if s!='ok': print(f'{s:9} {n}: {d}')

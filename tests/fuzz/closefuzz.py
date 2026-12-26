@@ -9,6 +9,7 @@ usage: closefuzz.py <kraken> <out> <seed> <count> [-l <the compare binary>]"""
 import concurrent.futures as cf, os, subprocess, sys
 from collections import Counter
 from padfuzz import run
+from jobs import JOBS
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'proofs', 'compare', 'compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
 
@@ -52,7 +53,7 @@ if __name__ == '__main__':
     KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4])
     LEAN = os.path.abspath(sys.argv[sys.argv.index('-l') + 1]) if '-l' in sys.argv else None
     os.makedirs(OUT, exist_ok=True)
-    with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
     for seed, s, _ in rs:
         if s not in ('ran', 'panic'): print(seed, s)
     print(dict(Counter(s.split(' ')[0] for _, s, _ in rs)), '|', len(rs), 'programs,', sum(len(c) for _, _, c in rs), 'values closed')

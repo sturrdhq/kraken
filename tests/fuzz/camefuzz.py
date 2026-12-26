@@ -4,6 +4,7 @@ the compiler accepts runs with memory checks. This tests what the compiler remem
 Usage: camefuzz.py <kraken> <out> <seed> <count> [-v], with 60 functions for each of `count`."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
 from ask import QUIET,ask,lost,run
+from jobs import JOBS
 LEAF={'L':'&mut [&str]','T':'&str','X':'&mut str','N':'&mut int','W':'&mut W','S':'&mut S'}
 HEAD='''struct S { n: int, m: int }
 struct W { l0: [&str], t0: str, n0: int }
@@ -175,7 +176,7 @@ def one(seed):
 
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 ran=tried=bad=0; why=collections.Counter()
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,t,n,bads,w in ex.map(one,range(SEED,SEED+COUNT)):
         tried+=t; ran+=n; bad+=bool(bads); why+=w
         for x in bads[:3]: print(sd,x)

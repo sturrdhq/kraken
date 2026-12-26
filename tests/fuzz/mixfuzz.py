@@ -3,6 +3,7 @@ another. The data changes afterwards. What the compiler accepts runs with memory
 Usage: mixfuzz.py <kraken> <out> <seed> <count> [-v], with 80 functions for each of `count`."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
 from ask import QUIET,ask,lost,run
+from jobs import JOBS
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=80
 HEAD='''struct W { list: [&str], text: str }
 struct H { list: [&str], more: [&str], text: str, own: str, w: W, u: W, r: &mut str, v: &str, n: int }
@@ -228,7 +229,7 @@ def one(seed):
         if os.path.exists(b+e): os.remove(b+e)
     return seed,len(keep),bads,why
 ran=bad=0; why=collections.Counter()
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,n,bads,w in ex.map(one,range(SEED,SEED+COUNT)):
         ran+=n; bad+=bool(bads); why+=w
         for x in bads[:3]: print(sd,x)

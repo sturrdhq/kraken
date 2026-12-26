@@ -2,6 +2,7 @@
 The compiler must find the same mistakes in both. usage: methodfuzz.py <kraken> <out> <seed> <count> [-r run the accepted ones]"""
 import sys,os,re,subprocess,concurrent.futures as cf
 from collections import Counter
+from jobs import JOBS
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','proofs','compare','compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
 from padfuzz import run
@@ -91,7 +92,7 @@ def make(sd):
             os.remove(fa); os.remove(fb); return sd,res,same,meth
         both=ga&gb or gb; ast=repair(ast,[(m,n) for m,n in ea+eb if id(n) in both],k)
     return sd,'not finished',same,meth
-with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
+with cf.ThreadPoolExecutor(JOBS) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
 t=Counter(r[1].split('\n')[0][:12] for r in rs); print(dict(t),'|',sum(r[2] for r in rs),'pairs compared,',sum(r[3] for r in rs),'method calls in the final programs')
 for r in rs:
     if r[1] not in('ok','ran','panic','endless loop','not finished'): print(r[0],r[1])

@@ -5,6 +5,7 @@ The enums have structs that close themselves, text, lists, optionals, pointers, 
 Usage: whenfuzz.py <kraken> <out> <seed> <count> [-v], with 40 functions for each of `count`. `-v` shows why functions were refused."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
 from ask import ask, run, QUIET
+from jobs import JOBS
 
 HERE = os.path.dirname(os.path.abspath(__file__)); N = 40
 ENUMS = {   # The names of the variants, with the types of their fields.
@@ -214,7 +215,7 @@ def one(K, D, seed):
 def tests():
     K, D, SEED, COUNT = sys.argv[1], sys.argv[2] + '/', int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
     tried = good = bad = 0; why = collections.Counter()
-    with cf.ThreadPoolExecutor(4) as ex:
+    with cf.ThreadPoolExecutor(JOBS) as ex:
         for sd, (n, ran, bads, w) in zip(range(SEED, SEED + COUNT), ex.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT))):
             tried += n; good += ran; bad += bool(bads); why += w
             for x in bads: print(sd, x)
