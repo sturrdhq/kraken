@@ -21,6 +21,7 @@ Options: -f gives every function `from` lists that may leave something out, -s s
 """
 import concurrent.futures as cf, os, random, re, subprocess, sys, threading, time
 from collections import Counter
+JOBS = max(1, int(os.environ.get('KRAKEN_FUZZ_JOBS') or 3))   # programs at the same time, as in ../../tests/fuzz/jobs.py
 
 I = 'i'
 def own(t): return ('o', t)
@@ -2369,7 +2370,7 @@ def shrink(kraken, lean, f, ast, want, end):
         for i in range(0, len(tries), 4):
             if time.time() > end: break
             old = size(ast); q = [a for a in (change(*x) for x in tries[i:i + 4]) if size(a) < old]
-            with cf.ThreadPoolExecutor(4) as ex: q = [a for a, ok in zip(q, ex.map(same, zip(q, range(4)))) if ok]
+            with cf.ThreadPoolExecutor(JOBS) as ex: q = [a for a, ok in zip(q, ex.map(same, zip(q, range(4)))) if ok]
             if q: ast = min(q, key=size)
     ast.use(); open(f, 'w').write(Kr(ast).text()[0])
     return ast
@@ -2438,7 +2439,7 @@ def main():
     kraken, lean, out = map(os.path.abspath, sys.argv[1:4]); seed, count = int(sys.argv[4]), int(sys.argv[5])
     os.makedirs(out, exist_ok=True)
     if '-t' in sys.argv:
-        with cf.ThreadPoolExecutor(6) as ex: rs = [x for l in ex.map(lambda sd: pairs(kraken, lean, out, sd), range(seed, seed + count)) for x in l]
+        with cf.ThreadPoolExecutor(JOBS) as ex: rs = [x for l in ex.map(lambda sd: pairs(kraken, lean, out, sd), range(seed, seed + count)) for x in l]
         for x in rs:
             if isinstance(x, str): print(x)
             elif x[4] and not x[5] and not x[6] or '-v' in sys.argv and x[4] != x[5]: print(*x[:2], 'compiler says yes, the proof says no' if x[4] else 'compiler says no, the proof says yes', '\n  function', x[2], '\n  type    ', x[3])
@@ -2446,7 +2447,7 @@ def main():
         return print(f'{sum(n.values())} pairs of a function and a type: both say yes {n[True, True]}, both say no {n[False, False]}, only the compiler says yes {n[True, False]} and {n['known']} more with a known cause, only the proof says yes {n[False, True]}')
     why = Counter()
     def make(sd): return sd, accepted(kraken, f'{out}/{sd}.kr', sd, sd % 2 == 0, '-f' in sys.argv, why, '-m' in sys.argv)
-    with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(seed, seed + count)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(make, range(seed, seed + count)))
     good = [(sd, a) for sd, a in rs if isinstance(a, Prog)]
     for sd, a in rs:
         if isinstance(a, str): print(sd, a)
@@ -2458,7 +2459,7 @@ def main():
     if '-s' in sys.argv:
         bad = [(sd, a, l.split(' ')) for (sd, a), l in zip(good, res) if not l.startswith('accept') or l.split(' ')[1] in ('fault', 'leak')]
         end = time.time() + 20
-        with cf.ThreadPoolExecutor(6) as ex:
+        with cf.ThreadPoolExecutor(JOBS) as ex:
             for sd, a, l in ex.map(lambda b: (b[0], shrink(kraken, lean, f'{out}/{b[0]}.kr', b[1], b[2][:1] if b[2][1] not in ('fault', 'leak') else b[2][:2], end), b[2]), bad):
                 print(f'\n--- {sd} {" ".join(l[:2])}'); print('\n'.join(Kr(a).lines))
     calls = [n for _, a in good for b in a.bodies() for n in nodes(b) if n[0] in ('call', 'fcall')]
