@@ -1,4 +1,5 @@
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
+use super::library::{Calls, InVersion};
 use super::*;
 use crate::types::{SigPlaces, version_name};
 use std::collections::VecDeque;
@@ -21,9 +22,11 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) templates: Templates<'p>,
     /// Mistakes in versions of generic code. A mistake that every version has is reported once.
-    pub(super) in_versions: Vec<Diagnostic>,
+    pub(super) in_versions: Vec<InVersion>,
     /// The same for versions of types. They only matter if the program uses the type.
-    pub(super) in_types: HashMap<String, Vec<Diagnostic>>,
+    pub(super) in_types: HashMap<String, Vec<InVersion>>,
+    /// The calls of the versions, for mistakes in the library.
+    pub(super) calls: Calls,
     /// Every type written in the brackets of a call, as in `first[int](xs)`.
     pub(super) types_in_brackets: Vec<Type>,
     /// The place in ordinary code that led to the version being written out.
@@ -39,8 +42,13 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) written_out: Vec<Item>,
     /// How many versions each generic declaration has.
     pub(super) versions: HashMap<String, usize>,
-    /// Generic declarations that would need endless versions.
-    pub(super) endless: HashSet<String>,
+    /// How much code all versions together are.
+    pub(super) written: usize,
+    /// How many versions of types are being written out now, each for a field of the one before.
+    pub(super) types_inside: usize,
+    /// The error for the version that went over a limit, after every mistake that was found before it. No
+    /// other version is written out after that, so later mistakes can be consequences.
+    pub(super) over_limit: Option<Vec<Diagnostic>>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -115,6 +123,9 @@ impl<'p> ProgramChecker<'p> {
             self.finish_generics(program, checked);
         } else {
             self.finish_loops(program, checked);
+        }
+        if let Some(found) = self.over_limit.take() {
+            self.diagnostics = found;
         }
     }
 
@@ -501,8 +512,7 @@ impl<'p> ProgramChecker<'p> {
                     {
                         continue;
                     }
-                    let mut visited = HashSet::new();
-                    if self.type_reaches_self_post_box(&s.name.name, &s.name.name, &mut visited) {
+                    if self.has_infinite_size(&s.name.name) {
                         infinite_types.insert(s.name.name.clone());
                         let name = &s.name.name;
                         let found = Diagnostic::error(format!("recursive struct `{name}` has infinite size"), s.span)
@@ -520,8 +530,7 @@ impl<'p> ProgramChecker<'p> {
                     {
                         continue;
                     }
-                    let mut visited = HashSet::new();
-                    if self.type_reaches_self_post_box(&e.name.name, &e.name.name, &mut visited) {
+                    if self.has_infinite_size(&e.name.name) {
                         infinite_types.insert(e.name.name.clone());
                         let name = &e.name.name;
                         let found = Diagnostic::error(format!("recursive enum `{name}` has infinite size"), e.span)
@@ -534,7 +543,6 @@ impl<'p> ProgramChecker<'p> {
             }
         }
 
-        let constructible = self.registry.constructible_named_types();
         for item in items {
             match item {
                 Item::Struct(s) => {
@@ -543,7 +551,7 @@ impl<'p> ProgramChecker<'p> {
                         .structs
                         .get(&s.name.name)
                         .is_none_or(|d| d.span != s.span)
-                        || constructible.contains(&s.name.name)
+                        || self.registry.constructible.contains(&s.name.name)
                         || infinite_types.contains(&s.name.name)
                         || self.type_reaches_any_inline(&s.name.name, &infinite_types)
                     {
@@ -561,7 +569,7 @@ impl<'p> ProgramChecker<'p> {
                         .enums
                         .get(&e.name.name)
                         .is_none_or(|d| d.span != e.span)
-                        || constructible.contains(&e.name.name)
+                        || self.registry.constructible.contains(&e.name.name)
                         || infinite_types.contains(&e.name.name)
                         || self.type_reaches_any_inline(&e.name.name, &infinite_types)
                     {
@@ -576,6 +584,13 @@ impl<'p> ProgramChecker<'p> {
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
         }
+    }
+
+    /// True if a value of the type `name` would hold another one of the same type, without a box.
+    fn has_infinite_size(&self, name: &str) -> bool {
+        // Most types aren't in a cycle at all, and then there is nothing to go through.
+        self.registry.inline_cycle_types.contains(name)
+            && self.type_reaches_self_post_box(name, name, &mut HashSet::new())
     }
 
     pub(super) fn type_reaches_self_post_box(
@@ -654,7 +669,7 @@ impl<'p> ProgramChecker<'p> {
                             check_array_size_limits(&self.registry, fty, field.span, &mut self.diagnostics);
                         }
                         if self.diagnostics.len() == before {
-                            let size = self.registry.estimated_type_size(&Type::Struct(s.name.name.clone()));
+                            let size = self.registry.find_size(&Type::Struct(s.name.name.clone()));
                             let too_large = too_large("struct", &s.name.name, size, s.span);
                             let help = "use a dynamic list `[T]` or pointers for large fields";
                             self.diagnostics.extend(too_large.map(|found| found.with_help(help)));
@@ -672,7 +687,7 @@ impl<'p> ProgramChecker<'p> {
                             }
                         }
                         if self.diagnostics.len() == before {
-                            let size = self.registry.estimated_type_size(&Type::Enum(e.name.name.clone()));
+                            let size = self.registry.find_size(&Type::Enum(e.name.name.clone()));
                             let too_large = too_large("enum", &e.name.name, size, e.span);
                             let help = "use a dynamic list `[T]` or pointers for large fields";
                             self.diagnostics.extend(too_large.map(|found| found.with_help(help)));

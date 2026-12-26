@@ -834,16 +834,82 @@ fn main() {
     collections.sort(&mut b)
 }
 //> error: cannot compare `User` and `User` with `<`
-//>   --> <std>/collections/sort.kr:16:23
-//>    |
-//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
-//>    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-//>    |
-//>   ::: main.kr:5:5
+//>   --> main.kr:5:5
 //>    |
 //>  5 |     collections.sort(&mut a)
-//>    |     ---------------- called here
-//>    = note: in `sort[User]` (`T` is `User`)
+//>    |     ^^^^^^^^^^^^^^^^ called here
+//>  6 |     let mut b = [User(age: 2)]
+//>  7 |     collections.sort(&mut b)
+//>    |     ---------------- here too
+//>    |
+//>   ::: <std>/collections/sort.kr:16:23
+//>    |
+//> 16 |     while i < end && !(values[i] < values[i - 1]) { i += 1 }
+//>    |                       --------------------------- needed here
+//>    = note: in `std/collections.sort[User]` (`T` is `User`)
+//>    = help: `sort_by` takes a function that says which of two comes first
+
+=== many calls that lead to one mistake in the library
+import { is_sorted } from "std/collections"
+struct User { age: int }
+fn main() {
+    let a = [User(age: 1)]
+    let x0 = is_sorted(&a)
+    let x1 = is_sorted(&a)
+    let x2 = is_sorted(&a)
+    let x3 = is_sorted(&a)
+    let x4 = is_sorted(&a)
+    let x5 = is_sorted(&a)
+    let x6 = is_sorted(&a)
+    let x7 = is_sorted(&a)
+    let x8 = is_sorted(&a)
+    let x9 = is_sorted(&a)
+    let x10 = is_sorted(&a)
+    let x11 = is_sorted(&a)
+}
+//> error: cannot compare `User` and `User` with `<`
+//>    --> main.kr:5:14
+//>     |
+//>   5 |     let x0 = is_sorted(&a)
+//>     |              ^^^^^^^^^ called here
+//>   6 |     let x1 = is_sorted(&a)
+//>     |              --------- here too
+//>   7 |     let x2 = is_sorted(&a)
+//>     |              --------- here too
+//>   8 |     let x3 = is_sorted(&a)
+//>     |              --------- here too
+//>   9 |     let x4 = is_sorted(&a)
+//>     |              --------- here too
+//>  10 |     let x5 = is_sorted(&a)
+//>     |              --------- here too
+//>  11 |     let x6 = is_sorted(&a)
+//>     |              --------- here too
+//>  12 |     let x7 = is_sorted(&a)
+//>     |              --------- here too
+//>  13 |     let x8 = is_sorted(&a)
+//>     |              --------- here too
+//>  14 |     let x9 = is_sorted(&a)
+//>     |              --------- here too
+//>     |
+//>    ::: <std>/collections/sort.kr:134:50
+//>     |
+//> 134 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//>     |                                                  ------- needed here
+//>     = note: 2 more calls lead to this as well
+//>     = note: in `std/collections.goes_before[User]` (`T` is `User`)
+
+=== two types that are written out together
+import "std/sync"
+struct Box[T] { x: T }
+struct Both { a: sync.Mutex[&int], b: Box[int] }
+fn main() {}
+//> error: cannot send `&i64` across tasks
+//>  --> main.kr:3:18
+//>   |
+//> 3 | struct Both { a: sync.Mutex[&int], b: Box[int] }
+//>   |                  ^^^^^^^^^^^^^^^^
+//>   = note: `&i64` contains a borrow that may not outlive the task
+//>   = help: send owned data without borrows instead
 
 === borrows for other tasks
 import "std/sync"
@@ -1613,14 +1679,6 @@ fn main() {
     let m = sync.mutex(File(s: open()))
 }
 //> error: cannot send `File` across tasks
-//>   --> main.kr:13:13
-//>    |
-//> 13 |     let m = sync.mutex(File(s: open()))
-//>    |             ^^^^^^^^^^
-//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
-//>    = help: make the value in the task that uses it
-//>
-//> error: cannot send `File` across tasks
 //>   --> main.kr:10:5
 //>    |
 //> 10 |     sync.spawn1(work, File(s: open()))
@@ -1641,10 +1699,15 @@ fn main() {
 //>    |
 //> 12 |     let c = sync.channel[File](1)
 //>    |             ^^^^^^^^^^^^
-//> 13 |     let m = sync.mutex(File(s: open()))
-//>    |             ---------- called here
 //>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
-//>    = note: in `std/sync.Mutex[File]` (`T` is `File`)
+//>    = help: make the value in the task that uses it
+//>
+//> error: cannot send `File` across tasks
+//>   --> main.kr:13:13
+//>    |
+//> 13 |     let m = sync.mutex(File(s: open()))
+//>    |             ^^^^^^^^^^
+//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
 //>    = help: make the value in the task that uses it
 
 === names of C

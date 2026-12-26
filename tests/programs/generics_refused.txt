@@ -245,6 +245,22 @@ fn grow[T](x: T, n: int) { if n > 0 { grow([x], n - 1) } }
 fn main() { grow(1, 3) }
 //> `grow` requires infinitely many generic versions
 
+=== endless_function_with_text
+fn deep[T](x: T) -> int { return deep([x]) }
+
+fn main() { print(deep(1)); print(deep("a")) }
+//> `deep` requires infinitely many generic versions
+
+=== endless_method_with_text
+struct S[T] {
+    x: T
+
+    fn deep(&self) -> int { return S(x: [&self.x]).deep() }
+}
+
+fn main() { print(S(x: "a").deep()) }
+//> `S` requires infinitely many generic versions
+
 === infinite_size
 struct Node[T] { v: T, next: Node[T] }
 
