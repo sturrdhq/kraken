@@ -101,7 +101,7 @@ fn connect_first(visit: Visit, trust: Trust, out: Channel[str]) {
 fn connected(host: &str, port: u16, trust: &Trust) -> str fails str {
     let tcp = try TcpStream.connect("127.0.0.1", port, 5000)
     let mut tls = try TlsStream.upgrade(tcp, host, "http/1.1", trust, 5000)
-    try tls.write_str("kraken", 5000)
+    try tls.write_parts("kra".bytes(), "ken".bytes(), 4, 5000)
     try tls.shutdown_write(5000)
     return f"{(try all(&mut tls)).len()} bytes from {tls.peer_ip}, {tls.protocol()}"
 }
@@ -123,7 +123,8 @@ fn write_much(tls: TlsStream) {
     let mut tls = tls
     let mut data: [u8] = []
     for _ in 0..200000 { data.push(107) }
-    tls.write_all(&data, 10000) else err {
+    // The limit is for each part, and not for everything.
+    tls.write_parts(data[..5], data[5..], 16384, 10000) else err {
         print("write:", err)
         return
     }
