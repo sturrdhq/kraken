@@ -10526,8 +10526,6 @@ const TEXT_SPLIT_EXTERN: &str = "KrList_strview kr_strview_split(KrStrView s, Kr
 }
 ";
 
-/// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
-/// type's name keeps `A_b.c` and `A.b_c` apart.
 /// The place of the first item, for C. Some functions there take no null, also if there are no items.
 const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* items) {
     static _Alignas(16) char none[16];
@@ -10535,6 +10533,8 @@ const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* item
 }
 ";
 
+/// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
+/// type's name keeps `A_b.c` and `A.b_c` apart.
 pub(crate) fn c_fn_name(name: &str) -> String {
     if let Some(idx) = name.strip_prefix("test#") {
         return format!("kr_test_{idx}");
