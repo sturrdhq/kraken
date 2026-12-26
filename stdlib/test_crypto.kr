@@ -22,7 +22,7 @@ import {
     x25519_checked,
     x25519_public_key,
 } from "crypto"
-import { decode_hex, encode_hex } from "encoding"
+import { decode_hex, encode_hex } from "std/encoding"
 import to_bytes from "http"
 import exit from "std/os"
 
