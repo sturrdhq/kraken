@@ -161,7 +161,12 @@ impl BorrowEntry {
 
     /// True if this points at the target's own data, which goes away with the target.
     fn points_at_target(&self) -> bool {
-        !self.from_mut_reborrow && !self.through
+        !self.is_way_to_other_data()
+    }
+
+    /// True if this only locks the target, because the way to some other data goes through a pointer there.
+    fn is_way_to_other_data(&self) -> bool {
+        self.from_mut_reborrow || self.through
     }
 
     fn hits(&self, target: VarId, fields: &[String]) -> bool {
@@ -927,8 +932,10 @@ impl<'a> FnChecker<'a> {
 /// Data that is found by following the pointers in a value.
 struct Reached {
     borrow: BorrowEntry,
-    /// The variable that keeps a `&mut` to it, if there is one.
+    /// The variable that keeps the pointer to it, if `is_new`.
     kept_by: Option<VarId>,
+    /// True if a `&mut` to it is kept there, and not only a `&`.
+    is_mut: bool,
     /// True if a `&` to it can be kept somewhere on the way.
     is_view: bool,
     /// How long the data lives that the pointer to it is kept in.
