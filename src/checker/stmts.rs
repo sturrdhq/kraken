@@ -668,10 +668,14 @@ impl<'a> FnChecker<'a> {
             last_cond_state = cond_end;
 
             self.start_round();
-            // Only the next round uses the condition and the body again, and that is looked at separately.
-            self.skip_spans.extend([cond.span, body.span]);
+            // Only the next round uses the condition and the body again, and that is looked at separately. The parts of a
+            // loop over an iterator all have the same place, so skipping one would skip its `break` too.
+            let skipped = self.skip_spans.len();
+            if cond.span != body.span {
+                self.skip_spans.extend([cond.span, body.span]);
+            }
             let (_, body_div) = self.check_block(body, None, false);
-            self.skip_spans.truncate(self.skip_spans.len() - 2);
+            self.skip_spans.truncate(skipped);
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();
             body_end.truncate(entry_len);

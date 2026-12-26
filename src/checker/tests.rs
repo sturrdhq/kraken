@@ -1294,7 +1294,7 @@ fn bad(m: Msg) {
     print(&m)
 }
 "#,
-        "`m` was already moved",
+        "`m` may have already been moved",
     );
     check_err(
         r#"
