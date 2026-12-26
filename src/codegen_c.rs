@@ -7862,6 +7862,10 @@ impl<'a> CGenerator<'a> {
                             format!("({ct}){f}((uint64_t){l}, (uint64_t){r}, {})", self.at(at))
                         }
                     }
+                } else if op == BinaryOp::Rem {
+                    // The exact remainder, with the sign of the left side.
+                    let name = if *lty == Type::Float(FloatType::F32) { "fmodf" } else { "fmod" };
+                    format!("{name}({l}, {r})")
                 } else {
                     format!("({l} {} {r})", op.as_str())
                 }
