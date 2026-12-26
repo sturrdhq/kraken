@@ -1,8 +1,9 @@
 """Runs the compiler for a random test, and tells a crash or an endless loop apart from an ordinary refusal."""
 import re, subprocess
 
-# For clang: hides its warnings, but a pointer of the wrong type is an error, as in `kraken build`.
-QUIET = ['-Wno-everything', '-Werror=incompatible-pointer-types', '-Wno-incompatible-pointer-types-discards-qualifiers', '-Werror=int-conversion']
+# For clang: hides its warnings, but a pointer of the wrong type is an error, as in `kraken build`. On Linux, the runtime needs
+# _GNU_SOURCE, and it has to be there before the first system header.
+QUIET = ['-D_GNU_SOURCE=1', '-Wno-everything', '-Werror=incompatible-pointer-types', '-Wno-incompatible-pointer-types-discards-qualifiers', '-Werror=int-conversion']
 
 def ask(kraken, what, file, limit=60):
     """Run `kraken <what> <file>`. Gives the result and what is wrong with it. That is '' if the compiler accepted the program,
