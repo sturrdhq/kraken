@@ -1471,8 +1471,14 @@ KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
     b->len += s.len;
 }
 KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
-    /* It asks for no more bytes than it needs: a text that has room for exactly `n` bytes can take them all. */
-    if (KR_UNLIKELY(b->cap - b->len < 4u)) kr_text_reserve(b, c <= 0x7Fu ? 1u : c <= 0x7FFu ? 2u : c <= 0xFFFFu ? 3u : 4u);
+    if (KR_LIKELY(c <= 0x7Fu)) {
+        size_t len = b->len;
+        if (KR_UNLIKELY(len == b->cap)) kr_text_reserve(b, 1u);
+        b->ptr[len] = (uint8_t)c;
+        b->len = len + 1u;
+        return;
+    }
+    kr_text_reserve(b, 2u + (c > 0x7FFu) + (c > 0xFFFFu));
     b->len += kr_utf8_encode(c, b->ptr + b->len);
 }
 KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {

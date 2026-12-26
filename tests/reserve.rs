@@ -45,6 +45,17 @@ fn main() {
     for _ in 0..100000 { s.push('a') }
     end("text, at once", s.len())
 
+    // Each of these has 2, 3 or 4 bytes, and nothing is left at the end.
+    begin()
+    let mut s = str("")
+    s.reserve(90000)
+    for _ in 0..10000 {
+        s.push('é')
+        s.push('中')
+        s.push('😀')
+    }
+    end("wide text, at once", s.len())
+
     begin()
     let mut m: [int: int] = [:]
     m.reserve(100000)
@@ -117,7 +128,7 @@ fn room_is_made_at_once_or_seldom() {
         let line = lines.iter().find(|line| line.contains(what)).expect("a line");
         line.split(' ').next().and_then(|n| n.parse().ok()).expect("a number")
     };
-    for what in ["list, at once 100000", "text, at once 100000", "map, at once 100000"] {
+    for what in ["list, at once 100000", "text, at once 100000", "wide text, at once 90000", "map, at once 100000"] {
         assert_eq!(moves(what), 1, "{out}");
     }
     for what in ["list, one by one 100000", "text, one by one 100000", "map, one by one 57000"] {
