@@ -7462,10 +7462,7 @@ fn change(s: &mut str) -> int {
 
 fn main() {
     let mut s = str("a text that is long enough for the heap")
-    for outer in [Box1(v: &Box1(v: &s))] {
-        let inner = *inside(outer)
-        show(*inside(inner), change(&mut s))
-    }
+    show(*inside(*inside(&Box1(v: &Box1(v: &s)))), change(&mut s))
 }
 //> cannot borrow `s` more than once in the same call when one borrow is `&mut`
 

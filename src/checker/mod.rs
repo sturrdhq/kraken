@@ -978,7 +978,7 @@ impl<'a> FnChecker<'a> {
         self.scopes.push(HashMap::new());
         self.scope_starts.push(self.vars.len());
         self.new_values.push(self.vars.len());
-        self.vars.push(VarInfo::hidden("a new value", self.block_depth + 1));
+        self.vars.push(VarInfo::hidden("", self.block_depth + 1));
         self.held_outside.push(self.held());
     }
 
