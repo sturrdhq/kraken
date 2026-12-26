@@ -169,7 +169,7 @@ def check_closefuzz(out):
     counts = ast.literal_eval(m.group(1))
     problems = []
     # `refused` is a good program that only the proof refuses. Its known limits are in proofs/README.md.
-    bad = {k: n for k, n in counts.items() if k not in ("ran", "panic", "refused", "known", "SLOW:")}
+    bad = {k: n for k, n in counts.items() if k not in ("ran", "panic", "refused", "SLOW:")}
     if bad:
         problems.append(f"failed programs: {bad}")
         problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+ (?!refused|SLOW:)", l)]
@@ -385,6 +385,16 @@ def main():
         (
             "lockfuzz",
             [py, os.path.join(FUZZ_DIR, "lockfuzz.py"), kraken, os.path.join(tmp, "lock"), str(seed), str(cnt(40, 10))],
+            check_tried,
+        ),
+        (
+            "keepfuzz",
+            [py, os.path.join(FUZZ_DIR, "keepfuzz.py"), kraken, os.path.join(tmp, "keep"), str(seed), str(cnt(20, 5))],
+            check_tried,
+        ),
+        (
+            "slicefuzz",
+            [py, os.path.join(FUZZ_DIR, "slicefuzz.py"), kraken, os.path.join(tmp, "slice"), str(seed), str(cnt(20, 5))],
             check_tried,
         ),
         (

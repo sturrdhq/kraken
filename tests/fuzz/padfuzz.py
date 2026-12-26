@@ -65,13 +65,11 @@ def errors(f):
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return ['CRASH ' + c.stderr[:300]]
     es = [l for l in c.stderr.split('\n') if l.startswith('error')]
     return es if es or not c.returncode else ['CRASH refused without an error']
-KNOWN = 'has unresolved type `_?`'   # `check` accepts a `none` that nobody uses, as in `{ none }`, and `emit-c` fails. Remove this when it is fixed.
 def run(kraken, f, seconds=20):
     """Run an accepted program with the address sanitizer, and look for memory that was never freed.
     Gives what happened, and what it printed. 'panic' is a stop by Kraken itself, such as an index out of range.
-    'endless loop' means that it was still running after so many seconds, and 'known' that it has the bug above."""
+    'endless loop' means that it was still running after so many seconds."""
     c = subprocess.run([kraken, 'emit-c', f], capture_output=True, text=True)
-    if c.returncode == 1 and KNOWN in c.stderr: return 'known', ''
     if c.returncode: return 'CRASH emit-c ' + c.stderr[-300:], ''
     open(f + '.c', 'w').write(c.stdout)
     c = subprocess.run(['/usr/bin/clang', '-std=c11', '-include', TRACK, '-w', '-fwrapv', '-O1', '-fsanitize=address,undefined', '-o', f + '.bin', f + '.c', '-lm'], capture_output=True, text=True)

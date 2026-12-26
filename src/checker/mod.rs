@@ -6,8 +6,9 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES, REPLACE,
-    StructDef, TextOp, Type, TypeRegistry, VariantDef, is_view, item_expected, pointee_expected,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES,
+    REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
+    pointee_expected,
 };
 
 mod answers;
@@ -32,8 +33,8 @@ pub(crate) use generics::bracket_types;
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use wording::{
-    BUILTIN_TYPES, Change, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of, listed,
-    or_similar, short, takes_no_self, takes_self,
+    BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
+    listed, or_similar, short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -432,6 +433,15 @@ impl VarInfo {
     /// True if this variable may still hold a value that uses its pointers when it closes.
     fn still_closes(&self) -> bool {
         self.closing != Closing::Nothing && !self.gone && !matches!(self.move_state, MoveState::Moved(_))
+    }
+
+    /// Changes whenever something is added to the pointers in this variable, or to what is known about
+    /// them. Nothing is ever taken away while a call is checked, so equal counts mean equal pointers.
+    fn known_pointers(&self) -> (usize, usize, usize, usize) {
+        let entries = || self.holds_borrows.iter().chain(self.stored.iter().map(|s| &s.entry));
+        let several = entries().filter(|b| b.several).count();
+        let mixed = entries().filter(|b| b.came_in.is_none()).count();
+        (self.value_depth, entries().count(), several, mixed)
     }
 
     /// True if closing this variable can change data that pointers made through it lead to.

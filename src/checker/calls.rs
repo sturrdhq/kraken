@@ -132,6 +132,7 @@ impl<'a> FnChecker<'a> {
                 }
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
+                self.reject_open_none(&info.ty, arg.span, NONE_NEEDS_TYPE);
                 self.lock_read_value(&info, true, arg.span);
             }
             self.unlock_to(lock_start);
@@ -1134,8 +1135,12 @@ impl<'a> FnChecker<'a> {
                     let found = self.borrows_through(&ty, &through, &[], span);
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
+                        let before = self.vars[t.target].known_pointers();
                         self.store_borrows_in(t, holders, depth, &borrows, true, from);
-                        through.forget(t.target);
+                        // Most stores in a loop add nothing new after its first rounds.
+                        if self.vars[t.target].known_pointers() != before {
+                            through.forget(t.target);
+                        }
                     }
                 }
             }

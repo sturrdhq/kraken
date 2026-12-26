@@ -187,8 +187,32 @@ static void* serve(void* arg) {
     return NULL;
 }
 
-/* A new connection. `a` is for tls.h. `b` is an ordinary one, where only the thread waits. */
+/* A new connection. `a` is for tls.h. `b` is an ordinary one, where only the thread waits.
+ *
+ * A Mac has about 16,000 ports, and each one is blocked for 30 seconds after its use. So most
+ * connections do not need one. */
 static void pair(int* a, int* b) {
+    static atomic_uint count;
+    if (atomic_fetch_add(&count, 1) % 4 != 0) {
+        int both[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, both) == 0, "a pair");
+        *a = both[0];
+        *b = both[1];
+        for (int i = 0; i < 2; i++) {
+            /* As much room as TCP has, or both sides of `echo` can wait for each other. */
+            int room = 200000;
+            CHECK(setsockopt(both[i], SOL_SOCKET, SO_SNDBUF, &room, sizeof(room)) == 0, "room");
+            CHECK(setsockopt(both[i], SOL_SOCKET, SO_RCVBUF, &room, sizeof(room)) == 0, "room");
+#if defined(__APPLE__)
+            /* On macOS, blocking SIGPIPE in one thread is not enough. */
+            int yes = 1;
+            CHECK(setsockopt(*b, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) == 0, "no signal");
+#endif
+        }
+        CHECK(fcntl(*a, F_SETFL, O_NONBLOCK) == 0, "only the task waits");
+        CHECK(kr_net_prepare(*a, AF_UNIX) == 0, "for tls.h");
+        return;
+    }
     int listener;
     KrNetAddress at;
     CHECK(kr_net_listen(lit("127.0.0.1"), 0, &listener) == 0 && kr_net_own_address(listener, &at) == 0, "listen");
@@ -470,11 +494,16 @@ static void limits(void) {
     IS(kr_tls_write(t, lit("x"), 20000), 0, "write");
     struct pollfd p = {t->fd, POLLIN, 0};
     CHECK(poll(&p, 1, 20000) == 1, "the answer");
-    t->seen = kr_net_seen(t->fd, false);
-    t->asked = true;
-    IS(kr_tls_wait(t, KR_SSL_ERROR_WANT_READ, kr_time_limit(0)), ETIMEDOUT, "too late");
-    t->asked = false;
-    IS(kr_tls_wait(t, KR_SSL_ERROR_WANT_READ, kr_time_limit(0)), 0, "but it looks at least once");
+    KrTlsTry now = {.seen = kr_net_seen(t->fd, false), .asked = true, .what = KR_SSL_ERROR_WANT_READ};
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "too late");
+    now.asked = false;
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), 0, "but it looks at least once");
+    now.asked = now.again = true;
+    IS(kr_tls_wait(t, &now, kr_time_limit(0)), ETIMEDOUT, "also too late");
+    now.again = true;
+    from = kr_time_timer_ns();
+    IS(kr_tls_wait(t, &now, kr_time_limit(20000)), 0, "it tries again");
+    CHECK(!now.again && ms_since(from) < 15000, "without waiting");
     kr_tls_finish(&t, 20000);
     ended(&s);
 
@@ -494,8 +523,8 @@ static void limits(void) {
 
     /* The other side has closed, and we find out by writing. That may not end the program. */
     IS(connect_to(&s, with, CUTS, "kraken.test", 20000, &t), 0, "connect");
-    struct linger now = {1, 0};
-    setsockopt(s.fd, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+    struct linger none = {1, 0};
+    setsockopt(s.fd, SOL_SOCKET, SO_LINGER, &none, sizeof(none));
     shutdown(t->fd, SHUT_WR);
     ended(&s);
     err = 0;
@@ -753,10 +782,1557 @@ static void list(const char* mode) {
 }
 #endif
 
+/* ---- Our server ----
+ *
+ * The visitors use AWS-LC directly, on threads of their own. */
+
+typedef struct Visitor {
+    int fd;
+    const char* host;   /* whom it wants, or NULL */
+    const char* offers; /* for ALPN, or NULL */
+    int version;        /* the newest that it knows, or 0 */
+    X509* knows;        /* whom it trusts */
+    size_t sends;
+    bool leaves;        /* without a goodbye */
+    /* What happened. */
+    bool welcome;
+    char owner[40];     /* of the certificate */
+    char inside[40];    /* what the server has chosen from `offers` */
+    int reason;
+    bool goodbye;       /* the server has said that */
+    pthread_t thread;
+} Visitor;
+
+static void* visit(void* arg) {
+    Visitor* v = arg;
+    sigset_t pipe_only;
+    sigemptyset(&pipe_only);
+    sigaddset(&pipe_only, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_only, NULL);
+    SSL_CTX* c = SSL_CTX_new(TLS_client_method());
+    CHECK(c != NULL && X509_STORE_add_cert(SSL_CTX_get_cert_store(c), v->knows) == 1, "visitor");
+    SSL_CTX_set_verify(c, SSL_VERIFY_PEER, NULL);
+    if (v->version != 0) {
+        CHECK(SSL_CTX_set_min_proto_version(c, TLS1_VERSION) == 1, "version");
+        CHECK(SSL_CTX_set_max_proto_version(c, (uint16_t)v->version) == 1, "version");
+    }
+    SSL* s = SSL_new(c);
+    CHECK(s != NULL && SSL_set_fd(s, v->fd) == 1, "visitor");
+    if (v->host != NULL) CHECK(SSL_set_tlsext_host_name(s, v->host) == 1, "host");
+    if (v->offers != NULL) {
+        CHECK(SSL_set_alpn_protos(s, (const uint8_t*)v->offers, strlen(v->offers)) == 0, "offers");
+    }
+    v->welcome = SSL_connect(s) == 1;
+    v->reason = v->welcome ? 0 : (int)ERR_GET_REASON(ERR_peek_error());
+    if (v->welcome) {
+        X509_NAME* n = X509_get_subject_name(SSL_get0_peer_certificate(s));
+        CHECK(X509_NAME_get_text_by_NID(n, NID_commonName, v->owner, sizeof(v->owner)) > 0, "owner");
+        const uint8_t* name;
+        unsigned len;
+        SSL_get0_alpn_selected(s, &name, &len);
+        snprintf(v->inside, sizeof(v->inside), "%.*s", (int)len, (const char*)name);
+        static _Thread_local uint8_t out[16000];
+        static _Thread_local uint8_t in[16000];
+        for (size_t done = 0; done < v->sends && v->reason == 0;) {
+            size_t part = v->sends - done < sizeof(out) ? v->sends - done : sizeof(out);
+            RAND_bytes(out, part);
+            if (SSL_write(s, out, (int)part) != (int)part) v->reason = -1;
+            for (size_t k = 0; k < part && v->reason == 0;) {
+                int n2 = SSL_read(s, in + k, (int)(part - k));
+                if (n2 <= 0) v->reason = -2;
+                else k += (size_t)n2;
+            }
+            if (v->reason == 0 && memcmp(in, out, part) != 0) v->reason = -3;
+            done += part;
+        }
+        if (!v->leaves) {
+            SSL_shutdown(s);
+            uint8_t one;
+            int n3 = SSL_read(s, &one, 1);
+            v->goodbye = n3 == 0 && SSL_get_error(s, n3) == SSL_ERROR_ZERO_RETURN;
+        }
+    }
+    ERR_clear_error();
+    SSL_free(s);
+    SSL_CTX_free(c);
+    close(v->fd);
+    return NULL;
+}
+
+/* Returns the end for our server. */
+static int arrives(Visitor* v) {
+    int fd;
+    pair(&fd, &v->fd);
+    if (v->knows == NULL) v->knows = root;
+    CHECK(pthread_create(&v->thread, NULL, visit, v) == 0, "thread");
+    return fd;
+}
+
+static void gone(Visitor* v) { CHECK(pthread_join(v->thread, NULL) == 0, "join"); }
+
+/* Sends everything back until the visitor says goodbye. */
+static int serve_echo(KrTls* t) {
+    KrStr got = {NULL, 0, 0};
+    int err;
+    for (;;) {
+        size_t n;
+        got.len = 0;
+        err = kr_tls_read(t, &got, 100000, 20000, &n);
+        if (err != 0 || n == 0) break;
+        err = kr_tls_write(t, view(&got), 20000);
+        if (err != 0) break;
+    }
+    kr_str_drop(&got);
+    return err;
+}
+
+/* One visitor from the start to the end. Returns what `kr_tls_accept` says. */
+static int serve_one(KrTlsServer* s, Visitor* v) {
+    KrTls* t;
+    int fd = arrives(v);
+    int err = kr_tls_accept(s, &fd, 20000, &t);
+    CHECK(fd == -1 && (err == 0) == (t != NULL), "it is not ours any more");
+    if (err == 0) IS(serve_echo(t), v->leaves ? KR_ERR_TLS_CUT : 0, "talk");
+    kr_tls_finish(&t, 20000);
+    gone(v);
+    kr_tls_enter();
+    CHECK(ERR_peek_error() == 0, "no error stays behind");
+    kr_tls_leave();
+    if (err == 0) {
+        CHECK(v->welcome && v->reason == 0, "the visitor is happy too");
+        CHECK(v->leaves || v->goodbye, "it knows that it was everything");
+    }
+    return err;
+}
+
+/* The text of a certificate and its key. */
+typedef struct Pem {
+    KrStr chain;
+    KrStr key;
+    X509* cert;
+    EVP_PKEY* own;
+} Pem;
+
+static KrStr key_pem(EVP_PKEY* key, const char* password) {
+    BIO* b = BIO_new(BIO_s_mem());
+    const uint8_t* bytes;
+    size_t len;
+    const EVP_CIPHER* how = password != NULL ? EVP_aes_256_cbc() : NULL;
+    int n = password != NULL ? (int)strlen(password) : 0;
+    CHECK(PEM_write_bio_PKCS8PrivateKey(b, key, how, password, n, NULL, NULL) == 1, "key");
+    CHECK(BIO_mem_contents(b, &bytes, &len) == 1, "key");
+    KrStr out = {NULL, 0, 0};
+    kr_text_add(&out, (KrStrView){bytes, len});
+    BIO_free(b);
+    return out;
+}
+
+static Pem make_by(const char* owner, const char* hosts, bool rsa, X509* by, EVP_PKEY* by_key) {
+    Pem p;
+    p.own = new_key(rsa);
+    p.cert = new_cert(owner, hosts, 10, p.own, by, by_key);
+    p.chain = pem_of(p.cert);
+    p.key = key_pem(p.own, NULL);
+    return p;
+}
+
+static Pem make(const char* owner, const char* hosts) { return make_by(owner, hosts, false, root, root_key); }
+static KrTlsCert as_cert(const Pem* p) { return (KrTlsCert){view(&p->chain), view(&p->key)}; }
+
+static void drop_pem(Pem* p) {
+    kr_str_drop(&p->chain);
+    kr_str_drop(&p->key);
+    X509_free(p->cert);
+    EVP_PKEY_free(p->own);
+}
+
+static void serve_talks(void) {
+    /* The root has signed the one in the middle, and that one the server. */
+    Pem middle = make("Middle", NULL);
+    Pem p[2] = {make_by("ec", HOSTS, false, middle.cert, middle.own), make_by("rsa", HOSTS, true, root, root_key)};
+    kr_text_add(&p[0].chain, view(&middle.chain));
+    for (int kind = 0; kind < 2; kind++) {
+        KrTlsCert cert = as_cert(&p[kind]);
+        KrTlsServer* s;
+        IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+        for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+            static const size_t sizes[] = {0, 1, 5000, 16000, 300000};
+            for (size_t i = 0; i < 5; i++) {
+                Visitor v = {.host = "kraken.test", .version = version, .sends = sizes[i]};
+                IS(serve_one(s, &v), 0, "a visitor");
+                CHECK(strcmp(v.owner, kind == 0 ? "ec" : "rsa") == 0, "the certificate");
+            }
+            Visitor cuts = {.host = "kraken.test", .version = version, .sends = 100, .leaves = true};
+            IS(serve_one(s, &cuts), 0, "a visitor that leaves without a goodbye");
+        }
+
+        /* A connection that is closed already. */
+        int a;
+        int b;
+        KrTls* t;
+        pair(&a, &b);
+        kr_net_close(&a);
+        close(b);
+        IS(kr_tls_accept(s, &a, 20000, &t), EBADF, "a closed connection");
+        kr_tls_server_drop(&s);
+        CHECK(s == NULL, "it is gone");
+        kr_tls_server_drop(&s);
+    }
+    drop_pem(&p[0]);
+    drop_pem(&p[1]);
+    drop_pem(&middle);
+}
+
+static void serve_hosts(void) {
+    /* The name of the owner is no host. */
+    Pem p[4] = {make("first", "DNS:kraken.test"), make("stars", "DNS:*.kraken.test"),
+                make("api", "DNS:api.kraken.test,DNS:kraken.example"), make("other.example", "IP:127.0.0.1")};
+    KrTlsCert all[4] = {as_cert(&p[0]), as_cert(&p[1]), as_cert(&p[2]), as_cert(&p[3])};
+    static const char* const wants[][2] = {
+        {"kraken.test", "first"},    {"KRAKEN.Test", "first"},    {"a.kraken.test", "stars"},
+        {"A.Kraken.TEST", "stars"},  {"api.kraken.test", "api"},  {"Api.KRAKEN.test", "api"},
+        {"a.b.kraken.test", "first"}, {"kraken.example", "api"},  {"other.example", "first"},
+        {NULL, "first"},             {"kraken.tes", "first"},     {"xkraken.test", "first"},
+        {"first", "first"},          {"api", "first"},            {"*.kraken.test", "stars"},
+        {".kraken.test", "first"},   {"test", "first"},           {"z.example", "first"},
+    };
+    KrTlsServer* s;
+    IS(kr_tls_server(all, 4, lit("http/1.1"), &s), 0, "server");
+    for (size_t i = 0; i < sizeof(wants) / sizeof(wants[0]); i++) {
+        for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+            Visitor v = {.host = wants[i][0], .version = version, .sends = 10, .offers = "\x08http/1.1"};
+            IS(serve_one(s, &v), 0, "a visitor");
+            if (strcmp(v.owner, wants[i][1]) != 0) fprintf(stderr, "%s: %s\n", v.host, v.owner);
+            CHECK(strcmp(v.owner, wants[i][1]) == 0, "the certificate for this host");
+            CHECK(strcmp(v.inside, "http/1.1") == 0, "the same for all certificates");
+        }
+    }
+    kr_tls_server_drop(&s);
+
+    /* The first of two certificates for the same host, among many. */
+    enum { LOTS = 60 };
+    static Pem lots[LOTS];
+    static KrTlsCert certs[LOTS];
+    for (int i = 0; i < LOTS; i++) {
+        char owner[20];
+        char hosts[80];
+        snprintf(owner, sizeof(owner), "n%d", i);
+        snprintf(hosts, sizeof(hosts), "DNS:H%d.example,DNS:*.h%d.example,IP:::1,DNS:same.example", i, i);
+        lots[i] = make(owner, hosts);
+        certs[i] = as_cert(&lots[i]);
+    }
+    IS(kr_tls_server(certs, LOTS, lit(""), &s), 0, "server");
+    CHECK(s->now->names_len == 3 * LOTS, "all hosts");
+    for (int i = 0; i < LOTS; i++) {
+        char host[40];
+        snprintf(host, sizeof(host), i % 2 == 0 ? "h%d.example" : "www.h%d.example", i);
+        Visitor v = {.host = host, .sends = 1};
+        IS(serve_one(s, &v), 0, "a visitor");
+        CHECK(v.owner[0] == 'n' && atoi(v.owner + 1) == i, "the right one");
+    }
+    Visitor v = {.host = "same.example", .sends = 1};
+    IS(serve_one(s, &v), 0, "a visitor");
+    CHECK(strcmp(v.owner, "n0") == 0, "the first one");
+    kr_tls_server_drop(&s);
+    for (int i = 0; i < LOTS; i++) drop_pem(&lots[i]);
+    for (int i = 0; i < 4; i++) drop_pem(&p[i]);
+}
+
+/* Our own client, on a thread. */
+typedef struct Dials {
+    int fd;
+    const char* alpn;
+    KrTls* t;
+    int err;
+    pthread_t thread;
+} Dials;
+
+static void* dial(void* arg) {
+    Dials* d = arg;
+    d->err = kr_tls_client(&d->fd, lit("kraken.test"), lit(d->alpn), trust, 60000, &d->t);
+    return NULL;
+}
+
+/* Returns the end for our server. */
+static int dials(Dials* d, const char* alpn) {
+    int fd;
+    d->alpn = alpn;
+    pair(&fd, &d->fd);
+    CHECK(fcntl(d->fd, F_SETFL, O_NONBLOCK) == 0, "it does not wait itself");
+    CHECK(kr_net_prepare(d->fd, AF_INET) == 0, "for our client");
+    CHECK(pthread_create(&d->thread, NULL, dial, d) == 0, "thread");
+    return fd;
+}
+
+static void serve_alpn(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    static const struct {
+        const char* ours;
+        const char* offers;
+        const char* chosen; /* NULL if the visitor is refused */
+    } all[] = {
+        {"http/1.1", "\x02h2\x08http/1.1", "http/1.1"}, {"http/1.1", NULL, ""},
+        {"http/1.1", "\x02h2", NULL},                   {"http/1.1", "\x08http/1.0", NULL},
+        {"http/1.1", "\x09http/1.1x\x03h2c", NULL},     {"h2", "\x08http/1.1\x02h2", "h2"},
+        {"", "\x02h2\x08http/1.1", ""},                 {"", NULL, ""},
+    };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        KrTlsServer* s;
+        IS(kr_tls_server(&cert, 1, lit(all[i].ours), &s), 0, "server");
+        Visitor v = {.host = "kraken.test", .offers = all[i].offers, .sends = 10};
+        IS(serve_one(s, &v), all[i].chosen != NULL ? 0 : KR_ERR_TLS_PROTOCOL, "what is spoken inside");
+        CHECK(strcmp(v.inside, all[i].chosen != NULL ? all[i].chosen : "") == 0, "the visitor knows it");
+        if (all[i].chosen == NULL) CHECK(v.reason == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL, "why");
+
+        /* The server knows it too. */
+        KrTls* t;
+        Visitor again = {.host = "kraken.test", .offers = all[i].offers};
+        int fd = arrives(&again);
+        int err = kr_tls_accept(s, &fd, 20000, &t);
+        if (err == 0) {
+            KrStr name = kr_tls_alpn(t);
+            size_t len = strlen(all[i].chosen);
+            CHECK(name.len == len && (len == 0 || memcmp(name.ptr, all[i].chosen, len) == 0), "the name");
+            kr_str_drop(&name);
+        }
+        kr_tls_finish(&t, 20000);
+        gone(&again);
+        kr_tls_server_drop(&s);
+    }
+    /* Our own client. */
+    KrTlsServer* s;
+    IS(kr_tls_server(&cert, 1, lit("http/1.1"), &s), 0, "server");
+    for (int i = 0; i < 2; i++) {
+        Dials d;
+        KrTls* t;
+        int fd = dials(&d, i == 0 ? "h2" : "http/1.1");
+        int want = i == 0 ? KR_ERR_TLS_PROTOCOL : 0;
+        IS(kr_tls_accept(s, &fd, 20000, &t), want, "the server");
+        CHECK(pthread_join(d.thread, NULL) == 0, "join");
+        IS(d.err, want, "and the client");
+        kr_tls_close(&t);
+        kr_tls_close(&d.t);
+    }
+    kr_tls_server_drop(&s);
+
+    char many[256];
+    memset(many, 'a', sizeof(many));
+    IS(kr_tls_server(&cert, 1, (KrStrView){(uint8_t*)many, 256}, &s), EINVAL, "too long");
+    IS(kr_tls_server(&cert, 1, (KrStrView){(uint8_t*)many, 255}, &s), 0, "just right");
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
+/* Certificates and keys that a server may not start with. */
+static void serve_certs(void) {
+    Pem p = make("first", HOSTS);
+    Pem other = make("other", HOSTS);
+    Pem rsa = make_by("rsa", HOSTS, true, root, root_key);
+    KrStrView chain = view(&p.chain);
+    KrStrView key = view(&p.key);
+    KrStr locked = key_pem(p.own, "secret");
+    KrStr wrong_order = pem_of(root);
+    kr_text_add(&wrong_order, chain);
+    KrStr half = pem_of(p.cert);
+    kr_text_add(&half, (KrStrView){other.chain.ptr, other.chain.len / 2});
+    /* What `openssl ecparam` writes before the key, and the certificate in the same file. */
+    KrStr together = {NULL, 0, 0};
+    kr_text_add(&together, lit("-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"));
+    kr_text_add(&together, key);
+    kr_text_add(&together, chain);
+    const struct {
+        KrTlsCert cert;
+        int want;
+        const char* what;
+    } all[] = {
+        {{chain, key}, 0, "good"},
+        {{view(&together), view(&together)}, 0, "both in one file"},
+        {{lit(""), key}, KR_ERR_TLS_BAD_CERT, "no certificate"},
+        {{lit("hello"), key}, KR_ERR_TLS_BAD_CERT, "no certificate"},
+        {{key, key}, KR_ERR_TLS_BAD_CERT, "a key is no certificate"},
+        {{(KrStrView){chain.ptr, chain.len - 40}, key}, KR_ERR_TLS_BAD_CERT, "half of one"},
+        {{view(&half), key}, KR_ERR_TLS_BAD_CERT, "the second one is damaged"},
+        {{chain, lit("")}, KR_ERR_TLS_BAD_KEY, "no key"},
+        {{chain, lit("hello")}, KR_ERR_TLS_BAD_KEY, "no key"},
+        {{chain, chain}, KR_ERR_TLS_BAD_KEY, "a certificate is no key"},
+        {{chain, (KrStrView){key.ptr, key.len - 40}}, KR_ERR_TLS_BAD_KEY, "half of one"},
+        {{chain, view(&locked)}, KR_ERR_TLS_BAD_KEY, "with a password"},
+        {{chain, view(&other.key)}, KR_ERR_TLS_OTHER_KEY, "the key of another one"},
+        {{chain, view(&rsa.key)}, KR_ERR_TLS_OTHER_KEY, "another kind of key"},
+        {{view(&wrong_order), key}, KR_ERR_TLS_OTHER_KEY, "the wrong one is first"},
+    };
+    KrTlsServer* s;
+    KrTlsServer* runs;
+    IS(kr_tls_server(&all[0].cert, 1, lit(""), &runs), 0, "server");
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        IS(kr_tls_server(&all[i].cert, 1, lit(""), &s), all[i].want, all[i].what);
+        CHECK((s != NULL) == (all[i].want == 0), "one of both");
+        kr_tls_server_drop(&s);
+        /* One that is not good spoils the others, wherever it is. */
+        for (int at = 0; at < 2; at++) {
+            KrTlsCert two[2] = {all[0].cert, all[0].cert};
+            two[at] = all[i].cert;
+            IS(kr_tls_server_change(runs, two, 2), all[i].want, all[i].what);
+        }
+        Visitor v = {.host = "kraken.test", .sends = 10};
+        IS(serve_one(runs, &v), 0, "it still runs");
+        CHECK(strcmp(v.owner, "first") == 0, "with the good one");
+    }
+    IS(kr_tls_server(NULL, 0, lit(""), &s), EINVAL, "none at all");
+    IS(kr_tls_server_change(runs, NULL, 0), EINVAL, "none at all");
+
+    /* Open connections keep the old one, even without the server. */
+    KrTls* t[2];
+    Visitor v[2] = {{.host = "kraken.test", .sends = 300000}, {.host = "kraken.test", .sends = 300000}};
+    KrTlsCert next = as_cert(&other);
+    for (int i = 0; i < 2; i++) {
+        int fd = arrives(&v[i]);
+        IS(kr_tls_accept(runs, &fd, 20000, &t[i]), 0, "a visitor");
+        if (i == 0) IS(kr_tls_server_change(runs, &next, 1), 0, "a new one");
+    }
+    KrTlsServer* shared = kr_tls_server_share(runs);
+    kr_tls_server_drop(&runs);
+    kr_tls_server_drop(&shared);
+    for (int i = 0; i < 2; i++) {
+        IS(serve_echo(t[i]), 0, "it goes on");
+        kr_tls_finish(&t[i], 20000);
+        gone(&v[i]);
+        CHECK(v[i].reason == 0 && v[i].goodbye, "the visitor is happy too");
+        CHECK(strcmp(v[i].owner, i == 0 ? "first" : "other") == 0, "the old one, then the new one");
+    }
+    kr_str_drop(&locked);
+    kr_str_drop(&wrong_order);
+    kr_str_drop(&half);
+    kr_str_drop(&together);
+    drop_pem(&p);
+    drop_pem(&other);
+    drop_pem(&rsa);
+}
+
+/* Somebody who does not speak TLS, or breaks its rules, or does not like the server. */
+static void serve_refuses(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* s;
+    KrTls* t;
+    int fd;
+    int visitor;
+    IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+    Visitor old = {.host = "kraken.test", .version = TLS1_1_VERSION};
+    IS(serve_one(s, &old), KR_ERR_TLS_VERSION, "TLS 1.1");
+    CHECK(old.reason == SSL_R_TLSV1_ALERT_PROTOCOL_VERSION, "it hears why");
+    X509* stranger = new_cert("Stranger", NULL, 10, p.own, NULL, NULL);
+    for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+        Visitor strict = {.host = "kraken.test", .version = version, .knows = stranger};
+        int err = serve_one(s, &strict);
+        /* It can close while we still send. */
+        if (err != EPIPE && err != ECONNRESET) IS(err, KR_ERR_TLS_BROKEN, "it does not trust us");
+        CHECK(strict.reason == SSL_R_CERTIFICATE_VERIFY_FAILED, "that was the reason");
+    }
+    X509_free(stranger);
+
+    static const char* const texts[] = {"GET / HTTP/1.1\r\n\r\n", "CONNECT a:443 HTTP/1.1\r\n\r\n", "hello, hello"};
+    for (int i = 0; i < 3; i++) {
+        pair(&fd, &visitor);
+        ssize_t len = (ssize_t)strlen(texts[i]);
+        CHECK(write(visitor, texts[i], (size_t)len) == len, "text");
+        IS(kr_tls_accept(s, &fd, 20000, &t), KR_ERR_TLS_NOT_TLS, texts[i]);
+        close(visitor);
+    }
+    pair(&fd, &visitor);
+    close(visitor);
+    IS(kr_tls_accept(s, &fd, 20000, &t), KR_ERR_TLS_CUT, "it says nothing and leaves");
+    for (int i = 0; i < 60; i++) {
+        uint8_t noise[600];
+        kr_tls_enter();
+        RAND_bytes(noise, sizeof(noise));
+        kr_tls_leave();
+        /* Sometimes it starts like TLS. */
+        static const uint8_t begins[] = {22, 3, 1, 2, 0, 1, 0, 1, 0xfc, 3, 3};
+        memcpy(noise, begins, (size_t)i % 12);
+        pair(&fd, &visitor);
+        CHECK(write(visitor, noise, sizeof(noise)) == sizeof(noise), "noise");
+        shutdown(visitor, SHUT_WR);
+        CHECK(kr_tls_accept(s, &fd, 20000, &t) != 0 && t == NULL && fd == -1, "noise");
+        close(visitor);
+    }
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
+/* A visitor, our server, and one relay in each direction. The server hears at most `most`. */
+static int arrives_with_relay(Visitor* v, Relay r[2], size_t step, size_t most, int ms) {
+    int ours;
+    int near;
+    int visitor;
+    int far;
+    pair(&ours, &near);
+    pair(&visitor, &far);
+    plain(visitor);
+    v->fd = visitor;
+    v->knows = root;
+    r[0] = (Relay){.from = near, .to = far, .step = step, .most = SIZE_MAX};
+    r[1] = (Relay){.from = far, .to = near, .step = step, .most = most, .pause_ms = ms};
+    for (int i = 0; i < 2; i++) CHECK(pthread_create(&r[i].thread, NULL, relay, &r[i]) == 0, "thread");
+    CHECK(pthread_create(&v->thread, NULL, visit, v) == 0, "thread");
+    return ours;
+}
+
+static void gone_with_relay(Visitor* v, Relay r[2]) {
+    for (int i = 0; i < 2; i++) pthread_join(r[i].thread, NULL);
+    gone(v);
+    close(r[0].from);
+    close(r[0].to);
+}
+
+static void serve_pieces(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    KrTlsServer* s;
+    KrTls* t;
+    Relay r[2];
+    IS(kr_tls_server(&cert, 1, lit(""), &s), 0, "server");
+    for (int version = TLS1_3_VERSION; version >= TLS1_2_VERSION; version--) {
+        size_t all = 0;
+        for (size_t step = 1; step < 4000; step = step * 5 + 1) {
+            Visitor v = {.host = "kraken.test", .version = version, .sends = step < 10 ? 3000 : 60000};
+            int fd = arrives_with_relay(&v, r, step, SIZE_MAX, 0);
+            IS(kr_tls_accept(s, &fd, 60000, &t), 0, "in pieces");
+            IS(serve_echo(t), 0, "talk");
+            kr_tls_finish(&t, 20000);
+            gone_with_relay(&v, r);
+            CHECK(v.reason == 0 && v.goodbye, "the visitor is happy too");
+            all = r[1].passed;
+        }
+        CHECK(all > 60000, "everything");
+
+        /* Cut at every place. The server never takes a part for the whole. */
+        Visitor whole = {.host = "kraken.test", .version = version, .sends = 100};
+        int fd = arrives_with_relay(&whole, r, 4096, SIZE_MAX, 0);
+        IS(kr_tls_accept(s, &fd, 20000, &t), 0, "a visitor");
+        IS(serve_echo(t), 0, "talk");
+        kr_tls_finish(&t, 20000);
+        gone_with_relay(&whole, r);
+        all = r[1].passed;
+        for (size_t most = 0; most < all - 10; most += most > all - 60 ? 3 : 41) {
+            Visitor v = {.host = "kraken.test", .version = version, .sends = 100};
+            fd = arrives_with_relay(&v, r, 4096, most, 0);
+            int err = kr_tls_accept(s, &fd, 20000, &t);
+            if (err == 0) err = serve_echo(t);
+            CHECK(err == KR_ERR_TLS_CUT || err == ECONNRESET || err == EPIPE, "it was cut");
+            kr_tls_close(&t);
+            gone_with_relay(&v, r);
+        }
+
+        /* One byte at a time does not get past the limit. */
+        Visitor slow = {.host = "kraken.test", .version = version};
+        fd = arrives_with_relay(&slow, r, 1, SIZE_MAX, 5);
+        int64_t from = kr_time_timer_ns();
+        IS(kr_tls_accept(s, &fd, 300, &t), ETIMEDOUT, "too slow");
+        CHECK(ms_since(from) >= 299 && ms_since(from) < 15000, "after the limit");
+        gone_with_relay(&slow, r);
+    }
+    kr_tls_server_drop(&s);
+    drop_pem(&p);
+}
+
+/* `kr_net_stop` ends handshakes, but not connections. */
+static KrTlsServer* stop_server;
+static atomic_int stop_waits;
+static atomic_int stop_done;
+
+static void stop_silent(void* args) {
+    int fd;
+    KrTls* t;
+    memcpy(&fd, args, sizeof(fd));
+    atomic_fetch_add(&stop_waits, 1);
+    IS(kr_tls_accept(stop_server, &fd, 60000, &t), KR_ERR_STOPPED, "the handshake ends");
+    atomic_fetch_add(&stop_done, 1);
+}
+
+static void* stop_silent_thread(void* args) {
+    stop_silent(args);
+    return NULL;
+}
+
+static void stop_open(void* args) {
+    KrTls* t;
+    memcpy(&t, args, sizeof(t));
+    atomic_fetch_add(&stop_waits, 1);
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    IS(kr_tls_read(t, &got, 100, 60000, &n), 0, "it goes on");
+    CHECK(n == 5 && memcmp(got.ptr, "hello", 5) == 0, "what came after the stop");
+    IS(kr_tls_write(t, view(&got), 20000), 0, "the answer");
+    kr_str_drop(&got);
+    IS(serve_echo(t), 0, "the goodbye");
+    kr_tls_finish(&t, 20000);
+    atomic_fetch_add(&stop_done, 1);
+}
+
+static void serve_stops(void) {
+    Pem p = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&p);
+    IS(kr_tls_server(&cert, 1, lit(""), &stop_server), 0, "server");
+    int visitors[21];
+    int fds[21];
+    for (int i = 0; i < 21; i++) {
+        pair(&fds[i], &visitors[i]);
+        /* Some have sent the start of a message. */
+        if (i % 2 == 0) CHECK(write(visitors[i], "\x16\x03\x01\x02", 4) == 4, "a start");
+        if (i > 0) kr_spawn(stop_silent, &fds[i], sizeof(fds[i]));
+    }
+    pthread_t alone;
+    CHECK(pthread_create(&alone, NULL, stop_silent_thread, &fds[0]) == 0, "thread");
+    KrTls* t;
+    int fd;
+    int late;
+    int late_visitor;
+    pair(&late, &late_visitor);
+    Dials client;
+    fd = dials(&client, "");
+    IS(kr_tls_accept(stop_server, &fd, 60000, &t), 0, "a connection");
+    CHECK(pthread_join(client.thread, NULL) == 0, "join");
+    IS(client.err, 0, "connect");
+    kr_spawn(stop_open, &t, sizeof(t));
+    Dials eager;
+    int eager_fd = dials(&eager, "");
+    while (atomic_load(&stop_waits) < 22) kr_time_sleep_ms(1);
+    kr_time_sleep_ms(30);
+    IS(kr_net_stop(), 0, "stop");
+    int64_t from = kr_time_timer_ns();
+    CHECK(pthread_join(alone, NULL) == 0, "join");
+    while (atomic_load(&stop_done) < 21) {
+        CHECK(ms_since(from) < 15000, "at once, not after the limit");
+        kr_time_sleep_ms(1);
+    }
+    IS(kr_tls_write(client.t, lit("hello"), 20000), 0, "after the stop");
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    IS(kr_tls_read(client.t, &got, 100, 20000, &n), 0, "the answer");
+    CHECK(n == 5, "all of it");
+    kr_tls_finish(&client.t, 20000);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&stop_done) == 22, "all of them");
+    kr_str_drop(&got);
+    /* A new one does not even start to wait. */
+    IS(kr_tls_accept(stop_server, &late, 60000, &t), KR_ERR_STOPPED, "too late");
+    close(late_visitor);
+    /* This one has already sent its first message, but it gets no answer. */
+    struct pollfd first = {eager_fd, POLLIN, 0};
+    CHECK(poll(&first, 1, 20000) == 1, "the first message");
+    IS(kr_tls_accept(stop_server, &eager_fd, 60000, &t), KR_ERR_STOPPED, "too late as well");
+    CHECK(eager_fd == -1 && pthread_join(eager.thread, NULL) == 0, "join");
+    CHECK(eager.err == KR_ERR_TLS_CUT || eager.err == ECONNRESET, "not even the start of an answer");
+    for (int i = 0; i < 21; i++) close(visitors[i]);
+    kr_tls_server_drop(&stop_server);
+    drop_pem(&p);
+}
+
+/* Many visitors at once, while the certificates change all the time. */
+static KrTlsServer* many_server;
+static Pem many_pems[2];
+static atomic_bool many_over;
+
+static void many_serve(void* args) {
+    int fd;
+    KrTls* t;
+    memcpy(&fd, args, sizeof(fd));
+    IS(kr_tls_accept(many_server, &fd, 60000, &t), 0, "a visitor");
+    IS(serve_echo(t), 0, "talk");
+    kr_tls_finish(&t, 20000);
+    atomic_fetch_add(&many_done, 1);
+}
+
+static void many_change(void* args) {
+    int first;
+    memcpy(&first, args, sizeof(first));
+    while (!atomic_load(&many_over)) {
+        KrTlsCert all[2] = {as_cert(&many_pems[first]), as_cert(&many_pems[1 - first])};
+        IS(kr_tls_server_change(many_server, all, 2), 0, "other ones");
+        kr_task_sleep_ms(1);
+    }
+}
+
+static void serve_many(void) {
+    static Visitor all[MANY];
+    many_pems[0] = make("zero", HOSTS);
+    many_pems[1] = make("one", HOSTS);
+    KrTlsCert cert = as_cert(&many_pems[0]);
+    IS(kr_tls_server(&cert, 1, lit("http/1.1"), &many_server), 0, "server");
+    for (int i = 0; i < 2; i++) kr_spawn(many_change, &i, sizeof(i));
+    for (int i = 0; i < MANY; i++) {
+        all[i] = (Visitor){.host = "kraken.test", .sends = (size_t)i * 1000, .offers = "\x08http/1.1"};
+        int fd = arrives(&all[i]);
+        kr_spawn(many_serve, &fd, sizeof(fd));
+    }
+    int64_t from = kr_time_timer_ns();
+    while (atomic_load(&many_done) < MANY) {
+        CHECK(ms_since(from) < 120000, "all of them");
+        kr_time_sleep_ms(1);
+    }
+    atomic_store(&many_over, true);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+    for (int i = 0; i < MANY; i++) {
+        gone(&all[i]);
+        CHECK(all[i].reason == 0 && all[i].goodbye && strcmp(all[i].inside, "http/1.1") == 0, "a happy visitor");
+    }
+    kr_tls_server_drop(&many_server);
+    drop_pem(&many_pems[0]);
+    drop_pem(&many_pems[1]);
+}
+
+/* ---- Quiet visitors ---- */
+
+static KrTlsServer* meets_server;
+static Pem meets_pem;
+
+/* Our client and our server, connected. */
+static void meet(KrTls** ours, KrTls** theirs) {
+    Dials d;
+    int fd = dials(&d, "");
+    IS(kr_tls_accept(meets_server, &fd, 20000, ours), 0, "the server");
+    CHECK(pthread_join(d.thread, NULL) == 0, "join");
+    IS(d.err, 0, "the client");
+    *theirs = d.t;
+}
+
+static void meet_start(void) {
+    meets_pem = make("first", HOSTS);
+    KrTlsCert cert = as_cert(&meets_pem);
+    IS(kr_tls_server(&cert, 1, lit(""), &meets_server), 0, "server");
+}
+
+static void meet_end(void) {
+    kr_tls_server_drop(&meets_server);
+    drop_pem(&meets_pem);
+}
+
+/* A visitor whose bytes the test sends itself. So it can stop in the middle of a message. */
+typedef struct Hand {
+    SSL_CTX* settings;
+    SSL* ssl;
+    int fd;
+    pthread_t thread;
+} Hand;
+
+static void* hand_connects(void* arg) {
+    Hand* h = arg;
+    CHECK(SSL_connect(h->ssl) == 1, "it connects");
+    return NULL;
+}
+
+/* Returns the end of our server. */
+static KrTls* hand_start(Hand* h, int version) {
+    int fd;
+    KrTls* t;
+    pair(&fd, &h->fd);
+    h->settings = SSL_CTX_new(TLS_client_method());
+    CHECK(SSL_CTX_set_max_proto_version(h->settings, (uint16_t)version) == 1, "version");
+    h->ssl = SSL_new(h->settings);
+    CHECK(h->ssl != NULL && SSL_set_fd(h->ssl, h->fd) == 1, "visitor");
+    CHECK(pthread_create(&h->thread, NULL, hand_connects, h) == 0, "thread");
+    IS(kr_tls_accept(meets_server, &fd, 20000, &t), 0, "a visitor");
+    CHECK(pthread_join(h->thread, NULL) == 0, "join");
+    /* From now on it does not send anything itself. */
+    SSL_set0_wbio(h->ssl, BIO_new(BIO_s_mem()));
+    return t;
+}
+
+/* The message that AWS-LC would send. */
+static KrStr hand_message(Hand* h, KrStrView data) {
+    const uint8_t* bytes;
+    size_t len;
+    KrStr out = {NULL, 0, 0};
+    if (data.len > 0) CHECK(SSL_write(h->ssl, data.ptr, (int)data.len) == (int)data.len, "write");
+    BIO* b = SSL_get_wbio(h->ssl);
+    CHECK(BIO_mem_contents(b, &bytes, &len) == 1, "the message");
+    kr_text_add(&out, (KrStrView){bytes, len});
+    BIO_reset(b);
+    return out;
+}
+
+static void hand_sends(Hand* h, const uint8_t* bytes, size_t len) {
+    CHECK(write(h->fd, bytes, len) == (ssize_t)len, "send");
+}
+
+static void hand_end(Hand* h) {
+    ERR_clear_error();
+    SSL_free(h->ssl);
+    SSL_CTX_free(h->settings);
+    if (h->fd >= 0) close(h->fd);
+}
+
+/* What the new task gets. */
+typedef struct Wakes {
+    int why;
+    KrTls* t;
+    char more[40]; /* to see that everything arrives */
+} Wakes;
+
+static struct {
+    atomic_int count;
+    int why;
+    int err;
+    size_t n;
+    KrStr got;
+    int64_t since;
+} woken;
+
+static void wakes(void* args) {
+    Wakes w;
+    memcpy(&w, args, sizeof(w));
+    CHECK((uintptr_t)args % 16 == 0 && strcmp(w.more, "all the arguments") == 0, "the arguments");
+    woken.why = w.why;
+    woken.got.len = 0;
+    woken.n = 0;
+    /* If there is something, it does not have to wait for it. */
+    woken.err = w.why == 0 ? kr_tls_read(w.t, &woken.got, 1000, 0, &woken.n) : 0;
+    atomic_fetch_add(&woken.count, 1);
+}
+
+static void parks(KrTls* t, int64_t ms) {
+    Wakes w = {.why = 77, .t = t, .more = "all the arguments"};
+    atomic_store(&woken.count, 0);
+    woken.since = kr_time_timer_ns();
+    IS(kr_tls_park(t, ms, wakes, &w, sizeof(w)), 0, "park");
+}
+
+static void woke(int why, int err, const char* got, const char* what) {
+    while (atomic_load(&woken.count) == 0) {
+        CHECK(ms_since(woken.since) < 20000, what);
+        kr_time_sleep_ms(1);
+    }
+    IS(woken.why, why, what);
+    IS(woken.err, err, what);
+    CHECK(woken.n == strlen(got) && (woken.n == 0 || memcmp(woken.got.ptr, got, woken.n) == 0), what);
+}
+
+static void sleeps(const char* what) {
+    kr_time_sleep_ms(20);
+    CHECK(atomic_load(&woken.count) == 0, what);
+}
+
+static void park_starts(void) {
+    kr_text_reserve(&woken.got, 1000);
+    meet_start();
+    for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+        Hand h;
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        KrTls* t = hand_start(&h, version);
+
+        parks(t, 50);
+        woke(ETIMEDOUT, 0, "", "nothing arrives");
+        CHECK(ms_since(woken.since) >= 49, "not before the limit");
+
+        parks(t, 20000);
+        sleeps("nothing has arrived");
+        KrStr one = hand_message(&h, lit("one"));
+        hand_sends(&h, one.ptr, one.len);
+        woke(0, 0, "one", "a message");
+
+        /* AWS-LC already has the rest, and the system does not know about it. */
+        KrStr two = hand_message(&h, lit("two, and more"));
+        hand_sends(&h, two.ptr, two.len);
+        IS(kr_tls_read(t, &got, 3, 20000, &n), 0, "read");
+        CHECK(n == 3, "a part");
+        kr_time_sleep_ms(20); /* so that events.h has heard of it, and nothing new comes */
+        parks(t, 20000);
+        woke(0, 0, ", and more", "the rest");
+
+        /* Two messages at once. The second one is in `ahead`. */
+        KrStr three = hand_message(&h, lit("three"));
+        KrStr four = hand_message(&h, lit("four"));
+        kr_text_add(&three, view(&four));
+        hand_sends(&h, three.ptr, three.len);
+        IS(kr_tls_read(t, &got, 1000, 20000, &n), 0, "read");
+        CHECK(n == 5, "the first one");
+        kr_time_sleep_ms(20);
+        parks(t, 20000);
+        woke(0, 0, "four", "the second one");
+
+        /* A message in two parts, and one byte at a time. */
+        for (int steps = 0; steps < 2; steps++) {
+            KrStr five = hand_message(&h, lit("five"));
+            parks(t, 20000);
+            size_t sent = steps == 0 ? five.len / 2 : 0;
+            hand_sends(&h, five.ptr, sent);
+            sleeps("half a message is not enough");
+            for (; steps == 1 && sent < five.len - 1; sent++) {
+                hand_sends(&h, five.ptr + sent, 1);
+                kr_time_sleep_ms(1);
+            }
+            sleeps("still not everything");
+            hand_sends(&h, five.ptr + sent, five.len - sent);
+            woke(0, 0, "five", "now it is complete");
+            kr_str_drop(&five);
+        }
+
+        /* The limit stays the same, even if a little arrives all the time. */
+        static const uint8_t many_bytes[10000]; /* enough for a busy computer */
+        KrStr slow = hand_message(&h, (KrStrView){many_bytes, sizeof(many_bytes)});
+        parks(t, 200);
+        size_t sent = 0;
+        while (atomic_load(&woken.count) == 0) {
+            CHECK(sent < slow.len - 1, "it has to end before the message does");
+            hand_sends(&h, slow.ptr + sent++, 1);
+            kr_time_sleep_ms(5);
+        }
+        woke(ETIMEDOUT, 0, "", "too slow");
+        CHECK(ms_since(woken.since) >= 199, "not before the limit");
+        hand_sends(&h, slow.ptr + sent, slow.len - sent);
+        got.len = 0;
+        IS(kr_tls_read(t, &got, 16000, 20000, &n), 0, "the connection is still good");
+        CHECK(n == sizeof(many_bytes), "all of it");
+
+        /* If the limit is over, it does not wait again. */
+        KrTlsNote* note = kr_xmalloc(sizeof(KrTlsNote) + sizeof(Wakes));
+        Wakes w = {.t = t, .more = "all the arguments"};
+        *note = (KrTlsNote){.t = kr_tls_share(t), .limit = kr_time_limit(0), .run = wakes, .size = sizeof(w)};
+        memcpy(note->args, &w, sizeof(w));
+        atomic_store(&woken.count, 0);
+        kr_tls_wakes(note);
+        CHECK(atomic_load(&woken.count) == 1, "at once");
+        woke(ETIMEDOUT, 0, "", "the limit is over");
+        kr_free(note, sizeof(KrTlsNote) + sizeof(Wakes));
+
+        /* A message of TLS itself is not for the program. */
+        if (version == TLS1_3_VERSION) {
+            CHECK(SSL_key_update(h.ssl, SSL_KEY_UPDATE_REQUESTED) == 1, "new keys");
+            KrStr both = hand_message(&h, lit("after it"));
+            size_t first = 5 + ((size_t)both.ptr[3] << 8 | both.ptr[4]);
+            CHECK(first < both.len, "two messages");
+            parks(t, 20000);
+            hand_sends(&h, both.ptr, first);
+            sleeps("that was for TLS");
+            hand_sends(&h, both.ptr + first, both.len - first);
+            woke(0, 0, "after it", "with the new keys");
+            kr_str_drop(&both);
+        }
+
+        /* The end. */
+        CHECK(SSL_shutdown(h.ssl) == 0, "goodbye");
+        KrStr bye = hand_message(&h, lit(""));
+        parks(t, 20000);
+        hand_sends(&h, bye.ptr, bye.len);
+        woke(0, 0, "", "goodbye");
+        parks(t, 20000);
+        woke(0, 0, "", "still the end");
+        IS(kr_tls_write(t, lit("bye"), 20000), 0, "it can still get an answer");
+        char last[10];
+        CHECK(SSL_read(h.ssl, last, 10) == 3, "the answer");
+        hand_end(&h);
+        kr_tls_finish(&t, 20000);
+
+        /* The end without a goodbye, and something that is wrong. */
+        for (int wrong = 0; wrong < 2; wrong++) {
+            t = hand_start(&h, version);
+            parks(t, 20000);
+            if (wrong == 0) {
+                close(h.fd);
+                h.fd = -1;
+            } else {
+                hand_sends(&h, (const uint8_t*)"\x17\x03\x03\x00\x14" "01234567890123456789", 25);
+            }
+            woke(0, wrong == 0 ? KR_ERR_TLS_CUT : KR_ERR_TLS_BROKEN, "", "an error");
+            parks(t, 20000);
+            woke(0, wrong == 0 ? KR_ERR_TLS_CUT : KR_ERR_TLS_BROKEN, "", "the same error again");
+            hand_end(&h);
+            kr_tls_finish(&t, 100);
+        }
+        kr_str_drop(&one);
+        kr_str_drop(&two);
+        kr_str_drop(&three);
+        kr_str_drop(&four);
+        kr_str_drop(&slow);
+        kr_str_drop(&bye);
+        kr_str_drop(&got);
+    }
+
+    /* Another owner closes it. */
+    KrTls* ours;
+    KrTls* theirs;
+    for (int before = 0; before < 2; before++) {
+        meet(&ours, &theirs);
+        KrTls* other = kr_tls_share(ours);
+        if (before == 1) kr_tls_close(&other);
+        parks(ours, 20000);
+        if (before == 0) {
+            sleeps("nothing has happened");
+            kr_tls_close(&other);
+        }
+        woke(EBADF, 0, "", "closed");
+        IS(kr_tls_write(ours, lit("x"), 1000), EBADF, "of no more use");
+        kr_tls_finish(&ours, 1000);
+        kr_tls_close(&theirs);
+    }
+    /* The only owner does. That is wrong, but nothing may break. */
+    for (int ends = 0; ends < 2; ends++) {
+        meet(&ours, &theirs);
+        parks(ours, 20000);
+        if (ends == 0) kr_tls_close(&ours);
+        else kr_tls_finish(&ours, 20000);
+        if (ends == 1) IS(kr_tls_write(theirs, lit("late"), 20000), 0, "write");
+        woke(EBADF, 0, "", "closed");
+        kr_tls_close(&theirs);
+    }
+    /* If it does not work, nothing starts, and the caller is still the owner. */
+    meet(&ours, &theirs);
+    int fd = ours->fd;
+    ours->fd = -1;
+    Wakes none = {.t = ours};
+    atomic_store(&woken.count, 0);
+    IS(kr_tls_park(ours, 20000, wakes, &none, sizeof(none)), EBADF, "no connection");
+    ours->fd = fd;
+    CHECK(atomic_load(&ours->users) == 1 && atomic_load(&woken.count) == 0, "nothing has started");
+    kr_tls_close(&ours);
+    kr_tls_close(&theirs);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+    kr_str_drop(&woken.got);
+    meet_end();
+}
+
+/* Over a Unix socket, a visitor can send open files with the bytes. The end of this program checks
+ * that none is left. Returns false if there is no room. */
+static bool hand_sends_files(int to, const uint8_t* bytes, size_t len, int file) {
+    union {
+        struct cmsghdr head;
+        char space[CMSG_SPACE(3 * sizeof(int))];
+    } extra;
+    memset(&extra, 0, sizeof(extra));
+    struct iovec io = {(void*)(uintptr_t)bytes, len};
+    struct msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = &extra;
+    m.msg_controllen = CMSG_SPACE(3 * sizeof(int));
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(3 * sizeof(int));
+    for (size_t i = 0; i < 3; i++) memcpy(CMSG_DATA(c) + i * sizeof(int), &file, sizeof(int));
+    return sendmsg(to, &m, MSG_DONTWAIT) == (ssize_t)len;
+}
+
+#if defined(__APPLE__)
+typedef struct Flood {
+    int fd;
+    int file;
+    atomic_bool over;
+    atomic_bool ended;
+    size_t sent;
+} Flood;
+
+static void* only_files(void* arg) {
+    Flood* f = arg;
+    while (!atomic_load(&f->over)) f->sent += hand_sends_files(f->fd, (const uint8_t*)"", 0, f->file);
+    atomic_store(&f->ended, true);
+    return NULL;
+}
+#endif
+
+static void files(void) {
+    static const uint8_t large[16000];
+    Hand h;
+    KrTls* t;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    int file = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    CHECK(file >= 0, "a file");
+    meet_start();
+    /* Not every `pair` is a Unix socket. */
+    while (t = hand_start(&h, TLS1_3_VERSION), !kr_poll_is_local(t->fd)) {
+        kr_tls_close(&t);
+        hand_end(&h);
+    }
+
+    KrStr small = hand_message(&h, lit("small"));
+    CHECK(hand_sends_files(h.fd, small.ptr, small.len, file), "send");
+    IS(kr_tls_read(t, &got, 100, 20000, &n), 0, "read");
+    CHECK(n == 5, "all of it");
+    /* AWS-LC knows how much is missing, and asks for all of it. */
+    KrStr all = hand_message(&h, (KrStrView){large, sizeof(large)});
+    hand_sends(&h, all.ptr, 100);
+    IS(kr_tls_read(t, &got, 100, 20, &n), ETIMEDOUT, "only a part");
+    CHECK(hand_sends_files(h.fd, all.ptr + 100, all.len - 100, file), "send");
+    got.len = 0;
+    IS(kr_tls_read(t, &got, 16384, 20000, &n), 0, "read");
+    CHECK(n == sizeof(large), "all of it");
+
+#if defined(__APPLE__)
+    /* Files without any bytes, again and again. Nobody may be kept busy for longer than the limit. */
+    pthread_t thread;
+    Flood f = {.fd = h.fd, .file = file};
+    CHECK(pthread_create(&thread, NULL, only_files, &f) == 0, "thread");
+    int64_t from = kr_time_timer_ns();
+    IS(kr_tls_read(t, &got, 100, 100, &n), ETIMEDOUT, "nothing but files");
+    CHECK(ms_since(from) >= 99, "not before the limit");
+    kr_text_reserve(&woken.got, 1000);
+    parks(t, 100);
+    woke(ETIMEDOUT, 0, "", "nothing but files");
+    CHECK(ms_since(woken.since) >= 99, "not before the limit");
+    atomic_store(&f.over, true);
+    /* On macOS sending can still wait for room, so somebody has to read. And at the end there has to
+     * be room for the last message. */
+    while (!atomic_load(&f.ended)) IS(kr_tls_read(t, &got, 100, 1, &n), ETIMEDOUT, "nothing but files");
+    pthread_join(thread, NULL);
+    IS(kr_tls_read(t, &got, 100, 200, &n), ETIMEDOUT, "the rest of them");
+    /* The system does not have to report the next ones, so it has to look again itself. */
+    KrTlsTry now = {.must_ask = true};
+    CHECK(hand_sends_files(h.fd, (const uint8_t*)"", 0, file), "send");
+    CHECK(kr_tls_start(t, &now), "start");
+    kr_tls_end(t, &now, SSL_read(t->ssl, got.ptr, 1));
+    CHECK(now.err == 0 && now.what == KR_SSL_ERROR_WANT_READ && now.again, "only files");
+    CHECK(f.sent > 10, "there were some");
+    kr_str_drop(&woken.got);
+#endif
+    KrStr last = hand_message(&h, lit("last"));
+    hand_sends(&h, last.ptr, last.len);
+    got.len = 0;
+    IS(kr_tls_read(t, &got, 100, 20000, &n), 0, "nothing is lost");
+    CHECK(n == 4 && memcmp(got.ptr, "last", 4) == 0, "all of it");
+    kr_str_drop(&small);
+    kr_str_drop(&all);
+    kr_str_drop(&last);
+    kr_str_drop(&got);
+    kr_tls_close(&t);
+    hand_end(&h);
+    close(file);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+    meet_end();
+}
+
+/* Many visitors. The server only has a task while there is something to do. */
+static void park_serves(void* args) {
+    Wakes w;
+    memcpy(&w, args, sizeof(w));
+    IS(w.why, 0, "a reason");
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    /* Sometimes it leaves a part of a message. */
+    IS(kr_tls_read(w.t, &got, 7000, 20000, &n), 0, "read");
+    if (n > 0) {
+        IS(kr_tls_write(w.t, view(&got), 20000), 0, "answer");
+        IS(kr_tls_park(w.t, 60000, park_serves, &w, sizeof(w)), 0, "park");
+    } else {
+        kr_tls_finish(&w.t, 20000);
+        atomic_fetch_add(&many_done, 1);
+    }
+    kr_str_drop(&got);
+}
+
+/* First it also waits for the visitor to say something at all. */
+typedef struct Arrived {
+    int why;
+    int fd;
+} Arrived;
+
+static void park_accepts(void* args) {
+    Arrived a;
+    memcpy(&a, args, sizeof(a));
+    IS(a.why, 0, "a reason");
+    Wakes w = {.why = 0};
+    IS(kr_tls_accept(meets_server, &a.fd, 60000, &w.t), 0, "a visitor");
+    IS(kr_tls_park(w.t, 60000, park_serves, &w, sizeof(w)), 0, "park");
+}
+
+static void park_many(void) {
+    static Visitor all[MANY];
+    meet_start();
+    for (int i = 0; i < MANY; i++) {
+        all[i] = (Visitor){.host = "kraken.test", .sends = (size_t)i * 2000,
+                           .version = i % 2 == 0 ? TLS1_2_VERSION : TLS1_3_VERSION};
+        Arrived a = {.fd = arrives(&all[i])};
+        IS(kr_net_park(a.fd, 60000, park_accepts, &a, sizeof(a)), 0, "park");
+    }
+    CHECK(kr_tasks_wait(120000) && atomic_load(&many_done) == MANY, "all of them");
+    for (int i = 0; i < MANY; i++) {
+        gone(&all[i]);
+        CHECK(all[i].reason == 0 && all[i].goodbye, "a happy visitor");
+    }
+    meet_end();
+}
+
+static void park_stops(void) {
+    meet_start();
+    KrTls* ours[3];
+    KrTls* theirs[3];
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    for (int i = 0; i < 3; i++) meet(&ours[i], &theirs[i]);
+    /* AWS-LC still has something for this one, but stopping is more important. */
+    IS(kr_tls_write(theirs[1], lit("hello"), 20000), 0, "write");
+    IS(kr_tls_read(ours[1], &got, 1, 20000, &n), 0, "read");
+    parks(ours[0], 60000);
+    sleeps("nothing has happened");
+    IS(kr_net_stop(), 0, "stop");
+    woke(KR_ERR_STOPPED, 0, "", "it stops");
+    parks(ours[1], 60000);
+    woke(KR_ERR_STOPPED, 0, "", "it was already stopping");
+    parks(ours[2], 60000);
+    woke(KR_ERR_STOPPED, 0, "", "it was already stopping");
+    IS(kr_tls_read(ours[1], &got, 100, 20000, &n), 0, "nothing is lost");
+    CHECK(n == 4 && memcmp(got.ptr, "hello", 5) == 0, "all of it");
+    for (int i = 0; i < 3; i++) {
+        kr_tls_close(&ours[i]);
+        kr_tls_close(&theirs[i]);
+    }
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+    kr_str_drop(&got);
+    kr_str_drop(&woken.got);
+    meet_end();
+}
+
+/* ---- Several tasks with one connection ---- */
+
+#define SHARED_BYTES ((size_t)1500000)
+
+typedef struct Shares {
+    KrTls* t;
+    unsigned seed;
+} Shares;
+
+static uint8_t shared_byte(unsigned seed, size_t i) { return (uint8_t)((i * 31) ^ (i >> 9) ^ seed); }
+
+static void shared_sends(void* args) {
+    Shares s;
+    memcpy(&s, args, sizeof(s));
+    KrStr part = {NULL, 0, 0};
+    kr_text_reserve(&part, 50000);
+    for (size_t done = 0; done < SHARED_BYTES;) {
+        size_t len = 1 + (done * 7919 + s.seed) % 50000;
+        if (len > SHARED_BYTES - done) len = SHARED_BYTES - done;
+        for (size_t i = 0; i < len; i++) part.ptr[i] = shared_byte(s.seed, done + i);
+        IS(kr_tls_write(s.t, (KrStrView){part.ptr, len}, 60000), 0, "write");
+        done += len;
+    }
+    IS(kr_tls_end_writing(s.t, 20000), 0, "goodbye");
+    kr_str_drop(&part);
+    kr_tls_finish(&s.t, 20000);
+    atomic_fetch_add(&many_done, 1);
+}
+
+static void shared_takes(void* args) {
+    Shares s;
+    memcpy(&s, args, sizeof(s));
+    KrStr got = {NULL, 0, 0};
+    size_t done = 0;
+    for (size_t n = 1; n > 0; done += n) {
+        got.len = 0;
+        IS(kr_tls_read(s.t, &got, 1 + (done * 104729) % 60000, 60000, &n), 0, "read");
+        for (size_t i = 0; i < n; i++) CHECK(got.ptr[i] == shared_byte(s.seed, done + i), "the right bytes");
+    }
+    CHECK(done == SHARED_BYTES, "all of them");
+    kr_str_drop(&got);
+    kr_tls_finish(&s.t, 20000);
+    atomic_fetch_add(&many_done, 1);
+}
+
+/* Little room, so that both sides often have to wait to write. */
+static void shared_little_room(const KrTls* t) {
+    int room = 5000;
+    setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
+    setsockopt(t->fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room));
+}
+
+static void shared_both_ways(void) {
+    meet_start();
+    enum { PAIRS = 6 };
+    for (unsigned i = 0; i < PAIRS; i++) {
+        KrTls* t[2];
+        meet(&t[0], &t[1]);
+        for (unsigned k = 0; k < 2; k++) {
+            if (i % 2 == 0) shared_little_room(t[k]);
+            Shares sends = {kr_tls_share(t[k]), i * 2 + k};
+            Shares takes = {t[k], i * 2 + 1 - k};
+            kr_spawn(shared_sends, &sends, sizeof(sends));
+            kr_spawn(shared_takes, &takes, sizeof(takes));
+        }
+    }
+    CHECK(kr_tasks_wait(120000) && atomic_load(&many_done) == PAIRS * 4, "all of them");
+    meet_end();
+}
+
+/* Each one writes whole messages. */
+#define SHARED_MESSAGE ((size_t)40000)
+
+static void shared_writes(void* args) {
+    Shares s;
+    memcpy(&s, args, sizeof(s));
+    KrStr message = {NULL, 0, 0};
+    kr_text_reserve(&message, SHARED_MESSAGE);
+    memset(message.ptr, 'a' + (int)s.seed, SHARED_MESSAGE);
+    for (int i = 0; i < 20; i++) {
+        IS(kr_tls_write(s.t, (KrStrView){message.ptr, SHARED_MESSAGE}, 60000), 0, "write");
+    }
+    kr_str_drop(&message);
+    kr_tls_finish(&s.t, 20000);
+}
+
+static void shared_writers(void) {
+    meet_start();
+    enum { WRITERS = 4 };
+    KrTls* ours;
+    KrTls* theirs;
+    meet(&ours, &theirs);
+    shared_little_room(ours);
+    for (unsigned i = 0; i < WRITERS; i++) {
+        Shares s = {i == 0 ? ours : kr_tls_share(ours), i};
+        kr_spawn(shared_writes, &s, sizeof(s));
+    }
+    KrStr got = {NULL, 0, 0};
+    int count[WRITERS] = {0};
+    size_t n = 1;
+    size_t total = 0;
+    while (n > 0) {
+        IS(kr_tls_read(theirs, &got, 100000, 60000, &n), 0, "read");
+        total += n;
+        for (; got.len >= SHARED_MESSAGE; got.len -= SHARED_MESSAGE) {
+            for (size_t i = 1; i < SHARED_MESSAGE; i++) CHECK(got.ptr[i] == got.ptr[0], "one message at a time");
+            count[got.ptr[0] - 'a']++;
+            memmove(got.ptr, got.ptr + SHARED_MESSAGE, got.len - SHARED_MESSAGE);
+        }
+    }
+    CHECK(total == WRITERS * 20 * SHARED_MESSAGE && got.len == 0, "everything");
+    for (int i = 0; i < WRITERS; i++) CHECK(count[i] == 20, "from each one");
+    kr_str_drop(&got);
+    kr_tls_finish(&theirs, 20000);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+    meet_end();
+}
+
+/* The visitor wants new keys all the time, while a large answer is on its way. The task that reads
+ * makes them, and the one that writes has to use them for the right messages. */
+static atomic_int keys_read;
+
+static void keys_reads(void* args) {
+    KrTls* t;
+    memcpy(&t, args, sizeof(t));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    do {
+        IS(kr_tls_read(t, &got, 100, 60000, &n), 0, "read");
+        atomic_store(&keys_read, (int)got.len);
+    } while (n > 0);
+    for (size_t i = 0; i < got.len; i++) CHECK(got.ptr[i] == 'k', "what the visitor sends");
+    CHECK(got.len > 1010, "it has changed them often");
+    kr_str_drop(&got);
+    kr_tls_finish(&t, 20000);
+}
+
+static void shared_keys(void) {
+    meet_start();
+    Hand h;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    shared_little_room(t);
+    Shares sends = {kr_tls_share(t), 3};
+    kr_spawn(shared_sends, &sends, sizeof(sends));
+    kr_spawn(keys_reads, &t, sizeof(t));
+
+    /* If the visitor reads nothing, the answers must not use more and more memory. */
+    for (int i = 0; i < 1000; i++) {
+        CHECK(SSL_key_update(h.ssl, SSL_KEY_UPDATE_REQUESTED) == 1, "new keys");
+        KrStr message = hand_message(&h, lit("k"));
+        hand_sends(&h, message.ptr, message.len);
+        kr_str_drop(&message);
+    }
+    while (atomic_load(&keys_read) < 1000) kr_time_sleep_ms(1);
+    kr_sys_lock(&t->lock);
+    size_t kept = t->out.cap;
+    kr_sys_unlock(&t->lock);
+    CHECK(kept > 0 && kept < KR_TLS_GATHER + 4000, "it keeps only so much");
+
+    static uint8_t part[5000];
+    size_t done = 0;
+    size_t next = 0;
+    int n;
+    while ((n = SSL_read(h.ssl, part, sizeof(part))) > 0) {
+        for (size_t i = 0; i < (size_t)n; i++) CHECK(part[i] == shared_byte(3, done + i), "the right bytes");
+        done += (size_t)n;
+        if (done < next) continue;
+        next = done + 50000;
+        CHECK(SSL_key_update(h.ssl, SSL_KEY_UPDATE_REQUESTED) == 1, "new keys");
+        KrStr message = hand_message(&h, lit("k"));
+        hand_sends(&h, message.ptr, message.len);
+        kr_str_drop(&message);
+    }
+    CHECK(SSL_get_error(h.ssl, n) == SSL_ERROR_ZERO_RETURN && done == SHARED_BYTES, "all of them");
+    CHECK(SSL_shutdown(h.ssl) >= 0, "goodbye");
+    KrStr bye = hand_message(&h, lit(""));
+    hand_sends(&h, bye.ptr, bye.len);
+    kr_str_drop(&bye);
+    shutdown(h.fd, SHUT_WR); /* or the server waits for more */
+    CHECK(kr_tasks_wait(60000), "nobody is left");
+    hand_end(&h);
+    meet_end();
+}
+
+/* Reads what has arrived, without understanding it. */
+static size_t hand_drains(const Hand* h) {
+    static uint8_t part[65536];
+    size_t all = 0;
+    ssize_t n;
+    while ((n = recv(h->fd, part, sizeof(part), MSG_DONTWAIT)) > 0) all += (size_t)n;
+    CHECK(n < 0 ? errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNRESET : true, "drain");
+    return all;
+}
+
+static void gathers(void) {
+    static uint8_t much[5000000];
+    meet_start();
+    Hand h;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+
+    /* A few messages go out together, and after that nothing is kept. */
+    IS(kr_tls_write(t, (KrStrView){much, 60000}, 20000), 0, "write");
+    CHECK(t->out.cap == 0, "a connection that does not write keeps nothing");
+    for (size_t done = 0; done < 60000; done += n) {
+        int k = SSL_read(h.ssl, much, sizeof(much));
+        CHECK(k > 0, "read");
+        n = (size_t)k;
+    }
+
+    /* While something still has to be sent, everything else comes after it. */
+    hand_drains(&h);
+    KrTlsTry now = {.writes = true};
+    kr_text_add(&t->out, lit("first"));
+    CHECK(kr_tls_start(t, &now), "start");
+    n = (size_t)SSL_write(t->ssl, "second", 6);
+    kr_tls_end(t, &now, (int)n);
+    CHECK(n == 6 && t->out.len > 11 && hand_drains(&h) == 0, "it waits");
+    size_t all = t->out.len;
+    IS(kr_tls_flush(t, &now, kr_time_limit(20000)), 0, "flush");
+    char first[6] = {0};
+    CHECK(recv(h.fd, first, 5, MSG_WAITALL) == 5 && strcmp(first, "first") == 0, "in this order");
+    CHECK(hand_drains(&h) == all - 5, "and then the rest");
+    kr_tls_close(&t);
+    hand_end(&h);
+
+    /* After half a message, not even the news of an error may follow. */
+    t = hand_start(&h, TLS1_3_VERSION);
+    IS(kr_tls_write(t, (KrStrView){much, sizeof(much)}, 50), ETIMEDOUT, "nobody reads it");
+    CHECK(t->out.cap == 0, "nothing is kept");
+    CHECK(hand_drains(&h) > 1000, "a part of it");
+    hand_sends(&h, (const uint8_t*)"\x17\x03\x03\x00\x14" "01234567890123456789", 25);
+    IS(kr_tls_read(t, &got, 100, 20000, &n), KR_ERR_TLS_BROKEN, "nonsense");
+    kr_tls_finish(&t, 0);
+    CHECK(hand_drains(&h) == 0, "nothing more has come");
+    hand_end(&h);
+
+    /* Nobody is there any more. */
+    t = hand_start(&h, TLS1_3_VERSION);
+    hand_end(&h);
+    int err = kr_tls_write(t, (KrStrView){much, sizeof(much)}, 20000);
+    CHECK(err == EPIPE || err == ECONNRESET, "it is closed");
+    kr_tls_close(&t);
+    kr_str_drop(&got);
+    meet_end();
+}
+
+/* A task that waits without a limit, until somebody closes the connection. */
+typedef struct Blocked {
+    KrTls* t;
+    bool writes;
+} Blocked;
+
+static void shared_blocked(void* args) {
+    Blocked b;
+    memcpy(&b, args, sizeof(b));
+    KrStr much = {NULL, 0, 0};
+    size_t n;
+    atomic_fetch_add(&stop_waits, 1);
+    if (b.writes) {
+        kr_text_reserve(&much, 5000000);
+        memset(much.ptr, 'x', 5000000);
+        IS(kr_tls_write(b.t, (KrStrView){much.ptr, 5000000}, -1), EBADF, "closed while it writes");
+    } else {
+        IS(kr_tls_read(b.t, &much, 100, -1, &n), EBADF, "closed while it reads");
+    }
+    kr_str_drop(&much);
+    if (b.writes) kr_tls_close(&b.t);
+    else kr_tls_finish(&b.t, -1);
+    atomic_fetch_add(&stop_done, 1);
+}
+
+static void shared_ends(void) {
+    meet_start();
+    KrTls* ours;
+    KrTls* theirs;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+
+    /* After a goodbye, only reading goes on. */
+    meet(&ours, &theirs);
+    IS(kr_tls_end_writing(ours, 20000), 0, "goodbye");
+    IS(kr_tls_write(ours, lit("x"), 20000), EPIPE, "nothing more");
+    IS(kr_tls_end_writing(ours, 20000), EPIPE, "only once");
+    IS(kr_tls_read(theirs, &got, 100, 20000, &n), 0, "the end");
+    CHECK(n == 0, "the end");
+    IS(kr_tls_write(theirs, lit("late"), 20000), 0, "the other way still works");
+    IS(kr_tls_read(ours, &got, 100, 20000, &n), 0, "and arrives");
+    CHECK(n == 4 && memcmp(got.ptr, "late", 4) == 0, "all of it");
+    kr_tls_close(&theirs);
+    IS(kr_tls_read(ours, &got, 100, 20000, &n), KR_ERR_TLS_CUT, "that was no goodbye");
+    kr_tls_finish(&ours, 20000);
+
+    /* Only the last owner says goodbye. */
+    meet(&ours, &theirs);
+    KrTls* second = kr_tls_share(ours);
+    kr_tls_finish(&second, 20000);
+    CHECK(second == NULL, "it is gone");
+    IS(kr_tls_read(theirs, &got, 100, 50, &n), ETIMEDOUT, "the connection goes on");
+    IS(kr_tls_write(ours, lit("more"), 20000), 0, "for the other owner");
+    IS(kr_tls_read(theirs, &got, 100, 20000, &n), 0, "read");
+    CHECK(n == 4, "all of it");
+    kr_tls_finish(&theirs, 100);
+    kr_tls_finish(&ours, 20000);
+
+    /* A write that took too long does not take away what the other side has said. */
+    meet(&ours, &theirs);
+    IS(kr_tls_write(theirs, lit("too much"), 20000), 0, "an early answer");
+    KrStr much = {NULL, 0, 0};
+    kr_text_reserve(&much, 30000000);
+    memset(much.ptr, 'x', 30000000);
+    IS(kr_tls_write(ours, (KrStrView){much.ptr, 30000000}, 50), ETIMEDOUT, "nobody reads it");
+    IS(kr_tls_write(ours, lit("x"), 20000), ETIMEDOUT, "half a message cannot be taken back");
+    got.len = 0;
+    IS(kr_tls_read(ours, &got, 100, 20000, &n), 0, "but the answer is there");
+    CHECK(n == 8 && memcmp(got.ptr, "too much", 8) == 0, "all of it");
+    kr_str_drop(&much);
+    kr_tls_close(&ours);
+    kr_tls_close(&theirs);
+
+    /* Closing ends the waiting of everybody. */
+    for (int i = 0; i < 10; i++) {
+        meet(&ours, &theirs);
+        Blocked reads = {kr_tls_share(ours), false};
+        Blocked writes = {kr_tls_share(ours), true};
+        atomic_store(&stop_waits, 0);
+        atomic_store(&stop_done, 0);
+        kr_spawn(shared_blocked, &reads, sizeof(reads));
+        kr_spawn(shared_blocked, &writes, sizeof(writes));
+        while (atomic_load(&stop_waits) < 2) kr_time_sleep_ms(1);
+        kr_time_sleep_ms(i * 2); /* sometimes they do not wait yet */
+        int64_t from = kr_time_timer_ns();
+        kr_tls_close(&ours);
+        while (atomic_load(&stop_done) < 2) {
+            CHECK(ms_since(from) < 15000, "at once");
+            kr_time_sleep_ms(1);
+        }
+        kr_tls_close(&theirs);
+    }
+    kr_str_drop(&got);
+    meet_end();
+}
+
 /* ---- texts ---- */
 
 static void texts(void) {
-    for (int err = KR_ERR_TLS_BROKEN; err <= KR_ERR_TLS_CUT; err++) {
+    for (int err = KR_ERR_TLS_OTHER_KEY; err <= KR_ERR_TLS_CUT; err++) {
         KrStr text = kr_tls_err_text(err);
         KrStr other = kr_err_text(-899);
         CHECK(text.len > 10 && (text.len != other.len || memcmp(text.ptr, other.ptr, text.len) != 0), "a text");
@@ -805,6 +2381,23 @@ int main(int argc, char** argv) {
         CHECK(kr_tasks_wait(180000), "the task ends");
     } else if (strcmp(mode, "many") == 0) many();
     else if (strcmp(mode, "system") == 0) both(system_refuses);
+    else if (strcmp(mode, "serve_talks") == 0) both(serve_talks);
+    else if (strcmp(mode, "serve_hosts") == 0) both(serve_hosts);
+    else if (strcmp(mode, "serve_alpn") == 0) both(serve_alpn);
+    else if (strcmp(mode, "serve_certs") == 0) both(serve_certs);
+    else if (strcmp(mode, "serve_refuses") == 0) both(serve_refuses);
+    else if (strcmp(mode, "serve_pieces") == 0) both(serve_pieces);
+    else if (strcmp(mode, "serve_stops") == 0) serve_stops();
+    else if (strcmp(mode, "serve_many") == 0) serve_many();
+    else if (strcmp(mode, "park_starts") == 0) park_starts();
+    else if (strcmp(mode, "park_many") == 0) park_many();
+    else if (strcmp(mode, "files") == 0) files();
+    else if (strcmp(mode, "park_stops") == 0) park_stops();
+    else if (strcmp(mode, "shared_both_ways") == 0) shared_both_ways();
+    else if (strcmp(mode, "shared_writers") == 0) shared_writers();
+    else if (strcmp(mode, "shared_keys") == 0) shared_keys();
+    else if (strcmp(mode, "gathers") == 0) gathers();
+    else if (strcmp(mode, "shared_ends") == 0) both(shared_ends);
     else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)
     else if (strcmp(mode, "system_many") == 0) system_many();

@@ -689,6 +689,34 @@ static void uses_much(void* args) {
     atomic_fetch_add(&ended, 1);
 }
 
+/* Keeps a worker busy: each task starts the next one. */
+static atomic_bool chain_over;
+static atomic_int chains;
+static atomic_long links; /* how many tasks that were */
+
+static void chain(void* args) {
+    (void)args;
+    atomic_fetch_add(&links, 1);
+    if (atomic_load(&chain_over)) atomic_fetch_sub(&chains, 1);
+    else kr_spawn(chain, NULL, 0);
+}
+
+/* Its worker has no other stack after that, so it keeps this one. */
+static void uses_much_and_chains(void* args) {
+    uses_much(args);
+    atomic_fetch_add(&chains, 1);
+    kr_spawn(chain, NULL, 0);
+}
+
+static size_t memory_below(size_t most) {
+    size_t now = memory_now();
+    for (int i = 0; i < 20000 && now >= most; i++) {
+        kr_time_sleep_ms(1);
+        now = memory_now();
+    }
+    return now;
+}
+
 static void memory(void) {
     const int n = 100;
     size_t before = memory_now();
@@ -699,10 +727,33 @@ static void memory(void) {
         CHECK(SLOW || most > before + ((size_t)n << 21), "they use a lot");
         gate_open();
         all_end(n);
-        size_t after = memory_now();
-        CHECK(SLOW || after < before + ((size_t)n << 18), "and give it back");
-        CHECK(kr_tasks.stacks_len <= KR_STACKS_KEPT, "only so many stacks stay");
+        size_t most_after = before + ((size_t)n << 18);
+        CHECK(SLOW || memory_below(most_after) < most_after, "and give it back");
+        kr_sys_lock(&kr_tasks.stacks_lock);
+        size_t kept = kr_tasks.stacks_len;
+        kr_sys_unlock(&kr_tasks.stacks_lock);
+        CHECK(kept <= KR_STACKS_KEPT, "only so many stacks stay");
     }
+
+    /* Also if the workers always have something to do. */
+    atomic_store(&chains, 64);
+    for (int i = 0; i < 64; i++) kr_spawn(chain, NULL, 0);
+    kr_time_sleep_ms(50);
+    before = memory_now();
+    for (int i = 0; i < n; i++) kr_spawn(uses_much_and_chains, NULL, 0);
+    wait_for(&arrived, n);
+    CHECK(SLOW || memory_now() > before + ((size_t)n << 21), "they use a lot");
+    gate_open();
+    wait_for(&ended, n);
+    /* That needs a while, but not a certain time: it depends on how many tasks end. */
+    long enough = atomic_load(&links) + 3000000;
+    size_t most_after = before + ((size_t)8 << 20); /* two of them have used that much */
+    while (!SLOW && memory_now() >= most_after) {
+        CHECK(atomic_load(&links) < enough, "and give it back");
+        kr_time_sleep_ms(1);
+    }
+    atomic_store(&chain_over, true);
+    CHECK(kr_tasks_wait(STUCK_MS) && atomic_load(&chains) == 0, "nobody is left");
 }
 
 /* ---- Threads of their own ---- */
