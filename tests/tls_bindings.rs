@@ -31,7 +31,7 @@ import { TcpListener, TcpStream, WakeReason } from "std/net"
 import "std/net"
 import "std/os"
 import "std/sync"
-import { Channel } from "std/sync"
+import { Channel, Sender } from "std/sync"
 import { TlsCert, TlsServer, TlsStream, Trust } from "std/tls"
 
 fn cert(dir: &str, name: &str) -> TlsCert fails str {
@@ -42,7 +42,7 @@ fn cert(dir: &str, name: &str) -> TlsCert fails str {
 }
 
 /// Answers one visitor: says hello, then sends back what it hears until the end.
-fn serve(server: TlsServer, stream: TcpStream, log: Channel[str]) {
+fn serve(server: TlsServer, stream: TcpStream, log: Sender[str]) {
     let said = served(&server, stream) else _ {
         let _ = log.send(str("refused"))
         return
@@ -75,11 +75,11 @@ struct Place {
     /// Lets one visitor in, and answers them in a task of their own.
     fn let_in(&self) fails str {
         let visitor = try self.listener.accept(5000)
-        sync.spawn3(serve, self.server.clone_handle(), visitor, self.log.clone_handle())
+        sync.spawn3(serve, self.server.clone_handle(), visitor, self.log.sender.clone_handle())
     }
 
     fn heard(&self) -> str {
-        return self.log.recv_timeout(10000) else str("nothing")
+        return self.log.receiver.recv_timeout(10000) else str("nothing")
     }
 }
 
@@ -90,7 +90,7 @@ fn all(tls: &mut TlsStream) -> [u8] fails str {
     return buf
 }
 
-fn connect_first(visit: Visit, trust: Trust, out: Channel[str]) {
+fn connect_first(visit: Visit, trust: Trust, out: Sender[str]) {
     let said = connected(&visit.host, visit.port, &trust) else err {
         let _ = out.send(f"failed: {err}")
         return
@@ -108,9 +108,9 @@ fn connected(host: &str, port: u16, trust: &Trust) -> str fails str {
 
 fn visit(place: &Place, host: &str, trust: &Trust) fails str {
     let out = sync.channel[str](1)
-    sync.spawn3(connect_first, Visit(host: str(host), port: place.listener.port()), trust.clone_handle(), out.clone_handle())
+    sync.spawn3(connect_first, Visit(host: str(host), port: place.listener.port()), trust.clone_handle(), out.sender)
     try place.let_in()
-    print(host, "client:", out.recv_timeout(10000) else str("nothing"))
+    print(host, "client:", out.receiver.recv_timeout(10000) else str("nothing"))
     print(host, "server:", place.heard())
 }
 
@@ -134,7 +134,7 @@ fn write_much(tls: TlsStream) {
     }
 }
 
-fn woke(stream: TlsStream, out: Channel[str], reason: WakeReason) {
+fn woke(stream: TlsStream, out: Sender[str], reason: WakeReason) {
     let mut stream = stream
     let ready = when reason { Ready { true } _ { false } }
     if !ready {
@@ -183,13 +183,13 @@ fn work(dir: &str) fails str {
 /// This computer trusts nobody who has signed the certificate.
 fn not_trusted(place: &Place, port: u16) fails str {
     let out = sync.channel[bool](1)
-    sync.spawn2(connect_system, port, out.clone_handle())
+    sync.spawn2(connect_system, port, out.sender)
     try place.let_in()
-    print("trusted by this computer:", out.recv_timeout(10000) else true)
+    print("trusted by this computer:", out.receiver.recv_timeout(10000) else true)
     let _ = place.heard()
 }
 
-fn connect_system(port: u16, out: Channel[bool]) {
+fn connect_system(port: u16, out: Sender[bool]) {
     let tls = TlsStream.connect("localhost", port, 5000) else _ {
         let _ = out.send(false)
         return
@@ -206,13 +206,13 @@ fn change(server: &TlsServer, certs: &[TlsCert]) {
 
 fn enter(place: &Place, port: u16, trust: &Trust) -> TlsStream fails str {
     let out = sync.channel[TlsStream](1)
-    sync.spawn3(enter_later, port, trust.clone_handle(), out.clone_handle())
+    sync.spawn3(enter_later, port, trust.clone_handle(), out.sender)
     try place.let_in()
-    let tls = out.recv_timeout(10000) else { fail str("nobody came") }
+    let tls = out.receiver.recv_timeout(10000) else { fail str("nobody came") }
     return tls
 }
 
-fn enter_later(port: u16, trust: Trust, out: Channel[TlsStream]) {
+fn enter_later(port: u16, trust: Trust, out: Sender[TlsStream]) {
     let tls = TlsStream.connect_with("localhost", port, "http/1.1", &trust, 5000) else err {
         print("connect:", err)
         return
@@ -238,8 +238,8 @@ fn parked(place: &Place, port: u16, trust: &Trust) fails str {
     let mut buf: [u8] = []
     // One byte of "hello ", so the others are already decrypted.
     print("read:", try tls.read(&mut buf, 1, 5000))
-    try tls.park_with(5000, out.clone_handle(), woke)
-    print("parked:", out.recv_timeout(10000) else str("nothing"))
+    try tls.park_with(5000, out.sender.clone_handle(), woke)
+    print("parked:", out.receiver.recv_timeout(10000) else str("nothing"))
     print("server:", place.heard())
 
     let mut quiet = try enter(place, port, trust)
@@ -250,9 +250,9 @@ fn parked(place: &Place, port: u16, trust: &Trust) fails str {
 
     let mut last = try enter(place, port, trust)
     print("read:", try last.read(&mut rest, 100, 5000))
-    try last.park_with(-1, out.clone_handle(), woke)
+    try last.park_with(-1, out.sender, woke)
     try net.stop()
-    print("parked:", out.recv_timeout(10000) else str("nothing"))
+    print("parked:", out.receiver.recv_timeout(10000) else str("nothing"))
     print("server:", place.heard())
 }
 
@@ -339,7 +339,7 @@ import "std/fs"
 import { TcpListener, TcpStream, WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Channel } from "std/sync"
+import { Receiver, Sender } from "std/sync"
 import { TlsCert, TlsServer, TlsStream, Trust } from "std/tls"
 
 struct Reply {
@@ -347,7 +347,7 @@ struct Reply {
     /// How much of `text` is sent.
     at: usize
     timeout_ms: int
-    said: Channel[str]
+    said: Sender[str]
 }
 
 /// More than the system keeps for a connection.
@@ -409,7 +409,7 @@ fn go_on(stream: TlsStream, reply: Reply, reason: WakeReason) {
 }
 
 /// Waits until all tasks are done, and shows how it ended.
-fn show_end(said: &Channel[str]) {
+fn show_end(said: &Receiver[str]) {
     let done = sync.wait_all(20000)
     let mut last = str("no room")
     while last == "no room" { last = said.try_recv() else str("nothing") }
@@ -425,15 +425,15 @@ fn work(dir: &str) fails str {
     for timeout_ms in [10000, 100] {
         let out = try TcpStream.connect("127.0.0.1", listener.port(), 5000)
         let there = try listener.accept(5000)
-        let reply = Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.clone_handle())
+        let reply = Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.sender.clone_handle())
         sync.spawn3(answer, server.clone_handle(), there, reply)
         let mut tls = try TlsStream.upgrade(out, "localhost", "", &trust, 5000)
-        print(said.recv_timeout(10000) else str("nothing"))
+        print(said.receiver.recv_timeout(10000) else str("nothing"))
         let mut got: [u8] = []
         while timeout_ms > 100 && got.len() < 16064007 {
             if (try tls.read(&mut got, 1000000, 10000)) == 0 { break }
         }
-        show_end(&said)
+        show_end(&said.receiver)
         if got.len() > 0 {
             let text = large()
             print(got[..16064000] == text[..], got[16064000..] == "the end".bytes())
