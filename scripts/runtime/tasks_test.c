@@ -831,15 +831,18 @@ static void limits_spread(void) {
     CHECK(limits_left() == 0, "none are left");
 }
 
-/* Neighbours are spread over the lists, with a stack and without one. */
+/* 256 neighbours use most of the 64 lists, whatever their size, with a stack and without one. */
 static void limits_lists(void) {
-    static const size_t apart[] = {sizeof(KrNote) + 16, 512, 4096, KR_TASK_GUARD + KR_TASK_STACK};
-    for (size_t k = 0; k < sizeof(apart) / sizeof(apart[0]); k++) {
-        int len[KR_LIMITS_LISTS] = {0};
-        for (size_t i = 0; i < (size_t)KR_LIMITS_LISTS * 4; i++) {
-            const KrTask* t = (const KrTask*)(uintptr_t)(0x100000000u + i * apart[k]);
-            CHECK(++len[kr_limits_of(t) - kr_limits] <= 8, "no list has many more than the others");
+    for (size_t apart = 208; apart <= 2064; apart += 16) {
+        size_t real = apart <= 2048 ? apart : KR_TASK_GUARD + KR_TASK_STACK;
+        bool used[KR_LIMITS_LISTS] = {false};
+        int lists = 0;
+        for (size_t i = 0; i < 256; i++) {
+            size_t list = (size_t)(kr_limits_of((const KrTask*)(uintptr_t)(0x100000000u + i * real)) - kr_limits);
+            if (!used[list]) lists++;
+            used[list] = true;
         }
+        CHECK(lists >= 48, "nearly all lists are used");
     }
 }
 

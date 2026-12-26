@@ -1318,9 +1318,10 @@ KR_UNUSED static void kr_limits_start(void) {
 }
 
 KR_UNUSED static KrLimits* kr_limits_of(const KrTask* t) {
-    /* Tasks are 8 MB apart, or only a few bytes if they have no stack. The highest bits of this
-     * depend on all bits of the address. */
+    /* Tasks are 8 MB apart, or a few hundred bytes if they have no stack. With only one step, some
+     * of these distances would leave most lists empty. */
     uint64_t n = (uint64_t)(uintptr_t)t * 0x9e3779b97f4a7c15u;
+    n = (n ^ n >> 32) * 0x9e3779b97f4a7c15u;
     return &kr_limits[n >> (64u - KR_LIMITS_BITS)];
 }
 
