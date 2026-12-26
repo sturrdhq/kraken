@@ -174,6 +174,7 @@ fn matches_stdlib_collections_sort(module: &IrModule, f: &IrFunction, elem_str: 
                 IrInst::Call { .. }
                 | IrInst::Print { .. }
                 | IrInst::ListChange { .. }
+                | IrInst::Reserve { .. }
                 | IrInst::ListPush { .. }
                 | IrInst::ListPop { .. } => return false,
                 _ => {}

@@ -6773,6 +6773,219 @@ fn f(b: &mut B, c: &mut B, o: int?) {
 fn main() {}
 //> cannot borrow `r` more than once in the same call when one borrow is `&mut`
 
+=== new_value__when_over_a_pointer
+enum Shape {
+    Text(&str)
+    None
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    when &Shape.Text(&s) {
+        Text(t) {
+            s = str("another text")
+            print(t)
+        }
+        None {}
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== new_value__kept_after_a_when
+enum Shape {
+    Text(&str)
+    None
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut kept: &str = ""
+    when &Shape.Text(&s) {
+        Text(t) { kept = t }
+        None {}
+    }
+    s = str("another text")
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== new_value__result_of_a_when
+enum Shape {
+    Text(&str)
+    None
+}
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    show(
+        when &Shape.Text(&s) {
+            Text(t) { t }
+            None { "" }
+        },
+        change(&mut s),
+    )
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__kept_after_a_loop
+struct View { text: &str }
+
+fn views(s: &str) -> [View] { return [View(text: s), View(text: s)] }
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut kept: &str = ""
+    for view in views(&s) { kept = view.text }
+    s = str("another text")
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== new_value__kept_in_a_list
+struct View { text: &str }
+
+fn views(s: &str) -> [View] { return [View(text: s), View(text: s)] }
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut kept: [&str] = []
+    for view in &views(&s) { kept.push(view.text) }
+    s = str("another text")
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== new_value__item_given_to_a_call
+struct View { text: &str }
+
+fn views(s: &str) -> [View] { return [View(text: s), View(text: s)] }
+
+fn text_of(view: &View) -> &str { return view.text }
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut kept: &str = ""
+    for view in views(&s) { kept = text_of(view) }
+    s = str("another text")
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== new_value__pointer_from_a_method
+struct Box {
+    all: [&str]
+
+    fn view(&self) -> &[&str] { return &self.all }
+}
+
+fn boxed(s: &str) -> Box { return Box(all: [s, s]) }
+
+fn show(all: &[&str], n: int) { print(all[0], n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    show(boxed(&s).view(), change(&mut s))
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__pointer_from_a_function
+struct View { text: &str }
+
+fn same[T](x: T) -> T from x { return x }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    show(*same(&View(text: &s).text), change(&mut s))
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__loop_over_a_pointer_from_a_method
+struct Box {
+    all: [&str]
+
+    fn view(&self) -> &[&str] { return &self.all }
+}
+
+fn boxed(s: &str) -> Box { return Box(all: [s, s]) }
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut kept: &str = ""
+    for t in boxed(&s).view() { kept = t }
+    s = str("another text")
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== new_value__text_of_an_inner_block
+struct View { text: &str }
+
+fn views(s: &str) -> [View] { return [View(text: s), View(text: s)] }
+
+fn main() {
+    let mut kept: &str = ""
+    if kept.is_empty() {
+        let s = str("a text that is long enough for the heap")
+        for view in views(&s) { kept = view.text }
+    }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__pointer_to_a_new_value_kept
+struct View { text: &str }
+
+enum Shape {
+    Of(&View)
+    None
+}
+
+fn main() {
+    let first = View(text: "first")
+    let mut kept = &first
+    when &Shape.Of(&View(text: "new")) {
+        Of(view) { kept = view }
+        None {}
+    }
+    print(kept.text)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__pointer_from_the_wrong_parameter
+enum Shape {
+    Text(&str)
+    None
+}
+
+fn first(a: &str, b: &str) -> &str from a {
+    return when &Shape.Text(b) {
+        Text(t) { t }
+        None { a }
+    }
+}
+
+fn main() { print(first("a", "b")) }
+//> `first` can return a borrow from `b`
+
 === leaves__goes_on_after_the_branch
 fn f(n: int) {
     let mut text = [1]
@@ -7194,3 +7407,366 @@ fn main() {
     print(text)
 }
 //> cannot reassign `text` while it is borrowed
+
+=== new_value__in_a_new_value_in_a_list
+fn listed[T](x: T) -> [T] from x { return [x] }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    for outer in listed([&[&s]]) {
+        for inner in outer {
+            for t in inner { show(t, change(&mut s)) }
+        }
+    }
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== new_value__two_levels_through_functions
+struct Box1[T] { v: T }
+
+fn boxed[T](x: T) -> Box1[T] from x { return Box1(v: x) }
+
+fn same[T](x: T) -> T from x { return x }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    show(same(boxed(&boxed(&s))).v.v, change(&mut s))
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__deeper_part_of_a_new_value
+struct Box1[T] { v: T }
+
+fn inside[T](x: &Box1[T]) -> &T { return &x.v }
+
+fn show(t: &str, n: int) { print(t, n) }
+
+fn change(s: &mut str) -> int {
+    *s = str("another text that is long enough for the heap")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    show(*inside(*inside(&Box1(v: &Box1(v: &s)))), change(&mut s))
+}
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
+
+=== new_value__second_pointer_after_a_loop
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    for two in [Two(a: &a, b: &long(2))] { kept = second(two) }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_field_after_a_loop
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    for two in [Two(a: &a, b: &long(2))] { kept = two.b }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_value_of_an_arm
+enum Pair {
+    Both(&str, &str)
+    Nothing
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    when &Pair.Both(&a, &long(2)) {
+        Both(x, y) { kept = y }
+        Nothing {}
+    }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_pointer_through_a_function
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn same[T](x: T) -> T from x { return x }
+
+fn main() {
+    let a = long(1)
+    let mut kept: &str = "none"
+    kept = second(same(&Two(a: &a, b: &long(2))))
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__second_pointer_in_a_list
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let mut kept: [&str] = []
+    for two in [Two(a: &a, b: &long(2))] { kept.push(second(two)) }
+    print(kept)
+}
+//> cannot push a shorter-lived borrow into `kept`
+
+=== new_value__either_a_variable_or_a_new_value
+struct Two { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn second(t: &Two) -> &str { return t.b }
+
+fn main() {
+    let a = long(1)
+    let two = Two(a: &a, b: &a)
+    let mut kept: &str = "none"
+    for t in [a.len() > 90 ? &two : &Two(a: &a, b: &long(2))] { kept = t.b }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== new_value__cleared_after_a_loop
+struct Clears {
+    list: &mut [str]
+
+    auto fn close(self) { self.list.clear() }
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn first(c: &Clears) -> &str { return &c.list[0] }
+
+fn main() {
+    let mut list = [long(1)]
+    let mut kept: &str = "none"
+    for c in &[Clears(list: &mut list)] { kept = first(c) }
+    print(kept)
+}
+//> cannot assign a shorter-lived borrow into `kept`
+
+=== when_arm__name_of_the_pattern
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    show(
+        when entry(1) {
+            Log(text) { &text }
+            _ { "" }
+        },
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__part_of_a_variable
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    let found = entry(1)
+    print(
+        (when found {
+            Log(text) { text[..6] }
+            _ { "" }
+        }) ==
+            "a long",
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__with_a_let
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    show(
+        when entry(1) {
+            Log(text) {
+                let start = text[..6]
+                start
+            }
+            _ { "" }
+        },
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__two_patterns
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    show(
+        when entry(1) {
+            Log(text) | Old(text) { text.trim() }
+            _ { "" }
+        },
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__number
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+fn show(n: &int) { print("show", n) }
+
+fn main() {
+    let zero = 0
+    show(
+        when Entry.Count(3) {
+            Count(n) { &n }
+            _ { &zero }
+        },
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__in_a_struct
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+struct View { text: &str }
+
+fn show(view: View) { print("show", view.text) }
+
+fn main() {
+    show(
+        when entry(1) {
+            Log(text) { View(text: &text) }
+            _ { View(text: "") }
+        },
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__when_in_a_when
+enum Inner {
+    Text(str)
+    None
+}
+
+enum Outer {
+    Has(Inner)
+    Empty
+}
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    let outer = Outer.Has(Inner.Text(str("a long name for the heap")))
+    show(
+        when outer {
+            Has(inner) {
+                when &inner {
+                    Text(text) { text }
+                    None { "" }
+                }
+            }
+            Empty { "" }
+        },
+    )
+}
+//> block result borrows data that is dropped at the end of this block
+
+=== when_arm__loop_over_it
+enum Entry {
+    Log(str)
+    Old(str)
+    Count(int)
+    None
+}
+
+fn entry(n: int) -> Entry { return n > 0 ? Entry.Log(f"a long name for the heap {n}") : Entry.None }
+
+fn show(text: &str) { print("show", text) }
+
+fn main() {
+    for c in when entry(1) {
+        Log(text) { &text }
+        _ { "" }
+    } { print(c) }
+}
+//> block result borrows data that is dropped at the end of this block

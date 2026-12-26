@@ -176,6 +176,8 @@ fn make() -> str { return str("a") }
 fn main() {
     let s: &str = &make()
     print(s)
+    let t = &f"a{1}"
+    print(t)
 }
 //> error: this value is gone after this statement, but `s` still needs it
 //>  --> main.kr:3:20
@@ -184,8 +186,20 @@ fn main() {
 //>   |         -          ^^^^^^ no variable keeps it
 //>   |         |
 //>   |         points into it
-//>   = help: leave out the `&`, so that `s` owns the value:
-//>           let s = make()
+//>   = help: keep the value in a variable first:
+//>           let text = make()
+//>           let s = &text
+//>
+//> error: this value is gone after this statement, but `t` still needs it
+//>  --> main.kr:5:14
+//>   |
+//> 5 |     let t = &f"a{1}"
+//>   |         -    ^^^^^^^ no variable keeps it
+//>   |         |
+//>   |         points into it
+//>   = help: keep the value in a variable first:
+//>           let text = f".."
+//>           let t = &text
 
 === pointer into a temporary value
 import "std/os"
@@ -970,9 +984,9 @@ fn main() {
 //>  14 |     let x9 = is_sorted(&a)
 //>     |              --------- here too
 //>     |
-//>    ::: <std>/collections/sort.kr:134:50
+//>    ::: <std>/collections/sort.kr:135:50
 //>     |
-//> 134 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+//> 135 | fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
 //>     |                                                  ------- needed here
 //>     = note: 2 more calls lead to this as well
 //>     = note: in `std/collections.goes_before[User]` (`T` is `User`)

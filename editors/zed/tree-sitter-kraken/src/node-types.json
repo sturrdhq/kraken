@@ -1090,6 +1090,10 @@
           {
             "type": "_expression",
             "named": true
+          },
+          {
+            "type": "let",
+            "named": true
           }
         ]
       },

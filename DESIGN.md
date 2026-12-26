@@ -992,8 +992,21 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
   ```
   This is exactly `{ let count = words.len(); if count > 100 { ... } else if count > 0 { ... } }`, only shorter. So `count` is there in the condition, in the block, and in everything after `else`. After the last `}` it is gone, and that is also where it closes. The rules for borrows are the same, and so is the C code.
   - It can be `let mut`, it can have a type (`if let n: u8 = 250; n > 100 { ... }`), and it also works after `else` and as a value: `let k = if let x = f(); x < 50 { 1 } else { 2 }`.
-  - Only one `let` fits in front of a condition. After the `;`, a new line can follow.
-  - Without a `;` and a condition, `if let x = f() { ... }` is an error. A `while` can't have a `let`.
+  - Only one `let` fits in front of a condition. After the `;`, a new line can follow. A `while` can't have a `let`.
+- **An `if` that asks if there is a value**: `if let x = value { ... }`, where `value` is a `T?` or points to one
+  ```kraken
+  if let user = find_user(7) {
+      print(user.name)
+  } else {
+      print("nobody")
+  }
+  ```
+  If there is a value, the first block runs, and `user` is that value (a `User`, not a `User?`). If it is `none`, the part after `else` runs, and `user` isn't there. After the first block it is gone, and that is also where it closes.
+  - `x` is what it is in `let x = value else { ... }`: a new value moves into `x`, `&o` and `&mut o` give a pointer to what is inside `o`, and so does a field like `box.log`. `box.log.take()` moves the value out of the field.
+  - `if let x = o` moves out of the variable `o`, but only if there is a value. In `else` it is still there.
+  - A new value that `x` points into, as in `if let first = names().get(0) { ... }`, lives until the end of the first block. If there is no value, it closes before the part after `else` runs.
+  - It can be `let mut`, it can have a type, and it works after `else` and as a value, also together with the form with a `;`: `if let a = f() { ... } else if let b = g(); b > 3 { ... }`.
+  - An error has to be handled first: `if let x = try load() { ... }`, or `if let x = load() else err { return } { ... }`.
 - **Loops**: `while cond { ... }`, `for item in &collection { ... }`, `for i in 0..10 { ... }`
   - `while true { ... }` without a `break` never ends by itself. So a function that ends with one needs no `return` after it.
 - **Jump controls**: `break`, `continue`, `return`, `fail`

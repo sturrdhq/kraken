@@ -2,10 +2,10 @@
 //! place in the file.
 
 use super::Fix;
-use crate::analysis::{Analysis, Kind, Symbol, SymbolId, Ty};
+use crate::analysis::{Analysis, Kind, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
-    Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind, Item,
-    Program, Stmt, StmtKind, TypeKind, UnaryOp,
+    BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind,
+    Item, Program, Stmt, StmtKind, TypeKind, UnaryOp,
 };
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -43,6 +43,7 @@ impl<'a> Repair<'a> {
                 value.and_then(fix)
             }
             Some("read-only-borrow") => self.make_mutable(error.span),
+            Some("borrowed-temporary") => self.keep_value(error),
             _ => remove_import(self.program, error),
         };
         fix.into_iter().collect()
@@ -553,6 +554,159 @@ impl<'a> Repair<'a> {
         &text[..text.len() - text.trim_start_matches([' ', '\t']).len()]
     }
 
+    /// `let name = names().get(0)`, where `name` points into the list that `names()` makes, and that is gone
+    /// after the statement. The compiler says the same in its help, for most of these.
+    fn keep_value(&self, error: &Diagnostic) -> Option<Fix> {
+        let new = self.expr_at(error.span, |_| true)?;
+        // One label is about the value itself, and the other one about the variable.
+        let mut labels = error.labels.iter().map(|label| label.span);
+        let name = labels.find(|at| *at != error.span)?;
+        let (mut statement, mut statements) = (None, Vec::new());
+        // The parts around the new value, as in `keep().names[0]`, up to the first call.
+        let (mut around, mut has_and, mut changes) = (Vec::new(), false, false);
+        self.each_around(error.span, &mut |node| match node {
+            Node::Stmt(stmt) => {
+                let is_it =
+                    matches!(&stmt.kind, StmtKind::Let { name: own, .. } if own.span == name);
+                statement = statement.or(is_it.then_some(stmt));
+                if has(stmt.span, new.span) && !is_it {
+                    statements.push(stmt);
+                }
+            }
+            Node::Expr(expr) if has(expr.span, new.span) => around.push(expr),
+            Node::Expr(_) => {}
+        });
+        let statement = statement?;
+        let StmtKind::Let { name: own, .. } = &statement.kind else {
+            return None;
+        };
+        // The `let` of `if let x = f(); x < 50 { .. }` has no place in front of it, only the whole `if` does.
+        let is_in_if = self.tokens_before(statement.span.start).next() == Some(&TokenKind::If);
+        let whole = match is_in_if {
+            true => statements.pop()?,
+            false => statement,
+        };
+        // After the `;` of another `if let`, nothing fits in front of the condition.
+        if let StmtKind::Expr { expr, .. } = &whole.kind
+            && let ExprKind::If { cond, .. } = &expr.kind
+            && cond.span.start == expr.span.start
+        {
+            return None;
+        }
+        let start = whole.span.start;
+        let inside = self.without_parens(new.span);
+        // In front of the statement, the value would always be made, and only once.
+        let mut parts = around
+            .iter()
+            .filter(|expr| has(whole.span, expr.span) && expr.span != new.span);
+        if parts.any(|expr| runs_sometimes(expr, new.span))
+            || matches!(whole.kind, StmtKind::While { .. })
+        {
+            return None;
+        }
+        let mut place = new;
+        for expr in around.into_iter().rev() {
+            match &expr.kind {
+                ExprKind::Field { object, field } if object.span == place.span => {
+                    has_and |= place.span == new.span;
+                    changes |= self.changes_its_object(field.span, &field.name, object);
+                }
+                ExprKind::Index { object, .. } if object.span == place.span => {
+                    has_and |= place.span == new.span;
+                }
+                ExprKind::Unary {
+                    op: UnaryOp::Ref,
+                    expr: inner,
+                } if inner.span == place.span => has_and |= place.span == new.span,
+                ExprKind::Unary {
+                    op: UnaryOp::RefMut,
+                    expr: inner,
+                } if inner.span == place.span => changes = true,
+                _ if expr.span == place.span => continue,
+                _ => break,
+            }
+            place = expr;
+        }
+        let keeper = self.free_name(new, &own.name, start)?;
+        // Formatted text gives a `&str` by itself where one is needed. A variable needs the `&`, but not in
+        // front of a field or an index.
+        let and = match new.kind {
+            ExprKind::Format(_) if !has_and => "&",
+            _ => "",
+        };
+        let word = if changes { "let mut" } else { "let" };
+        let line = self.src[..start].rfind('\n').map_or(0, |i| i + 1);
+        let end = match self.src[line..start].trim().is_empty() {
+            true => format!("{}{}", self.new_line(), self.indent_of(start)),
+            false => "; ".to_string(),
+        };
+        let first = format!("{word} {keeper} = {}{end}", self.text(inside));
+        Some(Fix {
+            title: format!("Keep the value in a variable `{keeper}` first"),
+            safe: false,
+            edits: vec![
+                (Span::new(start, start), first),
+                (new.span, format!("{and}{keeper}")),
+            ],
+        })
+    }
+
+    fn text(&self, at: Span) -> &'a str {
+        &self.src[at.start..at.end]
+    }
+
+    /// The `x` of `(x)`.
+    fn without_parens(&self, at: Span) -> Span {
+        let is_inside = |t: &&Token| at.start <= t.span.start && t.span.end <= at.end;
+        let tokens: Vec<&Token> = self.tokens.iter().filter(is_inside).collect();
+        let mut depth = 0;
+        // The first parenthesis closes at the end, and not in between, as in `(a).b(c)`.
+        let closes_early = tokens.iter().rev().skip(1).rev().any(|t| {
+            depth += i32::from(t.kind == TokenKind::LParen);
+            depth -= i32::from(t.kind == TokenKind::RParen);
+            depth == 0
+        });
+        match tokens[..] {
+            [first, second, .., before, _] if first.kind == TokenKind::LParen && !closes_early => {
+                self.without_parens(Span::new(second.span.start, before.span.end))
+            }
+            _ => at,
+        }
+    }
+
+    /// True for a method that needs a `mut` for the variable it is called on.
+    fn changes_its_object(&self, method: Span, name: &str, object: &Expr) -> bool {
+        match self.symbol(method) {
+            Some(id) => {
+                self.analysis.symbols[self.analysis.target(id)].receiver == Some("&mut self")
+            }
+            None => self
+                .type_at(object.span)
+                .is_some_and(|ty| methods_on(ty).any(|m| m.name == name && m.changes)),
+        }
+    }
+
+    /// A name for a variable that keeps this value, which nothing else has at this place. The variable `taken`
+    /// points into it.
+    fn free_name(&self, value: &Expr, taken: &str, at: usize) -> Option<&'static str> {
+        let by_type = match self.type_at(value.span)? {
+            Ty::List(_) | Ty::Array(..) => "list",
+            Ty::Map(..) => "map",
+            ty if *ty == Ty::named("str") => "text",
+            _ => "value",
+        };
+        let is_free = |name: &&str| {
+            *name != taken
+                && !self.analysis.symbols.iter().any(|s| {
+                    let is_here = s.visible.start <= at && at < s.visible.end;
+                    s.name == *name && (is_here || !s.kind.is_local() && s.parent.is_none())
+                })
+        };
+        [by_type, "value", "owner", "kept", "first"]
+            .into_iter()
+            .find(is_free)
+    }
+
     /// `grow(&xs)` or `grow(xs)`, where `grow` takes a `&mut [int]`.
     fn borrow_mutably(&self, error: &Diagnostic) -> Option<Fix> {
         let mut types = error.message.split('`').skip(1).step_by(2);
@@ -749,17 +903,16 @@ impl<'a> Repair<'a> {
         }
         // `let all = &xs`, or `for x in &xs`.
         let (mut source, mut written) = (None, None);
+        let in_front_of_else = |value: &'a Expr| match &value.kind {
+            ExprKind::ElseBlock { expr, .. } | ExprKind::ElseValue { expr, .. } => &**expr,
+            _ => value,
+        };
         self.each_around(at, &mut |node| match node {
             Node::Stmt(stmt) => match &stmt.kind {
                 StmtKind::Let {
                     name, ty, value, ..
                 } if name.span == symbol.span => {
-                    source = Some(match &value.kind {
-                        ExprKind::ElseBlock { expr, .. } | ExprKind::ElseValue { expr, .. } => {
-                            &**expr
-                        }
-                        _ => value,
-                    });
+                    source = Some(in_front_of_else(value));
                     written = ty.as_ref();
                 }
                 // Nothing can change the keys of a map.
@@ -773,7 +926,15 @@ impl<'a> Repair<'a> {
                 }
                 _ => {}
             },
-            Node::Expr(_) => {}
+            Node::Expr(expr) => match &expr.kind {
+                ExprKind::Let {
+                    name, ty, value, ..
+                } if name.span == symbol.span => {
+                    source = Some(in_front_of_else(value));
+                    written = ty.as_deref();
+                }
+                _ => {}
+            },
         });
         let source = source?;
         let place = source.behind_ref()?;
@@ -790,6 +951,31 @@ impl<'a> Repair<'a> {
         }
         Some(fix)
     }
+}
+
+/// True if the part of `expr` at this place doesn't run each time, such as one side of `c ? a : b`.
+fn runs_sometimes(expr: &Expr, part: Span) -> bool {
+    let always = match &expr.kind {
+        ExprKind::Ternary { cond: first, .. }
+        | ExprKind::Binary {
+            left: first,
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        }
+        | ExprKind::ElseValue { expr: first, .. }
+        | ExprKind::ElseBlock { expr: first, .. }
+        | ExprKind::If { cond: first, .. }
+        | ExprKind::When {
+            scrutinee: first, ..
+        } => first,
+        // `if let x = f(); x < 50 { .. }`
+        ExprKind::Block(block) => match block.if_let().map(|(first, _)| &first.kind) {
+            Some(StmtKind::Let { value, .. }) => value,
+            _ => return true,
+        },
+        _ => return false,
+    };
+    !has(always.span, part)
 }
 
 /// Writes `mut` after a `&`, or after the first one of `&&`.
@@ -1005,6 +1191,7 @@ fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::TypeArgs { object: inner, .. }
         | ExprKind::Field { object: inner, .. }
+        | ExprKind::Let { value: inner, .. }
         | ExprKind::Try(inner) => all(&[inner]),
         ExprKind::Binary { left, right, .. } => all(&[left, right]),
         ExprKind::Index { object, index } => all(&[object, index]),
@@ -1675,6 +1862,119 @@ mod tests {
     }
 
     #[test]
+    fn a_new_value_gets_a_variable() {
+        let more = "struct Keep {\n    text: str\n    names: [str]\n    fn view(&self) -> &str { return &self.text }\n    fn grow(&mut self) -> &str { self.text.push('x'); return &self.text }\n}\nfn keep() -> Keep { return Keep(text: str(\"a\"), names: [str(\"b\")]) }\nfn load() -> [str] fails str { return [str(\"a\")] }\nfn longest(a: &str, b: &str) -> &str { return a.len() > b.len() ? a : b }\n";
+        let kept = |name: &str| format!("Keep the value in a variable `{name}` first");
+        for (code, title, want) in [
+            (
+                "fn main() {\n    let x = keep().view()\n    print(x)\n}",
+                kept("value"),
+                "fn main() {\n    let value = keep()\n    let x = value.view()\n    print(x)\n}",
+            ),
+            (
+                "fn main() {\n    let x = keep().grow() // Why.\n    print(x)\n}",
+                kept("value"),
+                "fn main() {\n    let mut value = keep()\n    let x = value.grow() // Why.\n    print(x)\n}",
+            ),
+            (
+                "fn main() { print(1); let x = keep().names.get(0) else { return }; print(x) }",
+                kept("value"),
+                "fn main() { print(1); let value = keep(); let x = value.names.get(0) else { return }; print(x) }",
+            ),
+            (
+                "fn f() fails str {\n    let list = 1\n    let x = (try load()).get(0) else { return }\n    print(x, list)\n}\nfn main() { f() else { return } }",
+                kept("value"),
+                "fn f() fails str {\n    let list = 1\n    let value = try load()\n    let x = value.get(0) else { return }\n    print(x, list)\n}\nfn main() { f() else { return } }",
+            ),
+            (
+                "fn f() fails str {\n    let x = &((try load()))\n    print(x)\n}\nfn main() { f() else { return } }",
+                kept("list"),
+                "fn f() fails str {\n    let list = try load()\n    let x = &list\n    print(x)\n}\nfn main() { f() else { return } }",
+            ),
+            (
+                "fn main() {\n    let x = longest(\"a\", f\"a{1}\")\n    print(x)\n}",
+                kept("text"),
+                "fn main() {\n    let text = f\"a{1}\"\n    let x = longest(\"a\", &text)\n    print(x)\n}",
+            ),
+            (
+                "fn main() {\n    if 2 > 1 {\n        let x = [1, 2][0..1]\n        print(x)\n    }\n}",
+                kept("list"),
+                "fn main() {\n    if 2 > 1 {\n        let list = [1, 2]\n        let x = list[0..1]\n        print(x)\n    }\n}",
+            ),
+            (
+                "fn main() { let x: &Keep = &keep(); print(x.text) }",
+                kept("value"),
+                "fn main() { let value = keep(); let x: &Keep = &value; print(x.text) }",
+            ),
+            (
+                "fn main() { let x = &f\"a{1}\"; let y = x; print(x, y) }",
+                kept("text"),
+                "fn main() { let text = f\"a{1}\"; let x = &text; let y = x; print(x, y) }",
+            ),
+            (
+                "fn main() { let x: &str = &keep().text; print(x) }",
+                kept("value"),
+                "fn main() { let value = keep(); let x: &str = &value.text; print(x) }",
+            ),
+            // In front of the whole `if`.
+            (
+                "fn main() {\n    if let a = keep().view(); a.len() > 0 { print(a) } else { print(1) }\n}",
+                kept("value"),
+                "fn main() {\n    let value = keep()\n    if let a = value.view(); a.len() > 0 { print(a) } else { print(1) }\n}",
+            ),
+            (
+                "fn main() {\n    let n = if let a = keep().names.get(0) else { return }; a.len() > 0 { 1 } else { 2 }\n    print(n)\n}",
+                kept("value"),
+                "fn main() {\n    let value = keep()\n    let n = if let a = value.names.get(0) else { return }; a.len() > 0 { 1 } else { 2 }\n    print(n)\n}",
+            ),
+            (
+                "fn main() { while true { if let a = keep().view(); a.len() > 0 { print(a) }; break } }",
+                kept("value"),
+                "fn main() { while true { let value = keep(); if let a = value.view(); a.len() > 0 { print(a) }; break } }",
+            ),
+            // The variable of the `let` itself has the name.
+            (
+                "fn main() { let value = keep().view(); print(value) }",
+                kept("owner"),
+                "fn main() { let owner = keep(); let value = owner.view(); print(value) }",
+            ),
+        ] {
+            gives(&format!("{more}{code}"), &title, &format!("{more}{want}"));
+        }
+        let taken = "let list = 1; let value = 2; let owner = 3; let kept = 4";
+        gives(
+            &format!(
+                "{more}fn main() {{ {taken}; let x = keep().view(); print(x, list, value, owner, kept) }}"
+            ),
+            &kept("first"),
+            &format!(
+                "{more}fn main() {{ {taken}; let first = keep(); let x = first.view(); print(x, list, value, owner, kept) }}"
+            ),
+        );
+        // In front of the `let`, the value would be made each time.
+        for value in [
+            "c ? keep().view() : \"\"",
+            "c ? \"\" : keep().view()",
+            "longest(o else keep().view(), \"\")",
+            "o else (c ? \"\" : keep().view())",
+        ] {
+            let code =
+                format!("fn f(c: bool, o: &str?) {{ let x = {value}; print(x) }}\nfn main() {{}}");
+            assert_eq!(answers(&format!("{more}{code}")), [], "{value}");
+        }
+        for line in [
+            "if n > 1 { print(n) } else if let a = keep().view(); a.len() > 0 { print(a) }",
+            "if let b = 1; n > b { print(n) } else if let a = keep().view(); a.len() > 0 { print(a) }",
+            "while (if let a = keep().view(); a.len() > 5 { true } else { false }) { print(n) }",
+            "print(n > 1 ? (if let a = keep().view(); a.len() > 5 { 1 } else { 2 }) : 3)",
+            "if let b = n; (if let a = keep().view(); a.len() > 0 { b > 1 } else { false }) { print(n) }",
+        ] {
+            let code = format!("fn f(n: int) {{ {line} }}\nfn main() {{}}");
+            assert_eq!(answers(&format!("{more}{code}")), [], "{line}");
+        }
+    }
+
+    #[test]
     fn a_borrow_gets_its_mut() {
         for (code, title, want) in [
             (
@@ -1736,6 +2036,11 @@ mod tests {
                 "fn main() { let mut o: [int]? = [1]; let xs = &o else { return }; xs.push(1) }",
                 "Write `&mut o`",
                 "fn main() { let mut o: [int]? = [1]; let xs = &mut o else { return }; xs.push(1) }",
+            ),
+            (
+                "fn main() { let mut o: [int]? = [1]; if let xs = &o { xs.push(1) } }",
+                "Write `&mut o`",
+                "fn main() { let mut o: [int]? = [1]; if let xs = &mut o { xs.push(1) } }",
             ),
             // `r` itself stays the same.
             (

@@ -1131,6 +1131,9 @@ KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at);
 KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at);
+KR_CALM extern bool kr_rt_can_have(size_t bytes);
+KR_NOINLINE extern size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at);
 
 /* None of the following crashes, or only in a way that ends the whole program. */
 KR_NOINLINE KR_COLD KR_CALM extern _Noreturn void kr_rt_fatal(const char* msg);
@@ -1192,6 +1195,9 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_panic_array_oob kr_rt_panic_array_oob
 #define kr_panic_assert kr_rt_panic_assert
 #define kr_panic_part kr_rt_panic_part
+#define kr_panic_room kr_rt_panic_room
+#define kr_can_have kr_rt_can_have
+#define kr_room kr_rt_room
 #define kr_fatal kr_rt_fatal
 #define kr_xmalloc kr_rt_xmalloc
 #define kr_xcalloc kr_rt_xcalloc
@@ -1252,7 +1258,9 @@ KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
     return kr_str_from_view(kr_str_as_view(&s));
 }
 KR_UNUSED static inline void kr_str_drop(KrStr* s) {
-    if (s->ptr != NULL) kr_free(s->ptr, s->cap);
+    if (s->ptr != NULL) {
+        kr_free(s->ptr, s->cap);
+    }
     s->ptr = NULL; s->len = 0; s->cap = 0;
 }
 KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
@@ -1288,14 +1296,16 @@ KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t s
 }
 KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end, const KrAt* at) {
     KrOpt_strview o = kr_strview_slice_opt(s, start, end);
-    if (!o.is_some) kr_panic_at("string slice out of bounds or not on UTF-8 character boundary", at);
+    if (!o.is_some) {
+        kr_panic_at("string slice out of bounds or not on UTF-8 character boundary", at);
+    }
     return o.val;
 }
 KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
-    size_t start = 0, end = s.len;
+    size_t start = 0; size_t end = s.len;
     while (start < end && kr_is_ascii_space(s.ptr[start])) start++;
     while (end > start && kr_is_ascii_space(s.ptr[end - 1])) end--;
     KrStrView out; out.ptr = s.ptr + start; out.len = end - start; return out;
@@ -1437,6 +1447,25 @@ KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
 KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
     if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return (kr_u128)v;
 }
+#if defined(__aarch64__)
+#define KR_KNOWS_ZEROS true
+#else
+#define KR_KNOWS_ZEROS false
+#endif
+#define KR_MIN_MAX(name, type, bits, op, c_name)                              \
+    KR_UNUSED static inline type name(type a, type b) {                       \
+        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        bits x, y;                                                            \
+        memcpy(&x, &a, sizeof(x));                                            \
+        memcpy(&y, &b, sizeof(y));                                            \
+        x = x op y; /* a and b are equal, so only the sign of a 0 can change */ \
+        memcpy(&a, &x, sizeof(a));                                            \
+        return a;                                                             \
+    }
+KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
+KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
+KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
+KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
 KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) { return kr_fmt_u128(v, out); }
 KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) { return kr_fmt_i128(v, out); }
 KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
@@ -1481,7 +1510,14 @@ KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
     b->len += s.len;
 }
 KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
-    kr_text_reserve(b, 4u);
+    if (KR_LIKELY(c <= 0x7Fu)) {
+        size_t len = b->len;
+        if (KR_UNLIKELY(len == b->cap)) kr_text_reserve(b, 1u);
+        b->ptr[len] = (uint8_t)c;
+        b->len = len + 1u;
+        return;
+    }
+    kr_text_reserve(b, 2u + (c > 0x7FFu) + (c > 0xFFFFu));
     b->len += kr_utf8_encode(c, b->ptr + b->len);
 }
 KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
@@ -1515,7 +1551,7 @@ KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
         if (!too_large) value = value * 10u + digit;
     }
     if (too_large) return KR_PARSE_TOO_LARGE;
-    *out = negative ? (value == limit ? INT64_MIN : -(int64_t)value) : (int64_t)value;
+    *out = (int64_t)(negative ? 0u - value : value);
     return KR_PARSE_OK;
 }
 "#;
@@ -1546,6 +1582,9 @@ _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_pani
 _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_array_oob(idx, len, at); }
 _Noreturn void kr_rt_panic_assert(KrStrView msg, const KrAt* at) { kr_panic_assert(msg, at); }
 _Noreturn void kr_rt_panic_part(size_t from, size_t to, size_t len, const KrAt* at) { kr_panic_part(from, to, len, at); }
+_Noreturn void kr_rt_panic_room(size_t more, const char* one, const char* many, const KrAt* at) { kr_panic_room(more, one, many, at); }
+bool kr_rt_can_have(size_t bytes) { return kr_can_have(bytes); }
+size_t kr_rt_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) { return kr_room(len, cap, more, size, one, many, at); }
 _Noreturn void kr_rt_fatal(const char* msg) { kr_fatal(msg); }
 
 void* kr_rt_xmalloc(size_t size) { return kr_xmalloc(size); }
@@ -1754,6 +1793,10 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{
+        KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
+        KRAKEN_OS_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+    };
 
     #[test]
     fn sha256_matches_nist_vectors() {
@@ -1784,6 +1827,107 @@ mod tests {
             "expected kr_hash_keys export in runtime.c"
         );
         assert!(!rt.contains("static KrHashKeys kr_hash_keys;"));
+    }
+
+    /// The functions in C code, by name, as words and signs without comments. `KR_MIN_MAX(kr_min_f32, ..)` makes
+    /// one too.
+    fn c_functions(c: &str) -> HashMap<String, Vec<String>> {
+        let mut code = String::new();
+        let mut rest = c;
+        while let Some((before, comment)) = rest.split_once("/*") {
+            code.push_str(before);
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
+        }
+        code.push_str(rest);
+        let code: String = code.lines().map(|line| line.split("//").next().unwrap_or("").to_string() + "\n").collect();
+        let words = |text: &str| {
+            let mut all: Vec<String> = Vec::new();
+            let mut is_word = false;
+            for c in text.chars() {
+                let goes_on = is_word && (c.is_ascii_alphanumeric() || c == '_');
+                is_word = c.is_ascii_alphanumeric() || c == '_';
+                match all.last_mut() {
+                    Some(last) if goes_on => last.push(c),
+                    _ if c.is_whitespace() => {}
+                    _ => all.push(c.to_string()),
+                }
+            }
+            all
+        };
+        let mut found = HashMap::new();
+        let mut at = 0;
+        for line in code.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            if let Some(name) = line.strip_prefix("KR_MIN_MAX(").and_then(|args| args.split(',').next()) {
+                found.insert(name.to_string(), words(line));
+                continue;
+            }
+            // A function can start in one line and have its `{` in a later one, but no `;` comes before it.
+            let head = code[start..].split(['{', ';']).next().unwrap_or("");
+            let is_function = code[start + head.len()..].starts_with('{') && head.trim_end().ends_with(')');
+            if !line.starts_with(|c: char| c.is_ascii_alphabetic()) || !is_function {
+                continue;
+            }
+            let Some(name) = head.split('(').next().and_then(|before| generated_names(before).last()) else { continue };
+            let mut open = 0;
+            let end = code[start..].find(|c| {
+                open += i32::from(c == '{') - i32::from(c == '}');
+                c == '}' && open == 0
+            });
+            let from = start + head.find(name).expect("found in it");
+            found.insert(name.to_string(), words(&code[from..start + end.expect("a `}`") + 1]));
+        }
+        found
+    }
+
+    /// The header for the parts of a large program is written by hand. It needs each function of the runtime that
+    /// the generated code can call, and its copies have to do the same as the ones in small programs.
+    #[test]
+    fn the_shared_header_has_what_large_programs_need() {
+        let runtime = c_functions(&[KRAKEN_RUNTIME_H, PRINT_QUOTED_HELPERS, KRAKEN_TEXT_H].concat());
+        let copies = c_functions(KR_SHARED_RUNTIME_H);
+        assert!(runtime.len() > 160 && copies.len() > 60, "{} {}", runtime.len(), copies.len());
+        let different: Vec<_> = copies.keys().filter(|name| runtime.get(*name) != copies.get(*name)).collect();
+        assert!(different.is_empty(), "not the same as in the runtime: {different:?}");
+
+        // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
+        let mut writers = vec![
+            include_str!("codegen_c.rs").split("\n#[cfg(test)]\n").next().expect("the code before the tests"),
+            include_str!("radix_sort.rs"),
+        ];
+        let std = [
+            KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
+            KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H,
+        ];
+        writers.extend(std);
+        let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
+        // Only `kr_fmt_f64` and `kr_fmt_f32` call these, although `kr_fmt_{write}` could be one of them.
+        let inner = ["kr_fmt_decimal", "kr_fmt_special"];
+        let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
+        // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
+        let mut patterns: HashSet<(&str, &str)> = HashSet::new();
+        for text in &writers {
+            for (at, _) in text.match_indices("kr_") {
+                let word = text[at..].split(|c: char| !c.is_ascii_alphanumeric() && !"_{}".contains(c)).next().unwrap_or("");
+                if let (Some((before, _)), Some((_, after))) = (word.split_once('{'), word.rsplit_once('}'))
+                    && before.ends_with('_')
+                    && before != "kr_"
+                {
+                    patterns.insert((before, after));
+                }
+            }
+        }
+        assert!(patterns.contains(&("kr_print_", "")), "{patterns:?}");
+        let is_written = |name: &str| {
+            names.contains(name)
+                || !inner.contains(&name)
+                    && patterns.iter().any(|(before, after)| {
+                        name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
+                    })
+        };
+        let missing: Vec<_> = runtime.keys().filter(|name| !has.contains(name.as_str()) && is_written(name)).collect();
+        assert!(missing.is_empty(), "not in the header: {missing:?}");
     }
 
     /// Such C code would run and read the wrong memory.
@@ -1882,6 +2026,26 @@ mod tests {
         assert!(s3.runtime_cached);
         assert_ne!(out1, out3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn min_and_max_in_a_large_program() {
+        let mut src = String::new();
+        for i in 0..70 {
+            src.push_str(&format!("fn f{i}(a: float, b: float) -> float {{ return a.max(b) - a.min(b) + {i}.0 }}\n"));
+            src.push_str(&format!("fn g{i}(a: f32, b: f32) -> f32 {{ return a.min(b) + a.max(b) }}\n"));
+        }
+        src.push_str("fn main() {\n    let mut sum = 0.0\n");
+        (0..70).for_each(|i| src.push_str(&format!("    sum += f{i}(1.0, 3.5) + (g{i}(0.5, 1.0) as float)\n")));
+        src.push_str("    let zero = 0.0\n    let nan = zero / zero\n    print(sum, (-zero).max(zero), zero.min(-zero), nan.max(2.0))\n}\n");
+        let dir = env::temp_dir().join(format!("kraken_min_max_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for release in [false, true] {
+            let (stats, out) = build_and_run(&src, &dir.join("large"), release, &dir.join("cache"));
+            assert!(stats.sharded);
+            assert_eq!(out, "2695 0 -0 2\n");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

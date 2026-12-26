@@ -123,6 +123,32 @@ KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t id
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
+    KR_PANIC_SHOW(at, "not enough memory for %zu more %s", more, more == 1u ? one : many);
+}
+
+/* False if the system refuses so much memory. It only refuses very large sizes: macOS gives a program far more than the
+ * computer has, as long as nobody writes to it. */
+KR_UNUSED KR_NOINLINE static bool kr_can_have(size_t bytes) {
+    if (bytes < (size_t)1 << 30) return true;
+    void* volatile p = malloc(bytes);
+    bool can = p != NULL;
+    free(p);
+    return can;
+}
+
+/* The new size of a list or a text with `len` of `cap` items that needs room for `more`. If it had room before, it gets at
+ * least twice as much, so that many small calls aren't slow. */
+KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) {
+    size_t most = SIZE_MAX / 2u / size;
+    if (len <= most && more <= most - len) {
+        size_t room = len + more;
+        if (cap <= most / 2u && room < cap * 2u) room = cap * 2u;
+        if (kr_can_have(room * size)) return room;
+    }
+    kr_panic_room(more, one, many, at);
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
 }
@@ -871,8 +897,8 @@ typedef enum KrLargeUse {
 } KrLargeUse;
 
 /* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
- * it soon needs the pages. One that keeps its size doesn't: when a map doubles its table, the smaller blocks have
- * to stay for the small tables of the next map. */
+ * it soon needs the pages. One that keeps its size only takes one that is at most a quarter too small: when a map
+ * doubles its table, the smaller blocks have to stay for the small tables of the next map. */
 KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     size_t size = kr_whole_pages(bytes);
     KrLarge* best = NULL;
@@ -881,7 +907,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     for (size_t i = 0; i < KR_KEPT; i++) {
         KrLarge* k = &kr_kept[i];
         if (k->ptr == NULL) continue;
-        if (use != KR_LARGE_GROWS && k->size < size) continue;
+        if (use != KR_LARGE_GROWS && k->size < size - size / 4u) continue;
         if (best == NULL || (best->size < size ? k->size > best->size
                                                : k->size >= size && k->size < best->size)) {
             best = k;
@@ -895,7 +921,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     kr_unlock(&kr_kept_lock);
     if (b.ptr == NULL) return kr_map(NULL, size);
     /* New pages are all zero already. */
-    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, size);
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size < size ? b.size : size);
     return kr_large_resize(b, size);
 }
 
