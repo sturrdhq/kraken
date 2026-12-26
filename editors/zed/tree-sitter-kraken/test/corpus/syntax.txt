@@ -906,3 +906,74 @@ fn main() {
             (variant_pattern
               (identifier))
             (block)))))))
+
+================================================================================
+Parts of lists and text
+================================================================================
+
+fn main() {
+    let a = xs[1..]
+    let b = xs[..n + 1]
+    let c = f(&xs, xs[..], xs[a..b], xs[xs[0]..].len())
+    for i in 0..3 {
+        print(i)
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (index
+          (identifier)
+          (range
+            (number))))
+      (let
+        (identifier)
+        (index
+          (identifier)
+          (range
+            (binary_expression
+              (identifier)
+              (number)))))
+      (let
+        (identifier)
+        (call
+          (identifier)
+          (arguments
+            (unary_expression
+              (identifier))
+            (index
+              (identifier)
+              (range))
+            (index
+              (identifier)
+              (range
+                (identifier)
+                (identifier)))
+            (call
+              (member
+                (index
+                  (identifier)
+                  (range
+                    (index
+                      (identifier)
+                      (number))))
+                (identifier))
+              (arguments)))))
+      (for
+        (identifier)
+        (range
+          (number)
+          (number))
+        (block
+          (expression_statement
+            (call
+              (identifier)
+              (arguments
+                (identifier)))))))))
