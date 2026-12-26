@@ -3,7 +3,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Channel, Shared } from "std/sync"
+import { Channel, Mutex, Shared } from "std/sync"
 
 /// How a server treats its visitors. Start with `ServerConfig.standard()`, and change what should be different.
 /// The times are in milliseconds, and one day at most.
@@ -15,6 +15,12 @@ pub struct ServerConfig {
     // reads. But the system can wait until the other side has read 1 to 2 MB before it says so. So this has to be
     // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
+    // How many bytes all responses together can have that wait because their visitors read too slowly. Above it, the
+    // server closes the connections of those who have shown no progress for the longest time, but only after at least
+    // 2 seconds without any. If nobody is that silent, a new large response becomes a 503. The system reports only in
+    // steps of up to 1 to 2 MB what somebody has read, so a very slow visitor can look silent too. What
+    // `Response.shared_file` sends doesn't count, because it is in memory only once.
+    pub max_waiting_bytes: usize
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.
     pub shutdown_timeout_ms: int
@@ -30,6 +36,7 @@ pub struct ServerConfig {
             limits: Limits.standard(),
             read_timeout_ms: 60000,
             write_timeout_ms: 60000,
+            max_waiting_bytes: standard_waiting_bytes(),
             shutdown_timeout_ms: 5000,
             max_requests_per_conn: 0,
             handle_signals: true,
@@ -46,6 +53,10 @@ pub struct ServerConfig {
         }
     }
 }
+
+/// This is the one place where a quarter of the memory of the computer or container goes in, as soon as a program can
+/// ask for that.
+fn standard_waiting_bytes() -> usize { return 1073741824 }
 
 fn check_time(name: &str, value: int, least: int) fails str {
     if value < least || value > MOST_MS { fail f"`{name}` has to be from {least} to {MOST_MS}" }
@@ -77,7 +88,7 @@ pub fn serve_with(
     handler: fn(&Request) -> Response,
 ) fails str {
     let listener = try net.TcpListener.bind(host, port)
-    try run(Site(app: handler, answer: answer_with_function, config: config), listener)
+    try run(handler, answer_with_function, config, listener)
 }
 
 /// A server with a function for each kind of page:
@@ -175,7 +186,7 @@ pub struct Server {
     /// a free one, and ask `listener.port()` which one it is.
     pub fn listen_on(self, listener: net.TcpListener) fails str {
         let config = self.config.copy()
-        try run(Site(app: self, answer: answer_with_server, config: config), listener)
+        try run(self, answer_with_server, config, listener)
     }
 }
 
@@ -265,7 +276,7 @@ pub struct ServerWith[S] {
     /// See `Server.listen_on`.
     pub fn listen_on(self, listener: net.TcpListener) fails str {
         let config = self.config.copy()
-        try run(Site(app: self, answer: answer_with_state[S], config: config), listener)
+        try run(self, answer_with_state[S], config, listener)
     }
 }
 
@@ -292,10 +303,18 @@ struct Site[A] {
     app: A
     answer: fn(&A, &mut Request) -> Response
     config: ServerConfig
+    waiting: Mutex[Waiting]
 }
 
-fn run[A](site: Site[A], listener: net.TcpListener) fails str {
-    try site.config.check()
+fn run[A](
+    app: A,
+    answer: fn(&A, &mut Request) -> Response,
+    config: ServerConfig,
+    listener: net.TcpListener,
+) fails str {
+    try config.check()
+    let waiting = sync.mutex(Waiting.new(config.max_waiting_bytes))
+    let site = Site(app: app, answer: answer, config: config, waiting: waiting)
     if listener.port() == 0u16 { fail str("the listener is closed") }
     if site.config.handle_signals { try net.stop_on_signals() }
     let last_ms = site.config.shutdown_timeout_ms
@@ -339,6 +358,15 @@ struct Unsent {
     // Whether the connection goes on after this answer.
     keep_open: bool
 
+    /// How much memory it needs that no other answer uses.
+    fn own_size(&self) -> usize {
+        let body = &self.body else { return self.start.len() }
+        when body {
+            Bytes(content) { return self.start.len() + content.len() }
+            Shared(_) { return self.start.len() }
+        }
+    }
+
     fn size(&self) -> usize {
         let body = &self.body else { return self.start.len() }
         return self.start.len() + body.len()
@@ -381,7 +409,7 @@ struct Unsent {
 /// reason as `Half`.
 struct Reading[A] {
     half: Half[A]
-    unsent: Unsent
+    ticket: Ticket
     // When they must have read something, in nanoseconds.
     ends_at: int
     // How much had gone out when that was noticed the last time.
@@ -533,9 +561,10 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             let limit_ms = half.visitor.site.get().config.write_timeout_ms
             let moving_ms = limit_ms < 4 * MOVING_MS ? limit_ms / 4 : MOVING_MS
             let from = unsent.sent
+            let ticket = keep_waiting(&half.visitor.site.get().waiting, unsent, now) else { return }
             let reading = Reading(
                 half: half,
-                unsent: unsent,
+                ticket: ticket,
                 ends_at: now + limit_ms * 1000000,
                 from: from,
                 moves_until: now + moving_ms * 1000000,
@@ -556,19 +585,24 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
     let mut stream = stream
     let mut reading = reading
     let limit_ms = reading.half.visitor.site.get().config.write_timeout_ms
+    // If it isn't there any more, others needed the room.
+    let mut unsent = reading.ticket.take() else { return }
+    let before = unsent.sent
     let mut is_done = false
     when reason {
-        Ready | TimedOut { is_done = reading.unsent.send_some(&mut stream) else _ { return } }
+        Ready | TimedOut { is_done = unsent.send_some(&mut stream) else _ { return } }
         Stopped {
             // Nobody can wait without a task any more.
-            reading.unsent.send_all(&mut stream, limit_ms) else _ { return }
+            unsent.send_all(&mut stream, limit_ms) else _ { return }
             is_done = true
         }
         _ { return }
     }
+    let keep_open = unsent.keep_open
     if !is_done {
         let now = clock.monotonic_ns()
-        let sent = reading.unsent.sent
+        let sent = unsent.sent
+        reading.ticket.put_back(unsent, sent > before, now)
         if reading.is_moving {
             reading.from = sent
             reading.is_moving = now < reading.moves_until
@@ -584,8 +618,8 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         }
         return
     }
-    let keep_open = reading.unsent.keep_open
     let mut half = reading.half
+    reading.ticket.close()
     if !keep_open || net.stopping() {
         wait_for(stream, half, Next.End)
     } else if half.reader.has_started() {
@@ -665,7 +699,10 @@ fn answer_all[A](
             Turn(site: site, request: request),
         ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
         half.visitor.count += 1
-        let response = answer.response
+        let mut response = answer.response
+        if !is_head && response.is_large() && is_too_much(&site.waiting, response.body.len()) {
+            response = Response.error(Status.ServiceUnavailable)
+        }
         let keep_open = answer.keep_open &&
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()

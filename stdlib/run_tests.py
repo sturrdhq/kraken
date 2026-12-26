@@ -4303,8 +4303,10 @@ def refused(kraken, folder, name, code, want):
 class RunningServer:
     """Runs fuzz_server.kr. The times are in milliseconds."""
 
-    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None, tasks=None):
-        command = [program, *map(str, (read, write, shutdown, most) + ((tasks,) if tasks else ()))]
+    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None, tasks=None, waiting=None):
+        # 0 tasks are the usual number.
+        more = (tasks or 0, waiting) if waiting else (tasks,) if tasks else ()
+        command = [program, *map(str, (read, write, shutdown, most) + more)]
         if files:
             command = ["sh", "-c", f'ulimit -n {files}; exec "$0" "$@"', *command]
         self.has_leaks = program.endswith("-leaks")
@@ -4879,6 +4881,87 @@ def unread_replies(program):
     return server.end() or problem
 
 
+def waiting_limit(program):
+    """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
+    after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything."""
+    size = 3_000_000
+    large, huge = (f"GET /large/{n} HTTP/1.0\r\n\r\n".encode() for n in (size, 30_000_000))
+    normal, want, problem = b"GET /echo/b HTTP/1.0\r\n\r\n", some_bytes(size), None
+    server = RunningServer(program, waiting=20_000_000)
+    # One that is larger than the limit still goes out if no other waits.
+    if len(server.ask(huge).partition(b"\r\n\r\n")[2]) != 30_000_000:
+        problem = "an answer that is larger than the limit didn't arrive, although no other waited"
+
+    def ask_silently(count):
+        """Asks for so many large answers without reading them, and returns the visitors and how many got a 503."""
+        visitors = [server.connect() for _ in range(count)]
+        for visitor in visitors:
+            visitor.sendall(large)
+        return visitors, sum(visitor.recv(12)[9:] == b"503" for visitor in visitors)
+
+    start = time.monotonic()
+    silent, refused = ask_silently(20)
+    # 6 have room. A task that is still sending its answer for the first time isn't counted yet, so it can be more.
+    is_soon = time.monotonic() - start < 1.5
+    if is_soon and not 1 <= refused <= 14:
+        problem = problem or f"{refused} of 20 large answers were refused instead of about 14"
+    if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
+        problem = problem or "a wrong small answer while too many large ones wait"
+    time.sleep(max(0, start + 3 - time.monotonic()))
+    # These take the place of those who have been silent. They read, so they get everything.
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for _ in range(3):
+            got = list(pool.map(server.ask, [large] * 4))
+            if any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
+                problem = problem or f"somebody who reads got only {min(map(len, got))} bytes while others are silent"
+    more, _ = ask_silently(6)
+    # At least some of the first ones have lost their answers for these, and all others get theirs.
+    lost = sum(len(receive_until_closed_or_quiet(visitor)) < size for visitor in silent)
+    if lost <= refused:
+        problem = problem or "nobody who was silent has lost an answer"
+    # When they leave, there is room again.
+    for visitor in silent + more:
+        visitor.close()
+    time.sleep(0.5)
+    last, refused = ask_silently(3)
+    if refused:
+        problem = problem or "there is no room again after the others have left"
+    for visitor in last:
+        visitor.close()
+    problem = server.stop() or problem
+    if problem:
+        return problem
+
+    # Small answers count too, as soon as they have to wait. Here each visitor has one with 60 KB, and 16 have room.
+    server = RunningServer(program, waiting=1_000_000)
+    visitors = [server.connect() for _ in range(40)]
+    for visitor in visitors:
+        visitor.sendall(b"GET /large/60000 HTTP/1.1\r\nhost: a\r\n\r\n" * 150)
+    time.sleep(1)
+    if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
+        problem = "a wrong small answer while too many small ones wait"
+    whole = sum(len(receive_until_closed_or_quiet(visitor)) > 150 * 60_000 for visitor in visitors)
+    # Those who are read here stop waiting, and then others have room.
+    if not 10 <= whole < 40:
+        problem = problem or f"{whole} of 40 visitors who began to read late got all small answers"
+    for visitor in visitors:
+        visitor.close()
+    return server.stop() or problem
+
+
+def receive_until_closed_or_quiet(visitor):
+    """What arrives until the end, or until nothing has come for a second."""
+    got, before = bytearray(), visitor.gettimeout()
+    visitor.settimeout(1)
+    try:
+        while part := visitor.recv(1_000_000):
+            got += part
+    except OSError:
+        pass
+    visitor.settimeout(before)
+    return bytes(got)
+
+
 def receive_until_closed(visitor):
     """What arrives until the end, also if the other side has thrown the rest away."""
     got = bytearray()
@@ -5340,6 +5423,7 @@ def main():
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
+            jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)
             jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
             jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)

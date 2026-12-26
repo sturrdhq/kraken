@@ -1,0 +1,160 @@
+import { BTreeMap } from "collections"
+import "std/clock"
+import { Mutex } from "std/sync"
+
+/// How long a visitor has shown no progress before the server may drop their answer. Before that, somebody who reads
+/// could look the same.
+const SILENT_MS: int = 2000
+
+/// The answers of all visitors who have to read before the rest can be sent. They are in one place, so that the server
+/// can drop some of them when they need too much memory together. A connection that waits can't be closed by another
+/// task. It finds out that its answer is gone when it wakes up.
+///
+/// The system reports only in steps of up to 1 to 2 MB what somebody has read. So a visitor with 50 KB/s can look
+/// silent for 20 seconds or more, and then lose the answer too when there is too much. Those who really read nothing
+/// are usually silent for longer, and go first.
+struct Waiting {
+    most: usize
+    bytes: usize
+    next: int
+    // The one without progress for the longest time comes first.
+    answers: BTreeMap[int, Kept]
+
+    fn new(most: usize) -> Waiting {
+        return Waiting(most: most, bytes: 0, next: 0, answers: BTreeMap.new())
+    }
+
+    /// Drops silent ones until there is room for so many bytes. Returns whether there is.
+    fn make_room(&mut self, size: usize, now: int, dropped: &mut [Unsent]) -> bool {
+        // One answer that is larger than everything can still go out alone.
+        while self.bytes > 0 && self.bytes + size > self.most {
+            let mut oldest: int? = none
+            for entry in self.answers.iter() {
+                if now - entry.value.moved_at < SILENT_MS * 1000000 { break }
+                // A task is sending the others right now.
+                if entry.value.unsent.is_some() {
+                    oldest = *entry.key
+                    break
+                }
+            }
+            let mut kept = self.answers.remove(&(oldest else { return false })) else {
+                return false
+            }
+            self.bytes -= kept.size
+            dropped.push(kept.unsent.take() else { return false })
+        }
+        return true
+    }
+
+    fn add(&mut self, kept: Kept) -> int {
+        let number = self.next
+        self.next += 1
+        self.bytes += kept.size
+        let _ = self.answers.insert(number, kept)
+        return number
+    }
+}
+
+struct Kept {
+    // It is `none` while a task sends it.
+    unsent: Unsent?
+    size: usize
+    // When the system has taken some of it the last time, in nanoseconds.
+    moved_at: int
+}
+
+/// Stands for one answer in `Waiting`. When it goes away, the answer goes too, and there is room for others.
+struct Ticket {
+    waiting: Mutex[Waiting]
+    number: int
+
+    auto fn close(self) {
+        // The memory is only freed here, after the lock, so that others don't wait for that.
+        let _kept = self.waiting.with_lock_with(self.number, forget)
+    }
+
+    /// Takes the answer out to send more of it, or returns `none` if it has been dropped.
+    fn take(&self) -> Unsent? { return self.waiting.with_lock_with(self.number, take_out) }
+
+    /// Puts back what is left. `moved` says whether the system has taken some of it.
+    fn put_back(&mut self, unsent: Unsent, moved: bool, now: int) {
+        let back = Back(number: self.number, unsent: unsent, moved: moved, now: now)
+        self.number = self.waiting.with_lock_with(back, put_in)
+    }
+}
+
+/// Keeps an answer that has to wait. If there is no room for it, it returns `none`, and the answer is gone.
+fn keep_waiting(waiting: &Mutex[Waiting], unsent: Unsent, now: int) -> Ticket? {
+    let kept = Kept(size: unsent.own_size(), unsent: unsent, moved_at: now)
+    let entered = waiting.with_lock_with(kept, enter)
+    let number = entered.number else { return none }
+    return Ticket(waiting: waiting.clone_handle(), number: number)
+}
+
+/// Whether there is no room for one more answer of this size, also after dropping silent ones.
+fn is_too_much(waiting: &Mutex[Waiting], size: usize) -> bool {
+    let room = waiting.with_lock_with(Wish(size: size, now: clock.monotonic_ns()), look_for_room)
+    return !room.is_there
+}
+
+// What the functions below get and return. `dropped` is only freed after the lock.
+struct Wish {
+    size: usize
+    now: int
+}
+
+struct Room {
+    is_there: bool
+    dropped: [Unsent]
+}
+
+struct Entered {
+    number: int?
+    dropped: [Unsent]
+    refused: Kept?
+}
+
+struct Back {
+    number: int
+    unsent: Unsent
+    moved: bool
+    now: int
+}
+
+fn look_for_room(waiting: &mut Waiting, wish: Wish) -> Room {
+    let mut dropped: [Unsent] = []
+    let is_there = waiting.make_room(wish.size, wish.now, &mut dropped)
+    return Room(is_there: is_there, dropped: dropped)
+}
+
+fn enter(waiting: &mut Waiting, kept: Kept) -> Entered {
+    let mut dropped: [Unsent] = []
+    if !waiting.make_room(kept.size, kept.moved_at, &mut dropped) {
+        return Entered(number: none, dropped: dropped, refused: kept)
+    }
+    return Entered(number: waiting.add(kept), dropped: dropped, refused: none)
+}
+
+fn take_out(waiting: &mut Waiting, number: int) -> Unsent? {
+    let kept = waiting.answers.get_mut(&number) else { return none }
+    return kept.unsent.take()
+}
+
+fn put_in(waiting: &mut Waiting, back: Back) -> int {
+    if !back.moved {
+        let kept = waiting.answers.get_mut(&back.number) else { return back.number }
+        kept.unsent = back.unsent
+        return back.number
+    }
+    let mut kept = waiting.answers.remove(&back.number) else { return back.number }
+    waiting.bytes -= kept.size
+    kept.unsent = back.unsent
+    kept.moved_at = back.now
+    return waiting.add(kept)
+}
+
+fn forget(waiting: &mut Waiting, number: int) -> Kept? {
+    let kept = waiting.answers.remove(&number) else { return none }
+    waiting.bytes -= kept.size
+    return kept
+}
