@@ -183,6 +183,11 @@ pub enum Type {
         mutable: bool,
         inner: Box<Type>,
     },
+    /// `*T` or `*mut T`, a pointer that C uses. Kraken can only pass it on.
+    CPtr {
+        mutable: bool,
+        inner: Box<Type>,
+    },
     Range(Box<Type>),
     /// Unhandled result of calling a `fails` function; must be unwrapped with `else` or `try`.
     Fallible {
@@ -205,7 +210,7 @@ pub fn is_view(ty: &Type) -> bool {
 /// True for an optional that is a single pointer in C, which is `NULL` for `none`. A `&[T]` has two parts, so a
 /// `(&[T])?` is a struct like other optionals.
 pub fn is_nullable_pointer(ty: &Type) -> bool {
-    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }) && !is_view(inner))
+    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. } | Type::CPtr { .. }) && !is_view(inner))
 }
 
 /// True for the data of a `&[u8]` or a `&u8`. Because of `text.bytes()`, such a pointer can also lead into
@@ -239,6 +244,14 @@ impl Type {
     #[allow(dead_code)]
     pub fn is_float(&self) -> bool {
         matches!(self, Self::Float(_))
+    }
+
+    /// True for `*T`, `*mut T`, and for both with a `?`, where null is `none`.
+    pub fn is_c_pointer(&self) -> bool {
+        match self {
+            Type::Optional(inner) => matches!(**inner, Type::CPtr { .. }),
+            ty => matches!(ty, Type::CPtr { .. }),
+        }
     }
 
     /// True for `str` and `&str`.
@@ -282,7 +295,7 @@ impl Type {
         match self {
             Self::Error => true,
             Self::List(t) | Self::Array(t, _) | Self::Optional(t) | Self::Range(t) => t.is_error(),
-            Self::Ref { inner, .. } => inner.is_error(),
+            Self::Ref { inner, .. } | Self::CPtr { inner, .. } => inner.is_error(),
             Self::Map(a, b) | Self::Fallible { ok: a, err: b } => a.is_error() || b.is_error(),
             Self::Fn(f) => f.types().any(Self::is_error),
             _ => false,
@@ -373,6 +386,13 @@ impl fmt::Display for Type {
             Self::Optional(inner) => write!(f, "{}?", inner.before_more()),
             Self::Ref { mutable, inner } => {
                 let prefix = if *mutable { "&mut " } else { "&" };
+                match inner.as_ref() {
+                    Self::Optional(_) => write!(f, "{prefix}({inner})"),
+                    _ => write!(f, "{prefix}{inner}"),
+                }
+            }
+            Self::CPtr { mutable, inner } => {
+                let prefix = if *mutable { "*mut " } else { "*" };
                 match inner.as_ref() {
                     Self::Optional(_) => write!(f, "{prefix}({inner})"),
                     _ => write!(f, "{prefix}{inner}"),
@@ -1068,6 +1088,10 @@ pub struct TypeRegistry {
     pub auto_close: HashSet<String>,
     /// The types with an `equals`, by the name they are declared with.
     pub own_equals: HashSet<String>,
+    /// The structs that only C knows.
+    pub c_structs: HashSet<String>,
+    /// The functions that are written in C.
+    pub c_functions: HashSet<String>,
 }
 
 /// See `TypeRegistry::compared`.
@@ -1330,6 +1354,7 @@ impl TypeRegistry {
             | Type::Fn(_)
             | Type::Unknown
             | Type::Error => true,
+            Type::CPtr { .. } => true,
             Type::Ref { mutable, .. } => !mutable,
             Type::Optional(inner) | Type::Array(inner, _) => self.is_auto_copy(inner),
             Type::Struct(name) => self.stand_ins.contains(name),
@@ -1452,6 +1477,7 @@ impl TypeRegistry {
             | Type::Fn(_)
             | Type::Unknown
             | Type::Error => true,
+            Type::CPtr { .. } => true,
             Type::Ref { mutable, .. } => !mutable,
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.can_explicit_copy_inner(inner, visited)
@@ -2462,7 +2488,7 @@ impl TypeRegistry {
     pub fn nesting(&self, ty: &Type) -> usize {
         match ty {
             Type::List(t) | Type::Array(t, _) | Type::Optional(t) | Type::Range(t) => 1 + self.nesting(t),
-            Type::Ref { inner, .. } => 1 + self.nesting(inner),
+            Type::Ref { inner, .. } | Type::CPtr { inner, .. } => 1 + self.nesting(inner),
             Type::Map(k, v) => 1 + self.nesting(k).max(self.nesting(v)),
             Type::Struct(n) | Type::Enum(n) => {
                 let args = self.instances.get(n).map(|(_, args)| args.as_slice()).unwrap_or_default();
@@ -2528,6 +2554,23 @@ impl TypeRegistry {
     /// Otherwise the same code would mean something else for `int` than for `str`.
     pub fn copies_item(&self, ty: &Type, site: Span) -> bool {
         self.is_auto_copy(ty) && !self.pointer_sites.contains(&site)
+    }
+
+    /// Whether a value of this type has a pointer of C in it, also behind a `&`.
+    pub fn holds_c_pointer(&self, ty: &Type) -> bool {
+        self.finds_c_pointer(ty, &mut HashSet::new())
+    }
+
+    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::CPtr { .. } => true,
+            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited),
+            _ => {
+                let mut found = false;
+                self.for_each_part(ty, visited, &mut |part, visited| found |= self.finds_c_pointer(part, visited));
+                found
+            }
+        }
     }
 
     /// Collects every `U` reachable through a mutable reference (`&mut U`) inside `ty`,
@@ -2624,6 +2667,7 @@ impl TypeRegistry {
             Type::Int(IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize)
             | Type::Float(FloatType::F64)
             | Type::Fn(_)
+            | Type::CPtr { .. }
             | Type::Ref { .. } => Some(8),
             Type::Int(IntType::I128 | IntType::U128) | Type::StrView | Type::Range(_) => Some(16),
             Type::Str | Type::List(_) => Some(24),

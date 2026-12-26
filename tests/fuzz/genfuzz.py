@@ -7,6 +7,7 @@ Then, for each program:
 Usage: genfuzz.py <kraken> <out> <seed> <count> [seconds]"""
 import sys,os,re,random,subprocess,time
 from concurrent.futures import ThreadPoolExecutor
+from ask import QUIET,ends,lost
 print('',end='')
 K,OUT,SEED,N=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); LIMIT=float(sys.argv[5]) if len(sys.argv)>5 else 50
 os.makedirs(OUT,exist_ok=True); T0=time.time()
@@ -365,10 +366,10 @@ def program(seed):
     check(path,src,X)
     return seed,kind,n,note
 def run(path,asan):
-    c=subprocess.run([K,'emit-c',path],capture_output=True,text=True)
+    t=open(path).read(); open(path,'w').write(ends(t)); c=subprocess.run([K,'emit-c',path],capture_output=True,text=True); open(path,'w').write(t)
     if c.returncode: return 'EMIT FAIL',(c.stderr or c.stdout)[:200]
     open(path+'.c','w').write(c.stdout); exe=path[:-3]
-    q=subprocess.run(['clang','-w','-std=c11','-fwrapv']+(['-O1','-fsanitize=address,undefined'] if asan else ['-O0'])+[path+'.c','-o',exe,'-lm'],capture_output=True,text=True)
+    q=subprocess.run(['clang',*QUIET,'-std=c11','-fwrapv']+(['-O1','-fsanitize=address,undefined'] if asan else ['-O0'])+[path+'.c','-o',exe,'-lm'],capture_output=True,text=True)
     if q.returncode: return 'C ERROR',q.stderr[:300]
     try: x=subprocess.run([exe],capture_output=True,text=True,timeout=10)
     except subprocess.TimeoutExpired: return 'SLOW',''
@@ -376,6 +377,7 @@ def run(path,asan):
     m=re.search(r'AddressSanitizer: (\S+)|runtime error: (.*)',x.stderr)
     if m: return 'MEMORY BUG',m[0]
     if x.returncode and 'kraken panic' not in x.stderr: return 'EXIT',f'{x.returncode} '+x.stderr[:200]
+    if lost(x): return 'EXIT',lost(x)
     return ('panic' if x.returncode else 'ok'),x.stdout
 with ThreadPoolExecutor(int(os.environ.get("THREADS","4"))) as ex: rs=[x for x in ex.map(one,range(SEED,SEED+N)) if x]
 from collections import Counter

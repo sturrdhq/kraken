@@ -1,5 +1,7 @@
 # Generates random Kraken functions, keeps the ones the checker accepts, runs them together under ASan.
 import random,subprocess,sys,os,re,concurrent.futures as cf
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from ask import QUIET,lost
 K,out,seed,n=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); os.makedirs(out,exist_ok=True)
 PRE='''struct U {
     name: str
@@ -173,18 +175,19 @@ def chk(sd):
     return sd,None,re.sub(r'`[^`]*`','`_`',(re.search('error: .*',c.stderr+c.stdout) or [''])[0])
 def run(b):
     name,fs=b; f=f'{out}/{name}.kr'
-    open(f,'w').write(PRE+''.join(x.replace('NAME',f't{sd}') for sd,x in fs)+'fn main() {\n'+''.join(f'    print("#{sd}"); t{sd}()\n' for sd,_ in fs)+'}\n')
+    open(f,'w').write(PRE+''.join(x.replace('NAME',f't{sd}') for sd,x in fs)+'fn main() {\n'+''.join(f'    print("#{sd}"); t{sd}()\n' for sd,_ in fs)+'    print("end")\n}\n')
     e=subprocess.run([K,'emit-c',f],capture_output=True,text=True)
     if e.returncode:return name,'EMIT '+(e.stderr+e.stdout)[:300]
     open(f'{out}/{name}.c','w').write(e.stdout); rs=[]
     for tag,fl in(('asan',['-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=undefined']),('o3',['-O3'])):
-        c=subprocess.run(['/usr/bin/clang','-std=c11','-fwrapv','-w',*(['-include',os.path.dirname(os.path.abspath(__file__))+'/track.h'] if tag=='asan' else []),*fl,'-o',f'{out}/{name}.{tag}',f'{out}/{name}.c'],capture_output=True,text=True)
+        c=subprocess.run(['/usr/bin/clang','-std=c11','-fwrapv',*QUIET,*(['-include',os.path.dirname(os.path.abspath(__file__))+'/track.h'] if tag=='asan' else []),*fl,'-o',f'{out}/{name}.{tag}',f'{out}/{name}.c'],capture_output=True,text=True)
         if c.returncode:return name,'CERR '+' | '.join(re.findall('error: .*',c.stderr)[:3])
         try:rs.append(subprocess.run([f'{out}/{name}.{tag}'],capture_output=True,text=True,errors='replace',timeout=15))
         except subprocess.TimeoutExpired:return name,'TIMEOUT '+tag
     a,o=rs; last=(re.findall(r'^#(\d+)$',a.stdout,re.M) or ['?'])[-1]
     if a.returncode: return name,f't{last} exit {a.returncode} '+(re.search('ERROR: .*?(?= on )|runtime error.*|kraken panic.*',a.stderr) or [a.stderr[:200]])[0]
     if 'LEAKED' in a.stderr: return name,a.stderr.strip()[:80]
+    if lost(a): return name,lost(a)
     if a.stdout!=o.stdout:return name,'O3 DIFFERS'
     return name,''
 from collections import Counter

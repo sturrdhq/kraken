@@ -188,6 +188,9 @@ impl<'a> FnChecker<'a> {
 
     /// `value.field`, where the type of the value has no such field.
     pub(super) fn no_field(&self, ty: &Type, field: &Ident) -> Diagnostic {
+        if let Type::CPtr { .. } = ty {
+            return c_types::only_c_reads(ty, field.span);
+        }
         let name = &field.name;
         let found =
             Diagnostic::error(format!("`{ty}` has no field `{name}`"), field.span).with_code("no-such-member");
@@ -465,6 +468,9 @@ impl<'a> FnChecker<'a> {
             let text = value.and_then(Expr::short_text).unwrap_or("...".to_string());
             let change = if can_edit { format!(", or change `{name}` to `&str`") } else { String::new() };
             return Some(format!("pass an owned string with `str({text})`{change}"));
+        }
+        if let Some(help) = self.c_conversion(expected, &actual.ty) {
+            return Some(help);
         }
         if expected.is_numeric() && actual.ty.is_numeric() {
             return Some(format!("convert explicitly with `as {expected}`"));

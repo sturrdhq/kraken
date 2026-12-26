@@ -3,7 +3,7 @@ floats (also NaN and -0.0), `bool`, `char` and `&str`. What `==` gives is compar
 parts of lists and of fixed arrays, and for copies, which must also stay the same when the other list changes. The programs run
 with memory checks. Usage: eqfuzz.py <kraken> <out> <seed> <count>, with 12 pairs of values for each of `count`."""
 import random,subprocess,sys,os,concurrent.futures as cf
-from ask import ask,run
+from ask import ask,run, QUIET
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h'); NAN=float('nan')
 # Values that differ in a single byte, or that are equal with different bytes.
 PLAIN={'u8':[0,1,255],'i8':[0,-1,-128],'i16':[0,256,-1],'u32':[0,1<<24,1],'u64':[0,1<<56,(1<<64)-1],'i128':[0,1<<64,-(1<<127),1],'u128':[0,1<<120,(1<<128)-1],
@@ -151,7 +151,7 @@ def batch(seed):
     if wrong: return seed,0,0,wrong
     if q.returncode: return seed,0,0,'REFUSED '+q.stderr[:300]
     open(p+'.c','w').write(q.stdout)
-    c=subprocess.run(['clang','-std=c11','-fwrapv','-w',r.choice(['-O0','-O1']),'-include','stdlib.h','-include','stdio.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
+    c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,r.choice(['-O0','-O1']),'-include','stdlib.h','-include','stdio.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,0,0,'CLANG '+c.stderr[:500]
     q,wrong=run(p)
     if wrong: return seed,0,0,wrong

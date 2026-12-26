@@ -1,6 +1,8 @@
 # Random functions that use text-keyed maps with every kind of key. Accepted ones run under ASan with leak tracking.
 import random,subprocess,sys,os,re,concurrent.futures as cf
 from collections import Counter
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from ask import QUIET,lost
 K,out,seed,n=os.path.abspath(sys.argv[1]),os.path.abspath(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]); os.makedirs(out,exist_ok=True)
 TR=os.path.dirname(os.path.abspath(__file__))+'/track.h'
 PRE='''struct U {
@@ -78,19 +80,20 @@ def chk(sd):
 def run(b):
     # Each function runs in its own process (argument = number), so a missing-key panic stops only that one.
     name,fs=b; f=f'{out}/{name}.kr'
-    open(f,'w').write(PRE+''.join(x.replace('NAME',f't{sd}') for sd,x in fs)+'fn main() {\n'+''.join(f'    t{sd}()\n' for sd,_ in fs)+'}\n')
+    open(f,'w').write(PRE+''.join(x.replace('NAME',f't{sd}') for sd,x in fs)+'fn main() {\n'+''.join(f'    t{sd}()\n' for sd,_ in fs)+'    print("end")\n}\n')
     e=subprocess.run([K,'emit-c',f],capture_output=True,text=True)
     if e.returncode:return [f'{name} EMIT '+(e.stderr+e.stdout)[:200]]
     c=e.stdout
     for sd,_ in fs: c=re.sub(rf'^(\s+)(kr_fn_t{sd}\(\));',rf'\1if (atoi(getenv("T")) == {sd}) \2;',c,flags=re.M)
     open(f'{out}/{name}.c','w').write(c)
-    x=subprocess.run(['/usr/bin/clang','-std=c11','-fwrapv','-w','-include','stdlib.h','-include',TR,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined','-o',f'{out}/{name}.bin',f'{out}/{name}.c'],capture_output=True,text=True)
+    x=subprocess.run(['/usr/bin/clang','-std=c11','-fwrapv',*QUIET,'-include','stdlib.h','-include',TR,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=undefined','-o',f'{out}/{name}.bin',f'{out}/{name}.c'],capture_output=True,text=True)
     if x.returncode:return [f'{name} CERR '+' | '.join(re.findall('error: .*',x.stderr)[:2])]
     res=[]
     for sd,_ in fs:
         a=subprocess.run([f'{out}/{name}.bin'],capture_output=True,text=True,errors='replace',timeout=30,env={**os.environ,'T':str(sd),'ASAN_OPTIONS':'detect_leaks=0:symbolize=0'})
         if 'kraken panic' in a.stderr and 'AddressSan' not in a.stderr: res.append('panic'); continue
         m=re.search(r'AddressSanitizer: ([\w-]+)|runtime error.*|LEAKED.*',a.stderr)
+        if lost(a): res.append(f't{sd} '+lost(a)); continue
         res.append(f't{sd} {m[0]}' if m else ('ran' if a.returncode==0 else f't{sd} exit {a.returncode} {a.stderr[:80]}'))
     return res
 with cf.ThreadPoolExecutor(5) as ex:
