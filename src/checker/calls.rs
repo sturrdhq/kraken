@@ -376,6 +376,7 @@ impl<'a> FnChecker<'a> {
                     came_in: None,
                     in_new: 0,
                     new_value: None,
+                    held_in: None,
                     mutable: false,
                     span,
                 });
@@ -695,6 +696,7 @@ impl<'a> FnChecker<'a> {
                             came_in: None,
                             in_new: 0,
                             new_value: None,
+                            held_in: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -1027,7 +1029,7 @@ impl<'a> FnChecker<'a> {
         let came_in = Some(Rc::new(holder.clone()));
         for b in borrows {
             let came_in = came_in.clone();
-            push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, span, ..b });
+            push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, held_in: None, span, ..b });
         }
         Some((depth, out))
     }
@@ -1206,6 +1208,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let targets = self.reachable_mut_targets(&infos[param]);
+        self.can_be_moved_in(&targets);
         self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
@@ -1245,6 +1248,22 @@ impl<'a> FnChecker<'a> {
                             through.forget(t.target);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// A call can move the pointers in the data at `targets`, but only within that data.
+    pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry]) {
+        for to in targets {
+            if self.stand_in_param(to.target).is_some() {
+                continue;
+            }
+            let var = &mut self.vars[to.target];
+            let path: &[String] = if to.through || to.new_value.is_some() { &[] } else { &to.fields };
+            for b in &mut var.holds_borrows {
+                if b.held_in.as_ref().is_some_and(|held| held.ty != var.ty || held.path.starts_with(path)) {
+                    b.held_in = HeldIn::new(&var.ty, path.to_vec());
                 }
             }
         }
@@ -1292,7 +1311,13 @@ impl<'a> FnChecker<'a> {
         }
         let var = &mut self.vars[to.target];
         var.value_depth = var.value_depth.max(depth);
-        let kept: Vec<BorrowEntry> = borrows.iter().map(BorrowEntry::kept).collect();
+        let path: &[String] = if to.through || to.new_value.is_some() { &[] } else { &to.fields };
+        let part = match holders {
+            [one] if !to.deep && !to.through && to.new_value.is_none() => one,
+            _ => &Type::Error,
+        };
+        let ty = var.ty.clone();
+        let kept: Vec<BorrowEntry> = borrows.iter().map(|b| b.kept().put_in(&ty, path, part)).collect();
         if is_new && self.registry.keeps_several_pointers(&var.ty) {
             combine_borrows(&mut var.holds_borrows, kept);
         } else {
@@ -1433,6 +1458,13 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// The borrows of a value that becomes the field `field` of a new value of the type `made`.
+    fn pointers_of_field(&self, info: ExprInfo, made: &Type, field: &str) -> Vec<BorrowEntry> {
+        let part = info.ty.clone();
+        let path = [field.to_string()];
+        self.pointers_in(info).into_iter().map(|b| b.put_in(made, &path, &part)).collect()
+    }
+
     /// The borrows of a value that is put in a variable or in another value. If it is one pointer, each
     /// of them stands for one pointer, whatever the value was taken from.
     pub(super) fn pointers_in(&self, info: ExprInfo) -> Vec<BorrowEntry> {
@@ -1496,6 +1528,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
+        let made = Type::Struct(name.to_string());
         let lock_start = self.held();
 
         if all_positional {
@@ -1504,7 +1537,7 @@ impl<'a> FnChecker<'a> {
                 self.report(Diagnostic::error(message, span).with_code("field-count"));
                 return ExprInfo::error();
             }
-            for (arg, (_, fty, _)) in args.iter().zip(&def.fields) {
+            for (arg, (fname, fty, _)) in args.iter().zip(&def.fields) {
                 let mut info = self.check_expr(&arg.value, Some(fty));
                 self.needs_value(&mut info, &arg.value);
                 self.check_assignable_type(fty, &mut info, arg.value.span);
@@ -1512,7 +1545,7 @@ impl<'a> FnChecker<'a> {
                 self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
                 min_write_depth = min_write_depth.min(info.write_depth);
-                combine_borrows(&mut borrows, self.pointers_in(info));
+                combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
             }
         } else {
             let mut provided: HashMap<&str, Span> = HashMap::new();
@@ -1533,7 +1566,7 @@ impl<'a> FnChecker<'a> {
                     self.hold_argument(&info);
                     max_depth = max_depth.max(info.value_depth);
                     min_write_depth = min_write_depth.min(info.write_depth);
-                    combine_borrows(&mut borrows, self.pointers_in(info));
+                    combine_borrows(&mut borrows, self.pointers_of_field(info, &made, fname));
                 } else {
                     let found = Diagnostic::error(format!("`{name}` has no field `{fname}`"), arg.span)
                         .with_code("no-such-member");
