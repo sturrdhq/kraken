@@ -2193,8 +2193,10 @@ impl<'a> FnLowerer<'a> {
                 };
 
                 self.push_scope();
-                self.let_else = value.let_else_block().map(|block| block.span);
-                let Some(val_id) = self.lower_expr_move(value, annotated.as_ref()) else {
+                let around = std::mem::replace(&mut self.let_else, value.let_else_block().map(|block| block.span));
+                let lowered = self.lower_expr_move(value, annotated.as_ref());
+                self.let_else = around;
+                let Some(val_id) = lowered else {
                     self.pop_scope();
                     return;
                 };
