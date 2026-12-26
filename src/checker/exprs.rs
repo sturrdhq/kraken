@@ -51,6 +51,23 @@ impl<'a> FnChecker<'a> {
         self.check_expr_full(expr, None, true, true)
     }
 
+    /// Checks the value before `try` or `else`. If it is a generic call, that can need the type that is `expected`
+    /// after them to work out its own types. For anything else, it would be the wrong type.
+    fn check_before_else(&mut self, inner: &'a Expr, expected: Option<&Type>, as_place: bool) -> ExprInfo {
+        let around = self.call_before_else;
+        let expected = expected.filter(|_| matches!(inner.kind, ExprKind::Call { .. } | ExprKind::Try(_)));
+        if let ExprKind::Call { callee, .. } = &inner.kind {
+            let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
+            self.call_before_else = Some(match &callee.kind {
+                ExprKind::Field { field, .. } => field.span,
+                _ => callee.span,
+            });
+        }
+        let info = self.check_expr_full(inner, expected, true, as_place);
+        self.call_before_else = around;
+        info
+    }
+
     pub(super) fn check_expr_full(
         &mut self,
         expr: &'a Expr,
@@ -219,7 +236,7 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::error()
             }
 
-            ExprKind::Try(inner) => self.check_try_expr(inner, expr.span),
+            ExprKind::Try(inner) => self.check_try_expr(inner, expected, expr.span),
 
             ExprKind::ElseValue { expr: inner, fallback } => {
                 self.check_else_value(inner, fallback, expected, expr.span)
@@ -229,7 +246,7 @@ impl<'a> FnChecker<'a> {
                 expr: inner,
                 binding,
                 block,
-            } => self.check_else_block(inner, binding.as_ref(), block, expr.span),
+            } => self.check_else_block(inner, binding.as_ref(), block, expected, expr.span),
 
             ExprKind::Block(block) => {
                 let (info, _) = self.check_block(block, expected, in_value_pos);
@@ -2143,8 +2160,8 @@ impl<'a> FnChecker<'a> {
         result
     }
 
-    pub(super) fn check_try_expr(&mut self, inner: &'a Expr, span: Span) -> ExprInfo {
-        let mut info = self.check_expr(inner, None);
+    pub(super) fn check_try_expr(&mut self, inner: &'a Expr, expected: Option<&Type>, span: Span) -> ExprInfo {
+        let mut info = self.check_before_else(inner, expected, false);
         if info.ty.is_error() {
             return ExprInfo::error();
         }
@@ -2197,7 +2214,7 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, false, span);
+        let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, false, expected, span);
         if !unwrap_ok {
             let _ = self.check_expr(fallback, expected);
             return ExprInfo::error();
@@ -2235,11 +2252,12 @@ impl<'a> FnChecker<'a> {
         inner: &'a Expr,
         binding: Option<&Ident>,
         block: &'a Block,
+        expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
         let has_binding = binding.is_some();
         let (unwrapped, err_meta, ok) =
-            self.unwrap_else_scrutinee_with_err(inner, has_binding, span);
+            self.unwrap_else_scrutinee_with_err(inner, has_binding, expected, span);
         if !ok {
             self.push_scope();
             if let Some(b) = binding {
@@ -2321,6 +2339,7 @@ impl<'a> FnChecker<'a> {
         &mut self,
         inner: &'a Expr,
         has_err_binding: bool,
+        expected: Option<&Type>,
         span: Span,
     ) -> (ExprInfo, Option<ErrMeta>, bool) {
         // Special form: `&mut n1.next else { ... }` borrows `&mut Node` when `n1.next: Node?` (or `&mut Node?`).
@@ -2382,7 +2401,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        let mut info = self.check_place_no_lock(inner);
+        let mut info = self.check_before_else(inner, expected, true);
         if info.ty.is_error() {
             return (ExprInfo::error(), None, false);
         }

@@ -1824,6 +1824,10 @@ impl<'a> FnChecker<'a> {
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
     /// the expected type. In `let b: Box[Node?] = Box(v: node)`, where the field is a `T?` and `node`
     /// is a `Node?`, that tells `T` is `Node?` and not `Node`.
+    ///
+    /// `before_else` is for a call before `try` or `else`. The expected type is only what is left after them, so
+    /// the result can also be an optional of it. And it only counts if the arguments don't tell the types, or tell
+    /// something that doesn't fit: in `let x: int? = same(5) else 0`, `T` is `int`.
     fn solve_for_result(
         &mut self,
         params: &[String],
@@ -1831,16 +1835,30 @@ impl<'a> FnChecker<'a> {
         args: &[(&TypeExpr, &'a Expr)],
         result: Option<&TypeExpr>,
         expected: Option<&Type>,
+        before_else: bool,
     ) {
         let known = found.clone();
-        self.solve(params, found, args, result, expected);
         let (Some(result), Some(expected)) = (result, expected) else {
+            self.solve(params, found, args, result, expected);
             return;
         };
         let fits = |me: &Self, found: &HashMap<String, Type>| {
-            let ty = me.filled_in(result, found);
+            let ty = match me.filled_in(result, found) {
+                Some(Type::Optional(inner)) if before_else => Some(*inner),
+                ty => ty,
+            };
             ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
         };
+        if before_else {
+            let guessed = self.guessed;
+            self.solve(params, found, args, None, None);
+            if params.iter().all(|p| found.contains_key(p)) && fits(self, found) {
+                return;
+            }
+            self.guessed = guessed;
+            *found = known.clone();
+        }
+        self.solve(params, found, args, Some(result), Some(expected));
         if fits(self, found) {
             return;
         }
@@ -2147,7 +2165,8 @@ impl<'a> FnChecker<'a> {
             _ => Vec::new(),
         };
         let mut found = HashMap::new();
-        self.solve_for_result(&all, &mut found, &written, result, expected);
+        let before_else = member.is_some_and(|m| self.call_before_else == Some(m.span));
+        self.solve_for_result(&all, &mut found, &written, result, expected, before_else);
         let types = self.all_found(template, &params, &found, args, site)?;
         let full = self.type_version(template, types, site);
         match &full {
@@ -2205,7 +2224,8 @@ impl<'a> FnChecker<'a> {
                 .zip(args)
                 .map(|(p, a)| (&p.ty, &a.value))
                 .collect();
-            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
+            let before_else = self.call_before_else == Some(name.span);
+            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before_else);
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
         let sig = self.version_sig(template, owner, types, name, Origin::call(name.span));
