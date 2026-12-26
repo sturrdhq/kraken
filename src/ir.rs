@@ -4943,7 +4943,15 @@ impl<'a> FnLowerer<'a> {
         };
         let (then, other, merge_bb) = if let ExprKind::Let { name, ty, value, .. } = &cond.kind {
             let mut of_else = None;
+            // In `if let x = o { .. }`, `o` only moves if there is something in it. If not, it can get a new value.
+            let kept = match &value.kind {
+                ExprKind::Ident(name) => self.lookup_var(name).and_then(|(_, flag)| flag),
+                _ => None,
+            };
             let found = self.lower_or_else(value, None, true, |me| {
+                if let Some(flag) = kept {
+                    me.emit(IrInst::SetFlag { flag, active: true });
+                }
                 me.push_scope();
                 let (value, is_over, end) = other(me);
                 // The value goes on to what comes after the `if`.

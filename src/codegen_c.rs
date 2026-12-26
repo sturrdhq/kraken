@@ -13614,7 +13614,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     #[test]
     fn if_with_a_variable_runs() {
-        run_programs(include_str!("../tests/programs/if_let_run.txt"), 14);
+        run_programs(include_str!("../tests/programs/if_let_run.txt"), 15);
         // The `xs` in the block has another length.
         let src = "fn one() -> [int]? { return [7] }\nfn main() {\n    let xs = [1, 2, 3]\n    let k = xs.len()\n    \
                    if let xs = one() { for i in 0..k { print(xs[i]) } }\n}";

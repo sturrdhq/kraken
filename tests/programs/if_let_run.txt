@@ -353,6 +353,80 @@ fn main() {
 //> close 9
 //> left true
 //> false
+=== a_variable_that_is_filled_again
+struct Log {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn make(n: int) -> Log? { return n > 0 ? Log(name: f"log{n}") : none }
+
+fn fill(o: &mut (Log?), n: int) { *o = make(n) }
+
+fn in_else(n: int) {
+    let mut o = make(n)
+    if let x = o { print("has", x.name) } else { fill(&mut o, 7) }
+}
+
+fn with_a_pointer(n: int) {
+    let mut o = make(n)
+    if let x = o {
+        print("has", x.name)
+    } else if n == 0 {
+        let p = &mut o
+        *p = make(8)
+        fill(&mut o, 9)
+        if let y = o { print("now", y.name) } else { fill(&mut o, 1) }
+    }
+}
+
+fn after(n: int) {
+    let mut o = make(n)
+    if let x = o {
+        print("has", x.name)
+        return
+    }
+    fill(&mut o, 11)
+    print("after", o.is_some())
+}
+
+fn in_a_loop() {
+    let mut o = make(0)
+    for i in 12..15 {
+        if let x = o {
+            print("round", i, x.name)
+            o = none
+        } else {
+            fill(&mut o, i)
+        }
+    }
+}
+
+fn main() {
+    for n in 0..2 {
+        in_else(n)
+        with_a_pointer(n)
+        after(n)
+    }
+    in_a_loop()
+}
+//> close log7
+//> close log8
+//> now log9
+//> close log9
+//> after true
+//> close log11
+//> has log1
+//> close log1
+//> has log1
+//> close log1
+//> has log1
+//> close log1
+//> round 13 log12
+//> close log12
+//> close log14
+
 === pointers_to_the_inside
 struct Log { name: str }
 
