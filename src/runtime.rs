@@ -1756,6 +1756,9 @@ pub const KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
 
 pub mod sqlite;
 
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub mod awslc;
+
 #[cfg(test)]
 mod std_tests;
 
@@ -1808,10 +1811,10 @@ mod tests {
             fs::write(&c_path, source).unwrap();
             let out = Command::new("clang")
                 .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror"])
-                .args(flags)
                 .arg("-o")
                 .arg(&bin)
                 .arg(&c_path)
+                .args(flags) // on Linux, a library has to come after what needs it
                 .arg("-lm")
                 .output()
                 .expect("clang failed to start");

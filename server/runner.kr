@@ -2,6 +2,8 @@ import "std/clock"
 import "std/exec"
 import "std/fs"
 import "std/path"
+import "std/sync"
+import { Channel, Mutex } from "std/sync"
 import { Formatted, Outcome, Program, Ran, Trouble } from "website"
 
 const COMPILE_TIMEOUT_MS: int = 8000
@@ -18,25 +20,108 @@ const SANDBOX_UID_BASE: int = 20000
 
 const SANDBOX_UID_SPAN: int = 10000
 
-/// Runs and formats playground programs using either the Linux `sandbox` wrapper (`KRAKEN_SANDBOX`)
-/// or direct `kraken` invocation in an isolated temporary directory for local development.
+/// How many programs can be compiled, run or formatted at the same time. In the sandbox, a compiler can use up
+/// to 1 GiB of memory.
+const MAX_JOBS: usize = 2
+
+/// How long a visitor waits for the others before the answer is `Trouble.Busy`.
+const QUEUE_TIMEOUT_MS: int = 10000
+
+/// Runs and formats playground programs, a few at a time. The others wait for their turn.
+///
+/// Waiting for another program keeps a whole thread of the operating system. So each job gets its own thread,
+/// and the ones that answer all other requests stay free.
 pub struct Runner {
-    kraken_bin: str
-    sandbox_bin: str
-    next_uid: int
+    tools: Tools
+    next_uid: Mutex[int]
+    // Has a value for each job that is running.
+    jobs: Channel[bool]
 
     pub fn new(kraken_bin: &str, sandbox_bin: &str) -> Runner {
         let resolved_kraken = resolve_tool(kraken_bin)
         let resolved_sandbox = sandbox_bin.is_empty() ? str("") : resolve_tool(sandbox_bin)
         let offset = ((clock.monotonic_ns() & 0x7FFF) % SANDBOX_UID_SPAN)
         return Runner(
-            kraken_bin: resolved_kraken,
-            sandbox_bin: resolved_sandbox,
-            next_uid: SANDBOX_UID_BASE + offset,
+            tools: Tools(kraken_bin: resolved_kraken, sandbox_bin: resolved_sandbox),
+            next_uid: sync.mutex(SANDBOX_UID_BASE + offset),
+            jobs: sync.channel(MAX_JOBS),
         )
     }
 
-    pub fn run_program(&mut self, program: &Program) -> Ran fails Trouble {
+    pub fn run_program(&self, program: &Program) -> Ran fails Trouble {
+        try self.wait_for_turn()
+        // Only now, so that no other job that is running can have the same user.
+        let uid = self.next_uid.with_lock(take_uid)
+        return when try self.finish(Job.Run(program: program.copy(), uid: uid)) {
+            Ran(ran) { ran }
+            Formatted(_) { fail Trouble.Broken }
+            Failed(trouble) { fail trouble }
+        }
+    }
+
+    pub fn format_program(&self, program: &Program) -> Formatted fails Trouble {
+        try self.wait_for_turn()
+        return when try self.finish(Job.Format(program: program.copy())) {
+            Ran(_) { fail Trouble.Broken }
+            Formatted(formatted) { formatted }
+            Failed(trouble) { fail trouble }
+        }
+    }
+
+    fn wait_for_turn(&self) fails Trouble {
+        if !self.jobs.send_timeout(true, QUEUE_TIMEOUT_MS) { fail Trouble.Busy }
+    }
+
+    /// Does a job on a thread of its own, and lets the next one start. Call `wait_for_turn` first.
+    fn finish(&self, job: Job) -> Done fails Trouble {
+        let answer = sync.channel[Done](1)
+        sync.spawn_os3(do_job, self.tools.copy(), job, answer.clone_handle())
+        let done = answer.recv()
+        let _ = self.jobs.recv()
+        return done else { fail Trouble.Broken }
+    }
+}
+
+enum Job {
+    Run(program: Program, uid: int)
+    Format(program: Program)
+}
+
+enum Done {
+    Ran(ran: Ran)
+    Formatted(formatted: Formatted)
+    Failed(trouble: Trouble)
+}
+
+fn do_job(tools: Tools, job: Job, answer: Channel[Done]) {
+    let done = done_job(&tools, &job) else trouble {
+        let _ = answer.send(Done.Failed(trouble))
+        return
+    }
+    let _ = answer.send(done)
+}
+
+fn done_job(tools: &Tools, job: &Job) -> Done fails Trouble {
+    return when job {
+        Run(program, uid) { Done.Ran(try tools.run_program(program, uid)) }
+        Format(program) { Done.Formatted(try tools.format_program(program)) }
+    }
+}
+
+/// Each job gets the next user, because the sandbox ends everything that the user of a job runs.
+fn take_uid(next: &mut int) -> int {
+    let uid = *next
+    *next = uid + 1 < SANDBOX_UID_BASE + SANDBOX_UID_SPAN ? uid + 1 : SANDBOX_UID_BASE
+    return uid
+}
+
+/// Does one job with either the Linux `sandbox` wrapper (`KRAKEN_SANDBOX`) or direct `kraken` invocation in an
+/// isolated temporary directory for local development.
+struct Tools {
+    kraken_bin: str
+    sandbox_bin: str
+
+    fn run_program(&self, program: &Program, uid: int) -> Ran fails Trouble {
         let tmp = fs.make_temp_dir() else _ { fail Trouble.Broken }
         if self.sandbox_bin.is_empty() {
             let ran = self.run_direct(&tmp, program) else err {
@@ -46,7 +131,7 @@ pub struct Runner {
             remove_tree(&tmp)
             return ran
         }
-        let ran = self.run_sandboxed(&tmp, program) else err {
+        let ran = self.run_sandboxed(&tmp, program, uid) else err {
             remove_tree(&tmp)
             fail err
         }
@@ -54,7 +139,7 @@ pub struct Runner {
         return ran
     }
 
-    pub fn format_program(&self, program: &Program) -> Formatted fails Trouble {
+    fn format_program(&self, program: &Program) -> Formatted fails Trouble {
         let args = [str("fmt"), str("--stdin")]
         let out = exec.run_with_input(
             &self.kraken_bin,
@@ -139,12 +224,11 @@ pub struct Runner {
         )
     }
 
-    fn run_sandboxed(&mut self, tmp: &str, program: &Program) -> Ran fails Trouble {
+    fn run_sandboxed(&self, tmp: &str, program: &Program, uid: int) -> Ran fails Trouble {
         // `docker/sandbox/sandbox.c` expects `DIR/main.kr` -> `DIR/main`.
         let src_path = path.join(tmp, "main.kr")
         fs.write_file(&src_path, &program.code) else _ { fail Trouble.Broken }
 
-        let uid = self.alloc_uid()
         let uid_str = f"{uid}"
 
         let compile_args = [str("compile"), str(tmp), uid_str.copy()]
@@ -219,15 +303,6 @@ pub struct Runner {
             cut: executed.cut,
         )
     }
-
-    fn alloc_uid(&mut self) -> int {
-        let uid = self.next_uid
-        self.next_uid += 1
-        if self.next_uid >= SANDBOX_UID_BASE + SANDBOX_UID_SPAN {
-            self.next_uid = SANDBOX_UID_BASE
-        }
-        return uid
-    }
 }
 
 /// Resolves an explicit relative path (like `target/release/kraken`) to an absolute path so changing
@@ -262,6 +337,14 @@ pub fn remove_tree(dir: &str) {
         }
     }
     remove_quiet(dir)
+}
+
+test "each job gets the next sandbox user, and the first one again after the last" {
+    let next = sync.mutex(SANDBOX_UID_BASE + SANDBOX_UID_SPAN - 2)
+    assert(next.with_lock(take_uid) == 29998)
+    assert(next.with_lock(take_uid) == 29999)
+    assert(next.with_lock(take_uid) == 20000)
+    assert(next.with_lock(take_uid) == 20001)
 }
 
 test "remove_tree deletes nested temporary files cleanly" {
