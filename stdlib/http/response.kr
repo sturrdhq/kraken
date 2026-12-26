@@ -151,6 +151,14 @@ pub struct Response {
         return self.status != Status.NoContent && self.status != Status.NotModified
     }
 
+    /// Whether it has so many bytes of its own that the server first looks if there is room for them.
+    fn is_large(&self) -> bool {
+        when &self.body {
+            Bytes(content) { return content.len() > PART_BYTES && self.has_body() }
+            Shared(_) { return false }
+        }
+    }
+
     /// Returns everything before the body. If `date` isn't empty, it is added as a header.
     fn start(&self, keep_open: bool, date: &str) -> [u8] {
         let mut out: [u8] = []
