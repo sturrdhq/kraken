@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 const MAX_NESTING: usize = 48;
 const MAX_NAME: usize = 2000;
 const MAX_VERSIONS: usize = 2000;
+/// What `sync.catch_panic` is for a function without a result.
+pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
 
 /// The generic declarations of a program.
 #[derive(Default, Clone)]
@@ -1066,7 +1068,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
             // After a crash, the caller goes on, and it must not see something that is half changed.
-            "std/sync::catch_panic" => {
+            "std/sync::catch_panic" | CATCH_PANIC_ONLY => {
                 if let Some(ty) = args.first()
                     && let Some(changed) = self.registry.mut_ref_inner_types(ty).first()
                 {

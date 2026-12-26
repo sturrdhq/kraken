@@ -443,6 +443,13 @@ fn name(n: int) -> str { return f"name {10 / n}" }
 
 fn keep(n: Note) -> Note { return n }
 
+fn show(n: usize) { print("item", [5, 6][n]) }
+
+fn drop_all[T](items: [T]) {
+    let n = items.len()
+    print("last of", n, 10 / n)
+}
+
 fn main() {
     let app = App(limits: [10, 20, 30], visits: sync.mutex(0), news: sync.channel[int](1))
     let site = Site(app: app, answer: page)
@@ -457,6 +464,9 @@ fn main() {
     let first = 0
     print(sync.catch_panic(pick, &three) else &first, sync.catch_panic(pick, &two) else &first)
     let kept = sync.catch_panic(keep, note("kept")) else { return }
+    print(sync.catch_panic(show, 1), sync.catch_panic(show, 2))
+    if !sync.catch_panic(drop_all[int], []) { print("nothing to drop") }
+    if sync.catch_panic(drop_all, [note("dropped")]) { print("all dropped") }
     let shared = sync.shared(site)
     let out = sync.channel[str](1)
     for i in 0usize..4 {
@@ -472,7 +482,7 @@ fn main() {
     for (mode, main) in [("--debug", main), ("--release", main), ("--release", &large)] {
         let (code, out, err) = TempDir::new("caught").run(&format!("{START}{main}"), mode);
         assert_eq!(code, Some(1), "{mode}\n{out}{err}");
-        assert_eq!(err.matches("kraken panic: ").count(), 7, "{mode}\n{err}");
+        assert_eq!(err.matches("kraken panic: ").count(), 9, "{mode}\n{err}");
         assert_eq!(
             out,
             "\
@@ -491,6 +501,12 @@ closed tag 0
 false true false
 no name name 2
 3 0
+item 6
+true false
+nothing to drop
+last of 1 10
+closed dropped
+all dropped
 closed page 0
 closed tag 0
 closed visitor 0

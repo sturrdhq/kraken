@@ -35,7 +35,7 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
         let template = template_of(registry, name);
         let in_net = template.starts_with("std/net::") || template.starts_with("std/tls::");
         template.starts_with("std/sync::spawn")
-            || template == "std/sync::catch_panic"
+            || template.starts_with("std/sync::catch_panic")
             || in_net && (template.ends_with(".park") || template.ends_with(".park_with"))
     };
     let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
