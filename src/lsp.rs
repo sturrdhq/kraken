@@ -7593,7 +7593,7 @@ fn return_it() {}
         let array = labels("fn f(xs: &mut [int; 2]) {\n    xs.|\n}\n");
         assert!(array.contains(&"swap".to_string()), "{array:?}");
         for name in [
-            "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
+            "insert", "remove", "append", "extend", "truncate", "reserve", "clear", "reverse",
         ] {
             assert!(!array.contains(&name.to_string()), "{name}");
         }
@@ -7774,13 +7774,14 @@ fn return_it() {}
                 &["len", "is_empty", "contains", "index_of", "get", "slice"],
                 &[
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap", "insert", "remove", "append", "extend", "truncate", "clear", "reverse",
+                    "swap", "insert", "remove", "append", "extend", "truncate", "reserve", "clear",
+                    "reverse",
                 ],
             ),
             (
                 "[int: int]",
                 &["len", "is_empty", "contains", "get", "next_key"],
-                &["len", "is_empty", "contains", "get", "remove", "next_key"],
+                &["len", "is_empty", "contains", "get", "remove", "reserve", "next_key"],
             ),
             ("Down", &["n", "left"], &["n", "next", "left"]),
         ] {
@@ -8523,8 +8524,8 @@ fn return_it() {}
             "parse_float",
             "bytes",
         ];
-        // Only text that can change has the two that add to it. A new value is gone after the statement, so
-        // adding to it does nothing.
+        // Only text that can change has the two that add to it, and `reserve`. A new value is gone after the
+        // statement, so adding to it does nothing.
         for (ty, line, adds, copies) in [
             ("str", "s.|", true, true),
             ("&mut str", "s.|", true, false),
@@ -8537,9 +8538,9 @@ fn return_it() {}
             let mut found = at(ty, line);
             assert_eq!(found.last().is_some_and(|l| l == "copy"), copies, "{line}");
             found.retain(|l| l != "copy");
-            let added = found.iter().filter(|l| l.starts_with("push")).count();
-            assert_eq!(added, if adds { 2 } else { 0 }, "{line} with {ty}");
-            found.retain(|l| !l.starts_with("push"));
+            let added = found.iter().filter(|l| l.starts_with("push") || *l == "reserve").count();
+            assert_eq!(added, if adds { 3 } else { 0 }, "{line} with {ty}");
+            found.retain(|l| !l.starts_with("push") && l != "reserve");
             assert_eq!(found, reads, "{line} with {ty}");
         }
         assert_eq!(at("&str", "let c = char.|"), ["from"]);

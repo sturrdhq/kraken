@@ -97,6 +97,20 @@ KR_UNUSED static inline size_t kr_map_grown(size_t cap, size_t len) {
     return len >= kr_map_room(cap) / 2u ? cap * 2u : cap;
 }
 
+/* How many slots a map gets that needs room for `more` entries. */
+KR_UNUSED KR_NOINLINE static size_t kr_map_cap_for(const KrMapAny* m, size_t entry, size_t more, const KrAt* at) {
+    size_t most = SIZE_MAX / 8u / (entry + 1u);
+    if (m->len <= most && more <= most - m->len) {
+        size_t cap = m->cap == 0 ? KR_MAP_FIRST_CAP : m->cap;
+        while (kr_map_room(cap) < m->len + more) cap *= 2u;
+        /* There are enough slots, but too many are only removed. With as many slots again, a map that is nearly full
+         * would move all its entries at each small call. */
+        if (cap == m->cap && m->len >= kr_map_room(cap) / 2u) cap *= 2u;
+        if (kr_can_have(kr_map_bytes(cap, entry))) return cap;
+    }
+    kr_panic_room(more, "entry", "entries", at);
+}
+
 /* A table with only empty slots. This and `kr_map_free` aren't copied into the code of each kind of map. */
 KR_UNUSED KR_NOINLINE static void* kr_map_table(size_t cap, size_t entry) {
     uint8_t* entries = (uint8_t*)kr_xmalloc(kr_map_bytes(cap, entry));
