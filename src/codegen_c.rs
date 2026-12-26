@@ -9536,23 +9536,19 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 p(0)
             ),
             "std/sync::Shared.get" => {
-                if ret_ty == Type::StrView {
-                    format!(
-                        "\
-    KrStr const* _p = (KrStr const*)(uintptr_t)v{0}->f_raw;
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Shared[T].get elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let item = match elem_ty {
+                    Type::Str => "kr_str_as_view(_p)".to_string(),
+                    _ => self.ref_to(&elem_ty, "*_p"),
+                };
+                format!(
+                    "\
+    {elem_ct} const* _p = ({elem_ct} const*)(uintptr_t)v{0}->f_raw;
     if (_p == NULL) kr_panic(\"used a closed shared value\");
-    return kr_str_as_view(_p);",
-                        p(0)
-                    )
-                } else {
-                    format!(
-                        "\
-    {ret_ct} _p = ({ret_ct})(uintptr_t)v{0}->f_raw;
-    if (_p == NULL) kr_panic(\"used a closed shared value\");
-    return _p;",
-                        p(0)
-                    )
-                }
+    return {item};",
+                    p(0)
+                )
             }
             "std/sync::Shared.close" => {
                 let elem_ty = self.sync_owner_elem_type(f, false).expect("Shared[T].close elem type");
@@ -12870,13 +12866,30 @@ fn analyze_fn_folding(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ast::Program;
     use crate::{checker, ir, lexer, parser};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
+    pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
+        let module = ir::lower(prog, reg);
+        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(&module, reg);
+        let mut clang = Command::new("clang")
+            .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("clang");
+        std::io::Write::write_all(&mut clang.stdin.take().unwrap(), c_src.as_bytes()).unwrap();
+        let out = clang.wait_with_output().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "the checker accepts this, but its C code is wrong:\n{errors}");
+    }
 
     fn build_and_run(src: &str, cwd: Option<&Path>) -> std::process::Output {
         let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
