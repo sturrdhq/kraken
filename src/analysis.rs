@@ -5032,6 +5032,15 @@ impl Walker {
             self.probe_value(object, ty);
             return Ty::Unknown;
         }
+        // `Shape.area` as a value. The function type that is expected decides whose `area` it is.
+        if let Some(id) = self.item_named(object)
+            && self.symbols[id].kind == Kind::Trait
+        {
+            if let Some(wanted) = self.member_function(id, &field.name) {
+                self.use_symbol(wanted, field.span);
+            }
+            return Ty::Unknown;
+        }
         if let Ty::Module(name) = &ty {
             let module = self.module_named(object);
             let known = module.and_then(|id| self.symbols[id].origin.as_ref()?.module);

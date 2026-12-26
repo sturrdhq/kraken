@@ -6350,7 +6350,8 @@ impl Shape for Box1[X: Shape] {
 fn total[T: Shape + Named, U](x: &T, y: &U, all: &mut [T]) -> int {
     let n = x.area()
     for one in &mut *all { one.grow() }
-    return n + Shape.area(x)
+    let f: fn(&T) -> int = Shape.area
+    return n + Shape.area(x) + f(x)
 }
 ";
 
