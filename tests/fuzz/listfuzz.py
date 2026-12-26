@@ -3,10 +3,10 @@ random types, and some close by themselves. A model in Python says what each pro
 memory checks, and nothing may be left in memory at the end.
 Usage: listfuzz.py <kraken> <out> <seed> <count>, with 12 functions for each of `count`."""
 import concurrent.futures as cf,os,random,subprocess,sys
-from ask import ask,run
+from ask import ask,run, QUIET
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=12
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
-FLAGS=['clang','-std=c11','-fwrapv','-w','-include','stdlib.h','-include',TRACK,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']
+FLAGS=['clang','-std=c11','-fwrapv',*QUIET,'-include','stdlib.h','-include',TRACK,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']
 
 class Types:
     """Random types, with functions that show and change a value. A value in Python is a number, a text, None, or a list that

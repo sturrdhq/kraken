@@ -33,7 +33,8 @@ REPO_DIR = os.path.abspath(os.path.join(FUZZ_DIR, "..", ".."))
 HARD_FAIL_RE = re.compile(
     r"MEMORY BUG|MEMORY\b|AddressSanitizer|ASAN |UBSAN |runtime error:|"
     r"LEAKED|LEAK \d|C ERROR|CERR |EMIT FAIL|\bEMIT\b|\bCRASH\b|"
-    r"O3 DIFFERS|OUTPUT want|panicked at|\bDIFF\b|\bTOOL\b|TIMEOUT|ACCEPTED"
+    r"O3 DIFFERS|OUTPUT want|panicked at|\bDIFF\b|\bTOOL\b|TIMEOUT|ACCEPTED|"
+    r"OUTPUT IS MISSING|NOTHING PRINTED|NO OUTPUT"
 )
 
 # Normal Kraken runtime panics (not memory errors or compiler bugs).
