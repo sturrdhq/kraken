@@ -2654,3 +2654,219 @@ fn main() {
     print(hs[0].a[0])
 }
 //> cannot store a borrow of `w` into `w` itself
+
+=== lent_to_enums_in_an_optional
+enum Side {
+    L(&mut [[&str]])
+    R(&(&mut str))
+}
+
+struct FM { a: Side, b: Side }
+
+struct H {
+    a: [[&str]]
+    b: &mut (&mut str)
+}
+
+fn take(x: FM) {
+    when x.a {
+        L(a) {
+            when x.b {
+                R(b) { a[0].push(&**b) }
+                _ {}
+            }
+        }
+        _ {}
+    }
+}
+
+fn make(h: &mut H) -> FM? from h.a, h.b { return FM(a: Side.L(&mut h.a), b: Side.R(&*h.b)) }
+
+fn put(h: &mut H) {
+    let y = make(h) else { return }
+    let f: fn(FM) = take
+    f(y)
+}
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut p = &mut far
+    let mut hs = [H(a: [[]], b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = str("another text that is also long enough")
+    print(hs[0].a[0][0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_to_a_generic_field_when_it_closes
+struct Keep[T] { v: T }
+
+struct FM {
+    a: &mut [(&str)?; 1]
+    b: &(&mut str)
+
+    auto fn close(self) { self.a[0] = &**self.b }
+}
+
+struct H {
+    a: Keep[[(&str)?; 1]]
+    b: &mut (&mut str)
+}
+
+fn make(h: &mut H) -> FM from h.a, h.b fails int { return FM(a: &mut h.a.v, b: &*h.b) }
+
+fn put(h: &mut H) {
+    let y = make(h) else { return }
+    if true { let x = y }
+}
+
+fn main() {
+    let mut far = str("a text that is long enough for the heap")
+    let mut p = &mut far
+    let mut hs = [H(a: Keep(v: [none]), b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = str("another text that is also long enough")
+    print(hs[0].a.v[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_slice_when_it_closes
+struct Keep[T] { v: T }
+
+struct FM {
+    a: &mut Keep[(&[int])?]
+    b: &(&mut [int])
+
+    auto fn close(self) { self.a.v = (**self.b)[1..] }
+}
+
+struct H {
+    a: Keep[(&[int])?]
+    b: &mut (&mut [int])
+}
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut h.a, b: &*h.b) }
+
+fn put(h: &mut H) {
+    if true { let x = make(h) }
+}
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut p = &mut far
+    let mut h = H(a: Keep(v: none), b: &mut p)
+    let mut hs = [&mut h]
+    put(&mut *hs[0])
+    **hs[0].b = [7, 8, 9]
+    print(hs[0].a)
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_value_in_an_enum
+enum Maybe {
+    One([int])
+    None
+}
+
+struct FM {
+    a: &mut [&[int]]
+    b: &(&mut Maybe)
+
+    auto fn close(self) {
+        when &**self.b {
+            One(v) { self.a.push(v) }
+            None {}
+        }
+    }
+}
+
+struct H {
+    a: [&[int]]
+    b: &mut (&mut Maybe)
+}
+
+fn make(h: &mut H) -> [FM] from h.a, h.b { return [FM(a: &mut h.a, b: &*h.b)] }
+
+fn put(h: &mut H) {
+    let mut ys = make(h)
+    if true { let x = ys.pop() }
+}
+
+fn main() {
+    let mut far = Maybe.One([1, 2, 3])
+    let mut p = &mut far
+    let mut hs = [1: H(a: [], b: &mut p)]
+    put(&mut hs[1])
+    **hs[1].b = Maybe.One([7, 8, 9])
+    print(hs[1].a[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_field_through_a_function_value
+struct Pair { s: str, n: int }
+
+enum Kept {
+    Has(&str)
+    None
+}
+
+struct FM {
+    a: &mut Kept
+    b: &(&mut Pair)
+}
+
+struct H {
+    a: &mut Kept
+    b: &mut (&mut Pair)
+}
+
+fn take(x: FM) { *x.a = Kept.Has(&(**x.b).s) }
+
+fn make(h: &mut H) -> FM from h.a, h.b { return FM(a: &mut *h.a, b: &*h.b) }
+
+fn put(h: &mut H) {
+    let f: fn(FM) = take
+    f(make(h))
+}
+
+fn main() {
+    let mut kept = Kept.None
+    let mut far = Pair(s: str("a text that is long enough for the heap"), n: 1)
+    let mut p = &mut far
+    let mut hs = [H(a: &mut kept, b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = Pair(s: str("another text that is also long enough"), n: 7)
+    print(*hs[0].a)
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== lent_in_lists_of_pointers
+struct FM { a: [&mut [[&[int]]]], b: [&(&mut [int])] }
+
+struct H {
+    a: &mut [[&[int]]]
+    b: &mut (&mut [int])
+}
+
+fn take(x: FM) {
+    let mut all = x.a
+    let mut others = x.b
+    let a = all.pop() else { return }
+    let b = others.pop() else { return }
+    a[0].push((**b)[1..])
+}
+
+fn make(h: &mut H) -> FM from h { return FM(a: [&mut *h.a], b: [&*h.b]) }
+
+fn put(h: &mut H) { take(make(h)) }
+
+fn main() {
+    let mut kept: [[&[int]]] = [[]]
+    let mut far = [1, 2, 3]
+    let mut p = &mut far
+    let mut hs = [H(a: &mut kept, b: &mut p)]
+    put(&mut hs[0])
+    **hs[0].b = [7, 8, 9]
+    print(hs[0].a[0][0])
+}
+//> cannot store a borrow of `h` into `h` itself
