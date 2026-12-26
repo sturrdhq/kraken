@@ -54,6 +54,7 @@ def rhs : P Rhs := do
   | "borrow" => return .borrow (← flag) (← ty) (← place)
   | "item" => return .item (← flag) (← ty) (← place) (← nat)
   | "all" => return .all (← flag) (← ty) (← place)
+  | "slice" => return .slice (← nat) (← nat) (← nat)
   | "pop" => return .pop (← place)
   | "pull" => return .pull (← place) (← nat)
   | "len" => return .len (← place)
