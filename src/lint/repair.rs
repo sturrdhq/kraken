@@ -573,20 +573,34 @@ impl<'a> Repair<'a> {
             Node::Expr(expr) if has(expr.span, new.span) => around.push(expr),
             Node::Expr(_) => {}
         });
-        let StmtKind::Let { value, .. } = &statement?.kind else {
+        let StmtKind::Let {
+            name: own,
+            ty,
+            value,
+            ..
+        } = &statement?.kind
+        else {
             return None;
         };
         let start = statement?.span.start;
         let inside = self.without_parens(new.span);
-        if value
+        let is_whole = value
             .behind_ref()
-            .is_some_and(|inner| inner.span == new.span)
-        {
+            .is_some_and(|inner| inner.span == new.span);
+        if is_whole && let Some(of_type) = self.without_ref(ty.as_ref(), name, new) {
+            let own_value = (value.span, self.text(inside).to_string());
             return Some(Fix {
                 title: "Leave out the `&`".to_string(),
                 safe: false,
-                edits: vec![(value.span, self.text(inside).to_string())],
+                edits: of_type.into_iter().chain([own_value]).collect(),
             });
+        }
+        // In front of the statement, the value would always be made.
+        let mut parts = around
+            .iter()
+            .filter(|expr| has(value.span, expr.span) && expr.span != new.span);
+        if parts.any(|expr| runs_sometimes(expr, new.span)) {
+            return None;
         }
         let mut place = new;
         for expr in around.into_iter().rev() {
@@ -607,7 +621,7 @@ impl<'a> Repair<'a> {
             }
             place = expr;
         }
-        let keeper = self.free_name(new, start)?;
+        let keeper = self.free_name(new, &own.name, start)?;
         // Formatted text gives a `&str` by itself where one is needed. A variable needs the `&`.
         let and = match new.kind {
             ExprKind::Format(_) if !is_part => "&",
@@ -665,8 +679,30 @@ impl<'a> Repair<'a> {
         }
     }
 
-    /// A name for a variable that keeps this value, which nothing else has at this place.
-    fn free_name(&self, value: &Expr, at: usize) -> Option<&'static str> {
+    /// What to change in the type of `let x: &[str] = &names()`, so that `x` can own the new value. `None` if
+    /// the value has another type than the pointer says. Without a type, there is nothing to change.
+    fn without_ref(
+        &self,
+        ty: Option<&TypeExpr>,
+        name: Span,
+        new: &Expr,
+    ) -> Option<Option<(Span, String)>> {
+        let Some(ty) = ty else {
+            return Some(None);
+        };
+        let TypeKind::Ref { inner, .. } = &ty.kind else {
+            return None;
+        };
+        let Ty::Ref { inner: wanted, .. } = &self.analysis.symbols[self.symbol(name)?].ty else {
+            return None;
+        };
+        let is_same = self.type_at(new.span)?.settled() == wanted.settled();
+        is_same.then(|| Some((ty.span, self.text(inner.span).to_string())))
+    }
+
+    /// A name for a variable that keeps this value, which nothing else has at this place. The variable `taken`
+    /// points into it.
+    fn free_name(&self, value: &Expr, taken: &str, at: usize) -> Option<&'static str> {
         let by_type = match self.type_at(value.span)? {
             Ty::List(_) | Ty::Array(..) => "list",
             Ty::Map(..) => "map",
@@ -674,12 +710,13 @@ impl<'a> Repair<'a> {
             _ => "value",
         };
         let is_free = |name: &&str| {
-            !self.analysis.symbols.iter().any(|s| {
-                let is_here = s.visible.start <= at && at < s.visible.end;
-                s.name == *name && (is_here || !s.kind.is_local() && s.parent.is_none())
-            })
+            *name != taken
+                && !self.analysis.symbols.iter().any(|s| {
+                    let is_here = s.visible.start <= at && at < s.visible.end;
+                    s.name == *name && (is_here || !s.kind.is_local() && s.parent.is_none())
+                })
         };
-        [by_type, "value", "owner", "kept"]
+        [by_type, "value", "owner", "kept", "first"]
             .into_iter()
             .find(is_free)
     }
@@ -921,6 +958,27 @@ impl<'a> Repair<'a> {
         }
         Some(fix)
     }
+}
+
+/// True if the part of `expr` at this place doesn't run each time, such as one side of `c ? a : b`.
+fn runs_sometimes(expr: &Expr, part: Span) -> bool {
+    let always = match &expr.kind {
+        ExprKind::Ternary { cond: first, .. }
+        | ExprKind::Binary {
+            left: first,
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        }
+        | ExprKind::ElseValue { expr: first, .. }
+        | ExprKind::ElseBlock { expr: first, .. }
+        | ExprKind::If { cond: first, .. }
+        | ExprKind::When {
+            scrutinee: first, ..
+        } => first,
+        ExprKind::Block(_) => return true,
+        _ => return false,
+    };
+    !has(always.span, part)
 }
 
 /// Writes `mut` after a `&`, or after the first one of `&&`.
@@ -1845,8 +1903,46 @@ mod tests {
                 kept("list"),
                 "fn main() {\n    if 2 > 1 {\n        let list = [1, 2]\n        let x = list[0..1]\n        print(x)\n    }\n}",
             ),
+            // The type changes too, or if it is another one, the `&` stays.
+            (
+                "fn main() { let x: &Keep = &keep(); print(x.text) }",
+                "Leave out the `&`".to_string(),
+                "fn main() { let x: Keep = keep(); print(x.text) }",
+            ),
+            (
+                "fn main() { let x: &str = &keep().text; print(x) }",
+                kept("value"),
+                "fn main() { let value = keep(); let x: &str = &value.text; print(x) }",
+            ),
+            // The variable of the `let` itself has the name.
+            (
+                "fn main() { let value = keep().view(); print(value) }",
+                kept("owner"),
+                "fn main() { let owner = keep(); let value = owner.view(); print(value) }",
+            ),
         ] {
             gives(&format!("{more}{code}"), &title, &format!("{more}{want}"));
+        }
+        let taken = "let list = 1; let value = 2; let owner = 3; let kept = 4";
+        gives(
+            &format!(
+                "{more}fn main() {{ {taken}; let x = keep().view(); print(x, list, value, owner, kept) }}"
+            ),
+            &kept("first"),
+            &format!(
+                "{more}fn main() {{ {taken}; let first = keep(); let x = first.view(); print(x, list, value, owner, kept) }}"
+            ),
+        );
+        // In front of the `let`, the value would be made each time.
+        for value in [
+            "c ? keep().view() : \"\"",
+            "c ? \"\" : keep().view()",
+            "longest(o else keep().view(), \"\")",
+            "o else (c ? \"\" : keep().view())",
+        ] {
+            let code =
+                format!("fn f(c: bool, o: &str?) {{ let x = {value}; print(x) }}\nfn main() {{}}");
+            assert_eq!(answers(&format!("{more}{code}")), [], "{value}");
         }
     }
 
