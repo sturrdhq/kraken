@@ -11,7 +11,9 @@ pub struct ServerConfig {
     pub limits: Limits
     // How long a request can take to arrive. A connection without a request is closed after the same time.
     pub read_timeout_ms: int
-    // How long it can take to send a response. A large one is sent in parts of 64 KiB, and each has this time.
+    // How long it can take to send a response. For a large one, the time starts again after every 64 KiB. But the
+    // system often says only after several hundred KiB that the other side has read something. So this has to be
+    // long enough for about 1 MiB, also with a slow visitor.
     pub write_timeout_ms: int
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.
@@ -325,8 +327,10 @@ const LAST_MS: int = 1000
 /// How long the server waits at the end in any case. The task that took new visitors and the connections without
 /// a request need a moment too.
 const ENDING_MS: int = 100
-// How much of a response is sent at once.
+// How much of a response has to get through in `write_timeout_ms`.
 const PART_BYTES: usize = 65536
+// Up to this size, copying the body behind the headers takes less time than giving both to the system.
+const JOINED_BYTES: usize = 2048
 // The longest time that a server can wait for something: one day.
 const MOST_MS: int = 86400000
 
@@ -474,8 +478,8 @@ struct Date {
     }
 }
 
-/// Sends `start` and the body of the response in parts, and each part has the whole time. So a large file has
-/// enough time, but somebody who takes nothing can't hold the connection for long.
+/// Sends `start` and the body of the response. Each part of it has the whole time. So a large file has enough time,
+/// but somebody who takes nothing can't hold the connection for long.
 fn send(
     stream: &mut net.TcpStream,
     start: [u8],
@@ -487,16 +491,14 @@ fn send(
         try stream.write_all(&start, write_timeout_ms)
         return
     }
-    let mut first = start
     let body = response.body.bytes()
-    let mut sent = body.len() < PART_BYTES ? body.len() : PART_BYTES
-    first.extend(body[0..sent])
-    try stream.write_all(&first, write_timeout_ms)
-    while sent < body.len() {
-        let end = body.len() - sent < PART_BYTES ? body.len() : sent + PART_BYTES
-        try stream.write_all(body[sent..end], write_timeout_ms)
-        sent = end
+    if body.len() <= JOINED_BYTES {
+        let mut all = start
+        all.extend(body)
+        try stream.write_all(&all, write_timeout_ms)
+        return
     }
+    try stream.write_parts(&start, body, PART_BYTES, write_timeout_ms)
 }
 
 /// Returns the next request, or `none` if the visitor has left or sends nothing any more. Something has to be there
