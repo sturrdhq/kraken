@@ -459,6 +459,7 @@ module.exports = grammar({
       prec.right(
         seq(
           "if",
+          optional(seq($.let, ";", repeat($._newline))),
           field("condition", $._expression),
           field("then", $.block),
           optional(seq("else", field("otherwise", choice($.if, $.block)))),

@@ -84,6 +84,8 @@ struct Parser<'a> {
     unclosed_at: Option<usize>,
     /// The `}` of blocks that ended before it, at a function.
     left_over: HashSet<usize>,
+    /// What can be used of the statement that has a mistake: the variable of an `if let`.
+    unfinished: Option<Stmt>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -99,6 +101,7 @@ impl<'a> Parser<'a> {
             unclosed: HashSet::new(),
             unclosed_at: None,
             left_over: HashSet::new(),
+            unfinished: None,
             diagnostics: Vec::new(),
         }
     }
@@ -1669,6 +1672,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let before = self.pos;
+                self.unfinished = None;
                 match self.parse_stmt() {
                     Ok(stmt) => {
                         max_h = max_h.max(self.expr_height);
@@ -1678,6 +1682,7 @@ impl<'a> Parser<'a> {
                         if self.depth_exceeded {
                             break;
                         }
+                        stmts.extend(self.unfinished.take());
                         self.sync_stmt();
                         if self.pos == before
                             && !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof)
@@ -1872,8 +1877,32 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Reports `while let x = f() { .. }`, which looks like an `if let`, and reads all of it.
+    fn parse_while_let(&mut self) -> Result<Stmt, ()> {
+        let at = self.peek().span;
+        let first = self.parse_let_stmt()?;
+        let StmtKind::Let { name, .. } = &first.kind else {
+            unreachable!("`parse_let_stmt` gives a `let`");
+        };
+        let ends = match self.eat(&TokenKind::Semicolon) {
+            true => {
+                self.parse_cond_expr()?;
+                "; if ... { break }"
+            }
+            false => " else { break }",
+        };
+        let help = format!("write `while true {{ let {} = ...{ends}; ... }}`", name.name);
+        self.error_with_help("a `while` can't have a `let`", at, help);
+        self.skip_newlines();
+        self.parse_block()?;
+        Err(())
+    }
+
     fn parse_while_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(&TokenKind::While, "`while`")?.span;
+        if matches!(self.peek_kind(), TokenKind::Let) {
+            return self.parse_while_let();
+        }
         let cond = self.parse_cond_expr()?;
         let cond_h = self.expr_height;
         self.skip_newlines();
@@ -2625,7 +2654,72 @@ impl<'a> Parser<'a> {
 
     fn parse_if_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(&TokenKind::If, "`if`")?.span;
+        if matches!(self.peek_kind(), TokenKind::Let) {
+            return self.parse_if_let(start);
+        }
         let cond = self.parse_cond_expr()?;
+        self.parse_branches(start, cond)
+    }
+
+    /// Parses what comes after the `if` of `if let x = f(); x < 50 { .. }`. This gives the same tree as
+    /// `{ let x = f(); if x < 50 { .. } }`, see `Block::if_let`.
+    fn parse_if_let(&mut self, start: Span) -> Result<Expr, ()> {
+        let first = self.parse_let_stmt()?;
+        let let_h = self.expr_height;
+        let Ok(expr) = self.parse_after_let(&first) else {
+            // The editor still needs the variables.
+            let span = start.merge(first.span).merge(Span::new(first.span.end, self.peek().span.start));
+            let stmts = std::iter::once(first).chain(self.unfinished.take()).collect();
+            let expr = Expr { kind: ExprKind::Block(Block { stmts, span }), span };
+            self.unfinished = Some(Stmt { kind: StmtKind::Expr { expr, has_semi: false }, span });
+            return Err(());
+        };
+        let h = let_h.max(self.expr_height + 1) + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
+        let span = start.merge(expr.span);
+        let second = Stmt { span: expr.span, kind: StmtKind::Expr { expr, has_semi: false } };
+        let block = Block { stmts: vec![first, second], span };
+        Ok(Expr { kind: ExprKind::Block(block), span })
+    }
+
+    /// Parses `; x < 50 { .. }` with everything after it.
+    fn parse_after_let(&mut self, first: &Stmt) -> Result<Expr, ()> {
+        let StmtKind::Let { name, .. } = &first.kind else {
+            unreachable!("`parse_let_stmt` gives a `let`");
+        };
+        let example = format!("`if let {name} = ...; {name} < 50 {{ ... }}`", name = name.name);
+        let has_semi = self.eat(&TokenKind::Semicolon);
+        if has_semi || matches!(self.peek_at(1).kind, TokenKind::LBrace) {
+            self.skip_newlines();
+        }
+        let next = self.peek().clone();
+        let cond = match next.kind {
+            TokenKind::Let if has_semi => {
+                let help = format!("put the first `let` in a line above, because only one fits in {example}");
+                self.error_with_help("an `if` can only have one `let`", next.span, help);
+                return self.parse_if_let(next.span);
+            }
+            TokenKind::LBrace => {
+                let expected = if has_semi { "a condition after this `;`" } else { "`;` and a condition after this `let`" };
+                let message = format!("expected {expected}, found `{{`");
+                self.error_with_help(message, next.span, format!("write the condition too, as in {example}"));
+                // The rest can still be read.
+                let end = first.span.end;
+                Expr { kind: ExprKind::Literal(Literal::Bool(true)), span: Span::new(end, end) }
+            }
+            _ if has_semi => self.parse_cond_expr()?,
+            _ => {
+                let message = format!("expected `;` and a condition after this `let`, found {}", next.kind.describe());
+                self.error_with_help(message, next.span, format!("write it as in {example}"));
+                return Err(());
+            }
+        };
+        self.parse_branches(cond.span, cond)
+    }
+
+    /// Parses the blocks of an `if` after its condition. The expression starts at `start`.
+    fn parse_branches(&mut self, start: Span, cond: Expr) -> Result<Expr, ()> {
         let mut max_h = self.expr_height;
         self.skip_newlines();
         let then_branch = self.parse_block()?;
@@ -2654,7 +2748,10 @@ impl<'a> Parser<'a> {
                 let nested = nested?;
                 max_h = max_h.max(self.expr_height);
                 end = nested.span;
-                Some(Box::new(ElseBranch::If(nested)))
+                Some(Box::new(match nested.kind {
+                    ExprKind::Block(block) => ElseBranch::Block(block),
+                    _ => ElseBranch::If(nested),
+                }))
             } else {
                 let block = self.parse_block()?;
                 max_h = max_h.max(self.expr_height);
@@ -3346,6 +3443,19 @@ error: a function of C has no type parameters
             ("import net/http", "help: write `import \"net/...\"`"),
             ("import http", "help: write `import \"http\"` for a module, or `import http from \"module\"` for one item"),
             ("import A from x", "help: write `\"x\"`"),
+            (
+                "fn f() { if let a = 1 { g(a) } }",
+                "help: write the condition too, as in `if let a = ...; a < 50 { ... }`",
+            ),
+            (
+                "fn f() { if let a = 1; let b = 2; a < b {} }",
+                "help: put the first `let` in a line above, because only one fits in `if let a = ...; a < 50 { ... }`",
+            ),
+            ("fn f() { while let a = g() {} }", "help: write `while true { let a = ... else { break }; ... }`"),
+            (
+                "fn f() { while let a = g(); a > 5 {} }",
+                "help: write `while true { let a = ...; if ... { break }; ... }`",
+            ),
             ("import A from 1", ""),
             ("auto fn close() {}", ""),
             ("enum E { A; auto fn close(self) {} }", ""),
@@ -3783,6 +3893,51 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
         let first = errors.first().unwrap_or_else(|| panic!("no error in {src}"));
         first.message.clone()
+    }
+
+    /// `if let x = f(); x < 50 { .. }` gives the same tree as `{ let x = f(); if x < 50 { .. } }`.
+    #[test]
+    fn if_with_a_variable() {
+        let tree = |body: &str| parse_src(&format!("fn main() {{\n{body}\n}}")).format_tree();
+        for (short, long) in [
+            ("if let x = f(); x < 50 { g(x) }", "{ let x = f(); if x < 50 { g(x) } }"),
+            (
+                "if let mut x: u8 = f(1) else { return };\n\n x > 1 && x < 5 { g(x) }\nelse if x > 3 { h() } else { 2 }",
+                "{ let mut x: u8 = f(1) else { return }; if x > 1 && x < 5 { g(x) } else if x > 3 { h() } else { 2 } }",
+            ),
+            (
+                "let a = 1 + if let x = 1; x < 5 { 1 } else if let y = 3; x < y { 2 } else { 3 }",
+                "let a = 1 + { let x = 1; if x < 5 { 1 } else { let y = 3; if x < y { 2 } else { 3 } } }",
+            ),
+        ] {
+            assert_eq!(tree(short), tree(long), "{short}");
+        }
+    }
+
+    #[test]
+    fn if_with_a_variable_and_a_mistake() {
+        for (body, want) in [
+            ("if let x = f() { g(x) }", "expected `;` and a condition after this `let`, found `{`"),
+            ("if let x = f(); { g(x) }", "expected a condition after this `;`, found `{`"),
+            ("if let x = f()\n    { g(x) }", "expected `;` and a condition after this `let`, found `{`"),
+            ("if let x = f()", "expected `;` and a condition after this `let`, found end of line"),
+            ("if let x = f() x < 3 { g(x) }", "expected `;` and a condition after this `let`, found `x`"),
+            ("if let x = f(); let y = 4; x < y { g(x) }", "an `if` can only have one `let`"),
+            ("while let x = f(); x < 50 { g(x) }", "a `while` can't have a `let`"),
+            ("while let x = f() { g(x) }", "a `while` can't have a `let`"),
+        ] {
+            let src = format!("fn main() {{\n    {body}\n    g(5)\n}}\n");
+            let (program, errors) = parse_with_recovery(&lexer::lex(&src).expect("lexes"));
+            let messages: Vec<&str> = errors.iter().map(|e| &e.message[..]).collect();
+            assert_eq!(messages, [want], "{body}");
+            let Item::Fn(main) = &program.items[0] else {
+                panic!("expected `main`");
+            };
+            // The editor still knows the variable, and what comes after.
+            let is_known = program.format_tree().contains("Let x");
+            assert_eq!(is_known, body.starts_with("if"), "{body}");
+            assert!(src[main.body.stmts.last().expect("a statement").span.start..].starts_with("g(5)"));
+        }
     }
 
     #[test]
