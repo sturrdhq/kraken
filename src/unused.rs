@@ -1,0 +1,132 @@
+//! Leaves out the parts of the standard library that a program never uses.
+//!
+//! A module of the standard library comes as a whole, also if a program only needs one function of it. Everything that
+//! gets into the C code takes time to compile, and some modules need a whole library in C, such as SQLite.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ir::{IrCallee, IrConst, IrFunction, IrInst, IrModule};
+use crate::types::Type;
+
+/// Finds what is used, beginning with the code of the program itself.
+struct Search<'a> {
+    functions: HashMap<&'a str, &'a IrFunction>,
+    /// The types in the fields of each struct and enum.
+    fields: HashMap<&'a str, Vec<&'a Type>>,
+    used: HashSet<&'a str>,
+    /// The functions that are used, but not searched yet.
+    open: Vec<&'a IrFunction>,
+}
+
+impl<'a> Search<'a> {
+    fn function(&mut self, name: &str) {
+        if let Some(&function) = self.functions.get(name)
+            && self.used.insert(&function.name)
+        {
+            self.open.push(function);
+        }
+    }
+
+    fn named_type(&mut self, name: &str) {
+        let Some((&name, fields)) = self.fields.get_key_value(name) else {
+            return;
+        };
+        let fields = fields.clone();
+        if !self.used.insert(name) {
+            return;
+        }
+        // The C code calls these without a call in the program: at the end of a value, and to compare two of them.
+        self.function(&format!("{name}.close"));
+        self.function(&format!("{name}.equals"));
+        for ty in fields {
+            self.ty(ty);
+        }
+    }
+
+    fn ty(&mut self, ty: &Type) {
+        match ty {
+            Type::Struct(name) | Type::Enum(name) => self.named_type(name),
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Range(inner) => self.ty(inner),
+            Type::Ref { inner, .. } => self.ty(inner),
+            Type::Map(first, second) | Type::Fallible { ok: first, err: second } => {
+                self.ty(first);
+                self.ty(second);
+            }
+            Type::Fn(function) => {
+                function.params.iter().for_each(|param| self.ty(param));
+                self.ty(&function.return_type);
+                function.error_type.iter().for_each(|error| self.ty(error));
+            }
+            Type::Int(_)
+            | Type::Float(_)
+            | Type::Char
+            | Type::Bool
+            | Type::Str
+            | Type::StrView
+            | Type::Void
+            | Type::Never
+            | Type::Unknown
+            | Type::Error => {}
+        }
+    }
+
+    fn body(&mut self, function: &IrFunction) {
+        function.params.iter().for_each(|(_, _, ty)| self.ty(ty));
+        self.ty(&function.return_type);
+        function.error_type.iter().for_each(|error| self.ty(error));
+        function.locals.iter().for_each(|local| self.ty(&local.ty));
+        for inst in function.blocks.iter().flat_map(|block| &block.insts) {
+            let values = match inst {
+                IrInst::Call { callee: IrCallee::Function(name), .. } => {
+                    self.function(name);
+                    continue;
+                }
+                IrInst::Const { value, .. } => std::slice::from_ref(value),
+                IrInst::ListConst { values, .. } | IrInst::ArrayConst { values, .. } => values,
+                _ => continue,
+            };
+            for value in values {
+                if let IrConst::Function(name) = value {
+                    self.function(name);
+                }
+            }
+        }
+    }
+}
+
+fn is_std(name: &str) -> bool {
+    name.starts_with("std/")
+}
+
+/// Removes every function and type of the standard library that the program can't reach.
+pub fn remove_unused_std(module: &mut IrModule) {
+    let structs = module.structs.iter().map(|s| (&s.name[..], s.fields.iter().map(|(_, ty)| ty).collect()));
+    let enums = module.enums.iter().map(|e| {
+        let fields = e.variants.iter().flat_map(|variant| &variant.fields);
+        (&e.name[..], fields.map(|(_, ty)| ty).collect())
+    });
+    let mut search = Search {
+        functions: module.functions.iter().map(|f| (&f.name[..], f)).collect(),
+        fields: structs.chain(enums).collect(),
+        used: HashSet::new(),
+        open: Vec::new(),
+    };
+    for name in module.functions.iter().map(|f| &f.name).filter(|name| !is_std(name)) {
+        search.function(name);
+    }
+    for name in module.structs.iter().map(|s| &s.name).chain(module.enums.iter().map(|e| &e.name)) {
+        if !is_std(name) {
+            search.named_type(name);
+        }
+    }
+    module.tests.iter().for_each(|test| search.body(&test.func));
+    module.consts.iter().for_each(|constant| search.ty(&constant.ty));
+    while let Some(function) = search.open.pop() {
+        search.body(function);
+    }
+
+    let used: HashSet<String> = search.used.into_iter().map(String::from).collect();
+    module.functions.retain(|f| used.contains(&f.name));
+    module.structs.retain(|s| used.contains(&s.name));
+    module.enums.retain(|e| used.contains(&e.name));
+}
