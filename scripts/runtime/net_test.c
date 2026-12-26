@@ -476,6 +476,7 @@ typedef struct Taker {
     int pause_ms;  /* 0 is no pause */
     int room;      /* of the one who writes, or 0 */
     KrStr got;
+    atomic_size_t all; /* `got.len`, for others */
 } Taker;
 
 static void* takes(void* arg) {
@@ -486,6 +487,7 @@ static void* takes(void* arg) {
             int err = kr_net_read(t->fd, &t->got, left, 60000, &n);
             CHECK(err == 0 || err == ECONNRESET, "read");
             if (err != 0) n = 0;
+            atomic_fetch_add(&t->all, n);
         }
         if (t->pause_ms > 0) kr_time_sleep_ms(t->pause_ms);
     }
@@ -656,10 +658,37 @@ static void parts_large(void) {
     kr_str_drop(&rest);
 }
 
+/* After the end of a write, nobody has to hear that the other side goes on reading. */
+static void parts_reports(void* unused) {
+    (void)unused;
+    enum { ALL = 600000 };
+    int a;
+    pthread_t thread;
+    KrStr text = {NULL, 0, 0};
+    Taker t = {.step = 4096, .pause_ms = 1};
+    fill(&text, ALL, 0);
+    small_pair(&a, &t.fd, 200000);
+    CHECK(pthread_create(&thread, NULL, takes, &t) == 0, "thread");
+    CHECK(kr_net_write(a, view(&text), 60000) == 0, "write");
+    CHECK(atomic_load(&t.all) < ALL, "the reader still has something to do");
+    unsigned long long before = kr_poll_state(a) / KR_POLL_CHANGE;
+    CHECK(before > 0, "the write had to wait");
+    while (atomic_load(&t.all) < ALL) kr_task_sleep_ms(1);
+    kr_task_sleep_ms(20);
+    unsigned long long after = kr_poll_state(a) / KR_POLL_CHANGE;
+    CHECK(after - before <= 1, "no reports that nobody has asked for");
+    kr_net_close(&a);
+    pthread_join(thread, NULL);
+    kr_sys_close(&t.fd);
+    kr_str_drop(&t.got);
+    kr_str_drop(&text);
+}
+
 static void parts(void) {
     parts_cut();
     parts_pace();
     parts_large();
+    if (kr_task_here() != NULL) parts_reports(NULL);
 }
 
 /* ---- closing ---- */
