@@ -1040,3 +1040,191 @@ fn main() {
 //> x 5
 //> y01 5
 //> 6 2
+
+=== jumps_and_conditions_while_in_condition
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (yes(n) else {
+            while n < 5 {
+                text = long(2)
+                break
+            }
+            return
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//>
+
+=== jumps_and_conditions_ok_return
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while (yes(n) else {
+            text = long(2)
+            return
+        }) >
+            3
+        { print("i") }
+        return
+    }
+    print(first)
+    print(text)
+}
+//>
+
+=== jumps_and_conditions_ok_break_body
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn main() {
+    let mut text = long(1)
+    let first = text[..9]
+    let n = 1
+    while n < 9 {
+        while n < 5 {
+            text = long(2)
+            break
+        }
+        return
+    }
+    print(first)
+    print(text)
+}
+//>
+
+=== jumps_that_are_allowed_near_a_condition
+fn yes(n: int) -> int? {
+    if n > 2 { return n }
+    return none
+}
+
+fn lots(n: int) -> [int]? {
+    if n > 2 { return [n, n + 1] }
+    return none
+}
+
+fn first(n: int) -> int {
+    let mut n = n
+    while (yes(n) else { return -1 }) < 9 { n += 2 }
+    return n
+}
+
+fn main() {
+    print(first(1), first(4))
+    let mut n = 0
+    // A loop of its own in the condition can end with `break`, and go on with `continue`.
+    while ({
+        let mut i = n
+        while true {
+            i += 1
+            if i % 2 == 1 { continue }
+            if i > 3 { break }
+        }
+        for _ in 0..3 { break }
+        i
+    }) <
+        7
+    {
+        print("round", n)
+        n += 1
+        if n == 5 { break }
+    }
+    // What a `for` goes over, an `if` and a `when` belong to the loop around them.
+    n = 0
+    while n < 9 {
+        n += 1
+        for x in (lots(n) else { continue }) { print("item", x) }
+        for i in 0..(yes(n) else { break }) {
+            if i == 1 { break }
+            print("range", i)
+        }
+        if (yes(n - 1) else { continue }) > 3 { print("if", n) }
+        when (yes(5 - n) else { break }) {
+            3 { print("three") }
+            _ { print("other") }
+        }
+    }
+    print("end", n)
+    // The form that the error message shows.
+    n = 1
+    while true {
+        let x = yes(n + 2) else { break }
+        if !(x < 6) { break }
+        print("form", x)
+        n += 1
+    }
+}
+//> -1 10
+//> round 0
+//> round 1
+//> round 2
+//> round 3
+//> round 4
+//> item 3
+//> item 4
+//> range 0
+//> item 4
+//> item 5
+//> range 0
+//> end 4
+//> form 3
+//> form 4
+//> form 5
+
+=== a_change_in_an_inner_loop_that_ends_the_outer_one
+fn both(own: str, n: int) {
+    let mut text = own
+    for line in text.lines() {
+        print(line)
+        while n < 9 {
+            text = str("new")
+            if n < 2 { break } else { return }
+        }
+        print("ends")
+        return
+    }
+}
+
+fn main() {
+    let mut l = [str("one"), str("two")]
+    for x in &l {
+        print(x)
+        for i in 0..3 {
+            l.push(f"new {i}")
+            if i < 1 { continue }
+            break
+        }
+        break
+    }
+    print(l)
+    both(str("a\nb"), 1)
+    both(str("c\nd"), 5)
+}
+//> one
+//> ["one", "two", "new 0", "new 1"]
+//> a
+//> ends
+//> c
