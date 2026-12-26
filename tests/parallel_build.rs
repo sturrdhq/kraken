@@ -815,3 +815,48 @@ fn wrap_signed_consts() -> int {
     build_with_args(&dir.tmp_dir(), &ovf_kr, &ovf_bin, &["--release"]);
     assert_eq!(run_bin(&ovf_bin, &[]), "2416\n");
 }
+
+/// Libraries can come with the compiler, in `lib/kraken` next to its `bin` folder.
+#[test]
+fn a_finished_library_is_not_made_again() {
+    let dir = TempDir::new("finished_library");
+    let (bin, lib) = (dir.path().join("bin"), dir.path().join("lib/kraken"));
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&lib).unwrap();
+    fs::set_permissions(&lib, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fs::copy(kraken_bin(), bin.join("kraken")).unwrap();
+
+    let many: String = (0..70).map(|i| format!("fn step_{i}(a: int) -> int {{ return a * {i} }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    sum = sum + step_{i}(1)\n")).collect();
+    let quote = "    print(sqlite.fts5_quote(\"hi\"))\n}\n";
+    let small = format!("import \"std/sqlite\"\n\nfn main() {{\n{quote}");
+    let sum = format!("    let mut sum = 0\n{calls}    assert(sum == 2415)\n");
+    let large = format!("import \"std/sqlite\"\n\n{many}\nfn main() {{\n{sum}{quote}");
+    let build = |kraken: &Path, name: &str, src: &str, cache: Option<&Path>| {
+        let file = dir.path().join("main.kr");
+        fs::write(&file, src).unwrap();
+        let mut command = Command::new(kraken);
+        if let Some(cache) = cache {
+            command.env("XDG_CACHE_HOME", cache);
+        }
+        let out = command.arg("build").arg(&file).arg("-o").arg(dir.path().join(name)).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(dir.path().join(name)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "\"hi\"\n", "{name}");
+    };
+    let is_sqlite = |file: &fs::DirEntry| file.file_name().to_string_lossy().starts_with("sqlite3-");
+
+    // The usual cache has it after this. Making it only for this test would take long.
+    build(Path::new(kraken_bin()), "first", &small, None);
+    for file in fs::read_dir(usual_cache()).unwrap().flatten().filter(is_sqlite) {
+        fs::copy(file.path(), lib.join(file.file_name())).unwrap();
+        fs::set_permissions(lib.join(file.file_name()), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    }
+    for (name, src) in [("small", &small), ("large", &large)] {
+        let cache = dir.path().join(format!("cache_{name}"));
+        fs::create_dir(&cache).unwrap();
+        build(&bin.join("kraken"), name, src, Some(&cache));
+        let made = fs::read_dir(cache.join("kraken")).into_iter().flatten().flatten();
+        assert_eq!(made.filter(is_sqlite).count(), 0, "{name}");
+    }
+}

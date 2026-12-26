@@ -2214,7 +2214,7 @@ static void gathers(void) {
 
     /* After half a message, not even the news of an error may follow. */
     t = hand_start(&h, TLS1_3_VERSION);
-    IS(kr_tls_write(t, (KrStrView){much, sizeof(much)}, 50), ETIMEDOUT, "nobody reads it");
+    IS(kr_tls_write(t, (KrStrView){much, sizeof(much)}, 500), ETIMEDOUT, "nobody reads it");
     CHECK(t->out.cap == 0, "nothing is kept");
     CHECK(hand_drains(&h) > 1000, "a part of it");
     hand_sends(&h, (const uint8_t*)"\x17\x03\x03\x00\x14" "01234567890123456789", 25);

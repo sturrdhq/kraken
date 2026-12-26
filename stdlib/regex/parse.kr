@@ -362,6 +362,8 @@ struct Parser {
             fail self.error("a set can't be empty. Use `\\]` to have a `]` in it")
         }
         let mut ranges: [Range] = []
+        // These already have both cases of each letter.
+        let mut classes: [Range] = []
         while !self.skip("]") {
             if self.at == self.chars.len() {
                 self.at = start
@@ -376,7 +378,7 @@ struct Parser {
                 none
             if class.is_some() {
                 self.at += 2
-                for range in (class else CharSet.new([])).ranges { ranges.push(range.copy()) }
+                classes.append((class else CharSet.new([])).ranges)
                 if self.is_next("-") && !self.is_next("-]") {
                     fail self.error(
                         "a range can't start with more than one character. Use `\\-` to have a `-` in the set",
@@ -397,7 +399,8 @@ struct Parser {
             ranges.push(Range(low: low as u32, high: high as u32))
         }
         if flags.ignore_case { add_other_case(&mut ranges) }
-        let set = CharSet.new(ranges)
+        classes.append(ranges)
+        let set = CharSet.new(classes)
         return is_not ? set.negated() : set
     }
 
@@ -419,6 +422,11 @@ struct Parser {
     fn one(&mut self, set: CharSet) -> Node {
         if set.ranges.len() == 1 && set.ranges[0].low == set.ranges[0].high {
             return Node.One(set.ranges[0].low)
+        }
+        // Many patterns have the same set more than once, and `\w` is a large one.
+        for i in 0..self.sets.len() {
+            if i == 16 { break }
+            if self.sets[i].ranges == set.ranges { return Node.Set(i) }
         }
         self.sets.push(set)
         return Node.Set(self.sets.len() - 1)

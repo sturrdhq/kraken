@@ -19,13 +19,17 @@ enum Step {
 }
 
 /// Turns a pattern into steps.
+fn compile(pattern: &Node, is_backward: bool) -> [Step] fails str {
+    let mut compiler = Compiler(steps: [], is_backward: is_backward)
+    try compiler.node(pattern)
+    try compiler.add(Step.Done)
+    return compiler.steps
+}
+
 struct Compiler {
     steps: [Step]
-
-    fn pattern(&mut self, node: &Node) fails str {
-        try self.node(node)
-        try self.add(Step.Done)
-    }
+    // Whether the steps read a match from its end to its start. They don't keep the places of groups.
+    is_backward: bool
 
     fn add(&mut self, step: Step) fails str {
         if self.steps.len() == MAX_STEPS {
@@ -41,12 +45,18 @@ struct Compiler {
             Set(set) { try self.add(Step.Set(set)) }
             Check(check) { try self.add(Step.Check(check.copy())) }
             Group(node, number) {
+                if self.is_backward {
+                    try self.node(node)
+                    return
+                }
                 try self.add(Step.Keep(number * 2))
                 try self.node(node)
                 try self.add(Step.Keep(number * 2 + 1))
             }
             Join(nodes) {
-                for node in nodes { try self.node(node) }
+                for i in 0..nodes.len() {
+                    try self.node(&nodes[self.is_backward ? nodes.len() - 1 - i : i])
+                }
             }
             Either(nodes) { try self.either(nodes) }
             Repeat(node, least, most, is_lazy) { try self.repeated(node, least, most, is_lazy) }
@@ -130,43 +140,87 @@ fn count_empty(nodes: &[Node]) -> usize {
 struct Start {
     // Whether a match can start only at the start of the text.
     is_fixed: bool
-    // Whether a match has to start with one of these bytes. Without it, it can start anywhere.
-    has_bytes: bool
-    bytes: [bool; 256]
+    // How many bytes from the start on are known. All matches are at least as long as that.
+    size: usize
+    // For each byte, the first bit is 0 if a match can start with it, the second one if it can be the second byte, and
+    // so on.
+    misses: [u8; 256]
+    // Whether only a few places in most texts have such bytes.
+    is_rare: bool
+    keys: Keys
 }
 
+const MOST_KNOWN_BYTES: usize = 8
+
 fn start_of(steps: &[Step], sets: &[CharSet]) -> Start {
+    let mut start = known_start(steps, sets)
+    start.keys = keys_of(&start)
+    return start
+}
+
+fn known_start(steps: &[Step], sets: &[CharSet]) -> Start {
     let mut start = Start(
-        is_fixed: first_steps(steps, false).is_empty(),
-        has_bytes: true,
-        bytes: [false; 256],
+        is_fixed: first_steps(steps, [0], false).is_empty(),
+        size: 0,
+        misses: [0xFFu8; 256],
+        is_rare: false,
+        keys: Keys(are_known: false, bytes: [0u8; 12], case_bit: 0),
     )
-    for i in first_steps(steps, true) {
-        when &steps[i] {
-            One(c) { start.bytes[first_byte(c) as usize] = true }
-            Set(set) {
-                for range in &sets[set].ranges {
-                    for byte in first_byte(range.low) as usize..first_byte(range.high) as usize +
-                        1 {
-                        // The bytes in between are only in the middle of a character, and no match starts there.
-                        if byte < 0x80 || byte >= 0xC0 { start.bytes[byte] = true }
+    // How many of a million places probably have the bytes that are known so far.
+    let mut places = 1000000usize
+    let mut now = first_steps(steps, [0], true)
+    while start.size < MOST_KNOWN_BYTES {
+        let mut bytes = [false; 256]
+        let mut next: [usize] = []
+        let mut is_ascii = true
+        for i in &now {
+            when &steps[i] {
+                One(c) {
+                    bytes[first_byte(c) as usize] = true
+                    if c >= 0x80 { is_ascii = false }
+                }
+                Set(set) {
+                    for range in &sets[set].ranges {
+                        let first = first_byte(range.low) as usize
+                        let last = first_byte(range.high) as usize
+                        for byte in first..last + 1 {
+                            // The bytes in between are only in the middle of a character, and no match starts there.
+                            if byte < 0x80 || byte >= 0xC0 { bytes[byte] = true }
+                        }
+                        if range.high >= 0x80 { is_ascii = false }
                     }
                 }
+                // A match can end here.
+                _ { return start }
             }
-            // The pattern can match without any character.
-            _ { start.has_bytes = false }
+            next.push(i + 1)
         }
+        let mut share = 0usize
+        for byte in 0..256 {
+            if !bytes[byte] { continue }
+            start.misses[byte] &= ~(1u8 << start.size as u8)
+            share += share_of(byte as u8 as char)
+        }
+        start.size += 1
+        places = places / 1000 * (share < 1000 ? share : 1000)
+        start.is_rare = places <= MOST_PLACES
+        // After a character with more than one byte, it isn't known any more which byte comes next.
+        if !is_ascii { return start }
+        now = first_steps(steps, next, false)
     }
     return start
 }
 
-/// Returns the steps that can be the first to read a character, or `Done`. Without `at_start`, it is for a
-/// place that isn't the start of the text.
-fn first_steps(steps: &[Step], at_start: bool) -> [usize] {
+/// If a match can start at more than this many of a million places, it is faster to go through the table.
+const MOST_PLACES: usize = 50000
+
+/// Returns the steps that come next to read a character, or `Done`. Without `at_start`, it is for a place that
+/// isn't the start of the text.
+fn first_steps(steps: &[Step], first: [usize], at_start: bool) -> [usize] {
     let mut out: [usize] = []
     let mut seen: [bool] = []
     for _ in steps { seen.push(false) }
-    let mut open = [0usize]
+    let mut open = first
     while true {
         let i = open.pop() else { return out }
         if seen[i] { continue }

@@ -1962,7 +1962,7 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
-                "abs" | "sqrt" | "floor" | "ceil" | "round" => {
+                "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc" => {
                     if !args.is_empty() {
                         self.error(format!("`.{}()` takes no arguments", method.name), span);
                     }
@@ -1971,32 +1971,8 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::primitive(base_ty)
                 }
-                "min" | "max" => {
-                    if args.len() != 1 || args[0].name.is_some() {
-                        self.error(
-                            format!("`.{}(other)` expects 1 positional `{base_ty}` argument", method.name),
-                            span,
-                        );
-                        self.check_args(args);
-                        return ExprInfo::error();
-                    }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
-                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
-                    let mut other = self.check_expr(&args[0].value, Some(&base_ty));
-                    self.unlock_to(lock_start);
-                    self.needs_value(&mut other, &args[0].value);
-                    if !other.ty.is_error() && !other.ty.is_never() && other.ty != base_ty {
-                        self.error(
-                            format!("`.{}()` expects `{base_ty}`, found `{}`", method.name, other.ty),
-                            args[0].span,
-                        );
-                    }
-                    if other.diverges {
-                        return ExprInfo::never();
-                    }
-                    ExprInfo::primitive(base_ty)
+                "min" | "max" | "clamp" => {
+                    self.check_number_args(&base_ty, method, (object, &recv, deref_place.as_ref()), args, span)
                 }
                 _ => {
                     let found = self.no_method(&recv.ty, method);
@@ -2017,6 +1993,7 @@ impl<'a> FnChecker<'a> {
                 }
                 "min"
                 | "max"
+                | "clamp"
                 | "wrapping_add"
                 | "wrapping_sub"
                 | "wrapping_mul"
@@ -2026,37 +2003,12 @@ impl<'a> FnChecker<'a> {
                 | "saturating_add"
                 | "saturating_sub"
                 | "saturating_mul" => {
-                    if args.len() != 1 || args[0].name.is_some() {
-                        self.error(
-                            format!("`.{}(other)` expects 1 positional `{base_ty}` argument", method.name),
-                            span,
-                        );
-                        self.check_args(args);
-                        return ExprInfo::error();
+                    let mut found =
+                        self.check_number_args(&base_ty, method, (object, &recv, deref_place.as_ref()), args, span);
+                    if method.name.starts_with("checked_") && !found.ty.is_error() && !found.diverges {
+                        found.ty = Type::Optional(Box::new(found.ty));
                     }
-                    if let Some(p) = &deref_place {
-                        self.check_place_not_locked(p, false, "use", object.span);
-                    }
-                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
-                    let mut other = self.check_expr(&args[0].value, Some(&base_ty));
-                    self.unlock_to(lock_start);
-                    self.needs_value(&mut other, &args[0].value);
-                    if !other.ty.is_error() && !other.ty.is_never() && other.ty != base_ty {
-                        self.error(
-                            format!("`.{}()` expects `{base_ty}`, found `{}`", method.name, other.ty),
-                            args[0].span,
-                        );
-                    }
-                    if other.diverges {
-                        return ExprInfo::never();
-                    }
-                    let out_ty = match method.name.as_str() {
-                        "checked_add" | "checked_sub" | "checked_mul" => {
-                            Type::Optional(Box::new(base_ty))
-                        }
-                        _ => base_ty,
-                    };
-                    ExprInfo::primitive(out_ty)
+                    found
                 }
                 _ => {
                     let found = self.no_method(&recv.ty, method);
@@ -2492,6 +2444,43 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::error()
             }
         }
+    }
+
+    /// Checks a method of a number that takes other numbers of the same type `ty`, like `x.min(other)`.
+    fn check_number_args(
+        &mut self,
+        ty: &Type,
+        method: &Ident,
+        (object, recv, place): (&Expr, &ExprInfo, Option<&PlaceInfo>),
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let name = &method.name;
+        let (names, count) = match name.as_str() {
+            "clamp" => ("low, high", 2),
+            _ => ("other", 1),
+        };
+        if args.len() != count || args.iter().any(|arg| arg.name.is_some()) {
+            let s = if count == 1 { "" } else { "s" };
+            self.error(format!("`.{name}({names})` expects {count} positional `{ty}` argument{s}"), span);
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        if let Some(p) = place {
+            self.check_place_not_locked(p, false, "use", object.span);
+        }
+        let lock_start = self.lock_object(recv, place, span);
+        let mut diverges = false;
+        for arg in args {
+            let mut other = self.check_expr(&arg.value, Some(ty));
+            self.needs_value(&mut other, &arg.value);
+            if !other.ty.is_error() && !other.ty.is_never() && other.ty != *ty {
+                self.error(format!("`.{name}()` expects `{ty}`, found `{}`", other.ty), arg.span);
+            }
+            diverges |= other.diverges;
+        }
+        self.unlock_to(lock_start);
+        if diverges { ExprInfo::never() } else { ExprInfo::primitive(ty.clone()) }
     }
 
     /// Checks `[T].contains(value)` and `[T; N].contains(value)`.

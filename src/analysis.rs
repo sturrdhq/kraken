@@ -529,6 +529,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Float,
+        "trunc",
+        "trunc() -> Self",
+        false,
+        "Leaves out the part after the point.",
+    ),
+    method(
+        On::Float,
         "min",
         "min(other: Self) -> Self",
         false,
@@ -540,6 +547,13 @@ pub const METHODS: &[Method] = &[
         "max(other: Self) -> Self",
         false,
         "The larger of the two numbers.",
+    ),
+    method(
+        On::Float,
+        "clamp",
+        "clamp(low: Self, high: Self) -> Self",
+        false,
+        "This number, or the end of the range that is closest to it. Panics if `low` is above `high`.",
     ),
     method(
         On::SignedInt,
@@ -561,6 +575,13 @@ pub const METHODS: &[Method] = &[
         "max(other: Self) -> Self",
         false,
         "The larger of the two integers.",
+    ),
+    method(
+        On::Int,
+        "clamp",
+        "clamp(low: Self, high: Self) -> Self",
+        false,
+        "This number, or the end of the range that is closest to it. Panics if `low` is above `high`.",
     ),
     method(
         On::Int,
@@ -5201,9 +5222,9 @@ impl Walker {
             ("from_utf8", Ty::TypeName(..)) => Some(bytes()),
             ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
             (
-                "min" | "max" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "checked_add"
-                | "checked_sub" | "checked_mul" | "saturating_add" | "saturating_sub"
-                | "saturating_mul",
+                "min" | "max" | "clamp" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                | "checked_add" | "checked_sub" | "checked_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul",
                 _,
             ) if is_num => Some(target.settled()),
             _ if is_text => Some(Ty::view()),
@@ -5968,6 +5989,24 @@ fn either(a: Ty, b: Ty) -> Ty {
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
+        // Two pointers, where the other one can be used as `b`.
+        (
+            Ty::Ref {
+                inner: from,
+                mutable,
+            },
+            Ty::Ref {
+                inner: to,
+                mutable: false,
+            },
+        ) if mutable && from == to
+            || matches!((&*from, &*to), (Ty::Array(a, _), Ty::List(b)) if a == b) =>
+        {
+            Ty::Ref {
+                inner: to,
+                mutable: false,
+            }
+        }
         (a, _) => a,
     }
 }

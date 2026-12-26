@@ -17,7 +17,7 @@ struct CharSet {
 
     fn new(ranges: [Range]) -> CharSet {
         let mut sorted = ranges
-        sort_by(&mut sorted, starts_before)
+        if !is_in_order(&sorted) { sort_by(&mut sorted, starts_before) }
         let mut out: [Range] = []
         for range in &sorted {
             if out.is_empty() || out[out.len() - 1].high + 1 < range.low {
@@ -65,6 +65,13 @@ struct CharSet {
 
 fn starts_before(a: &Range, b: &Range) -> bool { return a.low < b.low }
 
+fn is_in_order(ranges: &[Range]) -> bool {
+    for i in 1..ranges.len() {
+        if starts_before(&ranges[i], &ranges[i - 1]) { return false }
+    }
+    return true
+}
+
 /// Returns the set with only this character, or with both cases of a letter.
 fn set_of(c: char, flags: &Flags) -> CharSet {
     let mut ranges = [Range(low: c as u32, high: c as u32)]
@@ -72,23 +79,44 @@ fn set_of(c: char, flags: &Flags) -> CharSet {
     return CharSet.new(ranges)
 }
 
-/// Adds the small letter for each capital one and the other way around. This is only for `a` to `z`.
+/// Adds the characters that are the same letter as one of these, such as `K` for `k`, and also `K`, the sign for
+/// Kelvin.
 fn add_other_case(ranges: &mut [Range]) {
     for i in 0..ranges.len() {
         let range = ranges[i].copy()
-        for first in [0x41u32, 0x61] {
-            let low = range.low > first ? range.low : first
-            let high = range.high < first + 25 ? range.high : first + 25
-            // The two cases of a letter are 32 apart.
-            let other = first == 0x41 ? 0x61u32 : 0x41
-            if low <= high {
-                ranges.push(Range(low: low - first + other, high: high - first + other))
+        let mut at = 0usize
+        while at < CASES.len() && CASES[at] <= range.high {
+            let first = CASES[at]
+            let step = CASES[at + 2]
+            let other = CASES[at + 3]
+            let last = range.high < CASES[at + 1] ? range.high : CASES[at + 1]
+            let mut c = range.low > first ? range.low : first
+            // With a step of 2, only every second one is in this part of the table.
+            c += (c - first) % step
+            while c <= last {
+                let end = step == 1 ? last : c
+                ranges.push(Range(low: c - first + other, high: end - first + other))
+                c = end + step
             }
+            at += 4
         }
     }
 }
 
-/// Returns the set for a letter after `\`, such as the digits for `\d`. All of them are only for ASCII.
+/// Whether this is a character of `\w`.
+fn is_word_code(c: u32) -> bool {
+    if c < 0x80 { return is_word(c as u8 as char) }
+    // This is the first part of the table that ends at the character or after it.
+    let mut start = 0usize
+    let mut end = WORD.len() / 2
+    while start < end {
+        let middle = start + (end - start) / 2
+        if WORD[middle * 2 + 1] < c { start = middle + 1 } else { end = middle }
+    }
+    return start < WORD.len() / 2 && WORD[start * 2] <= c
+}
+
+/// Returns the set for a letter after `\`, such as the digits for `\d`. Only `\w` is for more than ASCII.
 fn class_of(letter: char) -> CharSet? {
     return when letter {
         'd' { CharSet.new(digits()) }
@@ -107,10 +135,7 @@ fn digits() -> [Range] { return [Range(low: 0x30, high: 0x39)] }
 fn spaces() -> [Range] { return [Range(low: 0x09, high: 0x0D), Range(low: 0x20, high: 0x20)] }
 
 fn word_chars() -> [Range] {
-    return [
-        Range(low: 0x30, high: 0x39),
-        Range(low: 0x41, high: 0x5A),
-        Range(low: 0x5F, high: 0x5F),
-        Range(low: 0x61, high: 0x7A),
-    ]
+    let mut ranges: [Range] = []
+    for i in 0..WORD.len() / 2 { ranges.push(Range(low: WORD[i * 2], high: WORD[i * 2 + 1])) }
+    return ranges
 }

@@ -56,6 +56,8 @@ import ctypes
 import datetime
 import decimal
 import email.utils
+import fcntl
+import functools
 import glob
 import hashlib
 import hmac
@@ -76,10 +78,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import tomllib
+import unicodedata
 import urllib.parse
 from collections import deque
+
+import make_unicode
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAC = sys.platform == "darwin"
@@ -467,12 +473,14 @@ def write_steps(folder, seed):
     return want
 
 
-def fuzz(programs, seed, write=write_steps, file="ops.txt"):
-    """Runs one file of random steps with each program, and compares it with Python."""
+def fuzz(programs, seed, write=write_steps, file="ops.txt", seconds=None):
+    """Runs one file of random steps with each program, and compares it with Python. With `seconds`, a program can't use
+    more processor time than that. This isn't the same as the time that passes, which is longer on a busy computer."""
     with tempfile.TemporaryDirectory() as folder:
         want = write(folder, seed)
         for program in programs:
-            code, got, err = run([program], cwd=folder)
+            command = ["sh", "-c", f'ulimit -t {seconds}; exec "$0"', program] if seconds else [program]
+            code, got, err = run(command, cwd=folder)
             problem = difference(want, got.split("\n")[:-1])
             if code != 0 or problem:
                 keep = os.path.join(tempfile.gettempdir(), f"kraken-{getattr(seed, "__name__", seed)}-{file}")
@@ -2057,9 +2065,14 @@ class WrongPattern(Exception):
     """A pattern that can't be read, with the column of the mistake."""
 
 
-REGEX_CLASSES = {"d": [(48, 57)], "s": [(9, 13), (32, 32)], "w": [(48, 57), (65, 90), (95, 95), (97, 122)]}
+REGEX_CLASSES = {"d": ((48, 57),), "s": ((9, 13), (32, 32))}
 MOST_REGEX_STEPS = 10000
 REGEX_CHECKS = {"b": "edge", "B": "no edge", "A": "start", "z": "end"}
+
+
+def regex_class(letter):
+    """Returns the ranges of `\\d`, `\\s` or `\\w`. Only `\\w` is for all languages."""
+    return make_unicode.word_ranges() if letter == "w" else REGEX_CLASSES[letter]
 
 
 class RegexReader:
@@ -2119,15 +2132,15 @@ class RegexReader:
                 return ("check", REGEX_CHECKS[letter])
             if letter and letter in "dDsSwW":
                 self.at += 2
-                return ("set", REGEX_CLASSES[letter.lower()], letter.isupper(), False)
+                return ("set", regex_class(letter.lower()), letter.isupper(), False)
             code = self.escaped()
-            return ("set", [(code, code)], False, ignore_case)
+            return ("set", ((code, code),), False, ignore_case)
         self.at += 1
         if c == ".":
-            return ("set", [] if "s" in flags else [(10, 10)], True, False)
+            return ("set", () if "s" in flags else ((10, 10),), True, False)
         if c in "^$":
             return ("check", ("line " if "m" in flags else "") + ("start" if c == "^" else "end"))
-        return ("set", [(ord(c), ord(c))], False, ignore_case)
+        return ("set", ((ord(c), ord(c)),), False, ignore_case)
 
     def repeated(self, part):
         start = self.at
@@ -2230,10 +2243,10 @@ class RegexReader:
                 if high < low:
                     self.wrong(item)
             ranges.append((low, high))
-        return ("set", ranges, is_not, ignore_case)
+        return ("set", tuple(ranges), is_not, ignore_case)
 
     def class_ranges(self, letter):
-        ranges = REGEX_CLASSES[letter.lower()]
+        ranges = regex_class(letter.lower())
         if letter.islower():
             return ranges
         edges = [-1, *[edge for low, high in ranges for edge in (low, high)], 0x110000]
@@ -2246,14 +2259,24 @@ class RegexReader:
         return ord(self.text[self.at - 1])
 
 
+@functools.lru_cache(100_000)
+def is_in_ranges(ranges, codes):
+    return any(low <= code <= high for low, high in ranges for code in codes)
+
+
 def in_set(part, c):
     _, ranges, is_not, ignore_case = part
-    codes = {ord(c), ord(c.swapcase())} if ignore_case and c.isascii() else {ord(c)}
-    return any(low <= code <= high for low, high in ranges for code in codes) != is_not
+    codes = (ord(c), *(make_unicode.same_letters().get(ord(c), []) if ignore_case else []))
+    return is_in_ranges(ranges, codes) != is_not
+
+
+@functools.lru_cache(10_000)
+def is_word(c):
+    return make_unicode.is_word(ord(c))
 
 
 def is_word_char(text, i):
-    return 0 <= i < len(text) and bool(re.match(r"\w", text[i], re.ASCII))
+    return 0 <= i < len(text) and is_word(text[i])
 
 
 def holds(kind, text, i):
@@ -2379,24 +2402,25 @@ def has_empty_round(part):
     return part[0] == "group" and has_empty_round(part[1])
 
 
-def python_pattern(part):
-    """Writes the pattern for `re`."""
+def python_pattern(part, chars):
+    """Writes the pattern for `re`. `re` has other letters in `\\w`, so each set has only those of `chars` that are in
+    it, which are all characters of the text."""
     kind = part[0]
+    listed = lambda chosen: "[" + "".join(rf"\U{ord(c):08x}" for c in chosen) + "]" if chosen else "(?!)"
     if kind == "set":
-        _, ranges, is_not, ignore_case = part
-        text = "".join(rf"\U{low:08x}-\U{high:08x}" for low, high in ranges if low <= high)
-        text = f"[{'^' if is_not else ''}{text}]" if ranges else r"[\s\S]"
-        return f"(?i:{text})" if ignore_case else text
+        return listed([c for c in chars if in_set(part, c)])
     if kind == "check":
-        return {"start": r"\A", "end": r"\Z", "line start": "(?m:^)", "line end": "(?m:$)", "edge": r"\b", "no edge": r"(?!\b)"}[part[1]]
+        word = listed([c for c in chars if is_word(c)])
+        edge = f"(?:(?<={word})(?!{word})|(?<!{word})(?={word}))" if word != "(?!)" else word
+        return {"start": r"\A", "end": r"\Z", "line start": "(?m:^)", "line end": "(?m:$)", "edge": edge, "no edge": f"(?!{edge})"}[part[1]]
     if kind == "group":
-        return f"({python_pattern(part[1])})"
+        return f"({python_pattern(part[1], chars)})"
     if kind == "join":
-        return "".join(f"(?:{python_pattern(one)})" if one[0] == "either" else python_pattern(one) for one in part[1])
+        return "".join(f"(?:{python_pattern(one, chars)})" if one[0] == "either" else python_pattern(one, chars) for one in part[1])
     if kind == "either":
-        return "|".join(map(python_pattern, part[1]))
+        return "|".join(python_pattern(one, chars) for one in part[1])
     _, inner, least, most, is_lazy = part
-    return f"(?:{python_pattern(inner)}){{{least},{'' if most is None else most}}}{'?' if is_lazy else ''}"
+    return f"(?:{python_pattern(inner, chars)}){{{least},{'' if most is None else most}}}{'?' if is_lazy else ''}"
 
 
 def find_all_with(find, text):
@@ -2426,7 +2450,7 @@ def regex_answer(pattern, text):
     # Where something is repeated that can match nothing, each program has its own rules. Here, the matches are
     # those of Go. For all other patterns, `re` has to find the same.
     if not has_empty_round(part):
-        with_re = re.compile(python_pattern(part), re.ASCII)
+        with_re = re.compile(python_pattern(part, sorted(set(text))), re.ASCII)
 
         def find(at):
             found = with_re.search(text, at)
@@ -2449,7 +2473,7 @@ def regex_answer(pattern, text):
     return lines
 
 
-REGEX_PIECES = ["a", "a", "a", "b", "b", "ab", "c", "é", "日", "_", "-", "1", " ", "\n", ".", ".", "[ab]", "[^a]", "[a-c]", "[^\\n]", "[\\w-]", "[]", "[é-日]", "[!-é]", "[^é]", r"\d", r"\w", r"\s", r"\W", r"\D", r"\S", "[\\d\\s]", "[\\W_]", r"\.", r"\x61", r"\u{e9}", r"\n", "^", "$", r"\b", r"\B", r"\A", r"\z", "()", "(?:)"]
+REGEX_PIECES = ["a", "a", "a", "b", "b", "ab", "c", "é", "É", "k", "ọ́", "[à-ÿ]", "日", "_", "-", "1", " ", "\n", ".", ".", "[ab]", "[^a]", "[a-c]", "[^\\n]", "[\\w-]", "[]", "[é-日]", "[!-é]", "[^é]", r"\d", r"\w", r"\s", r"\W", r"\D", r"\S", "[\\d\\s]", "[\\W_]", r"\.", r"\x61", r"\u{e9}", r"\n", "^", "$", r"\b", r"\B", r"\A", r"\z", "()", "(?:)"]
 REGEX_OPEN = ["(", "(", "(", "(?:", "(?:", "(?i:", "(?ms:", "(?<n>", "(?P<m>"]
 REGEX_REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{0,1}", "{1,2}", "{0,2}?", "{2,}", "{1,}?", "{0}", "{0,}", "{1}"]
 
@@ -2478,8 +2502,46 @@ def damaged_regex(rng, pattern):
 
 
 def random_regex_text(rng):
-    letters = rng.choice(["ab", "ab", "abc", "aAbB", "ab \n", "aé日_1- \n", "abAé", "aé日😀"])
+    letters = rng.choice(["ab", "ab", "abc", "aAbB", "ab \n", "aé日_1- \n", "abAé", "aé日😀", "aÉé kK\u212a", "aOọỌ\u0301 é"])
     return "".join(rng.choices(letters, k=rng.choice([0, 1, 2, 3, 4, 6, 9, 14])))
+
+
+RARE_WORDS = ["zebra", "lion", "tiger", "Zoë", "ọlá", "kiwi", "@", "2026", "x=", "日本", "``{", "@@[", "q"]
+
+
+def random_search(rng):
+    """A pattern that needs rare characters, and a longer text. std/regex jumps over the parts where none of them are,
+    and looks at 64 bytes at once for that. Here they are at all places of such a part, and there are near misses."""
+    escaped = {word: re.sub(r"([{\[])", r"\\\1", word) for word in RARE_WORDS}
+    pieces = [*escaped.values(), *escaped.values(), r"\d", r"\d\d", r"\w+", r"\w*", ".", "[A-Z]", "[xyz]", "[a-z]+", r"\b", "(l|z)", "^", "$", " "]
+    ways = ["".join(rng.choices(pieces, k=rng.randint(1, 3))) for _ in range(rng.choice([1, 1, 2, 3]))]
+    words = [word for word in RARE_WORDS if any(escaped[word] in way for way in ways)] or RARE_WORDS
+    filler = rng.choice(["a", "e ", "lorem ipsum ", "é", "aé", "日", "zebrz lioo ", "tig zeb li", "12-", "\n"])
+    text = []
+    for _ in range(rng.randint(1, 5)):
+        text.append((filler * 130)[: rng.choice([0, 1, rng.randint(0, 70), rng.randint(60, 130)])])
+        word = rng.choice(words)
+        text.append(rng.choice([word, word, word.upper(), word[:-1], word.swapcase() + "1", "".join(chr(ord(c) ^ 32) for c in word)]))
+    return rng.choice(["", "", "(?i)", "(?m)"]) + "|".join(ways), "".join(text)
+
+
+SIMPLE_PIECES = ["a", "b", "ab", "[ab]", "é", ".", "[^a]", "(a)", "(?:ab)", "(?:a|b)", "(?:a|bb)", "(?:|a)", r"\b", r"\w", "-"]
+SIMPLE_REPEATS = ["", "", "+", "*", "?", "{2}", "{1,3}", "{2,}", "+?", "*?"]
+
+
+def simple_piece(rng):
+    piece = rng.choice(SIMPLE_PIECES)
+    repeat = "" if piece == r"\b" else rng.choice(SIMPLE_REPEATS)
+    return (f"(?:{piece})" if piece == "ab" and repeat else piece) + repeat
+
+
+def simple_regex(rng):
+    """A pattern and a text of only a few characters. They match often, and each loop can have more than one round."""
+    ways = ["".join(simple_piece(rng) for _ in range(rng.randint(1, 4))) for _ in range(rng.choice([1, 1, 1, 1, 2]))]
+    flags = rng.choice(["", "", "", "", "(?i)", "(?m)", "^"])
+    end = rng.choice(["", "", "", "", "$"])
+    text = "".join(rng.choices(rng.choice(["ab", "ab", "abé", "ab-", "aB\n", "ab-é"]), k=rng.randint(2, 20)))
+    return flags + "|".join(ways) + end, text
 
 
 def regex_step(pattern, text):
@@ -2502,7 +2564,36 @@ def short_regexes():
             yield regex_step("".join(chosen), text)
             if "^" in chosen or "$" in chosen:
                 yield regex_step("(?m)" + "".join(chosen), text)
+    # A loop with every kind of thing before and after it.
+    pieces = [piece + repeat for piece in ["a", "b", "[ab]", "é", "."] for repeat in ["", "+", "*", "{2}", "{1,3}", "+?"]]
+    for size in (2, 3):
+        for chosen in itertools.product(pieces if size == 2 else [*pieces[:12:2], "é", ".*"], repeat=size):
+            yield regex_step("".join(chosen), "aab-abb-éab-aaéé-bba-aaaab-b")
     # A search that goes on at a later place has to try all steps again there.
+    many = "".join(random.Random(1).choices("ab", k=300))
+    later = [
+        # The round of a step that a loop has already seen before a jump.
+        (r"(?:\bab)+\b-", "abxx ab-"),
+        # The best way depends on a loop that comes before a check.
+        (r"(\B|.{1,}?)*", " \u0301"),
+        # All characters after ASCII are the same here, but not the same as the ones before.
+        (r"[\x00-\x7f]+", "aé日b"),
+        (r"[^\x00-\x7f]+", "aé日b"),
+        # Only `\n` ends a line.
+        ("(?m)^a$", "a\va\fa\ra\na"),
+        # These have more than 32 states, and the last one has thousands.
+        (r"(?:a|b)*?a[ab]{6}b", many),
+        (r"a[ab]{7}b", many),
+        (r"b[ab]{12}aa", many),
+    ]
+    for pattern, text in later:
+        yield regex_step(pattern, text)
+    # A search looks at 64 places at once for the first three bytes. Here there are four of each, and they all differ.
+    words = ["zebra", "lion", "tug", "wand"]
+    for before in range(131):
+        for word in words:
+            yield regex_step("|".join(words), "a" * before + word)
+            yield regex_step("(?i)" + "|".join(words), "a" * before + word.upper() + "a" * 70)
     for pattern, text in [(r"a?\bb", "ac b"), (r"a?\Bb", "a -cb"), (r"(?:ab|[^\n]|)a", "ab\na"), ("(?m)a?^b", "ac\nb"), (r"(?m)a?$\n", "ab\n")]:
         yield regex_step(pattern, text)
     every = "".join(map(chr, range(128))) + "é日😀"
@@ -2540,6 +2631,8 @@ def hard_regexes():
     """Patterns and long texts that take other programs very long. Here, trying one way after the other would need
     more time than the test has."""
     many = 200_000
+    rng = random.Random(1)
+    letters = "".join(rng.choices("ab", k=500)) + "a" + "".join(rng.choices("ab", k=4 * many))
     for pattern, text, places in [
         ("(a+)+$", "a" * many + "!", []),
         ("(a*)*b", "a" * many, []),
@@ -2555,11 +2648,31 @@ def hard_regexes():
         (r"(?:\w+ )*!|\w+", "a " * (many // 2), [(i, i + 1) for i in range(0, many, 2)]),
         # This one is so large that there is only room for the dead ends of a part of the text.
         ("a[^b]*b|a|(?:c{100}){90}", "a" * many, [(i, i + 1) for i in range(many)]),
+        # The text that is in every match is long, and almost everywhere.
+        ("@" * 9990 + "#", "@" * 20 * many, []),
+        ("@" * 1000 + "#", "@" * 20_000 + "#x" + "@" * 1000 + "#", [(19_000, 20_001), (20_002, 21_003)]),
+        ("z" * 9990 + "a", "z" * 20 * many, []),
+        ("[bc]" + "@" * 9990, "x" * 80 * many + "@" * 10 * many, []),
+        # To find the end is easy. On the way back to the start, almost every character needs a new state.
+        ("c[ab]{500}a[ab]*", "c" + letters, [(0, 1 + len(letters))]),
     ]:
         groups = re.compile(pattern).groups
         assert not groups or not places
         lines = [f"{start} {end}{' -' * 11}" for start, end in places]
         yield f"find {pattern.encode().hex()} {text.encode().hex()}", [f"found {len(places)}", *lines]
+
+
+def slow_regexes(program):
+    """Each of the hard patterns may use 3 seconds of the processor. All of them need less than one."""
+    for step in hard_regexes():
+
+        def hard_regex():
+            return [step]
+
+        problem = fuzz([program], hard_regex, write_regex, "regex.txt", 3)
+        if problem:
+            return f"{bytes.fromhex(step[0].split()[1])[:50]}: {problem}"
+    return None
 
 
 def random_regexes(rng):
@@ -2568,6 +2681,60 @@ def random_regexes(rng):
         if rng.random() < 0.15:
             pattern = damaged_regex(rng, pattern)
         yield regex_step(pattern, random_regex_text(rng))
+    for _ in range(3000):
+        yield regex_step(*simple_regex(rng))
+    for _ in range(300):
+        yield regex_step(*random_search(rng))
+
+
+def unicode_regexes():
+    """All characters that this version of Python knows, in the order of their numbers."""
+    known = [chr(c) for c in range(sys.maxunicode + 1) if unicodedata.category(chr(c)) not in ("Cn", "Cs", "Co")]
+    parts = [(is_one, "".join(part)) for is_one, part in itertools.groupby(known, is_word)]
+    edges = [0, *itertools.accumulate(len(part.encode()) for _, part in parts)]
+    spans = [(is_one, *place) for (is_one, _), place in zip(parts, itertools.pairwise(edges))]
+    text = "".join(known).encode().hex()
+    for pattern, places in [
+        (r"\w+", [(start, end) for is_one, start, end in spans if is_one]),
+        (r"\W+", [(start, end) for is_one, start, end in spans if not is_one]),
+        # The start and the end of the text are only edges if there is a letter.
+        (r"\b", [(at, at) for at in edges[1 - parts[0][0] : len(edges) - 1 + parts[-1][0]]]),
+        (r"[^\n]\B", None),
+    ]:
+        if places is None:
+            # Every character except for `\n` that isn't directly before an edge.
+            at, places = 0, []
+            for c, after in zip(known, [*known[1:], "\n"]):
+                size = len(c.encode())
+                if c != "\n" and is_word(c) == is_word(after):
+                    places.append((at, at + size))
+                at += size
+        lines = [f"{start} {end}{' -' * 11}" for start, end in places]
+        yield f"find {pattern.encode().hex()} {text}", [f"found {len(places)}", *lines]
+    # Each letter, with its other cases and what is next to them.
+    letters = sorted(code for code in make_unicode.same_letters() if unicodedata.category(chr(code)) != "Cn")
+    for code in letters:
+        near = {other + i for other in [code, *make_unicode.same_letters()[code]] for i in (-1, 0, 1)}
+        near = "".join(chr(c) for c in sorted(near) if unicodedata.category(chr(c)) not in ("Cn", "Cs"))
+        yield regex_step(f"(?i){chr(code)}", near)
+    rng = random.Random(1)
+    for _ in range(300):
+        low = rng.choice(letters) - rng.randint(0, 3)
+        inside = range(low, low + rng.choice([0, 1, 2, 3, 10, 100, 1000]) + 1)
+        near = {other for code in inside for other in make_unicode.same_letters().get(code, [])}
+        near |= {inside[0] - 1, inside[-1] + 1, *rng.choices(letters, k=20), *rng.choices(inside, k=20)}
+        near = [chr(c) for c in near if unicodedata.category(chr(c)) not in ("Cn", "Cs")]
+        text = "".join(rng.sample(near, min(len(near), 100)))
+        yield regex_step(f"(?i)[\\u{{{inside[0]:x}}}-\\u{{{inside[-1]:x}}}]", text)
+
+
+def unicode_file():
+    """The tables have to be exactly what make_unicode.py writes with the same version of Unicode."""
+    with open(os.path.join(HERE, "regex", "unicode.kr"), encoding="utf-8") as f:
+        code = f.read()
+    if f"Unicode {unicodedata.unidata_version}." in code and code != make_unicode.make():
+        return "regex/unicode.kr is not what make_unicode.py writes"
+    return None
 
 
 def write_regex(folder, seed):
@@ -2578,18 +2745,33 @@ def write_regex(folder, seed):
     return [line for _, want in steps for line in want]
 
 
-def build_small_regex(kraken, folder, out):
-    """Builds fuzz_regex.kr with room for the dead ends of only a few places, so that it runs out all the time."""
-    copy = os.path.join(folder, "small-regex")
+# Other versions of std/regex, with numbers that are so small that the rare cases happen all the time.
+OTHER_REGEXES = {
+    # The table of a search is full after a few states, there is room for the dead ends of only a few places, and only
+    # the shortest matches get their groups from a trace.
+    "small-regex": {"MOST_WORK": 0, "LONG_TEXT": 0, "MOST_NUMBERS": 40, "MAX_DEAD_ENDS": 4, "MOST_TRIES": 30},
+    # Each search makes its own table, and it never gives up.
+    "own-regex": {"MOST_WORK": 0, "LONG_TEXT": 0, "MOST_NUMBERS": 200, "MOST_RESTARTS": 1000000},
+    # There are no tables at all.
+    "no-table-regex": {"MOST_CLASSES": 0, "MAX_DEAD_ENDS": 4},
+}
+
+
+def build_other_regex(kraken, folder, name, out):
+    copy = os.path.join(folder, name)
     shutil.copytree(HERE, copy)
-    path = os.path.join(copy, "regex", "search.kr")
-    with open(path) as f:
-        code = f.read()
-    changed = re.sub(r"(const MAX_DEAD_ENDS: usize = )\d+", r"\g<1>4", code)
-    if changed == code:
-        return "search.kr has changed, so this has to be changed too"
-    with open(path, "w") as f:
-        f.write(changed)
+    left = dict(OTHER_REGEXES[name])
+    for path in glob.glob(os.path.join(copy, "regex", "*.kr")):
+        with open(path) as f:
+            code = f.read()
+        for constant in list(left):
+            code, count = re.subn(rf"(const {constant}: usize = )\d+", rf"\g<1>{left[constant]}", code)
+            if count:
+                del left[constant]
+        with open(path, "w") as f:
+            f.write(code)
+    if left:
+        return f"std/regex has changed, so this has to be changed too: {left}"
     return build(kraken, os.path.join(copy, "fuzz_regex.kr"), out, [*BASE, "-O2"])
 
 
@@ -4089,6 +4271,21 @@ class RunningServer:
         return self.end()
 
 
+def wait_for_arrival(visitors):
+    """Waits until all that these visitors have sent is at the server. On a Mac, it can still be on its way when
+    `sendall` returns, also within one computer."""
+    end = time.monotonic() + 100
+    for visitor in visitors:
+        while visitor.getsockopt(socket.SOL_SOCKET, 0x1024) if MAC else waiting_bytes(visitor):
+            if time.monotonic() > end:
+                raise RuntimeError("the server's system doesn't take a request")
+            time.sleep(0.001)
+
+
+def waiting_bytes(visitor):
+    return struct.unpack("i", fcntl.ioctl(visitor, termios.TIOCOUTQ, bytes(4)))[0]
+
+
 def receive_all(visitor):
     got = b""
     while True:
@@ -4296,6 +4493,111 @@ def slow_visitors(program):
     return server.stop() or ("\n".join(bad)[:3000] if bad else None)
 
 
+def quiet_visitors(program):
+    """Visitors who are quiet for so long that their connection waits without a task. Nothing may be different for them."""
+    ask = b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n"
+    post = b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 100000\r\n\r\n" + b"b" * 100_000
+    server = RunningServer(program, most=4)
+
+    def answer(is_last, method=b"GET", body=b""):
+        return server_answer("200 OK", method + b" a  127.0.0.1 %d\n" % len(body) + body, not is_last)
+
+    def receives(visitor, want):
+        got = b""
+        while len(DATE.sub(b"DATE\r\n", got)) < len(want):
+            part = visitor.recv(1 << 16)
+            if not part:
+                break
+            got += part
+        got = DATE.sub(b"DATE\r\n", got)
+        return None if got == want else f"expected {want[:300]}, got {got[:300]}"
+
+    def pauses(parts):
+        """Sends each part after a pause. A part has what is sent at once, and the answers to all of it."""
+        with server.connect() as visitor:
+            for pause, sent, wants in parts:
+                time.sleep(pause)
+                for some in sent[:-1]:
+                    visitor.sendall(some)
+                    time.sleep(0.05)
+                visitor.sendall(sent[-1])
+                problem = receives(visitor, b"".join(wants))
+                if problem:
+                    return problem
+            return "the connection is still open" if visitor.recv(1) else None
+
+    one, last = answer(False), answer(True)
+    # A task waits for 10 ms. The pauses are shorter and longer than that, about the same, and different ones.
+    plans = [[(pause, [ask], [one])] * 3 + [(pause, [ask], [last])] for pause in (0, 0.003, 0.008, 0.009, 0.01, 0.011, 0.012, 0.03, 1)]
+    plans += [[(0, [ask], [one]), (0, [ask], [one]), (0.5, [ask], [one]), (0, [ask], [last])]]
+    plans += [
+        # Two at once, a part of one, and an empty line before one.
+        [(1, [ask + ask], [one, one]), (1, [ask + ask], [one, last])],
+        [(1, [ask[:10], ask[10:]], [one]), (1, [b"\r\n" + ask], [one]), (1, [b"\r\n", ask], [one]), (1, [ask], [last])],
+        [(1, [post], [answer(False, b"POST", b"b" * 100_000)]), (1, [post + b"\r\n"], [answer(False, b"POST", b"b" * 100_000)]), (1, [ask + ask], [one, last])],
+        # No request can come after the last one.
+        [(1, [ask * 6], [one, one, one, last])],
+        [(0, [ask], [one]), (1, [b"GET / HTTP/3.0\r\n\r\n"], [server_answer("505 HTTP Version Not Supported", b"505 HTTP Version Not Supported\n", False)])],
+    ]
+    bad = []
+    with concurrent.futures.ThreadPoolExecutor(60) as pool:
+        bad += [problem for problem in pool.map(pauses, plans * 5) if problem]
+
+    def leaves(is_rude):
+        with server.connect() as visitor:
+            visitor.sendall(ask)
+            problem = receives(visitor, one)
+            time.sleep(0.8)
+            if is_rude:
+                visitor.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            return problem
+
+    # Many are quiet when the server has to stop, and some have left before.
+    with concurrent.futures.ThreadPoolExecutor(60) as pool:
+        bad += [problem for problem in pool.map(leaves, [False, True] * 30) if problem]
+    visitors = [server.connect() for _ in range(200)]
+    for i, visitor in enumerate(visitors):
+        if i % 2:
+            visitor.sendall(ask)
+            bad += filter(None, [receives(visitor, one)])
+    time.sleep(1)
+    started = time.monotonic()
+    problem = server.stop()
+    if time.monotonic() - started > 60:
+        bad.append("quiet visitors hold it up")
+    for visitor in visitors:
+        with visitor:
+            if visitor.recv(1):
+                bad.append("somebody got an answer without a request")
+
+    # The time for a quiet connection is the same with and without a task, and starts again after each request.
+    server = RunningServer(program, read=2000)
+
+    def is_closed_in_time(requests):
+        with server.connect() as visitor:
+            for i in range(requests):
+                if i:
+                    time.sleep(1.2)
+                visitor.sendall(ask)
+                try:
+                    receives(visitor, one)
+                except OSError:
+                    return None
+            started = time.monotonic()
+            try:
+                got = visitor.recv(1000)
+            except OSError as e:
+                got = e
+            took = time.monotonic() - started
+        # It can take longer on a busy computer.
+        return None if got == b"" and 1.9 < took < 40 else f"after {requests} requests, the connection ended after {took} s with {got}"
+
+    with concurrent.futures.ThreadPoolExecutor(60) as pool:
+        bad += [problem for problem in pool.map(is_closed_in_time, [0, 1, 2, 3] * 10) if problem]
+    problem = problem or server.stop()
+    return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
 def rude_visitors(program, seed):
     """Visitors who leave at any time, and some who don't send HTTP. The others still have to get their answers."""
     rng = random.Random(seed)
@@ -4409,13 +4711,14 @@ def stopping_server(program, quick):
     """A server that is asked to stop while visitors are connected."""
     server = RunningServer(program)
     bad = []
-    quiet, waiting, busy, line, late = (server.connect() for _ in range(5))
+    quiet, waiting, busy, line, only_line, late = (server.connect() for _ in range(6))
     waiting.sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
     if not waiting.recv(1000):
         bad.append("no answer")
     line.sendall(LINE_AFTER_BODY)
     if DATE.sub(b"DATE\r\n", line.recv(1000)) != ANSWER_BEFORE_LINE:
         bad.append("a wrong answer before an empty line")
+    only_line.sendall(b"\r\n")
     # The server can't send all of the first response, so the second request has to wait.
     before = server.count()
     late.sendall(b"GET /large/8000000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
@@ -4429,12 +4732,12 @@ def stopping_server(program, quick):
     got = DATE.sub(b"DATE\r\n", receive_all(busy))
     if got != server_answer("200 OK", b"finished\n", False):
         bad.append(f"somebody who was served got {got}")
-    if receive_all(quiet) or receive_all(waiting) or receive_all(line):
+    if any(receive_all(visitor) for visitor in (quiet, waiting, line, only_line)):
         bad.append("somebody got an answer without a request")
     got = receive_all(late)
     if len(got) < 8_000_000 or b"GET b" in got:
         bad.append(f"somebody who asked for a large response got {len(got)} bytes, and at the end {got[-20:]}")
-    for visitor in (quiet, waiting, busy, line, late):
+    for visitor in (quiet, waiting, busy, line, only_line, late):
         visitor.close()
     problem = server.end()
     # Connections that nobody uses must not hold it up.
@@ -4445,8 +4748,52 @@ def stopping_server(program, quick):
         bad.append("it still takes visitors")
     except OSError:
         pass
+    # Requests that have arrived before the server knows that it has to stop. They still get an answer.
+    server = RunningServer(program)
+    visitors = [server.connect() for _ in range(60)]
+    ask = b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n"
+    for visitor in visitors[:30]:
+        visitor.sendall(ask)
+        if not visitor.recv(1000):
+            bad.append("no answer")
+    # The server takes the connections in order, so now it has all of them.
+    server.count()
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGSTOP)
+    for visitor in visitors:
+        visitor.sendall(ask)
+    wait_for_arrival(visitors)
+    server.process.send_signal(signal.SIGTERM)
+    server.process.send_signal(signal.SIGCONT)
+    # It can also answer before it gets the signal.
+    want = [server_answer("200 OK", b"GET a  127.0.0.1 0\n", stays) for stays in (True, False)]
+    answers = []
+    for visitor in visitors:
+        with visitor:
+            try:
+                answers.append(DATE.sub(b"DATE\r\n", receive_all(visitor)))
+            except OSError as e:
+                answers.append(repr(e))
+    wrong = [answer for answer in answers if answer not in want]
+    if wrong:
+        bad.append(f"{len(wrong)} of {len(answers)} requests from before the end got {wrong[0]}")
+    problem = problem or server.end()
+    # Without any time for the others, connections without a request are still no problem. A computer that is
+    # busy with other things can make it late, but not often.
+    ends = []
+    for _ in range(6):
+        server = RunningServer(quick, shutdown=0)
+        visitors = [server.connect() for _ in range(20)]
+        server.count()
+        ends.append(server.stop())
+        for visitor in visitors:
+            visitor.close()
+    if sum(end is not None for end in ends) > 3:
+        bad.append(f"it stopped with 20 quiet visitors and no time for others: {ends}")
     # If the time isn't enough, it says so.
     server = RunningServer(quick, shutdown=200)
+    # That time only starts when somebody asks it to stop.
+    time.sleep(1)
     before = server.count()
     with server.connect() as visitor:
         visitor.sendall(b"GET /slow/50000 HTTP/1.1\r\nhost: a\r\n\r\n")
@@ -4479,6 +4826,7 @@ def main():
         jobs = {
             "format": pool.submit(tidy, kraken, ["fmt", "--check"]),
             "lint": pool.submit(tidy, kraken, ["lint"]),
+            "Unicode tables": pool.submit(unicode_file),
         }
         programs, builds = {}, {}
         for driver in DRIVERS:
@@ -4489,8 +4837,9 @@ def main():
                 builds[name] = pool.submit(build, kraken, source, programs[name], flags)
         programs["checked"] = os.path.join(folder, "driver-checked")
         builds["checked"] = pool.submit(build_checked, kraken, folder, programs["checked"])
-        programs["small-regex"] = os.path.join(folder, "regex-small")
-        builds["small-regex"] = pool.submit(build_small_regex, kraken, folder, programs["small-regex"])
+        for name in OTHER_REGEXES:
+            programs[name] = os.path.join(folder, f"{name}-program")
+            builds[name] = pool.submit(build_other_regex, kraken, folder, name, programs[name])
         for path in [*sorted(glob.glob(os.path.join(HERE, "test_*.kr"))), os.path.join(HERE, "main.kr")]:
             for mode, flags in modes.items():
                 name = f"{os.path.basename(path)} ({mode})"
@@ -4504,6 +4853,7 @@ def main():
             d: [p for mode in ("sanitized", "fast", "debug") if os.path.exists(p := programs[f"{d}-{mode}"])]
             for d in DRIVERS
         }
+        regexes = [*tested["regex"], *(programs[name] for name in OTHER_REGEXES)]
         for i in range(args.rounds):
             jobs[f"random steps {i + 1}"] = pool.submit(fuzz, tested["driver"], args.seed + i)
             job = pool.submit(fuzz, tested["http"], args.seed + i, write_http, "http.txt")
@@ -4516,7 +4866,6 @@ def main():
             jobs[f"random CSV {i + 1}"] = job
             job = pool.submit(fuzz, tested["path"], args.seed + i, write_paths, "paths.txt")
             jobs[f"random paths {i + 1}"] = job
-            regexes = [*tested["regex"], programs["small-regex"]]
             job = pool.submit(fuzz, regexes, args.seed + i, write_regex, "regex.txt")
             jobs[f"random regexes {i + 1}"] = job
             job = pool.submit(fuzz, tested["json"], args.seed + i, write_texts, "texts.txt")
@@ -4534,9 +4883,9 @@ def main():
         for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
             jobs[name] = pool.submit(fuzz, tested["csv"], make, write_csv, "csv.txt")
         jobs["all short regexes"] = pool.submit(fuzz, tested["regex"], short_regexes, write_regex, "regex.txt")
+        jobs["all characters in regexes"] = pool.submit(fuzz, regexes, unicode_regexes, write_regex, "regex.txt")
         # The other builds are slower, and here only the time matters.
-        hard = [programs["regex-fast"]]
-        jobs["hard regexes"] = pool.submit(fuzz, hard, hard_regexes, write_regex, "regex.txt")
+        jobs["hard regexes"] = pool.submit(slow_regexes, programs["regex-fast"])
         jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
         for program in tested["markdown"]:
             jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
@@ -4557,6 +4906,7 @@ def main():
                 jobs[f"random visitors {i + 1} ({kind})"] = pool.submit(random_visits, program, args.seed + i)
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
+            jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
             jobs[f"rude visitors ({kind})"] = pool.submit(rude_visitors, program, args.seed)
             jobs[f"stopping server ({kind})"] = pool.submit(stopping_server, program, programs["server-fast"])
         jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])

@@ -1,3 +1,4 @@
 src/runtime/sqlite/sqlite3.c linguist-vendored -diff
 src/runtime/awslc/source.tar.gz linguist-vendored binary
 src/runtime/awslc/files.txt linguist-generated
+src/runtime/libdeflate/libdeflate.c linguist-vendored -diff

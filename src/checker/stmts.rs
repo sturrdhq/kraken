@@ -1146,7 +1146,15 @@ impl<'a> FnChecker<'a> {
         Type::Error
     }
 
-    pub(super) fn merge_branch_expr_infos(&mut self, a: ExprInfo, b: ExprInfo, span: Span) -> ExprInfo {
+    /// The value of an `if`, a `when` or a `?` with the branches `a` and `b`. `expected` is the type that is
+    /// wanted there, if that is known.
+    pub(super) fn merge_branch_expr_infos(
+        &mut self,
+        a: ExprInfo,
+        b: ExprInfo,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
         if a.diverges {
             return b;
         }
@@ -1179,10 +1187,8 @@ impl<'a> FnChecker<'a> {
             } else {
                 b.ty.clone()
             }
-        } else if matches!((&a.ty, &b.ty), (Type::Fn(_), Type::Fn(_))) && is_assignable(self.registry, &a.ty, &b.ty) {
-            a.ty.clone()
-        } else if matches!((&a.ty, &b.ty), (Type::Fn(_), Type::Fn(_))) && is_assignable(self.registry, &b.ty, &a.ty) {
-            b.ty.clone()
+        } else if let Some(ty) = self.pointer_for_both(&a.ty, &b.ty, expected) {
+            ty.clone()
         } else {
             self.report(Diagnostic::error(
                 format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty),
@@ -1205,6 +1211,20 @@ impl<'a> FnChecker<'a> {
             beyond_depth: None,
             temp: None,
         }
+    }
+
+    /// A type of a pointer or a function that both `a` and `b` can be used as, like `&[int]` for a `&[int; 2]`
+    /// and a `&mut [int]`.
+    fn pointer_for_both<'t>(&self, a: &'t Type, b: &'t Type, expected: Option<&'t Type>) -> Option<&'t Type> {
+        let can_be_shared = |ty: &Type| {
+            let pointer = match ty {
+                Type::Optional(inner) => inner,
+                _ => ty,
+            };
+            matches!(pointer, Type::StrView | Type::Ref { mutable: false, .. } | Type::Fn(_))
+        };
+        let fits = |ty: &&Type| [a, b].iter().all(|branch| is_assignable(self.registry, ty, branch));
+        expected.into_iter().chain([a, b]).filter(|ty| can_be_shared(ty)).find(fits)
     }
 
     pub(super) fn snapshot_vars(&self) -> Vec<VarInfo> {
