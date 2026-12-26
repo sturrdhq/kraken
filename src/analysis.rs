@@ -5508,7 +5508,10 @@ impl Walker {
         // In generic code, only the limit says that there is one.
         let has_limit = || {
             let param = self.type_param_of(&owner)?;
-            self.symbols[param].limits.contains(&of_trait).then_some(wanted)
+            self.symbols[param]
+                .limits
+                .contains(&of_trait)
+                .then_some(wanted)
         };
         let Some(id) = of_impl.or_else(has_limit) else {
             return Ty::Unknown;
@@ -7780,8 +7783,14 @@ pub(crate) mod tests {
             };
             let caller = symbols.iter().find(is_around).expect("a caller");
             let pair = (full_name(caller), full_name(&symbols[callee]));
-            if symbols[callee].parent.is_some_and(|parent| symbols[parent].kind == Kind::Trait) {
-                by_limit.insert((pair.0.clone(), symbols[callee].name.clone()), pair.1.clone());
+            if symbols[callee]
+                .parent
+                .is_some_and(|parent| symbols[parent].kind == Kind::Trait)
+            {
+                by_limit.insert(
+                    (pair.0.clone(), symbols[callee].name.clone()),
+                    pair.1.clone(),
+                );
             }
             ours.entry(pair).or_default().insert(span);
         }
@@ -7803,7 +7812,9 @@ pub(crate) mod tests {
                     let last = callee.rsplit('.').next().unwrap_or_default().to_string();
                     let of_trait = by_limit.get(&(caller.clone(), last)).cloned();
                     let is_ours = ours.contains_key(&(caller.clone(), callee.clone()));
-                    *here.entry(of_trait.filter(|_| !is_ours).unwrap_or(callee)).or_default() += 1;
+                    *here
+                        .entry(of_trait.filter(|_| !is_ours).unwrap_or(callee))
+                        .or_default() += 1;
                 }
             }
             compiled.insert(caller.clone());

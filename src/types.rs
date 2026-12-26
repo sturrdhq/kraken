@@ -1222,7 +1222,10 @@ pub enum HasTrait {
     /// It depends on the actual type of a type parameter without limits.
     Open,
     /// `inner` lacks the trait `needs`. That is another type inside of it, if its `impl` has limits.
-    No { inner: Type, needs: String },
+    No {
+        inner: Type,
+        needs: String,
+    },
 }
 
 /// See `TypeRegistry::compared`.
