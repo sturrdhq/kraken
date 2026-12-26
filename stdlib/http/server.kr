@@ -642,6 +642,7 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
     let reader = load.reader
     let rest = load.unsent
     let mut unsent = rest else { return }
+    let is_ready = reason == WakeReason.Ready
     let mut is_done = false
     when reason {
         Ready | TimedOut { is_done = unsent.send_some(&mut stream) else _ { return } }
@@ -656,8 +657,8 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
     if !is_done {
         let now = clock.monotonic_ns()
         let sent = unsent.sent
-        // The system can take a few KB more from time to time, although nobody reads.
-        let moved = sent - reading.shown >= PART_BYTES
+        // At the first look, Linux often takes more, although nobody reads. It reports a visitor who does.
+        let moved = is_ready && sent - reading.shown >= PART_BYTES
         if moved { reading.shown = sent }
         if !reading.ticket.put_back(Load(reader: reader, unsent: unsent), moved, now) { return }
         if reading.is_moving {
