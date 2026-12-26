@@ -4448,10 +4448,13 @@ impl Doc {
             if let Some(id) = self.analysis.type_called(name) {
                 let mut items = self.methods_of(self.analysis.methods(id), None, snippets);
                 if self.analysis.symbols[id].kind == Kind::Enum {
-                    items.extend(self.analysis.members(id).map(|v| {
+                    let variants = self.analysis.members(id).map(|v| {
                         let (fields, doc) = (params_text(&v.params), self.doc_comment(v));
                         call_item(&v.name, 20, &fields, &doc, &v.params, snippets)
-                    }));
+                    });
+                    let variants: Vec<Json> = variants.collect();
+                    leave_out_known(&mut items, &variants);
+                    items.extend(variants);
                 }
                 return items;
             }
@@ -4459,7 +4462,10 @@ impl Doc {
             let constants = constants.map(|(constant, doc)| item(constant, 21, name, &doc));
             let functions = methods_on(ty).map(|m| built_in_item(m, 3, snippets));
             let mut items: Vec<Json> = constants.chain(functions).collect();
-            items.extend(self.methods_of(self.analysis.methods_of_built_in(ty), None, snippets));
+            let added = self.analysis.methods_of_built_in(ty);
+            let mut added = self.methods_of(added, None, snippets);
+            leave_out_known(&mut added, &items);
+            items.extend(added);
             return items;
         }
         let mut items = Vec::new();
@@ -4477,7 +4483,8 @@ impl Doc {
             items.extend(self.methods_of(self.analysis.methods(id), Some(value), snippets));
         } else {
             let added = self.analysis.methods_of_built_in(ty.target());
-            items.extend(self.methods_of(added, Some(value), snippets));
+            let is_new = |m: &&Symbol| !methods_on(ty).any(|known| known.name == m.name);
+            items.extend(self.methods_of(added.filter(is_new), Some(value), snippets));
             for of_trait in &value.limits {
                 let functions = self.analysis.methods(*of_trait);
                 items.extend(self.methods_of(functions, Some(value), snippets));
@@ -5654,6 +5661,13 @@ fn built_in_item(m: &Method, kind: usize, snippets: bool) -> Json {
     with_text(item(m.name, kind, m.signature, m.doc), &text, snippets)
 }
 
+/// Leaves out the functions of traits that can't be meant, because the type has something else with that name.
+fn leave_out_known(items: &mut Vec<Json>, known: &[Json]) {
+    let label = |item: &Json| item.get("label").as_str().map(str::to_string);
+    let known: Vec<Option<String>> = known.iter().map(label).collect();
+    items.retain(|item| !known.contains(&label(item)));
+}
+
 /// Says that the text next to each completion is markdown.
 fn in_markdown(items: Json) -> Json {
     let Json::Arr(mut items) = items else {
@@ -6216,6 +6230,39 @@ fn main() {
         let marked = SHAPES.replacen("area", "|area", 1);
         let reply = ask(&marked, "rename", vec![("newName", "grow".into())]);
         assert!(!reply.get("error").is_null());
+    }
+
+    #[test]
+    fn functions_of_traits_never_hide_something_else() {
+        const START: &str = "enum Way {\n    Near(int)\n    Here\n}\n\ntrait Has {\n    fn max(&self) -> int\n\n    fn from(n: int) -> int\n\n    fn Near() -> int\n}\n";
+        const OWN: &str = "    fn max(&self) -> int { return 7 }\n\n    fn from(n: int) -> int { return 7 }\n\n    fn Near() -> int { return 7 }\n";
+        // What is shown for `name`, with an `impl` for these types.
+        let shown = |line: &str, name: &str, types: &[&str]| -> Vec<Option<String>> {
+            let one = |ty: &&str| format!("\nimpl Has for {ty} {{\n{OWN}}}\n");
+            let impls: String = types.iter().map(one).collect();
+            let src = format!("{START}{impls}\nfn main() {{\n    let n = 3\n    {line}\n}}\n");
+            let reply = ask(&src, "completion", Vec::new());
+            let found = reply.get("result").as_arr().iter();
+            let found = found.filter(|item| item.get("label").as_str() == Some(name));
+            found
+                .map(|item| item.get("detail").as_str().map(String::from))
+                .collect()
+        };
+        for (line, name) in [
+            ("int.|", "max"),
+            ("char.|", "from"),
+            ("Way.|", "Near"),
+            ("n.|", "max"),
+        ] {
+            let alone = shown(line, name, &[]);
+            assert_eq!(alone.len(), 1, "{line}");
+            let found = shown(line, name, &["int", "char", "Way"]);
+            assert_eq!(found, alone, "{line}");
+        }
+        for (line, name) in [("int.|", "from"), ("Way.|", "from"), ("char.|", "Near")] {
+            let found = shown(line, name, &["int", "char", "Way"]);
+            assert_eq!(found.len(), 1, "{line}");
+        }
     }
 
     #[test]

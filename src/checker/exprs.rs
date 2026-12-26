@@ -95,6 +95,7 @@ impl<'a> FnChecker<'a> {
                             kind: PlaceKind::Const,
                             fields: Vec::new(),
                             deep: false,
+                            behind: None,
                             through_ref: false,
                             deref_of_mut_var: false,
                             deref_of_imm_var: false,
@@ -282,6 +283,7 @@ impl<'a> FnChecker<'a> {
             kind: PlaceKind::DirectVar,
             fields: Vec::new(),
             deep: false,
+            behind: None,
             through_ref: false,
             deref_of_mut_var: false,
             deref_of_imm_var: false,
@@ -1760,7 +1762,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         // `int.area`, from an `impl` for a built-in type
-        if let Some(owner) = self.built_in_named(object)
+        if let Some(owner) = self.built_in_named(object).filter(|owner| !self.is_of_language(owner, field))
             && let Some(function) = self.check_member_value(&owner, field, None, expected)
         {
             self.findings.names.insert(object.span, owner);
@@ -1791,11 +1793,11 @@ impl<'a> FnChecker<'a> {
         if let Some(type_name) = &type_name {
             if let Some(it) = IntType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" => ExprInfo::primitive(Type::Int(it)),
+                    name if IntType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Int(it)),
                     _ => {
                         let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max"].map(|name| (name, Span::default()));
+                        let known = IntType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -1803,11 +1805,11 @@ impl<'a> FnChecker<'a> {
             }
             if let Some(ft) = FloatType::from_name(type_name) {
                 return match field.name.as_str() {
-                    "min" | "max" | "inf" | "nan" => ExprInfo::primitive(Type::Float(ft)),
+                    name if FloatType::CONSTANTS.contains(&name) => ExprInfo::primitive(Type::Float(ft)),
                     _ => {
                         let message = format!("float type `{type_name}` has no constant `{}`", field.name);
                         let found = Diagnostic::error(message, field.span).with_code("no-such-member");
-                        let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                        let known = FloatType::CONSTANTS.map(|name| (name, Span::default()));
                         self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
@@ -1888,7 +1890,9 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
-                if !p.deep {
+                if let Some((path, false)) = &mut p.behind {
+                    path.push(field.name.clone());
+                } else if !p.deep {
                     let before = p.fields.clone();
                     p.fields.push(field.name.clone());
                     // `p.a` of a parameter `p` only holds the pointers in that field.
@@ -1915,6 +1919,7 @@ impl<'a> FnChecker<'a> {
                 kind: PlaceKind::ThroughField,
                 fields: Vec::new(),
                 deep: true,
+                behind: None,
                 through_ref: false,
                 deref_of_mut_var: false,
                 deref_of_imm_var: false,
@@ -2081,7 +2086,7 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughIndex;
-                        p.deep = true;
+                        p.go_deep();
                         Some(p)
                     }
                     None => Some(PlaceInfo {
@@ -2089,6 +2094,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::ThroughIndex,
                         fields: Vec::new(),
                         deep: true,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
@@ -2126,7 +2132,7 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughArrayIndex;
-                        p.deep = true;
+                        p.go_deep();
                         Some(p)
                     }
                     None => Some(PlaceInfo {
@@ -2134,6 +2140,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::ThroughArrayIndex,
                         fields: Vec::new(),
                         deep: true,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
@@ -2162,7 +2169,7 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughIndex;
-                        p.deep = true;
+                        p.go_deep();
                         p.key_borrows.extend(key_borrows);
                         Some(p)
                     }
@@ -2171,6 +2178,7 @@ impl<'a> FnChecker<'a> {
                         kind: PlaceKind::ThroughIndex,
                         fields: Vec::new(),
                         deep: true,
+                        behind: None,
                         through_ref: false,
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,

@@ -1699,6 +1699,10 @@ fn all() -> int fails str {
         // What a trait asks for has to be there. An `impl` that doesn't need a parameter says so with `_`.
         let src = "trait Shape { fn area(&self, by: int) -> int }\nimpl Shape for int { fn area(&self, by: int) -> int { return 1 } }\nstruct Own { fn area(&self, by: int) -> int { return by } }\nimpl Shape for Own {}\nstruct Pair[T] { a: T }\nimpl Shape for Pair[X] { fn area(&self, by: int) -> int { return by } }\nfn main() { print(Own()) }";
         assert_eq!(found(src), [("unused-parameter", "by".to_string())]);
+        // It can't be removed.
+        let lints = lints(src);
+        let help: Vec<&str> = lints.iter().filter_map(|l| l.help.as_deref()).collect();
+        assert_eq!(help, ["call it `_by` if that's on purpose"]);
     }
 
     #[test]

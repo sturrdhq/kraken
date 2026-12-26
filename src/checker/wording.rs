@@ -5,7 +5,7 @@ use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::names::{IN_MODULE, module_of};
-use crate::types::{SigPlaces, TraitDef};
+use crate::types::{SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -95,6 +95,24 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         _ => &[],
     };
     METHODS.iter().filter(move |m| m.on == On::Any || on.contains(&m.on)).map(|m| m.name)
+}
+
+/// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
+/// function such as `char.from`, or a method.
+pub(super) fn is_built_in_member(owner: &str, name: &str) -> bool {
+    let ty = built_in_type(owner);
+    built_in_members(owner).iter().any(|member| member == name)
+        || ty.is_some_and(|ty| built_in_methods(&ty).any(|method| method == name))
+}
+
+/// The type behind one of the names in `BUILTIN_TYPES`.
+pub(super) fn built_in_type(name: &str) -> Option<Type> {
+    match name {
+        "str" => Some(Type::Str),
+        "bool" => Some(Type::Bool),
+        "char" => Some(Type::Char),
+        _ => IntType::from_name(name).map(Type::Int).or_else(|| FloatType::from_name(name).map(Type::Float)),
+    }
 }
 
 /// What is done to something that can't change.

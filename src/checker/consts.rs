@@ -242,7 +242,7 @@ impl<'p> ProgramChecker<'p> {
                             "max" => Some((Type::Int(it), ConstVal::Int(it.max_unsigned(), false, it))),
                             _ => {
                                 let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
-                                let known = ["min", "max"].map(|name| (name, Span::default()));
+                                let known = IntType::CONSTANTS.map(|name| (name, Span::default()));
                                 let found = Diagnostic::error(message, field.span);
                                 self.report(or_similar(found, &field.name, known, ""));
                                 None
@@ -269,7 +269,7 @@ impl<'p> ProgramChecker<'p> {
                             "nan" => Some((Type::Float(ft), ConstVal::Float(f64::NAN, ft))),
                             _ => {
                                 let message = format!("float type `{type_name}` has no constant `{}`", field.name);
-                                let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                                let known = FloatType::CONSTANTS.map(|name| (name, Span::default()));
                                 let found = Diagnostic::error(message, field.span);
                                 self.report(or_similar(found, &field.name, known, ""));
                                 None

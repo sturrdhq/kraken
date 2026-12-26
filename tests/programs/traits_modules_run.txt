@@ -217,3 +217,41 @@ fn main() {
     print(r.size())
 }
 //> 5
+
+=== built_in_names_come_first
+--- main.kr
+import "std/json"
+import Letters from "names"
+import "helper"
+
+fn main() {
+    let list = json.parse("[1, 2]") else { return }
+    print(list, char.from(65) else '?', int.max, 3.max(5), Letters.max(&3))
+    print(helper.limit(), helper.letter() else '?')
+}
+--- helper.kr
+pub fn limit() -> int { return int.max }
+
+pub fn letter() -> char? { return char.from(65) }
+--- names.kr
+pub trait Letters {
+    fn from(n: int) -> char?
+
+    fn max(&self) -> int
+}
+
+impl Letters for char {
+    fn from(n: int) -> char? { return 'z' }
+
+    fn max(&self) -> int { return 1 }
+}
+
+impl Letters for int {
+    fn from(n: int) -> char? { return none }
+
+    fn max(&self) -> int { return 1 }
+}
+
+pub fn unrelated() -> int { return 1 }
+//> Array([Int(1), Int(2)]) A 9223372036854775807 5 1
+//> 9223372036854775807 A

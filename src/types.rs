@@ -22,7 +22,22 @@ pub enum IntType {
     Usize,
 }
 
+/// What is written after the name of a built-in type itself: `max` for `int`, and `from` for `char`. An `impl` can't
+/// take the place of one of these.
+pub fn built_in_members(ty: &str) -> Vec<String> {
+    let constants = match (IntType::from_name(ty), FloatType::from_name(ty)) {
+        (Some(_), _) => &IntType::CONSTANTS[..],
+        (_, Some(_)) => &FloatType::CONSTANTS[..],
+        _ => &[],
+    };
+    let function = TextOp::of_type(ty).and_then(|op| Some(op.sig().name.split_once('.')?.1.to_string()));
+    constants.iter().map(|name| name.to_string()).chain(function).collect()
+}
+
 impl IntType {
+    /// `int.min` and `int.max`
+    pub const CONSTANTS: [&str; 2] = ["min", "max"];
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "i8" => Some(Self::I8),
@@ -137,6 +152,9 @@ pub enum FloatType {
 }
 
 impl FloatType {
+    /// `float.min` and so on
+    pub const CONSTANTS: [&str; 4] = ["min", "max", "inf", "nan"];
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "f32" => Some(Self::F32),

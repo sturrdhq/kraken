@@ -14,6 +14,7 @@ use crate::checker::{bracket_types, fits_several_types};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LoadedFile, Project};
 use crate::span::Span;
+use crate::types::built_in_members;
 
 pub type SymbolId = usize;
 
@@ -2353,8 +2354,13 @@ impl Walker {
         method_of(&self.symbols, &self.types, &self.built_in, ty, name)
     }
 
-    /// The function in `User.new`. A trait can have one with the name of a variant, and `Light.Red` is the variant.
+    /// The function in `User.new`. A trait can have one with the name of a variant, and `Light.Red` is the variant. And
+    /// `int.max` is the constant.
     fn function_of_type(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        let of_language = built_in_name(ty).map(built_in_members);
+        if of_language.is_some_and(|names| names.iter().any(|known| known == name)) {
+            return None;
+        }
         let variant = self
             .global_of(ty.target(), Kind::Enum)
             .and_then(|id| self.member(id, name));
@@ -6228,7 +6234,13 @@ impl Walker {
                 };
                 self.warn(rule, message, s.span);
                 self.mark_unused();
-                let remove = match self.needed.contains(&id) {
+                // A trait says which parameters the functions of its `impl`s have.
+                let is_asked_for = s.kind == Kind::Param
+                    && s.parent.is_some_and(|id| {
+                        let function = &self.symbols[id];
+                        function.of_trait.is_some() || !function.stands_for.is_empty()
+                    });
+                let remove = match is_asked_for || self.needed.contains(&id) {
                     true => "",
                     false => "remove it, or ",
                 };

@@ -270,14 +270,16 @@ def pick(r):
     c['leave'] = r.choice(list(LEAVES)); calls = LEAVES[c['leave']][2]; c['call'] = r.choice([w for w in calls if layers[0] != 'optional' or 'fails' not in LEAVES[c['leave']][0] or 'else' not in w])
     c['last'] = r.choice(LAST[:1] * 5 + LAST[1:])
     # `state` is what comes after each step: is it a pointer, and does it have a name? A pointer without one leads into a new value that is
-    # gone at the end of the statement, so no variable can keep it. `twice` is a pointer to a `&str`.
-    steps = []; of = []; pointer = twice = False; named = c['made'] != 'here' and LEAVES[c['leave']][0] == 'fails'; states = [(pointer, named)]; short = lambda s: 'let ' in s or 'q }' in s or 'if ' in s   # `if let X = E; ..` too
+    # gone at the end of the statement, so no variable can keep it. `twice` is a pointer to a `&str`. `part` is a field of a value with a
+    # name, which can't change, because no name here has a `mut`.
+    steps = []; of = []; pointer = twice = part = False; named = c['made'] != 'here' and LEAVES[c['leave']][0] == 'fails'; states = [(pointer, named)]; short = lambda s: 'let ' in s or 'q }' in s or 'if ' in s   # `if let X = E; ..` too
     for at, l in enumerate(layers):
         # An `else` on something that can fail and is an optional too would have two meanings.
         for w in r.choices([w for w in WRAPS if l != 'optional' or 'try_it(E) else' not in w], k=r.choice([0, 0, 0, 1, 1, 2])):
             if pointer and not named and short(w): continue
-            steps.append(w); of.append((at, True)); named = named and pointer or w.endswith('{'); states.append((pointer, named))
-        _, s, gives = r.choice([s for s in STEPS[l] if not (s[0] == 'new' and pointer or s[0] == 'pointer' and not pointer or s[0] == 'no name' and (pointer or named) or pointer and not named and short(s[1]))])
+            steps.append(w); of.append((at, True)); named = named and pointer or w.endswith('{'); part = False; states.append((pointer, named))
+        _, s, gives = r.choice([s for s in STEPS[l] if not (s[0] == 'new' and pointer or s[0] == 'pointer' and not pointer or s[0] == 'no name' and (pointer or named or part) or pointer and not named and short(s[1]))])
+        part = (named or part) and not pointer and s == 'E.v'
         if gives: pointer = gives == 'pointer'
         twice = s.startswith('(&') and ' else ' not in s or s.endswith('.look()'); named = named and pointer or s.endswith('{'); steps.append(s); of.append((at, False)); states.append((pointer, named))
     c['steps'] = steps; c['of'] = of; c['pointer'] = pointer

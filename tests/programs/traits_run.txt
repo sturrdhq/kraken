@@ -507,3 +507,28 @@ fn main() {
 }
 //> 2 1 false
 //> 1 0
+
+=== a_variant_with_the_name_of_a_function
+trait Names {
+    fn Near(&self) -> int
+
+    fn Here(&self) -> int
+}
+
+enum Way {
+    Near(int)
+    Here
+}
+
+impl Names for Way {
+    fn Near(&self) -> int { return 5 }
+
+    fn Here(&self) -> int { return 6 }
+}
+
+fn main() {
+    let w = Way.Near(3)
+    let h = Way.Here
+    print(w.Near(), h.Here(), Way.Here.Near())
+}
+//> 5 6 5
