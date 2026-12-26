@@ -180,7 +180,10 @@ module.exports = grammar({
 
     _error: ($) => prec.right(seq("fails", field("error", $._type), optional($.from_clause))),
 
-    type_parameters: ($) => seq("[", list($.identifier), "]"),
+    type_parameters: ($) => seq("[", list(seq($.identifier, optional($._limits))), "]"),
+
+    // The traits after `T` in `fn total[T: Shape + Debug](...)`.
+    _limits: ($) => seq(":", $.named_type, repeat(seq("+", $.named_type))),
 
     parameters: ($) => seq("(", list(choice($.self_parameter, $.parameter)), ")"),
 
@@ -218,7 +221,8 @@ module.exports = grammar({
         ),
       ),
 
-    type_arguments: ($) => seq("[", list($._type), "]"),
+    // Only the ones in `impl Shape for Pair[T: Shape]` can have limits.
+    type_arguments: ($) => seq("[", list(seq($._type, optional($._limits))), "]"),
 
     reference_type: ($) => seq(choice("&", "&&"), optional("mut"), $._plain_type),
 
