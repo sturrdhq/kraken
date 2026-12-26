@@ -4118,16 +4118,16 @@ impl Walker {
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
             // Two pointers are the same if their addresses are, but a `&[T]` compares its items.
-            let compared = |ty| match ty {
-                &Ty::Ref {
-                    mutable: false,
-                    ref inner,
-                } => match &**inner {
-                    Ty::List(item) => Some(&**item),
-                    _ => None,
-                },
-                ty => Some(ty),
-            };
+            fn compared(ty: &Ty) -> Option<&Ty> {
+                match ty {
+                    Ty::List(item) | Ty::Array(item, _) | Ty::Opt(item) => compared(item),
+                    Ty::Ref { mutable, inner } => match &**inner {
+                        list @ Ty::List(_) if !mutable => compared(list),
+                        _ => None,
+                    },
+                    _ => Some(ty),
+                }
+            }
             let mut types = [&a, &b].into_iter().filter_map(compared);
             let equals = types.find_map(|ty| self.method_of(ty, "equals"));
             self.called.extend(equals.map(|id| (id, whole.span)));
@@ -7013,6 +7013,14 @@ fn up() -> Up { return Up(n: 1) }
             ),
             ("print(*(&up1) == up2)", "*(&up1) == up2 -> equals"),
             ("print(&up1 == &up2, up1.n == up2.n)", ""),
+            (
+                "let xs = [up1]\nprint(xs[..1] != xs[1..], &xs == &xs, xs == xs)",
+                "xs[..1] != xs[1..] -> equals, &xs == &xs -> equals, xs == xs -> equals",
+            ),
+            (
+                "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",
+                "",
+            ),
         ] {
             assert_eq!(of(body), want, "{body}");
         }
@@ -7939,6 +7947,11 @@ fn named(first: i8, second: u16) -> int { return (first as int) + (second as int
 
 fn grow[T](xs: &mut [T] from x, x: T) { xs.push(id(x)) }
 
+fn listed[T](x: T, ns: &[int]) -> [T] {
+    print(ns)
+    return [x]
+}
+
 fn passed() -> int fails &str {
     let a = risky_id(small()) else id(2)
     let b: int = try risky_id(3)
@@ -7995,6 +8008,12 @@ fn main() {
     let g: [[i8]] = [[id(1)], []]
     let h: [u16; 2] = [id(1), id(2)]
     let i: [i8; 3] = [id(7); 3]
+    let fixed: [int; 2] = [1, 2]
+    let mut count = 1
+    let counts: [&int] = listed(&mut count, &fixed)
+    print(counts, fixed[id(0)..id(1)], fixed[..id(1)], h[h.len() - id(1)..id(h.len())])
+    print(f.slice(id(0), id(1)), fixed.slice(id(0), id(1)), f[1..].get(id(0)))
+    print(id(f[1..]), id(&fixed), listed(fixed[1..], fixed[..id(1)]))
     let j: [u8: i32] = [id(1): id(2)]
     let k = ["a": small(), "b": id(9)]
     let l: i16 = c > 1 ? id(1) : id(2)

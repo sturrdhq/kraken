@@ -1727,18 +1727,6 @@ fn all() -> int fails str {
         assert!(lints(src).iter().all(|lint| lint.fix.is_none()));
     }
 
-    /// `==` looks at the items of two parts, so it can call `equals`.
-    #[test]
-    fn comparing_parts_uses_equals() {
-        const SAME: &str = "struct Same {\n    n: int\n\n    fn equals(&self, other: &Same) -> bool { return self.n == other.n }\n}\n\n";
-        for compared in ["xs[..1] == xs[1..]", "&xs != &ys", "xs == ys"] {
-            let src = format!(
-                "{SAME}fn main() {{\n    let xs = [Same(n: 1)]\n    let ys = [Same(n: 1)]\n    print({compared}, ys.len())\n}}\n"
-            );
-            assert_eq!(found(&src), [], "{compared}");
-        }
-    }
-
     #[test]
     fn comments_switch_rules_off() {
         expect("let a = 1 // lint: allow(unused-variable)", &[]);
