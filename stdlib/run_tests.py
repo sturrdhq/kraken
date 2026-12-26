@@ -4598,6 +4598,74 @@ def quiet_visitors(program):
     return problem or ("\n".join(bad)[:3000] if bad else None)
 
 
+# How much `/shared` of fuzz_server.kr sends.
+SHARED_BYTES = 3_000_000
+
+
+def some_bytes(size):
+    """What fuzz_server.kr sends."""
+    return (bytes(range(251)) * (size // 251 + 1))[:size]
+
+
+def shared_content(program):
+    """Many visitors who get the same large content, and take it only later. They must not each need a copy."""
+    server = RunningServer(program)
+    before, memory = server.count(), resident_bytes(server.process.pid)
+    visitors = [server.connect() for _ in range(40)]
+    for visitor in visitors:
+        visitor.sendall(b"GET /shared HTTP/1.0\r\n\r\n")
+    # Each `count` counts too.
+    asked = 1
+    while server.count() < before + len(visitors) + asked:
+        asked += 1
+        time.sleep(0.02)
+    more = resident_bytes(server.process.pid) - memory
+    bad = []
+    if more > 40_000_000:
+        bad.append(f"{len(visitors)} visitors who wait for the same {SHARED_BYTES} bytes need {more} bytes")
+    for visitor in visitors:
+        with visitor:
+            if receive_all(visitor).split(b"\r\n\r\n", 1)[1] != some_bytes(SHARED_BYTES):
+                bad.append("a wrong answer")
+    problem = server.stop()
+    return problem or ("\n".join(bad)[:3000] if bad else None)
+
+
+def steady_visitor(program):
+    """Somebody who takes a large response slowly, but never stops. The limit is 3 seconds for each part of it, and not
+    for all of it."""
+    server = RunningServer(program, write=3000)
+    size, want = 20_000_000, some_bytes(20_000_000)
+    problem = "the computer is too busy for this test"
+    for _ in range(20):
+        with server.connect() as visitor:
+            visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+            got, longest, last = bytearray(), 0, None
+            try:
+                while part := visitor.recv(1_000_000, socket.MSG_WAITALL):
+                    got += part
+                    time.sleep(0.25)
+                    now = time.monotonic()
+                    longest, last = max(longest, now - (last or now)), now
+            except OSError:
+                pass
+        if got.partition(b"\r\n\r\n")[2] == want:
+            problem = None
+            break
+        # Otherwise this program was too slow itself.
+        if longest < 1.5:
+            problem = f"somebody who reads slowly got only {len(got)} bytes"
+            break
+    return server.stop() or problem
+
+
+def resident_bytes(pid):
+    if sys.platform == "linux":
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout) * 1024
+
+
 def rude_visitors(program, seed):
     """Visitors who leave at any time, and some who don't send HTTP. The others still have to get their answers."""
     rng = random.Random(seed)
@@ -4610,7 +4678,7 @@ def rude_visitors(program, seed):
             if own.random() < 0.5:
                 # Ends the connection in a way that the other side gets an error.
                 visitor.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            request = own.choice([b"GET /large/3000000 HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /slow/20 HTTP/1.1\r\nhost: a\r\n\r\n", own.randbytes(200)])
+            request = own.choice([b"GET /large/3000000 HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /shared HTTP/1.1\r\nhost: a\r\n\r\n", b"GET /slow/20 HTTP/1.1\r\nhost: a\r\n\r\n", own.randbytes(200)])
             try:
                 visitor.sendall(request[: own.randrange(len(request) + 1)] if own.random() < 0.5 else request)
                 if own.random() < 0.5:
@@ -4621,8 +4689,8 @@ def rude_visitors(program, seed):
                 pass
 
     def stays(size):
-        got = server.ask(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
-        if got.split(b"\r\n\r\n", 1)[1] != (bytes(range(251)) * (size // 251 + 1))[:size]:
+        got = server.ask(f"GET /{f'large/{size}' if size else 'shared'} HTTP/1.0\r\n\r\n".encode())
+        if got.split(b"\r\n\r\n", 1)[1] != some_bytes(size or SHARED_BYTES):
             bad.append(f"a wrong answer for {size} bytes")
 
     with concurrent.futures.ThreadPoolExecutor(20) as pool:
@@ -4906,7 +4974,11 @@ def main():
                 jobs[f"random visitors {i + 1} ({kind})"] = pool.submit(random_visits, program, args.seed + i)
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
+            jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
+            if kind == "fast":
+                # The others keep memory for some time to find mistakes.
+                jobs["shared content"] = pool.submit(shared_content, program)
             jobs[f"rude visitors ({kind})"] = pool.submit(rude_visitors, program, args.seed)
             jobs[f"stopping server ({kind})"] = pool.submit(stopping_server, program, programs["server-fast"])
         jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])

@@ -443,7 +443,7 @@ fn send(
         return
     }
     let mut first = start
-    let body = &response.body
+    let body = response.body.bytes()
     let mut sent = body.len() < PART_BYTES ? body.len() : PART_BYTES
     first.extend(body[0..sent])
     try stream.write_all(&first, write_timeout_ms)

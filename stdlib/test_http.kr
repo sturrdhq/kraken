@@ -1,4 +1,5 @@
 import {
+    Body,
     Headers,
     Limits,
     Method,
@@ -16,6 +17,7 @@ import {
     to_bytes,
     to_text,
 } from "http"
+import "std/sync"
 import join_inside from "path"
 
 /// Reads the requests in a text, where `~` is the end of a line. The bytes arrive one by one.
@@ -355,19 +357,23 @@ fn main() {
 
     print("- the server writes these itself")
     let mut odd = Response.new(Status.NoContent)
-    odd.body = to_bytes("no")
+    odd.body = Body.Bytes(to_bytes("no"))
     try_header(&mut odd.headers, "Content-Length", "99")
     try_header(&mut odd.headers, "Transfer-Encoding", "chunked")
     try_header(&mut odd.headers, "Connection", "keep-alive")
     try_header(&mut odd.headers, "Date", "Thu, 24 Dec 2026 20:03:00 GMT")
     odd.close = true
     let plain = a_request("GET / HTTP/1.1") else { return }
+    let head = a_request("HEAD / HTTP/1.1") else { return }
     show(&odd, &plain)
     print(odd.keeps_open(&plain), Response.new(Status.Ok).keeps_open(&plain))
 
     print("- other responses")
     show(&Response.json(Status.Created, "{\"id\": 7}"), &plain)
     show(&Response.file("site/main.css", to_bytes("p {}")), &plain)
+    let style = sync.shared(to_bytes("p {}"))
+    show(&Response.shared_file("site/main.css", &style), &plain)
+    show(&Response.shared_file("site/main.css", &style), &head)
     try_redirect(Status.SeeOther, "/users/7?tab=a%20b", &plain)
     try_redirect(Status.Found, "/a\r\nSet-Cookie: admin=1", &plain)
     try_redirect(Status.Found, "/a b", &plain)
@@ -662,6 +668,20 @@ fn main() {
 //> connection: keep-alive
 //>
 //> p {}
+//> HTTP/1.1 200 OK
+//> content-type: text/css; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 4
+//> connection: keep-alive
+//>
+//> p {}
+//> HTTP/1.1 200 OK
+//> content-type: text/css; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 4
+//> connection: keep-alive
+//>
+//>
 //> HTTP/1.1 303 See Other
 //> content-type: text/plain; charset=utf-8
 //> x-content-type-options: nosniff

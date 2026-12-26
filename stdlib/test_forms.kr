@@ -54,7 +54,7 @@ fn visit(headers: &str, body: &str) {
         return
     }
     let response = answer(&request)
-    let text = to_text(&response.body) else str("")
+    let text = to_text(response.body.bytes()) else str("")
     print(
         response.status.code(),
         text.trim(),
