@@ -498,12 +498,6 @@ impl Failure {
     }
 }
 
-/// A `Failure` without a code, for `kraken lint`.
-pub fn failure_to_json(file: Option<&str>, message: &str) -> Json {
-    let file = file.map(str::to_string);
-    Failure { code: None, file, message: message.to_string(), help: None, usage: None }.to_json()
-}
-
 /// Why a file can't be read, in plain words.
 pub fn why_unreadable(err: &io::Error) -> String {
     match err.kind() {
@@ -1099,7 +1093,7 @@ mod tests {
         assert_eq!(json.get("file").as_str(), Some("/no-such-folder/lib.kr"));
         assert_eq!((json.get("line").as_usize(), json.get("column").as_usize()), (Some(4), Some(1)));
 
-        let failure = failure_to_json(None, "no");
+        let failure = Failure::new("no-luck", "no").to_json();
         let keys = |json: &Json| match json {
             Json::Obj(entries) => entries.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
             _ => Vec::new(),
