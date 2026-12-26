@@ -22,7 +22,7 @@ use crate::codegen_c::{
 };
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc};
+use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
 use crate::types::TypeRegistry;
 
 /// Minimum non-runtime function count before engaging sharded parallel compilation.
@@ -210,6 +210,44 @@ pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
     let library = cache_root.join(name);
     make_tls_library_once(cache_root, &library, |dir, out| awslc::build(&platform, dir, &[], out))?;
     Ok(library)
+}
+
+/// Says if generated C has the header for `std/compress`, so the program needs [`cached_compress_object`].
+pub(crate) fn uses_compress(c: &str) -> bool {
+    c.contains("#define KR_STD_COMPRESS\n")
+}
+
+/// libdeflate for this system and this `clang`, for programs that use `std/compress`. It is compiled once and then
+/// kept in the cache.
+pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, String> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let mut key = Sha256::new();
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(libdeflate::FLAGS) {
+        key.update(part.as_bytes());
+        key.update(b"\0");
+    }
+    key.update(libdeflate::SOURCE);
+    let name = format!("libdeflate-{}.o", bytes_to_hex(&key.finalize()));
+    if let Some(finished) = cache::finished(&name) {
+        return Ok(finished);
+    }
+    let object = cache_root.join(name);
+    if cache::has(&object) {
+        return Ok(object);
+    }
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let source = cache_root.join(format!("tmp_libdeflate_{}_{count}.c", std::process::id()));
+    let made = fs::create_dir_all(cache_root)
+        .map_err(|e| not_created(cache_root, &e))
+        .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
+        .and_then(|()| {
+            compile_c_to_cached_obj(&source, None, None, libdeflate::FLAGS, cache_root, &object, "libdeflate")
+        });
+    let _ = fs::remove_file(&source);
+    match made {
+        Ok(()) => Ok(object),
+        Err(reason) => Err(format!("could not build the compression library: {reason}")),
+    }
 }
 
 /// Calls `make` with a new folder and the file to write, if there is no `library` yet. Of several builds at the same
@@ -758,9 +796,10 @@ fn compile_sharded(
         }
     }
 
-    // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, AWS-LC, and `std_main.o`!
+    // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, libdeflate, AWS-LC, and `std_main.o`!
     let sqlite_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let tls_library: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+    let compress_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let rt_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
     let std_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
     let pch_res: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
@@ -769,6 +808,7 @@ fn compile_sharded(
         || rt_src_path.is_some()
         || sharded.uses_sqlite
         || sharded.uses_tls
+        || sharded.uses_compress
         || std_main_job.is_some();
 
     if need_phase1 {
@@ -817,6 +857,14 @@ fn compile_sharded(
                     *slot.lock().unwrap() = Some(res);
                 });
             }
+            if sharded.uses_compress {
+                let slot = &compress_obj;
+                let cache_ref = &cache_root;
+                s.spawn(move || {
+                    let res = cached_compress_object(cache_ref);
+                    *slot.lock().unwrap() = Some(res);
+                });
+            }
             if let Some(job) = std_main_job.as_ref() {
                 let slot = &std_res;
                 s.spawn(move || {
@@ -847,6 +895,7 @@ fn compile_sharded(
         None => None,
     };
     let tls_path = tls_library.into_inner().unwrap().transpose()?;
+    let compress_path = compress_obj.into_inner().unwrap().transpose()?;
     let pch_path = match pch_res.into_inner().unwrap() {
         Some(Ok(p)) => Some(p),
         Some(Err(e)) => return Err(e),
@@ -913,6 +962,7 @@ fn compile_sharded(
     if let Some(sq) = &sqlite_path {
         link.arg(sq);
     }
+    link.args(&compress_path);
     for obj in &shard_obj_paths {
         link.arg(obj);
     }
