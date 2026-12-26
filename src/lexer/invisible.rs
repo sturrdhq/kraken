@@ -110,17 +110,16 @@ fn turns_text(c: char) -> bool {
 /// Adds an error for each mark in a comment or a text that turns the direction of the text after it. The ones
 /// in code are in `errors` already.
 pub fn find_direction_marks(src: &str, tokens: &[Token], errors: &mut Vec<Diagnostic>) {
-    // All of them start with this byte, and most files have none.
-    if !src.as_bytes().contains(&0xE2) {
-        return;
-    }
     let in_code: Vec<Span> = errors.iter().filter(|e| is_invisible(e)).map(|e| e.span).collect();
     let is_known = |at: usize| {
         let next = in_code.partition_point(|span| span.start <= at);
         next > 0 && at < in_code[next - 1].end
     };
     let before = errors.len();
-    for (at, c) in src.char_indices().filter(|(at, c)| turns_text(*c) && !is_known(*at)) {
+    // Each of them starts with this byte. Most files have none, and then this costs almost nothing.
+    let starts = src.bytes().enumerate().filter(|(_, byte)| *byte == 0xE2);
+    let marks = starts.filter_map(|(at, _)| Some((at, src[at..].chars().next().filter(|c| turns_text(*c))?)));
+    for (at, c) in marks.filter(|(at, _)| !is_known(*at)) {
         let next = tokens.partition_point(|token| token.span.start <= at);
         let around = next.checked_sub(1).map(|i| &tokens[i]).filter(|token| at < token.span.end);
         let is_text = |kind: &TokenKind| matches!(kind, TokenKind::Str(_) | TokenKind::FText(_) | TokenKind::Char(_));
