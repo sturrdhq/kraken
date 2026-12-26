@@ -37,6 +37,7 @@ use decls::wrong_map_key;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
+pub(crate) use generics::replace_self;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{

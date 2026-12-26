@@ -955,11 +955,10 @@ impl<'a> Parser<'a> {
         }
         let mut functions = Vec::new();
         let end = self.parse_only_functions("a trait", &mut functions, |parser| {
-            let f = parser.parse_signature(Some((SELF, &[])), None, None)?;
+            let mut f = parser.parse_signature(Some((SELF, &[])), None, None)?;
             if matches!(parser.peek_kind(), TokenKind::LBrace) {
-                let help = "write only its signature here, and the code in each `impl`";
-                parser.error_with_help("a function in a trait can't have a body yet", parser.peek().span, help);
-                parser.parse_block()?;
+                f.body = parser.parse_block()?;
+                f.span = f.span.merge(f.body.span);
             }
             Ok(f)
         })?;

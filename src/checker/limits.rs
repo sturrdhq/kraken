@@ -7,10 +7,10 @@
 //! That check also finds out which trait each call in the function means. The versions for the actual types use the
 //! same one, so another function `area` of a type never takes its place.
 
-use super::generics::{Origin, Template, is_certain};
+use super::generics::{Origin, Template, TemplateOrigin, is_certain};
 use super::traits::LIMIT_HELP;
 use super::*;
-use crate::names::IN_MODULE;
+use crate::names::{name_in_trait, owner_of_impl};
 use crate::types::{HasTrait, ImplDef, Limit};
 
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it.
@@ -34,6 +34,11 @@ impl<'p> ProgramChecker<'p> {
     /// Notes the limits of all type parameters. All traits are known by now.
     pub(super) fn collect_limits(&mut self, program: &'p Program) {
         for item in &program.items {
+            if let Item::Trait(t) = item {
+                self.collect_limits_of_trait(t);
+            }
+        }
+        for item in &program.items {
             let (params, limits) = match item {
                 Item::Struct(s) => (&s.type_params[..], &s.type_limits[..]),
                 Item::Enum(e) => (&e.type_params[..], &e.type_limits[..]),
@@ -49,10 +54,46 @@ impl<'p> ProgramChecker<'p> {
                     self.registry.limits.insert(f.key(), all);
                 }
             }
+            if let Item::Impl(i) = item {
+                self.limit_functions_of_trait(i, &of_type);
+            }
             if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item
                 && !of_type.is_empty()
             {
                 self.registry.limits.insert(name.name.clone(), of_type);
+            }
+        }
+    }
+
+    /// Notes the limits of the functions in a trait. The first type parameter is `Self`, which has the trait.
+    fn collect_limits_of_trait(&mut self, t: &'p TraitDecl) {
+        let of_trait = Some(t.name.name.clone());
+        let of_self = Limit { param: 0, name: SELF.to_string(), of_trait, at: t.name.span };
+        for f in &t.functions {
+            let own = self.limits_of(&f.type_params, &f.type_limits, 1);
+            let all = std::iter::once(of_self.clone()).chain(own).collect();
+            self.registry.limits.insert(format!("{}.{}", t.name.name, f.name.name), all);
+        }
+    }
+
+    /// The limits of a function in a trait, for a type that has `of_owner` type parameters itself.
+    fn limits_for_type(&self, of_trait: &str, name: &str, of_owner: usize) -> Vec<Limit> {
+        let all = self.registry.limits_in(&format!("{of_trait}.{name}")).iter();
+        let own = all.filter(|limit| limit.param > 0);
+        own.map(|limit| Limit { param: limit.param - 1 + of_owner, ..limit.clone() }).collect()
+    }
+
+    /// Notes the limits of the functions with a body that the type of an `impl` can get from the trait.
+    fn limit_functions_of_trait(&mut self, i: &ImplDecl, of_type: &[Limit]) {
+        let (Some(of_trait), Some(owner)) = (i.trait_name(), owner_of_impl(i)) else { return };
+        if !self.registry.traits.contains_key(of_trait) {
+            return;
+        }
+        for f in self.trait_decl(of_trait).functions.iter().filter(|f| f.has_body()) {
+            let own = self.limits_for_type(of_trait, &f.name.name, i.type_params.len());
+            let all: Vec<Limit> = of_type.iter().cloned().chain(own).collect();
+            if !all.is_empty() {
+                self.registry.limits.insert(format!("{owner}.{}", name_in_trait(of_trait, &f.name.name)), all);
             }
         }
     }
@@ -94,17 +135,25 @@ impl<'p> ProgramChecker<'p> {
                 wrong: HashSet::new(),
                 limits: Vec::new(),
             };
-            for f in t.functions.iter().filter(|f| f.type_params.is_empty()) {
+            for f in &t.functions {
                 let name = &f.name.name;
-                let stored = format!("{}{IN_MODULE}::{name}", of_trait.replace("::", "/"));
+                let stored = name_in_trait(&of_trait, name);
                 let key = format!("{param}.{stored}");
+                def.functions.insert(name.clone(), stored);
+                if !f.type_params.is_empty() {
+                    let own = self.limits_for_type(&of_trait, name, 0);
+                    self.registry.limits.insert(key.clone(), own);
+                    let template = Template { decl: f, owner_params: &[], origin: TemplateOrigin::OfType };
+                    self.templates.functions.insert(key, template);
+                    continue;
+                }
                 let of_param = f.with_self_type(&TypeKind::Named(param.clone()));
                 let mut sig = self.signature_of(&of_param, key.clone());
                 if !self.resolve_from_in(f, &mut sig) || has_mistake(&sig) {
                     def.wrong.insert(name.clone());
                 }
+                self.settle_self(f, &Type::Struct(param.clone()), &mut sig);
                 self.registry.functions.insert(key, sig);
-                def.functions.insert(name.clone(), stored);
             }
             self.registry.impls.entry(param).or_default().push(def);
         }

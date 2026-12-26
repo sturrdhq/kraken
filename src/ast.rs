@@ -83,7 +83,7 @@ pub const SELF: &str = "Self";
 pub struct TraitDecl {
     pub is_pub: bool,
     pub name: Ident,
-    /// They have no body, and the type of `self` is `Self`.
+    /// The type of `self` is `Self`. Only some have a body (see `FnDecl::has_body`).
     pub functions: Vec<FnDecl>,
     /// The files that can call its functions on a value: those of its module, and those that import it.
     /// None if the program is a single file.
@@ -130,6 +130,11 @@ impl ImplDecl {
     /// Gives every `self` the type that is written after `for`, also if that is `geo.Circle` or `int`.
     pub fn set_self_type(&mut self) {
         self.functions.iter_mut().for_each(|f| f.set_self_type(&self.ty.kind));
+    }
+
+    /// Writes this type in place of every `Self`.
+    pub fn replace_self(&mut self) {
+        crate::checker::replace_self(&mut self.functions, &self.ty);
     }
 }
 
@@ -492,6 +497,40 @@ impl TypeExpr {
             | TypeKind::Optional(inner) => vec![&**inner],
             TypeKind::Map(k, v) => vec![&**k, &**v],
             TypeKind::Fn(f) => f.types().collect(),
+        }
+    }
+
+    /// Writes `new` in place of every `Self` in it.
+    pub fn replace_self(&mut self, new: &TypeKind) {
+        match &mut self.kind {
+            TypeKind::Named(name) if name == SELF => self.kind = new.clone(),
+            TypeKind::Named(_) => {}
+            TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| a.replace_self(new)),
+            TypeKind::Qualified { item, .. } => item.replace_self(new),
+            TypeKind::List(inner)
+            | TypeKind::Array { elem: inner, .. }
+            | TypeKind::Ref { inner, .. }
+            | TypeKind::CPtr { inner, .. }
+            | TypeKind::Optional(inner) => inner.replace_self(new),
+            TypeKind::Map(k, v) => {
+                k.replace_self(new);
+                v.replace_self(new);
+            }
+            TypeKind::Fn(f) => f.types_mut().for_each(|ty| ty.replace_self(new)),
+        }
+    }
+
+    /// True if there is a `Self` in it.
+    pub fn mentions_self(&self) -> bool {
+        matches!(&self.kind, TypeKind::Named(name) if name == SELF) || self.parts().iter().any(|p| p.mentions_self())
+    }
+
+    /// True if there is a `Self` in it that isn't behind a pointer.
+    pub fn holds_self(&self) -> bool {
+        match &self.kind {
+            TypeKind::Named(name) => name == SELF,
+            TypeKind::Ref { .. } | TypeKind::CPtr { .. } | TypeKind::Fn(_) => false,
+            _ => self.parts().iter().any(|p| p.holds_self()),
         }
     }
 }
@@ -1229,9 +1268,15 @@ impl FnDecl {
 
     /// The signature of a function of a trait, for the type `new`.
     pub fn with_self_type(&self, new: &TypeKind) -> FnDecl {
-        let mut f = self.clone();
-        f.set_self_type(new);
+        let mut f = FnDecl { body: Block { stmts: Vec::new(), span: self.body.span }, ..self.clone() };
+        let types = f.params.iter_mut().map(|p| &mut p.ty);
+        types.chain(&mut f.return_type).chain(&mut f.error_type).for_each(|ty| ty.replace_self(new));
         f
+    }
+
+    /// False for a function of a trait that only says what each `impl` has to write.
+    pub fn has_body(&self) -> bool {
+        self.body.span.start < self.body.span.end
     }
 
     /// `fn area(&self) -> float`, for a function of a trait.

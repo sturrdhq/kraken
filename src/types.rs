@@ -665,6 +665,9 @@ pub struct FnSig {
     pub error_type: Option<Type>,
     /// Sources written after the error type, in the same way.
     pub error_from: Option<Vec<FromSource>>,
+    /// The results that hold only what the values of the type `Self` that went in already held. For a function of a
+    /// trait that gives a `Self` without a `from` (see `ProgramChecker::settle_self`).
+    pub gives_held: Vec<Gives>,
     pub span: Span,
     pub places: SigPlaces,
 }
@@ -699,6 +702,7 @@ impl FnSig {
             return_from: None,
             error_type: None,
             error_from: None,
+            gives_held: Vec::new(),
             span: Span::default(),
             places: SigPlaces::default(),
         }
@@ -897,6 +901,7 @@ impl FnType {
             return_from: of_result(&f.return_from),
             error_type,
             error_from: of_result(&f.error_from),
+            gives_held: Vec::new(),
             span: Span::default(),
             places: SigPlaces::default(),
         })
@@ -914,6 +919,7 @@ impl FnType {
             return_from: self.return_from.clone(),
             error_type: self.error_type.clone(),
             error_from: self.error_from.clone(),
+            gives_held: Vec::new(),
             span: Span::default(),
             places: SigPlaces::default(),
         }
@@ -2296,6 +2302,17 @@ impl TypeRegistry {
         }
     }
 
+    /// True if a value of type `ty` holds pointers that aren't in a value of the type `owner` inside it.
+    pub fn holds_more_than(&self, ty: &Type, owner: &Type) -> bool {
+        let mut held = match owner {
+            Type::Struct(name) | Type::Enum(name) => HashSet::from([name.clone()]),
+            _ => HashSet::new(),
+        };
+        let mut pointers = Vec::new();
+        self.direct_pointees_rec(ty, &mut pointers, &mut held);
+        !pointers.is_empty()
+    }
+
     /// True if a value of type `holder` can hold a borrow of data of type `source`.
     pub fn can_lend_to(&self, holder: &Type, source: &Type) -> bool {
         self.points_into(holder, source) || self.output_can_borrow_from(holder, source)
@@ -2314,6 +2331,9 @@ impl TypeRegistry {
     pub fn is_taken_out(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
         if sig.name == REPLACE {
             return what == Gives::Result;
+        }
+        if sig.gives_held.contains(&what) {
+            return true;
         }
         // It copies whole items, so it only passes on the pointers that are in them.
         if sig.name == EXTEND {

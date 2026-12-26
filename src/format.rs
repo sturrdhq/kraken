@@ -943,12 +943,13 @@ impl<'a> Printer<'a> {
             self.tok(),
             text(" "),
         ]);
-        let one_line = t.functions.len() == 1;
+        // There is an empty line around each function with a body.
+        let first = t.functions.iter().position(FnDecl::has_body).unwrap_or(t.functions.len());
+        let (signatures, rest) = t.functions.split_at(first);
+        let one_line = t.functions.len() == 1 && rest.is_empty();
         concat(vec![
             head,
-            self.lines_in_braces(t.functions.len(), one_line, &[], |p, i| {
-                p.fn_head(&t.functions[i])
-            }),
+            self.lines_in_braces(first, one_line, rest, |p, i| p.fn_head(&signatures[i])),
         ])
     }
 
@@ -1068,8 +1069,13 @@ impl<'a> Printer<'a> {
         group(concat(vec![open, indent(concat(docs)), end, close]))
     }
 
+    /// Prints a function. One in a trait doesn't need a body.
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
-        concat(vec![self.fn_head(f), text(" "), self.block(&f.body, BlockStyle::Auto)])
+        let head = self.fn_head(f);
+        if !f.has_body() {
+            return head;
+        }
+        concat(vec![head, text(" "), self.block(&f.body, BlockStyle::Auto)])
     }
 
     /// Prints a function up to its body.

@@ -1981,7 +1981,7 @@ impl<'a> FnChecker<'a> {
             self.report(problem);
         }
 
-        if let Some(owner) = TypeRegistry::named(&recv.ty)
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty)
             && let Some(template) = self.method_template(owner, &method.name)
         {
             let owner = owner.to_string();

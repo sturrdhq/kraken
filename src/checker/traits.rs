@@ -5,12 +5,12 @@
 //! borrowing, closing and the later stages treat it like any other method, and the call costs nothing more.
 
 use super::decls::resolve_type_with_registry;
-use super::generics::{Template, type_params_of, type_to_expr, wrong_count};
+use super::generics::{Template, TemplateOrigin, rename_type_params, type_params_of, type_to_expr, wrong_count};
 use super::limits::{has_mistake, lacks_trait};
 use super::wording::built_in_methods;
 use super::*;
-use crate::names::{IN_MODULE, module_of, name_functions, without_impls};
-use crate::types::{HasTrait, ImplDef, TraitDef, TraitFn, version_name};
+use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, without_impls};
+use crate::types::{HasTrait, ImplDef, Limit, TraitDef, TraitFn, version_name};
 
 /// What a limit is, for something else after the `:`.
 pub(super) const LIMIT_HELP: &str = "a limit is a trait, such as `T: Shape`";
@@ -36,6 +36,11 @@ struct Difference {
     in_trait: Span,
 }
 
+fn other_type_params(f: &FnDecl, at: Span, has: usize) -> Difference {
+    let message = format!("it has {}, but the trait says {}", count(has, "type parameter"), f.type_params.len());
+    Difference { message, at, in_trait: f.name.span }
+}
+
 /// The program with a name for every function of an `impl`, if it doesn't come from `names::join`.
 pub(super) fn with_names(program: &Program) -> Option<Program> {
     let lacks_name = |item: &Item| match item {
@@ -48,6 +53,7 @@ pub(super) fn with_names(program: &Program) -> Option<Program> {
     let mut program = program.clone();
     for item in &mut program.items {
         if let Item::Impl(i) = item {
+            i.replace_self();
             name_functions(i);
         }
     }
@@ -85,18 +91,21 @@ fn sign_for(f: &FnDecl) -> &'static str {
     }
 }
 
-pub(super) fn no_self_yet(at: Span) -> Diagnostic {
-    Diagnostic::error("`Self` can't be used as a type yet", at)
+pub(super) fn no_self_here(at: Span) -> Diagnostic {
+    Diagnostic::error("`Self` only stands for a type in a trait or an `impl`", at)
         .with_code("unknown-type")
-        .with_help("write the name of a type")
+        .with_help("write the name of the type")
 }
 
-/// Reports every `Self` in this type.
-fn no_self_type(ty: &TypeExpr, all: &mut Vec<Diagnostic>) {
-    if matches!(&ty.kind, TypeKind::Named(name) if name == SELF) {
-        all.push(no_self_yet(ty.span));
-    }
-    ty.parts().into_iter().for_each(|part| no_self_type(part, all));
+pub(super) fn type_named(registry: &TypeRegistry, name: &str) -> Type {
+    let ty = TypeExpr { kind: TypeKind::Named(name.to_string()), span: Span::default() };
+    resolve_type_with_registry(registry, &ty, false, &mut Vec::new())
+}
+
+/// The type parameter that every function with a body in a trait has.
+fn self_param() -> &'static [Ident] {
+    static PARAM: std::sync::LazyLock<[Ident; 1]> = std::sync::LazyLock::new(|| [Ident::new(SELF, Span::default())]);
+    &*PARAM
 }
 
 impl<'p> ProgramChecker<'p> {
@@ -135,6 +144,7 @@ impl<'p> ProgramChecker<'p> {
         }
         for (i, f) in t.functions.iter().enumerate() {
             let name = &f.name;
+            self.check_type_params(&f.type_params, &[]);
             if let Some(first) = t.functions[..i].iter().find(|other| other.name.name == name.name) {
                 let found = Diagnostic::error(format!("`{}` is twice in this trait", name.name), name.span)
                     .with_code("duplicate-declaration")
@@ -147,20 +157,8 @@ impl<'p> ProgramChecker<'p> {
                     .with_note("every type already has a built-in `.copy()` method");
                 self.report(found);
             }
-            if let Some(first) = f.type_params.first() {
-                let found = Diagnostic::error("a function in a trait can't have type parameters yet", first.span);
-                self.report(found);
-                continue;
-            }
-            let mut wrong = Vec::new();
-            let params = f.params.iter().skip(usize::from(f.has_self)).map(|p| &p.ty);
-            params.chain(&f.return_type).chain(&f.error_type).for_each(|ty| no_self_type(ty, &mut wrong));
-            if !wrong.is_empty() {
-                wrong.into_iter().for_each(|found| self.report(found));
-                continue;
-            }
-            // A type that stands for each one with an `impl`, and that can hold a borrow.
-            self.registry.add_stand_in(SELF, true);
+            // `Self` stands for each type with an `impl`, which can hold a borrow.
+            let added = self.add_stand_ins(self_param().iter().chain(&f.type_params));
             let outer = std::mem::replace(&mut self.impossible, Impossible::RefuseIfCertain);
             let key = format!("{}.{}", t.name.name, name.name);
             let mut sig = self.signature_of(f, key);
@@ -168,7 +166,47 @@ impl<'p> ProgramChecker<'p> {
                 self.traits.wrong_from.insert(sig.name.clone());
             }
             self.impossible = outer;
-            self.registry.remove_stand_in(SELF);
+            added.iter().for_each(|name| self.registry.remove_stand_in(name));
+        }
+    }
+
+    /// Adds a stand-in for each of these type parameters that has none, and returns their names.
+    fn add_stand_ins<'i>(&mut self, params: impl Iterator<Item = &'i Ident>) -> Vec<String> {
+        let mut added = Vec::new();
+        for p in params {
+            if !self.registry.is_type_name(&p.name) && !is_builtin_type(&p.name) {
+                self.registry.add_stand_in(&p.name, true);
+                added.push(p.name.clone());
+            }
+        }
+        added
+    }
+
+    /// Notes the functions with a body, which are checked like a function with the limit `[Self: Shape]`.
+    pub(super) fn collect_bodies(&mut self, t: &'p TraitDecl) {
+        for f in t.functions.iter().filter(|f| f.has_body()) {
+            let key = format!("{}.{}", t.name.name, f.name.name);
+            let template = Template { decl: f, owner_params: self_param(), origin: TemplateOrigin::Trait };
+            self.templates.functions.entry(key).or_insert(template);
+        }
+    }
+
+    /// Fills in what a `Self` holds that a function of a trait gives, where `f` is how the trait has it and `of_self` is
+    /// the type. Without a `from`, it can only hold pointers that were in another `Self` before. So the text that
+    /// `fn read(text: &str) -> Self` reads can go away, whatever type it is for.
+    pub(super) fn settle_self(&self, f: &FnDecl, of_self: &Type, sig: &mut FnSig) {
+        let with_self = f.params.iter().enumerate().filter(|(_, p)| p.ty.mentions_self());
+        let sources: Vec<FromSource> = with_self.map(|(param, _)| FromSource { param, fields: Vec::new() }).collect();
+        let is_only_self = |written: &Option<TypeExpr>, ty: &Type| {
+            written.as_ref().is_some_and(TypeExpr::holds_self) && !self.registry.holds_more_than(ty, of_self)
+        };
+        if f.return_from.is_empty() && is_only_self(&f.return_type, &sig.return_type) {
+            sig.return_from = Some(sources.clone());
+            sig.gives_held.push(Gives::Result);
+        }
+        if f.error_from.is_empty() && sig.error_type.as_ref().is_some_and(|ty| is_only_self(&f.error_type, ty)) {
+            sig.error_from = Some(sources);
+            sig.gives_held.push(Gives::Error);
         }
     }
 
@@ -227,8 +265,15 @@ impl<'p> ProgramChecker<'p> {
             if functions.contains_key(name) {
                 continue;
             }
+            let of_the_trait = name_in_trait(of_trait, name);
+            if f.has_body() {
+                let template = Template { decl: f, owner_params: &i.type_params, origin: TemplateOrigin::OfType };
+                self.templates.functions.entry(format!("{owner}.{of_the_trait}")).or_insert(template);
+            }
             if self.own_function(&owner, name, i).is_some() {
                 functions.insert(name.clone(), name.clone());
+            } else if f.has_body() {
+                functions.insert(name.clone(), of_the_trait);
             } else if missing.iter().all(|m| m.name.name != *name) {
                 missing.push(f);
             }
@@ -359,18 +404,13 @@ impl<'p> ProgramChecker<'p> {
             };
             let is_generic = self.registry.generic_types.contains_key(owner);
             if is_generic == self.alone {
-                let owner = TypeRegistry::owner_name(&self.type_named(owner)).unwrap_or(owner).to_string();
+                let owner = TypeRegistry::owner_name(&type_named(&self.registry, owner)).unwrap_or(owner).to_string();
                 all.extend(self.check_impl(i, self.traits.decls[of_trait], &owner));
             }
         }
         // What the trait itself says wrong is reported there.
         self.diagnostics.truncate(before);
         self.diagnostics.extend(all);
-    }
-
-    fn type_named(&self, name: &str) -> Type {
-        let ty = TypeExpr { kind: TypeKind::Named(name.to_string()), span: Span::default() };
-        resolve_type_with_registry(&self.registry, &ty, false, &mut Vec::new())
     }
 
     fn check_impl(&mut self, i: &ImplDecl, t: &TraitDecl, owner: &str) -> Vec<Diagnostic> {
@@ -381,7 +421,8 @@ impl<'p> ProgramChecker<'p> {
         };
         let mut all = Vec::new();
         let mut wrong = Vec::new();
-        for f in t.functions.iter().filter(|f| f.type_params.is_empty()) {
+        let mut of_the_trait = Vec::new();
+        for f in &t.functions {
             let name = &f.name.name;
             let Some(stored) = def.functions.get(name) else {
                 continue;
@@ -389,8 +430,15 @@ impl<'p> ProgramChecker<'p> {
             let is_own = stored == name;
             let own = self.own_function(owner, name, i);
             let fits = own.and_then(|_| self.compare(f, of_trait, owner, name, i));
+            if *stored == name_in_trait(of_trait, name) && f.has_body() {
+                continue;
+            }
             if is_own {
                 if let (Some(own), Some(Some(other))) = (own, fits) {
+                    if f.has_body() {
+                        of_the_trait.push(name.clone());
+                        continue;
+                    }
                     let message =
                         format!("`{owner}` has a function `{name}`, but it doesn't fit the trait `{of_trait}`");
                     let found = Diagnostic::error(message, i.head())
@@ -424,7 +472,11 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         let known = self.registry.impls.get_mut(owner).into_iter().flatten();
-        known.filter(|def| def.of_trait == *of_trait).for_each(|def| def.wrong.extend(wrong.iter().cloned()));
+        for def in known.filter(|def| def.of_trait == *of_trait) {
+            def.wrong.extend(wrong.iter().cloned());
+            // The type has another function with this name, so the trait uses the one with a body.
+            def.functions.extend(of_the_trait.iter().map(|name| (name.clone(), name_in_trait(of_trait, name))));
+        }
         all
     }
 
@@ -438,6 +490,7 @@ impl<'p> ProgramChecker<'p> {
         stored: &str,
         i: &ImplDecl,
     ) -> Option<Option<Difference>> {
+        let key_of_template = format!("{owner}.{stored}");
         let mut owner = owner.to_string();
         if self.alone {
             // The version with the stand-ins of the type itself, or with those of the `impl`.
@@ -446,18 +499,66 @@ impl<'p> ProgramChecker<'p> {
             let types: Vec<Type> = params.iter().map(|p| Type::Struct(p.name.clone())).collect();
             owner = version_name(&owner, &types);
         }
-        let sig = self.registry.functions.get(&format!("{owner}.{stored}"))?.clone();
-        let wanted = f.with_self_type(&type_to_expr(&self.type_named(&owner), Span::default()).kind);
-        let mut wanted = self.signature_of(&wanted, format!("{of_trait}.{}", f.name.name));
+        let of_self = type_named(&self.registry, &owner);
+        let mut wanted = f.with_self_type(&type_to_expr(&of_self, Span::default()).kind);
+        let own = self.templates.functions.get(&key_of_template).filter(|t| !t.decl.type_params.is_empty()).copied();
+        let mut added = Vec::new();
         let outer = std::mem::replace(&mut self.impossible, Impossible::LeaveOut);
+        let sig = match own {
+            None if !f.type_params.is_empty() => {
+                let sig = self.registry.functions.get(&format!("{owner}.{stored}"));
+                sig.map(|sig| Err(other_type_params(f, sig.places.name, 0)))
+            }
+            None => self.registry.functions.get(&format!("{owner}.{stored}")).cloned().map(Ok),
+            Some(own) if own.decl.type_params.len() != f.type_params.len() => {
+                Some(Err(other_type_params(f, own.decl.name.span, own.decl.type_params.len())))
+            }
+            Some(own) => {
+                // Both get the same names for their type parameters, which nobody can write.
+                let names: Vec<Ident> =
+                    f.type_params.iter().map(|p| Ident::new(format!("{} of the trait", p.name), p.span)).collect();
+                added = self.add_stand_ins(names.iter());
+                let mut decl = own.decl.with_self_type(&TypeKind::Named(owner.clone()));
+                rename_type_params(&mut wanted, &names);
+                rename_type_params(&mut decl, &names);
+                let mut sig = self.signature_of(&decl, format!("{owner}.{stored}"));
+                self.resolve_from_in(&decl, &mut sig);
+                Some(
+                    self.other_limit(&key_of_template, own, &format!("{of_trait}.{}", f.name.name), f)
+                        .map_or(Ok(sig), Err),
+                )
+            }
+        };
+        let mut wanted = self.signature_of(&wanted, format!("{of_trait}.{}", f.name.name));
         self.resolve_from_in(f, &mut wanted);
+        self.settle_self(f, &of_self, &mut wanted);
         self.impossible = outer;
+        added.iter().for_each(|name| self.registry.remove_stand_in(name));
+        let sig = match sig? {
+            Ok(sig) => sig,
+            Err(other) => return Some(Some(other)),
+        };
         if has_mistake(&sig) || has_mistake(&wanted) {
             return None;
         }
         let key = format!("{owner}.{stored}");
         let is_known = [&key, &wanted.name].iter().all(|name| !self.traits.wrong_from.contains(*name));
         Some(self.difference(&wanted, &sig, is_known))
+    }
+
+    /// A limit of a function in an `impl` that the trait doesn't have. Whoever calls it through the trait can't know it.
+    fn other_limit(&self, key: &str, own: Template, key_in_trait: &str, f: &FnDecl) -> Option<Difference> {
+        let of_trait = |param: usize, limit: &Limit| limit.param == param + 1;
+        let known = self.registry.limits_in(key_in_trait);
+        for limit in self.registry.limits_in(key) {
+            let Some(param) = limit.param.checked_sub(own.owner_params.len()) else { continue };
+            let Some(name) = &limit.of_trait else { continue };
+            if !known.iter().any(|k| of_trait(param, k) && k.of_trait.as_ref() == Some(name)) {
+                let message = format!("`{}` needs the trait `{name}`, but the trait doesn't say that", limit.name);
+                return Some(Difference { message, at: limit.at, in_trait: f.type_params[param].span });
+            }
+        }
+        None
     }
 
     /// `is_known` is false if a mistake after a `from` hides what the results borrow from.

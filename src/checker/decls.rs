@@ -1,5 +1,5 @@
 use super::consts::Consts;
-use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
+use super::generics::{Origin, Template, TemplateOrigin, Templates, Version, type_params_of, wrong_count};
 use super::library::{Calls, InVersion};
 use super::limits::EarlyType;
 use super::traits::Traits;
@@ -209,6 +209,7 @@ impl<'p> ProgramChecker<'p> {
                         self.error(message, t.name.span);
                     } else if self.is_first_type(&t.name) {
                         self.collect_trait(t);
+                        self.collect_bodies(t);
                     }
                 }
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Impl(_) => {}
@@ -401,6 +402,7 @@ impl<'p> ProgramChecker<'p> {
             let template = Template {
                 decl: f,
                 owner_params,
+                origin: TemplateOrigin::Declared,
             };
             self.templates.functions.insert(key, template);
         }
@@ -467,6 +469,7 @@ impl<'p> ProgramChecker<'p> {
             return_from: None,
             error_type,
             error_from: None,
+            gives_held: Vec::new(),
             span: f.span,
             places: SigPlaces {
                 name: f.name.span,
@@ -827,6 +830,7 @@ impl<'r> FromCheck<'r> {
             return_from: None,
             error_type: f.error_type.as_ref().map(resolve),
             error_from: None,
+            gives_held: Vec::new(),
             span: te.span,
             places: SigPlaces::default(),
         };
@@ -1099,7 +1103,7 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
             .with_label(def.span, "defined here");
     }
     if short(name) == SELF {
-        return traits::no_self_yet(span);
+        return traits::no_self_here(span);
     }
     let found = Diagnostic::error(format!("cannot find type `{name}`"), span).with_code("unknown-type");
     let built_in = BUILTIN_TYPES.iter().map(|name| (*name, Span::default()));

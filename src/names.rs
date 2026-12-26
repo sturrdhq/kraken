@@ -212,11 +212,11 @@ fn is_reported(item: &Item) -> bool {
 /// type has: `shapes/Shape@app::area` for the trait `shapes::Shape` and an `impl` in the module `app`.
 /// After that, they are found like the methods of the type, and `module_of` says what they can use.
 pub fn name_functions(i: &mut ImplDecl) {
-    let (Some(of_trait), Some(owner)) = (i.trait_name(), i.type_name()) else {
+    let (Some(of_trait), Some(owner)) = (i.trait_name(), owner_of_impl(i)) else {
         return;
     };
     let before = format!("{}{IN_MODULE}{}::", of_trait.replace("::", "/"), i.module);
-    let owner = one_name(owner).to_string();
+    let owner = owner.to_string();
     for f in &mut i.functions {
         if !f.name.name.contains(IN_MODULE) {
             f.name.name.insert_str(0, &before);
@@ -234,6 +234,17 @@ pub const IN_MODULE: char = '@';
 fn one_name(ty: &str) -> &str {
     let int = IntType::from_name(ty).map(IntType::as_str);
     int.or_else(|| FloatType::from_name(ty).map(FloatType::as_str)).unwrap_or(ty)
+}
+
+/// The name that a function of the trait `of_trait` with a body has for each type that doesn't write its own. It can use
+/// what the module of the trait can.
+pub fn name_in_trait(of_trait: &str, name: &str) -> String {
+    format!("{}{IN_MODULE}{}::{name}", of_trait.replace("::", "/"), module_of(of_trait))
+}
+
+/// The name of the type of an `impl`, as its functions have it.
+pub fn owner_of_impl(i: &ImplDecl) -> Option<&str> {
+    i.type_name().map(one_name)
 }
 
 /// Leaves out where a function of an `impl` is written: `area` for `shapes/Shape@app::area`.
@@ -426,6 +437,7 @@ impl Names<'_> {
     }
 
     fn add_import(&mut self, name: &Ident, found: Imported) {
+        self.refuse_self(name);
         let text = &name.name;
         let is_std_read_file = text == "read_file"
             && matches!(&found, Imported::Item(full, _) if full == "std/fs::read_file");
@@ -521,7 +533,17 @@ impl Names<'_> {
         self.scopes.iter().any(|scope| scope.contains(name))
     }
 
+    /// Reports a declaration that is called `Self`.
+    fn refuse_self(&mut self, name: &Ident) {
+        if name.name == SELF {
+            let found = Diagnostic::error("nothing can be called `Self`", name.span)
+                .with_help("it stands for the type in a trait or an `impl`, so choose another name");
+            self.errors.push(found);
+        }
+    }
+
     fn add_local(&mut self, name: &Ident) {
+        self.refuse_self(name);
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.name.clone());
         }
@@ -671,6 +693,7 @@ impl Names<'_> {
 
     fn item(&mut self, item: &mut Item) {
         self.check_public(item);
+        item_name(item).iter().for_each(|name| self.refuse_self(name));
         match item {
             Item::Struct(s) => {
                 let outer = self.add_type_params(&mut s.type_params, &mut s.type_limits);
@@ -743,6 +766,7 @@ impl Names<'_> {
                     i.module.clone_from(&self.project.modules[self.module].path);
                 }
                 i.set_self_type();
+                i.replace_self();
                 name_functions(i);
             }
         }
@@ -883,6 +907,7 @@ impl Names<'_> {
     fn add_type_params(&mut self, params: &mut [Ident], limits: &mut TypeLimits) -> usize {
         let outer = self.type_params.len();
         for param in params {
+            self.refuse_self(param);
             if let Some((_, import)) = self.imports.get(&param.name) {
                 let message = format!("type parameter `{}` has the same name as an import", param.name);
                 let problem = Diagnostic::error(message, param.span);
@@ -903,6 +928,7 @@ impl Names<'_> {
         }
         let types = f.params.iter_mut().map(|p| &mut p.ty);
         types.chain(&mut f.return_type).chain(&mut f.error_type).for_each(|ty| self.type_expr(ty));
+        f.params.iter().for_each(|p| self.refuse_self(&p.name));
         self.scopes.push(f.params.iter().map(|p| p.name.name.clone()).collect());
         self.block(&mut f.body);
         self.scopes.pop();
@@ -996,6 +1022,7 @@ impl Names<'_> {
 
     /// Goes through a block with these variables in it.
     fn block_with(&mut self, block: &mut Block, locals: &[Ident]) {
+        locals.iter().for_each(|name| self.refuse_self(name));
         self.scopes.push(locals.iter().map(|l| l.name.clone()).collect());
         block.stmts.iter_mut().for_each(|s| self.stmt(s));
         self.scopes.pop();
