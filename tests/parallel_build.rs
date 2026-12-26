@@ -57,7 +57,7 @@ impl TempDir {
 
 /// Where `src/cache.rs` puts the cache when nothing is set for a test.
 fn usual_cache() -> PathBuf {
-    let own = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let own = env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
     own.or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cache"))).unwrap_or_default().join("kraken")
 }
 

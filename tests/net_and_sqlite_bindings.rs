@@ -245,7 +245,7 @@ fn main() {
     );
 
     // Verify cached sqlite3-*.o exists in the cache of this user (see `src/cache.rs`).
-    let own = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let own = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
     let cache_dir = own
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"))
         .join("kraken");
