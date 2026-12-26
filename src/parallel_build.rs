@@ -1477,6 +1477,7 @@ KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
 KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
 KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) { return kr_fmt_u128(v, out); }
 KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) { return kr_fmt_i128(v, out); }
+KR_UNUSED static inline size_t kr_first_room(size_t item) { return item < 4u ? 16u / item : item <= 1024u ? 4u : 1u; }
 KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
     size_t len = strlen(text); memcpy(out, text, len); return len;
 }
