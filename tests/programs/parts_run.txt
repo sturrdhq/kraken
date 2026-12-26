@@ -893,3 +893,115 @@ fn main() {
     print(out[0])
 }
 //> some text on the heap
+
+=== close_puts_numbers_into_an_item
+struct Both {
+    list: &mut [int]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(self.item[0]) }
+}
+
+struct H {
+    list: [int]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs[0]) }
+    *hs[0].item = [4, 5]
+    if true { let xs = [both(&mut hs[0])] }
+    print(hs[0].list)
+}
+//> [1, 4]
+
+=== close_puts_fixed_text_into_an_item
+struct Both {
+    list: &mut [&str]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push("closed") }
+}
+
+struct H {
+    list: [&str]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = ["a": H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs["a"]) }
+    *hs["a"].item = [4, 5]
+    both(&mut hs["a"])
+    print(hs["a"].list, hs["a"].item.len())
+}
+//> ["closed", "closed"] 2
+
+=== close_puts_an_item_into_another_list
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H, list: &mut [&[int]]) -> Both from h.item, list {
+    return Both(list: list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut far: [&[int]] = []
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs[0], &mut far) }
+    print(far[0])
+    print(hs[0].list.len())
+}
+//> [1, 2, 3]
+//> 0
+
+=== item_of_another_variable_further_in
+struct Both {
+    list: &mut [&[int]]
+    item: &[int]
+}
+
+struct H {
+    list: [&[int]]
+    item: [int]
+}
+
+struct Item { item: &[int] }
+
+struct Far {
+    list: &mut [&[int]]
+    at: &mut Item
+}
+
+fn mix(f: Far) { f.list.push(&*f.at.item) }
+
+fn main() {
+    let nums = [1, 2, 3]
+    let mut hs = [H(list: [], item: [])]
+    let mut at = Item(item: &nums)
+    mix(Far(list: &mut hs[0].list, at: &mut at))
+    hs[0].item = [4]
+    print(hs[0].list, hs[0].item)
+}
+//> [[1, 2, 3]] [4]

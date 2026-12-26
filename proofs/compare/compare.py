@@ -151,6 +151,11 @@ def closing(t, seen=()):
     """Something closes itself when a value of this type goes away."""
     if t in seen or t == I or t[0] in 'rmz': return False
     return t[0] == 'p' and t[1] in now.closers or any(closing(u, seen + (t,)) for u in ([t[1]] if t[0] == 'o' else fields(t)))
+def leads(t, seen=()):
+    """The types of what the pointers in a `t` lead to."""
+    if t[0] in 'rmz': return [own(t[1]) if t[0] == 'z' else t[1]]
+    if t[0] in 'pe': return [] if t in seen else [u for v in parts(t) for u in leads(v, (*seen, t))]
+    return leads(t[1], seen) if t[0] in 'oq' else leads(t[2], seen) if t[0] == 'k' else []
 def copies(t): return t == I or t[0] in 'rfz' or t[0] == 'q' and copies(t[1])
 
 def paths(t, write=False, pre=()):
@@ -832,13 +837,24 @@ class Gen:
         if t == I and r.random() < .4: return [('both', n, r.choice(['&&', '||']), flag(), body(lambda: g.let(I, ('int', r.choice([0, 1])))))], n
         if t[0] not in 'qf' and k < .55: a, o = g.val(opt(t), 1); return a + [('or', n, t, o, body())], n
         if k < (.6 if t[0] in 'rz' else .75): return [('in', n, t, body())], n
+        def far(make):
+            """A value with pointers to what is outside of the branch. The compiler refuses one to what is made in it, because that goes away at its end."""
+            def go(): inside = g.scopes.pop(); x = make(); g.scopes.append(inside); return x
+            return go
+        out = leads(t) and r.random() < .85
+        for u in leads(t) if out else []:   # something for them to lead to, made before the whole statement
+            if not g.places(u, True) or r.random() < .5: old = g.scopes; g.scopes = old[:g.first]; g.before += g.val(u, 2, True)[0]; g.scopes = old
         # Sometimes a `&mut T` in one branch and a `&T` in the other one.
-        def shared(): a, x = g.val(mut(t[1] if t[0] == 'r' else own(t[1])), 1); b, y = g.let(t, ('shared', x)); return a + b, y
-        other = [None, shared] if t[0] in 'rz' and (t != VIEW or not BYTES) and r.random() < .6 else [None, None]; r.shuffle(other)
+        def shared(): a, x = g.val(mut(t[1] if t[0] == 'r' else own(t[1])), 2 if out else 1); b, y = g.let(t, ('shared', x)); return a + b, y
+        usual = lambda: g.val(t, 2)
+        other = [far(usual)] * 2 if out else [None, None]
+        if t[0] in 'rz' and (t != VIEW or not BYTES) and r.random() < .6: other[0] = far(shared) if out else shared
+        r.shuffle(other)
         return [('pick', n, t, flag(), body(other[0]), body(other[1]))], n
     def nested(g, d):
         """A statement with blocks and new values in the middle of it."""
-        r = g.r; g.before = []; g.scopes.append([]); s = []; t = None; k = r.random(); y = None
+        r = g.r; g.before = []; g.scopes += [[], []]; g.first = len(g.scopes) - 1   # one for what is made before the statement, one for the rest
+        s = []; t = None; k = r.random(); y = None
         def add(t): a, x = g.inner(t, 2); s.extend(a); return x
         kinds = g.plain + g.muts_ * g.muts; q = [f for f in g.fns if f.params and not (f.err and (not g.fn or g.fn.err != f.err))]; fs = [f for f in q if len(f.params) > 1] * 3 + q
         spots = lambda ok: [(t, pl, f) for t in sorted(set(kinds), key=repr) if ok(t) and g.may(t) for pl, f in g.places(t, True)]
@@ -862,11 +878,23 @@ class Gen:
             t_, pl, f = near(q); x = add(t_)
             if r.random() < .3: t = t_; y = g.new_name(); s.append(('let', y, t, ('swap', pl, f, x)))
             else: s.append(('store', pl, f, x) if pl[0] == 'd' or f else ('assign', pl[1], x))
-        g.scopes.pop()
+        del g.scopes[-2:]
         if not s: return g.before
         o = g.before + [('in', y, t, s)]
         if y: g.scopes[-1].append((y, t))
         return o + (g.clash([(y, t)] if y and t != I else [], None) if r.random() < .6 else [])
+    def choice(g):
+        """A choice between pointers to two variables. One of these changes, and then the pointer is used."""
+        r = g.r; u = r.choice([u for u in g.plain if g.may(u)]); s = []; y = g.new_name(); xs = []
+        t = span(u[1]) if u[0] == 'o' and u != STR and not BYTES and r.random() < .4 else ref(u)
+        for _ in 0, 1: a, x = g.val(u, 1, True); s += a + (g.fill(u[1], ('v', x), (), 1) if u[0] == 'o' else []); xs.append(x)
+        a, c = g.let(I, ('int', r.choice([0, 1]))); s += a
+        def way(x, change):
+            if change: a, z = g.let(mut(u), ('borrow', 1, u, ('v', x), ())); return a + [('let', y, t, ('shared', z))]
+            return [('let', y, t, ('range', ('v', x), (), None, None) if t[0] == 'z' else ('borrow', 0, u, ('v', x), ()))]
+        how = r.choice([(0, 0), (0, 1), (1, 0), (1, 1)]) if t != VIEW or not BYTES else (0, 0)
+        s.append(('in', y, t, [('pick', y, t, c, way(xs[0], how[0]), way(xs[1], how[1]))])); g.scopes[-1].append((y, t)); g.lent += [(('v', x), ()) for x in xs]
+        return s + (g.change(u, ('v', r.choice(xs)), ()) if u != I and r.random() < .8 else []) + g.look([(y, t)])
     def ordered(g):
         """One statement where the order of its parts matters: a pointer into a list is made, moved or read on the way, and the list
         changes. Most of these are wrong, and the compiler has to see it. The first five are the cases of `Order.lean`."""
@@ -928,6 +956,7 @@ class Gen:
         if BYTES and r.random() < .3: return g.texts()
         if d and g.nests and r.random() < .3: return g.ordered() if r.random() < .2 else g.nested(d)
         if g.close and r.random() < .1: return g.shut()
+        if d and g.muts and r.random() < .04: return g.choice()
         if d and g.fns and r.random() < .1: return g.reuse(d)
         if d and g.rich and g.muts and r.random() < .06: return g.taken(d)
         if d and g.rich and r.random() < .22: return g.open(d)
@@ -2322,6 +2351,8 @@ def main():
     calls = [n for _, a in good for b in a.bodies() for n in nodes(b) if n[0] in ('call', 'fcall')]
     print(sum(len(a.fns) for _, a in good), 'functions,', len(calls), 'calls,', sum(n[2].method for n in calls), 'of them to methods')
     print(len(good), 'programs that the real compiler accepts;', sum(len(core_prog(a).split(';')) for _, a in good) // max(1, len(good)), 'statements each')
+    picks = [n for _, a in good for b in a.bodies() for n in nodes(b) if n[0] == 'pick' and leads(n[2])]; mixed = [n for n in picks if any(m[0] == 'let' and m[3][0] == 'shared' for b in n[4:] for m in nodes(b))]
+    print(len(picks), 'choices between two values with pointers,', len(mixed), 'of them between a `&mut` and a `&`' + '. TOO FEW: compilers that are wrong there look right' * (len(good) >= 50 and not mixed and '-m' not in sys.argv))
     print('proven checker:', dict(tally))
     if '-v' in sys.argv:
         for e, n in why.most_common(40): print(n, e)
