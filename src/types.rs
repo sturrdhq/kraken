@@ -1718,6 +1718,7 @@ impl TypeRegistry {
             Type::Map(k, v) => {
                 self.contains_borrow_inner(k, visited) || self.contains_borrow_inner(v, visited)
             }
+            Type::Struct(name) if self.limited.contains(name) => true,
             Type::Struct(name) => {
                 if !visited.insert(name.clone()) {
                     return false;

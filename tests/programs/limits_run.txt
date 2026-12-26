@@ -1,0 +1,382 @@
+// Programs with limits such as `[T: Shape]`. The same programs in Rust print the same.
+
+=== functions_types_and_impls
+trait Shape {
+    fn area(&self) -> int
+
+    fn grow(&mut self, by: int)
+
+    fn end(self) -> int
+}
+
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Square { side: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.side * self.side }
+
+    fn grow(&mut self, by: int) { self.side += by }
+
+    fn end(self) -> int { return self.side }
+}
+
+impl Named for Square {
+    fn name(&self) -> str { return f"square {self.side}" }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+
+    fn grow(&mut self, by: int) { *self += by }
+
+    fn end(self) -> int { return self }
+}
+
+impl Named for int {
+    fn name(&self) -> str { return f"int {*self}" }
+}
+
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+impl Shape for Pair[A: Shape, B: Shape] {
+    fn area(&self) -> int { return self.a.area() + self.b.area() }
+
+    fn grow(&mut self, by: int) {
+        self.a.grow(by)
+        self.b.grow(by)
+    }
+
+    fn end(self) -> int { return self.a.end() * 10 + self.b.end() }
+}
+
+struct Sorted[T: Shape + Named] {
+    items: [T]
+
+    fn new() -> Sorted[T] { return Sorted(items: []) }
+
+    fn add(&mut self from item, item: T) {
+        let mut at = 0u
+        while at < self.items.len() && self.items[at].area() < item.area() { at += 1 }
+        self.items.insert(at, item)
+    }
+
+    fn names(&self) -> str {
+        let mut out = str("")
+        for item in &self.items { out += f"{item.name()}, " }
+        return out
+    }
+}
+
+enum Way[T: Shape] {
+    Here
+    To(shape: T)
+
+    fn area(&self) -> int {
+        when self {
+            Here { return 0 }
+            To(shape) { return shape.area() }
+        }
+    }
+}
+
+fn total[T: Shape](all: &[T]) -> int {
+    let mut sum = 0
+    for one in all { sum += one.area() }
+    return sum
+}
+
+fn both[T: Shape + Named, U: Shape](a: T, b: &U) -> str { return f"{a.name()} {a.area() + b.area()} {Shape.end(a)}" }
+
+fn grown[T: Shape](given: T) -> T from given {
+    let mut out = given
+    out.grow(1)
+    Shape.grow(&mut out, 1)
+    return out
+}
+
+fn deep[T: Shape](a: T, b: T, n: int) -> int {
+    if n == 0 { return total(&[Pair(a: a, b: b)]) }
+    return deep(grown(a), grown(b), n - 1) + 1
+}
+
+fn main() {
+    print(total(&[1, 2, 3]), total(&[Square(side: 2), Square(side: 3)]), total[int](&[]))
+    print(both(Square(side: 3), &4), both(1, &Pair(a: 1, b: Square(side: 2))))
+    print(grown(5), grown(Square(side: 1)).side, grown(Pair(a: 1, b: 2)).end())
+    print(deep(1, 2, 3), deep(Square(side: 1), Square(side: 2), 1))
+    let mut s: Sorted[Square] = Sorted.new()
+    s.add(Square(side: 3))
+    s.add(Square(side: 1))
+    s.add(Square(side: 2))
+    print(s.names())
+    let ways = [Way.Here, Way.To(Square(side: 4))]
+    print(ways[0].area() + ways[1].area())
+    let f = total[int]
+    print(f(&[4, 5]))
+}
+//> 6 13 0
+//> square 3 13 3 int 1 6 1
+//> 7 3 34
+//> 18 14
+//> square 1, square 2, square 3,
+//> 16
+//> 9
+
+=== the_function_is_always_the_one_of_the_trait
+trait Size {
+    fn len(&self) -> int
+
+    fn name(&self) -> int
+
+    fn min(&self) -> int
+}
+
+struct Own {
+    n: int
+    len: int
+
+    fn name(&self) -> str { return str("of the type") }
+}
+
+impl Size for Own {
+    fn len(&self) -> int { return self.n }
+
+    fn name(&self) -> int { return self.n + 1 }
+
+    fn min(&self) -> int { return self.n + 2 }
+}
+
+impl Size for str {
+    fn len(&self) -> int { return -1 }
+
+    fn name(&self) -> int { return -2 }
+
+    fn min(&self) -> int { return -3 }
+}
+
+impl Size for int {
+    fn len(&self) -> int { return -4 }
+
+    fn name(&self) -> int { return -5 }
+
+    fn min(&self) -> int { return -6 }
+}
+
+enum Dir {
+    name
+    len(n: int)
+}
+
+impl Size for Dir {
+    fn len(&self) -> int { return 7 }
+
+    fn name(&self) -> int { return 8 }
+
+    fn min(&self) -> int { return 9 }
+}
+
+fn show[T: Size](x: &T) -> str { return f"{x.len()} {x.name()} {x.min()} {T.name(x)}" }
+
+fn open[T](x: &T) -> int { return x.len() as int }
+
+fn main() {
+    let own = Own(n: 1, len: 50)
+    print(show(&own), own.name(), own.len)
+    let text = str("abc")
+    print(show(&text), text.len(), open(&text))
+    print(show(&5), 5.min(3))
+    print(show(&Dir.name), show(&Dir.len(3)))
+}
+//> 1 2 3 2 of the type 50
+//> -1 -2 -3 -2 3 3
+//> -4 -5 -6 -5 3
+//> 7 8 9 8 7 8 9 8
+
+=== moving_and_closing
+trait Named {
+    fn name(&self) -> str
+
+    fn done(self) -> int
+}
+
+struct File {
+    n: int
+
+    auto fn close(self) { print("closes", self.n) }
+}
+
+impl Named for File {
+    fn name(&self) -> str { return f"file {self.n}" }
+
+    fn done(self) -> int {
+        print("done", self.n)
+        return self.n
+    }
+}
+
+struct Holder[T: Named] { all: [T] }
+
+fn use_up[T: Named](x: T) {
+    print("uses", x.name())
+    let y = x
+    print("still", y.name())
+}
+
+fn keep_one[T: Named](a: T, b: T) -> T from a {
+    print("drops", b.name())
+    return a
+}
+
+fn finish[T: Named](h: Holder[T]) -> int {
+    let mut sum = 0
+    for one in h.all { sum += one.done() }
+    return sum
+}
+
+fn change[T: Named](x: &mut T from y, y: T) -> str {
+    let old = replace(x, y)
+    return old.name()
+}
+
+fn main() {
+    use_up(File(n: 1))
+    let kept = keep_one(File(n: 2), File(n: 3))
+    print("kept", kept.name())
+    print(finish(Holder(all: [File(n: 4), File(n: 5)])))
+    let mut f = File(n: 6)
+    print(change(&mut f, File(n: 7)))
+    print("end")
+}
+//> uses file 1
+//> still file 1
+//> closes 1
+//> drops file 3
+//> closes 3
+//> kept file 2
+//> done 4
+//> closes 4
+//> done 5
+//> closes 5
+//> 9
+//> closes 6
+//> file 6
+//> end
+//> closes 7
+//> closes 2
+
+=== borrows
+trait Text {
+    fn text(&self) -> &str
+
+    fn put(&mut self, t: &str)
+
+    fn keep(&mut self from t, t: &str)
+}
+
+struct Notes {
+    all: [&str]
+    own: str
+}
+
+impl Text for Notes {
+    fn text(&self) -> &str { return &self.own }
+
+    fn put(&mut self, t: &str) { self.own += t }
+
+    fn keep(&mut self from t, t: &str) { self.all.push(t) }
+}
+
+fn get[T: Text](x: &T) -> &str { return x.text() }
+
+fn longest[T: Text](x: &T, y: &T) -> &str { return get(x).len() > y.text().len() ? x.text() : y.text() }
+
+fn fill[T: Text](x: &mut T from t, t: &str) -> int {
+    x.keep(t)
+    x.put("b")
+    x.keep(t)
+    let n = x.text().len()
+    x.put(t)
+    return n as int
+}
+
+fn best[T: Text](all: &[T]) -> &T? {
+    let mut found: &T? = none
+    for x in all {
+        if let f = found {
+            if x.text().len() > f.text().len() { found = x }
+        } else { found = x }
+    }
+    return found
+}
+
+struct View { t: &str }
+
+impl Text for View {
+    fn text(&self) -> &str { return self.t }
+
+    fn put(&mut self, t: &str) {}
+
+    fn keep(&mut self from t, t: &str) { self.t = t }
+}
+
+fn main() {
+    let heap = str("on the heap")
+    let mut a = Notes(all: [], own: str("a"))
+    let b = Notes(all: [], own: str("bbbbb"))
+    print(fill(&mut a, &heap), a.all.len(), a.own)
+    print(longest(&a, &b), get(&b))
+    let all = [a, b]
+    if let x = best(&all) { print(x.text()) }
+    let mut v = View(t: "short")
+    print(fill(&mut v, &heap), get(&v))
+}
+//> 2 2 abon the heap
+//> abon the heap bbbbb
+//> abon the heap
+//> 11 on the heap
+
+=== failing_optionals_and_maps
+trait Load {
+    fn load(&self) -> int fails str
+}
+
+impl Load for int {
+    fn load(&self) -> int fails str {
+        if *self > 3 { fail str("too large") }
+        return *self * 2
+    }
+}
+
+fn both[T: Load](a: &T, b: &T) -> int fails str { return try a.load() + try b.load() }
+
+fn sum[T: Load](all: &[T?]) -> int {
+    let mut n = 0
+    for one in all {
+        if let x = one { n += x.load() else 100 }
+    }
+    return n
+}
+
+fn of_map[T: Load](all: &[str: T]) -> int {
+    let mut n = 0
+    for _, x in all { n += x.load() else 0 }
+    return n
+}
+
+fn main() {
+    print(both(&1, &2) else -1, both(&1, &9) else -1)
+    print(sum(&[2, none, 1, 9]))
+    let mut m: [str: int] = [:]
+    m[str("a")] = 3
+    m[str("b")] = 5
+    print(of_map(&m))
+}
+//> 6 -1
+//> 106
+//> 6
