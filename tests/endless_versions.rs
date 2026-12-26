@@ -11,6 +11,8 @@ const MAX_MEGABYTES: usize = 600;
 /// Far more than any of these needs, for a computer that has a lot of other work.
 const MAX_TIME: Duration = Duration::from_secs(120);
 
+const INSIDE: &str = "the program has too many generic types inside each other";
+
 /// How much memory a program has now, in megabytes. It is 0 once the program has ended.
 fn memory_of(id: u32) -> usize {
     if cfg!(target_os = "linux") {
@@ -154,6 +156,24 @@ fn main() { let a: A[int]? = none\nprint(a == none) }";
     is_endless("two_types", types);
 }
 
+/// Every version needs five others, and all of them get only one level deeper.
+#[test]
+fn five_new_versions_each_time() {
+    let types = (0..5).map(|i| {
+        format!(
+            "struct W{i}[T] {{ l: [T] }}\nfn w{i}[T](x: &T) -> W{i}[T] {{ return W{i}(l: []) }}\n"
+        )
+    });
+    let calls: Vec<String> = (0..5).map(|i| format!("deep(&w{i}(x))")).collect();
+    let src = format!(
+        "{}fn deep[T](x: &T) -> int {{ return {} }}
+fn main() {{ let one = 1\nprint(deep(&one)) }}",
+        types.collect::<String>(),
+        calls.join(" + ")
+    );
+    is_endless("five_functions", &src);
+}
+
 #[test]
 fn many_declarations_that_need_each_other() {
     let all = |count: usize, one: &dyn Fn(usize, usize, usize) -> String, main: &str| {
@@ -183,7 +203,25 @@ fn many_declarations_that_need_each_other() {
         let next = if i == 0 { "[T]" } else { "T" };
         format!("struct A{i}[T] {{ x: T, next: A{a}[{next}]? }}\n")
     };
-    is_endless("chain", &all(400, &chain, main));
+    assert_eq!(check("chain", &all(400, &chain, main)), [INSIDE]);
+}
+
+/// This one has an end, but the compiler goes one step deeper for each type.
+#[test]
+fn a_long_chain_of_types() {
+    let chain = |count: usize| {
+        let each = (0..count).map(|i| match i {
+            0 => String::from("struct A0[T] { x: T }\n"),
+            _ => format!("struct A{i}[T] {{ x: T, next: A{}[T]? }}\n", i - 1),
+        });
+        let last = count - 1;
+        format!(
+            "{}fn main() {{ let a: A{last}[int]? = none\nprint(a == none) }}",
+            each.collect::<String>()
+        )
+    };
+    assert_eq!(check("long_chain", &chain(2000)), [""; 0]);
+    assert_eq!(check("longer_chain", &chain(3100)), [INSIDE]);
 }
 
 /// Here one version is large: every line of it has a value with a long type.

@@ -21,8 +21,8 @@ const MAX_NAME: usize = 2000;
 const MAX_INSIDE: usize = 3000;
 /// Versions with deeper types than this are checked before all others. So a program that needs endless
 /// versions gets to the limit soon, and not after all the versions with fewer levels, which can be
-/// millions. A normal program doesn't have any that are this deep.
-const DEEP: usize = 8;
+/// millions. For a program that has an end, only the order changes.
+const DEEP: usize = 4;
 /// How much code all versions of a program can be together, in bytes. This is only for a program that
 /// has an end, but far too many versions. One with 300 types, each of them in two collections and sorted,
 /// gets to 15 MB.
@@ -889,11 +889,15 @@ impl<'p> ProgramChecker<'p> {
             // Every expression keeps its type, so code with long types takes more memory.
             self.written += VERSION_SIZE + name.len() + code * (1 + name.len() / 50);
             let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
-            let is_endless = deepest > MAX_NESTING || name.len() > MAX_NAME || self.types_inside > MAX_INSIDE;
-            let found = if is_endless {
+            let found = if deepest > MAX_NESTING || name.len() > MAX_NAME {
                 Diagnostic::error(format!("`{template}` requires infinitely many generic versions"), span)
                     .with_code("endless-versions")
                     .with_note("each version instantiates another with a deeper type")
+            } else if self.types_inside > MAX_INSIDE {
+                // There may be an end to it, so this can't say "infinitely many".
+                Diagnostic::error("the program has too many generic types inside each other", span)
+                    .with_code("endless-versions")
+                    .with_note(format!("the fields of one need the next one, more than {MAX_INSIDE} times in a row"))
             } else if self.written > MAX_WRITTEN {
                 self.too_many_versions(span)
             } else {
