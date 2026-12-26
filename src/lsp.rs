@@ -20,9 +20,8 @@ use crate::analysis::{
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
-    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
-    ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
-    TypeLimits,
+    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
+    Import, ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind, TypeLimits,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -48,6 +47,8 @@ const QUOTES: &str = "\"\"\"";
 
 /// What the protocol calls a field in a list of completions.
 const FIELD: usize = 5;
+/// The same for a trait.
+const TRAIT: usize = 8;
 
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -4001,6 +4002,11 @@ impl Doc {
                 items.retain(|i| i.get("kind").as_usize() == Some(FIELD));
             }
             items
+        } else if self.is_in_limit(start) {
+            // Only a trait can stand here, or the module it is in.
+            let mut items = self.names_at(start, snippets);
+            items.retain(|i| matches!(i.get("kind").as_usize(), Some(TRAIT | 9)));
+            items
         } else if let Some(header) = self.header_before(start) {
             self.names_in_header(header, start, snippets)
         } else {
@@ -4009,6 +4015,35 @@ impl Doc {
             items
         };
         items.into()
+    }
+
+    /// True after the `:` or a `+` in the type parameters of a declaration, as in `fn total[T: Shape + |`.
+    fn is_in_limit(&self, pos: usize) -> bool {
+        let before = &self.tokens[..self.tokens.partition_point(|t| is_before(t, pos))];
+        let Some(open) = before.iter().rposition(|t| t.kind == TokenKind::LBracket) else {
+            return false;
+        };
+        let (mut in_limit, mut names) = (false, true);
+        for token in &before[open + 1..] {
+            match &token.kind {
+                TokenKind::Colon => in_limit = true,
+                TokenKind::Comma => in_limit = false,
+                TokenKind::Ident(_) | TokenKind::Dot | TokenKind::Plus | TokenKind::Newline => {}
+                _ => names = false,
+            }
+        }
+        // `struct Pair[`, or `for geo.Pair[` in an `impl`
+        let mut words = before[..open].iter().rev().map(|t| &t.kind);
+        let last = [words.next(), words.next(), words.next(), words.next()];
+        let starts = {
+            use TokenKind::{Dot, Enum, Fn, For, Ident, Struct};
+            matches!(
+                last,
+                [Some(Ident(_)), Some(Fn | Struct | Enum | For), ..]
+                    | [Some(Ident(_)), Some(Dot), Some(Ident(_)), Some(For)]
+            )
+        };
+        in_limit && names && starts
     }
 
     /// The modules that can be written here, if this is inside the quotes of an import: one folder at
@@ -4555,7 +4590,7 @@ impl Doc {
         match s.kind {
             Kind::Struct => item(name, 22, &detail, &doc),
             Kind::Enum => item(name, 13, &detail, &doc),
-            Kind::Trait => item(name, 8, &detail, &doc),
+            Kind::Trait => item(name, TRAIT, &detail, &doc),
             Kind::Const => item(name, 21, &detail, &doc),
             _ => call_item(name, 3, &detail, &doc, &s.params, snippets),
         }

@@ -2204,7 +2204,8 @@ impl<'a> FnChecker<'a> {
         self.solve_for_result(&all, &mut found, &written, result, expected, before_else);
         let types = self.all_found(template, &params, &found, args, site)?;
         // If the type is written somewhere, such as after `let s:`, it was checked there.
-        let is_written = matches!(expected, Some(Type::Struct(full) | Type::Enum(full)) if *full == version_name(template, &types));
+        let is_written =
+            matches!(expected, Some(Type::Struct(full) | Type::Enum(full)) if *full == version_name(template, &types));
         if !is_written && !self.fits_limits(template, &types, 0, site) {
             self.check_args(args);
             return None;
