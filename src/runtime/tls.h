@@ -726,6 +726,7 @@ typedef struct KrTls {
                 * `kr_tls_write_some` */
     size_t out_used;
     size_t kept; /* so many bytes of a text are in `out`, see there. For the one who has the turn */
+    uint64_t kept_hash; /* of these bytes, to notice another text */
 
     KrStr host;  /* ends in a zero byte */
     int checked; /* what macOS says: 0, an error, or KR_TLS_NOT_CHECKED */
@@ -1463,13 +1464,33 @@ KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
     }
 }
 
+/* Of `len` bytes of both texts, after the first `from`. It does not matter where `first` ends. */
+KR_UNUSED static uint64_t kr_tls_hash(KrStrView first, KrStrView rest, size_t from, size_t len) {
+    kr_net_left(&first, &rest, from, len);
+    if (first.len == 0) return kr_hash_bytes(rest.ptr, rest.len);
+    if (rest.len == 0) return kr_hash_bytes(first.ptr, first.len);
+    uint8_t* both = (uint8_t*)kr_xmalloc(len);
+    memcpy(both, first.ptr, first.len);
+    memcpy(both + first.len, rest.ptr, rest.len);
+    uint64_t hash = kr_hash_bytes(both, len);
+    kr_free(both, len);
+    return hash;
+}
+
+/* Whether this text starts with the bytes that `kr_tls_write_some` has encrypted already. With another
+ * one, they would be missing, and nobody would know. */
+KR_UNUSED static bool kr_tls_goes_on(const KrTls* t, KrStrView first, KrStrView rest) {
+    if (t->kept == 0) return true;
+    return t->kept <= first.len + rest.len && kr_tls_hash(first, rest, 0, t->kept) == t->kept_hash;
+}
+
 KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest, KrNetPace* pace) {
     KrTlsTry now = {.writes = true};
     const size_t all = first.len + rest.len;
     size_t done = t->kept;
     if (done > 0) {
         /* `kr_tls_write_some` has encrypted these already. */
-        int err = done > all ? EINVAL : kr_tls_flush(t, &now, pace);
+        int err = kr_tls_goes_on(t, first, rest) ? kr_tls_flush(t, &now, pace) : EINVAL;
         if (err != 0) {
             kr_tls_stop_writing(t, err);
             return err;
@@ -1518,7 +1539,8 @@ KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView 
     KrTlsTry now = {.writes = true};
     const size_t all = first.len + rest.len;
     size_t done = t->kept;
-    if (done > all) return EINVAL;
+    const size_t before = done;
+    if (!kr_tls_goes_on(t, first, rest)) return EINVAL;
     for (;;) {
         bool full = false;
         while (*sent < done && !full) {
@@ -1527,6 +1549,7 @@ KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView 
             if (left == 0) *sent = done;
         }
         t->kept = done - *sent;
+        if (t->kept > 0 && done != before) t->kept_hash = kr_tls_hash(first, rest, *sent, t->kept);
         if (full || done == all) return 0;
         size_t until = all - done < KR_TLS_SOME ? all : done + KR_TLS_SOME;
         now.gathers = until - done;
@@ -1550,7 +1573,7 @@ KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView 
 /* Like `kr_net_write_some`. A message that is encrypted has to go out as it is. So if there is no more
  * room, up to KR_TLS_SOME bytes can stay here. They are not in `sent`. What is written next has to
  * start with the byte after `sent`, with this or with `kr_tls_write_parts`. Both leave out what is
- * encrypted already.
+ * encrypted already. With another text they return EINVAL, and nothing more can be written.
  *
  * Returns EBUSY if another task is writing. */
 KR_UNUSED static int kr_tls_write_some(KrTls* t, KrStrView first, KrStrView rest, size_t* sent) {

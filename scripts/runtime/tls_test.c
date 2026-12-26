@@ -2124,7 +2124,8 @@ static void some_kept(int version) {
 /* Whoever stops in the middle of a text cannot say goodbye. The visitor has to see that it is cut. */
 static void some_cut(void) {
     static uint8_t part[20000];
-    for (int how = 0; how < 3; how++) {
+    static uint8_t other[SOME_BYTES];
+    for (int how = 0; how < 7; how++) {
         Hand h;
         KrTls* t = hand_start(&h, TLS1_3_VERSION);
         some_room(t, h.fd);
@@ -2132,7 +2133,20 @@ static void some_cut(void) {
         size_t sent;
         KrStrView less = {some_text + done, t->kept - 1};
         KrStrView none = {NULL, 0};
-        if (how == 0) {
+        /* As long as the right one, but one byte is not the same. It can also be in `rest`. */
+        const size_t kept = t->kept;
+        size_t wrong = how % 2 == 0 ? 0 : kept - 1;
+        memcpy(other, some_text + done, SOME_BYTES - done);
+        other[wrong]++;
+        KrStrView start = {other, 100};
+        KrStrView rest = {other + 100, SOME_BYTES - done - 100};
+        if (how >= 5) {
+            IS(kr_tls_write_parts(t, start, rest, 65536, 20000), EINVAL, "another text");
+        } else if (how >= 3) {
+            IS(kr_tls_write_some(t, start, rest, &sent), EINVAL, "another text");
+            CHECK(sent == 0, "nothing");
+            IS(some_more(t, done, &sent), EINVAL, "nothing can follow");
+        } else if (how == 0) {
             IS(kr_tls_write_some(t, less, none, &sent), EINVAL, "another text");
             CHECK(sent == 0, "nothing");
             IS(some_more(t, done, &sent), EINVAL, "nothing can follow");
@@ -2149,7 +2163,8 @@ static void some_cut(void) {
             CHECK(memcmp(part, some_text + all, (size_t)n) == 0, "the right bytes");
             all += (size_t)n;
         }
-        CHECK(all <= done && SSL_get_error(h.ssl, n) != SSL_ERROR_ZERO_RETURN, "that was no goodbye");
+        CHECK(all <= done + kept, "some of what was kept can be out already");
+        CHECK(SSL_get_error(h.ssl, n) != SSL_ERROR_ZERO_RETURN, "that was no goodbye");
         hand_end(&h);
     }
 }

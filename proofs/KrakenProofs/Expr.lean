@@ -212,8 +212,8 @@ theorem canCopy_ok {v : Val} {b : Bool} {t : Ty} (h : v.wt b t) (ht : t.plain) :
   | ptr p => cases b <;> cases t <;> simp_all [Val.wt, Val.canCopy]
   | own c t' xs ih =>
     cases b <;> cases t <;> simp only [Val.wt, plain_own, plain_box] at h ht <;> exact ih h.2 (plain_open ht)
-  | mutex | cell | shared | due =>
-    cases b <;> cases t <;> simp only [Val.wt, plain_mutex, plain_cell, plain_shared, plain_due, Bool.false_eq_true] at h ht
+  | mutex | cell | shared | chan | due =>
+    cases b <;> cases t <;> simp only [Val.wt, plain_mutex, plain_cell, plain_shared, plain_chan, plain_due, Bool.false_eq_true] at h ht
   | inl u x ih =>
     cases b <;> cases t <;> simp only [Val.wt, plain_sum, Bool.and_eq_true] at h ht
     exact ih h.2 ht.1
@@ -371,11 +371,16 @@ def Event.Good (fns : List Fn) : Event → Prop
   | .lock _ _ => True
   | .unlock t _ v => v.wt false t.open ∧ t.open.noRef = true
   | .spawn f vs => ∃ F, fns[f]? = some F ∧ F.canSpawn = true ∧ ArgsOk vs F.params
+  | .chan _ _ | .shut _ _ | .waitAll _ => True
+  | .send t _ v _ => v.wt false t.open ∧ t.open.noRef = true
+  | .recv t _ u _ => t.open = u
 
 /-- The type of the answer. -/
 def Event.ans : Event → Ty
   | .cell t _ => .cell t
   | .lock t _ => t.open
+  | .chan t _ => .chan t
+  | .recv _ _ u _ => .sum .int u
   | _ => .int
 
 /-- It never faults. If it gets to the end, `P` is true of the result, and `L` if it leaves a scope. Everything
@@ -1002,15 +1007,82 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
     obtain ⟨g1, l1, _, hinv, l, F, u, hl, hat, hw, hr⟩ := usePlace_ok' hC h h1
     dsimp only at h2
     split at h2
+    case h_4 => cases h2
+    all_goals
+      split at h2
+      case isFalse => cases h2
+      rename_i t ht
+      obtain ⟨f1, f2, _⟩ := give_ok hC g1 h2
+      have hw' := hw
+      cases u <;> simp only [Val.wt] at hw
+      simp only [Rhs.shift, eval, hl, need, Out.bind]
+      exact ⟨f1, by rw [f2, l1.len], rfl, recv_ok hC g1 hinv hw' ht h2⟩
+  | chan t y =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨Γ1, h1, h2⟩ := hc
+    obtain ⟨g1, l1, _, hinv, n, hl⟩ := checkInt_ok hC h h1
+    split at h2
+    case isFalse => cases h2
+    rename_i ht
+    simp only [Bool.and_eq_true] at ht
+    obtain ⟨f1, f2, _⟩ := give_ok hC g1 h2
+    simp only [Rhs.shift, eval, hl, need, Out.bind]
+    refine ⟨f1, by rw [f2, l1.len], ?_⟩
+    split
+    · exact ⟨trivial, fun a ha => ⟨rfl, recv_ok hC g1 hinv ha ht.1 h2⟩⟩
+    · trivial
+  | send w pl y =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨⟨Γ1, u⟩, h1, ⟨Γ2, t', T⟩, h2, h3⟩ := hc
+    obtain ⟨g1, _, g2, hu, _, v, s', t1, hw, hn, inv⟩ := giveAway_ok hC hA h h1
+    rw [← hn] at inv
+    obtain ⟨g3, l1, _, hinv, l, F, x, hl, _, hx, _⟩ := usePlace_ok' hC inv h2
+    dsimp only at h3
+    split at h3
+    case h_2 => cases h3
+    split at h3
+    case isFalse => cases h3
+    rename_i t ht
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at ht
+    obtain ⟨⟨rfl, hr⟩, hq⟩ := ht
+    obtain ⟨f1, f2, _⟩ := give_ok hC g3 h3
+    cases x <;> simp only [Val.wt] at hx
+    subst hx
+    simp only [Rhs.shift, eval, t1, hl, need, Out.bind, quiet_ok hw (quiet_open hq), ite_true]
+    refine ⟨f1, by rw [f2, ← l1.len, g2], ⟨hw, hu⟩, fun a ha => ⟨hn, ?_⟩⟩
+    exact hn ▸ recv_ok hC g3 hinv ha rfl h3
+  | recv w t pl =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨⟨Γ1, t', T⟩, h1, h2⟩ := hc
+    obtain ⟨g1, l1, _, hinv, l, F, u, hl, hat, hw, hr⟩ := usePlace_ok' hC h h1
+    dsimp only at h2
+    split at h2
     case h_2 => cases h2
     split at h2
     case isFalse => cases h2
-    rename_i t ht
+    rename_i t' ht
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at ht
+    obtain ⟨rfl, ht⟩ := ht
     obtain ⟨f1, f2, _⟩ := give_ok hC g1 h2
-    have hw' := hw
+    cases u <;> simp only [Val.wt] at hw
+    subst hw
+    simp only [Rhs.shift, eval, hl, need, Out.bind]
+    exact ⟨f1, by rw [f2, l1.len], rfl, fun a ha => ⟨rfl, recv_ok hC g1 hinv (t := .sum .int _) ha (by simp [noRef_open ht]) h2⟩⟩
+  | shut pl =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨⟨Γ1, t', T⟩, h1, h2⟩ := hc
+    obtain ⟨g1, l1, _, hinv, l, F, u, hl, hat, hw, hr⟩ := usePlace_ok' hC h h1
+    dsimp only at h2
+    split at h2
+    case h_2 => cases h2
+    obtain ⟨f1, f2, _⟩ := give_ok hC g1 h2
     cases u <;> simp only [Val.wt] at hw
     simp only [Rhs.shift, eval, hl, need, Out.bind]
-    exact ⟨f1, by rw [f2, l1.len], rfl, recv_ok hC g1 hinv hw' ht h2⟩
+    exact ⟨f1, by rw [f2, l1.len], trivial, fun a ha => ⟨rfl, recv_ok hC g1 hinv ha rfl h2⟩⟩
+  | waitAll w =>
+    simp only [Rhs.shift, checkRhs] at hc
+    obtain ⟨f1, f2, _⟩ := give_ok hC hA hc
+    exact ⟨f1, f2, trivial, fun a ha => ⟨rfl, recv_ok hC hA h ha rfl hc⟩⟩
   | due f =>
     obtain ⟨f1, f2, f3, f4⟩ := give_ok hC hA hc
     refine ⟨f1, f2, rfl, ?_⟩
