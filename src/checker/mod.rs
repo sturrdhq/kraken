@@ -340,6 +340,9 @@ struct PlaceInfo {
     fields: Vec<String>,
     /// True once the place crossed a collection/array element, optional unwrap, or indirect deref.
     deep: bool,
+    /// The path from the last pointer on, and if it is deep, where that pointer isn't in a variable itself:
+    /// `lines` in `b.page.lines`. Then `fields` ends at the pointer.
+    behind: Option<(Vec<String>, bool)>,
     /// True if this place dereferenced at least one `&T` or `&mut T` pointer.
     through_ref: bool,
     /// True if `root` is a direct `&mut T` variable dereferenced directly (`*q`, `q.a`, `q.a[i]`).
@@ -372,6 +375,22 @@ struct PlaceInfo {
 }
 
 impl PlaceInfo {
+    /// The path from the last pointer on, and if it is deep.
+    fn after_pointer(&self) -> (&[String], bool) {
+        match &self.behind {
+            Some((path, deep)) => (path, *deep),
+            None => (&self.fields, self.deep),
+        }
+    }
+
+    /// Goes on to a part that has no path of its own, such as an item of a list.
+    fn go_deep(&mut self) {
+        self.deep = true;
+        if let Some((_, deep)) = &mut self.behind {
+            *deep = true;
+        }
+    }
+
     /// True for `p.a`, where `p` is a `&mut` variable. It is always at the same place behind `p`.
     fn is_field_behind_mut(&self) -> bool {
         let only_fields = !self.deep && self.passed.is_empty() && self.key_borrows.is_empty();

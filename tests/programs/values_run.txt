@@ -1147,3 +1147,60 @@ fn main() {
 //> a long name for the heap, second
 //> close a long name for the heap, third
 //> show first
+
+=== kept_pointer__store_in_a_field_behind_it
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+// `b.page` is a pointer in a field. Only `lines` gets the text, so nothing in the page points into the page.
+fn put(b: &mut Book from d, d: &Doc) { add(Line(out: &mut b.page.lines, doc: d)) }
+
+fn put_deeper(b: &mut Book from d, d: &Doc) {
+    let shelf = Shelf(book: b)
+    add(Line(out: &mut shelf.book.page.lines, doc: d))
+}
+
+fn put_with_a_name(b: &mut Book from d, d: &Doc) {
+    let page = &mut *b.page
+    add(Line(out: &mut page.lines, doc: d))
+}
+
+fn put_in_a_list(books: &mut [Book] from d, d: &Doc) {
+    add(Line(out: &mut books[0].page.lines, doc: d))
+}
+
+fn main() {
+    let mut first = str("the first text")
+    let first_doc = Doc(text: &mut first)
+    let mut second = str("the second text")
+    let second_doc = Doc(text: &mut second)
+    let mut title = str("title")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    put(&mut book, &first_doc)
+    put_with_a_name(&mut book, &second_doc)
+    put_deeper(&mut book, &first_doc)
+    // The title isn't one of the lines, so it can change.
+    *book.page.doc.text = str("another title")
+    print(book.page.lines, book.page.doc.text)
+    let mut books = [book]
+    put_in_a_list(&mut books, &second_doc)
+    print(books[0].page.lines)
+}
+//> ["the first text", "the second text", "the first text"] another title
+//> ["the first text", "the second text", "the first text", "the second text"]
