@@ -1152,16 +1152,20 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
  * FNV-1a would not be enough, because some strings clash under FNV-1a whatever
  * value it starts from.
  *
- * Integers up to 64 bits use `(x * mul + add) >> 64` with 128-bit random `mul`
- * and `add`, then a fixed mixing step. Any two integers chosen without knowing
- * `mul` and `add` are no more likely to share a slot than two random numbers.
- * This is about twice as fast as SipHash for maps with integer keys.
+ * Integers up to 64 bits use the upper half of `x * mul`, and `add`, with a random
+ * `mul` of 128 bits and a random `add`. Then comes a mixing step that never gives two
+ * numbers the same result. Any two integers chosen without knowing `mul` and `add` are
+ * at most twice as likely to share a slot as two random numbers. This is much faster
+ * than SipHash.
  * ============================================================================ */
 
 typedef struct KrHashKeys {
     uint64_t sip[2];
     kr_u128 int_mul;
-    kr_u128 int_add;
+    uint64_t int_add;
+    uint64_t int_mix;
+    uint64_t loop_xor;
+    uint64_t loop_mul;
 } KrHashKeys;
 
 static KrHashKeys kr_hash_keys;
@@ -1214,6 +1218,11 @@ __attribute__((constructor)) static void kr_hash_keys_init(void) {
     uint8_t raw[sizeof(kr_hash_keys)];
     kr_random_bytes(raw, sizeof(raw));
     memcpy(&kr_hash_keys, raw, sizeof(raw));
+    kr_hash_keys.int_mix |= 1u;
+    /* For `kr_map_go`, which has bit 0 of each byte, and gets bit `i ^ loop_xor` of the top byte for byte `i`. */
+    kr_hash_keys.loop_xor &= 7u;
+    kr_hash_keys.loop_mul = 0;
+    for (unsigned i = 0; i < 8u; i++) kr_hash_keys.loop_mul |= 1ULL << (56u + (i ^ kr_hash_keys.loop_xor) - 8u * i);
 }
 
 typedef struct KrSip {
@@ -1237,11 +1246,12 @@ KR_UNUSED static inline void kr_sip_round(KrSip* s) {
     s->v2 = kr_rotl64(s->v2, 32u);
 }
 
-KR_UNUSED static inline KrSip kr_sip_start(void) {
+/* `salt` is a number of the table, see map.h. */
+KR_UNUSED static inline KrSip kr_sip_start(uint64_t salt) {
     KrSip s;
-    s.v0 = kr_hash_keys.sip[0] ^ 0x736f6d6570736575ULL;
+    s.v0 = kr_hash_keys.sip[0] ^ salt ^ 0x736f6d6570736575ULL;
     s.v1 = kr_hash_keys.sip[1] ^ 0x646f72616e646f6dULL;
-    s.v2 = kr_hash_keys.sip[0] ^ 0x6c7967656e657261ULL;
+    s.v2 = kr_hash_keys.sip[0] ^ salt ^ 0x6c7967656e657261ULL;
     s.v3 = kr_hash_keys.sip[1] ^ 0x7465646279746573ULL;
     return s;
 }
@@ -1281,8 +1291,8 @@ KR_UNUSED static inline uint64_t kr_load_le_tail(const uint8_t* p, size_t len) {
            (uint64_t)p[len - 1u] << (8u * (len - 1u));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) {
-    KrSip s = kr_sip_start();
+KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t len, uint64_t salt) {
+    KrSip s = kr_sip_start(salt);
     size_t left = len;
     while (left >= 8u) {
         kr_sip_add(&s, kr_load_le64(data));
@@ -1292,18 +1302,20 @@ KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) 
     return kr_sip_finish(&s, (uint64_t)len << 56 | kr_load_le_tail(data, left));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
-    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
+/* For everything that isn't a map. */
+KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_key_bytes(data, len, 0); }
+
+/* The lowest bits of the result are not good ones. `kr_map_start` takes the middle ones. */
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, uint64_t salt) {
+    x ^= salt;
+    x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
+        kr_hash_keys.int_add;
+    x ^= x >> 32;
+    return x * kr_hash_keys.int_mix;
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x) {
-    KrSip s = kr_sip_start();
+KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, uint64_t salt) {
+    KrSip s = kr_sip_start(salt);
     kr_sip_add(&s, (uint64_t)x);
     kr_sip_add(&s, (uint64_t)(x >> 64));
     return kr_sip_finish(&s, (uint64_t)16 << 56);
@@ -1724,6 +1736,9 @@ typedef struct KrAt {
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 
+/// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
+pub const KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
+
 /// `std/bytes`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
@@ -1814,6 +1829,7 @@ mod tests {
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
             for (name, code) in [
                 ("text.h", KRAKEN_TEXT_H),
+                ("map.h", KRAKEN_MAP_H),
                 ("bytes.h", KRAKEN_BYTES_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
@@ -2120,12 +2136,9 @@ fn main() {
 
         // The keys that `hash_test vectors` sets.
         const MUL: u128 = 0x9e3779b97f4a7c15_f39cc0605cedc835;
-        const ADD: u128 = 0x8000000000000000_ffffffffffffffff;
         let int_hash = |x: u64| {
-            let mut h = (MUL.wrapping_mul(x.into()).wrapping_add(ADD) >> 64) as u64;
-            h = (h ^ (h >> 33)).wrapping_mul(0xff51afd7ed558ccd);
-            h = (h ^ (h >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53);
-            format!("{:016x}\n", h ^ (h >> 33))
+            let h = ((MUL.wrapping_mul(x.into()) >> 64) as u64).wrapping_add(0x8000000000000001);
+            format!("{:016x}\n", (h ^ (h >> 32)).wrapping_mul(0xd1342543de82ef95))
         };
         // `DefaultHasher::new()` is SipHash-1-3 with an all-zero key.
         let sip = |bytes: &[u8]| {
@@ -2135,9 +2148,11 @@ fn main() {
         };
         let data: Vec<u8> = (0..64u32).map(|i| (i * 37 + 200) as u8).collect();
         let mut expected: String = (0..=64).map(|len| sip(&data[..len])).collect();
-        expected += &int_hash(0);
-        expected += &int_hash(0x0123456789abcdef);
-        expected += &int_hash(-1_i64 as u64);
+        for slots in [0, 4096] {
+            for x in [0, 0x0123456789abcdef, u64::MAX] {
+                expected += &int_hash(x ^ slots);
+            }
+        }
         expected += &sip(&0x0123456789abcdef_fedcba9876543210_u128.to_le_bytes());
 
         for bin in [&fast, &checked] {
