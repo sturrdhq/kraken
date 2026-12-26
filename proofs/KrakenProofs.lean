@@ -10,11 +10,13 @@ import KrakenProofs.Steps
 import KrakenProofs.Frames
 import KrakenProofs.Eval
 import KrakenProofs.Expr
+import KrakenProofs.Fields
 import KrakenProofs.Soundness
 import KrakenProofs.Auto
 import KrakenProofs.Closing
 import KrakenProofs.Order
 import KrakenProofs.MovedOut
+import KrakenProofs.MovedFields
 import KrakenProofs.FnValues
 import KrakenProofs.Tasks
 import Lean.Elab.Command

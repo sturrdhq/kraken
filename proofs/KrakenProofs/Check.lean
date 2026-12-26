@@ -455,6 +455,36 @@ def checkStore (G Γ : Env) (pl : Place) (y : Nat) (w : Into) : Option (Env × T
     do some (← norm G (absorb Γ (l.map (·.aim true false (w == .mutex))) (under w.path i.tgt)), t, old)
   else none
 
+/-- Put `y`'s value at a place, and take the old one out. -/
+def checkSwap (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
+  let (Γ, t, l) ← checkStore G Γ pl y .place
+  give G Γ t (← l)
+
+/-- The place is a field of a struct, or a field in a field. The path has no pointer, list or enum in it. -/
+def fieldPath (f : List Step) : Bool := f.all fun a => a == .fst || a == .snd
+
+/-- The type of a struct after the field at a path got the type `u`. -/
+def Ty.put : Ty → List Step → Ty → Ty
+  | .pair a b, .fst :: f, u => .pair (a.put f u) b
+  | .pair a b, .snd :: f, u => .pair a (b.put f u)
+  | _, _, u => u
+
+/-- Put `y`'s value in a field of a struct that is in a variable, and take the old one out. The new value can have another type.
+So a field can be moved out of a struct: a number takes its place, and the type of the variable says so until the field has a
+value again. No other usable pointer leads to the field or to something around it. -/
+def checkPut (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
+  let Γ ← takeVar G Γ y
+  let (Γ, t, l) ← usePlace G Γ true pl
+  let old ← content Γ t l
+  let (Γ, i) ← grab Γ
+  let Γ ← norm G Γ
+  let j ← Γ[pl.x]?
+  if fieldPath pl.f then do
+    let new := (under pl.f i.tgt).filter fun a => !j.tgt.any (·.covers a)
+    let Γ ← norm G (Γ.set pl.x { j with ty := j.ty.put pl.f i.ty, tgt := j.tgt ++ new })
+    give G Γ t old
+  else none
+
 /-- Give `y`'s value to a mutex that other tasks can reach. The place is only read. -/
 def checkUnlock (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
   let Γ ← takeVar G Γ y
@@ -471,11 +501,11 @@ def leave (G Γ : Env) (n : Nat) : Option Env :=
   if (Δ.drop n).all (·.quiet) then norm G (Δ.take n) else none
 
 /-- `Δ` allows everything `Γ` does: a value that fits `Γ` also fits `Δ`. If a variable's value is gone in `Γ`, `Δ` can
-say anything about its pointers, because there are none. The first `g` variables are ghosts, which are never gone. -/
+say anything about it: `Δ` can have another type and other pointers. The first `g` variables are ghosts, which are never gone. -/
 def Env.le (g : Nat) (Γ Δ : Env) : Bool :=
   Γ.length == Δ.length && (List.range Γ.length).all fun x =>
     match Γ[x]?, Δ[x]? with
-    | some i, some j => i.ty = j.ty && (!j.gone || i.gone) && (i.lent.all fun l => l ∈ j.lent) &&
+    | some i, some j => (i.ty = j.ty || i.gone) && (!j.gone || i.gone) && (i.lent.all fun l => l ∈ j.lent) &&
         (!j.good || ((decide (g ≤ x) && i.gone && !j.ok) || (i.good && (!j.ok || i.ok) &&
           i.tgt.all fun e => j.tgt.any (·.covers e) ||
             (e.thru && (!goodAt Δ e.x || (decide (g ≤ e.x) && goneAt Γ e.x))))))
@@ -486,7 +516,7 @@ def Info.join (i j : Info) : Info :=
   let l := i.lent ++ j.lent.filter fun l => l ∉ i.lent
   if i.gone && !i.ok then { j with ok := false, out := j.good, lent := l }
   else if j.gone && !j.ok then { i with ok := false, out := i.good, lent := l }
-  else ⟨i.ty, i.ok && j.ok, i.tgt ++ j.tgt.filter fun e => !i.tgt.any (·.covers e), i.good && j.good && !(i.ok && j.ok), l,
+  else ⟨if i.gone then j.ty else i.ty, i.ok && j.ok, i.tgt ++ j.tgt.filter fun e => !i.tgt.any (·.covers e), i.good && j.good && !(i.ok && j.ok), l,
     i.gone && j.gone⟩
 
 /-- What is known after either of two paths. The guess is computed, then verified. -/
@@ -657,13 +687,11 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
     let Γ ← norm G (drop Γ fun z _ => z == x)
     let (Γ, i) ← grab Γ
     let j ← Γ[x]?
-    if j.ty = i.ty && j.quiet then do some (← norm G (Γ.set x i), []) else none
+    if j.quiet then do some (← norm G (Γ.set x i), []) else none
   | Γ, .store pl y => do
     let (Γ, t, _) ← checkStore G Γ pl y .place
     if t.quiet then some (Γ, []) else none
-  | Γ, .swap pl y => do
-    let (Γ, t, l) ← checkStore G Γ pl y .place
-    some (← give G Γ t (← l), [])
+  | Γ, .swap pl y => do some (← checkSwap G Γ pl y <|> checkPut G Γ pl y, [])
   | Γ, .push pl y => do some ((← checkStore G Γ pl y .buffer).1, [])
   | Γ, .unlock pl y => do some (← (checkStore G Γ pl y .mutex).map (·.1) <|> checkUnlock G Γ pl y, [])
   | Γ, .block b => do
