@@ -412,16 +412,16 @@ static void limits(void) {
     CHECK(kr_err_kind(ETIMEDOUT) == KR_KIND_TIMED_OUT, "kind");
     CHECK(kr_net_read(a, &got, 0, 0, &n) == EINVAL, "read nothing");
 
-    /* The other side does not read, or only very slowly. */
+    /* The other side does not read, or only very slowly. Some systems would keep all 64 MB for it. */
+    int room = 1 << 20;
+    CHECK(setsockopt(a, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room)) == 0, "room");
+    CHECK(setsockopt(b, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room)) == 0, "room");
     kr_text_reserve(&large, (size_t)64 << 20);
     large.len = (size_t)64 << 20;
     memset(large.ptr, 'x', large.len);
     start = kr_time_timer_ns();
     CHECK(kr_net_write(a, view(&large), 80) == ETIMEDOUT, "nobody reads");
     CHECK(ms_since(start) >= 80, "write waited");
-    /* One large call can go on for as long as the other side reads, and only then looks at the clock. */
-    size_t usual = atomic_load(&sys_most);
-    if (usual > 65536) atomic_store(&sys_most, 65536);
     for (int slow = 0; slow < 2; slow++) {
         Reader reader;
         reader.fd = b;
@@ -437,7 +437,6 @@ static void limits(void) {
         atomic_store(&reader.stop, true);
         pthread_join(thread, NULL);
     }
-    atomic_store(&sys_most, usual);
     kr_str_drop(&large);
     kr_sys_close(&a);
     kr_sys_close(&b);
