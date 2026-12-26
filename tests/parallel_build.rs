@@ -817,6 +817,39 @@ fn wrap_signed_consts() -> int {
 }
 
 /// Libraries can come with the compiler, in `lib/kraken` next to its `bin` folder.
+/// The parts of a program see each other's functions, so clang keeps all of them. The linker has to drop the rest.
+#[test]
+fn a_program_only_has_the_functions_that_it_uses() {
+    let dir = TempDir::new("unused");
+    let mut src: String = (0..80).map(|i| format!("fn pad_{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+    src.push_str(
+        r#"
+struct Point { x: int }
+
+fn nobody_calls_this(p: &Point) { print(p) }
+fn only_a_value(x: int) -> int { return x * 2 }
+fn call(f: fn(int) -> int, x: int) -> int { return f(x) }
+
+fn main() {
+    let f = only_a_value
+    print(call(f, 21), pad_7(1))
+}
+"#,
+    );
+    let kr_path = dir.path().join("unused.kr");
+    fs::write(&kr_path, &src).expect("write unused.kr");
+    for flag in ["--debug", "--release"] {
+        let bin = dir.path().join(format!("unused_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin, &[flag]);
+        assert_eq!(run_bin(&bin, &[]), "42 8\n", "{flag}");
+        // On Linux, a debug build still has the name, because it is in the information for the debugger.
+        let has = |name: &str| fs::read(&bin).unwrap().windows(name.len()).any(|part| part == name.as_bytes());
+        if flag == "--release" {
+            assert!(!has("nobody_calls_this") && !has("kr_print_S_Point"), "unused code is in the program");
+        }
+    }
+}
+
 #[test]
 fn a_finished_library_is_not_made_again() {
     let dir = TempDir::new("finished_library");

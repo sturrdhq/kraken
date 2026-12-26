@@ -152,6 +152,7 @@ pub(crate) fn cached_sqlite_object(
     extra_flags: &[&str],
 ) -> Result<PathBuf, String> {
     static SQLITE_TMP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let extra_flags = [if release { parallel_build::APART } else { &[] }, extra_flags].concat();
     let version = clang_version_string()?;
     let mut h: u128 = 0x6C62_272E_07BB_0142_62B8_2175_6295_C58D;
     fnv1a_128_update(&mut h, crate::runtime::sqlite::SOURCE);
@@ -163,7 +164,7 @@ pub(crate) fn cached_sqlite_object(
     fnv1a_128_update(&mut h, &[0xFE]);
     fnv1a_128_update(&mut h, version.as_bytes());
     fnv1a_128_update(&mut h, &[u8::from(release)]);
-    for flag in extra_flags {
+    for flag in &extra_flags {
         fnv1a_128_update(&mut h, flag.as_bytes());
         fnv1a_128_update(&mut h, &[0]);
     }
@@ -195,7 +196,7 @@ pub(crate) fn cached_sqlite_object(
     if !release {
         cmd.arg("-g");
     }
-    cmd.args(extra_flags)
+    cmd.args(&extra_flags)
         .arg("-c")
         .arg(&src_path)
         .arg("-o")
@@ -301,6 +302,9 @@ pub fn compile_c(
     // thread's data. On macOS clang always checks.
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
+    if release {
+        cmd.arg(parallel_build::DROP_UNUSED);
+    }
     cmd.arg("-o").arg(out_bin).arg(&c_path);
     if let Some(obj) = &sqlite_obj {
         cmd.arg(obj);
