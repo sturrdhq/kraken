@@ -181,11 +181,18 @@ impl<'p> ProgramChecker<'p> {
         if let Some(first) = all.iter().find(|other| other.of_trait == *of_trait) {
             let first = first.span;
             let message = format!("there are two `impl {of_trait} for {owner}`");
-            // The one next to the trait or the type belongs there, and its file may not know the other one.
-            let is_next_to = |name: &str| !is_builtin_type(name) && module_of(name) == i.module;
-            let belongs_here = is_next_to(of_trait) || is_next_to(&owner);
-            let is_apart = |other: &&ImplDecl| other.head() == first && other.module != i.module;
-            let (extra, other, label) = match self.traits.impls.iter().any(|other| is_apart(&other)) && belongs_here {
+            // The one next to the trait or the type belongs there, and its file may not know the other one. Then the
+            // one in the main module is the user's own.
+            let known = self.traits.impls.iter().find(|other| other.head() == first);
+            let known = known.map_or("", |other| other.module.as_str());
+            let is_next_to = |name: &str, module: &str| !is_builtin_type(name) && module_of(name) == module;
+            let belongs = |module: &str| is_next_to(of_trait, module) || is_next_to(&owner, module);
+            let is_first_extra = match (belongs(known), belongs(&i.module)) {
+                (true, _) => false,
+                (false, true) => true,
+                (false, false) => known.is_empty() && !i.module.is_empty(),
+            };
+            let (extra, other, label) = match is_first_extra {
                 true => (first, i.head(), "the other one is here"),
                 false => (i.head(), first, "the first one is here"),
             };

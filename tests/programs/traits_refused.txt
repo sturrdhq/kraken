@@ -1406,3 +1406,21 @@ fn main() {}
 //> main.kr:6:48 a returned `[Edit]` cannot hold a borrow from `o`
 //> main.kr:3:58 a returned `[Edit]` cannot hold a borrow from `o`
 //> main.kr:12:48 a returned `[Edit]` cannot hold a borrow from `o`
+
+=== the_users_own_impl_is_the_extra_one
+--- main.kr
+import Shape from "bank"
+import "extra"
+
+impl Shape for int { fn area(&self) -> int { return 1 } }
+
+fn main() { print(5.area(), extra.two()) }
+--- bank.kr
+pub trait Shape { fn area(&self) -> int }
+--- extra.kr
+import Shape from "bank"
+
+impl Shape for int { fn area(&self) -> int { return 2 } }
+
+pub fn two() -> int { return 2.area() }
+//> main.kr:4:1 there are two `impl bank.Shape for i64`
