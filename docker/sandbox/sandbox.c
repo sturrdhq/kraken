@@ -13,6 +13,9 @@
  *
  * If any of these cannot be set up, nothing runs.
  *
+ * DIR has to be directly inside TMPDIR, or inside /tmp if there is no TMPDIR. The
+ * compile stage gives a new folder to the job's user. See `take_folder`.
+ *
  * Give every job that runs at the same time its own UID, from 20000 to 29999.
  * Everything that runs as that user is killed at the end. UID + 10000 is used
  * for the clean-up, so nothing else may run as that user either.
@@ -21,12 +24,14 @@
  * time limit, 123 for the output limit, 125 if the sandbox could not start.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/landlock.h>
+#include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <poll.h>
 #include <signal.h>
@@ -297,6 +302,83 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+/* Says if a folder has main.kr and nothing else. A link does not count as main.kr. */
+static bool has_only_source(DIR* folder) {
+    bool source = false;
+    errno = 0;
+    for (struct dirent* e; (e = readdir(folder)) != NULL; errno = 0) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (strcmp(e->d_name, "main.kr") != 0) return false;
+        source = true;
+    }
+    struct stat st;
+    return errno == 0 && source &&
+           fstatat(dirfd(folder), "main.kr", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISREG(st.st_mode) && st.st_nlink == 1;
+}
+
+/* Checks the folder of the job. The compile stage gives a new one to the job's user.
+ *
+ * This is root, so it must not give away anything else. The folder has to be
+ * directly inside the one where `fs.make_temp_dir` of the server makes it, and no
+ * part of the path can be a symbolic link. A new folder belongs to root, nobody
+ * else can open it, and it has only main.kr. The owner is changed through the open
+ * folder and not by its name, so it is always the one that was checked.
+ *
+ * The other steps use the name again. Nobody can put another folder there: only
+ * root can change what is in the parent, or it has the sticky bit, like /tmp. The
+ * job's user could rename its own folder in there, but Landlock does not let it. */
+static void take_folder(bool compile, const char* dir, uid_t uid) {
+    const char* parent = secure_getenv("TMPDIR");
+    if (parent == NULL || parent[0] == '\0') parent = "/tmp";
+    if (parent[0] != '/') {
+        fprintf(stderr, "sandbox: TMPDIR must be a full path\n");
+        exit(125);
+    }
+    size_t len = strlen(parent);
+    while (len > 0 && parent[len - 1] == '/') len--;
+    bool inside = len > 0 && strncmp(dir, parent, len) == 0 && dir[len] == '/';
+    const char* name = inside ? dir + len + 1 : "";
+    if (name[0] == '\0' || strchr(name, '/') != NULL || strcmp(name, ".") == 0 ||
+        strcmp(name, "..") == 0) {
+        fprintf(stderr, "sandbox: DIR must be directly inside %s\n", parent);
+        exit(125);
+    }
+
+    struct open_how how = {.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+                           .resolve = RESOLVE_NO_SYMLINKS};
+    int outside = (int)syscall(SYS_openat2, AT_FDCWD, parent, &how, sizeof(how));
+    if (outside < 0) parent_fail(parent);
+    struct stat st;
+    if (fstat(outside, &st) != 0) parent_fail(parent);
+    if (st.st_uid != 0 || ((st.st_mode & 0022) != 0 && (st.st_mode & S_ISVTX) == 0)) {
+        fprintf(stderr, "sandbox: other users can replace folders in %s\n", parent);
+        exit(125);
+    }
+
+    int fd = openat(outside, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) parent_fail(dir);
+    close(outside);
+    if (fstat(fd, &st) != 0) parent_fail(dir);
+    if (st.st_uid == uid) {
+        close(fd);
+        return;
+    }
+    if (!compile) {
+        fprintf(stderr, "sandbox: DIR must be a folder owned by UID\n");
+        exit(125);
+    }
+    DIR* folder = fdopendir(fd);
+    if (folder == NULL) parent_fail(dir);
+    if (st.st_uid != 0 || (st.st_mode & 0777) != 0700 || !has_only_source(folder)) {
+        fprintf(stderr, "sandbox: DIR must be owned by UID, or be a mode-700 folder owned by root "
+                        "containing only main.kr\n");
+        exit(125);
+    }
+    if (fchown(fd, uid, uid) != 0) parent_fail("could not change owner of DIR");
+    closedir(folder);
+}
+
 /* Kills everything that runs as this user, also what moved to a new session.
  *
  * kill(-1) reaches every process this one may send signals to, so it must not be
@@ -345,7 +427,6 @@ int main(int argc, char** argv) {
     char* end;
     long uid = strtol(argv[3], &end, 10);
     char dir[4000];
-    struct stat st;
     if (*end != '\0' || uid < 20000 || uid > 29999) {
         fprintf(stderr, "sandbox: UID must be from 20000 to 29999\n");
         return 125;
@@ -354,12 +435,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "sandbox: must start as root\n");
         return 125;
     }
-    if (strlen(argv[2]) >= sizeof(dir) || argv[2][0] != '/' || lstat(argv[2], &st) != 0 ||
-        !S_ISDIR(st.st_mode) || st.st_uid != (uid_t)uid) {
-        fprintf(stderr, "sandbox: DIR must be a full path to a folder owned by UID\n");
-        return 125;
+    if (strlen(argv[2]) >= sizeof(dir)) {
+        errno = ENAMETOOLONG;
+        parent_fail("DIR");
     }
     strcpy(dir, argv[2]);
+    take_folder(compile, dir, (uid_t)uid);
 
     signal(SIGPIPE, SIG_IGN);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) parent_fail("PR_SET_CHILD_SUBREAPER");

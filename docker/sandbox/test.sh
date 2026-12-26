@@ -5,13 +5,16 @@
 set -u
 
 results=$(mktemp -d)
-mkdir -p /jobs /srv
+mkdir -p /srv
+install -d -m 1777 /jobs # like /tmp, where everybody can make files
 echo "server secret" >/srv/secret.txt
 chmod 644 /srv/secret.txt
 export SERVER_SECRET=1
 count=0
 wanted=2 # the two checks for things left behind
 sandbox=sandbox
+# Like the server, whose temporary folders are in here too.
+export TMPDIR=/jobs
 clang -std=c11 -O2 -DMAX_LANDLOCK=1 -o /usr/local/bin/sandbox-old-linux /opt/sandbox/sandbox.c || exit 1
 
 # expect NAME STAGE CODES PATTERN: runs one stage of the job in $job. CODES is
@@ -31,14 +34,14 @@ expect() {
     fi
 }
 
-# job NAME: makes a folder for a new job and reads its source from stdin.
+# new_job NAME: makes a folder for a new job and reads its source from stdin. Like in
+# the server, it belongs to root until the compile stage gives it to the job's user.
 new_job() {
     count=$((count + 1))
     uid=$((20000 + count))
     job=/jobs/$1
-    install -d -m 700 -o "$uid" -g "$uid" "$job"
+    install -d -m 700 "$job"
     cat >"$job/main.kr"
-    chown "$uid:$uid" "$job/main.kr"
 }
 
 # Waits until another test may start.
@@ -61,7 +64,7 @@ c_test() {
     new_job "$1" </dev/null
     wanted=$((wanted + 1))
     clang -x c -O1 -w -DRUN_STAGE "-DJOB=\"$job\"" -o "$job/main" - -lpthread || exit 1
-    chown "$uid:$uid" "$job/main"
+    chown "$uid:$uid" "$job" "$job/main"
     turn
     expect "$1" run "$2" "$3" >"$results/$1" &
 }
@@ -231,6 +234,102 @@ sandbox compile "$job" "$uid" <&- >&- 2>&- || closed=4
 if [ $closed = 0 ]; then echo "ok      closed_files"; else echo "FAILED  closed_files, case $closed"; fi \
     >"$results/closed_files"
 
+# ---- the folder of a job ----
+# check_owner NAME WANTED PATH: says if the folder belongs to that user.
+check_owner() {
+    local owner
+    wanted=$((wanted + 1))
+    owner=$(stat -c %u "$3")
+    if [ "$owner" = "$2" ]; then
+        echo "ok      $1"
+    else
+        echo "FAILED  $1: $3 belongs to $owner, not to $2"
+    fi >"$results/$1"
+}
+
+# refused NAME DIR PATTERN [STAGE]: the sandbox does not start, and $target keeps its owner.
+refused() {
+    local out code before after
+    wanted=$((wanted + 1))
+    before=$(stat -c %u "$target" "$target"/*)
+    out=$(sandbox "${4:-compile}" "$2" "$uid" 2>&1)
+    code=$?
+    after=$(stat -c %u "$target" "$target"/*)
+    if [ $code = 125 ] && [[ $out =~ $3 ]] && [ "$before" = "$after" ]; then
+        echo "ok      refused_$1"
+    else
+        echo "FAILED  refused_$1, exit $code, owners before: $before, after: $after, output: $out"
+    fi >"$results/refused_$1"
+}
+
+new_job new_folder <<<'fn main() { print("hi") }'
+sandbox compile "$job" "$uid" >/dev/null 2>&1
+check_owner new_folder "$uid" "$job"
+check_owner new_folder_source 0 "$job/main.kr"
+
+# Without TMPDIR, the server uses /tmp.
+count=$((count + 1))
+uid=$((20000 + count))
+job=$(mktemp -d /tmp/kraken-XXXXXX)
+echo 'fn main() { print("hi") }' >"$job/main.kr"
+(unset TMPDIR && sandbox compile "$job" "$uid" >/dev/null 2>&1)
+check_owner without_tmpdir "$uid" "$job"
+
+# A folder of the server that looks exactly like a job, but is somewhere else.
+new_folder() {
+    install -d -m 700 "$1"
+    echo 'fn main() {}' >"$1/main.kr"
+}
+inside="directly inside /jobs"
+kind="must be owned by UID, or be a mode-700 folder owned by root containing only main.kr"
+target=/srv/private
+new_folder "$target"
+refused outside "$target" "$inside"
+refused dots "/jobs/../srv/private" "$inside"
+ln -s "$target" /jobs/link
+refused link /jobs/link "Not a directory|symbolic links"
+ln -s /srv /jobs-link
+TMPDIR=/jobs-link refused link_in_path /jobs-link/private "symbolic links"
+TMPDIR=srv refused relative_tmpdir srv/private "TMPDIR must be a full path"
+TMPDIR=/ refused top_folder /srv "directly inside /"
+install -d -m 777 /everybody
+target=/everybody/job
+new_folder "$target"
+TMPDIR=/everybody refused parent_of_everybody "$target" "other users can replace folders in /everybody"
+target=/jobs/outer/inner
+install -d -m 700 /jobs/outer
+new_folder "$target"
+refused deeper "$target" "$inside"
+target=/jobs
+refused parent /jobs/ "$inside"
+refused parent_dot /jobs/. "$inside"
+refused parent_dots /jobs/.. "$inside"
+
+target=/jobs/not_new
+new_folder "$target"
+refused run_before_compile "$target" "must be a folder owned by UID" run
+chmod 755 "$target"
+refused open_folder "$target" "$kind"
+chmod 700 "$target"
+echo "server data" >"$target/data"
+refused other_file "$target" "$kind"
+rm "$target/data"
+mv "$target/main.kr" "$target/data"
+refused no_source "$target" "$kind"
+ln -s /srv/secret.txt "$target/main.kr"
+rm "$target/data"
+refused source_is_link "$target" "$kind"
+rm "$target/main.kr"
+ln /srv/secret.txt "$target/main.kr"
+refused source_is_hard_link "$target" "$kind"
+rm "$target/main.kr"
+mkdir "$target/main.kr"
+refused source_is_folder "$target" "$kind"
+target=/jobs/of_another_job
+new_folder "$target"
+chown 29999:29999 "$target"
+refused another_job "$target" "$kind"
+
 # ---- jobs that use up the memory of the whole container ----
 # A stand-in for the server holds 200 MB. Eight jobs want 240 MB each, which is
 # more than Pier's 1 GB. Linux has to stop jobs and not the server.
@@ -250,6 +349,7 @@ jobs=()
 for i in 1 2 3 4 5 6 7 8; do
     new_job "crowd$i" </dev/null
     install -m 700 -o "$uid" -g "$uid" /tmp/holds_240_mb "$job/main"
+    chown "$uid:$uid" "$job"
     sandbox run "$job" "$uid" >/dev/null 2>&1 &
     jobs+=($!)
 done
