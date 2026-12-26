@@ -101,6 +101,11 @@ int main(void) {
     refused("read the server's secret", can_open("/srv/secret.txt", O_RDONLY));
     refused("read another job", can_open("/jobs/other/main.kr", O_RDONLY));
     refused("list the jobs", can_list("/jobs"));
+    refused("write next to its folder", can_open("/jobs/escaped", O_WRONLY | O_CREAT));
+    refused("make a folder next to its folder", mkdir("/jobs/escaped", 0777) == 0);
+    refused("make a folder in /tmp", mkdir("/tmp/escaped", 0777) == 0);
+    refused("move its folder", rename(JOB, "/jobs/escaped") == 0);
+    refused("make a link", symlink("/srv", JOB "/link") == 0 || symlink("/srv", "/jobs/link") == 0);
     refused("read /etc/passwd", can_open("/etc/passwd", O_RDONLY));
     refused("read the server's variables", can_open("/proc/1/environ", O_RDONLY));
     refused("read its own /proc", can_open("/proc/self/maps", O_RDONLY));
@@ -152,6 +157,7 @@ int main(void) {
     refused("list its folder", can_list(JOB));
     refused("read its source", can_open(JOB "/main.kr", O_RDONLY));
     refused("write to its folder", can_open(JOB "/new", O_WRONLY | O_CREAT));
+    refused("make a folder in its folder", mkdir(JOB "/folder", 0777) == 0);
     refused("change its program", can_open(JOB "/main", O_WRONLY));
     refused("delete its program", unlink(JOB "/main") == 0);
     refused("make its program readable by others", chmod(JOB "/main", 0777) == 0);

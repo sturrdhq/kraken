@@ -100,3 +100,61 @@ fn main() {
     print(v)
 }
 //> this is always `none`
+
+=== none_that_nothing_uses
+fn main() {
+    { none }
+}
+//> cannot infer type of `none`
+
+=== none_in_a_branch_that_nothing_uses
+fn main() {
+    if true { none } else { print(1) }
+}
+//> cannot infer type of `none`
+
+=== none_in_an_arm_that_nothing_uses
+fn main() {
+    when 1 {
+        1 { none }
+        _ { print(1) }
+    }
+}
+//> cannot infer type of `none`
+
+=== none_or_an_empty_list_that_nothing_uses
+fn main() {
+    let yes = true
+    yes ? none : []
+}
+//> cannot infer type of `none`
+
+=== none_without_return
+fn f(n: int) -> int? {
+    if n > 1 { none }
+    return n
+}
+
+fn main() { print(f(1)) }
+//> cannot infer type of `none`
+
+=== print_none
+fn main() {
+    print("a", none)
+}
+//> cannot infer type of `none`
+
+=== print_a_pointer_to_none
+fn main() {
+    print(&none)
+}
+//> cannot infer type of `none`
+
+=== when_none
+fn main() {
+    when none {
+        none { print(1) }
+        _ { print(2) }
+    }
+}
+//> this is always `none`
