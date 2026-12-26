@@ -1242,6 +1242,7 @@ fn connections_work() {
         "many",
         "idle",
         "park",
+        "room",
         "both",
         "closed",
         "share",
@@ -1876,7 +1877,7 @@ fn encrypted_connections_work() {
     all.extend(["serve_refuses", "serve_pieces", "serve_stops", "serve_many"]);
     all.extend(["park_starts", "park_many", "park_stops", "files"]);
     all.extend(["shared_both_ways", "shared_writers", "shared_ends"]);
-    all.extend(["shared_keys", "gathers", "parts"]);
+    all.extend(["shared_keys", "gathers", "parts", "some"]);
     if cfg!(target_os = "macos") {
         all.extend(["system_many", "system_late"]);
     } else {

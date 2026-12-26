@@ -530,9 +530,10 @@ pub struct TcpListener {
 
 /// Why a parked connection resumed.
 pub enum WakeReason {
-    /// Data arrived, the peer closed the connection, or an error is ready to read.
+    /// Data arrived, the peer closed the connection, or an error is ready to read. After `park_writing_with`, there is
+    /// room to write, or an error that `write_some` returns.
     Ready
-    /// No data arrived before `timeout_ms` elapsed.
+    /// None of this happened before `timeout_ms` elapsed.
     TimedOut
     /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
     Stopped
@@ -573,6 +574,13 @@ pub struct TcpStream {
     /// steps what the other side has read. Fails if `part` is `0`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
+    /// Sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
+    /// bytes of both together that was, or `0` if there is no room. The next write must go on with exactly the bytes
+    /// after these. Only one task may write at a time, and after an error the connection is of no more use.
+    pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
+        return 0
+    }
+
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
 
@@ -587,6 +595,23 @@ pub struct TcpStream {
     /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
     /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(TcpStream, A, WakeReason),
+    ) fails str {}
+
+    /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
+    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
+    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    ///
+    /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+    /// more before you give up.
+    ///
+    /// After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+    /// then, instead of parking again.
+    pub fn park_writing_with[A](
         self,
         timeout_ms: int,
         state: A,
@@ -1379,6 +1404,15 @@ pub struct TlsStream {
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
+    /// Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits.
+    /// Returns how many bytes of both together that was, or `0` if there is no room. The next write must go on with
+    /// exactly the bytes after these, and with at least 32768 of them, or all that are left. So many can be encrypted
+    /// already, and with fewer it fails. Only one task may write at a time, and after an error the connection is of no
+    /// more use.
+    pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
+        return 0
+    }
+
     /// Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent.
     /// Reading from the connection still works afterward.
     pub fn shutdown_write(&mut self, timeout_ms: int) fails str {}
@@ -1394,6 +1428,23 @@ pub struct TlsStream {
     /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
     /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(TlsStream, A, WakeReason),
+    ) fails str {}
+
+    /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
+    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
+    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    ///
+    /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+    /// more before you give up.
+    ///
+    /// After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+    /// then, instead of parking again.
+    pub fn park_writing_with[A](
         self,
         timeout_ms: int,
         state: A,
