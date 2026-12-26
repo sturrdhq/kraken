@@ -1495,18 +1495,19 @@ impl Doc {
         doc
     }
 
-    /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors
-    /// that are about characters, and not about words.
+    /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors that
+    /// the loader has for it. It says less about invisible characters.
     fn parsed(uri: &str, src: String) -> (Doc, usize) {
-        let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
-        let unreadable = syntax_errors.len();
-        let (mut program, errors) = parser::parse_with_recovery(&tokens);
+        let (tokens, errors) = lexer::lex_with_recovery(&src);
+        let (mut program, wrong) = parser::parse_with_recovery(&tokens);
+        let repair = lexer::repair(&src, &errors);
+        let syntax_errors = lexer::all_mistakes(&errors, &wrong, &repair);
+        let of_loader = lexer::to_show(errors, &wrong, &repair).len();
         let text = Text::new(uri.to_string(), src, 0);
-        if !errors.is_empty() {
+        if !wrong.is_empty() {
             // The imports have to be the ones that the loader found.
             program.items = without_mistakes(&text, &tokens).0.items;
         }
-        syntax_errors.extend(errors);
         let doc = Doc {
             text,
             tokens,
@@ -1522,7 +1523,7 @@ impl Doc {
             others: Vec::new(),
             reach: Reach::Module,
         };
-        (doc, unreadable)
+        (doc, of_loader)
     }
 
     /// Reads a file with the other files of its program.
@@ -1535,7 +1536,7 @@ impl Doc {
         let Some(mut project) = project else {
             return Doc::new(uri, src);
         };
-        let (mut doc, unreadable) = Doc::parsed(uri, src);
+        let (mut doc, syntax) = Doc::parsed(uri, src);
         // Someone can leave a file unfinished, and go on in one that uses it.
         for file in project.files[1..].iter_mut().filter(|f| lint::is_broken(f)) {
             let text = Text::new(String::new(), file.source.src.clone(), 0);
@@ -1546,11 +1547,7 @@ impl Doc {
             }
             file.program.items = parser::parse_with_recovery(&tokens).0.items;
         }
-        // The loader starts with the same syntax errors, and then adds its own.
-        let syntax = match unreadable {
-            0 => doc.syntax_errors.len(),
-            _ => unreadable,
-        };
+        // The loader starts with the syntax errors, and then adds its own.
         doc.import_errors = project.files[0]
             .errors
             .iter()
@@ -1827,6 +1824,28 @@ impl Doc {
                 let title = format!("Allow `{}` here", lint.rule);
                 let edits = vec![self.edit(Span::new(at, at), &comment)];
                 actions.push(action(&title, workspace_edit(&self.text.uri, edits), false));
+            }
+        }
+        if is_open || asks_for(QUICK_FIX) {
+            let mut all = Vec::new();
+            let mut titles = HashSet::new();
+            let src = &self.text.src;
+            // An editor asks for each move of the cursor, and most files have no such character.
+            let errors = match self.syntax_errors.iter().any(lexer::is_invisible) {
+                true => lexer::lex_with_recovery(src).1,
+                false => Vec::new(),
+            };
+            for (span, fix) in lint::invisible(src, &errors) {
+                all.extend(fix.edits.iter().cloned());
+                if span.start <= end && start <= span.end && titles.insert(fix.title.clone()) {
+                    actions.push(action(&fix.title, here(fix.edits), true));
+                }
+            }
+            // In a file with other mistakes, everybody has to look at each place. With a quote missing, a text
+            // looks like code.
+            if !titles.is_empty() && all.len() > 1 && matches!(lexer::repair(src, &errors), lexer::Repair::Works(..)) {
+                let title = format!("Put all {} invisible characters in this file right", all.len());
+                actions.push(action(&title, here(all), false));
             }
         }
         // Two problems can have the same answer.
@@ -6523,6 +6542,57 @@ fn main() {
         actions
             .map(|a| (text(a, "title"), text(a, "kind"), after(a)))
             .collect()
+    }
+
+    /// Code from a web page has spaces that look normal. One answer repairs one place, another the whole file.
+    #[test]
+    fn invisible_characters() {
+        let src = "fn main() {\n\u{A0} \u{A0} let user\u{200B}_name\u{A0}= \"a\u{A0}b\"\n    print(user_name)\u{2028}}\n";
+        let messages = |src: &str| {
+            let problems = read(src.to_string()).problems().into_iter();
+            let message = |p: Json| p.get("message").as_str().unwrap_or_default().to_string();
+            problems.map(message).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            messages(src),
+            [
+                "these are no-break spaces (U+00A0), not normal spaces\nhelp: replace them with normal spaces",
+                "this is a zero-width space (U+200B), which is invisible\nhelp: delete it",
+                "this is a no-break space (U+00A0), not a normal space\nhelp: replace it with a normal space",
+                "this is a line separator (U+2028), not a normal line break\nhelp: start a new line instead",
+            ]
+        );
+        let offers = offered(src, &[]);
+        let titles: Vec<&str> = offers.iter().map(|o| &o.0[..]).collect();
+        assert_eq!(
+            titles,
+            [
+                "Replace the no-break spaces",
+                "Delete the zero-width space",
+                "Replace the no-break space",
+                "Replace the line separator",
+                "Put all 5 invisible characters in this file right",
+            ]
+        );
+        let first = src.replacen("\u{A0} \u{A0} ", "    ", 1);
+        assert_eq!(offers[0].2, first);
+        // The one inside the text stays.
+        let all = "fn main() {\n    let user_name = \"a\u{A0}b\"\n    print(user_name)\n}\n";
+        assert_eq!(offers[4].2, all);
+        assert_eq!(messages(all), [""; 0]);
+        // A missing quote makes code of a text, so there is no answer for the whole file.
+        let open = "fn main() {\n    print(\"it is \"10\u{A0}km\u{200B}far\" away\")\n}\n";
+        let offers = offered(open, &["quickfix"]);
+        let titles: Vec<&str> = offers.iter().map(|o| &o.0[..]).collect();
+        assert_eq!(titles, ["Replace the no-break space", "Delete the zero-width space"]);
+        // With only one, there is only one answer. Other mistakes are still shown.
+        let one = "fn main() {\n    let\u{A0}x = \n}\n";
+        assert_eq!(offered(one, &["quickfix"]).len(), 1);
+        assert_eq!(messages(one).len(), 2);
+        assert_eq!(offered(one, &["source"]), []);
+        // A mistake right behind such a character is shown as well.
+        let web = "fn\u{A0}main()\u{A0}{\n    print(3\u{A0}4)\n}\n";
+        assert_eq!(messages(web)[3..], ["expected `,` or `)`, found integer literal"]);
     }
 
     #[test]

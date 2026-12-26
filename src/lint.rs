@@ -282,6 +282,19 @@ pub fn is_broken(file: &LoadedFile) -> bool {
     !file.errors.is_empty() && (src.is_empty() || !parses())
 }
 
+/// The fixes for characters that nobody can see, with the place that each one is about.
+pub fn invisible<'a>(src: &'a str, errors: &'a [Diagnostic]) -> impl Iterator<Item = (Span, Fix)> + 'a {
+    errors.iter().filter_map(|error| {
+        let (title, edits) = lexer::made_visible(src, error)?;
+        let fix = Fix {
+            title,
+            safe: true,
+            edits,
+        };
+        Some((error.span, fix))
+    })
+}
+
 /// The only thing to say about a file with imports that isn't saved: nothing that it imports is known.
 pub fn not_saved(import: &Import) -> Lint {
     let message = "this file has to be saved before its imports can be found";
@@ -834,6 +847,19 @@ impl Report {
     }
 }
 
+/// Puts the invisible characters in a file right, and returns how many there were. This comes before `run`,
+/// for all files, because a file can't be checked as long as another one that it uses can't be read.
+pub fn put_characters_right(path: &str) -> usize {
+    let Ok(src) = fs::read_to_string(path) else {
+        return 0;
+    };
+    match lexer::repair(&src, &lexer::lex_with_recovery(&src).1) {
+        // If the file can't be written, `run` says so.
+        lexer::Repair::Works(text, count) if fs::write(path, &text).is_ok() => count,
+        _ => 0,
+    }
+}
+
 /// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
 /// is only about this file, because every other file gets its own.
 pub fn run(path: &str, fix: bool, style: &Style) -> Report {
@@ -848,16 +874,22 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
         check_project(project, &analysis)
     };
     if fix {
-        let fixed = fix_all(&project.files[0].source.src, |text| {
+        let src = &project.files[0].source.src;
+        let errors = lexer::lex_with_recovery(src).1;
+        let (src, count) = match lexer::repair(src, &errors) {
+            lexer::Repair::Works(new, count) => (new, count),
+            _ => (src.clone(), 0),
+        };
+        let fixed = fix_all(&src, |text| {
             let unsaved = Unsaved::from([(PathBuf::from(path), text.to_string())]);
             match modules::load(Path::new(path), &unsaved) {
                 Ok(project) if !is_broken(&project.files[0]) => Ok(lints_of(&project)),
                 _ => Err(Vec::new()),
             }
         });
-        if let Ok((text, n)) = fixed
-            && n > 0
-        {
+        let (text, more) = fixed.unwrap_or((src, 0));
+        let n = count + more;
+        if n > 0 {
             if let Err(err) = fs::write(path, &text) {
                 let message = format!("could not write `{path}`: {}", why(&err));
                 return Report::failed(&Failure::new("unwritable-file", message).in_file(path));

@@ -897,6 +897,9 @@ fn run_lint(args: &[String]) {
     let files = find_sources(&paths);
     let mut report = String::new();
     let mut json = Vec::new();
+    if fix {
+        fixed += files.iter().map(|path| lint::put_characters_right(path)).sum::<usize>();
+    }
     for path in &files {
         let found = lint::run(path, fix, &style);
         report.push_str(&found.text);

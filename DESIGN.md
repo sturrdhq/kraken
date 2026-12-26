@@ -23,6 +23,7 @@
 - Statements end at newlines or optional semicolons (`;`). Semicolons are never required, and also let you put multiple short statements on one line (`let a = 1; let b = 2`). Newlines are ignored inside `(...)` and `[...]`, and a new line starting with `.` continues the preceding field or method chain.
 - Line comments: `// ...`
 - Block comments: `/* ... */` (nesting supported).
+- Characters that nobody can see, such as a no-break space, are only allowed in comments and texts. Marks that turn the direction of the text after them, such as U+202E, are an error there too, because a program could look different from what it does. In a text, write `\u{202E}`. Rust refuses the same marks.
 
 ### Variables
 - `let` declares an immutable binding (default).
