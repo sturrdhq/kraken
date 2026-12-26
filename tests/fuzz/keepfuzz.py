@@ -1,12 +1,13 @@
 """Random loops that keep pointers into their items: `for x in &mut xs { kept.push(&mut x.s) }`. The items are structs in a list, a
 map, a fixed array or a part of a list. What is kept is a field, an item of a list in the item, a part of such a list, the item
 itself, or what a function makes of it. After the loop, the list changes, or what was kept is used, or both.
-The compiler refuses some of the functions. The others run with memory checks, each in a process of its own.
+The compiler refuses some of the functions. The others run with memory checks and a count of what was never freed, each in a process of its own.
 Usage: keepfuzz.py <kraken> <out> <seed> <count>, with 40 functions for each of `count`."""
 import concurrent.futures as cf,os,random,re,subprocess,sys
 from ask import ask,run
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=40
-CC=['clang','-std=gnu11','-fwrapv','-w','-g','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']
+TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
+CC=['clang','-std=gnu11','-fwrapv','-w','-O1','-include','stdlib.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all']
 TOP='''struct In { t: str, k: int }
 struct Item { s: str, n: int, ys: [int], ins: [In], o: str?, r: &mut [int] }
 fn long(k: int) -> str { return f"a text that is long enough for the heap {k}" }
@@ -56,12 +57,13 @@ def one(seed):
     else: return 0,f'STUCK {b}.kr is still refused without the functions that had errors: '+q.stderr[:300]
     call='    kr_fn_main();\n'
     if q.stdout.count(call)!=1: return 0,f'STUCK {b}.kr: the C code has no single call of main'
-    each=''.join(f'    if (fork() == 0) {{ kr_fn_f{i}(); exit(0); }}\n    wait(&st); if (st != 0) fprintf(stderr, "#%d f{i}\\n", st);\n' for i,_ in fs)
+    each=''.join(f'    if (fork() == 0) {{ kr_fn_f{i}(); if (kr_live) fprintf(stderr, "LEAKED %ld blocks in f{i}\\n", kr_live); _exit(0); }}\n    wait(&st); if (st != 0) fprintf(stderr, "#%d f{i}\\n", st);\n' for i,_ in fs)
     open(b+'.c','w').write('#include <unistd.h>\n#include <sys/wait.h>\n'+q.stdout.replace(call,'    int st = 0;\n'+each)); c=subprocess.run(CC+[b+'.c','-o',b,'-lm'],capture_output=True,text=True)
     if c.returncode: return 0,f'CLANG {b}.c '+c.stderr[:300]
     g,wrong=run(b,120)
     if wrong: return 0,wrong
     if 'Sanitizer' in g.stderr or 'runtime error' in g.stderr: return 0,f'MEMORY {b}.kr in {re.findall("^#[0-9]+ (f[0-9]+)",g.stderr,re.M)}: '+g.stderr[:500]
+    if 'LEAKED' in g.stderr: return 0,f'LEAK {b}.kr '+', '.join(re.findall('LEAKED.*',g.stderr))[:300]
     stops=len(re.findall(r'^#\d+ f',g.stderr,re.M))
     if g.returncode or stops!=g.stderr.count('kraken panic'): return 0,f'STOPPED {b}.kr ended with {g.returncode}: '+g.stderr[:300]
     for e in('.kr','.c',''): os.remove(b+e)

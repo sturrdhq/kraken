@@ -572,7 +572,7 @@ class Gen:
         return s + (g.clash([(n, u)], ((pl, f), t, 1)) if r.random() < .6 else [])
     def slices(g, d):
         """Make a part of a list, or a part of a part. Then loop over it, or change something before it is used."""
-        r = g.r; s = []; u = r.choice([I, I, L, L, L, P, RL, RL, RL, R, R, STR] + [M] * g.muts); t = span(u); q = g.places(own(u), True)
+        r = g.r; s = []; u = r.choice([u for u in [I, I, L, L, L, P, RL, RL, RL, R, R, STR] + [M] * g.muts if g.may(u)]); t = span(u); q = g.places(own(u), True)
         if q and r.random() < .7: pl, f = r.choice(q)
         else: s, x = g.val(own(u), 0, True); pl, f = ('v', x), ()
         for _ in range(r.randint(0, 3)): s += g.fill(u, pl, f, 1)
@@ -591,7 +591,7 @@ class Gen:
         return s + g.clash(r.sample(names, r.randint(1, len(names))), at) if r.random() < .8 else s
     def loop_parts(g, d):
         """A loop over a list whose items have more than one part, so that the loop can keep one of them."""
-        t = own(g.r.choice([P, P, R, LL, LL, Q, SV, L, own(P)] + [M, T, W, H] * g.muts)); s, x = g.val(t, 0, True)
+        t = own(g.r.choice([u for u in [P, P, R, LL, LL, Q, SV, L, own(P)] + [M, T, W, H] * g.muts if g.may(u)])); s, x = g.val(t, 0, True)
         for _ in range(g.r.randint(1, 3)): s += g.fill(t[1], ('v', x), (), 1)
         return s + g.each(t, ('v', x), (), d)
     def way(g, m, u, d=0):
@@ -740,7 +740,7 @@ class Gen:
             a, y = g.let(Y, ('make', 0, (p,)), True)
             return s + a + [g.when(y, Y, 'own', lambda ys, fs: g.branch(list(zip(ys, fs)), g.r.randint(0, 2), d - 1))]
         a, o = g.let(OM, ('some', p), True); s += a; pl = (('v', o), ())
-        if g.r.random() < .5: a, e = g.val(E, 2); b, u = g.let(U, ('pair', o, e), True); s += a + b; g.scopes[-1].remove((o, OM)); pl = (('v', u), (0,))
+        if g.r.random() < .5 and g.may(U): a, e = g.val(E, 2); b, u = g.let(U, ('pair', o, e), True); s += a + b; g.scopes[-1].remove((o, OM)); pl = (('v', u), (0,))
         a, x = g.let(OM, ('take', *pl), True); y = g.new_name(); b = g.leave()
         return s + a + [('unwrap', 'own', x, OM, y, ML, g.branch([(y, ML)], g.r.randint(0, 2), d - 1), b)]
     def when(g, x, t, m, branch):
@@ -752,11 +752,11 @@ class Gen:
         r = g.r; vs = [(n, t) for n, t in g.vars() if t[0] == 'p']
         q = [x for x in vs if x[1][1] in g.close]
         if q and r.random() < .5: n, t = r.choice(q); return g.call(g.close[t[1]], False, args=[n])[0]
-        q = [x for x in vs if any(u[0] == 'm' for u in STRUCTS[x[1][1]])]
+        q = [x for x in vs if any(u[0] == 'm' for u in STRUCTS[x[1][1]]) and all(u[0] in 'mr' or g.may(u) for u in STRUCTS[x[1][1]])]
         if not q: return []
         n, t = r.choice(q); s = []; xs = []
         for k, u in enumerate(STRUCTS[t[1]]):
-            a, x = g.let(u, ('borrow', int(u[0] == 'm'), u[1], ('v', n), (k, '*'))) if u[0] in 'mr' and r.random() < .6 else g.val(u)
+            a, x = g.let(u, ('borrow', int(u[0] == 'm'), u[1], ('v', n), (k, '*'))) if u[0] in 'mr' and (r.random() < .6 or not g.may(u)) else g.val(u)
             s += a; xs.append(x)
         a, z = g.let(t, ('pair', *xs)); return s + a + [('assign', n, z)]
     def closing_body(g, f):
@@ -904,7 +904,7 @@ class Gen:
             s1, m = g.let(I, ('int', -1)); s2, e = g.let(I, ('add', c, m))
             return s + [('while', c, s1 + s2 + [('assign', c, e)] + b)]
         if k < .5:
-            t = r.choice(g.plain + [ref(r.choice(g.plain)), ref(L), mut(r.choice(g.plain)), mut(r.choice([L, LL, LR, P])), mut(r.choice(g.plain)), RL])
+            t = r.choice(g.plain + [ref(r.choice(g.plain)), ref(L), mut(r.choice(g.plain)), mut(r.choice([u for u in [L, LL, LR, P] if g.may(u)])), mut(r.choice(g.plain)), RL])
             if g.muts and r.random() < .5: t = r.choice(g.muts_ + [ref(r.choice(g.muts_)), mut(r.choice(g.muts_)), mut(r.choice(g.muts_)), mut(ML), ML])
             return g.val(t, 0, True)[0]
         if g.kit and d and r.random() < .03: return g.joins(g.kit)
@@ -917,10 +917,10 @@ class Gen:
         if k < .75:
             if not vs: return []
             x, t = r.choice(vs)
-            if t == I: return []
+            if t == I or not g.may(t): return []
             s, y = g.val(t); return s + [('assign', x, y)]
         if k < .84:
-            kinds = sorted(set(g.plain + (g.muts_ + [ML, ML, mut(P), mut(M)] if g.muts else [])), key=repr)
+            kinds = sorted(set(g.plain + (g.muts_ + [t for t in [ML, ML, mut(P), mut(M)] if g.may(t)] if g.muts else [])), key=repr)
             q = [(pl, f, t) for t in kinds for pl, f in g.places(t, True) if pl[0] == 'd' or f]
             rq = [(pl, f, RL) for pl, f in g.places(RL, True) if pl[0] == 'd' or f]   # a pointer kept in a field
             mq = [x for x in q if x[2][0] == 'm']
@@ -1025,6 +1025,8 @@ class Gen:
             if n not in now.generic:
                 g = Gen(rnd, (), f'c{n}_v', f, muts, rich, dics, before); g.plain = [t for t in g.plain if g.may(t)]; g.muts_ = [t for t in g.muts_ if g.may(t)]
                 f.body = g.closing_body(f)
+                for x in nodes(f.body):   # otherwise closing could go on forever
+                    assert x[0] != 'let' or x[3][0] != 'pair' or x[2][1] not in now.closers or x[2][1] in before, f'seed {seed}: closing {n} makes {x[2]}'
             f.body = [('say', f'closes {n}')] + f.body; before = {**before, n: f}
         return Prog(fns, main, shut, now.generic)
     def moving(g):
@@ -2217,7 +2219,7 @@ def pairs(kraken, lean, out, seed):
 def try_slices(kraken, out):
     """Use `xs[a..b]` in the programs if the compiler has it. Older ones don't."""
     os.makedirs(out, exist_ok=True); f = f'{out}/slices.kr'; open(f, 'w').write('fn main() { let a = [1, 2]; print(a[0..1].len()) }\n')
-    Now.slices = subprocess.run([kraken, 'check', f], capture_output=True).returncode == 0; os.remove(f)
+    Now.slices = subprocess.run([kraken, 'check', f], capture_output=True, timeout=20).returncode == 0; os.remove(f)
 
 def main():
     kraken, lean, out = map(os.path.abspath, sys.argv[1:4]); seed, count = int(sys.argv[4]), int(sys.argv[5])
