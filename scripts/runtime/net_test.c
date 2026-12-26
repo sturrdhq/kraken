@@ -413,7 +413,7 @@ static void limits(void) {
     CHECK(kr_net_read(a, &got, 0, 0, &n) == EINVAL, "read nothing");
 
     /* The other side does not read, or only very slowly. Some systems would keep all 64 MB for it. */
-    int room = 1 << 20;
+    int room = 32768;
     CHECK(setsockopt(a, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room)) == 0, "room");
     CHECK(setsockopt(b, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room)) == 0, "room");
     kr_text_reserve(&large, (size_t)64 << 20);
