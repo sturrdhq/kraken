@@ -17,9 +17,11 @@ pub struct ServerConfig {
     pub write_timeout_ms: int
     // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
     // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for the
-    // longest time, but only after at least 2 seconds without any. If nobody is that silent, a new large response or
-    // request becomes a 503. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a very slow
-    // visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory only once.
+    // longest time, but only after at least 2 seconds without any. Less than 64 KB isn't progress. If nobody is that
+    // silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to
+    // wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a
+    // very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory
+    // only once.
     pub max_waiting_bytes: usize
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.
@@ -579,7 +581,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             half.reader.input = half.reader.input.copy()
             let site = half.visitor.site.get()
             let load = Load(reader: half.reader, unsent: none)
-            let place = keep(&site.waiting, load, half.ticket, true, now) else {
+            let place = keep(&site.waiting, load, half.ticket, false, now) else {
                 refuse(stream, &site.config)
                 return
             }
@@ -756,15 +758,20 @@ fn answer_all[A](
         ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
         half.visitor.count += 1
         let mut response = answer.response
-        let mut ticket: Ticket? = none
-        if !is_head && response.is_large() {
-            ticket = reserve(&site.waiting, response.body.len())
-            if ticket.is_none() { response = Response.error(Status.ServiceUnavailable) }
-        }
         let keep_open = answer.keep_open &&
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
-        let start = response.start(keep_open, date.text_for(&response, config))
+        let mut start = response.start(keep_open, date.text_for(&response, config))
+        let mut ticket: Ticket? = none
+        if !is_head && response.is_large() {
+            // All that `keep` counts later. With less, an answer could end in the middle.
+            let size = half.reader.size() + start.len() + response.body.len()
+            ticket = reserve(&site.waiting, size)
+            if ticket.is_none() {
+                response = Response.error(Status.ServiceUnavailable)
+                start = response.start(keep_open, date.text_for(&response, config))
+            }
+        }
         let left = send(stream, start, response, is_head, keep_open) else _ { return Next.Nothing }
         if left.is_some() { return Next.RestOfAnswer(left else { return Next.Nothing }, ticket) }
         if !keep_open || net.stopping() { return Next.End }

@@ -4378,12 +4378,10 @@ def waiting_bytes(visitor):
 
 
 def receive_all(visitor):
-    got = b""
-    while True:
-        part = visitor.recv(1 << 16)
-        if not part:
-            return got
+    got = bytearray()
+    while part := visitor.recv(1_000_000):
         got += part
+    return bytes(got)
 
 
 DATE = re.compile(rb"date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d [A-Z][a-z][a-z] 20\d\d \d\d:\d\d:\d\d GMT\r\n")
@@ -4885,6 +4883,13 @@ def unread_replies(program):
 def waiting_limit(program):
     """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
     after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything."""
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait)]
+        tasks += [pool.submit(whole_or_refused, program, *case) for case in ((0, 50_001_000), (400, 50_125_600))]
+        return next((task.result() for task in tasks if task.result()), None)
+
+
+def large_answers_wait(program):
     # The system takes smaller ones completely sometimes, although nobody reads, and then they don't wait.
     size = 8_000_000
     large, huge = (f"GET /large/{n} HTTP/1.0\r\n\r\n".encode() for n in (size, 60_000_000))
@@ -4930,11 +4935,35 @@ def waiting_limit(program):
         problem = problem or "there is no room again after the others have left"
     for visitor in last:
         visitor.close()
-    problem = server.stop() or problem
-    if problem:
-        return problem
+    return server.stop() or problem
 
+
+def whole_or_refused(program, behind, limit):
+    """The headers count, and the requests that have already come behind it. So nine of these large answers have room, and
+    the tenth becomes a 503 and never a part of an answer."""
+    small = b"GET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n"
+    problem = None
+    server = RunningServer(program, waiting=limit)
+    visitors = [server.connect() for _ in range(10)]
+    for visitor in visitors:
+        visitor.sendall(b"GET /large/5000000 HTTP/1.1\r\nhost: a\r\n\r\n" + small * behind)
+    time.sleep(0.5)
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
+        got = list(pool.map(receive_until_closed_or_quiet, visitors))
+    codes = collections.Counter(answer[9:12] for answer in got)
+    cut_off = sum(answer[9:12] == b"200" and answer.count(b"HTTP/1.1 200") != behind + 1 or
+                  answer[9:12] == b"200" and len(answer) < 5_000_000 for answer in got)
+    if cut_off or codes[b"200"] < 9:
+        problem = f"{cut_off} of 10 large answers with {behind} requests behind them ended in the middle, {dict(codes)}"
+    for visitor in visitors:
+        visitor.close()
+    return server.stop() or problem
+
+
+def small_answers_wait(program):
     # Small answers count too, as soon as they have to wait. Here each visitor has one with 60 KB, and 16 have room.
+    normal = b"GET /echo/b HTTP/1.0\r\n\r\n"
+    problem = None
     server = RunningServer(program, waiting=1_000_000)
     visitors = [server.connect() for _ in range(40)]
     for visitor in visitors:
@@ -4949,11 +4978,12 @@ def waiting_limit(program):
         problem = problem or f"{whole} of 40 visitors who began to read late got all small answers"
     for visitor in visitors:
         visitor.close()
-    problem = server.stop() or problem
-    if problem:
-        return problem
+    return server.stop() or problem
 
+
+def requests_wait(program):
     # Parts of requests count too. 22 of these have room, and a normal request in two parts always has.
+    problem = None
     server = RunningServer(program, waiting=20_000_000)
     start = time.monotonic()
     visitors = [server.connect() for _ in range(40)]
@@ -4981,6 +5011,45 @@ def waiting_limit(program):
     if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
         problem = problem or f"40 large requests that waited got {dict(codes)} instead of 22 with 200"
     return server.stop() or problem
+
+
+def trickled_requests(program):
+    """Somebody who sends one byte now and then can't keep the room for others. An upload that is really slow arrives
+    if there is room."""
+    head = b"POST /echo/a HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: %d\r\n\r\n"
+
+    def upload_slowly():
+        server = RunningServer(program, waiting=50_000_000)
+        with server.connect() as visitor:
+            visitor.sendall(head % 100_000)
+            for _ in range(20):
+                visitor.sendall(b"x" * 5000)
+                time.sleep(0.2)
+            got = receive_until_closed(visitor)
+        return server.stop() or (None if got[9:12] == b"200" else f"a slow upload got {got[:40]}")
+
+    def trickle():
+        server = RunningServer(program, waiting=50_000_000)
+        visitors = [server.connect() for _ in range(70)]
+        for i in range(3):
+            for visitor in visitors:
+                try:
+                    visitor.sendall(b"x" if i else head % 1_000_000 + b"x" * 900_000)
+                except OSError:
+                    pass  # It has got its 503 already.
+            time.sleep(1.5)
+        codes = collections.Counter()
+        for _ in range(20):
+            answer = server.ask(b"GET /large/1000000 HTTP/1.0\r\n\r\n")
+            codes[answer[9:12] if len(answer) > 1_000_000 or answer[9:12] != b"200" else b"cut off"] += 1
+        for visitor in visitors:
+            visitor.close()
+        wrong = codes != {b"200": 20} and f"20 answers got {dict(codes)} while others send one byte now and then"
+        return server.stop() or wrong or None
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        tasks = [pool.submit(upload_slowly), pool.submit(trickle)]
+        return next((task.result() for task in tasks if task.result()), None)
 
 
 def receive_until_closed_or_quiet(visitor):
@@ -5458,6 +5527,7 @@ def main():
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
             jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
             jobs[f"limit for waiting answers ({kind})"] = pool.submit(waiting_limit, program)
+            jobs[f"parts of requests that come very slowly ({kind})"] = pool.submit(trickled_requests, program)
             jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
             jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)

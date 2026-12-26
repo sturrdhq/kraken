@@ -45,7 +45,7 @@ struct Waiting {
     free: usize
 
     fn new(most: usize) -> Waiting {
-        let start = Entry(load: none, size: 0, moved_at: 0, before: 0, after: 0)
+        let start = Entry(load: none, size: 0, moved_at: 0, shown: 0, before: 0, after: 0)
         return Waiting(most: most, bytes: 0, entries: [start], free: 0)
     }
 
@@ -72,10 +72,14 @@ struct Waiting {
         return load.swap(none)
     }
 
+    fn set_size(&mut self, place: usize, size: usize) {
+        self.bytes = self.bytes + size - self.entries[place].size
+        self.entries[place].size = size
+    }
+
     /// The entry doesn't count any more, but its connection still has the place.
     fn take_out(&mut self, place: usize) {
-        self.bytes -= self.entries[place].size
-        self.entries[place].size = 0
+        self.set_size(place, 0)
         let before = self.entries[place].before
         let after = self.entries[place].after
         self.entries[before].after = after
@@ -91,9 +95,9 @@ struct Waiting {
         self.entries[place].after = 0
         self.entries[last].after = place
         self.entries[0].before = place
-        self.entries[place].size = size
         self.entries[place].moved_at = now
-        self.bytes += size
+        self.entries[place].shown = size
+        self.set_size(place, size)
     }
 }
 
@@ -101,8 +105,9 @@ struct Entry {
     // The connection has it too. It has a place of its own, because a load is large, and the list moves its items.
     load: Mutex[Load?]?
     size: usize
-    // When there was progress the last time, in nanoseconds.
+    // When there was progress the last time, in nanoseconds, and the size then.
     moved_at: int
+    shown: usize
     before: usize
     after: usize
 }
@@ -117,7 +122,8 @@ struct Ticket {
 }
 
 /// Keeps a load until its connection wakes up. `ticket` is the one that it had before, if any. `moved` says whether there
-/// was progress. If there is no room for it, this returns `none`, and the load is gone.
+/// was progress. It is also progress if the load has grown by `PART_BYTES`. With less, somebody who sends one byte now
+/// and then could keep their place for a long time. If there is no room for the load, this returns `none`, and it is gone.
 fn keep(waiting: &Mutex[Waiting], load: Load, ticket: Ticket?, moved: bool, now: int) -> Storage? {
     let size = load.size()
     if size <= SMALL_BYTES { return Storage.Here(load) }
@@ -182,7 +188,7 @@ fn enter(waiting: &mut Waiting, new: New) -> Entered {
         return Entered(place: 0, dropped: dropped)
     }
     let mut place = waiting.free
-    let entry = Entry(load: new.load, size: 0, moved_at: 0, before: 0, after: 0)
+    let entry = Entry(load: new.load, size: 0, moved_at: 0, shown: 0, before: 0, after: 0)
     if place == 0 {
         place = waiting.entries.len()
         waiting.entries.push(entry)
@@ -197,16 +203,23 @@ fn enter(waiting: &mut Waiting, new: New) -> Entered {
 /// A load comes back, maybe with another size.
 fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
     let mut dropped: [Load] = []
-    let size = waiting.entries[change.place].size
-    if !change.moved && change.size == size {
-        return Entered(place: change.place, dropped: dropped)
+    let place = change.place
+    let size = waiting.entries[place].size
+    let moved = change.moved || change.size >= waiting.entries[place].shown + PART_BYTES
+    if change.size > size {
+        // What it had doesn't count twice.
+        waiting.set_size(place, 0)
+        if !waiting.make_room(change.size, change.now, &mut dropped) {
+            return Entered(place: 0, dropped: dropped)
+        }
     }
-    waiting.take_out(change.place)
-    if change.size > size && !waiting.make_room(change.size, change.now, &mut dropped) {
-        return Entered(place: 0, dropped: dropped)
+    if moved {
+        waiting.take_out(place)
+        waiting.put_last(place, change.size, change.now)
+    } else {
+        waiting.set_size(place, change.size)
     }
-    waiting.put_last(change.place, change.size, change.now)
-    return Entered(place: change.place, dropped: dropped)
+    return Entered(place: place, dropped: dropped)
 }
 
 /// Gives a place back. Returns the load that was there, so that it is freed after the lock.
