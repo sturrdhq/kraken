@@ -546,7 +546,10 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
     let inside: Vec<&Token> = inside.collect();
     if !text.is_empty() {
         let mut words = inside.iter().filter(|t| !is_paren(t));
-        if let (Some(word), None) = (words.next(), words.next()) {
+        // `(a)` is only the word `a`, but `a()` is more than that.
+        let is_call = (inside.windows(2))
+            .any(|pair| !is_paren(&pair[0]) && pair[1].kind == TokenKind::LParen);
+        if let (Some(word), None, false) = (words.next(), words.next(), is_call) {
             return vec![(word.span, text)];
         }
         let gaps = inside.windows(2).map(|w| (w[0].span.end, w[1].span.start));

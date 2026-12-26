@@ -4364,6 +4364,7 @@ impl Doc {
             let can_copy = |ty: &Ty| self.analysis.can_copy(ty);
             let can_run = |m: &&Method| match m.name {
                 _ if value.is_shared && m.changes => false,
+                _ if value.is_new && m.changes && !m.signature.contains("->") => false,
                 "copy" => !is_mut && can_copy(&ty.copied()),
                 "extend" => can_copy(ty.target()),
                 _ => true,
@@ -7434,6 +7435,37 @@ fn return_it() {}
         first?.get("label").as_str().map(String::from)
     }
 
+    /// `names().push("b")` would add to a list that is gone after the statement. The compiler refuses it, but
+    /// `names().pop()` gives something back.
+    #[test]
+    fn methods_that_change_a_new_value() {
+        const START: &str = "struct Keep {\n    names: [str]\n    fn grow(&mut self) -> int { return 1 }\n}\nfn keep() -> Keep { return Keep(names: []) }\nfn names() -> [str] { return [] }\nfn same(xs: &mut [str]) -> &mut [str] { return xs }\n";
+        for (value, takes, is_new) in [
+            ("names()", true, true),
+            ("keep().names", true, true),
+            ("[str(\"a\")]", true, true),
+            ("(try load())", true, true),
+            ("names().get(0)", false, true),
+            ("xs", true, false),
+            ("same(&mut xs)", true, false),
+            ("ks[0].names", true, false),
+        ] {
+            let src = format!(
+                "{START}fn load() -> [str] fails str {{ return [] }}\nfn main() fails str {{\n    let mut xs = names()\n    let mut ks = [keep()]\n    {value}.|\n}}\n"
+            );
+            let found = labels(&src);
+            let has = |name: &str| found.iter().any(|l| l == name);
+            assert_eq!((has("pop"), has("remove")), (takes, takes), "{value}");
+            for name in [
+                "push", "insert", "append", "extend", "clear", "reverse", "truncate",
+            ] {
+                assert_eq!(has(name), !is_new, "{value}.{name}");
+            }
+        }
+        let own = labels(&format!("{START}fn main() {{\n    print(keep().|)\n}}\n"));
+        assert!(own.contains(&"grow".to_string()), "{own:?}");
+    }
+
     /// The methods that change a list, and the one that goes through the keys of a map.
     #[test]
     fn methods_that_change_a_list() {
@@ -8416,7 +8448,8 @@ fn return_it() {}
             "parse_float",
             "bytes",
         ];
-        // Only text that can change has the two that add to it.
+        // Only text that can change has the two that add to it. A new value is gone after the statement, so
+        // adding to it does nothing.
         for (ty, line, adds, copies) in [
             ("str", "s.|", true, true),
             ("&mut str", "s.|", true, false),
@@ -8424,7 +8457,7 @@ fn return_it() {}
             ("&mut &str", "s.|", false, false),
             ("&[str]", "s[0].|", false, true),
             ("&str", "\"a,b\".|", false, true),
-            ("&str", "s.replace(from: \"a\", to: \"b\").|", true, true),
+            ("&str", "s.replace(from: \"a\", to: \"b\").|", false, true),
         ] {
             let mut found = at(ty, line);
             assert_eq!(found.last().is_some_and(|l| l == "copy"), copies, "{line}");
@@ -10587,10 +10620,14 @@ fn main() {
         }
         // Only the library itself can have a function with the name of a built-in one, or a public
         // function that takes a pointer of C.
-        let allowed = ["cannot redefine built-in function", "is `pub`, but it has a C pointer in it"];
+        let allowed = [
+            "cannot redefine built-in function",
+            "is `pub`, but it has a C pointer in it",
+        ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();
-            p.get("severity").as_usize() == Some(1) && !allowed.iter().any(|text| message.contains(text))
+            p.get("severity").as_usize() == Some(1)
+                && !allowed.iter().any(|text| message.contains(text))
         };
         let files = Mutex::new(library_files());
         let (warnings, shown) = (Mutex::new(0), Mutex::new(0));
