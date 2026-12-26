@@ -93,15 +93,22 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.truncate(before);
     }
 
+    /// The type parameters with limits in the function `template`. One with a wrong limit isn't there, because nobody
+    /// knows what it was meant to have.
+    pub(super) fn limited_in(&self, template: &str) -> HashSet<String> {
+        let limits = self.registry.limits_in(template);
+        let is_right = |name: &str| limits.iter().filter(|l| l.name == name).all(|l| l.of_trait.is_some());
+        limits.iter().filter(|limit| is_right(&limit.name)).map(|limit| limit.name.clone()).collect()
+    }
+
     /// Takes the mistakes after `before` that are certain because of the limits of the function `template`. Without
     /// limits, only the actual types tell whether something is one.
     pub(super) fn take_certain_by_limits(&mut self, template: &str, before: usize) -> Vec<Diagnostic> {
-        let Some(limits) = self.registry.limits.get(template) else { return Vec::new() };
-        let is_limited = |name: &String| {
-            let mut own = limits.iter().filter(|limit| limit.name == *name).peekable();
-            own.peek().is_some() && own.all(|limit| limit.of_trait.is_some())
-        };
-        let open: HashSet<String> = self.registry.stand_ins.iter().filter(|name| !is_limited(name)).cloned().collect();
+        let limits = self.registry.limits_in(template);
+        if limits.is_empty() {
+            return Vec::new();
+        }
+        let open = &self.registry.stand_ins - &self.registry.limited;
         let mut found = Vec::new();
         for d in &self.diagnostics[before..] {
             if d.code.is_some_and(|code| NOT_ABOUT_LIMITS.contains(&code))
@@ -265,7 +272,7 @@ impl FnChecker<'_> {
 
     /// True if `ty` has a type parameter in it that no limit says anything about.
     pub(super) fn is_open(&self, ty: &Type) -> bool {
-        let is_limited = |name: &str| self.limits.iter().any(|limit| limit.name == name && limit.of_trait.is_some());
-        self.registry.mentions_one_of(ty, &|name| self.registry.stand_ins.contains(name) && !is_limited(name))
+        let registry = self.registry;
+        registry.mentions_one_of(ty, &|name| registry.stand_ins.contains(name) && !registry.limited.contains(name))
     }
 }

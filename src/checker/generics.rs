@@ -1544,8 +1544,9 @@ impl<'p> ProgramChecker<'p> {
         for mut v in own {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
-            alone.check_function(&v.decl, &v.env);
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
+            alone.registry.limited = alone.limited_in(&template);
+            alone.check_function(&v.decl, &v.env);
             let found = alone.take_certain_by_limits(&template, before);
             alone.by_limits.extend(found);
         }

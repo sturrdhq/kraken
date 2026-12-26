@@ -1114,6 +1114,9 @@ pub struct TypeRegistry {
     pub taken_out: HashSet<(String, Gives, FromSource)>,
     /// The types that stand in for `T` while a generic function is checked by itself.
     pub stand_ins: HashSet<String>,
+    /// The ones with a limit in the function that is checked now. They are moved and not copied, because a type with
+    /// the trait could be one that can't be copied.
+    pub limited: HashSet<String>,
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
     pub settled_sites: HashSet<Span>,
@@ -1479,7 +1482,7 @@ impl TypeRegistry {
             Type::CPtr { .. } => true,
             Type::Ref { mutable, .. } => !mutable,
             Type::Optional(inner) | Type::Array(inner, _) => self.is_auto_copy(inner),
-            Type::Struct(name) => self.stand_ins.contains(name),
+            Type::Struct(name) => self.stand_ins.contains(name) && !self.limited.contains(name),
             Type::Str
             | Type::List(_)
             | Type::Map(_, _)
