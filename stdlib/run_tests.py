@@ -5211,13 +5211,22 @@ def crowded_server(program):
     """More visitors than the server can have open files. It has to go on when they have left."""
     server = RunningServer(program, files=30)
     visitors = []
-    for _ in range(60):
+
+    def enter():
         try:
             visitors.append(server.connect())
             visitors[-1].sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
         except OSError:
             pass
-    time.sleep(1)
+
+    for _ in range(60):
+        enter()
+    # Now one leaves and another one comes, again and again. So there is room for a moment, and then none.
+    for _ in range(150):
+        if visitors:
+            visitors.pop(0).close()
+        enter()
+        time.sleep(0.01)
     for visitor in visitors:
         visitor.close()
     works = False
@@ -5239,8 +5248,8 @@ def crowded_server(program):
         return f"it doesn't answer any more\n{err[:2000]}"
     if server.process.returncode != 0 or not re.fullmatch(r"(the server can't take new connections: .*\n)+", err):
         return f"exit {server.process.returncode}\n{err[:2000]}"
-    # It says it once, and again only if it could take somebody in between.
-    if err.count("\n") > 5:
+    # It says it once a minute, also if it could take somebody in between.
+    if err.count("\n") > 2:
         return f"it repeats the same message\n{err[:2000]}"
     return None
 
