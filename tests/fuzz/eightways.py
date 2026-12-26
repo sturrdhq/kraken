@@ -2,9 +2,9 @@
 memory checks, each in eight ways: `go<i>(way)`, with `way` from 0 to 7. If one goes wrong, it is kept in a file of its own.
 A function that stops at an index out of bounds or at a missing key is fine."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
-from ask import ask,run
+from ask import QUIET,ask,lost,run
 HERE=os.path.dirname(os.path.abspath(__file__))
-def main(ids): return 'fn main() {\n'+''.join(f'print("@{i}")\nfor way in 0..8 {{ go{i}(way) }}\n' for i in ids)+'}\n'
+def main(ids): return 'fn main() {\n'+''.join(f'print("@{i}")\nfor way in 0..8 {{ go{i}(way) }}\n' for i in ids)+'print("end")\n}\n'
 
 def one(K,D,HEAD,make,seed):
     """Gives how many functions were tried, how many were accepted, what is wrong, and the reasons for the refusals."""
@@ -18,13 +18,13 @@ def one(K,D,HEAD,make,seed):
         write(cases,b+'.kr'); q,wrong=ask(K,'emit-c',b+'.kr')
         if wrong or q.returncode: return wrong or 'EMIT '+q.stderr[:300],None
         open(b+'.c','w').write(q.stdout)
-        c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O1','-include','stdlib.h','-include','stdio.h','-include',os.path.join(HERE,'tools','track.h'),'-fsanitize=address,undefined','-fno-sanitize-recover=all',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
+        c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,'-O1','-include','stdlib.h','-include','stdio.h','-include',os.path.join(HERE,'tools','track.h'),'-fsanitize=address,undefined','-fno-sanitize-recover=all',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
         if c.returncode: return 'CLANG '+c.stderr[:400],None
         x,wrong=run(b)
         if wrong: return wrong,None
         k=re.findall(r'^@(\d+)$',x.stdout,flags=re.M)
         if x.returncode: return ' '.join(re.findall(r'(?:ERROR: |runtime error: |kraken panic: |panic: ).*',x.stderr))[:160] or f'EXIT {x.returncode} {x.stderr[:160]}',int(k[-1]) if k else None
-        return ('LEAK' if 'LEAKED' in x.stderr else ''),None
+        return lost(x) or ('LEAK' if 'LEAKED' in x.stderr else ''),None
     while True:
         at=write(cases,b+'.kr'); q,wrong=ask(K,'emit-c',b+'.kr')
         if wrong:

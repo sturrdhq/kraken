@@ -2,7 +2,7 @@
 another. The data changes afterwards. What the compiler accepts runs with memory checks.
 Usage: mixfuzz.py <kraken> <out> <seed> <count> [-v], with 80 functions for each of `count`."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
-from ask import ask,run
+from ask import QUIET,ask,lost,run
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=80
 HEAD='''struct W { list: [&str], text: str }
 struct H { list: [&str], more: [&str], text: str, own: str, w: W, u: W, r: &mut str, v: &str, n: int }
@@ -190,7 +190,7 @@ def func(r,i):
     code='\n    '.join(L+['if true {']+['    '+x for x in body]+['}']+ch+shows)
     if par: return pre+'    '+code+'\n}\n'+f'fn go{i}() {{\n    let base = long(1)\n    let mut s1 = long(2)\n    let mut h = {mk(10,"s1")}\n    let mut out: [&str] = []\n    f{i}(&mut h, &base, &mut out)\n    h.text = long(40)\n    all(&out)\n    show(&h)\n}}\n'
     return f'fn go{i}() {{\n    {code}\n}}\n'
-def main(ids): return 'fn main() {\n'+''.join(f'    print("@{i}")\n    go{i}()\n' for i in ids)+'}\n'
+def main(ids): return 'fn main() {\n'+''.join(f'    print("@{i}")\n    go{i}()\n' for i in ids)+'    print("end")\n}\n'
 def one(seed):
     """Gives the functions that were accepted and ran, what is wrong, and the reasons for the refusals."""
     r=random.Random(seed); fs=[func(r,i) for i in range(N)]; b=f'{D}{seed}'; keep=list(range(N)); why=collections.Counter(); bads=[]
@@ -212,10 +212,11 @@ def one(seed):
         keep=[i for i in keep if i not in drop]
     while keep and len(bads)<8:
         open(b+'.c','w').write(q.stdout)
-        c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
+        c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
         if c.returncode: return seed,0,['CLANG '+c.stderr[:400]],why
         g,wrong=run(b)
         if wrong: return seed,0,[wrong],why
+        if lost(g): return seed,0,bads+[f'RUN {b}.kr '+lost(g)],why
         if g.returncode==0: break
         at=re.findall(r'^@(\d+)$',g.stdout,flags=re.M)
         if not at: return seed,0,bads+[f'RUN ended with {g.returncode} before the first function: {b}.kr {g.stderr[:200]}'],why

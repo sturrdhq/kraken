@@ -3,6 +3,7 @@ messages. main calls the function, ends the life of ONE input, and then reads ev
 that, it must run clean under AddressSanitizer. usage: flowfuzz.py <kraken> <out> <seed> <count>"""
 import sys,os,re,random,subprocess,concurrent.futures as cf
 from collections import Counter
+from ask import QUIET,ends,lost
 K,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,N=int(sys.argv[3]),int(sys.argv[4]); os.makedirs(OUT,exist_ok=True)
 TR=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 def txt(s): return f'str("{s}-long-enough-to-live-on-the-heap")'
@@ -189,13 +190,14 @@ def one(sd):
             bad=[e for e in es if not re.search('while it is|more than once in the same call|shorter|outlives|may store|into `.*` itself|too many variables',e[0])]
             if bad: return sd,'main: '+bad[0][0]+' :: '+L[bad[0][1]-1][:100]
             continue
-        e=subprocess.run([K,'emit-c',f],capture_output=True,text=True)
+        t=open(f).read(); open(f,'w').write(ends(t)); e=subprocess.run([K,'emit-c',f],capture_output=True,text=True); open(f,'w').write(t)
         if e.returncode: return sd,'CRASH emit-c '+e.stderr[-300:]
         b=f'{OUT}/{sd}'; open(b+'.c','w').write(e.stdout)
-        cc=subprocess.run(['/usr/bin/clang','-std=c11','-include',TR,'-w','-fwrapv','-O0','-fsanitize=address,undefined','-o',b,b+'.c','-lm'],capture_output=True,text=True)
+        cc=subprocess.run(['/usr/bin/clang','-std=c11','-include',TR,*QUIET,'-fwrapv','-O0','-fsanitize=address,undefined','-o',b,b+'.c','-lm'],capture_output=True,text=True)
         if cc.returncode: return sd,'C ERROR '+cc.stderr[:300]
         x=subprocess.run([b],capture_output=True,text=True,timeout=10,errors='replace',env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0:symbolize=0'}); os.remove(b); os.remove(b+'.c')
         if 'Sanitizer' in x.stderr or 'runtime error' in x.stderr or 'LEAKED' in x.stderr: return sd,'MEMORY BUG '+(re.search('Sanitizer: [^\n]*|runtime error[^\n]*|LEAKED[^\n]*',x.stderr)[0])[:120]
+        if lost(x): return sd,lost(x)
         res='ran clean' if not x.returncode else 'panic '+x.stderr[:80]
         if res!='ran clean': return sd,res
     if res in('refused','ran clean'): os.remove(f)
