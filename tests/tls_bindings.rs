@@ -264,54 +264,69 @@ fn main() {
     print(sync.wait_all(10000))
 }
 "#;
-    // The first time, this makes AWS-LC, which takes a while.
-    let built = kraken(&["build", "main.kr", "-o", "app"], src, &dir);
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
+    let expected = [
+        "localhost client: 12 bytes from 127.0.0.1, http/1.1",
+        "localhost server: http/1.1: 6 bytes, then the end",
+        "127.0.0.1 client: 12 bytes from 127.0.0.1, http/1.1",
+        "127.0.0.1 server: http/1.1: 6 bytes, then the end",
+        "docs.kraken.test client: failed: The certificate is for another host",
+        "docs.kraken.test server: refused",
+        "trusted by this computer: false",
+        "not changed: The private key does not belong to the first certificate",
+        "docs.kraken.test client: 12 bytes from 127.0.0.1, http/1.1",
+        "docs.kraken.test server: http/1.1: 6 bytes, then the end",
+        "localhost client: 12 bytes from 127.0.0.1, http/1.1",
+        "localhost server: http/1.1: 6 bytes, then the end",
+        "two owners: 200006 http/1.1: 200000 bytes, then the end",
+        "after closing: Bad file descriptor",
+        "read: 1",
+        "parked: ready, 5 bytes",
+        "server: http/1.1: 0 bytes, then the end",
+        "read: 6",
+        "alone: timed out",
+        "server: http/1.1: 0 bytes, then the end",
+        "read: 6",
+        "parked: stopped",
+        "server: http/1.1: 0 bytes, then the end",
+        "true",
+    ];
+    // A program with many functions is compiled and linked in another way.
+    let many: String = (0..70)
+        .map(|i| format!("fn step_{i}(a: int) -> int {{ return a * {i} }}\n"))
+        .collect();
+    let calls: String = (0..70)
+        .map(|i| format!("    sum = sum + step_{i}(1)\n"))
+        .collect();
+    let main =
+        format!("{many}\nfn main() {{\n    let mut sum = 0\n{calls}    assert(sum == 2415)\n");
+    let large = src.replace("fn main() {\n", &main);
+    assert_ne!(large, src);
+
     let certificates = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/certificates");
-    let out = Command::new(dir.join("app"))
-        .arg(certificates)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8(out.stdout).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(
-        lines,
-        [
-            "localhost client: 12 bytes from 127.0.0.1, http/1.1",
-            "localhost server: http/1.1: 6 bytes, then the end",
-            "127.0.0.1 client: 12 bytes from 127.0.0.1, http/1.1",
-            "127.0.0.1 server: http/1.1: 6 bytes, then the end",
-            "docs.kraken.test client: failed: The certificate is for another host",
-            "docs.kraken.test server: refused",
-            "trusted by this computer: false",
-            "not changed: The private key does not belong to the first certificate",
-            "docs.kraken.test client: 12 bytes from 127.0.0.1, http/1.1",
-            "docs.kraken.test server: http/1.1: 6 bytes, then the end",
-            "localhost client: 12 bytes from 127.0.0.1, http/1.1",
-            "localhost server: http/1.1: 6 bytes, then the end",
-            "two owners: 200006 http/1.1: 200000 bytes, then the end",
-            "after closing: Bad file descriptor",
-            "read: 1",
-            "parked: ready, 5 bytes",
-            "server: http/1.1: 0 bytes, then the end",
-            "read: 6",
-            "alone: timed out",
-            "server: http/1.1: 0 bytes, then the end",
-            "read: 6",
-            "parked: stopped",
-            "server: http/1.1: 0 bytes, then the end",
-            "true",
-        ]
-    );
+    for (name, src, mode) in [
+        ("small", src, "--debug"),
+        ("large", &large, "--debug"),
+        ("release", &large, "--release"),
+    ] {
+        // The first time, this makes AWS-LC, which takes a while.
+        let built = kraken(&["build", mode, "main.kr", "-o", name], src, &dir);
+        assert!(
+            built.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let out = Command::new(dir.join(name))
+            .arg(certificates)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), expected, "{name}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

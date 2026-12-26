@@ -64,6 +64,7 @@ pub(crate) struct ShardedC {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uses_net: bool,
     pub uses_sqlite: bool,
+    pub uses_tls: bool,
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
@@ -694,6 +695,7 @@ impl<'a> CGenerator<'a> {
             uses_tasks: uses_sync,
             uses_net,
             uses_sqlite,
+            uses_tls,
         }
     }
 
