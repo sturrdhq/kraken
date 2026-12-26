@@ -803,7 +803,10 @@ KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
  * after `free` and usually doesn't use it again, until 400 MB or more lie there.
  * So blocks of this size or more come straight from the system. They can grow
  * without a copy. A few freed ones are kept for the next large block, because
- * new pages from the system take longer than a copy into old ones. */
+ * new pages from the system take longer than a copy into old ones.
+ *
+ * One case is slower than with `realloc`: a finished block of 4 to 8 MB that
+ * grows once. It has to be copied. For 6 MB that takes 0.35 instead of 0.15 ms. */
 #define KR_LARGE ((size_t)(8 * 1024 * 1024))
 #define KR_KEPT 4
 #define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
