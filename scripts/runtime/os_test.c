@@ -1260,7 +1260,12 @@ static void starts(void) {
     CHECK(pid >= 0, "fork");
     if (pid == 0) {
         pthread_t t[8];
-        kr_sys_more_files(); /* now `kr_exec` does not use `posix_spawn` */
+        struct rlimit few;
+        CHECK(getrlimit(RLIMIT_NOFILE, &few) == 0, "getrlimit");
+        few.rlim_cur = 200;
+        CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0, "setrlimit");
+        kr_sys_more_files();
+        CHECK(atomic_load(&kr_sys_files_before) == 200, "`kr_exec` must not use `posix_spawn` now");
         for (size_t i = 0; i < 8; i++) {
             CHECK(pthread_create(&t[i], NULL, start_programs, (void*)(uintptr_t)i) == 0, "start");
         }
