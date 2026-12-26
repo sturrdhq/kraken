@@ -357,7 +357,7 @@ impl<'a> Parser<'a> {
 
     fn sync_top_level(&mut self) {
         while !self.is_eof() {
-            if self.at_const_decl(0) || self.at_test_decl(0) {
+            if self.at_const_decl(0) || self.at_test_decl(0) || self.at_extern(0) {
                 return;
             }
             match self.peek_kind() {
@@ -605,6 +605,12 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Item::Test(self.parse_test()?))
             }
+            _ if self.at_extern(0) => {
+                if let Some(public) = public {
+                    self.c_is_private(public);
+                }
+                Ok(Item::Extern(self.parse_extern()?))
+            }
             _ if public.is_none() && self.at_auto() => {
                 self.parse_auto(false, None);
                 Ok(Item::Fn(self.parse_fn(None, public, None)?))
@@ -630,6 +636,144 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+
+    /// True at `extern "C"`. Anywhere else `extern` is a normal name.
+    fn at_extern(&self, at: usize) -> bool {
+        self.at_word(at, "extern")
+            && matches!(self.peek_at(at + 1).kind, TokenKind::Str(_) | TokenKind::LBrace | TokenKind::Fn)
+    }
+
+    fn c_is_private(&mut self, public: Span) {
+        self.error_with_help(
+            "C functions and structs can't be `pub`",
+            public,
+            "write a Kraken function that calls C, and make that one `pub`",
+        );
+    }
+
+    /// Parses `extern "C" from "sqlite3.h" { ... }`.
+    fn parse_extern(&mut self) -> Result<ExternDecl, ()> {
+        const EXAMPLE: &str = "write `extern \"C\" from \"stdio.h\" { ... }`";
+        let start = self.bump().span;
+        match self.peek().clone() {
+            Token { kind: TokenKind::Str(language), span } => {
+                self.bump();
+                if language != "C" {
+                    self.error_with_help("only functions of C can be declared here", span, EXAMPLE);
+                }
+            }
+            other => {
+                self.error_with_help("`extern` needs the language \"C\"", other.span, EXAMPLE);
+                return Err(());
+            }
+        }
+        if !self.at_word(0, "from") {
+            let place = self.peek().span;
+            self.error_with_help("the C header is missing", place, format!("{EXAMPLE}, so that the types can be checked"));
+            return Err(());
+        }
+        self.bump();
+        let header = match self.peek().clone() {
+            Token { kind: TokenKind::Str(header), span } => {
+                self.bump();
+                Ident::new(header, span)
+            }
+            other => {
+                let message = format!("expected the name of a C header in quotes, found {}", other.kind.describe());
+                self.error_with_help(message, other.span, EXAMPLE);
+                return Err(());
+            }
+        };
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        self.skip_separators();
+        let mut items = Vec::new();
+        if self.parse_c_items(&header, &mut items).is_err() {
+            // The rest of the block isn't Kraken code.
+            while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                self.bump();
+            }
+            self.eat(&TokenKind::RBrace);
+            return Err(());
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+        Ok(ExternDecl { header, items, span: start.merge(end) })
+    }
+
+    fn parse_c_items(&mut self, header: &Ident, items: &mut Vec<Item>) -> Result<(), ()> {
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            if let Some(public) = self.parse_pub() {
+                self.c_is_private(public);
+            }
+            items.push(match self.peek_kind() {
+                TokenKind::Struct => Item::Struct(self.parse_c_struct()?),
+                TokenKind::Fn => Item::Fn(self.parse_c_fn(header)?),
+                other => {
+                    let message = format!("expected `struct` or `fn`, found {}", other.describe());
+                    let place = self.peek().span;
+                    self.error(message, place);
+                    return Err(());
+                }
+            });
+            if !matches!(self.peek_kind(), TokenKind::Newline | TokenKind::Semicolon | TokenKind::RBrace) {
+                let next = self.peek().clone();
+                self.error(format!("expected newline or `}}`, found {}", next.kind.describe()), next.span);
+                return Err(());
+            }
+            self.skip_separators();
+        }
+        Ok(())
+    }
+
+    /// Parses `struct sqlite3`.
+    fn parse_c_struct(&mut self) -> Result<StructDecl, ()> {
+        let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
+        let name = self.expect_ident("struct name")?;
+        let type_params = self.parse_type_params()?;
+        if let Some(first) = type_params.first() {
+            self.error("a struct of C has no type parameters", first.span);
+        }
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            let place = self.peek().span;
+            self.error_with_help(
+                "a struct of C can't have fields here yet",
+                place,
+                format!("write only `struct {}`, and read its fields with a small C function", name.name),
+            );
+            return Err(());
+        }
+        Ok(StructDecl {
+            is_pub: false,
+            span: start.merge(name.span),
+            name,
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            is_c: true,
+        })
+    }
+
+    /// Parses `fn sqlite3_open(path: *u8, db: *mut (*mut sqlite3?)) -> i32`.
+    fn parse_c_fn(&mut self, header: &Ident) -> Result<FnDecl, ()> {
+        let mut f = self.parse_signature(None, None, None)?;
+        for (what, place) in [
+            ("no type parameters", f.type_params.first().map(|param| param.span)),
+            ("no `from`", f.return_from.first().map(|from| from.span)),
+            ("no `from`", f.params.iter().find_map(|param| Some(param.from.first()?.span))),
+            ("no `fails`", f.error_type.as_ref().map(|error| error.span)),
+        ] {
+            if let Some(place) = place {
+                self.error(format!("a function of C has {what}"), place);
+            }
+        }
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            let place = self.peek().span;
+            self.error("a function of C has no body here", place);
+            return Err(());
+        }
+        (f.error_type, f.c_header) = (None, Some(header.clone()));
+        Ok(f)
     }
 
     fn parse_const(&mut self, public: Option<Span>) -> Result<ConstDecl, ()> {
@@ -743,6 +887,7 @@ impl<'a> Parser<'a> {
             type_params,
             fields,
             methods,
+            is_c: false,
             span: start.merge(end),
         })
     }
@@ -895,6 +1040,20 @@ impl<'a> Parser<'a> {
         public: Option<Span>,
         auto: Option<Span>,
     ) -> Result<FnDecl, ()> {
+        let mut f = self.parse_signature(owner, public, auto)?;
+        self.skip_newlines();
+        f.body = self.parse_block()?;
+        f.span = f.span.merge(f.body.span);
+        Ok(f)
+    }
+
+    /// Parses a function up to its body.
+    fn parse_signature(
+        &mut self,
+        owner: Option<Owner<'_>>,
+        public: Option<Span>,
+        auto: Option<Span>,
+    ) -> Result<FnDecl, ()> {
         let word = self.expect(&TokenKind::Fn, "`fn`")?.span;
         let start = public.or(auto).unwrap_or(word);
 
@@ -942,11 +1101,13 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect(&TokenKind::RParen, "`,` or `)`")?;
+        let mut end = self.expect(&TokenKind::RParen, "`,` or `)`")?.span;
 
         let (mut return_type, mut return_from) = (None, Vec::new());
         if self.eat(&TokenKind::Arrow) {
-            return_type = Some(self.parse_type()?);
+            let ty = self.parse_type()?;
+            end = ty.span;
+            return_type = Some(ty);
             return_from = self.parse_from(|_| true)?;
         }
 
@@ -955,10 +1116,6 @@ impl<'a> Parser<'a> {
             error_type = Some(self.parse_type()?);
             error_from = self.parse_from(|_| true)?;
         }
-
-        self.skip_newlines();
-        let body = self.parse_block()?;
-        let span = start.merge(body.span);
 
         Ok(FnDecl {
             is_pub: public.is_some(),
@@ -972,8 +1129,9 @@ impl<'a> Parser<'a> {
             return_from,
             error_type,
             error_from,
-            body,
-            span,
+            body: Block { stmts: Vec::new(), span: Span::new(end.end, end.end) },
+            c_header: None,
+            span: start.merge(end),
         })
     }
 
@@ -1254,6 +1412,15 @@ impl<'a> Parser<'a> {
                         },
                         span,
                     }
+                })
+            }
+            TokenKind::Star => {
+                let start = self.bump().span;
+                let mutable = self.eat(&TokenKind::Mut);
+                let inner = self.parse_type_non_optional(optional_result);
+                inner.map(|inner| TypeExpr {
+                    span: start.merge(inner.span),
+                    kind: TypeKind::CPtr { mutable, inner: Box::new(inner) },
                 })
             }
             TokenKind::LParen => {
@@ -2753,6 +2920,7 @@ fn item_head(item: &Item) -> Span {
         Item::Fn(f) => head(f.span, &f.name),
         Item::Const(c) => head(c.span, &c.name),
         Item::Test(t) => head(t.span, &t.name),
+        Item::Extern(e) => head(e.span, &e.header),
     }
 }
 
