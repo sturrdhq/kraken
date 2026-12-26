@@ -846,12 +846,12 @@ extern kern_return_t mach_vm_remap(
  * without a copy. A few freed ones are kept for the next large block, because
  * new pages from the system take longer than a copy into old ones.
  *
- * A list that grows to this size leaves its last block of `malloc` behind, half
- * as large as this. So a larger number here needs more memory, and a smaller
- * one makes more blocks wait for the same lock. */
-#define KR_LARGE ((size_t)(512 * 1024))
+ * Each list that grows to this size leaves its last block of `malloc` behind,
+ * half as large as this, and nothing may ever ask for that size again. So with
+ * 512 KB, 100 lists of 480 KB needed 84 MB instead of 57. */
+#define KR_LARGE ((size_t)(64 * 1024))
 #define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
-#define KR_KEPT (KR_KEPT_BYTES / KR_LARGE)
+#define KR_KEPT 256u /* All of them are looked at while other threads wait. */
 /* Only a few of these are kept, so that a program that rests doesn't hold much. */
 #define KR_HUGE ((size_t)(8 * 1024 * 1024))
 
@@ -864,6 +864,21 @@ static pthread_mutex_t kr_kept_lock = PTHREAD_MUTEX_INITIALIZER;
 static KrLarge kr_kept[KR_KEPT]; /* The first `kr_kept_count` are in use. */
 static size_t kr_kept_count;
 static size_t kr_kept_bytes;
+
+/* The lock is only held for a moment. A thread that sleeps until then loses far more time, so it tries again first. */
+static void kr_kept_wait(void) {
+    for (size_t i = 0; i < 40u; i++) {
+        if (pthread_mutex_trylock(&kr_kept_lock) == 0) return;
+        for (size_t k = 0; k < 8u; k++) {
+#if defined(__aarch64__)
+            __asm__ volatile("isb");
+#else
+            __asm__ volatile("pause");
+#endif
+        }
+    }
+    kr_lock(&kr_kept_lock);
+}
 
 /* 16 KB is a multiple of the page size on every Mac. */
 static size_t kr_whole_pages(size_t size) {
@@ -893,7 +908,7 @@ static KrLarge kr_large_cut(KrLarge* k, size_t size) {
 
 /* Keeps the block for the next large one, or gives it back to the system. Kept blocks that lie side by side become one. */
 static void kr_large_keep(KrLarge b) {
-    kr_lock(&kr_kept_lock);
+    kr_kept_wait();
     bool keep = b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size);
     for (size_t i = 0; keep && i < kr_kept_count;) {
         KrLarge* k = &kr_kept[i];
@@ -920,7 +935,7 @@ static void kr_large_keep(KrLarge b) {
 static KrLarge kr_large_take(size_t size, size_t least) {
     KrLarge* best = NULL;
     KrLarge b = {NULL, 0};
-    kr_lock(&kr_kept_lock);
+    kr_kept_wait();
     for (size_t i = 0; i < kr_kept_count; i++) {
         KrLarge* k = &kr_kept[i];
         if (k->size < least) continue;
@@ -937,7 +952,7 @@ static KrLarge kr_large_take(size_t size, size_t least) {
 /* Takes up to `most` bytes that begin at `end`, if at least `least` of them are kept. */
 static size_t kr_large_behind(const uint8_t* end, size_t least, size_t most) {
     size_t got = 0;
-    kr_lock(&kr_kept_lock);
+    kr_kept_wait();
     for (size_t i = 0; i < kr_kept_count; i++) {
         if (kr_kept[i].ptr != end) continue;
         if (kr_kept[i].size >= least) got = kr_large_cut(&kr_kept[i], most).size;
@@ -2457,7 +2472,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-once", "large-behind", "large-again", "large-zeros",
+                            "large", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));

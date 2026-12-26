@@ -9,6 +9,7 @@
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
  *   alloc_test large-once  one block grows, and leaves little behind
+ *   alloc_test large-turn  many blocks grow in turn, and leave little behind
  *   alloc_test large-behind  zeros and growing blocks take kept pages behind them
  *   alloc_test large-again  many blocks grow one after the other
  *   alloc_test large-zeros  the same with a new block of zeros for each size
@@ -470,7 +471,7 @@ static void large_check(const Large* l, size_t size) {
 
 static size_t large_size(uint32_t* s) {
     /* Often exactly at the size where another kind of block begins, or next to it. */
-    if (next_random(s) % 4u == 0) return MIB / 2u - 1u + next_random(s) % 3u;
+    if (next_random(s) % 4u == 0) return MIB / 16u - 1u + next_random(s) % 3u;
     return 1u + (size_t)next_random(s) % (next_random(s) % 3u == 0 ? MIB : LARGE_MOST);
 }
 
@@ -555,6 +556,29 @@ static void large_once(void) {
     kr_free(p, size);
 }
 
+/* Many blocks that grow in turn. On macOS, each one leaves its last block of `malloc` behind, and that has to be a small
+ * one. */
+static void large_turn(void) {
+    enum { BLOCKS = 100 };
+    static uint8_t* p[BLOCKS];
+    size_t size = 32;
+    for (size_t i = 0; i < BLOCKS; i++) p[i] = (uint8_t*)kr_xmalloc(size);
+    for (; size < MIB / 2u; size *= 2u) {
+        for (size_t i = 0; i < BLOCKS; i++) {
+            memset(p[i], (int)i, size);
+            p[i] = (uint8_t*)kr_xrealloc(p[i], size, size * 2u);
+        }
+    }
+    for (size_t i = 0; i < BLOCKS; i++) {
+        for (size_t k = 0; k < size / 2u; k += 1000u) CHECK(p[i][k] == i, "large-turn: byte %zu of block %zu is wrong", k, i);
+        memset(p[i], (int)i, size / 16u * 15u);
+    }
+#if defined(__APPLE__)
+    needs_little("large-turn", 66u * MIB); /* 47 MB are in use. */
+#endif
+    for (size_t i = 0; i < BLOCKS; i++) kr_free(p[i], size);
+}
+
 /* On macOS, a block that is split leaves its rest right behind it, and both get it back: a block that grows, and one of
  * zeros that is a bit larger than a kept one. */
 static void large_behind(void) {
@@ -631,11 +655,12 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "exits") == 0) exits();
     else if (strcmp(mode, "large") == 0) large();
     else if (strcmp(mode, "large-once") == 0) large_once();
+    else if (strcmp(mode, "large-turn") == 0) large_turn();
     else if (strcmp(mode, "large-behind") == 0) large_behind();
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-behind|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-turn|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;
