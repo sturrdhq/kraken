@@ -653,6 +653,8 @@ struct FnChecker<'a> {
     stand_ins: std::ops::Range<VarId>,
     /// The state each loop settled on when it was last checked, by where its body starts.
     settled_loops: HashMap<usize, Vec<VarInfo>>,
+    /// What `way_out` knows about the end of each block, by its last statement.
+    block_ends: RefCell<HashMap<*const Stmt, borrows::BlockEnd>>,
 
     templates: &'a Templates<'a>,
     /// What each type parameter stands for in this version.
@@ -723,6 +725,7 @@ impl<'a> FnChecker<'a> {
             remaining_scopes: Vec::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
+            block_ends: RefCell::default(),
             templates,
             env,
             kind,

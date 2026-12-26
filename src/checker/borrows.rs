@@ -31,12 +31,9 @@ impl<'a> FnChecker<'a> {
         self.scoped_locks.last_mut().unwrap().of_loop = Some(self.remaining_scopes.len());
     }
 
-    fn active_locks(&self) -> impl Iterator<Item = &ScopedLock> {
-        let has_ended = |lock: &ScopedLock| {
-            self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
-                || lock.of_loop.is_some_and(|at| self.has_no_next_round(at))
-        };
-        self.scoped_locks.iter().filter(move |lock| !has_ended(lock))
+    fn has_ended(&self, lock: &ScopedLock) -> bool {
+        self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
+            || lock.of_loop.is_some_and(|at| self.has_no_next_round(at))
     }
 
     /// True if the loop at `at` in `remaining_scopes` surely ends in this round, because the statements after this one
@@ -63,7 +60,7 @@ impl<'a> FnChecker<'a> {
                 [first, rest @ ..] if is_over(first) => rest,
                 all => all,
             };
-            match way_out(rest) {
+            match self.way_out(rest) {
                 None => {}
                 Some(WayOut::Function) => return true,
                 Some(way) => match (at + 1..i).rev().find(|&at| scopes[at].loop_depth.is_some()) {
@@ -73,6 +70,55 @@ impl<'a> FnChecker<'a> {
             }
         }
         false
+    }
+
+    /// Where the last statements of a block surely lead before they reach its end.
+    fn way_out(&self, stmts: &[Stmt]) -> Option<WayOut> {
+        let last = stmts.last()?;
+        // This is asked for each statement of a block, so what is known about its end is kept.
+        let known = self.block_ends.borrow().get(&std::ptr::from_ref(last)).copied();
+        let mut end = known.unwrap_or_else(|| BlockEnd { seen: 0, since_continue: None, way: self.way_out_of(last) });
+        if end.since_continue.is_none() && stmts.len() > end.seen {
+            let has_continue = |stmt: &Stmt| use_in_stmts(std::slice::from_ref(stmt), NEXT_ROUND, &[]).is_some();
+            let at = stmts[..stmts.len() - end.seen].iter().rposition(has_continue);
+            end.since_continue = at.map(|at| stmts.len() - at);
+            end.seen = stmts.len();
+            self.block_ends.borrow_mut().insert(last, end);
+        }
+        match end.since_continue {
+            Some(count) if stmts.len() >= count => Some(WayOut::Unsure),
+            _ => end.way,
+        }
+    }
+
+    fn way_out_of(&self, stmt: &Stmt) -> Option<WayOut> {
+        match &stmt.kind {
+            StmtKind::Return(_) | StmtKind::Fail(_) => Some(WayOut::Function),
+            StmtKind::Break => Some(WayOut::Loop),
+            StmtKind::Expr { expr, .. } => self.way_out_of_all(expr),
+            _ => None,
+        }
+    }
+
+    /// The same for an `if` or a `when`, if each of its branches leads out.
+    fn way_out_of_all(&self, expr: &Expr) -> Option<WayOut> {
+        let both = |a: WayOut, b: WayOut| if a == b { a } else { WayOut::Loop };
+        match &expr.kind {
+            ExprKind::Block(block) => self.way_out(&block.stmts),
+            ExprKind::If { then_branch, else_branch, .. } => {
+                let other = match &**else_branch.as_ref()? {
+                    ElseBranch::If(expr) => self.way_out_of_all(expr)?,
+                    ElseBranch::Block(block) => self.way_out(&block.stmts)?,
+                };
+                Some(both(self.way_out(&then_branch.stmts)?, other))
+            }
+            ExprKind::When { arms, .. } => {
+                let mut ways = arms.iter().map(|arm| self.way_out(&arm.body.stmts));
+                let first = ways.next()??;
+                ways.try_fold(first, |all, way| Some(both(all, way?)))
+            }
+            _ => None,
+        }
     }
 
     /// Ends the locks that went through the `&mut` in the variable `id`, because it gets another one.
@@ -95,7 +141,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.active_locks().map(|l| &l.entry);
+        let locks = self.scoped_locks.iter().filter(|lock| !self.has_ended(lock)).map(|lock| &lock.entry);
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -518,12 +564,12 @@ impl<'a> FnChecker<'a> {
         need_mut: bool,
         ignore_mut_reborrow: bool,
     ) -> Option<ActiveLock> {
-        for lock in self.active_locks() {
+        for lock in &self.scoped_locks {
             let entry = &lock.entry;
             if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
-            if entry.hits(target, fields) && (need_mut || entry.mutable) {
+            if entry.hits(target, fields) && (need_mut || entry.mutable) && !self.has_ended(lock) {
                 return Some(ActiveLock { entry: entry.clone(), in_call: lock.in_call, holder: None });
             }
         }
@@ -1293,39 +1339,15 @@ enum WayOut {
     Unsure,
 }
 
-fn way_out(stmts: &[Stmt]) -> Option<WayOut> {
-    stmts.iter().find_map(|stmt| {
-        if use_in_stmts(std::slice::from_ref(stmt), NEXT_ROUND, &[]).is_some() {
-            return Some(WayOut::Unsure);
-        }
-        match &stmt.kind {
-            StmtKind::Return(_) | StmtKind::Fail(_) => Some(WayOut::Function),
-            StmtKind::Break => Some(WayOut::Loop),
-            StmtKind::Expr { expr, .. } => way_out_of_all(expr),
-            _ => None,
-        }
-    })
-}
-
-/// The same for an `if` or a `when`, if each of its branches leads out.
-fn way_out_of_all(expr: &Expr) -> Option<WayOut> {
-    let both = |a: WayOut, b: WayOut| if a == b { a } else { WayOut::Loop };
-    match &expr.kind {
-        ExprKind::Block(block) => way_out(&block.stmts),
-        ExprKind::If { then_branch, else_branch, .. } => {
-            let other = match &**else_branch.as_ref()? {
-                ElseBranch::If(expr) => way_out_of_all(expr)?,
-                ElseBranch::Block(block) => way_out(&block.stmts)?,
-            };
-            Some(both(way_out(&then_branch.stmts)?, other))
-        }
-        ExprKind::When { arms, .. } => {
-            let mut ways = arms.iter().map(|arm| way_out(&arm.body.stmts));
-            let first = ways.next()??;
-            ways.try_fold(first, |all, way| Some(both(all, way?)))
-        }
-        _ => None,
-    }
+/// The end of a block, for `way_out`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BlockEnd {
+    /// How many statements at the end were searched for a `continue`.
+    seen: usize,
+    /// How many statements there are from the last one with a `continue` on.
+    since_continue: Option<usize>,
+    /// Where the last statement leads.
+    way: Option<WayOut>,
 }
 
 /// True if the position `at` is in a branch of this `if` or `when`. Nothing of it runs after that branch.
