@@ -73,6 +73,8 @@ struct Tree {
     sub: [str: Tree]
 }
 
+struct Empty {}
+
 fn next(x: u64) -> u64 {
     let mut x = x ^ (x << 13)
     x = x ^ (x >> 7)
@@ -168,6 +170,8 @@ fn maps_do_the_same_as_a_plain_list() {
         ("bytes", "u8", "bool", "(n % 256) as u8", "n % 3 == 0", 256),
         ("chars", "char", "[int]", "(97 + n % 26) as u8 as char", "[n, n + 1]", 26),
         ("large", "u128", "float", "n as u128 * 1000000007", "n as float * 0.5", 300),
+        ("only_numbers", "int", "Empty", "n", "Empty()", 300),
+        ("only_texts", "str", "Empty", "f\"key {n}\"", "Empty()", 300),
         ("trees", "str", "Tree", "f\"{n}\"", "Tree(n: n, sub: [f\"a{n}\": Tree(n: 1, sub: [:]), f\"b{n}\": Tree(n: 2, sub: [:])])", 300),
     ];
     let mut program = START.to_string();
@@ -385,6 +389,56 @@ fn a_map_takes_one_byte_for_each_slot() {
         let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
         assert_eq!(out.split_whitespace().nth(1), Some(&*bytes.to_string()), "{n} entries");
     }
+}
+
+#[test]
+fn a_set_only_stores_its_values() {
+    let dir = TempDir::new("set");
+    let set = r#"import "std/os"
+import { Set } from "std/collections"
+
+fn main() {
+    let args = os.args()
+    let n = args[2].parse_int() else 0
+    let mut s: Set[int] = Set.new()
+    for i in 0..n {
+        assert(s.insert(i * 7919))
+        assert(!s.insert(i * 7919))
+    }
+    assert(s.len() == n as usize)
+}
+"#;
+    let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, set)), &["-O2"]);
+    // 8 bytes for the number and one mark for each slot.
+    for (n, slots) in [(3, 4), (7, 8), (14, 16), (100_000, 131_072)] {
+        let out = run(&program, &["nothing", &n.to_string()]);
+        let bytes = slots * 8 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
+        assert_eq!(out.split_whitespace().nth(1), Some(&*bytes.to_string()), "{n} values");
+    }
+}
+
+/// `tests/maps/nothing.kr` and `nothing.rs` have to print the same: when such a value closes, and what sets do.
+#[test]
+fn values_with_nothing_in_them_do_the_same_as_in_rust() {
+    let dir = TempDir::new("nothing");
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/maps");
+    let rust = dir.0.join("rust");
+    let built = Command::new("rustc")
+        .args(["-O", "--edition", "2024", "-o"])
+        .arg(&rust)
+        .arg(programs.join("nothing.rs"))
+        .output()
+        .expect("rustc is needed for this test");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+
+    let code = c_code(&dir.0, &fs::read_to_string(programs.join("nothing.kr")).expect("the program"));
+    let checked = ["-O1", "-g", "-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"];
+    assert_eq!(run_checked(&build(&dir.0, "kraken", &code, &checked)), run(&rust, &[]));
+
+    // All entries share one value, so tasks with maps of their own would write to it at the same time.
+    let start = code.find("kr_fn_new_one(KrS_Bell* restrict v0) {").expect("the function in C");
+    let body = code[start..].split("\n}").next().unwrap();
+    assert!(body.contains("(*v1)") && !body.contains("(*v1) ="), "{body}");
 }
 
 #[test]

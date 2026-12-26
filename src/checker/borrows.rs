@@ -600,7 +600,8 @@ impl<'a> FnChecker<'a> {
         };
         let name = &self.vars[target].name;
         let label = place_name(name, fields);
-        let dup = self.diagnostics.last().is_some_and(|d| {
+        // One error for each place. In a loop, others can be reported between two passes.
+        let dup = self.diagnostics.iter().any(|d| {
             d.code == Some("borrow-conflict")
                 && [&label, name].iter().any(|place| d.message.contains(&format!("`{place}`")))
                 && d.span.start >= span.start
@@ -863,10 +864,11 @@ impl<'a> FnChecker<'a> {
                     },
                 );
             }
+            let (path, deep) = place.after_pointer();
             for b in &place.ref_targets {
                 push_borrow_unique(
                     &mut out,
-                    self.sub_borrow(b, &place.fields, deep, flat, mutable && b.mutable, span),
+                    self.sub_borrow(b, path, deep || extra_deep, flat, mutable && b.mutable, span),
                 );
             }
         }
@@ -879,14 +881,15 @@ impl<'a> FnChecker<'a> {
 
     /// Collects borrows stored INSIDE the data referenced by `targets` (`Place.content` in Lean).
     /// `inside` is the place read through those pointers, so a parameter's data keeps its path.
-    /// `pointer_depth` says how long the data lives that the pointers lead to.
+    /// `pointer_depth` says how long the data lives that the pointers lead to. `follows` is true if a pointer that is
+    /// kept at `inside` is followed now: then the fields behind it have a path too.
     /// Returns `(content_borrows, max_value_depth, min_write_depth)`.
     pub(super) fn collect_content_borrows(
         &self,
         targets: &[BorrowEntry],
         inside: Option<&PlaceInfo>,
         pointer_depth: usize,
-        mark_deep: bool,
+        follows: bool,
     ) -> (Vec<BorrowEntry>, usize, usize) {
         let mut out = Vec::new();
         let mut max_depth = 0usize;
@@ -911,15 +914,23 @@ impl<'a> FnChecker<'a> {
             }
             max_depth = max_depth.max(j.value_depth);
             min_write_depth = min_write_depth.min(j.write_depth);
-            let content = match inside {
-                Some(p) => {
-                    let part = self.sub_borrow(b, &p.fields, p.deep, false, b.mutable, b.span);
-                    self.content_of(&part)
-                }
-                None => self.content_of(b),
-            };
-            for mut e in content {
-                e.deep |= mark_deep;
+            let part = inside.map(|p| {
+                let (path, deep) = p.after_pointer();
+                self.sub_borrow(b, path, deep, false, b.mutable, b.span)
+            });
+            let part = part.as_ref().unwrap_or(b);
+            let mut content = self.content_of(part);
+            // The first is the pointer that the caller put there. The path to it is known, unless `b` only says that
+            // it leads somewhere into that data, such as the result of a call.
+            let is_known = !b.deep && !b.several && hops(&part.fields) < MAX_HOPS;
+            if follows
+                && is_known
+                && self.stand_in_param(b.target).is_some()
+                && let Some(from_caller) = content.first_mut()
+            {
+                from_caller.deep = false;
+            }
+            for e in content {
                 push_borrow_unique(&mut out, e);
             }
         }
@@ -1252,10 +1263,11 @@ impl<'a> FnChecker<'a> {
             });
             return own.into_iter().collect();
         }
+        let (path, deep) = place.after_pointer();
         let behind = place.ref_targets.iter();
         behind
             .filter(|b| b.mutable && !b.from_mut_reborrow)
-            .map(|b| self.sub_borrow(b, &place.fields, place.deep, false, true, b.span))
+            .map(|b| self.sub_borrow(b, path, deep, false, true, b.span))
             .collect()
     }
 

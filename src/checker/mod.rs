@@ -24,6 +24,7 @@ mod library;
 mod lists;
 mod stmts;
 mod temporary;
+mod traits;
 mod uses;
 mod wording;
 #[cfg(test)]
@@ -39,7 +40,7 @@ use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
-    listed, or_similar, short, takes_no_self, takes_self,
+    is_built_in_member, listed, or_similar, short, takes_no_self, takes_self,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -57,8 +58,11 @@ pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
 /// Checks a program and returns both the collected type registry and any diagnostics.
 /// Its imports must be resolved already, as `Project::check` does.
 pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
+    let named = traits::with_names(program);
     let mut checker = ProgramChecker::default();
-    checker.check_program(program);
+    checker.check_program(named.as_ref().unwrap_or(program));
+    checker.drop_lost_calls();
+    checker.diagnostics.iter_mut().for_each(traits::show_names);
     drop_consequences(&mut checker.diagnostics);
     (checker.registry, checker.diagnostics)
 }
@@ -336,6 +340,9 @@ struct PlaceInfo {
     fields: Vec<String>,
     /// True once the place crossed a collection/array element, optional unwrap, or indirect deref.
     deep: bool,
+    /// The path from the last pointer on, and if it is deep, where that pointer isn't in a variable itself:
+    /// `lines` in `b.page.lines`. Then `fields` ends at the pointer.
+    behind: Option<(Vec<String>, bool)>,
     /// True if this place dereferenced at least one `&T` or `&mut T` pointer.
     through_ref: bool,
     /// True if `root` is a direct `&mut T` variable dereferenced directly (`*q`, `q.a`, `q.a[i]`).
@@ -368,6 +375,22 @@ struct PlaceInfo {
 }
 
 impl PlaceInfo {
+    /// The path from the last pointer on, and if it is deep.
+    fn after_pointer(&self) -> (&[String], bool) {
+        match &self.behind {
+            Some((path, deep)) => (path, *deep),
+            None => (&self.fields, self.deep),
+        }
+    }
+
+    /// Goes on to a part that has no path of its own, such as an item of a list.
+    fn go_deep(&mut self) {
+        self.deep = true;
+        if let Some((_, deep)) = &mut self.behind {
+            *deep = true;
+        }
+    }
+
     /// True for `p.a`, where `p` is a `&mut` variable. It is always at the same place behind `p`.
     fn is_field_behind_mut(&self) -> bool {
         let only_fields = !self.deep && self.passed.is_empty() && self.key_borrows.is_empty();

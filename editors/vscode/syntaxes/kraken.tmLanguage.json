@@ -204,6 +204,28 @@
           }
         },
         {
+          "match": "^\\s*(?:(pub)\\s+)?(trait)\\s+([A-Za-z_]\\w*)(?=\\s*(?:\\{|$))",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.kraken"
+            },
+            "2": {
+              "name": "storage.type.kraken"
+            },
+            "3": {
+              "name": "entity.name.type.kraken"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(impl)(?=\\s+[A-Za-z_][^:=(]*\\bfor\\b)",
+          "captures": {
+            "1": {
+              "name": "storage.type.kraken"
+            }
+          }
+        },
+        {
           "match": "\\b(const)\\s+([A-Za-z_]\\w*)(?=\\s*(?::|=(?!=)))",
           "captures": {
             "1": {

@@ -5,6 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::*;
 use super::decls::ProgramChecker;
+use crate::names::is_std;
 use crate::span::{Label, LabelStyle};
 
 /// How many calls one error shows. The rest is only counted.
@@ -43,7 +44,7 @@ pub(super) struct Calls {
 impl Calls {
     /// Adds the calls in the ordinary function `caller`.
     pub(super) fn add(&mut self, caller: &str, calls: &[(Span, String)]) {
-        if !caller.starts_with("std/") {
+        if !is_std(caller) {
             self.by_user.extend(calls.iter().map(|(span, version)| (number(version), *span)));
         }
     }
@@ -93,7 +94,7 @@ impl ProgramChecker<'_> {
         if in_versions.is_empty() {
             return;
         }
-        let of_library = self.templates.functions.iter().filter(|(name, _)| name.starts_with("std/"));
+        let of_library = self.templates.functions.iter().filter(|(name, _)| is_std(name));
         let library: Vec<Span> = of_library.map(|(_, template)| template.decl.span).collect();
         let in_library = |span: Span| library.iter().any(|of| of.start <= span.start && span.end <= of.end);
         let is_theirs = |d: &Diagnostic| in_library(d.span) && d.origin.is_some_and(|origin| !in_library(origin));

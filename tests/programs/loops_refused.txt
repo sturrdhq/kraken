@@ -1542,3 +1542,61 @@ fn main() {
     }
 }
 //> cannot reassign `l` while it is borrowed
+
+=== a_change_before_the_next_round_over_a_new_value
+struct View { text: &str }
+
+struct Page { views: [View] }
+
+fn page(text: &str) -> Page from text { return Page(views: [View(text: text), View(text: text)]) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    for view in &page(&text).views {
+        print(view.text)
+        text = str("changed")
+        if text.len() > 9 { break }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== a_change_before_the_new_value_closes
+struct View { text: &str }
+
+struct Page {
+    views: [View]
+    text: &str
+
+    auto fn close(self) { print("closed", self.text) }
+}
+
+fn page(text: &str) -> Page from text { return Page(views: [View(text: text)], text: text) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    for view in &page(&text).views {
+        print(view.text)
+        text = str("changed")
+        break
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== a_pointer_from_a_new_value_that_is_kept
+struct View { text: &str }
+
+struct Page { views: [View] }
+
+fn page(text: &str) -> Page from text { return Page(views: [View(text: text), View(text: text)]) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let mut kept: &str = ""
+    for view in &page(&text).views {
+        kept = view.text
+        text = str("changed")
+        break
+    }
+    print(kept)
+}
+//> cannot reassign `text` while it is borrowed
