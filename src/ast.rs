@@ -1193,7 +1193,8 @@ fn fmt_methods(out: &mut String, methods: &[FnDecl], indent: usize) {
     }
 }
 
-fn fmt_type_params(params: &[Ident], limits: &TypeLimits) -> String {
+/// `[K: Shape + Debug, V]`, or nothing.
+pub fn fmt_type_params(params: &[Ident], limits: &TypeLimits) -> String {
     if params.is_empty() {
         return String::new();
     }

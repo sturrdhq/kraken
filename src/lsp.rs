@@ -4478,6 +4478,10 @@ impl Doc {
         } else {
             let added = self.analysis.methods_of_built_in(ty.target());
             items.extend(self.methods_of(added, Some(value), snippets));
+            for of_trait in &value.limits {
+                let functions = self.analysis.methods(*of_trait);
+                items.extend(self.methods_of(functions, Some(value), snippets));
+            }
         }
         if *ty != Ty::Unknown {
             // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
@@ -5347,12 +5351,14 @@ impl Around<'_> {
             }
             match item {
                 Item::Struct(s) => {
+                    self.limits(&s.type_limits);
                     for field in &s.fields {
                         self.declared(field.span);
                         self.ty(&field.ty);
                     }
                 }
                 Item::Enum(e) => {
+                    self.limits(&e.type_limits);
                     for variant in &e.variants {
                         self.declared(variant.span);
                         for field in &variant.fields {
@@ -5364,6 +5370,7 @@ impl Around<'_> {
                 Item::Impl(i) => {
                     self.ty(&i.of_trait);
                     self.ty(&i.ty);
+                    self.limits(&i.type_limits);
                 }
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => {
                 }
@@ -5376,6 +5383,7 @@ impl Around<'_> {
         if !self.declared(f.span) {
             return;
         }
+        self.limits(&f.type_limits);
         for param in &f.params {
             self.add(param.span);
             self.ty(&param.ty);
@@ -5387,6 +5395,10 @@ impl Around<'_> {
         self.sources(&f.return_from);
         self.sources(&f.error_from);
         self.block(&f.body);
+    }
+
+    fn limits(&mut self, limits: &TypeLimits) {
+        limits.iter().for_each(|(_, limit)| self.ty(limit));
     }
 
     fn sources(&mut self, from: &[FromPath]) {

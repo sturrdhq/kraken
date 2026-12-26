@@ -1346,6 +1346,8 @@ pub struct Symbol {
     /// The functions of traits that this one stands for. A function that is written in the type itself can
     /// stand for one of each trait.
     pub stands_for: Vec<SymbolId>,
+    /// The traits that a type parameter must have.
+    pub limits: Vec<SymbolId>,
     /// For an imported name.
     pub origin: Option<Origin>,
     /// Every use after the declaration.
@@ -1402,6 +1404,8 @@ pub struct Probe {
     /// True for a part of a new value that no variable keeps, as in `names().pop()`. It is gone after the
     /// statement, so a change only makes sense if it also gives something back.
     pub is_new: bool,
+    /// The traits that its type has because of a limit, if that is a type parameter.
+    pub limits: Vec<SymbolId>,
 }
 
 impl Probe {
@@ -2290,6 +2294,7 @@ impl Walker {
             is_auto: false,
             of_trait: None,
             stands_for: Vec::new(),
+            limits: Vec::new(),
             origin: None,
             uses: Vec::new(),
             visible,
@@ -2339,6 +2344,12 @@ impl Walker {
     }
 
     fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        if let Some(param) = self.type_param_of(ty.target()) {
+            let limits = self.symbols[param].limits.iter();
+            return limits
+                .copied()
+                .find_map(|of_trait| self.member_function(of_trait, name));
+        }
         method_of(&self.symbols, &self.types, &self.built_in, ty, name)
     }
 
@@ -2622,15 +2633,15 @@ impl Walker {
             }
             return;
         }
-        let (params, full) = match item {
-            Item::Struct(s) => (&s.type_params, s.span),
-            Item::Enum(e) => (&e.type_params, e.span),
-            Item::Fn(f) => (&f.type_params, f.span),
+        let (params, limits, full) = match item {
+            Item::Struct(s) => (&s.type_params, &s.type_limits, s.span),
+            Item::Enum(e) => (&e.type_params, &e.type_limits, e.span),
+            Item::Fn(f) => (&f.type_params, &f.type_limits, f.span),
             Item::Trait(_) | Item::Impl(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {
                 unreachable!()
             }
         };
-        self.declare_type_params(params, full, id);
+        self.declare_type_params(params, limits, full, id);
         self.declare_members(item, id);
         let shown = self.symbols[id].shown.clone();
         if let Item::Fn(f) = item {
@@ -2649,7 +2660,7 @@ impl Walker {
     fn declare_function(&mut self, f: &FnDecl, parent: SymbolId, owner: &str) -> SymbolId {
         let ty = self.fn_result(f);
         let id = self.declare_member(&f.name, Kind::Method, f.span, ty, parent);
-        self.declare_type_params(&f.type_params, f.span, id);
+        self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
         self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
         id
     }
@@ -2664,9 +2675,10 @@ impl Walker {
         let own = parent.map_or(Vec::new(), |id| self.symbols[id].type_params.clone());
         let own = own.iter().map(|name| Ty::named(name));
         let types: Types = names(&decl.type_params).into_iter().zip(own).collect();
-        for param in &decl.type_params {
+        for (i, param) in decl.type_params.iter().enumerate() {
             let id = self.add(param, Kind::TypeParam, param.span, Ty::named(&param.name));
             self.symbols[id].parent = parent;
+            self.symbols[id].limits = self.traits_of(i, &decl.type_limits);
             self.symbols[id].visible = decl.span;
             // It has to be there, because the type has it.
             self.symbols[id].reads = 1;
@@ -2678,7 +2690,7 @@ impl Walker {
             let result = self.fn_result(f);
             let id = self.add(&f.name, Kind::Method, f.span, result);
             self.check_case(id, false);
-            self.declare_type_params(&f.type_params, f.span, id);
+            self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
             self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
             if let Some(parent) = parent {
                 self.symbols[id].parent = Some(parent);
@@ -2960,14 +2972,36 @@ impl Walker {
         items.get("catch_panic_only").copied().unwrap_or(id)
     }
 
-    fn declare_type_params(&mut self, params: &[Ident], full: Span, parent: SymbolId) {
+    fn declare_type_params(
+        &mut self,
+        params: &[Ident],
+        limits: &TypeLimits,
+        full: Span,
+        parent: SymbolId,
+    ) {
         self.symbols[parent].type_params = names(params);
-        for param in params {
+        for (i, param) in params.iter().enumerate() {
             let ty = Ty::named(&param.name);
             let id = self.add(param, Kind::TypeParam, param.span, ty);
             self.symbols[id].parent = Some(parent);
             self.symbols[id].visible = full;
+            self.symbols[id].limits = self.traits_of(i, limits);
             self.check_case(id, true);
+        }
+    }
+
+    /// The traits in the limits of the type parameter at this place.
+    fn traits_of(&self, param: usize, limits: &TypeLimits) -> Vec<SymbolId> {
+        let own = limits.iter().filter(|(of, _)| *of == param);
+        own.filter_map(|(_, limit)| self.item_of_type(limit))
+            .filter(|&id| self.symbols[id].kind == Kind::Trait)
+            .collect()
+    }
+
+    /// Uses the names of the traits in the limits.
+    fn use_limits(&mut self, limits: &TypeLimits) {
+        for (_, limit) in limits {
+            self.use_name(limit, true);
         }
     }
 
@@ -3030,7 +3064,14 @@ impl Walker {
 
     /// True for a `T`, which can be any type.
     fn is_type_param(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Named(name) if self.type_param(name).is_some())
+        self.type_param_of(ty).is_some()
+    }
+
+    fn type_param_of(&self, ty: &Ty) -> Option<SymbolId> {
+        match ty {
+            Ty::Named(name) => self.type_param(name),
+            _ => None,
+        }
     }
 
     fn type_param(&self, name: &str) -> Option<SymbolId> {
@@ -3139,9 +3180,9 @@ impl Walker {
     }
 
     fn item(&mut self, item: &Item) {
-        let (span, params) = match item {
-            Item::Struct(s) => (s.span, &s.type_params),
-            Item::Enum(e) => (e.span, &e.type_params),
+        let (span, params, limits) = match item {
+            Item::Struct(s) => (s.span, &s.type_params, &s.type_limits),
+            Item::Enum(e) => (e.span, &e.type_params, &e.type_limits),
             // A function adds its own.
             Item::Fn(f) => return self.function(f),
             Item::Const(c) => {
@@ -3179,9 +3220,10 @@ impl Walker {
             Item::Impl(i) => {
                 self.use_name(&i.of_trait, true);
                 self.use_name(&i.ty, false);
-                (i.span, &i.type_params)
+                (i.span, &i.type_params, &i.type_limits)
             }
         };
+        self.use_limits(limits);
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
 
@@ -3230,6 +3272,7 @@ impl Walker {
     }
 
     fn function(&mut self, f: &FnDecl) {
+        self.use_limits(&f.type_limits);
         self.with_type_params(f.span, &f.type_params, |walker| walker.body(f));
     }
 
@@ -4961,6 +5004,9 @@ impl Walker {
             probe.pass(&on);
             place = object;
         }
+        if let Some(param) = self.type_param_of(ty.target()) {
+            probe.limits = self.symbols[param].limits.clone();
+        }
         self.probe = Some(Probe { ty, ..probe });
     }
 
@@ -6480,7 +6526,7 @@ fn fn_header(
     let header = format!(
         "{}fn {name}{}({}){}",
         if f.is_auto { "auto " } else { "" },
-        in_brackets(&names(&f.type_params)),
+        fmt_type_params(&f.type_params, &f.type_limits),
         params.join(", "),
         results_text(&results, &Types::new()),
     );
