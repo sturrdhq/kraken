@@ -181,8 +181,9 @@ pub fn read_bytes(path: &str) -> [u8] fails str {
 pub struct File {
     fd: int
 
-    /// Adds the next bytes of the file to the end of `buf`, at most `max`. Returns how many there were.
-    /// That can be fewer than `max` before the end of the file as well. Only at the end, it returns `0`.
+    /// Adds the next bytes of the file to the end of `buf`, at most `max`, and returns how many.
+    /// That can be fewer than `max`, also before the end of the file. It returns `0` only at the end.
+    /// A piece of a text can end in the middle of a character. Fails if `max` is `0`.
     pub fn read(&mut self, buf: &mut [u8], max: usize) -> usize fails str {
         return 0
     }
@@ -404,6 +405,11 @@ pub struct TcpStream {
 
     /// Writes all bytes of `text` within `timeout_ms`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
+
+    /// Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has enough time.
+    /// `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
+    /// steps what the other side has read. Fails if `part` is `0`.
+    pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
@@ -1188,6 +1194,13 @@ pub struct TlsStream {
     /// Encrypts and writes all bytes of `text` within `timeout_ms` (negative for no limit).
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
+
+    /// Encrypts and sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow reader has
+    /// enough time.
+    /// `timeout_ms` must be enough for about 2 MB, however small `part` is, because the system only reports in large
+    /// steps what the other side has read. Fails if `part` is `0`.
+    /// Shares the same concurrency and error behavior as `write_all`.
+    pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
     /// Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent.
     /// Reading from the connection still works afterward.
