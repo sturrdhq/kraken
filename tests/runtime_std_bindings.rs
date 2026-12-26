@@ -358,16 +358,20 @@ fn refused(path: &str) {
     print("opened", path)
 }
 
+fn work() fails str {
+    try words()
+    print(try size("words.txt", 1), try size("words.txt", 1 << 40), try size("empty.txt", 9))
+    print(try size("large.bin", 1 << 20), try size("large.bin", 1 << 40))
+    let whole = try fs.read_bytes("large.bin")
+    let text = try fs.read_file("large.bin")
+    print(whole.len(), text.len())
+}
+
 fn main() {
-    words() else err {
+    work() else err {
         print("failed:", err)
         return
     }
-    print(size("words.txt", 1), size("words.txt", 1 << 40), size("empty.txt", 9))
-    print(size("large.bin", 1 << 20), size("large.bin", 1 << 40))
-    let whole = fs.read_bytes("large.bin") else []
-    let text = fs.read_file("large.bin") else str("")
-    print(whole.len(), text.len())
     refused("missing.txt")
     refused(".")
     // Each one is closed again, because only a few can be open.
@@ -381,7 +385,7 @@ fn main() {
     print("done")
 }
 "#;
-    let want = "4 5\nmax 0: Invalid argument\n>one two three\n13 13 0\n73400320 73400320\n73400320 73400320\n\
+    let want = "4 5\nmax 0: Invalid argument\n\">one two three\"\n13 13 0\n73400320 73400320\n73400320 73400320\n\
         missing.txt No such file or directory\n. Is a directory\ndone\n";
     let run = |program: &Path| {
         let few = format!("ulimit -n 64; exec '{}'", program.display());
@@ -399,8 +403,8 @@ fn main() {
         &["-DKR_CHECK_ALLOC_SIZE"],
     ] {
         let mut clang = Command::new("clang");
-        clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm", "-o", "checked"]);
-        let out = clang.args(flags).current_dir(&dir).output().unwrap();
+        clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "app.c", "-lm"]);
+        let out = clang.args(["-o", "checked"]).args(flags).current_dir(&dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         run(&dir.join("checked"));
     }
