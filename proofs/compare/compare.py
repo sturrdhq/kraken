@@ -91,6 +91,7 @@ STRS = [STR, STR, own(STR), own(VIEW)]
 TASKS = False               # make programs with tasks. The other fuzzers that use this file don't, because they run their programs
 CL, CS, CM = (('p', n) for n in ('CL', 'CS', 'CM')); WITH = [L, L, I, P, LL, STR, E, K, own(P), opt(L)]
 SYNC = [chan(L), chan(L), chan(L), *map(chan, WITH), chan(chan(L)), *map(shared, WITH), shared(mutex(L)), mutex(L), mutex(L), *map(mutex, WITH), own(chan(L)), opt(shared(P)), CL, CL, CS, CS, CM, CM]
+IMPORTS = ['import "std/sync"', 'import { Channel, Mutex, Shared } from "std/sync"']   # methodfuzz.py needs them too
 LEAKY = [chan(RL), chan(R), chan(ML), chan(own(RL)), shared(RL), shared(R), shared(V), mutex(RL), mutex(ML), mutex(X), chan(opt(RL)), chan(M)]
 CAN = [*'PQRSMTHWOUGDBFFF', 'PR', 'FQ', 'MO', 'FM', 'FM', 'FG']    # the structs that can get an `auto fn close(self)`. Closing an `F` can store its pointer in its list
 OP, OF = opt(P), opt(F)
@@ -1617,7 +1618,7 @@ class Kr:
             if not f.method: s.func(f, 0)
         s.fn = None; s.out(0, 'fn main() {'); s.block(prog.main, 1); s.out(0, '}')
         text = '\n'.join(s.lines + [t for t in s.types if t.startswith('struct Has_')]); s.types = [t for t in s.types if t[:9] not in ('struct CL', 'struct CS', 'struct CM') or re.search(rf'\b{t[7:9]}\b', text)]
-        if re.search(r'\bC[LSM]\b|(Channel|Shared|Mutex)\[|sync\.', text): s.types[:0] = ['import "std/sync"', 'import { Channel, Mutex, Shared } from "std/sync"']
+        if re.search(r'\bC[LSM]\b|(Channel|Shared|Mutex)\[|sync\.', text): s.types[:0] = IMPORTS
     def func(s, f, d):
         s.fn = f; start = len(s.lines); q = lambda k: said(f.lists and f.lists[k])
         ps = [({'r': '&', 'm': '&mut '}.get(t[0], '') + n if f.method and i == 0 else f'{n}: {kr(t)}') + sources(f, n, t) for i, (n, t) in enumerate(f.params)]

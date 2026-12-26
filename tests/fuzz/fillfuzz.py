@@ -384,6 +384,14 @@ def use_mutex(f):
         elif way == 'clone': f.step(); v = f.var(); f.add(f'let {v} = {m}.clone_handle()'); m = r.choice([m, v])
         else: f.same_whole(m, False)
 
+def is_map(text):
+    """The type is `[K: V]`, and not a list of maps."""
+    depth = 0
+    for c in text:
+        if c == ':' and depth == 1 and text[0] == '[': return True
+        depth += (c in '[(') - (c in ')]')
+    return False
+
 def use_shared(f):
     t = f.ty(owned=f.r.random() < .95); r = f.r
     s = f.let(f'Shared[{t.text}]', r.choice(['Shared.new({})', f'Shared[{t.text}].new({{}})', 'sync.shared({})']).format(f.val(t, 2)))
@@ -393,7 +401,7 @@ def use_shared(f):
         elif way == 'clone': f.step(); v = f.var(); f.add(f'let {v} = {s}.clone_handle()'); s = r.choice([s, v])
         elif way == 'items':
             f.look(); v = f.var(); f.add(f'let {v} = {s}.get()')
-            f.add(r.choice([f'print({v}.len())', f'for x in {v} {{ print(x) }}', f'print(&{v}[0])', f'print({v}.is_some())', f'print({v}.is_empty())', f'print({s}.get().len())', f'for x in {s}.get() {{ print(x) }}', f'print({s}.get()[0])', f'let _ = *{v}']))
+            f.add(r.choice([f'print({v}.len())', f'for x in {v} {{ print(x) }}', f'print({v}.is_some())', f'print({v}.is_empty())', f'print({s}.get().len())', f'for x in {s}.get() {{ print(x) }}', f'let _ = *{v}'] + [f'print({s}.get()[0])', f'print(&{v}[0])'] * (not is_map(t.text))))   # a map may have no key 0
         else: f.same_whole(s, False)
 
 def use_spawn(f):
