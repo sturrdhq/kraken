@@ -2415,10 +2415,10 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::Float { value, suffix } => {
+            TokenKind::Float { value, single, suffix } => {
                 self.bump();
                 Ok(Expr {
-                    kind: ExprKind::Literal(Literal::Float { value, suffix }),
+                    kind: ExprKind::Literal(Literal::Float { value, single, suffix }),
                     span: tok.span,
                 })
             }
@@ -2823,11 +2823,11 @@ impl<'a> Parser<'a> {
                             span: minus_span.merge(lit_span),
                         })
                     }
-                    TokenKind::Float { value, suffix } => {
+                    TokenKind::Float { value, single, suffix } => {
                         let lit_span = self.bump().span;
                         Ok(Pattern::Literal {
                             neg: true,
-                            lit: Literal::Float { value, suffix },
+                            lit: Literal::Float { value, single, suffix },
                             span: minus_span.merge(lit_span),
                         })
                     }
@@ -2852,11 +2852,11 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            TokenKind::Float { value, suffix } => {
+            TokenKind::Float { value, single, suffix } => {
                 let span = self.bump().span;
                 Ok(Pattern::Literal {
                     neg: false,
-                    lit: Literal::Float { value, suffix },
+                    lit: Literal::Float { value, single, suffix },
                     span,
                 })
             }

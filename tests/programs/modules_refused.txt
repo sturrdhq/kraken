@@ -604,3 +604,74 @@ pub fn total(n: int) -> int {
 
 pub fn names() -> [&str: int] { return ["a": 1] }
 //> main.kr:4:9 method `next` of `walks.Closed` is private
+
+=== library_mistake_for_two_types
+--- main.kr
+import { sort, BTreeMap } from "std/collections"
+
+struct User { name: str }
+
+struct Job { n: int }
+
+fn main() {
+    let mut a = [User(name: str("a"))]
+    sort(&mut a)
+    let mut b = [Job(n: 1)]
+    sort(&mut b)
+}
+//> main.kr:9:5 cannot compare `User` and `User` with `<`
+//> main.kr:11:5 cannot compare `Job` and `Job` with `<`
+
+=== library_mistake_through_own_generic_code
+--- main.kr
+import { sort, BTreeMap } from "std/collections"
+
+struct User { name: str }
+
+struct Job { n: int }
+
+fn sorted[T](x: T) -> usize {
+    let mut a = [x]
+    sort(&mut a)
+    return a.len()
+}
+
+fn main() {
+    print(sorted(1))
+    print(sorted(User(name: str("a"))))
+    print(sorted(Job(n: 1)))
+}
+//> main.kr:15:11 cannot compare `User` and `User` with `<`
+//> main.kr:16:11 cannot compare `Job` and `Job` with `<`
+
+=== library_mistake_at_several_methods
+--- main.kr
+import { sort, BTreeMap } from "std/collections"
+
+struct User { name: str }
+
+struct Job { n: int }
+
+fn main() {
+    let mut a = BTreeMap[User, int].new()
+    a.insert(User(name: str("a")), 1)
+    print(a.get(&User(name: str("b"))) else &0)
+    print(a.remove(&User(name: str("b"))) else 0)
+}
+//> main.kr:9:7 cannot compare `User` and `User` with `<`
+
+=== server_state_with_a_borrow
+--- main.kr
+import { Request, Response, ServerWith, Status } from "std/http"
+
+struct App { names: &[str] }
+
+fn answer(app: &App, request: &Request) -> Response { return Response.text(Status.Ok, "hi") }
+
+fn main() {
+    let names = [str("a")]
+    let mut s = ServerWith[App].new(App(names: &names))
+    s.get("/", answer) else { return }
+    s.listen("127.0.0.1", 8099) else { return }
+}
+//> main.kr:11:7 cannot send `std/http.Taking[std/http.ServerWith[App]]` across tasks
