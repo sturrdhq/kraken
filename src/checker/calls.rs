@@ -2015,6 +2015,9 @@ impl<'a> FnChecker<'a> {
         {
             return self.check_list_op(op, (**item).clone(), (object, recv), deref_place, args, span);
         }
+        if method.name == "reserve" && matches!(base_ty, Type::List(_) | Type::Str | Type::Map(..)) {
+            return self.check_reserve((object, recv), deref_place, args, span);
+        }
 
         match base_ty {
             Type::Float(_) => match method.name.as_str() {

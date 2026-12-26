@@ -181,7 +181,8 @@ KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
 }
 
 KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
-    kr_text_reserve(b, 4u);
+    /* It asks for no more bytes than it needs: a text that has room for exactly `n` bytes can take them all. */
+    if (KR_UNLIKELY(b->cap - b->len < 4u)) kr_text_reserve(b, c <= 0x7Fu ? 1u : c <= 0x7FFu ? 2u : c <= 0xFFFFu ? 3u : 4u);
     b->len += kr_utf8_encode(c, b->ptr + b->len);
 }
 

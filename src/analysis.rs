@@ -146,6 +146,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Text,
+        "reserve",
+        "reserve(n: usize)",
+        true,
+        "Makes room for `n` more bytes. Nothing is added. Adding them afterwards is faster and takes less memory.",
+    ),
+    method(
+        On::Text,
         "push_str",
         "push_str(text: &str)",
         true,
@@ -350,6 +357,13 @@ pub const METHODS: &[Method] = &[
         true,
         "Keeps the first `len` items and removes the others.",
     ),
+    method(
+        On::List,
+        "reserve",
+        "reserve(n: usize)",
+        true,
+        "Makes room for `n` more items. Nothing is added. Adding them afterwards is faster and takes less memory.",
+    ),
     method(On::List, "clear", "clear()", true, "Removes all items."),
     method(
         On::List,
@@ -442,6 +456,13 @@ pub const METHODS: &[Method] = &[
         "remove(key: K) -> V?",
         true,
         "Removes a key and returns its value, or `none`. If the keys are `str`, a `&str` works too.",
+    ),
+    method(
+        On::Map,
+        "reserve",
+        "reserve(n: usize)",
+        true,
+        "Makes room for `n` more entries. Nothing is added. Adding them afterwards is faster and takes less memory.",
     ),
     method(
         On::Map,
@@ -5248,7 +5269,7 @@ impl Walker {
             }
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
-            ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
+            ("remove" | "truncate", Ty::List(_)) | ("reserve", _) => Some(Ty::named("usize")),
             ("next_key", Ty::Map(..)) => Some(Ty::reference(true, Ty::named("usize"))),
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
@@ -5280,7 +5301,7 @@ impl Walker {
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
             ("len", _) => Ty::named("usize"),
-            ("push" | "push_str" | "swap", _) => Ty::Void,
+            ("push" | "push_str" | "swap" | "reserve", _) => Ty::Void,
             ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
                 Ty::Void
             }
@@ -6614,7 +6635,7 @@ pub(crate) mod tests {
             };
             let Some(op) = op else {
                 // The checker handles these by itself.
-                let own = ["len", "is_empty", "trim", "lines", "slice", "byte"];
+                let own = ["len", "is_empty", "trim", "lines", "slice", "byte", "reserve"];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
             };
@@ -6646,7 +6667,7 @@ pub(crate) mod tests {
                 // The checker handles these by itself.
                 let own = [
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap",
+                    "swap", "reserve",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;

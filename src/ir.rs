@@ -412,6 +412,14 @@ pub enum IrInst {
         elem_ty: Type,
         at: Span,
     },
+    /// `xs.reserve(n)`, for a list, a `str` or a map, which is `ty`.
+    Reserve {
+        object: IrPlace,
+        auto_deref: bool,
+        ty: Type,
+        more: LocalId,
+        at: Span,
+    },
     ListLen {
         dst: LocalId,
         list: LocalId,
@@ -1124,6 +1132,10 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*id, "list change", &mut errors);
                         }
                     }
+                    IrInst::Reserve { object, more, .. } => {
+                        check_place(object, "place", &mut errors);
+                        check_local(*more, "more", &mut errors);
+                    }
                     IrInst::ListSwap {
                         list: place, i, j, ..
                     }
@@ -1435,6 +1447,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let args: String = args.iter().map(|a| format!(", %{a}")).collect();
             format!("{dst}list_{}({}{args})", op.name(), fmt_place(list))
         }
+        IrInst::Reserve { object, more, .. } => format!("reserve({}, %{more})", fmt_place(object)),
         IrInst::ListLen { dst, list, .. } => format!("%{dst} = list_len(%{list})"),
         IrInst::ListGet {
             dst, list, index, ..
@@ -6004,13 +6017,19 @@ impl<'a> FnLowerer<'a> {
 
         // Mutating list/array/map methods need a place.
         let list_op = ListOp::method(&method.name);
-        if (list_op.is_some() || matches!(method.name.as_str(), "push" | "pop" | "swap"))
+        if (list_op.is_some() || matches!(method.name.as_str(), "push" | "pop" | "swap" | "reserve"))
             && let Some((place, pty, _)) = self.lower_object_place(object, lowered)
         {
             let (place, pty) = self.place_behind_pointers(place, pty);
             let (base_ty, deref) = unwrap_ref_type(&pty);
             if let (Type::List(item), Some(op)) = (&base_ty, list_op) {
                 return self.lower_list_op(op, place, deref, item, args);
+            }
+            if method.name == "reserve" && matches!(base_ty, Type::List(_) | Type::Str | Type::Map(..)) {
+                let more = self.lower_index_value(&args[0].value)?;
+                let at = args[0].value.span;
+                self.emit(IrInst::Reserve { object: place, auto_deref: deref, ty: base_ty, more, at });
+                return None;
             }
             match (base_ty, method.name.as_str()) {
                 (Type::List(elem_ty), "push") => {
@@ -8645,6 +8664,7 @@ fn reassociate_loop_carried_minmax(f: &mut IrFunction) {
                     IrInst::ListPush { list, .. }
                     | IrInst::ListPop { list, .. }
                     | IrInst::ListChange { list, .. }
+                    | IrInst::Reserve { object: list, .. }
                     | IrInst::ListSwap { list, .. } => {
                         if let Some(root) = ir_place_local_root(list) {
                             written_containers.insert(root);
