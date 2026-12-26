@@ -1,0 +1,85 @@
+All 65 programs of tests/ui/moves in rust-lang/rust, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, sorted by
+reading them. A program with several functions counts as possible if a function that shows its subject can be written.
+
+== 39: written in Kraken, in moves.txt
+arc-consumed-in-looped-closure
+do-not-suggest-removing-wrong-ref-pattern-issue-132806
+invalid-suggestions-destructuring-assignment-drop
+issue-34721
+issue-72649-uninit-in-loop
+issue-99470-move-out-of-some
+match-move-same-binding-15571
+matching-partially-moved-value-17385
+move-2
+move-3-unique
+move-4
+move-arg-2
+move-arg
+move-field-out-of-shared-self
+move-fn-self-receiver
+move-into-dead-array-2
+move-nullary-fn
+move-out-of-array-1
+move-out-of-array-ref
+move-out-of-field
+move-out-of-shared-ref-deref
+move-out-of-tuple-field
+moves-based-on-type-access-to-field
+moves-based-on-type-block-bad
+moves-based-on-type-capture-clause-bad
+moves-based-on-type-capture-clause
+moves-based-on-type-cyclic-types-issue-4821
+moves-based-on-type-distribute-copy-over-paren
+moves-based-on-type-exprs
+moves-based-on-type-match-bindings
+moves-based-on-type-tuple
+nested-loop-moved-value-wrong-continue
+no-capture-arc
+no-reuse-move-arc
+recreating-value-in-loop-condition
+suggest-clone
+use-correct-generic-args-in-borrow-suggest
+use_of_moved_value_clone_suggestions
+use_of_moved_value_copy_suggestions
+
+== 8: traits (bounds, impl Trait, dyn, own operators)
+issue-22536-copy-mustnt-zero
+move-deref-coercion
+moved-value-on-as-ref-arg
+needs-clone-through-deref
+region-var-in-moved-ty-issue-133118
+suggest-borrow-for-generic-arg
+suggest-clone-when-some-obligation-is-unmet
+unconstrained-impl-param-clone-suggestion
+
+== 6: patterns: slices, `@`, `|` with bindings, guards
+assign-value-after-at-pattern-issue-145564
+move-guard-same-consts
+move-in-guard-1
+move-in-guard-2
+move-out-of-slice-1
+move-out-of-slice-2
+
+== 5: closures that use variables from outside
+borrow-closures-instead-of-move
+bycopy_untupled
+issue-75904-move-closure-loop
+moves-based-on-type-move-out-of-closure-env-issue-1965
+moves-based-on-type-no-recursive-stack-closure
+
+== 2: a variable without a first value
+move-into-dead-array-1
+move-of-addr-of-mut
+
+== 2: Pin
+pin-mut-reborrow-infer-var-issue-107419
+pin-mut-reborrow
+
+== 1: tests only the wording of a message
+assignment-of-clone-call-on-ref-due-to-missing-bound
+
+== 1: macros, no_core
+issue-46099-move-in-macro
+
+== 1: struct update `..x`
+moves-sru-moved-field

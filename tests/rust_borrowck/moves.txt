@@ -1,0 +1,1025 @@
+The tests of Rust's borrow checker, written again in Kraken: README.md says how to read this file.
+From github.com/rust-lang/rust, folder tests/ui/moves, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25.
+Copyright (c) The Rust Project Contributors. MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
+
+=== arc-consumed-in-looped-closure.rs
+# The closure of the original is a function here, and gets what it uses.
+import "std/sync"
+import { Mutex } from "std/sync"
+
+fn add(r: &mut [int], i: int) {
+    r.push(i)
+}
+
+fn work(results: Mutex[[int]], i: int) {
+    results.update_with(i, add)
+}
+
+fn count(r: &mut [int]) -> usize {
+    return r.len()
+}
+
+fn main() {
+    let results = sync.mutex[[int]]([])
+    for i in 0..20 {
+        sync.spawn2(work, results, i)                   //! E0382 `results` may have already been moved
+        sync.spawn2(work, results.clone_handle(), i)    //+
+    }
+    let _ = sync.wait_all(5000)                         //+
+    print(results.with_lock(count))                     //+
+}
+//> 20
+
+=== do-not-suggest-removing-wrong-ref-pattern-issue-132806.rs
+# A pattern can't take a key out here, so the program does it with the pointer that the loop gives.
+fn keep(k: str) -> bool {
+    return k.len() > 0
+}
+
+fn main() {
+    let m = [str("a"): 1]
+    for k, _v in &m {
+        print(keep(*k))         //! E0507 cannot move `str` through a pointer
+        print(keep(k.copy()))   //+
+    }
+}
+//> true
+
+=== invalid-suggestions-destructuring-assignment-drop.rs
+# Without a pattern on the left side: the text is taken out by its name.
+struct Thing {
+    s: str
+
+    auto fn close(self) { }
+}
+
+fn main() {
+    let t = Thing(s: str("a"))
+    let s = t.s         //! E0509 cannot move a field out of `Thing` because it has `auto fn close(self)`
+    let s = t.s.copy()  //+
+    print(s)
+}
+//> a
+
+=== issue-34721.rs
+# Kraken has no traits, so the type is a struct and not any type with `zero`.
+struct Foo {
+    n: int
+
+    fn zero(self) -> Foo {
+        return Foo(n: 0)
+    }
+}
+
+fn bar(x: Foo) -> Foo {
+    return x.zero()
+}
+
+fn baz(x: Foo) -> Foo {
+    if 0 == 1 {
+        let _ = bar(x.zero())           //-
+        let _ = bar(x.copy().zero())    //+
+    } else {
+        let _ = x.copy().zero()         //+
+        let _ = x.zero()                //-
+    }
+    return x.zero()                     //= E0382 `x` was already moved
+}
+
+fn main() {
+    print(baz(Foo(n: 3)).n)
+}
+//> 0
+
+=== issue-72649-uninit-in-loop.rs
+# Without the two functions that use a variable before it has a value: Kraken has no such variables. The loops of the
+# original never end; here they do.
+struct NonCopy { n: int }
+
+fn good() {
+    for i in 0..2 {
+        let value = NonCopy(n: i)
+        let _used = value
+    }
+}
+
+fn moved_here_1() {
+    for i in 0..2 {
+        let value = NonCopy(n: i)
+        let _used = value       //-
+        let _used = value.copy()    //+
+        let _used2 = value      //= E0382 `value` was already moved
+    }
+}
+
+fn moved_here_2() {
+    let value = NonCopy(n: 0)
+    for _ in 0..2 {
+        let _used = value       //-
+        for _ in 0..2 {
+            let _used2 = value          //! E0382 `value` was already moved
+            let _used2 = value.copy()   //+
+        }
+        break                   //-
+    }
+}
+
+fn moved_loop_1() {
+    let value = NonCopy(n: 0)
+    for _ in 0..2 {
+        let _used = value           //! E0382 `value` may have already been moved
+        let _used = value.copy()    //+
+    }
+}
+
+fn moved_loop_2() {
+    let mut value = NonCopy(n: 0)
+    let _used = value
+    value = NonCopy(n: 1)
+    for _ in 0..2 {
+        let _used2 = value          //! E0382 `value` may have already been moved
+        let _used2 = value.copy()   //+
+    }
+}
+
+fn main() {
+    good()
+    moved_here_1()
+    moved_here_2()
+    moved_loop_1()
+    moved_loop_2()
+}
+
+=== issue-99470-move-out-of-some.rs
+# `(*x) else ..` is accepted in Kraken, because it gives a pointer to the value and moves nothing.
+struct Num { n: int }
+
+fn look(x: &(Num?)) -> int {
+    let all: Num? = *x                  //! E0507 cannot move `Num?` through a pointer
+    let y = all else { return 0 }       //-
+    let y = (*x) else { return 0 }      //+
+    return y.n
+}
+
+fn main() {
+    let some: Num? = Num(n: 3)
+    print(look(&some), look(&none))
+}
+//> 3 0
+
+=== match-move-same-binding-15571.rs
+# Without the closure and the `match` that only gives the value a name.
+enum Maybe { Nothing, Some(str) }
+
+fn match_on_local() {
+    let mut foo = Maybe.Some(str("5"))
+    when foo {
+        Nothing { foo = Maybe.Nothing }
+        Some(x) { foo = Maybe.Some(x) }
+    }
+    print(foo)
+}
+
+fn match_on_arg(arg: Maybe) {
+    let mut foo = arg
+    when foo {
+        Nothing { foo = Maybe.Nothing }
+        Some(x) { foo = Maybe.Some(x) }
+    }
+    print(foo)
+}
+
+fn main() {
+    match_on_local()
+    match_on_arg(Maybe.Some(str("6")))
+}
+//> Some("5")
+//> Some("6")
+
+=== matching-partially-moved-value-17385.rs
+# In Kraken only a struct has a function that closes it, so the enum is a part of one.
+enum Kind { Variant1, Variant2 }
+
+struct X {
+    n: int
+    kind: Kind
+
+    auto fn close(self) { }
+}
+
+fn a_number() {
+    let foo = X(n: 1, kind: Kind.Variant1)
+    foo.close()         //-
+    print(foo.n)        //= E0382 `foo` was already moved
+}
+
+fn an_enum() {
+    let e = X(n: 2, kind: Kind.Variant2)
+    e.close()           //-
+    when &e.kind {      //= E0382 `e` was already moved
+        Variant1 { print("one") }
+        Variant2 { print("two") }
+    }
+}
+
+fn main() {
+    a_number()
+    an_enum()
+}
+//> 1
+//> two
+
+=== move-2.rs
+struct X { x: int, y: int, z: int }
+
+fn main() {
+    let x = X(x: 1, y: 2, z: 3)
+    let y = x
+    print(y.y)
+}
+//> 2
+
+=== move-3-unique.rs
+# Every variable has a value from the start in Kraken, so `y` is there in both branches and not before them.
+struct Triple { x: int, y: int, z: int }
+
+fn test(x: bool, foo: Triple) -> int {
+    let bar = foo
+    if x {
+        let y = bar
+        return y.y
+    }
+    let y = Triple(x: 4, y: 5, z: 6)
+    return y.y
+}
+
+fn main() {
+    let x = Triple(x: 1, y: 2, z: 3)
+    for _ in 0..10000 {
+        assert(test(true, x.copy()) == 2)
+    }
+    print(test(false, x))
+}
+//> 5
+
+=== move-4.rs
+struct Triple { a: int, b: int, c: int }
+
+fn test(foo: Triple) -> Triple {
+    let bar = foo
+    let baz = bar
+    let quux = baz
+    return quux
+}
+
+fn main() {
+    let x = Triple(a: 1, b: 2, c: 3)
+    let y = test(x)
+    print(y.c)
+}
+//> 3
+
+=== move-arg-2.rs
+fn test(foo: [int]) {
+    print(foo[0])
+}
+
+fn main() {
+    let x = [10]
+    test(x)
+    test([10])
+}
+//> 10
+//> 10
+
+=== move-arg.rs
+fn test(foo: int) {
+    print(foo)
+}
+
+fn main() {
+    let x = 10
+    test(x)
+}
+//> 10
+
+=== move-field-out-of-shared-self.rs
+# Without the trait.
+struct Parser {
+    tokens: [int]
+
+    fn parse(&self) -> [int] {
+        return self.tokens          //! E0507 cannot move `[i64]` through a pointer
+        return self.tokens.copy()   //+
+    }
+}
+
+fn main() {
+    print(Parser(tokens: [1]).parse())
+}
+//> [1]
+
+=== move-fn-self-receiver.rs
+# Kraken has no Box and no Pin, and `self` is always the value itself: of the 12 mistakes these 7 are left. A list that
+# a loop goes through isn't moved, so that one is accepted.
+struct Foo {
+    n: int
+
+    fn use_self(self) { }
+
+    fn use_mut_self(&mut self) -> &mut Foo {
+        return self
+    }
+}
+
+struct Container {
+    v: [bool]
+
+    fn custom_into_iter(self) -> [bool] {
+        return self.v
+    }
+}
+
+fn into_iter(v: [bool]) -> [bool] {
+    return v
+}
+
+fn a_field() {
+    let val = Container(v: [true])
+    let _ = into_iter(val.v)            //-
+    let _ = into_iter(val.v.copy())     //+
+    let _v = val.v                      //= E0382 `val.v` was already moved
+}
+
+fn first() {
+    let foo = Foo(n: 0)
+    foo.use_self()          //-
+    foo.copy().use_self()   //+
+    let _foo = foo          //= E0382 `foo` was already moved
+}
+
+fn borrowed() {
+    let mut mut_foo = Foo(n: 0)
+    let ret = mut_foo.use_mut_self()
+    ret.n += 1              //+
+    print(mut_foo.n)        //+
+    let _foo = mut_foo      //= E0505 cannot use `mut_foo` while it is mutably borrowed
+    ret.n += 1              //-
+}
+
+fn in_a_loop() {
+    let implicit_into_iter = [true]
+    for _val in implicit_into_iter { }
+    let _v = implicit_into_iter         //? E0382
+}
+
+fn with_a_call() {
+    let explicit_into_iter = [true]
+    for _val in into_iter(explicit_into_iter) { }           //-
+    for _val in into_iter(explicit_into_iter.copy()) { }    //+
+    let _v = explicit_into_iter         //= E0382 `explicit_into_iter` was already moved
+}
+
+fn with_a_method() {
+    let container = Container(v: [])
+    for _val in container.custom_into_iter() { }        //-
+    for _val in container.copy().custom_into_iter() { } //+
+    let _c = container                  //= E0382 `container` was already moved
+}
+
+fn again() {
+    let foo2 = Foo(n: 0)
+    for _ in 0..2 {
+        foo2.use_self()         //! E0382 `foo2` may have already been moved
+        foo2.copy().use_self()  //+
+    }
+}
+
+fn main() {
+    a_field()
+    first()
+    borrowed()
+    in_a_loop()
+    with_a_call()
+    with_a_method()
+    again()
+}
+//> 1
+
+=== move-into-dead-array-2.rs
+struct D { x: int }
+
+fn d() -> D {
+    return D(x: 0)
+}
+
+fn foo(b: [D; 4], i: int) {
+    let mut a = b
+    let old = a         //-
+    let old = a.copy()  //+
+    a[i] = d()          //= E0382 `a` was already moved
+    print(old[i].x)
+}
+
+fn main() {
+    foo([d(), d(), d(), d()], 1)
+    foo([d(), d(), d(), d()], 3)
+}
+//> 0
+//> 0
+
+=== move-nullary-fn.rs
+fn f2(thing: fn()) {
+    thing()
+}
+
+fn f(thing: fn()) {
+    f2(thing)
+}
+
+fn nothing() {
+    print("called")
+}
+
+fn main() {
+    f(nothing)
+}
+//> called
+
+=== move-out-of-array-1.rs
+struct D {
+    x: int
+
+    auto fn close(self) { }
+}
+
+fn d() -> D {
+    return D(x: 0)
+}
+
+fn foo(b: [D; 4], i: int) -> D {
+    let mut a = b
+    let last = d()                  //+
+    return a[i]                     //! E0508 cannot move `D` out of a container
+    return replace(&mut a[i], last) //+
+}
+
+fn main() {
+    let d1 = foo([d(), d(), d(), d()], 1)
+    let d3 = foo([d(), d(), d(), d()], 3)
+    print(d1.x, d3.x)
+}
+//> 0 0
+
+=== move-out-of-array-ref.rs
+# Kraken has no pattern for the items of an array, so only the two mistakes with one item are here, with an index.
+struct D {
+    x: int
+
+    auto fn close(self) { }
+}
+
+fn d(x: int) -> D {
+    return D(x: x)
+}
+
+fn move_elem(a: &[D; 4]) -> D {
+    return a[1]             //! E0508 cannot move `D` out of a container
+    return d(a[1].x)        //+
+}
+
+fn move_elem_mut(a: &mut [D; 4]) -> D {
+    return a[1]                     //! E0508 cannot move `D` out of a container
+    return replace(&mut a[1], d(9)) //+
+}
+
+fn main() {
+    let mut a: [D; 4] = [d(1), d(2), d(3), d(4)]
+    let one = move_elem(&a)
+    let two = move_elem_mut(&mut a)
+    print(one.x, two.x, a[1].x)
+}
+//> 2 2 9
+
+=== move-out-of-field.rs
+struct StringBuffer {
+    s: str
+
+    fn append(&mut self, v: &str) {
+        self.s.push_str(v)
+    }
+}
+
+fn to_string(sb: StringBuffer) -> str {
+    return sb.s
+}
+
+fn main() {
+    let mut sb = StringBuffer(s: str(""))
+    sb.append("Hello, ")
+    sb.append("World!")
+    print(to_string(sb))
+}
+//> Hello, World!
+
+=== move-out-of-shared-ref-deref.rs
+# Without the trait for printing.
+enum MyError { NotFound([int]), Err41 }
+
+fn first(key: [int]) -> int {
+    return key[0]
+}
+
+fn fmt(e: &MyError) -> int {
+    when e {
+        NotFound(key) {
+            return first(*key)          //! E0507 cannot move `[i64]` through a pointer
+            return first(key.copy())    //+
+        }
+        Err41 { return 41 }
+    }
+}
+
+fn main() {
+    print(fmt(&MyError.NotFound([7])), fmt(&MyError.Err41))
+}
+//> 7 41
+
+=== move-out-of-tuple-field.rs
+# The original has the mistake twice, in a tuple and in a struct. Kraken has only the struct.
+struct Num { n: int }
+struct Foo { b: Num }
+
+fn main() {
+    let x = Foo(b: Num(n: 1))
+    let y = x.b             //-
+    let y = x.b.copy()      //+
+    let z = x.b             //= E0382 `x.b` was already moved
+    print(y.n + z.n)
+}
+//> 2
+
+=== moves-based-on-type-access-to-field.rs
+fn consume(_s: str) { }
+
+fn touch(_a: &str) { }
+
+fn first(x: [str]) -> str {
+    let mut y = x
+    return y.pop() else { return str("") }
+}
+
+fn main() {
+    let x = [str("hi")]
+    consume(first(x))           //-
+    consume(first(x.copy()))    //+
+    touch(&x[0])                //= E0382 `x` was already moved
+}
+
+=== moves-based-on-type-block-bad.rs
+# The closure is a named function, and the loop of the original ends here.
+struct S { x: E }
+enum E { Foo(S?), Bar([int]), Baz }
+
+fn f(s: &S, g: fn(&S)) {
+    g(s)
+}
+
+fn look(hellothere: &S) {
+    when hellothere.x {     //! E0507 cannot move `E` through a pointer
+    when &hellothere.x {    //+
+        Foo(_) { }
+        Bar(x) { print(x) }
+        Baz { }
+    }
+}
+
+fn main() {
+    let s = S(x: E.Bar([42]))
+    for _ in 0..2 {
+        f(&s, look)
+    }
+}
+//> [42]
+//> [42]
+
+=== moves-based-on-type-capture-clause-bad.rs
+# The closure of the original is a function here, and gets the text.
+import "std/sync"
+
+fn show(x: str) {
+    print(x)
+}
+
+fn main() {
+    let x = str("Hello world!")
+    sync.spawn1(show, x)            //-
+    sync.spawn1(show, x.copy())     //+
+    let _ = sync.wait_all(5000)
+    print(x)                        //= E0382 `x` was already moved
+}
+//> Hello world!
+//> Hello world!
+
+=== moves-based-on-type-capture-clause.rs
+# The closure of the original is a function here, and gets the text.
+import "std/sync"
+
+fn show(x: str) {
+    print(x)
+}
+
+fn main() {
+    let x = str("Hello world!")
+    sync.spawn1(show, x)
+    let _ = sync.wait_all(5000)
+}
+//> Hello world!
+
+=== moves-based-on-type-cyclic-types-issue-4821.rs
+struct List { key: int, next: List? }
+
+fn consume(v: List) -> int {
+    return v.key
+}
+
+fn next(right: List?) -> int {
+    let list = right else { return 0 }
+    return consume(list)
+}
+
+fn foo(node: List) -> int {
+    let r = next(node.next)             //-
+    let r = next(node.next.copy())      //+
+    return consume(node) + r            //= E0382 cannot use `node` because `node.next` was moved out of it
+}
+
+fn main() {
+    print(foo(List(key: 1, next: List(key: 2, next: none))))
+}
+//> 3
+
+=== moves-based-on-type-distribute-copy-over-paren.rs
+struct Foo { f: str }
+
+fn touch(a: &str) {
+    print(a)
+}
+
+fn f00() {
+    let x = str("hi")
+    let _y = Foo(f: x)          //-
+    let _y = Foo(f: x.copy())   //+
+    touch(&x)                   //= E0382 `x` was already moved
+}
+
+fn f05() {
+    let x = str("hi")
+    let _y = Foo(f: (((x))))            //-
+    let _y = Foo(f: (((x).copy())))     //+
+    touch(&x)                           //= E0382 `x` was already moved
+}
+
+fn main() {
+    f00()
+    f05()
+}
+//> hi
+//> hi
+
+=== moves-based-on-type-exprs.rs
+# Without tuples and guards. An `if` or a `match` as a value is `? :` here, so `f30` and `f40` have both texts in the
+# original, and one each here.
+struct Foo { f: str }
+
+fn touch(a: &str) {
+    print(a)
+}
+
+fn first(x: [str]) -> str {
+    let mut y = x
+    return y.pop() else { return str("") }
+}
+
+fn f10() {
+    let x = str("hi")
+    let _y = Foo(f: x)          //-
+    let _y = Foo(f: x.copy())   //+
+    touch(&x)                   //= E0382 `x` was already moved
+}
+
+fn f21() {
+    let x = [1, 2, 3]
+    let _y = [x[0], 3]
+    touch(x.len() == 3 ? "three" : "other")
+}
+
+fn f30(cond: bool) {
+    let x = str("hi")
+    let y = str("ho")
+    let _z = cond ? x : y                   //-
+    let _z = cond ? x.copy() : y.copy()     //+
+    touch(&x)                               //= E0382 `x` may have already been moved
+    touch(&y)                               //+
+}
+
+fn f40(cond: bool) {
+    let x = str("hi")
+    let y = str("ho")
+    let _z = cond ? x : y                   //-
+    let _z = cond ? x.copy() : y.copy()     //+
+    touch(&x)                               //+
+    touch(&y)                               //= E0382 `y` may have already been moved
+}
+
+fn f70() {
+    let x = str("hi")
+    let _y: [str; 1] = [x]          //-
+    let _y: [str; 1] = [x.copy()]   //+
+    touch(&x)                       //= E0382 `x` was already moved
+}
+
+fn f80() {
+    let x = str("hi")
+    let _y = [x]            //-
+    let _y = [x.copy()]     //+
+    touch(&x)               //= E0382 `x` was already moved
+}
+
+fn f100() {
+    let x = [str("hi")]
+    let _y = first(x)           //-
+    let _y = first(x.copy())    //+
+    touch(&x[0])                //= E0382 `x` was already moved
+}
+
+fn f110() {
+    let x = [str("hi")]
+    let _y: [str; 1] = [first(x)]           //-
+    let _y: [str; 1] = [first(x.copy())]    //+
+    touch(&x[0])                            //= E0382 `x` was already moved
+}
+
+fn f120() {
+    let mut x = [str("hi"), str("ho")]
+    x.swap(0, 1)
+    touch(&x[0])
+    touch(&x[1])
+}
+
+fn main() {
+    f10()
+    f21()
+    f30(true)
+    f40(false)
+    f70()
+    f80()
+    f100()
+    f110()
+    f120()
+}
+//> hi
+//> three
+//> hi
+//> ho
+//> hi
+//> ho
+//> hi
+//> hi
+//> hi
+//> hi
+//> ho
+//> hi
+
+=== moves-based-on-type-match-bindings.rs
+# Without a pattern for a struct: the text is taken out by its name.
+struct Foo { f: str }
+
+fn touch(a: &Foo) {
+    print(a.f)
+}
+
+fn main() {
+    let x = Foo(f: str("hi"))
+    let f = x.f             //-
+    let f = x.f.copy()      //+
+    touch(&x)               //= E0382 cannot use `x` because `x.f` was moved out of it
+    print(f)
+}
+//> hi
+//> hi
+
+=== moves-based-on-type-tuple.rs
+struct Num { n: int }
+struct Two { a: Num, b: Num }
+
+fn dup(x: Num) -> Two {
+    return Two(a: x, b: x)          //! E0382 `x` was already moved
+    return Two(a: x.copy(), b: x)   //+
+}
+
+fn main() {
+    let t = dup(Num(n: 3))
+    print(t.a.n, t.b.n)
+}
+//> 3 3
+
+=== nested-loop-moved-value-wrong-continue.rs
+# In the original the two loops stand twice, once written on fewer lines. A loop gives only a pointer to a text in a
+# list in Kraken, so this one takes the texts out. The original has `continue` where `break` is: then Rust names the
+# last line, and Kraken also the comparison and the first `push`, which come after the move in the next round.
+fn main() {
+    let mut foos = [str("a"), str("b")]
+    let bars = ["b"]
+    let mut baz: [str] = []
+    let mut qux: [str] = []
+    while true {
+        let foo = foos.pop() else { break }
+        let mut found = false           //+
+        for bar in &bars {
+            if foo == *bar {
+                baz.push(foo)           //-
+                found = true            //+
+                break
+            }
+        }
+        if found {                      //+
+            baz.push(foo)               //+
+            continue                    //+
+        }                               //+
+        qux.push(foo)                   //= E0382 `foo` may have already been moved
+    }
+    print(baz, qux)
+}
+//> ["b"] ["a"]
+
+=== no-capture-arc.rs
+=== no-reuse-move-arc.rs
+# The closure of the original is a function here, and gets the list.
+import "std/sync"
+import { Shared } from "std/sync"
+
+fn look(arc_v: Shared[[int]]) {
+    assert(arc_v.get()[3] == 4)
+}
+
+fn main() {
+    let v = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let arc_v = sync.shared(v)
+    sync.spawn1(look, arc_v)                    //-
+    sync.spawn1(look, arc_v.clone_handle())     //+
+    print(arc_v.get()[2])                       //= E0382 `arc_v` was already moved
+    let _ = sync.wait_all(5000)
+}
+//> 3
+
+=== recreating-value-in-loop-condition.rs
+# `iter(vec).next()` is `first(vec)` here. The loops that never end in the original end here.
+fn first(x: [str]) -> str? {
+    let mut y = x
+    return y.pop()
+}
+
+fn foo() {
+    let vec = [str("one"), str("two"), str("three")]
+    while true {
+        let item = first(vec) else { break }            //! E0382 `vec` may have already been moved
+        let item = first(vec.copy()) else { break }     //+
+        print(item)
+        if item.len() > 0 { break }
+    }
+}
+
+fn baz() {
+    let vec = [str("one"), str("two"), str("three")]
+    while true {
+        let item = first(vec)           //! E0382 `vec` may have already been moved
+        let item = first(vec.copy())    //+
+        let text = item else { break }
+        print(text)
+        if text.len() > 0 { break }
+    }
+}
+
+fn qux() {
+    let vec = [str("one"), str("two"), str("three")]
+    while true {
+        let item = first(vec) else { continue }         //! E0382 `vec` may have already been moved
+        let item = first(vec.copy()) else { continue }  //+
+        print(item)
+        break
+    }
+}
+
+fn zap() {
+    for _ in 0..2 {
+        let vec = [str("one"), str("two"), str("three")]
+        while true {
+            while true {
+                let item = first(vec) else { continue }         //! E0382 `vec` may have already been moved
+                let item = first(vec.copy()) else { continue }  //+
+                print(item)
+                break
+            }
+            if vec.len() == 3 { break }                         //+
+        }
+    }
+}
+
+fn main() {
+    foo()
+    baz()
+    qux()
+    zap()
+}
+//> three
+//> three
+//> three
+//> three
+//> three
+
+=== suggest-clone.rs
+struct Foo {
+    n: int
+
+    fn foo(self) {
+        print(self.n)
+    }
+}
+
+fn main() {
+    let f = Foo(n: 1)
+    let foo = &f
+    foo.foo()           //! E0507 `.foo()` takes `self` by value, not a borrow
+    foo.copy().foo()    //+
+}
+//> 1
+
+=== use-correct-generic-args-in-borrow-suggest.rs
+fn run[T](_value: T, f: fn()) {
+    f()
+}
+
+fn nothing() {
+    print("called")
+}
+
+fn main() {
+    let value = str("")
+    run(value, nothing)             //-
+    run(value.copy(), nothing)      //+
+    run(value, nothing)             //= E0382 `value` was already moved
+}
+//> called
+//> called
+
+=== use_of_moved_value_clone_suggestions.rs
+import "std/sync"
+import { Shared } from "std/sync"
+
+struct Two[T] { a: T, b: T }
+
+fn duplicate_rc[T](t: Shared[T]) -> Two[Shared[T]] {
+    return Two(a: t, b: t)                  //! E0382 `t` was already moved
+    return Two(a: t.clone_handle(), b: t)   //+
+}
+
+fn main() {
+    let t = duplicate_rc(sync.shared(str("a")))
+    print(t.a.get(), t.b.get())
+}
+//> a a
+
+=== use_of_moved_value_copy_suggestions.rs
+# Kraken has no traits, so the functions that differ only in a trait are left out: these are 4 of the 11 mistakes. Every
+# type can be copied with `.copy()`.
+struct Two[T] { a: T, b: T }
+struct S[T] { t: T }
+
+fn duplicate_t[T](t: T) -> Two[T] {
+    return Two(a: t, b: t)          //! E0382 `t` was already moved
+    return Two(a: t.copy(), b: t)   //+
+}
+
+fn duplicate_opt[T](t: T?) -> Two[T?] {
+    return Two(a: t, b: t)          //! E0382 `t` was already moved
+    return Two(a: t.copy(), b: t)   //+
+}
+
+fn duplicate_custom[T](t: S[T]) -> Two[S[T]] {
+    return Two(a: t, b: t)          //! E0382 `t` was already moved
+    return Two(a: t.copy(), b: t)   //+
+}
+
+fn existing_colon[T](t: T) -> [T] {
+    return [t, t]           //! E0382 `t` was already moved
+    return [t.copy(), t]    //+
+}
+
+fn main() {
+    let a = duplicate_t(str("a"))
+    let b: Two[str?] = duplicate_opt(str("b"))
+    let c = duplicate_custom(S(t: str("c")))
+    print(a.a, b.b else "none", c.b.t, existing_colon(str("d")))
+}
+//> a b c ["d", "d"]
