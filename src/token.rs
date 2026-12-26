@@ -131,6 +131,8 @@ pub enum TokenKind {
     },
     Float {
         value: f64,
+        /// See `Literal::Float` in `ast.rs`.
+        single: f32,
         suffix: Option<FloatSuffix>,
     },
     Char(char),
@@ -299,7 +301,7 @@ impl fmt::Display for TokenKind {
                 Some(suf) => write!(f, "int({value}_{})", suf.as_str()),
                 None => write!(f, "int({value})"),
             },
-            Self::Float { value, suffix } => match suffix {
+            Self::Float { value, suffix, .. } => match suffix {
                 Some(suf) => write!(f, "float({value}_{})", suf.as_str()),
                 None => write!(f, "float({value})"),
             },

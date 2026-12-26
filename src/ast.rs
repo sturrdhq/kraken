@@ -430,6 +430,16 @@ impl Expr {
         matches!(&self.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
     }
 
+    /// The type that `self as ty` gives `self` from the start: a decimal literal becomes an `f32` in one step,
+    /// not by way of `f64`.
+    pub fn cast_expects<T>(&self, ty: T) -> Option<T> {
+        match &self.kind {
+            ExprKind::Literal(Literal::Float { suffix: None, .. }) => Some(ty),
+            ExprKind::Unary { op: UnaryOp::Neg, expr } => expr.cast_expects(ty),
+            _ => None,
+        }
+    }
+
     /// The block of `let x = value else { .. }`, if this is what comes after the `=`. New values made for `value` are
     /// closed before it. With `else e { .. }`, `e` can point into them, so they stay until the block is done.
     pub fn let_else_block(&self) -> Option<&Block> {
@@ -704,6 +714,8 @@ pub enum Literal {
     },
     Float {
         value: f64,
+        /// The nearest `f32` to the number in the source. It isn't always `value as f32`, which rounds twice.
+        single: f32,
         suffix: Option<FloatSuffix>,
     },
     Char(char),
@@ -881,7 +893,7 @@ fn fmt_literal(lit: &Literal) -> String {
             Some(s) => format!("{value}{}", s.as_str()),
             None => value.to_string(),
         },
-        Literal::Float { value, suffix } => match suffix {
+        Literal::Float { value, suffix, .. } => match suffix {
             Some(s) => format!("{value}{}", s.as_str()),
             None => format!("{value:?}"),
         },

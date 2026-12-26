@@ -14,6 +14,8 @@ pub const SOURCE: &[u8] = include_bytes!("sqlite/sqlite3.c");
 pub const FLAGS: &[&str] = &[
     "-std=c11",
     "-fwrapv",
+    // So a search ranks its results with the same numbers on every processor. See `c_flags`.
+    "-ffp-contract=off",
     "-O2",
     // Several tasks can share a connection.
     "-DSQLITE_THREADSAFE=1",

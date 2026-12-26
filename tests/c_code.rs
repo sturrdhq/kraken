@@ -402,6 +402,25 @@ fn main() {
     assert_eq!(project.run(&["run", "main.kr"]), "before\n");
 }
 
+/// The linker drops code that nothing uses, but not what only C calls, or what runs before the program.
+#[test]
+fn c_code_that_only_c_uses_stays() {
+    let program = "extern \"C\" from \"steps.h\" {\n    fn answer() -> i32\n}\nfn main() {\n    print(answer())\n}\n";
+    let project = Project::new(&[
+        ("kraken.toml", "[package]\nname = \"steps\"\nversion = \"0.1.0\"\n\n[c]\nsources = [\"c/steps.c\", \"c/more.c\"]\ninclude = [\"c\"]\n"),
+        ("c/steps.h", "int answer(void);\nint add_one(int n);\nextern int ready;\n"),
+        ("c/steps.c", "#include \"steps.h\"\nstatic int (*const steps[])(int) = {add_one};\nint answer(void) { return steps[0](ready); }\n"),
+        ("c/more.c", "#include \"steps.h\"\nint ready;\n__attribute__((constructor)) static void start(void) { ready = 41; }\nint add_one(int n) { return n + 1; }\n"),
+        ("src/main.kr", program),
+    ]);
+    for program in [program.to_string(), with_more_functions(program)] {
+        project.write("src/main.kr", &program);
+        for mode in ["--debug", "--release"] {
+            assert_eq!(project.run(&["run", mode]), "42\n", "{mode}");
+        }
+    }
+}
+
 #[test]
 fn tests_can_call_c() {
     let test = "\ntest \"C\" {\n    assert(half(3.0) == 1.5)\n    assert(TWICE(4) == 8)\n}\n";

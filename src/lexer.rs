@@ -822,18 +822,7 @@ impl<'a> Lexer<'a> {
                     }
                 },
             };
-            match digits.parse::<f64>() {
-                Ok(value) => {
-                    let overflows = !value.is_finite()
-                        || (suffix == Some(FloatSuffix::F32) && !(value as f32).is_finite());
-                    if overflows {
-                        self.float_too_large(suffix, start);
-                    } else {
-                        self.push(TokenKind::Float { value, suffix }, start, self.pos);
-                    }
-                }
-                Err(_) => self.error("invalid floating-point literal", start, self.pos),
-            }
+            self.push_float(&digits, suffix, start);
             return;
         }
 
@@ -841,25 +830,7 @@ impl<'a> Lexer<'a> {
         if let Some(s) = suffix_text
             && let Some(fs) = FloatSuffix::from_str(s)
         {
-            match digits.parse::<f64>() {
-                Ok(value) => {
-                    let overflows = !value.is_finite()
-                        || (fs == FloatSuffix::F32 && !(value as f32).is_finite());
-                    if overflows {
-                        self.float_too_large(Some(fs), start);
-                    } else {
-                        self.push(
-                            TokenKind::Float {
-                                value,
-                                suffix: Some(fs),
-                            },
-                            start,
-                            self.pos,
-                        );
-                    }
-                }
-                Err(_) => self.error("invalid floating-point literal", start, self.pos),
-            }
+            self.push_float(&digits, Some(fs), start);
             return;
         }
 
@@ -880,6 +851,16 @@ impl<'a> Lexer<'a> {
             Ok(value) => self.push(TokenKind::Int { value, suffix }, start, self.pos),
             Err(_) => self.error("integer literal does not fit in 128 bits", start, self.pos),
         }
+    }
+
+    fn push_float(&mut self, digits: &str, suffix: Option<FloatSuffix>, start: usize) {
+        let (Ok(value), Ok(single)) = (digits.parse::<f64>(), digits.parse::<f32>()) else {
+            return self.error("invalid floating-point literal", start, self.pos);
+        };
+        if !value.is_finite() || (suffix == Some(FloatSuffix::F32) && !single.is_finite()) {
+            return self.float_too_large(suffix, start);
+        }
+        self.push(TokenKind::Float { value, single, suffix }, start, self.pos);
     }
 
     fn float_too_large(&mut self, suffix: Option<FloatSuffix>, start: usize) {
@@ -1272,14 +1253,17 @@ mod tests {
                 },
                 TokenKind::Float {
                     value: 2.75,
+                    single: 2.75,
                     suffix: None
                 },
                 TokenKind::Float {
                     value: 0.015,
+                    single: 0.015,
                     suffix: Some(FloatSuffix::F32)
                 },
                 TokenKind::Float {
                     value: 10.0,
+                    single: 10.0,
                     suffix: Some(FloatSuffix::F64)
                 },
                 TokenKind::Int {
