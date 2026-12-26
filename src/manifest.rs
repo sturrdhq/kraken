@@ -6,6 +6,7 @@ use std::{env, iter};
 
 use crate::OverflowMode;
 use crate::ast::Program;
+use crate::c_code;
 use crate::diagnostics::{Failure, suggest_similar, to_json, why_unreadable};
 use crate::json::Json;
 use crate::lint::{Severity, Style};
@@ -25,6 +26,7 @@ pub struct Manifest {
     /// The file with `fn main`.
     pub entry: PathBuf,
     pub overflow: Option<OverflowMode>,
+    pub c: c_code::Settings,
 }
 
 /// The folder of the project that the current folder is in, such as `..`. Empty for the current folder.
@@ -32,6 +34,15 @@ pub fn find_root() -> Option<PathBuf> {
     let here = env::current_dir().ok()?;
     let up = here.ancestors().position(|folder| folder.join(FILE).is_file())?;
     Some(iter::repeat_n("..", up).collect())
+}
+
+/// The folder of the project that a file is in. The path is short if that is the project of the current folder.
+pub fn root_of(file: &Path) -> Option<PathBuf> {
+    let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let folder = folder.canonicalize().ok()?;
+    let root = folder.ancestors().find(|folder| folder.join(FILE).is_file())?;
+    let here = find_root().filter(|here| Path::new(".").join(here).canonicalize().is_ok_and(|here| here == *root));
+    here.or_else(|| Some(root.to_path_buf()))
 }
 
 /// Why a project can't be used.
@@ -142,6 +153,7 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
         return Ok(Manifest {
             name: settings.name.to_string(),
             overflow: settings.overflow,
+            c: settings.c,
             entry,
             root,
         });
@@ -168,6 +180,7 @@ struct Settings<'a> {
     name: &'a str,
     entry: Option<&'a str>,
     overflow: Option<OverflowMode>,
+    c: c_code::Settings,
 }
 
 /// Looks for the settings in the tables, and collects everything that is wrong with them.
@@ -207,6 +220,8 @@ impl<'a> Reader<'a> {
             }
         }
 
+        let c = self.table("c").map(|c| self.c_settings(root, c)).unwrap_or_default();
+
         let package = package?;
         self.check_keys(package, "package", &["name", "version", "edition", "entry"]);
         for required in ["name", "version"] {
@@ -237,7 +252,40 @@ impl<'a> Reader<'a> {
             name,
             entry: entry.map(|(entry, _)| entry),
             overflow,
+            c,
         })
+    }
+
+    /// What `[c]` says about the C code in a program.
+    fn c_settings(&mut self, root: &Path, table: &'a Table) -> c_code::Settings {
+        self.check_keys(table, "c", &["link", "sources", "include", "folders"]);
+        let mut link = Vec::new();
+        for (name, span) in self.strings(table, "link") {
+            let short = name.strip_prefix("lib").unwrap_or(name).split('.').next().unwrap_or(name);
+            if name.is_empty() || name.starts_with('-') || name.contains(['/', '\\', '.']) || name.contains(char::is_whitespace) {
+                let mistake = Diagnostic::error("`link` needs only the name of a library", span).with_code("wrong-value");
+                let help = (name.contains('.') && !short.is_empty() && !short.contains('/')).then(|| format!("write `\"{short}\"`"));
+                self.mistakes.push(mistake.with_help(help.unwrap_or("write a name such as `\"sqlite3\"`".to_string())));
+            }
+            link.push(name.to_string());
+        }
+        let mut paths = |key: &str, is_folder: bool| {
+            let mut found = Vec::new();
+            for (written, span) in self.strings(table, key) {
+                let path = path_of(root, written);
+                let shown = path.display();
+                if written.is_empty() || is_folder && !path.is_dir() {
+                    self.wrong("wrong-value", format!("the folder `{shown}` in `{key}` does not exist"), span);
+                } else if !is_folder && !path.is_file() {
+                    self.wrong("wrong-value", format!("the file `{shown}` in `{key}` does not exist"), span);
+                } else if !is_folder && path.extension().is_none_or(|end| end != "c") {
+                    self.wrong("wrong-value", format!("`{key}` can only have `.c` files"), span);
+                }
+                found.push(path);
+            }
+            found
+        };
+        c_code::Settings { sources: paths("sources", false), include: paths("include", true), folders: paths("folders", true), link }
     }
 
     fn check_entry(&mut self, root: &Path, entry: &str, span: Span) {
@@ -280,10 +328,29 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The texts in a list, each with its place.
+    fn strings(&mut self, table: &'a Table, name: &str) -> Vec<(&'a str, Span)> {
+        let Some(entry) = table.get(name) else {
+            return Vec::new();
+        };
+        let Value::List(items) = &entry.value else {
+            self.wrong("wrong-value", format!("`{name}` must be a list of strings, such as `[\"a\", \"b\"]`"), entry.span);
+            return Vec::new();
+        };
+        let mut texts = Vec::new();
+        for (item, span) in items {
+            match item {
+                Value::Str(text) => texts.push((&text[..], *span)),
+                _ => self.wrong("wrong-value", format!("`{name}` can only have strings"), *span),
+            }
+        }
+        texts
+    }
+
     // A setting with a typing mistake in its name would have no effect, so unknown names are mistakes.
 
     fn check_top(&mut self) {
-        let known = ["package", "build", "dependencies"];
+        let known = ["package", "build", "c", "dependencies"];
         for entry in &self.toml[0].entries {
             if known.contains(&entry.name.as_str()) {
                 continue;
@@ -367,8 +434,8 @@ fn split_at_first(text: &str, mark: char) -> (&str, Option<&str>) {
 
 // --- TOML ---
 //
-// This follows TOML 1.0, with the same rules as `stdlib/toml/parse.kr`. Only texts and tables keep their
-// value, because no setting is anything else.
+// This follows TOML 1.0, with the same rules as `stdlib/toml/parse.kr`. Only texts, lists and tables
+// keep their value, because no setting is anything else.
 
 /// Tables and arrays inside each other. More could overflow the stack.
 const MAX_LEVEL: usize = 128;
@@ -419,7 +486,9 @@ enum Value {
     Tables(usize),
     /// `{ a = 1 }`, to which nothing can be added.
     Inline(usize),
-    /// A number, a date, `true`, `false` or an array.
+    /// `[1, 2]`, with the place of each value.
+    List(Vec<(Value, Span)>),
+    /// A number, a date, `true` or `false`.
     Other,
 }
 
@@ -511,7 +580,7 @@ impl Parser<'_> {
                 Ok(index)
             }
             Some(value) => {
-                let is_table = !matches!(value, Value::Str(_) | Value::Other);
+                let is_table = !matches!(value, Value::Str(_) | Value::List(_) | Value::Other);
                 Err(self.twice(table, &key, around.len(), is_table))
             }
         }
@@ -642,20 +711,23 @@ impl Parser<'_> {
         self.check_level(level, self.here())?;
         let open = self.here();
         self.skip(b'[');
+        let mut items = Vec::new();
         loop {
             let from = self.at;
             self.skip_lines()?;
             if self.skip(b']') {
-                return Ok(Value::Other);
+                return Ok(Value::List(items));
             }
             if self.is_unclosed(from) {
                 return Err(mistake("unclosed `[`", open));
             }
-            self.value(level)?;
+            let start = self.at;
+            let value = self.value(level)?;
+            items.push((value, Span::new(start, self.at)));
             let from = self.at;
             self.skip_lines()?;
             if self.skip(b']') {
-                return Ok(Value::Other);
+                return Ok(Value::List(items));
             }
             if !self.skip(b',') {
                 let is_header = self.next() == Some(b'[') && self.text[from..self.at].contains('\n');
@@ -1172,6 +1244,15 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ("[[tool]]", "unknown table `[tool]` >[[tool]]<"),
             ("[dependencies]\nhttp = '1'\njson = '1'", "dependencies are not supported yet >http<"),
             ("[dependencies.http]", "dependencies are not supported yet >[dependencies.http]<"),
+            ("[c]\nlink = 'z'", "`link` must be a list of strings, such as `[\"a\", \"b\"]` >'z'<"),
+            ("[c]\nlink = ['z', 1]", "`link` can only have strings >1<"),
+            ("[c]\nlink = ['-lz']", "`link` needs only the name of a library >'-lz'< (write a name such as `\"sqlite3\"`)"),
+            ("[c]\nlink = ['libz.a']", "`link` needs only the name of a library >'libz.a'< (write `\"z\"`)"),
+            ("[c]\nlink = ['']", "`link` needs only the name of a library >''< (write a name such as `\"sqlite3\"`)"),
+            ("[c]\nsources = ['a.c']", "the file `/no-such-folder/a.c` in `sources` does not exist >'a.c'<"),
+            ("[c]\ninclude = ['a']", "the folder `/no-such-folder/a` in `include` does not exist >'a'<"),
+            ("[c]\nfolders = ['a']", "the folder `/no-such-folder/a` in `folders` does not exist >'a'<"),
+            ("[c]\nlibs = ['z']", "unknown key `libs` in `[c]` >libs<"),
         ] {
             assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
         }
@@ -1385,7 +1466,11 @@ k = 'last'
         ] {
             assert_eq!(find(path), Value::Str(text.to_string()), "{path}");
         }
-        assert_eq!((find("n"), find("n2")), (Value::Other, Value::Other));
+        let Value::List(values) = find("n") else { panic!("`n` is a list") };
+        assert_eq!(values.len(), 7);
+        assert!(matches!(&values[6].0, Value::List(inner) if inner.len() == 2));
+        assert!(values[..6].iter().all(|(value, _)| *value == Value::Other));
+        assert_eq!(find("n2"), Value::Other);
         assert!(matches!((find("p/q"), find("t/w")), (Value::Table(_), Value::Inline(_))));
     }
 }

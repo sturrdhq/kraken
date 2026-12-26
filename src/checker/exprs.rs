@@ -737,6 +737,10 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     Type::Error => ExprInfo::error(),
+                    Type::CPtr { .. } => {
+                        self.report(c_types::only_c_reads(&info.ty, span));
+                        ExprInfo::error()
+                    }
                     other => {
                         self.error(
                             format!("cannot dereference non-pointer type `{other}`"),

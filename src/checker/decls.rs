@@ -64,7 +64,9 @@ impl<'p> ProgramChecker<'p> {
         self.resolve_declarations(program);
         self.resolve_consts(program);
         for f in program.items.iter().flat_map(Item::functions) {
-            if !self.is_generic(f) {
+            if f.is_c {
+                self.check_c_signature(f);
+            } else if !self.is_generic(f) {
                 self.resolve_from_clauses(f);
                 self.check_fn_types_of(f);
             }
@@ -97,7 +99,7 @@ impl<'p> ProgramChecker<'p> {
             {
                 continue;
             }
-            if !self.is_generic(f) {
+            if !self.is_generic(f) && !f.is_c {
                 checked.extend(self.check_function(f, &HashMap::new()));
             }
         }
@@ -126,12 +128,16 @@ impl<'p> ProgramChecker<'p> {
                         self.error(message, s.name.span);
                         continue;
                     }
-                    if !self.is_first_type(&s.name) {
+                    // A second struct of C with the same name is reported with the imports.
+                    if s.is_c && self.registry.type_places.contains_key(&s.name.name) || !self.is_first_type(&s.name) {
                         continue;
                     }
                     if !s.type_params.is_empty() {
                         self.add_generic_type(&s.name, &s.type_params, item);
                         continue;
+                    }
+                    if s.is_c {
+                        self.registry.c_structs.insert(s.name.name.clone());
                     }
                     self.registry.structs.insert(
                         s.name.name.clone(),
@@ -165,7 +171,7 @@ impl<'p> ProgramChecker<'p> {
                         },
                     );
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
         }
     }
@@ -225,7 +231,7 @@ impl<'p> ProgramChecker<'p> {
                     }
                 }
                 Item::Fn(f) => self.declare_fn(f, &[], &mut seen_fns),
-                Item::Const(_) | Item::Test(_) => {}
+                Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
         }
     }
@@ -395,6 +401,9 @@ impl<'p> ProgramChecker<'p> {
             }
         }
 
+        if f.is_c {
+            self.registry.c_functions.insert(key.clone());
+        }
         self.registry.functions.insert(
             key.clone(),
             FnSig {
@@ -446,7 +455,7 @@ impl<'p> ProgramChecker<'p> {
                 let fields = e.variants.iter().flat_map(|v| &v.fields);
                 self.check_fn_types(&e.name.name, fields.map(|f| &f.ty));
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
         }
     }
 
@@ -521,7 +530,7 @@ impl<'p> ProgramChecker<'p> {
                         self.report(found);
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
         }
 
@@ -564,7 +573,7 @@ impl<'p> ProgramChecker<'p> {
                         .with_note("a value of this type can never be constructed");
                     self.report(found);
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
         }
     }
@@ -670,7 +679,7 @@ impl<'p> ProgramChecker<'p> {
                         }
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
         }
         for f in items.iter().flat_map(Item::functions) {
@@ -1060,6 +1069,9 @@ pub(super) fn resolve_type_with_registry(
                 }
             } else if name == REPORTED {
                 Type::Error
+            } else if registry.c_structs.contains(name) {
+                diagnostics.push(c_types::struct_without_pointer(name, te.span));
+                Type::Error
             } else if registry.structs.contains_key(name) {
                 Type::Struct(name.clone())
             } else if registry.enums.contains_key(name) {
@@ -1133,6 +1145,13 @@ pub(super) fn resolve_type_with_registry(
         TypeKind::Ref { mutable, inner } => {
             let resolved = resolve_type_with_registry(registry, inner, false, diagnostics);
             Type::make_ref(*mutable, resolved)
+        }
+        TypeKind::CPtr { mutable, inner } => {
+            let behind = match &inner.kind {
+                TypeKind::Named(name) if registry.c_structs.contains(name) => Type::Struct(name.clone()),
+                _ => resolve_type_with_registry(registry, inner, true, diagnostics),
+            };
+            c_types::pointer_type(registry, *mutable, behind, inner.span, diagnostics)
         }
         TypeKind::Optional(inner) => Type::Optional(Box::new(resolve_type_with_registry(
             registry,
