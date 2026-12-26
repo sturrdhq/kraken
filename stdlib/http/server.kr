@@ -15,11 +15,11 @@ pub struct ServerConfig {
     // reads. But the system can wait until the other side has read 1 to 2 MB before it says so. So this has to be
     // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
-    // How many bytes all responses together can have that wait because their visitors read too slowly. Above it, the
-    // server closes the connections of those who have shown no progress for the longest time, but only after at least
-    // 2 seconds without any. If nobody is that silent, a new large response becomes a 503. The system reports only in
-    // steps of up to 1 to 2 MB what somebody has read, so a very slow visitor can look silent too. What
-    // `Response.shared_file` sends doesn't count, because it is in memory only once.
+    // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
+    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for the
+    // longest time, but only after at least 2 seconds without any. If nobody is that silent, a new large response or
+    // request becomes a 503. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a very slow
+    // visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory only once.
     pub max_waiting_bytes: usize
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.
@@ -339,12 +339,21 @@ struct Visitor[A] {
     quiet_since: int
 }
 
-/// A visitor with a part of a request. It waits for the rest without a task too. Otherwise, many of them could take
-/// all tasks, and nobody else would get an answer.
+/// A visitor while a task answers their requests.
 struct Half[A] {
     visitor: Visitor[A]
     reader: RequestReader
     // When the whole request has to be there, in nanoseconds.
+    ends_at: int
+    // It keeps the place for a part of a request that has waited before.
+    ticket: Ticket?
+}
+
+/// A visitor with a part of a request. It waits for the rest without a task too. Otherwise, many of them could take
+/// all tasks, and nobody else would get an answer.
+struct Unfinished[A] {
+    visitor: Visitor[A]
+    ticket: Ticket
     ends_at: int
 }
 
@@ -406,9 +415,9 @@ struct Unsent {
 }
 
 /// A visitor who has to read before the rest of an answer can be sent. It waits without a task too, for the same
-/// reason as `Half`.
+/// reason as `Unfinished`.
 struct Reading[A] {
-    half: Half[A]
+    visitor: Visitor[A]
     ticket: Ticket
     // When they must have read something, in nanoseconds.
     ends_at: int
@@ -510,12 +519,12 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     let config = &visitor.site.get().config
     let reader = RequestReader.new(config.limits.copy())
     let ends_at = now + config.read_timeout_ms * 1000000
-    go_on_with(stream, Half(visitor: visitor, reader: reader, ends_at: ends_at), true, is_busy)
+    let half = Half(visitor: visitor, reader: reader, ends_at: ends_at, ticket: none)
+    go_on_with(stream, half, true, is_busy)
 }
 
 /// Starts when the rest of a request arrives, or when it took too long.
-fn go_on_with_half[A](stream: net.TcpStream, half: Half[A], reason: WakeReason) {
-    let mut half = half
+fn go_on_with_part[A](stream: net.TcpStream, part: Unfinished[A], reason: WakeReason) {
     let mut is_ready = false
     when reason {
         Ready { is_ready = true }
@@ -523,6 +532,18 @@ fn go_on_with_half[A](stream: net.TcpStream, half: Half[A], reason: WakeReason) 
         Stopped {}
         _ { return }
     }
+    let config = &part.visitor.site.get().config
+    let load = part.ticket.take() else {
+        // Others needed the room.
+        refuse(stream, config)
+        return
+    }
+    let mut half = Half(
+        visitor: part.visitor,
+        reader: load.reader,
+        ends_at: part.ends_at,
+        ticket: part.ticket,
+    )
     if !half.reader.has_started() {
         // There was only an empty line, so the request itself starts now, or never.
         stream.wait(0) else _ { return }
@@ -556,7 +577,19 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
         RestOfRequest {
             // There is room for much more in it, and somebody can stay like this for long.
             half.reader.input = half.reader.input.copy()
-            stream.park_with(ms_until(half.ends_at, now), half, go_on_with_half[A]) else _ {
+            let site = half.visitor.site.get()
+            let load = Load(reader: half.reader, unsent: none)
+            let kept = half.ticket
+            let mut ticket = kept else reserve(&site.waiting, load.size()) else {
+                refuse(stream, &site.config)
+                return
+            }
+            if !ticket.put_back(load, true, now) {
+                refuse(stream, &site.config)
+                return
+            }
+            let part = Unfinished(visitor: half.visitor, ticket: ticket, ends_at: half.ends_at)
+            stream.park_with(ms_until(part.ends_at, now), part, go_on_with_part[A]) else _ {
                 return
             }
         }
@@ -565,10 +598,11 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             let moving_ms = limit_ms < 4 * MOVING_MS ? limit_ms / 4 : MOVING_MS
             let from = unsent.sent
             let waiting = &half.visitor.site.get().waiting
-            let mut ticket = ticket else reserve(waiting, unsent.own_size()) else { return }
-            ticket.put_back(unsent, true, now)
+            let load = Load(reader: half.reader, unsent: unsent)
+            let mut ticket = ticket else reserve(waiting, load.size()) else { return }
+            if !ticket.put_back(load, true, now) { return }
             let reading = Reading(
-                half: half,
+                visitor: half.visitor,
                 ticket: ticket,
                 ends_at: now + limit_ms * 1000000,
                 from: from,
@@ -586,13 +620,28 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
     }
 }
 
+/// Tells a visitor that there is no room for the rest of their request.
+fn refuse(stream: net.TcpStream, config: &ServerConfig) {
+    let mut stream = stream
+    let response = Response.error(Status.ServiceUnavailable)
+    let mut date = Date(second: -1, text: str(""))
+    let start = response.start(false, date.text_for(&response, config))
+    let left = send(&mut stream, start, response, false, false) else _ { return }
+    if left.is_some() { return }
+    stream.shutdown_write() else _ { return }
+    leave(stream, clock.monotonic_ns() + LAST_MS * 1000000, WakeReason.Ready)
+}
+
 /// Starts when there is room for more of an answer, or when nobody has read enough for too long.
 fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: WakeReason) {
     let mut stream = stream
     let mut reading = reading
-    let limit_ms = reading.half.visitor.site.get().config.write_timeout_ms
+    let limit_ms = reading.visitor.site.get().config.write_timeout_ms
     // If it isn't there any more, others needed the room.
-    let mut unsent = reading.ticket.take() else { return }
+    let load = reading.ticket.take() else { return }
+    let reader = load.reader
+    let rest = load.unsent
+    let mut unsent = rest else { return }
     let mut is_done = false
     when reason {
         Ready | TimedOut { is_done = unsent.send_some(&mut stream) else _ { return } }
@@ -610,7 +659,7 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         // The system can take a few KB more from time to time, although nobody reads.
         let moved = sent - reading.shown >= PART_BYTES
         if moved { reading.shown = sent }
-        reading.ticket.put_back(unsent, moved, now)
+        if !reading.ticket.put_back(Load(reader: reader, unsent: unsent), moved, now) { return }
         if reading.is_moving {
             reading.from = sent
             reading.is_moving = now < reading.moves_until
@@ -626,8 +675,8 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         }
         return
     }
-    let mut half = reading.half
     reading.ticket.close()
+    let mut half = Half(visitor: reading.visitor, reader: reader, ends_at: 0, ticket: none)
     if !keep_open || net.stopping() {
         wait_for(stream, half, Next.End)
     } else if half.reader.has_started() {
@@ -699,6 +748,7 @@ fn answer_all[A](
             Part { return Next.RestOfRequest }
             Left { return Next.Nothing }
         }
+        half.ticket = none
         let is_head = request.method == Method.Head
         request.peer_ip = stream.peer_ip.copy()
         // If the function has a panic, only this visitor notices.

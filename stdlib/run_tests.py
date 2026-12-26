@@ -50,6 +50,7 @@ import atexit
 import base64
 import binascii
 import bisect
+import collections
 import concurrent.futures
 import csv
 import ctypes
@@ -4948,6 +4949,37 @@ def waiting_limit(program):
         problem = problem or f"{whole} of 40 visitors who began to read late got all small answers"
     for visitor in visitors:
         visitor.close()
+    problem = server.stop() or problem
+    if problem:
+        return problem
+
+    # Parts of requests count too. 22 of these have room, and a normal request in two parts always has.
+    server = RunningServer(program, waiting=20_000_000)
+    start = time.monotonic()
+    visitors = [server.connect() for _ in range(40)]
+    for visitor in visitors:
+        try:
+            visitor.sendall(b"POST /echo/a HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 1000000\r\n\r\n" + b"x" * 900_000)
+        except OSError:
+            pass  # It has got its 503 already.
+    with server.connect() as visitor:
+        visitor.sendall(b"GET /echo/b HT")
+        time.sleep(0.2)
+        visitor.sendall(b"TP/1.0\r\n\r\n")
+        if not receive_all(visitor).endswith(b"GET b  127.0.0.1 0\n"):
+            problem = "a wrong answer to a request in two parts while too many others wait"
+    is_soon = time.monotonic() - start < 1.9
+    codes = collections.Counter()
+    for visitor in visitors:
+        try:
+            visitor.sendall(b"x" * 100_000)
+        except OSError:
+            pass
+        codes[receive_until_closed(visitor)[9:12]] += 1
+        visitor.close()
+    # A 503 can get lost if the server closes the connection while this program still sends.
+    if is_soon and codes[b"200"] != 22 or not codes[b"503"]:
+        problem = problem or f"40 large requests that waited got {dict(codes)} instead of 22 with 200"
     return server.stop() or problem
 
 
