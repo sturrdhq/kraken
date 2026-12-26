@@ -4,8 +4,8 @@
 use super::Fix;
 use crate::analysis::{Analysis, Kind, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
-    Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind, Item,
-    Program, Stmt, StmtKind, TypeKind, UnaryOp,
+    BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind,
+    Item, Program, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
 };
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -561,7 +561,7 @@ impl<'a> Repair<'a> {
         // One label is about the value itself, and the other one about the variable.
         let mut labels = error.labels.iter().map(|label| label.span);
         let name = labels.find(|at| *at != error.span)?;
-        let mut statement = None;
+        let (mut statement, mut statements) = (None, Vec::new());
         // The parts around the new value, as in `keep().names[0]`, up to the first call.
         let (mut around, mut is_part, mut changes) = (Vec::new(), false, false);
         self.each_around(error.span, &mut |node| match node {
@@ -569,20 +569,30 @@ impl<'a> Repair<'a> {
                 let is_it =
                     matches!(&stmt.kind, StmtKind::Let { name: own, .. } if own.span == name);
                 statement = statement.or(is_it.then_some(stmt));
+                if has(stmt.span, new.span) && !is_it {
+                    statements.push(stmt);
+                }
             }
             Node::Expr(expr) if has(expr.span, new.span) => around.push(expr),
             Node::Expr(_) => {}
         });
+        let statement = statement?;
         let StmtKind::Let {
             name: own,
             ty,
             value,
             ..
-        } = &statement?.kind
+        } = &statement.kind
         else {
             return None;
         };
-        let start = statement?.span.start;
+        // The `let` of `if let x = f(); x < 50 { .. }` has no place in front of it, only the whole `if` does.
+        let is_in_if = self.tokens_before(statement.span.start).next() == Some(&TokenKind::If);
+        let whole = match is_in_if {
+            true => statements.pop()?,
+            false => statement,
+        };
+        let start = whole.span.start;
         let inside = self.without_parens(new.span);
         let is_whole = value
             .behind_ref()
@@ -595,11 +605,13 @@ impl<'a> Repair<'a> {
                 edits: of_type.into_iter().chain([own_value]).collect(),
             });
         }
-        // In front of the statement, the value would always be made.
+        // In front of the statement, the value would always be made, and only once.
         let mut parts = around
             .iter()
-            .filter(|expr| has(value.span, expr.span) && expr.span != new.span);
-        if parts.any(|expr| runs_sometimes(expr, new.span)) {
+            .filter(|expr| has(whole.span, expr.span) && expr.span != new.span);
+        if parts.any(|expr| runs_sometimes(expr, new.span))
+            || matches!(whole.kind, StmtKind::While { .. })
+        {
             return None;
         }
         let mut place = new;
@@ -975,7 +987,11 @@ fn runs_sometimes(expr: &Expr, part: Span) -> bool {
         | ExprKind::When {
             scrutinee: first, ..
         } => first,
-        ExprKind::Block(_) => return true,
+        // `if let x = f(); x < 50 { .. }`
+        ExprKind::Block(block) => match block.if_let().map(|(first, _)| &first.kind) {
+            Some(StmtKind::Let { value, .. }) => value,
+            _ => return true,
+        },
         _ => return false,
     };
     !has(always.span, part)
@@ -1914,6 +1930,22 @@ mod tests {
                 kept("value"),
                 "fn main() { let value = keep(); let x: &str = &value.text; print(x) }",
             ),
+            // In front of the whole `if`.
+            (
+                "fn main() {\n    if let a = keep().view(); a.len() > 0 { print(a) } else { print(1) }\n}",
+                kept("value"),
+                "fn main() {\n    let value = keep()\n    if let a = value.view(); a.len() > 0 { print(a) } else { print(1) }\n}",
+            ),
+            (
+                "fn main() {\n    let n = if let a = keep().names.get(0) else { return }; a.len() > 0 { 1 } else { 2 }\n    print(n)\n}",
+                kept("value"),
+                "fn main() {\n    let value = keep()\n    let n = if let a = value.names.get(0) else { return }; a.len() > 0 { 1 } else { 2 }\n    print(n)\n}",
+            ),
+            (
+                "fn main() { while true { if let a = keep().view(); a.len() > 0 { print(a) }; break } }",
+                kept("value"),
+                "fn main() { while true { let value = keep(); if let a = value.view(); a.len() > 0 { print(a) }; break } }",
+            ),
             // The variable of the `let` itself has the name.
             (
                 "fn main() { let value = keep().view(); print(value) }",
@@ -1943,6 +1975,15 @@ mod tests {
             let code =
                 format!("fn f(c: bool, o: &str?) {{ let x = {value}; print(x) }}\nfn main() {{}}");
             assert_eq!(answers(&format!("{more}{code}")), [], "{value}");
+        }
+        for line in [
+            "if n > 1 { print(n) } else if let a = keep().view(); a.len() > 0 { print(a) }",
+            "if let b = 1; n > b { print(n) } else if let a = keep().view(); a.len() > 0 { print(a) }",
+            "while (if let a = keep().view(); a.len() > 5 { true } else { false }) { print(n) }",
+            "print(n > 1 ? (if let a = keep().view(); a.len() > 5 { 1 } else { 2 }) : 3)",
+        ] {
+            let code = format!("fn f(n: int) {{ {line} }}\nfn main() {{}}");
+            assert_eq!(answers(&format!("{more}{code}")), [], "{line}");
         }
     }
 
