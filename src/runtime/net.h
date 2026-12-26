@@ -820,9 +820,10 @@ KR_UNUSED static int kr_net_write_some(int fd, KrStrView first, KrStrView rest, 
 
 /* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
  * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
- * take at least `part` bytes within the limit. The system can report room late, after the other side
- * has read 1 to 2 MB, so the limit has to be long enough for that. After an error, some of it may
- * have been sent, so the connection is of no more use. */
+ * take at least `part` bytes within the limit. What goes out before the early try only counts if it is
+ * a whole part, see KrNetPace. The system can report room late, after the other side has read 1 to 2 MB,
+ * so the limit has to be long enough for that. After an error, some of it may have been sent, so the
+ * connection is of no more use. */
 KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     if (part == 0) return EINVAL;
     KrNetPace pace = kr_net_pace(part, timeout_ms);
