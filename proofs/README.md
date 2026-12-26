@@ -111,6 +111,7 @@ accepted program never does any of that either. Only the value in a mutex can be
 
 - **How it is modelled.** A number takes the place of the field, and the type of the variable says so. So the checker sees
   from the type which fields are gone. At the end of the block, the struct is freed as usual, and a number is nothing to free.
+  It also forgets what the pointers in the old value depended on. Otherwise that list gets longer in every round of a loop.
 - **A field that only one branch moves.** Kraken has a flag for each moved field at run time (`src/parts.rs`). In the small language,
   such a field is a `T?` from then on, and its tag is the flag: `none` once the value was moved. After the `if`, the field can't be
   used, because nobody knows if it is there. It can get a new value: then the old one is freed, if there still is one.
@@ -300,6 +301,8 @@ accepts it. The proven checker should accept it too.
   index was too large. `timeout` is for a program with more steps than the test allows.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 - `fault` or `leak` next to `reject` means that the compiler accepts a program with a real memory error.
+- `SLOW proof` means that the proven checker needs over 20 seconds of computing time for that program. It says nothing about
+  the program, but the checker should be fixed.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each other. They loop
 over lists, often keep the items, and use them after the loop. They also call `replace`, `insert`, `append`, `remove`,
