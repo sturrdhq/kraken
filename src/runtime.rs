@@ -390,9 +390,9 @@ typedef struct KrAllocHdr {
 
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
-    if (size > SIZE_MAX - 16u) kr_panic("out of memory");
+    if (size > SIZE_MAX - 16u) kr_fatal("out of memory");
     uint8_t* raw = (uint8_t*)malloc(size + 16u);
-    if (!raw) kr_panic("out of memory");
+    if (!raw) kr_fatal("out of memory");
     KrAllocHdr hdr = { KR_ALLOC_LIVE_MAGIC, size };
     memcpy(raw, &hdr, sizeof(hdr));
     return raw + 16u;
@@ -400,11 +400,11 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
 
 KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
     if (count == 0 || size == 0) return NULL;
-    if (count > SIZE_MAX / size) kr_panic("out of memory");
+    if (count > SIZE_MAX / size) kr_fatal("out of memory");
     size_t total = count * size;
-    if (total > SIZE_MAX - 16u) kr_panic("out of memory");
+    if (total > SIZE_MAX - 16u) kr_fatal("out of memory");
     uint8_t* raw = (uint8_t*)calloc(1u, total + 16u);
-    if (!raw) kr_panic("out of memory");
+    if (!raw) kr_fatal("out of memory");
     KrAllocHdr hdr = { KR_ALLOC_LIVE_MAGIC, total };
     memcpy(raw, &hdr, sizeof(hdr));
     return raw + 16u;
@@ -416,7 +416,7 @@ KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
     KrAllocHdr hdr;
     memcpy(&hdr, raw, sizeof(hdr));
     if (hdr.magic != KR_ALLOC_LIVE_MAGIC) {
-        kr_panic("double free or corrupted allocation");
+        kr_fatal("double free or corrupted allocation");
     }
     if (hdr.size != size) {
         fflush(stdout);
@@ -441,7 +441,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     }
     if (ptr == NULL) {
         if (old_size != 0) {
-            kr_panic("allocator size mismatch: realloc NULL with non-zero old size");
+            kr_fatal("allocator size mismatch: realloc NULL with non-zero old size");
         }
         return kr_xmalloc(new_size);
     }
@@ -449,7 +449,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     KrAllocHdr hdr;
     memcpy(&hdr, raw, sizeof(hdr));
     if (hdr.magic != KR_ALLOC_LIVE_MAGIC) {
-        kr_panic("realloc on freed or corrupted allocation");
+        kr_fatal("realloc on freed or corrupted allocation");
     }
     if (hdr.size != old_size) {
         fflush(stdout);
@@ -461,9 +461,9 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
         );
         abort();
     }
-    if (new_size > SIZE_MAX - 16u) kr_panic("out of memory");
+    if (new_size > SIZE_MAX - 16u) kr_fatal("out of memory");
     uint8_t* nraw = (uint8_t*)realloc(raw, new_size + 16u);
-    if (!nraw) kr_panic("out of memory");
+    if (!nraw) kr_fatal("out of memory");
     hdr.size = new_size;
     memcpy(nraw, &hdr, sizeof(hdr));
     return nraw + 16u;
@@ -475,15 +475,15 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
     void* p = malloc(size);
-    if (!p) kr_panic("out of memory");
+    if (!p) kr_fatal("out of memory");
     return p;
 }
 
 KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
     if (count == 0 || size == 0) return NULL;
-    if (count > SIZE_MAX / size) kr_panic("out of memory");
+    if (count > SIZE_MAX / size) kr_fatal("out of memory");
     void* p = calloc(count, size);
-    if (!p) kr_panic("out of memory");
+    if (!p) kr_fatal("out of memory");
     return p;
 }
 
@@ -499,7 +499,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
         return NULL;
     }
     void* p = realloc(ptr, new_size);
-    if (!p) kr_panic("out of memory");
+    if (!p) kr_fatal("out of memory");
     return p;
 }
 
@@ -596,11 +596,11 @@ KR_UNUSED static inline size_t kr_batch_len(size_t c) {
 }
 
 KR_UNUSED static void kr_lock(pthread_mutex_t* m) {
-    if (pthread_mutex_lock(m) != 0) kr_panic("could not lock the allocator");
+    if (pthread_mutex_lock(m) != 0) kr_fatal("could not lock the allocator");
 }
 
 KR_UNUSED static void kr_unlock(pthread_mutex_t* m) {
-    if (pthread_mutex_unlock(m) != 0) kr_panic("could not unlock the allocator");
+    if (pthread_mutex_unlock(m) != 0) kr_fatal("could not unlock the allocator");
 }
 
 /* The caller holds the lock. */
@@ -697,7 +697,7 @@ static pthread_once_t kr_thread_key_once = PTHREAD_ONCE_INIT;
 
 KR_UNUSED static void kr_thread_key_init(void) {
     if (pthread_key_create(&kr_thread_key, kr_thread_exit) != 0) {
-        kr_panic("could not set up the allocator");
+        kr_fatal("could not set up the allocator");
     }
 }
 
@@ -705,7 +705,7 @@ KR_UNUSED static void kr_thread_register(KrAllocState* st) {
     st->registered = true;
     if (pthread_once(&kr_thread_key_once, kr_thread_key_init) != 0 ||
         pthread_setspecific(kr_thread_key, st) != 0) {
-        kr_panic("could not set up the allocator");
+        kr_fatal("could not set up the allocator");
     }
 }
 #endif
@@ -766,7 +766,7 @@ KR_UNUSED static void kr_new_slab(KrAllocState* st) {
 
     size_t slab_sz = st->slab_next ? st->slab_next : KR_SLAB_MIN;
     st->slab_cur = (uint8_t*)malloc(slab_sz);
-    if (!st->slab_cur) kr_panic("out of memory");
+    if (!st->slab_cur) kr_fatal("out of memory");
     st->slab_rem = slab_sz;
     st->slab_next = slab_sz < KR_SLAB_MAX ? slab_sz * 2u : KR_SLAB_MAX;
 }
@@ -793,7 +793,7 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
     if (size > KR_SMALL_MAX) {
         void* p = malloc(size);
-        if (!p) kr_panic("out of memory");
+        if (!p) kr_fatal("out of memory");
         return p;
     }
     KrAllocState* st = kr_tls_here();
@@ -828,11 +828,11 @@ KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
 
 KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
     if (count == 0 || size == 0) return NULL;
-    if (count > SIZE_MAX / size) kr_panic("out of memory");
+    if (count > SIZE_MAX / size) kr_fatal("out of memory");
     size_t total = count * size;
     if (total > KR_SMALL_MAX) {
         void* p = calloc(count, size);
-        if (!p) kr_panic("out of memory");
+        if (!p) kr_fatal("out of memory");
         return p;
     }
     void* p = kr_xmalloc(total);
@@ -850,7 +850,7 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     }
     if (old_size > KR_SMALL_MAX && new_size > KR_SMALL_MAX) {
         void* p = realloc(ptr, new_size);
-        if (!p) kr_panic("out of memory");
+        if (!p) kr_fatal("out of memory");
         return p;
     }
     if (old_size <= KR_SMALL_MAX && new_size <= KR_SMALL_MAX) {
@@ -1199,7 +1199,7 @@ KR_UNUSED static void kr_random_bytes(uint8_t* out, size_t len) {
     }
 #endif
     if (got < len && !kr_random_from_device(out, len)) {
-        kr_panic("could not read random bytes from the operating system");
+        kr_fatal("could not read random bytes from the operating system");
     }
 #endif
 }

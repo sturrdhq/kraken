@@ -93,17 +93,17 @@ KR_UNUSED static void kr_mutex_start(pthread_mutex_t* lock) {
     if (pthread_mutexattr_init(&attr) != 0 ||
         pthread_mutexattr_settype(&attr, KR_MUTEX_KIND) != 0 ||
         pthread_mutex_init(lock, &attr) != 0) {
-        kr_panic("could not make a lock");
+        kr_fatal("could not make a lock");
     }
     pthread_mutexattr_destroy(&attr);
 }
 
 KR_UNUSED static void kr_sys_lock(pthread_mutex_t* lock) {
-    if (pthread_mutex_lock(lock) != 0) kr_panic("could not lock");
+    if (pthread_mutex_lock(lock) != 0) kr_fatal("could not lock");
 }
 
 KR_UNUSED static void kr_sys_unlock(pthread_mutex_t* lock) {
-    if (pthread_mutex_unlock(lock) != 0) kr_panic("could not unlock");
+    if (pthread_mutex_unlock(lock) != 0) kr_fatal("could not unlock");
 }
 
 KR_UNUSED static void kr_cond_start(pthread_cond_t* c) {
@@ -117,7 +117,7 @@ KR_UNUSED static void kr_cond_start(pthread_cond_t* c) {
               pthread_cond_init(c, &attr) == 0;
     pthread_condattr_destroy(&attr);
 #endif
-    if (!ok) kr_panic("could not make a condition");
+    if (!ok) kr_fatal("could not make a condition");
 }
 
 /* Returns false if the limit has passed. It can also return early, so always look
@@ -189,6 +189,9 @@ typedef struct KrTask {
 #endif
 #if defined(KR_TASKS_TSAN)
     void* fiber;
+#endif
+#if defined(KR_CLEANS_UP)
+    KrCrashes crashes;
 #endif
 } KrTask;
 
@@ -342,6 +345,16 @@ KR_HANDOVER static KrTask* kr_task_here(void) {
     return w == NULL ? NULL : w->now;
 }
 
+#if defined(KR_CLEANS_UP)
+static _Thread_local KrCrashes kr_thread_crashes;
+KR_THREAD_DATA(KrCrashes, kr_thread_crashes_place, &kr_thread_crashes)
+
+KR_UNUSED static KrCrashes* kr_crashes_here(void) {
+    KrTask* t = kr_task_here();
+    return t != NULL ? &t->crashes : kr_thread_crashes_place();
+}
+#endif
+
 #ifndef KR_PROCESSORS /* also in os.h, which does not need this file */
 #define KR_PROCESSORS
 KR_UNUSED static size_t kr_processors(void) {
@@ -400,7 +413,7 @@ KR_UNUSED static void kr_tasks_start(void) {
 }
 
 KR_UNUSED static void kr_tasks_open(void) {
-    if (pthread_once(&kr_tasks_once, kr_tasks_start) != 0) kr_panic("could not set up tasks");
+    if (pthread_once(&kr_tasks_once, kr_tasks_start) != 0) kr_fatal("could not set up tasks");
 }
 
 KR_UNUSED static pthread_mutex_t* kr_tasks_lock(void) {
@@ -427,7 +440,7 @@ KR_UNUSED static uint8_t* kr_stack_new(void) {
     size_t all = KR_TASK_GUARD + KR_TASK_STACK;
     uint8_t* start = (uint8_t*)mmap(NULL, all, PROT_READ | PROT_WRITE, flags, -1, 0);
     if (start == MAP_FAILED || mprotect(start, KR_TASK_GUARD, PROT_NONE) != 0) {
-        kr_panic("no memory for the stack of another task");
+        kr_fatal("no memory for the stack of another task");
     }
 #if defined(MADV_NOHUGEPAGE)
     /* Otherwise Linux may use 2 MB of memory for a task that needs 4 KB. */
@@ -757,7 +770,7 @@ KR_UNUSED static void kr_watcher_ask(void) {
 KR_UNUSED static bool kr_tasks_add_worker(void) {
     if (!atomic_load(&kr_tasks.watched)) {
         /* Without the watcher, some waits would never end. */
-        if (kr_thread_start(kr_watcher_run, NULL) != 0) kr_panic("could not start a thread");
+        if (kr_thread_start(kr_watcher_run, NULL) != 0) kr_fatal("could not start a thread");
         atomic_store(&kr_tasks.watched, true);
     }
     KrWorker* w = kr_tasks.idle;
@@ -788,7 +801,7 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         /* The system allows no more threads now, so use the ones there are. */
         atomic_fetch_sub(&kr_tasks.searching, 1u);
         atomic_fetch_sub(&kr_tasks.awake, 1u);
-        if (kr_tasks.threads == 0) kr_panic("could not start a thread");
+        if (kr_tasks.threads == 0) kr_fatal("could not start a thread");
         return false;
     }
     if (kr_watcher_has_to_look()) kr_watcher_ask();
@@ -1010,7 +1023,7 @@ KR_UNUSED static void kr_spawn_wake(KrSpawnWait* w) {
 KR_UNUSED static void kr_spawn_check(void) {
     size_t live = atomic_load(&kr_tasks.live);
     if (live > 0 && kr_tasks.waiting == live && live >= atomic_load(&kr_tasks.most)) {
-        kr_panic("too many tasks: all of them wait to start another one");
+        kr_fatal("too many tasks: all of them wait to start another one");
     }
 }
 
@@ -1053,6 +1066,15 @@ KR_HANDOVER static void kr_task_stop(KrTask* t, KrTaskStop why) {
     kr_task_on(*kr_worker_place(), t);
 }
 
+/* A crash only gets as far as this. */
+KR_UNUSED static void kr_task_run(void (*run)(void* args), void* args) {
+#if defined(KR_CLEANS_UP)
+    kr_crash_catch(run, args);
+#else
+    run(args);
+#endif
+}
+
 /* Where every task starts. */
 KR_HANDOVER static KrTask* kr_task_arrive(void) {
     KrWorker* w = *kr_worker_place();
@@ -1064,11 +1086,11 @@ KR_HANDOVER static KrTask* kr_task_arrive(void) {
 KR_UNUSED static void kr_task_main(void) {
     KrTask* t = kr_task_arrive();
     kr_order_take(t);
-    t->run(t->args);
+    kr_task_run(t->run, t->args);
     if (t->size > KR_TASK_ARGS_MOST) kr_free(t->args, t->size);
     kr_order_give(t);
     kr_task_stop(t, KR_STOP_ENDED);
-    kr_panic("a task went on after its end");
+    kr_fatal("a task went on after its end");
 }
 
 /* Runs the task until it stops, and returns why it did. */
@@ -1646,7 +1668,7 @@ KR_UNUSED static void* kr_os_task_run(void* task) {
     KrOsTask* t = (KrOsTask*)task;
     *kr_os_task_place() = true;
     kr_stack_guard_start();
-    t->run(t->args);
+    kr_task_run(t->run, t->args);
     kr_free(t, sizeof(KrOsTask) + t->size);
     kr_stack_guard_end();
     kr_tasks_ended();
@@ -1655,14 +1677,14 @@ KR_UNUSED static void* kr_os_task_run(void* task) {
 
 /* Like `kr_spawn`, but with a new thread that only runs this. */
 KR_UNUSED static void kr_spawn_os(void (*run)(void* args), const void* args, size_t size) {
-    if (size > SIZE_MAX - sizeof(KrOsTask)) kr_panic("out of memory");
+    if (size > SIZE_MAX - sizeof(KrOsTask)) kr_fatal("out of memory");
     KrOsTask* t = (KrOsTask*)kr_xmalloc(sizeof(KrOsTask) + size);
     t->run = run;
     t->size = size;
     if (size > 0) memcpy(t->args, args, size);
     kr_tasks_open();
     atomic_fetch_add(&kr_tasks.left, 1u);
-    if (kr_thread_start(kr_os_task_run, t) != 0) kr_panic("could not start a thread");
+    if (kr_thread_start(kr_os_task_run, t) != 0) kr_fatal("could not start a thread");
 }
 
 /* How many tasks there can be at once, without those that have ended. */

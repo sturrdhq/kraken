@@ -2,9 +2,9 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
-//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c`, `sqlite_test.c`,
-//! `compress_test.c`, `awslc_test.c` and `tls_test.c` mostly check themselves, because they
-//! need real files, programs, threads and connections.
+//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `crash_test.c`, `net_test.c`,
+//! `sqlite_test.c`, `compress_test.c`, `awslc_test.c` and `tls_test.c` mostly check
+//! themselves, because they need real files, programs, threads and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
@@ -25,6 +25,7 @@ const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
+const CRASH_TEST: &str = include_str!("../../scripts/runtime/crash_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 const COMPRESS_TEST: &str = include_str!("../../scripts/runtime/compress_test.c");
@@ -866,10 +867,13 @@ fn only_programs_that_use_a_module_get_its_code() {
             s.spawn(move || {
                 let tasks = parts.contains(&KRAKEN_SYNC_H);
                 let first = if tasks { "#define KR_TASKS 1\n" } else { "" };
+                let cleans_up = if tasks { CLEANS_UP } else { &[] };
                 let source = first.to_string() + KRAKEN_RUNTIME_H + &parts.concat();
                 let source = source + "int main(void) { return 0; }\n";
                 for flag in ["-O0", "-O3"] {
                     run(&dir.build(&format!("set{i}{flag}"), &source, &[flag]), &[]);
+                    let flags = [&[flag], cleans_up].concat();
+                    run(&dir.build(&format!("clean{i}{flag}"), &source, &flags), &[]);
                 }
             });
         }
@@ -974,6 +978,9 @@ fn files_clocks_and_other_programs_work() {
     });
 }
 
+/// How the compiler builds a program where a crash ends only its task.
+const CLEANS_UP: &[&str] = &["-DKR_CLEANS_UP=1", "-fexceptions"];
+
 #[test]
 fn tasks_locks_channels_and_shared_values_work() {
     let dir = &TempDir::new("sync");
@@ -988,7 +995,7 @@ fn tasks_locks_channels_and_shared_values_work() {
         "select",
         "storm",
     ];
-    let sizes = &["-O1", "-DKR_CHECK_ALLOC_SIZE"];
+    let sizes = &[&["-O1", "-DKR_CHECK_ALLOC_SIZE"], CLEANS_UP].concat();
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "sync_fast", SYNC_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "sync_checked", SYNC_TEST, SANITIZE, all));
@@ -1035,9 +1042,59 @@ fn many_tasks_share_a_few_threads() {
     std::thread::scope(|s| {
         s.spawn(|| build("tasks_fast", &["-O3"]));
         s.spawn(|| build("tasks_checked", SANITIZE));
-        s.spawn(|| build("tasks_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
+        let sizes = [&["-O1", "-DKR_CHECK_ALLOC_SIZE"], CLEANS_UP].concat();
+        s.spawn(move || build("tasks_sizes", &sizes));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => build("tasks_threads", flags),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+#[test]
+fn a_crash_ends_only_its_task() {
+    let dir = &TempDir::new("crash");
+    let check = |name: &str, flags: &[&str]| {
+        let flags = [flags, CLEANS_UP, &["-Wno-infinite-recursion"]].concat();
+        let bin = &dir.build(name, CRASH_TEST, &flags);
+        let crash = "kraken panic: list index out of bounds: index 9, len 3";
+        let end = "kraken panic: the end";
+        std::thread::scope(|s| {
+            // The exit code is `None` if the whole program ends.
+            for (args, code, message, most) in [
+                (&["closes"][..], Some(0), crash, usize::MAX),
+                (&["catches"], Some(0), crash, usize::MAX),
+                (&["moves"], Some(0), crash, usize::MAX),
+                (&["many"], Some(0), crash, usize::MAX),
+                (&["code", "0"], Some(1), crash, 1),
+                (&["code", "5"], Some(5), crash, 1),
+                (&["ends", "main"], None, crash, 1),
+                (&["ends", "lock"], None, crash, 1),
+                (&["ends", "off"], None, crash, 1),
+                (&["ends", "close"], None, crash, 2),
+                (&["ends", "fatal"], None, end, 1),
+            ] {
+                s.spawn(move || {
+                    let (got, out, errors) = outcome(Command::new(bin).args(args), b"");
+                    let other = errors.lines().find(|line| *line != message);
+                    assert_eq!(
+                        (got, out.as_str(), other),
+                        (code, "", None),
+                        "{name} {args:?}"
+                    );
+                    let count = errors.lines().count();
+                    assert!(count > 0 && count <= most, "{name} {args:?}: {count}");
+                });
+            }
+        });
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check("crash_fast", &["-O3"]));
+        s.spawn(|| check("crash_slow", &["-O0", "-g"]));
+        s.spawn(|| check("crash_checked", SANITIZE));
+        s.spawn(|| check("crash_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => check("crash_threads", flags),
             None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         });
     });

@@ -19,7 +19,7 @@ KR_UNUSED static KrStr kr_bytes_new(size_t len) {
 
 KR_UNUSED static KrStr kr_hex_encode(KrStrView data) {
     static const char digits[] = "0123456789abcdef";
-    if (data.len > SIZE_MAX / 2u) kr_panic("out of memory");
+    if (data.len > SIZE_MAX / 2u) kr_fatal("out of memory");
     KrStr out = kr_bytes_new(data.len * 2u);
     for (size_t i = 0; i < data.len; i++) {
         out.ptr[i * 2u] = (uint8_t)digits[data.ptr[i] >> 4];
@@ -70,7 +70,7 @@ KR_UNUSED static KrStr kr_base64_encode(KrStrView data, bool url) {
     const char* set = url ? url_set : normal_set;
     size_t groups = data.len / 3u;
     size_t rest = data.len % 3u;
-    if (groups >= SIZE_MAX / 4u) kr_panic("out of memory");
+    if (groups >= SIZE_MAX / 4u) kr_fatal("out of memory");
     size_t tail = rest == 0 ? 0u : url ? rest + 1u : 4u;
     KrStr out = kr_bytes_new(groups * 4u + tail);
     const uint8_t* in = data.ptr;

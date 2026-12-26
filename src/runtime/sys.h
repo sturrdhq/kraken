@@ -142,7 +142,7 @@ typedef struct KrStrs {
 KR_UNUSED static void kr_strs_add(KrStrs* l, KrStr s) {
     if (l->len == l->cap) {
         size_t cap = l->cap == 0 ? 8u : l->cap * 2u;
-        if (cap > SIZE_MAX / sizeof(KrStr)) kr_panic("out of memory");
+        if (cap > SIZE_MAX / sizeof(KrStr)) kr_fatal("out of memory");
         l->data = (KrStr*)kr_xrealloc(l->data, l->cap * sizeof(KrStr), cap * sizeof(KrStr));
         l->cap = cap;
     }

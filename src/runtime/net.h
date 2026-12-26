@@ -787,7 +787,7 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
 KR_UNUSED static int kr_net_park_by(int fd, int64_t limit, KrNoteLooks looks, void (*run)(void* args),
                                     const void* args, size_t size) {
     _Static_assert(KR_NOTE_STOPPED == KR_ERR_STOPPED, "the same number for stopping");
-    if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
+    if (size < sizeof(int)) kr_fatal("the arguments have to start with a number");
     int err = kr_net_stop_reaches_all();
     if (err != 0) return err;
     return kr_poll_note(fd, limit, &kr_stop_asked, true, looks, run, args, size);
