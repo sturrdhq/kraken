@@ -102,7 +102,7 @@ class Program(jumpfuzz.Program):
         return super().either(make, d)
 
     def note(self, d):
-        if d > 0 and self.r.random() < .12: k, s = self.opt(d, False); (a, b) = self.branches(lambda: None, lambda: self.note(d - 1))[1]; return f'({k} else {a})', f'(match {s} {{ Some(x) => x, None => {b} }})'
+        if d > 0 and self.r.random() < .12: k, s = self.opt(d, False); (a, b) = self.branches(lambda: None, lambda: self.note(d - 1))[1]; a = f'({a})' if a[0] == '{' else a; return f'({k} else {a})', f'(match {s} {{ Some(x) => x, None => {b} }})'
         return super().note(d)
 
     def changed(self, make, d, back=()):
