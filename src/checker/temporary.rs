@@ -22,7 +22,8 @@ impl<'a> FnChecker<'a> {
             // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
             let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
             let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
-            let lines = lines.map(|(new, rest)| format!(":\nlet {keeper} = {new}\n{word} {} = {rest}", name.name));
+            let own = if self.is_changed(value, new) { "let mut" } else { "let" };
+            let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\n{word} {} = {rest}", name.name));
             format!("keep the value in a variable first{}", lines.unwrap_or_default())
         };
         Diagnostic::error(format!("this value is gone after this statement, but `{}` still needs it", name.name), new.span)
@@ -73,7 +74,45 @@ impl<'a> FnChecker<'a> {
         let (ty, _) = self.type_of(expr);
         let ty = if let Type::Optional(inner) = &ty { inner } else { &ty };
         let is_new = !matches!(ty, Type::Ref { .. } | Type::StrView | Type::Error);
+        if is_new && !self.registry.contains_borrow(ty) {
+            return Some(expr);
+        }
         self.temporary_in(expr).or(is_new.then_some(expr))
+    }
+
+    /// True if a method in `expr` changes the value of `new`, so that its variable has to be `mut`.
+    fn is_changed(&mut self, expr: &'a Expr, new: &'a Expr) -> bool {
+        let is_new = |mut expr: &Expr| {
+            while let ExprKind::Field { object, .. } | ExprKind::Index { object, .. } = &expr.kind {
+                expr = object;
+            }
+            expr.span == new.span
+        };
+        match &expr.kind {
+            _ if expr.span == new.span => false,
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    if !is_new(object) {
+                        return self.is_changed(object, new) || args.iter().any(|arg| self.is_changed(&arg.value, new));
+                    }
+                    let (ty, _) = self.type_of(object);
+                    return match self.registry.method(&ty, &field.name) {
+                        Some(sig) => matches!(sig.params.first(), Some((_, Type::Ref { mutable: true, .. }, ..))),
+                        None => matches!(&field.name[..], "pop" | "remove" | "take"),
+                    };
+                }
+                args.iter().any(|arg| self.is_changed(&arg.value, new))
+            }
+            ExprKind::Field { object: inside, .. }
+            | ExprKind::Index { object: inside, .. }
+            | ExprKind::Unary { expr: inside, .. }
+            | ExprKind::Try(inside)
+            | ExprKind::ElseBlock { expr: inside, .. } => self.is_changed(inside, new),
+            ExprKind::ElseValue { expr: first, fallback: second } => {
+                self.is_changed(first, new) || self.is_changed(second, new)
+            }
+            _ => false,
+        }
     }
 
     /// A free name for a variable that keeps the value of `new`.

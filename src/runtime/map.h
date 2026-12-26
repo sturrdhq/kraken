@@ -50,8 +50,8 @@ typedef struct KrMapAny {
     size_t left;
 } KrMapAny;
 
-/* Field by field. If all are copied at once, the processor has to wait for the ones that were written just before, and
- * an insert takes twice as long. */
+/* Field by field, because `kr_map_write` also writes single fields: a processor can have to wait if it reads several at
+ * once that were written one by one just before. */
 KR_UNUSED static inline KrMapAny kr_map_read(const void* map) {
     KrMapAny m;
     memcpy(&m.entries, map, sizeof(m.entries));
