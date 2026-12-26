@@ -98,7 +98,8 @@ pub fn run(args: &[String]) {
             continue;
         }
 
-        let module = ir::lower_tests(&program, &registry);
+        let mut module = ir::lower_tests(&program, &registry);
+        module.sources = project.shown_sources();
         if let Err(errs) = ir::verify(&module) {
             for e in errs {
                 eprintln!("error: internal IR error in `{path}`: {e}");

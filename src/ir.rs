@@ -4,7 +4,7 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
 use crate::parts::MovedParts;
-use crate::span::Span;
+use crate::span::{SourceFile, Span};
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
     has_unknown_ty, is_view, item_expected, pointee_expected, version_name,
@@ -25,6 +25,9 @@ pub struct IrModule {
     pub consts: Vec<IrGlobalConst>,
     pub functions: Vec<IrFunction>,
     pub tests: Vec<IrTest>,
+    /// The files, each with the position of its first byte. A message about a failed check needs them to say
+    /// where it is, and says nothing about that without them.
+    pub sources: Vec<(SourceFile, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +156,8 @@ pub enum IntMathOp {
     SaturatingMul,
 }
 
+/// `at` in an `IrPlace` or `IrInst` is what the message points at if a check there ends the program. It can
+/// start before an operator, right after the left side. It is empty if the check can't fail.
 #[derive(Debug, Clone)]
 pub enum IrPlace {
     Local(LocalId),
@@ -174,6 +179,7 @@ pub enum IrPlace {
         container_ty: Type,
         auto_deref_count: usize,
         bounds_elided: bool,
+        at: Span,
     },
 }
 
@@ -248,12 +254,14 @@ pub enum IrInst {
         dst: LocalId,
         op: UnaryOp,
         val: LocalId,
+        at: Span,
     },
     Binary {
         dst: LocalId,
         op: BinaryOp,
         left: LocalId,
         right: LocalId,
+        at: Span,
     },
     /// Compares two values of type `ty` behind pointers, where they are.
     EqBehind {
@@ -401,6 +409,7 @@ pub enum IrInst {
         auto_deref: bool,
         args: Vec<LocalId>,
         elem_ty: Type,
+        at: Span,
     },
     ListLen {
         dst: LocalId,
@@ -438,6 +447,8 @@ pub enum IrInst {
         i: LocalId,
         j: LocalId,
         elem_ty: Type,
+        /// For `i` and for `j`.
+        at: [Span; 2],
     },
     ArrayInit {
         dst: LocalId,
@@ -479,6 +490,8 @@ pub enum IrInst {
         j: LocalId,
         elem_ty: Type,
         len: usize,
+        /// For `i` and for `j`.
+        at: [Span; 2],
     },
     MapNew {
         dst: LocalId,
@@ -602,6 +615,7 @@ pub enum IrInst {
         end: LocalId,
         /// If true, returns `&str?` (`none` on out-of-bounds); if false, panics on out-of-bounds.
         checked_opt: bool,
+        at: Span,
     },
     /// `list[start..end]` of a `&[T]`. Without an `end` it goes up to the end of the list.
     ListSlice {
@@ -611,6 +625,7 @@ pub enum IrInst {
         end: Option<LocalId>,
         /// If true, gives a `&[T]?` (`none` if it is out of range); if false, stops the program then.
         checked_opt: bool,
+        at: Span,
     },
     ReadFile {
         dst: LocalId,
@@ -646,6 +661,7 @@ pub enum IrInst {
         val: LocalId,
         low: LocalId,
         high: LocalId,
+        at: Span,
     },
     IntAbs {
         dst: LocalId,
@@ -661,6 +677,7 @@ pub enum IrInst {
     },
     AssertFail {
         msg: Option<LocalId>,
+        at: Span,
     },
     Call {
         dst: Option<LocalId>,
@@ -725,6 +742,11 @@ pub enum IrTerm {
 /// Test blocks are excluded from normal builds.
 pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
     lower_with_tests(program, registry, false)
+}
+
+/// The place of the operator between two values: the first text after `left` that isn't a space.
+fn operator_between(left: &Expr, right: &Expr) -> Span {
+    Span::new(left.span.end, right.span.start)
 }
 
 /// Lowers a validated Kraken AST including top-level `test` blocks for `kraken test`.
@@ -814,6 +836,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         consts,
         functions,
         tests,
+        sources: Vec::new(),
     }
 }
 
@@ -950,13 +973,13 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*left, "left", &mut errors);
                         check_local(*right, "right", &mut errors);
                     }
-                    IrInst::Clamp { dst, val, low, high } => {
+                    IrInst::Clamp { dst, val, low, high, .. } => {
                         check_local(*dst, "dst", &mut errors);
                         for (id, name) in [(val, "val"), (low, "low"), (high, "high")] {
                             check_local(*id, name, &mut errors);
                         }
                     }
-                    IrInst::AssertFail { msg } => {
+                    IrInst::AssertFail { msg, .. } => {
                         if let Some(m) = msg {
                             check_local(*m, "msg", &mut errors);
                         }
@@ -1293,7 +1316,7 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::Const { dst, value } => format!("%{dst} = const {value:?}"),
         IrInst::CopyLocal { dst, src } => format!("%{dst} = copy %{src}"),
         IrInst::SetFlag { flag, active } => format!("flag %{flag} = {active}"),
-        IrInst::Unary { dst, op, val } => format!("%{dst} = {}%{val}", op.as_str()),
+        IrInst::Unary { dst, op, val, .. } => format!("%{dst} = {}%{val}", op.as_str()),
         IrInst::EqBehind {
             dst,
             negated,
@@ -1306,6 +1329,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             op,
             left,
             right,
+            ..
         } => format!("%{dst} = %{left} {} %{right}", op.as_str()),
         IrInst::Cast { dst, val, to } => format!("%{dst} = %{val} as {to}"),
         IrInst::AddrOf {
@@ -1519,7 +1543,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             };
             format!("%{dst} = {op}(%{s}, %{start}, %{end})")
         }
-        IrInst::ListSlice { dst, list, start, end, checked_opt } => {
+        IrInst::ListSlice { dst, list, start, end, checked_opt, .. } => {
             let op = if *checked_opt { "list_slice_opt" } else { "list_slice" };
             let end = end.map_or("end".to_string(), |end| format!("%{end}"));
             format!("%{dst} = {op}(%{list}, %{start}, {end})")
@@ -1536,7 +1560,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             ..
         } => format!("%{dst} = {op:?}(%{left}, %{right})"),
         IrInst::IntAbs { dst, val, .. } => format!("%{dst} = iabs(%{val})"),
-        IrInst::Clamp { dst, val, low, high } => format!("%{dst} = clamp(%{val}, %{low}, %{high})"),
+        IrInst::Clamp { dst, val, low, high, .. } => format!("%{dst} = clamp(%{val}, %{low}, %{high})"),
         IrInst::IntMath {
             dst,
             left,
@@ -1544,7 +1568,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             op,
             ..
         } => format!("%{dst} = {op:?}(%{left}, %{right})"),
-        IrInst::AssertFail { msg } => match msg {
+        IrInst::AssertFail { msg, .. } => match msg {
             Some(m) => format!("assert_fail(%{m})"),
             None => "assert_fail()".to_string(),
         },
@@ -2329,6 +2353,7 @@ impl<'a> FnLowerer<'a> {
                         op: bin_op,
                         left: cur,
                         right: rhs,
+                        at: operator_between(target, value),
                     });
                     self.emit(IrInst::StorePlace { place, val: res });
                 }
@@ -2582,7 +2607,7 @@ impl<'a> FnLowerer<'a> {
                     dst: enter_cmp,
                     op: BinaryOp::Lt,
                     left: idx_var,
-                    right: end_id,
+                    right: end_id,                    at: Span::default(),
                 });
                 self.terminate(IrTerm::Branch {
                     cond: enter_cmp,
@@ -2676,7 +2701,7 @@ impl<'a> FnLowerer<'a> {
                 dst: cmp,
                 op: BinaryOp::Lt,
                 left: idx_var,
-                right: end_id,
+                right: end_id,                at: Span::default(),
             });
             self.terminate(IrTerm::Branch {
                 cond: cmp,
@@ -2698,7 +2723,7 @@ impl<'a> FnLowerer<'a> {
                 dst: next,
                 op: BinaryOp::Add,
                 left: idx_var,
-                right: one,
+                right: one,                at: Span::default(),
             });
             self.emit(IrInst::CopyLocal {
                 dst: idx_var,
@@ -2874,7 +2899,7 @@ impl<'a> FnLowerer<'a> {
             dst: cmp,
             op: BinaryOp::Lt,
             left: idx_local,
-            right: len_local,
+            right: len_local,            at: Span::default(),
         });
         self.terminate(IrTerm::Branch {
             cond: cmp,
@@ -2898,6 +2923,7 @@ impl<'a> FnLowerer<'a> {
             container_ty,
             auto_deref_count: usize::from(is_ref),
             bounds_elided: arr_len != Some(0),
+            at: Span::default(),
         };
         let bind_ty = if item_is_copy {
             elem_ty.clone()
@@ -2970,7 +2996,7 @@ impl<'a> FnLowerer<'a> {
             dst: next,
             op: BinaryOp::Add,
             left: idx_local,
-            right: one,
+            right: one,            at: Span::default(),
         });
         self.emit(IrInst::CopyLocal {
             dst: idx_local,
@@ -3277,7 +3303,7 @@ impl<'a> FnLowerer<'a> {
                 dst: ok,
                 op: BinaryOp::GtEq,
                 left: start_id,
-                right: min_c,
+                right: min_c,                at: Span::default(),
             });
             self.emit_guard_check(ok, slow_bb);
         }
@@ -3329,7 +3355,7 @@ impl<'a> FnLowerer<'a> {
                     dst: ok,
                     op: BinaryOp::LtEq,
                     left: end_usize,
-                    right: len_local,
+                    right: len_local,                    at: Span::default(),
                 });
                 self.emit_guard_check(ok, slow_bb);
                 end_le_len_checked = true;
@@ -3345,14 +3371,14 @@ impl<'a> FnLowerer<'a> {
                     dst: adj_end,
                     op: BinaryOp::Sub,
                     left: end_usize,
-                    right: sub_c,
+                    right: sub_c,                    at: Span::default(),
                 });
                 let ok = self.new_local("_gok", Type::Bool);
                 self.emit(IrInst::Binary {
                     dst: ok,
                     op: BinaryOp::LtEq,
                     left: adj_end,
-                    right: len_local,
+                    right: len_local,                    at: Span::default(),
                 });
                 self.emit_guard_check(ok, slow_bb);
             }
@@ -3365,7 +3391,7 @@ impl<'a> FnLowerer<'a> {
                     dst: avail_len,
                     op: BinaryOp::Sub,
                     left: len_local,
-                    right: end_usize,
+                    right: end_usize,                    at: Span::default(),
                 });
                 let avail_ty = if needs_type_max_guard {
                     let imax_c = self.new_local("_gimax", usize_ty.clone());
@@ -3378,7 +3404,7 @@ impl<'a> FnLowerer<'a> {
                         dst: rem,
                         op: BinaryOp::Sub,
                         left: imax_c,
-                        right: end_usize,
+                        right: end_usize,                        at: Span::default(),
                     });
                     Some(rem)
                 } else {
@@ -3396,7 +3422,7 @@ impl<'a> FnLowerer<'a> {
                         dst: ok,
                         op: BinaryOp::LtEq,
                         left: kc,
-                        right: avail_len,
+                        right: avail_len,                        at: Span::default(),
                     });
                     self.emit_guard_check(ok, slow_bb);
                     if let Some(rem) = avail_ty {
@@ -3405,7 +3431,7 @@ impl<'a> FnLowerer<'a> {
                             dst: ok2,
                             op: BinaryOp::LtEq,
                             left: kc,
-                            right: rem,
+                            right: rem,                            at: Span::default(),
                         });
                         self.emit_guard_check(ok2, slow_bb);
                     }
@@ -3423,7 +3449,7 @@ impl<'a> FnLowerer<'a> {
                             dst: nonneg,
                             op: BinaryOp::GtEq,
                             left: base_local,
-                            right: zero_c,
+                            right: zero_c,                            at: Span::default(),
                         });
                         self.emit_guard_check(nonneg, slow_bb);
                     }
@@ -3443,7 +3469,7 @@ impl<'a> FnLowerer<'a> {
                         dst: ok,
                         op: BinaryOp::LtEq,
                         left: base_usize,
-                        right: avail_len,
+                        right: avail_len,                        at: Span::default(),
                     });
                     self.emit_guard_check(ok, slow_bb);
                     if let Some(rem) = avail_ty {
@@ -3452,7 +3478,7 @@ impl<'a> FnLowerer<'a> {
                             dst: ok2,
                             op: BinaryOp::LtEq,
                             left: base_usize,
-                            right: rem,
+                            right: rem,                            at: Span::default(),
                         });
                         self.emit_guard_check(ok2, slow_bb);
                     }
@@ -3513,7 +3539,7 @@ impl<'a> FnLowerer<'a> {
             dst: next,
             op: BinaryOp::Add,
             left: idx_var,
-            right: one,
+            right: one,            at: Span::default(),
         });
         self.emit(IrInst::CopyLocal {
             dst: idx_var,
@@ -3524,7 +3550,7 @@ impl<'a> FnLowerer<'a> {
             dst: cmp,
             op: BinaryOp::Lt,
             left: idx_var,
-            right: end_id,
+            right: end_id,            at: Span::default(),
         });
         self.terminate(IrTerm::Branch {
             cond: cmp,
@@ -3886,7 +3912,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::ArrayRepeat { value, len } => self.lower_array_repeat(value, *len, expected),
             ExprKind::Map(entries) => self.lower_map_literal(entries, expected),
 
-            ExprKind::Unary { op, expr: inner } => self.lower_unary(*op, inner, expected),
+            ExprKind::Unary { op, expr: inner } => self.lower_unary(*op, inner, expected, expr.span),
 
             ExprKind::Binary { left, op, right } => {
                 self.lower_binary(left, *op, right, expected)
@@ -4527,6 +4553,7 @@ impl<'a> FnLowerer<'a> {
         op: UnaryOp,
         inner: &Expr,
         expected: Option<&Type>,
+        at: Span,
     ) -> Option<LocalId> {
         match op {
             UnaryOp::Neg => {
@@ -4542,6 +4569,7 @@ impl<'a> FnLowerer<'a> {
                     dst,
                     op: UnaryOp::Neg,
                     val,
+                    at,
                 });
                 Some(dst)
             }
@@ -4551,7 +4579,7 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::Unary {
                     dst,
                     op: UnaryOp::Not,
-                    val,
+                    val,                    at: Span::default(),
                 });
                 Some(dst)
             }
@@ -4562,7 +4590,7 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::Unary {
                     dst,
                     op: UnaryOp::BitNot,
-                    val,
+                    val,                    at: Span::default(),
                 });
                 Some(dst)
             }
@@ -4771,7 +4799,7 @@ impl<'a> FnLowerer<'a> {
             let r = self.lower_expr(right, Some(&lty))?;
             (l, r)
         };
-        Some(self.lower_binary_op(l, op, r))
+        Some(self.lower_binary_op(l, op, r, operator_between(left, right)))
     }
 
     /// Like `lower_binary`, for `==` and `!=` in a program that has an `equals`. The `equals` gets
@@ -4792,7 +4820,7 @@ impl<'a> FnLowerer<'a> {
             _ => (l, ty),
         };
         if !l_pointer && !r_pointer {
-            return Some(self.lower_binary_op(l, op, r));
+            return Some(self.lower_binary_op(l, op, r, Span::default()));
         }
         let mut pointer_to = |value: LocalId, is_pointer: bool| {
             if is_pointer {
@@ -4843,8 +4871,7 @@ impl<'a> FnLowerer<'a> {
         Some((dst, false))
     }
 
-    fn lower_binary_op(&mut self, l: LocalId, op: BinaryOp, r: LocalId) -> LocalId {
-
+    fn lower_binary_op(&mut self, l: LocalId, op: BinaryOp, r: LocalId, at: Span) -> LocalId {
         let out_ty = match op {
             BinaryOp::Eq
             | BinaryOp::NotEq
@@ -4865,6 +4892,7 @@ impl<'a> FnLowerer<'a> {
             op,
             left: l,
             right: r,
+            at,
         });
         dst
     }
@@ -5088,7 +5116,7 @@ impl<'a> FnLowerer<'a> {
                             self.emit(IrInst::Unary {
                                 dst: is_none,
                                 op: UnaryOp::Not,
-                                val: is_some,
+                                val: is_some,                                at: Span::default(),
                             });
                             is_none
                         } else {
@@ -5099,7 +5127,7 @@ impl<'a> FnLowerer<'a> {
                                 dst: eq,
                                 op: BinaryOp::Eq,
                                 left: scr_id,
-                                right: coerced_lit,
+                                right: coerced_lit,                                at: Span::default(),
                             });
                             eq
                         };
@@ -5430,6 +5458,7 @@ impl<'a> FnLowerer<'a> {
     /// Lowers built-in `assert(cond)` / `assert(cond, msg)` with short-circuiting so `msg`
     /// is only evaluated when `cond` is false.
     fn lower_assert_call(&mut self, args: &[CallArg]) -> Option<LocalId> {
+        let at = args[0].value.span;
         let cond = self.lower_expr(&args[0].value, Some(&Type::Bool))?;
         let ok_bb = self.new_block();
         let fail_bb = self.new_block();
@@ -5455,11 +5484,11 @@ impl<'a> FnLowerer<'a> {
                     }
                     _ => self.coerce_if_needed(v, &Type::StrView),
                 };
-                self.emit(IrInst::AssertFail { msg: Some(view) });
+                self.emit(IrInst::AssertFail { msg: Some(view), at });
                 self.terminate(IrTerm::Unreachable);
             }
         } else {
-            self.emit(IrInst::AssertFail { msg: None });
+            self.emit(IrInst::AssertFail { msg: None, at });
             self.terminate(IrTerm::Unreachable);
         }
         self.pop_scope();
@@ -5766,7 +5795,8 @@ impl<'a> FnLowerer<'a> {
             values.push(value);
         }
         let dst = (op == ListOp::Remove).then(|| self.new_local("_removed", Type::Optional(Box::new(item.clone()))));
-        self.emit(IrInst::ListChange { op, dst, list, auto_deref, args: values, elem_ty: item.clone() });
+        let at = args.first().map_or(Span::default(), |arg| arg.value.span);
+        self.emit(IrInst::ListChange { op, dst, list, auto_deref, args: values, elem_ty: item.clone(), at });
         if let Some(dst) = dst {
             self.register_temp(dst);
         }
@@ -5949,6 +5979,7 @@ impl<'a> FnLowerer<'a> {
                         i,
                         j,
                         elem_ty: *elem_ty,
+                        at: [args[0].value.span, args[1].value.span],
                     });
                     return None;
                 }
@@ -5962,6 +5993,7 @@ impl<'a> FnLowerer<'a> {
                         j,
                         elem_ty: *elem_ty,
                         len,
+                        at: [args[0].value.span, args[1].value.span],
                     });
                     return None;
                 }
@@ -6166,7 +6198,7 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::Unary {
                 dst: is_none,
                 op: UnaryOp::Not,
-                val: is_some,
+                val: is_some,                at: Span::default(),
             });
             return Some(is_none);
         }
@@ -6218,7 +6250,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         Some(dst)
                     }
-                    "clamp" => self.lower_clamp(recv, &Type::Float(ft), args),
+                    "clamp" => self.lower_clamp(recv, &Type::Float(ft), args, method.span),
                     "min" | "max" => {
                         let op = if method.name == "min" {
                             FloatMathBinary::Min
@@ -6260,7 +6292,7 @@ impl<'a> FnLowerer<'a> {
                     return Some(dst);
                 }
                 if method.name == "clamp" {
-                    return self.lower_clamp(recv, &Type::Int(it), args);
+                    return self.lower_clamp(recv, &Type::Int(it), args, method.span);
                 }
                 let op = match method.name.as_str() {
                     "min" => IntMathOp::Min,
@@ -6324,7 +6356,7 @@ impl<'a> FnLowerer<'a> {
                             dst,
                             op: BinaryOp::Eq,
                             left: l,
-                            right: z,
+                            right: z,                            at: Span::default(),
                         });
                         Some(dst)
                     }
@@ -6374,6 +6406,7 @@ impl<'a> FnLowerer<'a> {
                             start: a,
                             end: b,
                             checked_opt: true,
+                            at: Span::default(),
                         });
                         Some(dst)
                     }
@@ -6413,7 +6446,7 @@ impl<'a> FnLowerer<'a> {
                         dst,
                         op: BinaryOp::Eq,
                         left: l,
-                        right: z,
+                        right: z,                        at: Span::default(),
                     });
                     Some(dst)
                 }
@@ -6583,7 +6616,7 @@ impl<'a> FnLowerer<'a> {
                         dst,
                         op: BinaryOp::Eq,
                         left: l,
-                        right: z,
+                        right: z,                        at: Span::default(),
                     });
                     Some(dst)
                 }
@@ -6812,7 +6845,7 @@ impl<'a> FnLowerer<'a> {
                     None => None,
                 };
                 let dst = self.new_local("_part", self.locals[list].ty.clone());
-                self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: false });
+                self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: false, at: index.span });
                 return Some(dst);
             }
             let s = self.new_local("_text", ty.clone());
@@ -6837,6 +6870,7 @@ impl<'a> FnLowerer<'a> {
                 start: a,
                 end: b,
                 checked_opt: false,
+                at: index.span,
             });
             return Some(dst);
         }
@@ -6860,7 +6894,7 @@ impl<'a> FnLowerer<'a> {
         let start = self.lower_index_value(&args[0].value)?;
         let end = Some(self.lower_index_value(&args[1].value)?);
         let dst = self.new_local("_slice", Type::Optional(Box::new(self.locals[list].ty.clone())));
-        self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: true });
+        self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: true, at: Span::default() });
         Some(dst)
     }
 
@@ -7018,6 +7052,7 @@ impl<'a> FnLowerer<'a> {
                         container_ty: cur_ty,
                         auto_deref_count: derefs,
                         bounds_elided: elided,
+                        at: index.span,
                     },
                     *elem_ty,
                     derefs > 0,
@@ -7044,6 +7079,7 @@ impl<'a> FnLowerer<'a> {
                         container_ty: cur_ty,
                         auto_deref_count: derefs,
                         bounds_elided: elided,
+                        at: index.span,
                     },
                     *elem_ty,
                     derefs > 0,
@@ -7059,6 +7095,7 @@ impl<'a> FnLowerer<'a> {
                         container_ty: cur_ty,
                         auto_deref_count: derefs,
                         bounds_elided: false,
+                        at: index.span,
                     },
                     *v_ty,
                     derefs > 0,
@@ -7146,11 +7183,11 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// `val.clamp(low, high)`, for numbers of the type `ty`.
-    fn lower_clamp(&mut self, val: LocalId, ty: &Type, args: &[CallArg]) -> Option<LocalId> {
+    fn lower_clamp(&mut self, val: LocalId, ty: &Type, args: &[CallArg], at: Span) -> Option<LocalId> {
         let low = self.lower_expr(&args[0].value, Some(ty))?;
         let high = self.lower_expr(&args[1].value, Some(ty))?;
         let dst = self.new_local("_clamp", ty.clone());
-        self.emit(IrInst::Clamp { dst, val, low, high });
+        self.emit(IrInst::Clamp { dst, val, low, high, at });
         Some(dst)
     }
 
@@ -8737,6 +8774,7 @@ fn match_minmax_step(
         op,
         left,
         right,
+        ..
     } = bb.insts[cmp_idx]
     else {
         return None;
@@ -8896,6 +8934,7 @@ fn is_pure_minmax_slice(slice: &[IrInst], acc: LocalId, locals: &[IrLocal]) -> b
                 op: BinaryOp::Add | BinaryOp::Sub,
                 left,
                 right,
+                ..
             } if *dst != acc
                 && *left != acc
                 && *right != acc
@@ -8969,11 +9008,13 @@ fn rewrite_cmp_suffix(suffix: &[IrInst], old_op: LocalId, new_op: LocalId) -> Ve
                 op,
                 left,
                 right,
+                at,
             } => IrInst::Binary {
                 dst,
                 op,
                 left: if left == old_op { new_op } else { left },
                 right: if right == old_op { new_op } else { right },
+                at,
             },
             other => other,
         })
