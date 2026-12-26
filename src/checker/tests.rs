@@ -5,7 +5,9 @@ use crate::{lexer, parser};
 fn check_ok(src: &str) -> TypeRegistry {
     let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
     let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
-    check(&prog).unwrap_or_else(|e| panic!("expected check ok, got errors: {e:?}"))
+    let registry = check(&prog).unwrap_or_else(|e| panic!("expected check ok, got errors: {e:?}"));
+    crate::codegen_c::tests::must_compile(&prog, &registry);
+    registry
 }
 
 fn check_err(src: &str, needle: &str) {
