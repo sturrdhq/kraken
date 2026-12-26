@@ -805,6 +805,7 @@ fn text_and_bytes_give_the_right_answers() {
                         });
                     }
                     s.spawn(move || check_sha256(bin));
+                    s.spawn(move || println!("{}", run(bin, &["sha256"])));
                     s.spawn(move || println!("{}", run(bin, &["locale"])));
                     s.spawn(move || run(bin, &["threads"]));
                 });
