@@ -96,6 +96,30 @@ fn main() {
     }
     for number in numbers.as_array() else { return } { print(number.as_int() else -1) }
 
+    print("- whole numbers of any size")
+    let edges = parse(
+        "[9223372036854775807, 9223372036854775808, -9223372036854775808, -9223372036854775809, -27670116110564327424]",
+    ) else {
+        return
+    }
+    for number in edges.as_array() else { return } {
+        print(number.to_text(), number.as_int() else -1)
+    }
+    let small = parse("18446744073709551615") else { return }
+    print(small.as_int().is_none(), small.as_num() else 0.0)
+    when &small {
+        BigInt(value) { print(value.digits()) }
+        _ { print("not a BigInt") }
+    }
+    let large = parse(&f"1{zeros(400)}") else { return }
+    print(large.to_text().len(), large.as_num().is_none(), large == large.copy())
+    for text in [
+        "42", "-42", "-0", "18446744073709551615", "", "-", "+1", "01", "1.0", "1e3", " 1", "1 ",
+        "\"1\"", "[]",
+    ] {
+        print(text, "->", (Json.from_digits(text) else Json.Null).to_text())
+    }
+
     print("- building values")
     let mut items = [Json.Num(1.0), Json.Bool(false), Json.Null]
     items.push(Json.Str(str("two \"words\"")))
@@ -115,6 +139,23 @@ fn main() {
     let b = parse(&a.to_pretty()) else { return }
     let c = parse("{\"b\": [2], \"a\": 1}") else { return }
     print(a == b, a == a.copy(), a == c)
+    print(Json.Int(5) == Json.Num(5.0), Json.Num(-0.0) == Json.Int(0), Json.Int(5) == Json.Num(5.5))
+    // Next to each other, and the float is the nearest one to both.
+    let exact = 9007199254740993
+    print(
+        Json.Int(exact) == Json.Num(exact as float),
+        Json.Int(exact - 1) == Json.Num(exact as float),
+    )
+    print(
+        Json.Int(int.max) == Json.Num(int.max as float),
+        Json.Int(int.min) == Json.Num(int.min as float),
+    )
+    print(small == Json.Num(small.as_num() else 0.0), small == Json.Int(-1), small == small.copy())
+    print(
+        Json.Num(float.nan) == Json.Num(float.nan),
+        Json.Int(1) == Json.Bool(true),
+        Json.Null == Json.Int(0),
+    )
 
     print("- text outlives the value and the parser")
     let mut kept = str("")
@@ -126,17 +167,29 @@ fn main() {
     print(kept)
 
     print("- far more levels than parse allows")
-    let mut deep = Json.Array([])
+    let deep = many_levels(Json.Int(1))
+    print(deep.to_text().len())
+    print(deep == many_levels(Json.Num(1.0)), deep == many_levels(Json.Int(2)))
+}
+
+fn many_levels(inside: Json) -> Json {
+    let mut deep = inside
     for i in 0..100000 {
         deep = i % 2 == 0 ? Json.Array([deep]) : Json.Object([Member.new("a", deep)])
     }
-    print(deep.to_text().len())
+    return deep
+}
+
+fn zeros(count: int) -> str {
+    let mut text = str("")
+    for _ in 0..count { text.push('0') }
+    return text
 }
 
 //> - values
 //> null
 //> [true,false,null]
-//> [0,-0,1.5,1000,1e-07,123456789012,9007199254740992,1e+300,0]
+//> [0,-0,1.5,1000,1e-07,123456789012,9007199254740993,1e+300,0]
 //> ["","a\"b\\c/d","\b\f\n\r\t\u0000\u001f","é 中 😀 é中😀"]
 //> {"b":1,"a":{},"":[],"b":2}
 //> [1,2]
@@ -198,12 +251,35 @@ fn main() {
 //> tags ["x",2.5]
 //> age 37
 //> 9007199254740991
-//> -1
+//> 9007199254740992
 //> -9007199254740991
-//> -1
+//> -9007199254740992
 //> 0
 //> -1
 //> -1
+//> - whole numbers of any size
+//> 9223372036854775807 9223372036854775807
+//> 9223372036854775808 -1
+//> -9223372036854775808 -9223372036854775808
+//> -9223372036854775809 -1
+//> -27670116110564327424 -1
+//> true 1.8446744073709552e+19
+//> 18446744073709551615
+//> 401 true true
+//> 42 -> 42
+//> -42 -> -42
+//> -0 -> 0
+//> 18446744073709551615 -> 18446744073709551615
+//>  -> null
+//> - -> null
+//> +1 -> null
+//> 01 -> null
+//> 1.0 -> null
+//> 1e3 -> null
+//>  1 -> null
+//> 1  -> null
+//> "1" -> null
+//> [] -> null
 //> - building values
 //> {"title":"Año","items":[1,false,null,"two \"words\"",[],{}],"not numbers":[null,null]}
 //> {
@@ -224,7 +300,13 @@ fn main() {
 //> "x" []
 //> - equal values
 //> true true false
+//> true true false
+//> false true
+//> false true
+//> false false true
+//> false false false
 //> - text outlives the value and the parser
 //> value
 //> - far more levels than parse allows
-//> 400002
+//> 400001
+//> true false

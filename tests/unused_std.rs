@@ -1,7 +1,7 @@
 //! A program only contains the parts of the standard library that it uses.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 struct Folder(PathBuf);
@@ -16,9 +16,12 @@ impl Folder {
     }
 
     fn kraken(&self, args: &[&str], src: &str) -> String {
+        self.run(Command::new(env!("CARGO_BIN_EXE_kraken")).args(args), src)
+    }
+
+    fn run(&self, command: &mut Command, src: &str) -> String {
         fs::write(self.0.join("main.kr"), src).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        let out = command.args(args).current_dir(&self.0).output().unwrap();
+        let out = command.current_dir(&self.0).output().unwrap();
         assert!(
             out.status.success(),
             "{}\n{src}",
@@ -67,6 +70,46 @@ fn modules_that_are_only_imported_are_left_out() {
     );
 }
 
+/// The C code must also be right without the types that only the other modules use.
+#[test]
+fn a_program_can_import_every_module() {
+    let folder = Folder::new("every");
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+    let modules = fs::read_dir(modules).unwrap().map(|entry| entry.unwrap());
+    let mut names: Vec<String> = modules
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().into_string().unwrap())
+        // `website` makes the site of Kraken, and no program can import it.
+        .filter(|name| !name.starts_with(['.', '_']) && name != "website")
+        .collect();
+    let in_c = "clock compress exec fs math net os sqlite sync tls";
+    names.extend(in_c.split(' ').map(String::from));
+    assert!(names.len() > 20, "{names:?}");
+    let mut src: String = names
+        .iter()
+        .map(|name| format!("import \"std/{name}\"\n"))
+        .collect();
+    src += "\nfn main() { print(\"hi\") }\n";
+    let c = folder.kraken(&["emit-c", "main.kr"], &src);
+    fs::write(folder.0.join("main.c"), c).unwrap();
+    let mut clang = Command::new("clang");
+    clang.args([
+        "-std=c11",
+        "-fwrapv",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsyntax-only",
+        "main.c",
+    ]);
+    let out = clang.current_dir(&folder.0).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Everything here is used without a plain call.
 #[test]
 fn what_is_used_in_another_way_stays() {
@@ -105,4 +148,19 @@ test "only a test uses this" {
     let want = "true true\nada no sum\ntrue true\n";
     assert_eq!(folder.kraken(&["run", "main.kr"], src), want);
     folder.kraken(&["test", "main.kr"], src);
+
+    // The tests of a program also only get what they use, and that is little enough to compile it in one piece.
+    let src = "import \"std/http\"\nimport \"std/sqlite\"\n\ntest \"one\" { assert(1 + 1 == 2) }\n";
+    let cache = folder.0.join("cache");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+    folder.run(
+        command
+            .args(["test", "main.kr"])
+            .env("XDG_CACHE_HOME", &cache),
+        src,
+    );
+    assert!(
+        !cache.join("kraken").exists(),
+        "nothing here needs a compiled library"
+    );
 }
