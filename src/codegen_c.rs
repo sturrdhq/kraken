@@ -8839,6 +8839,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 p(1),
                 p(2)
             ),
+            "std/net::TcpStream.write_parts" => {
+                let call = format!("kr_net_write_parts((int)v{}->f_fd, {}, v{}, v{})", p(0), two_texts(p(1), p(2)), p(3), p(4));
+                fallible_unit(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
             "std/net::TcpStream.shutdown_write" | "std/net::UnixStream.shutdown_write" => format!(
                 "\
     {ret_ct} _res;
@@ -9969,6 +9973,10 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
         ),
         "TlsStream.write_all" => write(&format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))),
         "TlsStream.write_str" => write(&format!("v{}", p(1))),
+        "TlsStream.write_parts" => {
+            let call = format!("kr_tls_write_parts({}, {}, v{}, v{})", own("KrTls"), two_texts(p(1), p(2)), p(3), p(4));
+            fallible_unit(ret_ct, &format!("{closed} ? EBADF : {call}"))
+        }
         "TlsStream.shutdown_write" => {
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_end_writing({}, v{})", own("KrTls"), p(1)))
         }
@@ -10028,6 +10036,11 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     else _res.u.err = kr_err_text(_err);
     return _res;"
     )
+}
+
+/// Two `&[u8]` as two arguments for the runtime.
+fn two_texts(first: usize, rest: usize) -> String {
+    format!("(KrStrView){{ v{first}.data, v{first}.len }}, (KrStrView){{ v{rest}.data, v{rest}.len }}")
 }
 
 /// Reads from the open file or connection `v{from}` to the end of the list `v{to}`: `call` adds the bytes to `_tmp` and
