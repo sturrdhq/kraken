@@ -406,6 +406,25 @@ pub struct Block {
     pub span: Span,
 }
 
+impl Block {
+    /// The two parts of a block that is written as `if let x = f(); x < 50 { .. }`.
+    pub fn if_let(&self) -> Option<(&Stmt, &Expr)> {
+        if_let(&self.stmts)
+    }
+}
+
+/// The `let` and the `if` of `if let x = f(); x < 50 { .. }`. For the parser, this is a block with both of
+/// them: `{ let x = f(); if x < 50 { .. } }`. Only in the short form, the `if` starts with its condition.
+pub fn if_let(stmts: &[Stmt]) -> Option<(&Stmt, &Expr)> {
+    let [first, Stmt { kind: StmtKind::Expr { expr, .. }, .. }] = stmts else {
+        return None;
+    };
+    let ExprKind::If { cond, .. } = &expr.kind else {
+        return None;
+    };
+    (expr.span.start == cond.span.start).then_some((first, expr))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stmt {
     pub kind: StmtKind,
