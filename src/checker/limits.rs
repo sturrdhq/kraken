@@ -67,6 +67,7 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             }
             let t = self.trait_decl(&of_trait);
+            self.registry.limit(HashSet::from([param.clone()]));
             let mut def = ImplDef {
                 of_trait: of_trait.clone(),
                 span: t.name.span,
@@ -89,6 +90,7 @@ impl<'p> ProgramChecker<'p> {
             self.registry.impls.entry(param).or_default().push(def);
         }
         self.impossible = outer;
+        self.registry.limit(HashSet::new());
         // Mistakes in a trait are reported there.
         self.diagnostics.truncate(before);
     }

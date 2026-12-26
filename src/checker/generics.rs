@@ -1522,6 +1522,8 @@ impl<'p> ProgramChecker<'p> {
             };
             let owner = t.decl.owner.as_ref().map(|o| version_name(o, &of_owner));
             let origin = Origin::mention(Span::default());
+            let limited = alone.limited_in(name);
+            alone.registry.limit(limited);
             alone.write_out_function(name, owner, own, origin, Impossible::RefuseIfCertain);
         }
         alone.settle_new_types();
@@ -1545,7 +1547,8 @@ impl<'p> ProgramChecker<'p> {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
             let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
-            alone.registry.limited = alone.limited_in(&template);
+            let limited = alone.limited_in(&template);
+            alone.registry.limit(limited);
             alone.check_function(&v.decl, &v.env);
             let found = alone.take_certain_by_limits(&template, before);
             alone.by_limits.extend(found);

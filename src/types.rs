@@ -1115,7 +1115,7 @@ pub struct TypeRegistry {
     /// The types that stand in for `T` while a generic function is checked by itself.
     pub stand_ins: HashSet<String>,
     /// The ones with a limit in the function that is checked now. They are moved and not copied, because a type with
-    /// the trait could be one that can't be copied.
+    /// the trait could be one that can't be copied. See `limit`.
     pub limited: HashSet<String>,
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
     /// a type parameter, so they work as they do in ordinary code.
@@ -1861,6 +1861,9 @@ impl TypeRegistry {
                 self.borrow_targets_in(ok, out, visited);
                 self.borrow_targets_in(err, out, visited);
             }
+            Type::Unknown => {
+                out.insert(Type::Error);
+            }
             _ => {}
         }
     }
@@ -1877,7 +1880,7 @@ impl TypeRegistry {
         let mut in_targets = HashSet::new();
         self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
         // A type that couldn't be worked out might fit.
-        out_borrows.iter().any(|t| t.is_error() || in_targets.contains(t))
+        in_targets.contains(&Type::Unknown) || out_borrows.iter().any(|t| t.is_error() || in_targets.contains(t))
     }
 
     /// Can a borrow inside `holder` point into memory that only `owner` gives access to?
@@ -2717,6 +2720,20 @@ impl TypeRegistry {
             self.structs.insert(name, def);
         }
         self.stand_ins.insert(name.to_string());
+    }
+
+    /// Says which stand-ins have a limit in the code that is checked next. Such a type could hold anything, so only the
+    /// signatures in its traits tell what a borrow points into, as they do for whoever calls them.
+    pub fn limit(&mut self, limited: HashSet<String>) {
+        const ANYTHING: &str = "anything";
+        for name in self.limited.symmetric_difference(&limited) {
+            let Some(def) = self.structs.get_mut(name) else { continue };
+            match limited.contains(name) {
+                true => def.fields.push((ANYTHING.to_string(), Type::Unknown, Span::default())),
+                false => def.fields.retain(|(field, ..)| field != ANYTHING),
+            }
+        }
+        self.limited = limited;
     }
 
     /// Takes away what `add_stand_in` added.
