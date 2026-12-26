@@ -10,8 +10,8 @@ prints. Numbers with a point are compared by value, because Kraken writes very l
 
 Where the languages differ, a small function in the Rust program does what Kraken does. The documentation has these: `split("")` gives
 the whole text, `replace("", x)` changes nothing, and `:x` writes a `-` before a negative number. These are not in the documentation:
-`trim()` removes only the spaces of ASCII, `lines()` also removes a `\r` at the very end of the text, and `parse_float()` gives none for a
-number that is too large, for `inf` and for `nan`.
+`lines()` also removes a `\r` at the very end of the text, and `parse_float()` gives none for a number that is too large, for `inf` and for
+`nan`.
 
 Usage: rustfuzz.py <kraken> <out> <seed> <count>, with 25 programs for each of `count`. It needs `rustc`."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
@@ -24,7 +24,6 @@ KRAKEN = '''fn kth(xs: [&str], k: usize) -> &str from xs { return k < xs.len() ?
 RUST = r'''#![allow(warnings, arithmetic_overflow, unconditional_panic)]
 fn split<'a>(t: &'a str, by: &str) -> Vec<&'a str> { if by.is_empty() { vec![t] } else { t.split(by).collect() } }
 fn replace(t: &str, a: &str, b: &str) -> String { if a.is_empty() { t.to_string() } else { t.replace(a, b) } }
-fn trim(t: &str) -> &str { t.trim_matches(|c| matches!(c, '\t'..='\r' | ' ')) }
 fn lines(t: &str) -> Vec<&str> { t.split_inclusive('\n').map(|l| { let l = l.strip_suffix('\n').unwrap_or(l); l.strip_suffix('\r').unwrap_or(l) }).collect() }
 fn parse_float(t: &str) -> Option<f64> { t.parse().ok().filter(|x: &f64| x.is_finite()) }
 fn kth<'a>(xs: Vec<&'a str>, k: usize) -> &'a str { xs.get(k).copied().unwrap_or("") }
@@ -137,7 +136,7 @@ class Program:
         if d <= 0 or r.random() < .15: return (lambda v: (f'{v}[..]', f'(&{v}[..])'))(r.choice(mine)) if mine and r.random() < .7 else (lambda c: (c, c))(quoted(r.choice(TEXTS)))
         w = r.randrange(12); a = lambda: self.text(d - 1)
         if w < 6: k, s = self.owned(d); return f'{k}[..]', f'(&{s}[..])'
-        if w < 8: k, s = a(); return f'{k}.trim()', f'trim({s})'
+        if w < 8: k, s = a(); return f'{k}.trim()', f'{s}.trim()'
         if w == 8: (k, s), i, n = a(), r.randrange(6), r.randrange(12); return f'({k}.slice({i}, {n}) else "")', f'{s}.get({i}..{n}).unwrap_or("")'
         if w == 9: (k, s), (k2, s2), i = a(), self.text(d - 2), r.randrange(4); return f'kth({k}.split({k2}), {i})', f'kth(split({s}, {s2}), {i})'
         if w == 10: (k, s), i = a(), r.randrange(3); return f'kth({k}.lines(), {i})', f'kth(lines({s}), {i})'
