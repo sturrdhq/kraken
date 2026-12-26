@@ -7,8 +7,8 @@ import {
     encode_base64,
     encode_base64_url,
     encode_hex,
-} from "encoding"
-import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "hash"
+} from "std/encoding"
+import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "std/hash"
 import to_text from "http"
 
 /// Reads the input without `decode_hex`, because that is one of the functions to test.

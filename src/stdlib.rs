@@ -1332,11 +1332,127 @@ pub fn inflate(data: &[u8], max_bytes: usize) -> [u8] fails str {
 }
 "#;
 
+const STD_ENCODING_KR: &str = r#"/// Bytes as text: hexadecimal digits and base64.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+
+/// Returns two hexadecimal digits for each byte, with small letters.
+pub fn encode_hex(bytes: &[u8]) -> str {
+    return str("")
+}
+
+/// Returns the bytes that these hexadecimal digits stand for. Small and capital letters are both fine.
+/// It is `none` if there is a digit without a second one, or anything else in the text, also a space.
+pub fn decode_hex(text: &str) -> [u8]? {
+    return none
+}
+
+/// Returns the bytes as base64 text, with `=` at the end if it is needed. This is the usual kind, for
+/// example for an `Authorization` header or a picture in a page.
+pub fn encode_base64(bytes: &[u8]) -> str {
+    return str("")
+}
+
+/// Returns the bytes as base64 text for addresses and names of files. It has `-` and `_` in the place of
+/// `+` and `/`, and no `=`.
+pub fn encode_base64_url(bytes: &[u8]) -> str {
+    return str("")
+}
+
+/// Returns the bytes that a text from `encode_base64` stands for.
+///
+/// Each list of bytes has exactly one text, and everything else is `none`: spaces and line ends, a
+/// missing `=`, the signs `-` and `_`, and a last letter with bits that are in no byte. So nobody can
+/// write a signature or a token in a second way.
+pub fn decode_base64(text: &str) -> [u8]? {
+    return none
+}
+
+/// Returns the bytes that a text from `encode_base64_url` stands for. It is as strict as
+/// `decode_base64`, and a `=` at the end is `none` too.
+pub fn decode_base64_url(text: &str) -> [u8]? {
+    return none
+}
+"#;
+
+const STD_HASH_KR: &str = r#"/// SHA-256 and HMAC-SHA256. They use the processor's own instructions for SHA-256, if it has them.
+// The implementations of the functions with a placeholder as their body live in the Kraken runtime.
+
+/// Returns the SHA-256 hash of the bytes. The same bytes always have the same hash, and nobody can find
+/// other bytes with that hash.
+///
+/// Don't use it for passwords. It is so fast that somebody who has the hash can try billions of them.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    return [0; 32]
+}
+
+/// Returns the SHA-256 hash as 64 hexadecimal digits with small letters, as other programs show it.
+pub fn sha256_hex(data: &[u8]) -> str {
+    return str("")
+}
+
+/// Works out the SHA-256 hash of bytes that come in pieces, such as a long file. It doesn't matter how
+/// the bytes are cut into pieces, and it doesn't keep them.
+///
+/// ```
+/// let mut hash = Sha256.new()
+/// hash.update(&first)
+/// hash.update(&second)
+/// let bytes = hash.finish()
+/// ```
+pub struct Sha256 {
+    state: [u32; 8]
+    /// The bytes after the last full block of 64.
+    block: [u8; 64]
+    /// How many bytes there were until now.
+    size: u64
+
+    pub fn new() -> Sha256 {
+        return Sha256(
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0; 64],
+            size: 0,
+        )
+    }
+
+    /// Adds these bytes after the ones that came before.
+    pub fn update(&mut self, data: &[u8]) {}
+
+    /// Returns the hash of all bytes until now. The hasher itself doesn't change, so more bytes can come
+    /// after them.
+    pub fn finish(&self) -> [u8; 32] {
+        return [0; 32]
+    }
+}
+
+/// Returns the HMAC-SHA256 of the data: a signature that only somebody with the key can make or check.
+/// The key can have any length, and a good one has 32 random bytes.
+///
+/// Compare a signature from somebody else only with `constant_time_eq`, never with `==`.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    return [0; 32]
+}
+
+/// Returns whether the bytes are the same. It always looks at all of them, so the time it takes doesn't
+/// tell how many of the first bytes are right. With `==`, somebody could find out a signature byte by
+/// byte. Lists with different lengths are `false` at once, so the length isn't a secret.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut difference = 0u8
+    for i in 0..a.len() { difference |= a[i] ^ b[i] }
+    return difference == 0
+}
+"#;
+
 const RUNTIME_FILES: &[(&str, &str, &str)] = &[
     ("clock", "clock.kr", STD_CLOCK_KR),
     ("compress", "compress.kr", STD_COMPRESS_KR),
+    ("encoding", "encoding.kr", STD_ENCODING_KR),
     ("exec", "exec.kr", STD_EXEC_KR),
     ("fs", "fs.kr", STD_FS_KR),
+    ("hash", "hash.kr", STD_HASH_KR),
     ("math", "math.kr", STD_MATH_KR),
     ("net", "net.kr", STD_NET_KR),
     ("os", "os.kr", STD_OS_KR),
