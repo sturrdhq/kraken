@@ -186,7 +186,7 @@ def operands(n):
     if k == 'let':
         r = n[3]; q = r[0]
         if q == 'add': return [*r[1:3]]
-        if q in ('move', 'some'): return [r[1]]
+        if q in ('move', 'some', 'shared'): return [r[1]]
         if q == 'pair': return [*r[1:3]]
         if q == 'make': return [*r[2]]
         if q in ('swap', 'cut'): return root(r[1]) + [r[3]]
@@ -831,7 +831,11 @@ class Gen:
         def flag(): a, c = g.let(I, ('int', r.choice([0, 1]))); g.before += a; return c
         if t == I and r.random() < .4: return [('both', n, r.choice(['&&', '||']), flag(), body(lambda: g.let(I, ('int', r.choice([0, 1])))))], n
         if t[0] not in 'qf' and k < .55: a, o = g.val(opt(t), 1); return a + [('or', n, t, o, body())], n
-        return [('in', n, t, body()) if k < .75 else ('pick', n, t, flag(), body(), body())], n
+        if k < (.6 if t[0] in 'rz' else .75): return [('in', n, t, body())], n
+        # Sometimes a `&mut T` in one branch and a `&T` in the other one.
+        def shared(): a, x = g.val(mut(t[1] if t[0] == 'r' else own(t[1])), 1); b, y = g.let(t, ('shared', x)); return a + b, y
+        other = [None, shared] if t[0] in 'rz' and (t != VIEW or not BYTES) and r.random() < .6 else [None, None]; r.shuffle(other)
+        return [('pick', n, t, flag(), body(other[0]), body(other[1]))], n
     def nested(g, d):
         """A statement with blocks and new values in the middle of it."""
         r = g.r; g.before = []; g.scopes.append([]); s = []; t = None; k = r.random(); y = None
@@ -1450,7 +1454,7 @@ class Kr:
         if k == 'at': return ('&mut ' if r[1] else '&') + kr_place(r[3], r[4], True) + f'[{r[5]}]'
         if k in ('get', 'remove'): return f'{kr_place(r[2], r[3], True)}.{k}({r[4]})'
         if k == 'has': return f'{kr_place(r[2], r[3], True)}.contains({r[4]}) as int'
-        if k in ('move', 'lend'): return r[1]
+        if k in ('move', 'lend', 'shared'): return r[1]
         if k == 'copy': return kr_place(r[1], r[2])
         if k == 'clone': x = kr_place(r[1], r[2]); return (f'({x})' if x[0] == '*' else x) + '.copy()'
         if k == 'borrow': return ('&mut ' if r[1] else '&') + kr_place(r[3], r[4])
@@ -1998,6 +2002,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             elif q == 'swap' and r[1][0] == 'v' and not r[2]:   # the variable only has the new pointers
                 let(f'move {ix(r[1][1])}', n[1]); o.append(f'assign {ix(r[1][1])} {ix(r[3])}')
             elif q == 'swap': o.append(f'swap {pl(r[1], r[2])} {ix(r[3])}'); env.append(n[1])
+            elif q == 'shared' and t[0] == 'z': ranged(ix(r[1]) + ' 1 *', own(t[1]), '&', None, n[1])
             elif q == 'range': ranged(pl(r[1], r[2]), type_at(*r[1:3]), *r[3:], n[1])
             elif q == 'slice': sliced(n[1], t[1], pl(r[1], r[2]), type_at(*r[1:3]), *r[3:])
             elif q == 'copied': copied(n[1], t, pl(r[1], r[2]))
@@ -2021,7 +2026,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
                 tag(x, r[1], [payload(f) for _, f in ENUMS[t[1]]], n[1])
             else:
                 let({'int': lambda: f'int {r[1]}', 'add': lambda: f'add {ix(r[1])} {ix(r[2])}', 'new': lambda: f'new {core_ty(r[1], True)}',
-                     'move': lambda: f'move {ix(r[1])}', 'lend': lambda: f'borrow 1 {core_ty(t[1], True)} {ix(r[1])} 1 *', 'clone': lambda: f'clone {pl(r[1], r[2])}',
+                     'move': lambda: f'move {ix(r[1])}', 'shared': lambda: f'borrow 0 {core_ty(t[1], True)} {ix(r[1])} 1 *', 'lend': lambda: f'borrow 1 {core_ty(t[1], True)} {ix(r[1])} 1 *', 'clone': lambda: f'clone {pl(r[1], r[2])}',
                      'borrow': lambda: f'borrow {r[1]} {core_ty(r[2], True)} {pl(r[3], r[4])}', 'item': lambda: f'item {r[1]} {core_ty(r[2], True)} {pl(r[3], r[4])} {ix(r[5])}',
                      'len': lambda: f'len {pl(r[1], r[2])}', 'pair': lambda: f'pair {ix(r[1])} {ix(r[2])}',
                      'take': lambda: f'take {part(t[1])} {pl(r[1], r[2])}'}[q](), n[1])

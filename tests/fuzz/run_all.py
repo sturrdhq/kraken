@@ -430,6 +430,11 @@ def main():
             check_tried,
         ),
         (
+            "choicefuzz",
+            [py, os.path.join(FUZZ_DIR, "choicefuzz.py"), kraken, os.path.join(tmp, "choice"), str(seed), str(cnt(20, 5))],
+            check_tried,
+        ),
+        (
             "bytefuzz",
             [py, os.path.join(FUZZ_DIR, "bytefuzz.py"), kraken, os.path.join(tmp, "bytes"), str(seed), str(cnt(40, 10))],
             check_same,
