@@ -789,9 +789,105 @@ KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
     return p;
 }
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+
+/* Large blocks on macOS. If a large block of `malloc` has grown, macOS keeps it
+ * after `free` and usually doesn't use it again, until 400 MB or more lie there.
+ * So blocks of this size or more come straight from the system. They can grow
+ * without a copy. A few freed ones are kept for the next large block, because
+ * new pages from the system take longer than a copy into old ones. */
+#define KR_LARGE ((size_t)(8 * 1024 * 1024))
+#define KR_KEPT 4
+#define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
+
+typedef struct KrLarge {
+    uint8_t* ptr;
+    size_t size; /* whole pages */
+} KrLarge;
+
+static pthread_mutex_t kr_kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static KrLarge kr_kept[KR_KEPT];
+static size_t kr_kept_bytes;
+
+/* 16 KB is a multiple of the page size on every Mac. */
+static size_t kr_whole_pages(size_t size) {
+    if (size > SIZE_MAX / 2u) kr_fatal("out of memory");
+    return (size + 16383u) & ~(size_t)16383u;
+}
+
+/* `place` is only a wish. */
+static uint8_t* kr_map(void* place, size_t size) {
+    void* p = mmap(place, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) kr_fatal("out of memory");
+    return (uint8_t*)p;
+}
+
+static void* kr_large_resize(KrLarge b, size_t size) {
+    if (size < b.size) munmap(b.ptr + size, b.size - size);
+    if (size <= b.size) return b.ptr;
+    uint8_t* more = kr_map(b.ptr + b.size, size - b.size);
+    if (more == b.ptr + b.size) return b.ptr;
+    munmap(more, size - b.size);
+    /* Something else is behind it, so the pages move to another place. They are
+     * only copied if the system refuses that. */
+    uint8_t* p = kr_map(NULL, size);
+    mach_vm_address_t to = (mach_vm_address_t)(uintptr_t)p;
+    vm_prot_t now, most;
+    kern_return_t moved = mach_vm_remap(
+        mach_task_self(), &to, b.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+        (mach_vm_address_t)(uintptr_t)b.ptr, FALSE, &now, &most, VM_INHERIT_COPY
+    );
+    if (moved != KERN_SUCCESS) memcpy(p, b.ptr, b.size);
+    munmap(b.ptr, b.size);
+    return p;
+}
+
+/* Prefers the smallest kept block that is large enough, and then the largest. */
+KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes) {
+    size_t size = kr_whole_pages(bytes);
+    KrLarge* best = NULL;
+    KrLarge b = {NULL, 0};
+    kr_lock(&kr_kept_lock);
+    for (size_t i = 0; i < KR_KEPT; i++) {
+        KrLarge* k = &kr_kept[i];
+        if (k->ptr == NULL) continue;
+        if (best == NULL || (best->size < size ? k->size > best->size
+                                               : k->size >= size && k->size < best->size)) {
+            best = k;
+        }
+    }
+    if (best != NULL) {
+        b = *best;
+        best->ptr = NULL;
+        kr_kept_bytes -= b.size;
+    }
+    kr_unlock(&kr_kept_lock);
+    return b.ptr == NULL ? kr_map(NULL, size) : kr_large_resize(b, size);
+}
+
+KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
+    KrLarge b = {(uint8_t*)ptr, kr_whole_pages(bytes)};
+    kr_lock(&kr_kept_lock);
+    for (size_t i = 0; i < KR_KEPT && b.size <= KR_KEPT_BYTES - kr_kept_bytes; i++) {
+        if (kr_kept[i].ptr != NULL) continue;
+        kr_kept[i] = b;
+        kr_kept_bytes += b.size;
+        b.ptr = NULL;
+        break;
+    }
+    kr_unlock(&kr_kept_lock);
+    if (b.ptr != NULL) munmap(b.ptr, b.size);
+}
+#endif
+
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
     if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) return kr_large_new(size);
+#endif
         void* p = malloc(size);
         if (!p) kr_fatal("out of memory");
         return p;
@@ -820,6 +916,12 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
     if (ptr == NULL || size == 0) return;
     if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) {
+            kr_large_free(ptr, size);
+            return;
+        }
+#endif
         free(ptr);
         return;
     }
@@ -831,6 +933,10 @@ KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
     if (count > SIZE_MAX / size) kr_fatal("out of memory");
     size_t total = count * size;
     if (total > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        /* Only new pages are all zero. */
+        if (total >= KR_LARGE) return kr_map(NULL, kr_whole_pages(total));
+#endif
         void* p = calloc(count, size);
         if (!p) kr_fatal("out of memory");
         return p;
@@ -848,7 +954,15 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     if (ptr == NULL) {
         return kr_xmalloc(new_size);
     }
-    if (old_size > KR_SMALL_MAX && new_size > KR_SMALL_MAX) {
+    bool same_kind = old_size > KR_SMALL_MAX && new_size > KR_SMALL_MAX;
+#if defined(__APPLE__)
+    if (old_size >= KR_LARGE && new_size >= KR_LARGE) {
+        KrLarge b = {(uint8_t*)ptr, kr_whole_pages(old_size)};
+        return kr_large_resize(b, kr_whole_pages(new_size));
+    }
+    if (old_size >= KR_LARGE || new_size >= KR_LARGE) same_kind = false;
+#endif
+    if (same_kind) {
         void* p = realloc(ptr, new_size);
         if (!p) kr_fatal("out of memory");
         return p;
@@ -2199,8 +2313,10 @@ fn main() {
                 s.spawn(move || {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
-                        let tests =
-                            ["order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits"];
+                        let tests = [
+                            "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
+                            "large", "large-again",
+                        ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));
                         }

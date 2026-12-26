@@ -7,6 +7,8 @@
  *   alloc_test mixed     one thread uses every size again and again
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
+ *   alloc_test large     threads grow, shrink and swap blocks of many MB
+ *   alloc_test large-again  many blocks grow one after the other
  *
  * Each test runs in its own process, so its memory use can be measured. At the
  * end, every byte taken from the system for small blocks must be in
@@ -24,9 +26,12 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 
 static atomic_size_t slab_bytes;
 static atomic_long large_live;
+static atomic_long mapped_live;
 
 static void* counted_malloc(size_t n) {
     /* The tests never ask for this much, so it can only be a slab. */
@@ -42,8 +47,19 @@ static void counted_free(void* p) {
     if (p != NULL) atomic_fetch_sub(&large_live, 1);
     free(p);
 }
+static void* counted_mmap(void* place, size_t n, int allowed, int flags, int file, off_t at) {
+    void* p = mmap(place, n, allowed, flags, file, at);
+    if (p != MAP_FAILED) atomic_fetch_add(&mapped_live, (long)n);
+    return p;
+}
+static int counted_munmap(void* p, size_t n) {
+    atomic_fetch_sub(&mapped_live, (long)n);
+    return munmap(p, n);
+}
 
 #define KR_FAST_ALLOC
+#define mmap counted_mmap
+#define munmap counted_munmap
 #define malloc counted_malloc
 #define calloc counted_calloc
 #define free counted_free
@@ -423,6 +439,115 @@ static void keep_there(void** kept) {
     keep_done("another thread", kept);
 }
 
+/* ---- large --------------------------------------------------------------- */
+
+#define LARGE_MOST (24 * MIB)
+#define LARGE_THREADS 3u
+
+typedef struct Large {
+    uint8_t* ptr;
+    size_t size;
+    uint32_t seed;
+} Large;
+
+static pthread_mutex_t large_lock = PTHREAD_MUTEX_INITIALIZER;
+static Large large_swap[2];
+
+/* One byte in each 1,000 is enough to see a page that is missing or wrong. */
+static void large_fill(Large* l, size_t from) {
+    for (size_t i = (from + 999u) / 1000u * 1000u; i < l->size; i += 1000u) l->ptr[i] = (uint8_t)(i / 1000u * 7u + l->seed);
+    if (l->size > from) l->ptr[l->size - 1u] = (uint8_t)((l->size - 1u) / 1000u * 7u + l->seed);
+}
+
+static void large_check(const Large* l, size_t size) {
+    for (size_t i = 0; i < size; i += 1000u) {
+        CHECK(l->ptr[i] == (uint8_t)(i / 1000u * 7u + l->seed), "large: byte %zu of %zu is wrong", i, l->size);
+    }
+}
+
+static size_t large_size(uint32_t* s) {
+    /* Often exactly at the size where another kind of block begins, or next to it. */
+    if (next_random(s) % 4u == 0) return 8u * MIB - 1u + next_random(s) % 3u;
+    return 1u + (size_t)next_random(s) % (next_random(s) % 3u == 0 ? MIB : LARGE_MOST);
+}
+
+static void* large_thread(void* arg) {
+    uint32_t s = (uint32_t)(uintptr_t)arg * 7919u;
+    Large l = {NULL, 0, 0};
+    for (size_t step = 0; step < 150u * SCALE; step++) {
+        uint32_t what = next_random(&s) % 6u;
+        if (l.ptr == NULL || what == 0) {
+            large_check(&l, l.size);
+            kr_free(l.ptr, l.size);
+            l = (Large){NULL, large_size(&s), next_random(&s)};
+            if (next_random(&s) % 2u == 0) {
+                l.ptr = (uint8_t*)kr_xcalloc(l.size, 1);
+                for (size_t i = 0; i < l.size; i += 1000u) CHECK(l.ptr[i] == 0, "large: byte %zu isn't 0", i);
+            } else {
+                l.ptr = (uint8_t*)kr_xmalloc(l.size);
+            }
+            large_fill(&l, 0);
+        } else if (what == 1) {
+            /* Another thread goes on with this block. */
+            Large* other = &large_swap[next_random(&s) % 2u];
+            pthread_mutex_lock(&large_lock);
+            Large mine = l;
+            l = *other;
+            *other = mine;
+            pthread_mutex_unlock(&large_lock);
+            large_check(&l, l.size);
+        } else {
+            size_t old = l.size;
+            size_t size = what == 2 ? large_size(&s) : old * 2u <= LARGE_MOST ? old * 2u : old / 3u + 1u;
+            l.ptr = (uint8_t*)kr_xrealloc(l.ptr, old, size);
+            l.size = size;
+            large_check(&l, old < size ? old : size);
+            large_fill(&l, 0);
+        }
+    }
+    kr_free(l.ptr, l.size);
+    return NULL;
+}
+
+static void large(void) {
+    pthread_t t[LARGE_THREADS];
+    long before = atomic_load(&mapped_live);
+    for (size_t i = 0; i < LARGE_THREADS; i++) t[i] = start(large_thread, (void*)(uintptr_t)(i + 1u));
+    for (size_t i = 0; i < LARGE_THREADS; i++) join(t[i]);
+    for (size_t i = 0; i < 2u; i++) kr_free(large_swap[i].ptr, large_swap[i].size);
+    size_t kept = 0;
+#if defined(__APPLE__)
+    for (size_t i = 0; i < KR_KEPT; i++) kept += kr_kept[i].ptr != NULL ? kr_kept[i].size : 0;
+    CHECK(kept > 0 && kept == kr_kept_bytes && kept <= KR_KEPT_BYTES, "large: %zu bytes are kept", kept);
+#endif
+    long live = atomic_load(&mapped_live) - before;
+    CHECK(live == (long)kept, "large: %ld bytes came from the system, %zu are kept", live, kept);
+}
+
+/* On macOS, `realloc` and `free` alone need more than 250 MB for this. */
+static void large_again(void) {
+    for (size_t round = 0; round < 64u; round++) {
+        size_t size = 8;
+        uint8_t* p = (uint8_t*)kr_xmalloc(size);
+        for (; size < 16u * MIB; size *= 2u) {
+            memset(p, (int)round, size);
+            p = (uint8_t*)kr_xrealloc(p, size, size * 2u);
+        }
+        CHECK(p[0] == round && p[size / 2u - 1u] == round, "large-again: wrong bytes");
+        memset(p, 1, 12u * MIB);
+        kr_free(p, size);
+    }
+#if !defined(KR_SANITIZER_ACTIVE)
+    struct rusage used;
+    getrusage(RUSAGE_SELF, &used);
+    size_t most = (size_t)used.ru_maxrss;
+#if !defined(__APPLE__)
+    most *= 1024u;
+#endif
+    CHECK(most < 64u * MIB, "large-again: needed %zu bytes", most);
+#endif
+}
+
 static void* kept_blocks[KEEP_STEPS];
 
 int main(int argc, char** argv) {
@@ -434,8 +559,10 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "handoff") == 0) handoff();
     else if (strcmp(mode, "swap") == 0) swap();
     else if (strcmp(mode, "exits") == 0) exits();
+    else if (strcmp(mode, "large") == 0) large();
+    else if (strcmp(mode, "large-again") == 0) large_again();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-again\n");
         return 2;
     }
     return 0;
