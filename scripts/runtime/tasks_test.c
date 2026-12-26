@@ -660,6 +660,15 @@ static void places_all_wait(void) {
     kr_tasks_wait(-1);
 }
 
+/* Nobody may start the next one before both are there, or it would take the last free place. */
+static atomic_int both_there;
+
+static void place_chain_of_two(void* args) {
+    atomic_fetch_add(&both_there, 1);
+    while (atomic_load(&both_there) < 2) kr_task_yield();
+    place_chain(args);
+}
+
 /* Two wait, and then the last one that could go on ends. The new limit gives them no place. */
 static void places_after_the_last(void) {
     int one = 1;
@@ -668,7 +677,7 @@ static void places_after_the_last(void) {
     kr_tasks_limit(3);
     kr_spawn(waits_at_gate, NULL, 0);
     wait_for(&arrived, 1);
-    for (int i = 0; i < 2; i++) kr_spawn(place_chain, &one, sizeof(one));
+    for (int i = 0; i < 2; i++) kr_spawn(place_chain_of_two, &one, sizeof(one));
     for (size_t waiting = 0; waiting < 2; kr_time_sleep_ms(1)) {
         kr_tasks_lock();
         waiting = kr_tasks.waiting;

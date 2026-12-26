@@ -116,7 +116,11 @@ fn again(
     // function, and the quick check may leave out the code of that one.
     let is_in_function = |e: &Diagnostic| earlier.functions.iter().any(|f| has(f.span, e.span));
     let was_simple = |e: &Diagnostic| {
-        e.origin.is_none() && e.span.start <= earlier.files[0].src.len() && is_in_function(e)
+        let is_once = e.code.is_some_and(|code| ONCE.contains(&code));
+        !is_once
+            && e.origin.is_none()
+            && e.span.start <= earlier.files[0].src.len()
+            && is_in_function(e)
     };
     if !earlier.errors.iter().all(was_simple) {
         return None;
@@ -208,8 +212,18 @@ fn can_use_own(project: &Project, function: &Function) -> bool {
     project.files[function.file].module == 0 || function.is_generic
 }
 
-/// A loop, `==` and the end of a block call these by themselves.
-const HIDDEN: [&str; 3] = ["next", "equals", "close"];
+/// A loop, `==` and the end of a block call these by themselves. The last one is what the compiler takes
+/// for `sync.catch_panic` with a function that has no result.
+const HIDDEN: [&str; 4] = ["next", "equals", "close", "catch_panic_only"];
+
+/// These are about a version of a generic function or type, such as `spawn1[&int]`. The compiler only
+/// reports them at the first place that needs the version. Without that place, another one has it.
+const ONCE: [&str; 4] = [
+    "borrow-in-task",
+    "borrow-in-catch",
+    "borrow-out-of-lock",
+    "endless-versions",
+];
 
 fn has(outer: Span, inner: Span) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
@@ -1076,6 +1090,67 @@ pub fn again[T](x: T) -> int { return x.more() }
                     &[(&[&one], count), (&[&longer], count), (&[&two], count)],
                 );
             }
+        }
+        // Both functions call the same version, so the mistake is in both.
+        let caught = |one: &str, two: &str| {
+            let push = "fn push(xs: &mut [int]) { xs.push(1) }\nfn size(xs: &mut [int]) -> int { return xs.len() as int }\nfn first(xs: &mut [int]) -> &int { return &xs[0] }\nfn bad(xs: [int]) fails str { fail str(\"a\") }\n";
+            let function =
+                |name: &str, code: &str| format!("fn {name}() {{ let mut xs = [1]; {code} }}\n");
+            format!(
+                "import \"std/sync\"\n{push}{}{}",
+                function("one", one),
+                function("main", two)
+            )
+        };
+        let fine = "xs.push(1); one()";
+        // Nothing in the program has the name of the function that the second one really calls.
+        let calls = [
+            "one()",
+            "sync.catch_panic(show, 1)",
+            "sync.catch_panic(show, true)",
+        ];
+        let steps = calls.map(|code| {
+            let code = caught("xs.push(1)", &format!("xs.push(1); {code}"));
+            format!("{code}fn show(n: int) {{ print(n) }}\n")
+        });
+        follow(
+            "a panic without a result",
+            &[(&[&steps[0]], 0), (&[&steps[1]], 0), (&[&steps[2]], 1)],
+        );
+        for (name, wrong) in [
+            ("a panic behind a `&mut`", "sync.catch_panic(push, &mut xs)"),
+            (
+                "the same with a result",
+                "print(sync.catch_panic(size, &mut xs))",
+            ),
+            ("a panic or a failure", "sync.catch_panic(bad, xs)"),
+            ("a pointer in a task", "sync.spawn1(push, &mut xs)"),
+            ("a pointer in a lock", "let m = sync.mutex(&xs)"),
+            (
+                "a pointer out of a lock",
+                "let m = sync.mutex(xs.copy()); m.with_lock(first)",
+            ),
+        ] {
+            let count = |text: &str| {
+                all_errors(&load(&vec![("main.kr".to_string(), text.to_string())])).len()
+            };
+            let steps = [
+                caught(wrong, fine),
+                caught(wrong, &format!("{fine}; {wrong}")),
+                caught("xs.push(1)", &format!("{fine}; {wrong}")),
+                caught("xs.push(1)", fine),
+                caught(wrong, fine),
+            ];
+            assert_eq!([0, 3, 4].map(|i| count(&steps[i])), [1, 0, 1], "{name}");
+            let steps: Vec<_> = steps
+                .iter()
+                .map(|text| ([&text[..]], count(text)))
+                .collect();
+            let steps: Vec<_> = steps
+                .iter()
+                .map(|(text, count)| (&text[..], *count))
+                .collect();
+            follow(name, &steps);
         }
         // The message points at the name of the field, and the space comes right after it.
         let field = |space: &str| {

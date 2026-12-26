@@ -13692,6 +13692,50 @@ fn main() {
         }
     }
 
+    /// `sync.catch_panic` returns a `bool` for a function without a result.
+    #[test]
+    fn a_caught_panic_with_and_without_a_result() {
+        const START: &str = "import \"std/sync\"\nimport { catch_panic as caught } from \"std/sync\"\n\nstruct Job { n: int\n    fn run(self) { print(self.n) }\n    fn twice(self) -> int { return self.n * 2 }\n}\nstruct Hook { f: fn(int) }\nfn show(n: int) { print(n) }\nfn half(n: int) -> int { return n / 2 }\nfn each[T](x: T) { print(1) }\nfn same[T](x: T) -> T { return x }\n";
+        for (call, ty) in [
+            ("sync.catch_panic(show, 1)", "bool"),
+            ("caught(show, 1)", "bool"),
+            ("sync.catch_panic(f: show, value: 1)", "bool"),
+            ("sync.catch_panic(each, 1)", "bool"),
+            ("sync.catch_panic(each[int], 1)", "bool"),
+            ("sync.catch_panic(Job.run, Job(n: 1))", "bool"),
+            ("sync.catch_panic(hook.f, 1)", "bool"),
+            ("sync.catch_panic(all[0], 1)", "bool"),
+            ("!sync.catch_panic(show, 1)", "bool"),
+            ("sync.catch_panic(half, 1)", "int?"),
+            ("caught(half, 1) else 0", "int"),
+            ("sync.catch_panic(same[int], 1)", "int?"),
+            ("sync.catch_panic(Job.twice, Job(n: 1))", "int?"),
+            ("sync.catch_panic[int, int](half, 1)", "int?"),
+        ] {
+            let src = format!(
+                "{START}\nfn main() {{\n    let hook = Hook(f: show)\n    let all = [show]\n    let resu|lt = {call}\n    print(result, hook.f == hook.f, all.len())\n}}\n"
+            );
+            let found = hover(&src);
+            assert!(
+                found.contains(&format!("let result: {ty}\n")),
+                "{call}: {found}"
+            );
+        }
+        // A `bool` that is wanted changes nothing.
+        for code in [
+            "let a: bool = sync.catch_panic(show, 1)\n    print(a)",
+            "if sync.catch_panic(show, 1) { print(1) }",
+            "while caught(show, 1) { break }",
+        ] {
+            let src = format!(
+                "import \"std/sync\"\nimport {{ catch_panic as caught }} from \"std/sync\"\n\nfn show(n: int) {{ print(n) }}\n\nfn main() {{\n    sync.yield_now()\n    caught(show, 0)\n    {code}\n}}\n|"
+            );
+            let (_, _, sent) = open(&src);
+            let problems = sent[0].get("params").get("diagnostics").as_arr();
+            assert!(problems.is_empty(), "{code}: {problems:?}");
+        }
+    }
+
     /// The standard library in a program that doesn't use it yet.
     #[test]
     fn finding_a_module_of_the_standard_library() {
