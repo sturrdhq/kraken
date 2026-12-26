@@ -15,6 +15,12 @@ use crate::parser;
 use crate::span::{Diagnostic, Label, LabelStyle, Span};
 use crate::token::{Token, TokenKind};
 
+mod recheck;
+mod repair;
+
+pub use recheck::Checked;
+use repair::Repair;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     /// Breaks a rule of the language.
@@ -39,6 +45,8 @@ pub struct Lint {
     /// What to do about it.
     pub help: Option<String>,
     pub fix: Option<Fix>,
+    /// Other ways to put it right, for an editor to offer.
+    pub more: Vec<Fix>,
     /// Editors fade code that isn't used.
     pub unused: bool,
 }
@@ -56,6 +64,7 @@ impl Lint {
             notes: error.notes,
             help: error.help,
             fix: None,
+            more: Vec::new(),
             unused: false,
         }
     }
@@ -78,6 +87,16 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
 
 /// The same for the opened file of a project, which has to be free of syntax errors.
 pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
+    check_again(project, analysis, None).0
+}
+
+/// The same, with what an earlier check of this file found. Returns what the next one can use, unless
+/// something in the program can't be read.
+pub fn check_again(
+    project: &Project,
+    analysis: &Analysis,
+    earlier: Option<&Checked>,
+) -> (Vec<Lint>, Option<Checked>) {
     let file = &project.files[0];
     let src = &file.source.src;
     // With a file that can't be read completely, everything that uses it would look wrong.
@@ -89,11 +108,12 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
             lints = with_errors(src, &file.program, analysis, Vec::new(), false);
         }
         lints.insert(0, blocked_by(project, first));
-        return lints;
+        return (lints, None);
     }
     // Only the mistakes in this file. The other files start after this one ends.
     let is_here = |span: Span| span.start <= src.len();
-    let errors = project.check().2.into_iter();
+    let checked = recheck::errors(project, earlier);
+    let errors = checked.errors().iter().cloned();
     let (here, elsewhere): (Vec<_>, Vec<_>) = errors.partition(|error| is_here(error.span));
     let items = || project.files.iter().flat_map(|f| &f.program.items);
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
@@ -104,6 +124,13 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
         let Some(origin) = error.origin.take().filter(|origin| is_here(*origin)) else {
             continue;
         };
+        // One call can need hundreds of lines that are all wrong in the same way.
+        if lints
+            .iter()
+            .any(|lint| lint.span == origin && lint.message == error.message)
+        {
+            continue;
+        }
         let place = project.place(error.span.start);
         let types = error
             .notes
@@ -133,7 +160,12 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
     let twice: Vec<Lint> = twice.filter(is_new).collect();
     lints.extend(twice);
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    lints
+    (lints, Some(checked))
+}
+
+fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
+    tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
+    tokens
 }
 
 /// True if a module is the one of the opened file, or needs it.
@@ -256,7 +288,15 @@ fn with_errors(
         .partition(|l| l.severity == Severity::Error);
     remove_early_mut_advice(program, &errors, is_known, &mut lints);
     remove_allowed(src, &mut lints);
-    let mut tokens = lexer::lex_with_recovery(src).0;
+    let lines = lexer::lex_with_recovery(src).0;
+    let comments = comments(src, &lines);
+    let tokens = without_lines(lines.clone());
+    let repair = Repair {
+        src,
+        program,
+        analysis,
+        tokens: &tokens,
+    };
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
@@ -270,43 +310,39 @@ fn with_errors(
         let from_fix = fix_from(program, &diag);
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
+        let repairs = repair.for_error(&diag);
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
             lint.help = found.help.or(lint.help);
             lint.fix = found.fix;
         }
+        if let ("missing-arm", Some(fix)) = (lint.rule, &mut lint.fix) {
+            repair.fill_arms(lint.span, fix);
+        }
         let ref_fix = fix_extra_ref(&tokens, &lint);
         lint.fix = lint.fix.or(from_fix).or(ref_fix);
+        lint.more = repairs;
+        if lint.fix.is_none() && !lint.more.is_empty() {
+            lint.fix = Some(lint.more.remove(0));
+        }
         // Both can know the same answer.
         lint.notes.retain(|note| lint.help.as_ref() != Some(note));
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    let comments = comments(src, &tokens);
     let removal = |l: &Lint| {
         let item = unused_item(program, l)?;
         Some(remove_item(src, item, l.span, &comments))
     };
     let removals: Vec<Option<Fix>> = lints.iter().map(removal).collect();
     for lint in lints.iter_mut().filter(|l| l.rule == "split-character") {
-        finish_slice(src, &tokens, lint);
+        finish_slice(src, &lines, lint);
     }
-    tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
     for lint in &mut lints {
-        let Some(mut fix) = lint.fix.take() else {
-            continue;
-        };
-        let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
-        let is_long = fix.edits.iter().any(has_lines);
-        let edits = fix.edits.into_iter();
-        let edits = edits.flat_map(|(span, text)| aim(src, &tokens, span, text));
-        fix.edits = edits.collect();
-        // A comment stays where it is, and what is left of these lines may not work with it there.
-        let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
-        if !is_long || parses(&apply(src, fix.edits.clone())) {
-            lint.fix = Some(fix);
-        }
+        lint.fix = lint.fix.take().and_then(|fix| aimed(src, &tokens, fix));
+        let more = std::mem::take(&mut lint.more).into_iter();
+        lint.more = more.filter_map(|fix| aimed(src, &tokens, fix)).collect();
     }
     for (lint, fix) in lints.iter_mut().zip(removals) {
         lint.fix = lint.fix.take().or(fix);
@@ -456,6 +492,18 @@ fn before_a_value(gone: &str, after: &str) -> bool {
     gone.ends_with(['&', '*', '-', '!', '(']) && !after.starts_with(char::is_whitespace)
 }
 
+/// The fix with edits that leave the comments and the parentheses alone, if that works.
+fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
+    let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
+    let is_long = fix.edits.iter().any(has_lines);
+    let edits = fix.edits.into_iter();
+    let edits = edits.flat_map(|(span, text)| aim(src, tokens, span, text));
+    fix.edits = edits.collect();
+    // A comment stays where it is, and what is left of these lines may not work with it there.
+    let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
+    (!is_long || parses(&apply(src, fix.edits.clone()))).then_some(fix)
+}
+
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
 /// can be a comment between any two words. Both have to stay.
 fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, String)> {
@@ -540,6 +588,10 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
         let after = &src[span.end..];
         let before = &src[..span.start];
+        if src[span.start..span.end].starts_with(',') && !after.is_empty() {
+            // The space in front of the `}` in `{ a, b }` stays.
+            continue;
+        }
         if after.starts_with(spaces) {
             span.end += after.len() - after.trim_start_matches(spaces).len();
         } else if !before_a_value(&src[span.start..span.end], after) {
@@ -1208,6 +1260,21 @@ fn all() -> int fails str {
             let found = lints.iter().filter(|l| l.rule == "unused-mut").count();
             assert_eq!(found, want, "{lib}: {lints:?}");
         }
+    }
+
+    /// `sort` compares two items on hundreds of lines.
+    #[test]
+    fn one_wrong_call_is_one_error() {
+        let sort = "import \"std/collections\"\n\nstruct A { n: int }\n\nfn main() {\n    let mut xs = [A(n: 1)]\n    collections.sort(&mut xs)\n    collections.sort(&mut xs)\n}\n";
+        let (_, lints) = lints_in_first(&[("main.kr", sort)]);
+        let errors: Vec<&str> = lints.iter().map(|l| &l.message[..]).collect();
+        // The compiler checks each type once, and points at the first call.
+        assert_eq!(errors, ["cannot compare `A` and `A` with `<`"]);
+        let place = &sort[lints[0].span.start..];
+        assert!(
+            place.starts_with("collections.sort(&mut xs)\n    coll"),
+            "{place}"
+        );
     }
 
     /// Nothing has to call an `auto fn close`, because it runs by itself.
@@ -2815,7 +2882,6 @@ fn use_all(l: L) {
             "fn f(us: &mut [U], u: &mut U) { for x in us { x = &mut *u; x.age = 1 } }\nfn main() {}",
             "fn main() { let mut us = [1]; let mut n = 1; for x in &mut us { x = &mut n; *x = 2 } }",
             "fn main() { let mut m = [1: 2]; let mut n = 1; for _, v in &mut m { v = &mut n; *v = 2 } }",
-            "fn main() { let u = U(age: 1, tags: []); let p = &u; p.age = 2 }",
             "fn main() { let mut o: int? = 1; let t = &mut o; let tt = &t; print(tt.take() else 0) }",
             "struct W {\n    n: int\n    fn eat(self) { self.n = 2 }\n}\nfn main() { W(n: 1).eat() }",
             "fn f(us: [&mut U]) { let p = &us[0].age; us[0].age = 2; print(*p) }\nfn main() { f([]) }",

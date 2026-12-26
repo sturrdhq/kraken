@@ -2,6 +2,7 @@
 //! output, using the Language Server Protocol.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
@@ -11,7 +12,7 @@ use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 
 use crate::analysis::{
@@ -22,10 +23,10 @@ use crate::ast::{
     Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
     ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
-use crate::format::{self, Comment, block_comment_end, format_source};
+use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
 use crate::lexer;
-use crate::lint::{self, Lint, Severity};
+use crate::lint::{self, Checked, Lint, Severity};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -671,7 +672,8 @@ impl Server {
     fn check(&mut self, uri: &str, text: String) -> Json {
         let open = &self.open;
         let checked = panic::catch_unwind(AssertUnwindSafe(|| {
-            let doc = Doc::open(uri, text, open, Reach::Module);
+            let mut doc = Doc::open(uri, text, open, Reach::Module);
+            doc.earlier = self.docs.get(uri).and_then(Doc::last_check);
             let problems = match open.is_library(uri) {
                 true => Vec::new(),
                 false => doc.problems(),
@@ -931,18 +933,23 @@ impl Server {
                     .into(),
                 Err(_) => Json::Null,
             }),
+            "textDocument/rangeFormatting" if !is_library => {
+                Ok(doc.format_range(params.get("range")))
+            }
             "textDocument/codeAction" if !is_library => {
                 let only = params.get("context").get("only");
                 Ok(doc.code_actions(params.get("range"), only, &self.open))
             }
-            "textDocument/formatting" | "textDocument/codeAction" => Ok(Json::Null),
+            "textDocument/formatting"
+            | "textDocument/rangeFormatting"
+            | "textDocument/codeAction" => Ok(Json::Null),
             "textDocument/semanticTokens/full" => Ok(doc.semantic_tokens()),
             _ => Err((-32601, format!("`{method}` isn't supported"))),
         }
     }
 }
 
-fn capability_methods() -> [&'static str; 19] {
+fn capability_methods() -> [&'static str; 20] {
     [
         "textDocument/hover",
         "textDocument/definition",
@@ -961,6 +968,7 @@ fn capability_methods() -> [&'static str; 19] {
         "textDocument/completion",
         "textDocument/signatureHelp",
         "textDocument/formatting",
+        "textDocument/rangeFormatting",
         "textDocument/codeAction",
         "textDocument/semanticTokens/full",
     ]
@@ -1008,6 +1016,7 @@ fn capabilities() -> Json {
         ("inlayHintProvider", true.into()),
         ("workspaceSymbolProvider", true.into()),
         ("documentFormattingProvider", true.into()),
+        ("documentRangeFormattingProvider", true.into()),
         (
             "codeActionProvider",
             Json::obj([(
@@ -1269,6 +1278,9 @@ struct Doc {
     import_errors: Vec<Diagnostic>,
     analysis: Analysis,
     lints: OnceLock<Vec<Lint>>,
+    /// What the compiler found for this text, and for the last one before it that could be read.
+    checked: OnceLock<Arc<Checked>>,
+    earlier: Option<Arc<Checked>>,
     /// `None` if the file isn't on the disk, or can't be.
     project: Option<Project>,
     /// The files of the project after the first one, which is this one.
@@ -1467,7 +1479,16 @@ fn unmatched(text: &Text, tokens: &[Token]) -> (Vec<usize>, Vec<usize>) {
 impl Doc {
     /// Reads one file by itself.
     fn new(uri: &str, src: String) -> Doc {
+        let mut doc = Doc::parsed(uri, src).0;
+        doc.analysis = Analysis::new(&doc.program);
+        doc
+    }
+
+    /// A file where nothing says yet what the names in it mean. Returns the number of syntax errors
+    /// that are about characters, and not about words.
+    fn parsed(uri: &str, src: String) -> (Doc, usize) {
         let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
+        let unreadable = syntax_errors.len();
         let (mut program, errors) = parser::parse_with_recovery(&tokens);
         let text = Text::new(uri.to_string(), src, 0);
         if !errors.is_empty() {
@@ -1475,19 +1496,21 @@ impl Doc {
             program.items = without_mistakes(&text, &tokens).0.items;
         }
         syntax_errors.extend(errors);
-        let analysis = Analysis::new(&program);
-        Doc {
+        let doc = Doc {
             text,
             tokens,
             program,
             syntax_errors,
             import_errors: Vec::new(),
-            analysis,
+            analysis: Analysis::default(),
             lints: OnceLock::new(),
+            checked: OnceLock::new(),
+            earlier: None,
             project: None,
             others: Vec::new(),
             reach: Reach::Module,
-        }
+        };
+        (doc, unreadable)
     }
 
     /// Reads a file with the other files of its program.
@@ -1497,10 +1520,10 @@ impl Doc {
             Reach::Program => modules::load_all,
         };
         let project = path_of(uri).and_then(|path| load(&path, &open.texts).ok());
-        let mut doc = Doc::new(uri, src);
         let Some(mut project) = project else {
-            return doc;
+            return Doc::new(uri, src);
         };
+        let (mut doc, unreadable) = Doc::parsed(uri, src);
         // Someone can leave a file unfinished, and go on in one that uses it.
         for file in project.files[1..].iter_mut().filter(|f| lint::is_broken(f)) {
             let text = Text::new(String::new(), file.source.src.clone(), 0);
@@ -1512,9 +1535,9 @@ impl Doc {
             file.program.items = parser::parse_with_recovery(&tokens).0.items;
         }
         // The loader starts with the same syntax errors, and then adds its own.
-        let syntax = match lexer::lex_with_recovery(&doc.text.src).1.len() {
+        let syntax = match unreadable {
             0 => doc.syntax_errors.len(),
-            unreadable => unreadable,
+            _ => unreadable,
         };
         doc.import_errors = project.files[0]
             .errors
@@ -1618,13 +1641,47 @@ impl Doc {
         Some(self.edit(span, &new[start..new.len() - tail]))
     }
 
+    /// Formats the lines that are selected. A selection that ends at the start of a line leaves that
+    /// line out.
+    fn format_range(&self, range: &Json) -> Json {
+        let (src, starts) = (&self.text.src, &self.text.line_starts);
+        let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
+        let first = self.text.line(start);
+        let mut last = self.text.line(end);
+        if last > first && starts[last] == end {
+            last -= 1;
+        }
+        let line = src[starts[last]..].split('\n').next().unwrap_or_default();
+        let end = starts[last] + line.trim_end_matches('\r').len();
+        match format_lines(src, Span::new(starts[first], end)) {
+            Ok(edits) => {
+                let edits = edits.iter().map(|(span, text)| self.edit(*span, text));
+                edits.collect::<Vec<_>>().into()
+            }
+            Err(_) => Json::Null,
+        }
+    }
+
     // --- problems and fixes ---
+
+    /// What the compiler found, for the next version of this file. While the file can't be read, that is
+    /// what it found before.
+    fn last_check(&self) -> Option<Arc<Checked>> {
+        self.checked.get().or(self.earlier.as_ref()).cloned()
+    }
 
     fn lints(&self) -> &[Lint] {
         // An editor asks for the fixes each time the cursor moves, so this is only done once.
         self.lints.get_or_init(|| match &self.project {
             _ if !self.syntax_errors.is_empty() => Vec::new(),
-            Some(project) => lint::check_project(project, &self.analysis),
+            Some(project) => {
+                let earlier = self.earlier.as_deref();
+                let (lints, checked) = lint::check_again(project, &self.analysis, earlier);
+                if let Some(checked) = checked {
+                    _ = self.checked.set(Arc::new(checked));
+                }
+                lints
+            }
             None => match self.program.imports.first() {
                 Some(import) => vec![lint::not_saved(import)],
                 None => lint::check(&self.text.src, &self.program, &self.analysis),
@@ -1703,10 +1760,12 @@ impl Doc {
     /// everything that is useful at this place.
     fn code_actions(&self, range: &Json, only: &Json, open: &OpenFiles) -> Json {
         let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
-        let is_formatted = format_source(&self.text.src).is_ok_and(|new| new == self.text.src);
+        // Mostly there is nothing to fix, so then nobody needs to know this.
+        let is_formatted =
+            LazyCell::new(|| format_source(&self.text.src).is_ok_and(|new| new == self.text.src));
         // The whole change to this file, formatted if the file was.
         let here = |edits: Vec<(Span, String)>| {
-            let new = if is_formatted {
+            let new = if *is_formatted {
                 let new = lint::apply(&self.text.src, edits);
                 format_source(&new).unwrap_or(new)
             } else {
@@ -1732,8 +1791,9 @@ impl Doc {
             if lint.span.start > end || start > lint.span.end {
                 continue;
             }
-            if let Some(fix) = &lint.fix {
-                actions.push(action(&fix.title, here(fix.edits.clone()), fix.safe));
+            for (i, fix) in lint.fix.iter().chain(&lint.more).enumerate() {
+                let is_best = i == 0 && (fix.safe || !lint.more.is_empty());
+                actions.push(action(&fix.title, here(fix.edits.clone()), is_best));
             }
             let imports = self.ways_to_import(lint, open);
             let is_only = imports.len() == 1;
@@ -5401,7 +5461,7 @@ fn call_item(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::analysis::METHODS;
     use crate::ast::Import;
@@ -5823,6 +5883,86 @@ fn return_it() {}
             fixed.contains("        Circle(r) { print(r) }\n        Rect(w, h) {}\n    }"),
             "{fixed}"
         );
+    }
+
+    #[test]
+    fn every_way_to_handle_an_error_is_offered() {
+        let src = "fn get() -> int fails str { fail str(\"no\") }\n\nfn twice() -> int fails str { return get() }\n";
+        let offers = offered(src, &["quickfix"]);
+        let titles: Vec<&str> = offers.iter().map(|(title, ..)| &title[..]).collect();
+        let (pass_on, handle) = (
+            "Pass the error on with `try`",
+            "Handle the error with `else err { ... }`",
+        );
+        assert_eq!(titles, [pass_on, handle]);
+        assert!(
+            offers[0].2.ends_with("{ return try get() }\n"),
+            "{}",
+            offers[0].2
+        );
+        assert!(
+            offers[1]
+                .2
+                .ends_with("return get() else err {\n        fail err\n    }\n}\n"),
+            "{}",
+            offers[1].2
+        );
+        let doc = read(src.to_string());
+        let actions = doc.code_actions(
+            &doc.range(Span::new(0, src.len())),
+            &Json::Null,
+            &OpenFiles::default(),
+        );
+        let preferred = actions
+            .as_arr()
+            .iter()
+            .map(|a| a.get("isPreferred") == &Json::from(true));
+        assert_eq!(preferred.collect::<Vec<bool>>(), [true, false]);
+    }
+
+    /// The second import is the one that goes away, from there as well as from the list of problems.
+    #[test]
+    fn a_repeated_import_can_go_away() {
+        let src = "import \"std/math\"\nimport { E, PI, E } from \"std/math\"\n\nfn main() { print(PI, E) }\n";
+        let server = opened(&[("main.kr", src)]);
+        let doc = &server.docs[&uri("main.kr")];
+        let at = src.find(", E }").expect("the second `E`") + 2;
+        let actions = |at: usize| {
+            doc.code_actions(
+                &doc.range(Span::new(at, at)),
+                &vec!["quickfix".into()].into(),
+                &OpenFiles::default(),
+            )
+        };
+        let offers = actions(at);
+        let action = offers
+            .as_arr()
+            .iter()
+            .find(|a| a.get("title").as_str() == Some("Remove `E` from this import"))
+            .expect("a fix");
+        let after = changed(src, action.get("edit").get("changes").get(&uri("main.kr")));
+        assert_eq!(after, src.replace(", E }", " }"));
+        assert_eq!(actions(src.len() - 2).as_arr().len(), 0);
+    }
+
+    #[test]
+    fn a_change_starts_from_the_last_check() {
+        let src =
+            |n: &str| format!("fn one() -> int {{ return {n} }}\n\nfn main() {{ print(one()) }}\n");
+        let mut server = opened(&[("main.kr", &src("1"))]);
+        let last = |server: &Server| {
+            let doc = &server.docs[&uri("main.kr")];
+            (doc.earlier.is_some(), doc.checked.get().is_some())
+        };
+        assert_eq!(last(&server), (false, true));
+        tell(&mut server, "didChange", "main.kr", &src("2"));
+        assert_eq!(last(&server), (true, true));
+        // A file that can't be read isn't checked, but the check before it still counts.
+        tell(&mut server, "didChange", "main.kr", &src("("));
+        assert_eq!(last(&server), (true, false));
+        tell(&mut server, "didChange", "main.kr", &src("\"a\""));
+        assert_eq!(last(&server), (true, true));
+        assert_eq!(server.docs[&uri("main.kr")].lints().len(), 1);
     }
 
     /// What the editor offers for the whole file: the title, the kind, and the file afterwards. `only`
@@ -6326,6 +6466,44 @@ fn return_it() {}
                 .get("result")
                 .is_null()
         );
+    }
+
+    #[test]
+    fn formatting_a_selection() {
+        let src = "fn  f() {\n  print( \"é\" ,1);print(2)\n\n\n  g( )  \n}\n\nfn  g() {}\n";
+        let position = |line: usize, character: usize| {
+            Json::obj([("line", line.into()), ("character", character.into())])
+        };
+        let format = |src: &str, start: Json, end: Json| {
+            let range = Json::obj([("start", start), ("end", end)]);
+            let reply = ask(
+                &format!("{src}|"),
+                "rangeFormatting",
+                vec![("range", range)],
+            );
+            let edits = reply.get("result").clone();
+            (!edits.is_null()).then(|| edited(src, &edits))
+        };
+        let line = src.replace(
+            "  print( \"é\" ,1);print(2)",
+            "    print(\"é\", 1)\n    print(2)",
+        );
+        // A part of a line stands for all of it. Whole lines end at the start of the next one.
+        assert_eq!(
+            format(src, position(1, 5), position(1, 9)),
+            Some(line.clone())
+        );
+        assert_eq!(format(src, position(1, 0), position(2, 0)), Some(line));
+        let all = "fn f() {\n    print(\"é\", 1)\n    print(2)\n\n    g()\n}\n\nfn g() {}\n";
+        assert_eq!(
+            format(src, position(0, 0), position(9, 0)),
+            Some(all.to_string())
+        );
+        assert_eq!(
+            format(all, position(0, 0), position(9, 0)),
+            Some(all.to_string())
+        );
+        assert_eq!(format("fn f( {\n", position(0, 0), position(0, 1)), None);
     }
 
     #[test]
@@ -8648,7 +8826,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     const TOP: &str = "/no-such-folder";
 
     /// The path and the text of each file.
-    type Files = Vec<(String, String)>;
+    pub(crate) type Files = Vec<(String, String)>;
 
     /// A program with a module in a file and one in a folder.
     const PROGRAM: [(&str, &str); 4] = [
@@ -11176,7 +11354,7 @@ fn main() {
     }
 
     /// The programs in several files that the compiler is tested with: name, files, and its messages.
-    fn programs_in(text: &'static str) -> Vec<(String, Files, String)> {
+    pub(crate) fn programs_in(text: &'static str) -> Vec<(String, Files, String)> {
         let programs = crate::checker::tests::programs(text).into_iter();
         let split = |file: &str| {
             let (path, text) = file.split_once('\n').unwrap_or((file, ""));

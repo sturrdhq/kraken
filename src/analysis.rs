@@ -768,7 +768,7 @@ impl Ty {
         }
     }
 
-    fn named(name: &str) -> Ty {
+    pub fn named(name: &str) -> Ty {
         Ty::Named(name.to_string())
     }
 
@@ -782,7 +782,7 @@ impl Ty {
         }
     }
 
-    fn view() -> Ty {
+    pub fn view() -> Ty {
         Ty::reference(false, Ty::named("str"))
     }
 
@@ -1039,7 +1039,7 @@ impl Ty {
     }
 
     /// True for values that this variable holds itself, rather than through a pointer.
-    fn is_owned(&self) -> bool {
+    pub fn is_owned(&self) -> bool {
         !matches!(
             self,
             Ty::Unknown
@@ -1272,6 +1272,7 @@ struct File<'a> {
     has_bodies: bool,
 }
 
+#[derive(Default)]
 pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub lints: Vec<Lint>,
@@ -2001,6 +2002,7 @@ impl Walker {
             labels: Vec::new(),
             help: None,
             fix: None,
+            more: Vec::new(),
             unused: false,
             notes: Vec::new(),
         });
@@ -3614,15 +3616,17 @@ impl Walker {
 
     fn check_handled(&mut self, expr: &Expr, ty: &Ty) {
         if let Ty::Fails(_, err) = ty {
-            let err = err.to_string();
+            let can_pass_on = self.function.can_fail && self.function.error == **err;
+            let handle = format!("add `else err {{ ... }}` to handle the `{err}`");
             self.error(
                 "unhandled-error",
                 "this call can fail, and nothing handles the error",
                 expr.span,
             );
-            self.help(format!(
-                "add `else err {{ ... }}` to handle the `{err}`, or put `try` before the call"
-            ));
+            self.help(match can_pass_on {
+                true => format!("{handle}, or put `try` before the call to pass it on"),
+                false => handle,
+            });
         }
     }
 
@@ -3886,15 +3890,19 @@ impl Walker {
             ExprKind::ElseValue { expr, fallback } => {
                 let ty = self.expr(expr);
                 let other = self.expr_like(fallback, &unwrap(expr, ty.clone()));
-                if matches!(&ty, Ty::Fails(ok, _) if matches!(**ok, Ty::Opt(_))) {
+                if let Ty::Fails(ok, err) = &ty
+                    && matches!(**ok, Ty::Opt(_))
+                {
+                    let can_pass_on = self.function.can_fail && self.function.error == **err;
+                    let handle = if can_pass_on { "`try` or " } else { "" };
                     self.error(
                         "unhandled-error",
                         "a fallback value would hide the error here",
                         expr.span,
                     );
-                    self.help(
-                        "handle the error first with `try` or `else err { ... }`, then the `none`",
-                    );
+                    self.help(format!(
+                        "handle the error first with {handle}`else err {{ ... }}`, then the `none`"
+                    ));
                 }
                 either(unwrap(expr, ty), other)
             }
