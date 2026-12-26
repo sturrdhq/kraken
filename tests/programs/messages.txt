@@ -177,12 +177,32 @@ fn main() {
     let s: &str = &make()
     print(s)
 }
-//> error: cannot borrow a temporary value
-//>  --> main.kr:3:19
+//> error: this value is gone after this statement, but `s` still needs it
+//>  --> main.kr:3:20
 //>   |
 //> 3 |     let s: &str = &make()
-//>   |                   ^^^^^^^
-//>   = help: bind the value to a variable with `let` first
+//>   |         -          ^^^^^^ no variable keeps it
+//>   |         |
+//>   |         points into it
+//>   = help: leave out the `&`, so that `s` owns the value:
+//>           let s = make()
+
+=== pointer into a temporary value
+import "std/os"
+fn main() {
+    let args = os.args().get(1) else { return }
+    print(args)
+}
+//> error: this value is gone after this statement, but `args` still needs it
+//>  --> main.kr:3:16
+//>   |
+//> 3 |     let args = os.args().get(1) else { return }
+//>   |         ----   ^^^^^^^^^ no variable keeps it
+//>   |         |
+//>   |         points into it
+//>   = help: keep the value in a variable first:
+//>           let list = os.args()
+//>           let args = list.get(1) else { .. }
 
 === parameter without from
 fn keep(out: &mut [&str], s: &str) { out.push(s) }

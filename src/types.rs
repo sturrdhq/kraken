@@ -306,6 +306,24 @@ impl Type {
         matches!(self, Self::Never)
     }
 
+    /// The type of a copy made with `.copy()`. For a `&T` that is `T`, and for a `&T?` it is `T?`, because the
+    /// pointer itself never needs a `.copy()`. Any other value keeps its type, with the pointers in it.
+    pub fn copied(&self) -> Type {
+        match self {
+            Type::Optional(inner) => Type::Optional(Box::new(inner.behind_shared().unwrap_or_else(|| (**inner).clone()))),
+            _ => self.behind_shared().unwrap_or_else(|| self.clone()),
+        }
+    }
+
+    /// The `T` of a `&T`.
+    fn behind_shared(&self) -> Option<Type> {
+        match self {
+            Type::StrView => Some(Type::Str),
+            Type::Ref { mutable: false, inner } => Some((**inner).clone()),
+            _ => None,
+        }
+    }
+
     /// Canonical constructor for reference types: immutable `&str` is always `Type::StrView`.
     pub fn make_ref(mutable: bool, inner: Type) -> Self {
         if !mutable && inner == Self::Str {
