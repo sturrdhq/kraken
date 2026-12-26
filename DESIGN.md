@@ -211,7 +211,7 @@ struct Tree {
   - The branches of `?`, `if` and `when` can point at different things, if one type fits all of them: `let w: &[int] = found ? &fixed : list[1..]`, or a `&mut T` in one branch and a `&T` in the other.
   - A part can only be read. There is no `&mut xs[a..b]` for now.
   - A range outside the list stops the program: `kraken panic: list part out of bounds: 2..9, len 4`. `xs.slice(a, b) -> &[T]?` gives `none` instead.
-- **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t tombstones; }`).
+- **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t left; }`). `src/runtime/map.h` says how it works.
   ```kraken
   let mut ages = ["alice": 30, "bob": 25]
   let mut scores: [&str: int] = [:]
@@ -904,7 +904,7 @@ Four simple compile-time rules enforce full memory safety:
    - **Everything on the way stays locked**: A borrow reached through `&mut` pointers (`w.r`, `xs[0]`, `h.n.v`) also locks each variable that holds one of those pointers, directly and through calls, because the data can still be changed through them. Pointers behind a `&` don't need this.
    - **No unnecessary locking**: Because propagation is type-directed, `describe(&shape) -> &str` does not lock `shape` (since `Shape` holds only `f64`), and `add_copy(&mut names, &text)` does not lock `text` into `names` (since `[str]` owns copied text rather than storing `&str` borrows).
 3. **Local borrow locking (non-lexical end at last use, per struct field)**:
-   - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop), unless a `break` or `continue` could skip that.
+   - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Only what can still run from here counts: after `if stop { eat(users); return }`, `users` was never moved. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop, or in every branch of an `if`), unless a `break` or `continue` could skip that.
    - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
    - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
    - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
