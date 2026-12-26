@@ -21,6 +21,7 @@ mod exprs;
 mod generics;
 mod lists;
 mod stmts;
+mod uses;
 mod wording;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -32,6 +33,7 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
+use uses::{NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
     listed, or_similar, short, takes_no_self, takes_self,
@@ -628,6 +630,10 @@ struct FnChecker<'a> {
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
     remaining_scopes: Vec<RemainingScope<'a>>,
+    /// The body being checked, and which of its statements mention a name. That is only worked out if a
+    /// variable holds a pointer.
+    body: Option<&'a Block>,
+    uses: OnceCell<Uses<'a>>,
     /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
     skip_spans: Vec<Span>,
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
@@ -706,6 +712,8 @@ impl<'a> FnChecker<'a> {
             path_goes_on: false,
             closing_now: None,
             remaining_scopes: Vec::new(),
+            body: None,
+            uses: OnceCell::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
             templates,

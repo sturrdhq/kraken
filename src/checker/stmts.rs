@@ -11,6 +11,7 @@ struct LoopItem {
 impl<'a> FnChecker<'a> {
     /// Checks the function body and verifies non-void functions return or fail along every path.
     pub(super) fn check_body(&mut self, body: &'a Block) {
+        self.body = Some(body);
         let (_, diverges) = self.check_block(body, None, false);
         if !diverges {
             self.leave(0, &[], Way::Out, body.span);
