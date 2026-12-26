@@ -169,6 +169,7 @@ def one(K, D, seed):
     for joined in (True, False):   # which functions does the compiler refuse?
         text = HEAD; at = []
         for i in range(N): at.append((text.count('\n') + 1, i)); text += both[i, joined]
+        at.append((text.count('\n') + 1, None))   # an error in `main` is a mistake of this test
         f = f'{b}_{"joined" if joined else "split"}.kr'; open(f, 'w').write(text + main(range(N), e, 'j' if joined else 's')); q, wrong = ask(K, 'check', f, 120)
         if wrong: return N, 0, [wrong], why
         errors = [(m, max(((a, i) for a, i in at if a <= int(l)), default=(0, None))[1]) for m, l in re.findall(r'^error: (.*)\n\s+--> .*?:(\d+):\d+', q.stderr, flags=re.M)]

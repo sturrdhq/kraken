@@ -2175,7 +2175,9 @@ def repair(prog, errors, k):
         elif n[1].tries < 4 and n[1].ret[0] != 'f': redo(n[1])
         else: gone.append(n[1])
     return mend(prog.map(lambda b: drop(before(b, new), gone), [f for f in gone if isinstance(f, Fn)]), 100 * k)
-def again(b): return [tuple(again(x) if isinstance(x, list) and x and isinstance(x[0], tuple) else x for x in n) for n in b]
+def again(b):
+    """A copy of these statements."""
+    return [tuple((list(x) if n[0] == 'call' else again(x)) if isinstance(x, list) else x for x in n) for n in b]
 def nodes(b):
     for n in b:
         yield n

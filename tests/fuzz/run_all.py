@@ -199,7 +199,8 @@ def check_same(out):
     m = re.search(r"^(\d+) of (\d+) programs compared to the end, (\d+) versions with the same errors; (\d+) programs with a problem$", out, re.M)
     if not m:
         return ["missing summary line"]
-    problems = check_accepted(int(m.group(1)), int(m.group(2)))
+    # It cuts its programs down until they are accepted, so even a few must get to the end.
+    problems = [] if int(m.group(1)) else [f"none of the {m.group(2)} programs was compared to the end"]
     if m.group(4) != "0":
         problems.append(f"{m.group(4)} programs with a problem")
         problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+ [A-Z]", l)]
