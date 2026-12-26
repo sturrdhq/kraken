@@ -65,7 +65,7 @@ const USAGES: [(&str, &str); 13] = [
         "build",
         "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
     ),
-    ("run", "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]"),
+    ("run", "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap] [-- <args>...]"),
     ("test", "usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]"),
     ("fmt", "usage: kraken fmt [paths] [--check] [--stdin]"),
     ("lint", "usage: kraken lint [paths] [--fix] [--error-format=human|json]"),
@@ -134,7 +134,8 @@ fn unknown_commands() {
 fn unknown_options() {
     let folder = Folder::with(&[("app.kr", "fn main() {}\n")]);
     for (command, usage) in USAGES.into_iter().filter(|(command, _)| *command != "lsp") {
-        let expected = refused(&format!("error: unknown option `--wat`\n{usage}"));
+        let help = if command == "run" { "help: to pass options to the program, put `--` before them\n" } else { "" };
+        let expected = refused(&format!("error: unknown option `--wat`\n{help}{usage}"));
         assert_eq!(kraken(&folder.0, &[command, "--wat"]), expected);
         assert_eq!(kraken(&folder.0, &[command, "app.kr", "--wat"]), expected);
     }
@@ -165,7 +166,9 @@ fn missing_and_extra_arguments() {
             _ => {}
         }
         if matches!(command, "lex" | "ast" | "ir" | "emit-c" | "check" | "build" | "run") {
-            let expected = refused(&format!("error: expected a single source file\n{usage}"));
+            let run = "help: to pass arguments to the program, put `--` before them\n";
+            let help = if command == "run" { run } else { "" };
+            let expected = refused(&format!("error: expected a single source file\n{help}{usage}"));
             assert_eq!(kraken(&folder.0, &[command, "app.kr", "app.kr"]), expected);
         }
     }

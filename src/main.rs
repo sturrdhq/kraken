@@ -82,7 +82,7 @@ const COMMANDS: [Usage; 13] = [
     },
     Usage {
         name: "run",
-        text: "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]",
+        text: "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap] [-- <args>...]",
         options: &["--debug", "--release", "--overflow"],
     },
     Usage {
@@ -116,7 +116,7 @@ usage:
   kraken ir <file.kr>              lower to Middle IR (kIR) and print
   kraken emit-c <file.kr>          generate C11 source to stdout
   kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)
-  kraken run [file.kr] [--debug]   compile and run immediately (--overflow=auto|check|wrap)
+  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --overflow=auto|check|wrap)
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
@@ -140,6 +140,11 @@ fn run_command() {
         process::exit(1);
     };
     let args = &args[2..];
+    // What comes after `--` is for the program, also if it is one of our options.
+    let (args, for_program) = match args.iter().position(|arg| arg == "--") {
+        Some(end) if command == "run" => (&args[..end], &args[end + 1..]),
+        _ => (args, &[][..]),
+    };
     // `kraken test` looks for it by itself, because the pattern after `--filter` can be anything.
     let asks_for_help = command != "test" && args.iter().any(|arg| arg == "-h" || arg == "--help");
     if asks_for_help && !usage_of(command).is_empty() {
@@ -155,7 +160,7 @@ fn run_command() {
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
         "build" => run_build(args),
-        "run" => run_exec(args),
+        "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
         "fmt" => run_fmt(args),
         "lint" => run_lint(args),
@@ -209,12 +214,19 @@ pub fn unknown_option(command: &str, option: &str) -> Failure {
     let name = option.split('=').next().unwrap_or(option);
     match suggest_similar(name, known.iter().copied().chain(["--help"])) {
         Some(better) => found.with_help(format!("did you mean `{better}`?")),
+        None if command == "run" => {
+            found.with_help("to pass options to the program, put `--` before them").with_usage(usage_of(command))
+        }
         None => found.with_usage(usage_of(command)),
     }
 }
 
 fn too_many_files(command: &str) -> Failure {
-    Failure::new("too-many-arguments", "expected a single source file").with_usage(usage_of(command))
+    let found = Failure::new("too-many-arguments", "expected a single source file").with_usage(usage_of(command));
+    match command {
+        "run" => found.with_help("to pass arguments to the program, put `--` before them"),
+        _ => found,
+    }
 }
 
 /// The file for a command that takes exactly one, and no options.
@@ -638,7 +650,8 @@ fn output_problem(out: &Path) -> Option<Failure> {
     )
 }
 
-fn run_exec(args: &[String]) {
+/// Compiles a program and runs it with the arguments `for_program`.
+fn run_exec(args: &[String], for_program: &[String]) {
     let mut input: Option<String> = None;
     let mut release = true;
     let mut overflow = None;
@@ -696,7 +709,7 @@ fn run_exec(args: &[String]) {
     ) {
         stop(err);
     }
-    let status = Command::new(&tmp_bin).status();
+    let status = Command::new(&tmp_bin).args(for_program).status();
     let _ = fs::remove_file(&tmp_bin);
     match status {
         Ok(st) => process::exit(st.code().unwrap_or(1)),
