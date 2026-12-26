@@ -47,8 +47,8 @@ def programs_of(r):
     else:
         shared = g.SHARED
         for i in range(12): wrong, safe, _ = g.programs(g.pick(r)); out[2 * i] = wrong(2 * i); out[2 * i + 1] = safe[0][1](2 * i + 1)
-    # A constant in each program, right after its first line.
-    for i, t in out.items(): out[i] = re.sub(rf'(?m)^(fn go_{i}\(.*\{{)\n', lambda m: f'{m[1]}\n    {r.choice(USES)}\n', t, count=1); assert out[i] != t, t
+    # A constant in each program, right after its first line. A program of jumpfuzz.py that can fail stands in `run_1`, and `go_1` calls it.
+    for i, t in out.items(): out[i] = re.sub(rf'(?m)^(fn (?:go|run)_{i}\(.*\{{)\n', lambda m: f'{m[1]}\n    {r.choice(USES)}\n', t, count=1); assert out[i] != t, t
     shared += CONSTANTS
     imports = ''.join(re.findall(r'^import .*\n', shared, re.M)); return name, imports, re.sub(r'^import .*\n', '', shared, flags=re.M), out
 
