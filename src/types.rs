@@ -1028,6 +1028,11 @@ pub struct TypeRegistry {
     pub owned_scc_id: HashMap<String, usize>,
     /// Sorted member names of each owned-cycle SCC.
     pub owned_sccs: Vec<Vec<String>>,
+    /// Named types (structs and enums) that are constructible (have a finite base case). Used to reject
+    /// uninhabited recursive types like `enum Bad { Loop(Bad) }`.
+    pub constructible: HashSet<String>,
+    /// The sizes of named types that are known already, see `find_size`.
+    sizes: HashMap<String, usize>,
 
     /// The type parameters of every generic struct and enum. Those aren't types by themselves, so they
     /// aren't in `structs` or `enums`: only their versions are, under names such as `Stack[i64]`.
@@ -1102,18 +1107,21 @@ impl TypeRegistry {
         self.owned_cycle_types.clear();
         self.owned_scc_id.clear();
         self.owned_sccs.clear();
+        self.constructible.clear();
+        self.sizes.clear();
+        self.analyze_new_types(self.structs.keys().chain(self.enums.keys()).cloned().collect());
+    }
 
-        let mut names: Vec<String> = self
-            .structs
-            .keys()
-            .chain(self.enums.keys())
-            .cloned()
-            .collect();
+    /// Does the same for types that are new. An older type can't mention one of them, so nothing changes
+    /// for the older ones, and the work doesn't grow with every type that there is.
+    pub fn analyze_new_types(&mut self, mut names: Vec<String>) {
+        names.retain(|name| !self.inline_scc_id.contains_key(name));
         names.sort();
         names.dedup();
         if names.is_empty() {
             return;
         }
+        let known = self.inline_scc_id.len();
         let idx_of: HashMap<String, usize> = names
             .iter()
             .enumerate()
@@ -1166,7 +1174,8 @@ impl TypeRegistry {
                 || (comp.len() == 1 && inline_adj[comp[0]].contains(&comp[0]));
             for &u in comp {
                 let name = &names[u];
-                self.inline_scc_id.insert(name.clone(), scc_idx);
+                // There are never more groups than types, so this number is new.
+                self.inline_scc_id.insert(name.clone(), known + scc_idx);
                 if is_cycle {
                     self.inline_cycle_types.insert(name.clone());
                 }
@@ -1190,6 +1199,7 @@ impl TypeRegistry {
             }
             self.owned_sccs.push(members);
         }
+        self.find_constructible(names);
     }
 
     /// True if `Optional(inner)` (`inner?`) is represented as a single nullable owned heap pointer
@@ -1243,43 +1253,31 @@ impl TypeRegistry {
         }
     }
 
-    /// Computes the set of named types (structs and enums) that are constructible (have a finite
-    /// base case). Used to reject uninhabited recursive types like `enum Bad { Loop(Bad) }`.
-    pub fn constructible_named_types(&self) -> HashSet<String> {
-        let mut ok: HashSet<String> = HashSet::new();
+    /// Adds the ones among `names` that are constructible.
+    fn find_constructible(&mut self, mut names: Vec<String>) {
+        let mut ok = std::mem::take(&mut self.constructible);
         loop {
-            let mut changed = false;
-            for (name, def) in &self.structs {
-                if ok.contains(name) {
-                    continue;
-                }
-                if def
-                    .fields
-                    .iter()
-                    .all(|(_, fty, _)| self.is_type_constructible(fty, &ok))
-                {
+            let before = names.len();
+            names.retain(|name| {
+                let is_struct_ok = self.structs.get(name).is_some_and(|def| {
+                    let mut fields = def.fields.iter();
+                    fields.all(|(_, fty, _)| self.is_type_constructible(fty, &ok))
+                });
+                let is_ok = is_struct_ok
+                    || self.enums.get(name).is_some_and(|def| {
+                        let is_ok = |v: &VariantDef| v.fields.iter().all(|(_, fty, _)| self.is_type_constructible(fty, &ok));
+                        def.variants.iter().any(is_ok)
+                    });
+                if is_ok {
                     ok.insert(name.clone());
-                    changed = true;
                 }
-            }
-            for (name, def) in &self.enums {
-                if ok.contains(name) {
-                    continue;
-                }
-                if def.variants.iter().any(|v| {
-                    v.fields
-                        .iter()
-                        .all(|(_, fty, _)| self.is_type_constructible(fty, &ok))
-                }) {
-                    ok.insert(name.clone());
-                    changed = true;
-                }
-            }
-            if !changed {
+                !is_ok
+            });
+            if names.len() == before {
                 break;
             }
         }
-        ok
+        self.constructible = ok;
     }
 
     fn is_type_constructible(&self, ty: &Type, ok: &HashSet<String>) -> bool {
@@ -1878,38 +1876,49 @@ impl TypeRegistry {
         unsure(inner) || slots.iter().any(unsure) || slots.contains(inner)
     }
 
-    /// How many fields of a `ty` keep pointers. The items of a list, or the values in an enum, can't
-    /// be told apart, so they count as one.
+    /// How many fields of a `ty` keep pointers: none, one, or two for any higher number. The items of a
+    /// list, or the values in an enum, can't be told apart, so they count as one.
     pub fn pointer_fields(&self, ty: &Type) -> usize {
         if !self.contains_borrow(ty) {
             return 0;
         }
-        match ty {
-            Type::Struct(name) => self.structs.get(name).map_or(1, |def| {
-                // A recursive type can only contain itself inside a list or an optional.
-                def.fields.iter().map(|(_, fty, _)| self.pointer_fields(fty)).sum()
-            }),
-            _ => 1,
+        let Type::Struct(name) = ty else {
+            return 1;
+        };
+        let Some(def) = self.structs.get(name) else {
+            return 1;
+        };
+        let mut found = 0;
+        for (_, fty, _) in &def.fields {
+            // A recursive type can only contain itself inside a list or an optional.
+            found += self.pointer_fields(fty);
+            if found > 1 {
+                return 2;
+            }
         }
+        found
     }
 
-    /// The type of each pointer that a value of type `ty` can keep. If there can be any number of
-    /// them, as in a list, each is there twice.
+    /// The type of each pointer that a value of type `ty` can keep. If there can be several of one type,
+    /// it is there twice, and never more often.
     pub fn pointer_leaves(&self, ty: &Type) -> Vec<Type> {
         let mut out = Vec::new();
-        self.pointer_leaves_rec(ty, usize::MAX, &mut out, &mut Vec::new());
+        self.pointer_leaves_rec(ty, usize::MAX, &mut out, &mut Walked::default());
         out
     }
 
     /// True if a value of type `ty` can keep more than one pointer.
     pub fn keeps_several_pointers(&self, ty: &Type) -> bool {
         let mut found = Vec::new();
-        self.pointer_leaves_rec(ty, 2, &mut found, &mut Vec::new());
+        self.pointer_leaves_rec(ty, 2, &mut found, &mut Walked::default());
         found.len() > 1
     }
 
     /// Adds the pointers in `ty` to `out`, and stops once there are `enough`.
-    fn pointer_leaves_rec(&self, ty: &Type, enough: usize, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+    ///
+    /// The third time that a type comes up, everything in it is there twice already. Without that, two
+    /// fields of the same type would double the work on each level.
+    fn pointer_leaves_rec(&self, ty: &Type, enough: usize, out: &mut Vec<Type>, walked: &mut Walked) {
         if out.len() >= enough || !self.contains_borrow(ty) {
             return;
         }
@@ -1917,30 +1926,34 @@ impl TypeRegistry {
         let mut any_number = matches!(ty, Type::List(_) | Type::Array(..) | Type::Map(..));
         match ty {
             Type::Struct(name) | Type::Enum(name) => {
-                if inside.contains(name) {
+                let times = walked.times.entry(name.clone()).or_default();
+                if walked.inside.contains(name) || *times == 2 {
                     return;
                 }
-                inside.push(name.clone());
+                *times += 1;
+                walked.inside.push(name.clone());
                 let mut parts = Vec::new();
                 self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
                 for part in &parts {
-                    self.pointer_leaves_rec(part, enough, out, inside);
+                    self.pointer_leaves_rec(part, enough, out, walked);
                 }
-                inside.pop();
+                walked.inside.pop();
                 any_number = out.len() < enough && parts.iter().any(|part| self.holds_inline(part, ty));
             }
             Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Optional(_) | Type::Fallible { .. } => {
                 let mut parts = Vec::new();
                 self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
                 for part in &parts {
-                    self.pointer_leaves_rec(part, enough, out, inside);
+                    self.pointer_leaves_rec(part, enough, out, walked);
                 }
             }
-            _ => out.push(ty.clone()),
+            _ => add_leaf(ty, out),
         }
         if any_number {
-            let again = out[first..].to_vec();
-            out.extend(again);
+            for i in first..out.len() {
+                let leaf = out[i].clone();
+                add_leaf(&leaf, out);
+            }
         }
     }
 
@@ -1985,9 +1998,10 @@ impl TypeRegistry {
             return false;
         }
         let mut owned = Vec::new();
-        self.sure_mut_pointees(holder, &mut owned, &mut Vec::new());
+        self.sure_mut_pointees(holder, &mut owned, &mut HashSet::new());
         let is_owned = |t: &Type| {
-            owned.contains(t) && sources.iter().map(|s| self.places_of(t, s, &mut Vec::new())).sum::<usize>() == 1
+            let places = |s| self.places_of(t, s, &mut HashMap::new());
+            owned.contains(t) && sources.iter().map(places).sum::<usize>() == 1
         };
         if is_owned(whole) {
             return false;
@@ -2002,52 +2016,55 @@ impl TypeRegistry {
     }
 
     /// What the `&mut` pointers point at that every value of type `ty` has.
-    fn sure_mut_pointees(&self, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+    fn sure_mut_pointees(&self, ty: &Type, out: &mut Vec<Type>, visited: &mut HashSet<String>) {
         match ty {
             Type::Ref { mutable: true, inner } => out.push((**inner).clone()),
-            Type::Struct(name) if !inside.contains(name) => {
-                inside.push(name.clone());
+            Type::Struct(name) if visited.insert(name.clone()) => {
                 for (_, field, _) in self.structs.get(name).iter().flat_map(|def| &def.fields) {
-                    self.sure_mut_pointees(field, out, inside);
+                    self.sure_mut_pointees(field, out, visited);
                 }
-                inside.pop();
             }
             _ => {}
         }
     }
 
     /// How many values of type `wanted` a function can get a `&mut` to through a `from`: none, one, or
-    /// two for any higher number.
-    fn places_of(&self, wanted: &Type, from: &Type, inside: &mut Vec<String>) -> usize {
+    /// two for any higher number. `known` has the number for each type so far, and `None` for one that
+    /// `from` is inside of.
+    fn places_of(&self, wanted: &Type, from: &Type, known: &mut HashMap<String, Option<usize>>) -> usize {
         let many_if = |any: bool| if any { 2 } else { 0 };
         if from == wanted {
             let mut parts = HashSet::new();
             self.for_each_part(from, &mut HashSet::new(), &mut |part, visited| {
                 self.owned_slots(part, &mut parts, visited);
             });
-            return 1 + many_if(parts.contains(wanted));
+            return if parts.contains(wanted) { 2 } else { 1 };
         }
         let mut parts = Vec::new();
         match from {
-            Type::Ref { mutable: true, inner } => self.places_of(wanted, inner, inside),
+            Type::Ref { mutable: true, inner } => self.places_of(wanted, inner, known),
             Type::Unknown | Type::Error => 2,
             Type::Struct(name) | Type::Enum(name) => {
-                if inside.contains(name) {
-                    let mut slots = HashSet::new();
-                    self.owned_slots(from, &mut slots, &mut HashSet::new());
-                    return many_if(slots.contains(wanted));
+                match known.get(name) {
+                    Some(Some(found)) => return *found,
+                    Some(None) => {
+                        let mut slots = HashSet::new();
+                        self.owned_slots(from, &mut slots, &mut HashSet::new());
+                        return many_if(slots.contains(wanted));
+                    }
+                    None => {}
                 }
-                inside.push(name.clone());
+                known.insert(name.clone(), None);
                 self.for_each_part(from, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
-                let found = parts.iter().map(|part| self.places_of(wanted, part, inside)).sum();
-                inside.pop();
-                found
+                let found: usize = parts.iter().map(|part| self.places_of(wanted, part, known)).sum();
+                known.insert(name.clone(), Some(found.min(2)));
+                found.min(2)
             }
             _ => {
                 self.for_each_part(from, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
-                let found: usize = parts.iter().map(|part| self.places_of(wanted, part, inside)).sum();
+                let found: usize = parts.iter().map(|part| self.places_of(wanted, part, known)).sum();
                 let is_one = matches!(from, Type::Optional(_) | Type::Fallible { .. });
-                if is_one { found } else { many_if(found > 0) }
+                if is_one { found.min(2) } else { many_if(found > 0) }
             }
         }
     }
@@ -2580,6 +2597,17 @@ impl TypeRegistry {
         self.estimated_type_size_inner(ty, &mut visiting, &mut memo)
     }
 
+    /// Does the same, and remembers the size of `ty` and of every type in it. Without that, a long chain
+    /// of types would be gone through once for each of them.
+    pub fn find_size(&mut self, ty: &Type) -> Option<usize> {
+        let mut found = HashMap::new();
+        let size = self.estimated_type_size_inner(ty, &mut HashSet::new(), &mut found);
+        // The size of a type that is inside itself depends on where the walk started.
+        found.retain(|name, _| !self.inline_cycle_types.contains(name));
+        self.sizes.extend(found);
+        size
+    }
+
     fn estimated_type_size_inner(
         &self,
         ty: &Type,
@@ -2623,7 +2651,7 @@ impl TypeRegistry {
                 }
             }
             Type::Struct(name) => {
-                if let Some(&sz) = memo.get(name) {
+                if let Some(&sz) = self.sizes.get(name).or_else(|| memo.get(name)) {
                     return Some(sz);
                 }
                 if !visiting.insert(name.clone()) {
@@ -2642,7 +2670,7 @@ impl TypeRegistry {
                 Some(sz)
             }
             Type::Enum(name) => {
-                if let Some(&sz) = memo.get(name) {
+                if let Some(&sz) = self.sizes.get(name).or_else(|| memo.get(name)) {
                     return Some(sz);
                 }
                 if !visiting.insert(name.clone()) {
@@ -2669,6 +2697,22 @@ impl TypeRegistry {
                 Some(sz)
             }
         }
+    }
+}
+
+/// The structs and enums that `pointer_leaves_rec` has been in.
+#[derive(Default)]
+struct Walked {
+    /// The ones that it is in now.
+    inside: Vec<String>,
+    /// How often it has been in each one.
+    times: HashMap<String, usize>,
+}
+
+/// Adds a pointer, unless there are two of its type already.
+fn add_leaf(ty: &Type, out: &mut Vec<Type>) {
+    if out.iter().filter(|known| *known == ty).count() < 2 {
+        out.push(ty.clone());
     }
 }
 
@@ -2770,4 +2814,192 @@ fn tarjan_scc(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
         }
     }
     st.sccs
+}
+
+/// The walks through types that must not do the same work twice, next to simple ones that do.
+#[cfg(test)]
+mod walks {
+    use super::*;
+
+    /// Every pointer in a `ty`, one for each way to get there, and twice for what a list can repeat.
+    fn all_leaves(r: &TypeRegistry, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+        if !r.contains_borrow(ty) {
+            return;
+        }
+        let first = out.len();
+        let mut parts = Vec::new();
+        r.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+        let mut any_number = matches!(ty, Type::List(_) | Type::Array(..) | Type::Map(..));
+        match ty {
+            Type::Struct(name) | Type::Enum(name) => {
+                if inside.contains(name) {
+                    return;
+                }
+                inside.push(name.clone());
+                parts.iter().for_each(|part| all_leaves(r, part, out, inside));
+                inside.pop();
+                any_number = parts.iter().any(|part| r.holds_inline(part, ty));
+            }
+            _ if parts.is_empty() => out.push(ty.clone()),
+            _ => parts.iter().for_each(|part| all_leaves(r, part, out, inside)),
+        }
+        if any_number {
+            out.extend(out[first..].to_vec());
+        }
+    }
+
+    fn all_fields(r: &TypeRegistry, ty: &Type) -> usize {
+        match ty {
+            _ if !r.contains_borrow(ty) => 0,
+            Type::Struct(name) => r.structs[name].fields.iter().map(|(_, t, _)| all_fields(r, t)).sum(),
+            _ => 1,
+        }
+    }
+
+    fn all_places(r: &TypeRegistry, wanted: &Type, from: &Type, inside: &mut Vec<String>) -> usize {
+        let many_if = |any: bool| if any { 2 } else { 0 };
+        let mut slots = HashSet::new();
+        let mut parts = Vec::new();
+        r.for_each_part(from, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+        if from == wanted {
+            parts.iter().for_each(|part| r.owned_slots(part, &mut slots, &mut HashSet::new()));
+            return 1 + many_if(slots.contains(wanted));
+        }
+        let name = match from {
+            Type::Ref { mutable: true, inner } => return all_places(r, wanted, inner, inside),
+            Type::Struct(name) | Type::Enum(name) => Some(name.clone()),
+            _ => None,
+        };
+        if name.as_ref().is_some_and(|name| inside.contains(name)) {
+            r.owned_slots(from, &mut slots, &mut HashSet::new());
+            return many_if(slots.contains(wanted));
+        }
+        inside.extend(name.clone());
+        let found: usize = parts.iter().map(|part| all_places(r, wanted, part, inside)).sum();
+        if name.is_some() {
+            inside.pop();
+        }
+        match from {
+            Type::List(_) | Type::Array(..) | Type::Map(..) => many_if(found > 0),
+            _ => found,
+        }
+    }
+
+    /// Each type with how often it is there, up to two times, in the order of the first ones.
+    fn counted(leaves: &[Type]) -> Vec<(Type, usize)> {
+        let mut found: Vec<(Type, usize)> = Vec::new();
+        for leaf in leaves {
+            match found.iter_mut().find(|(ty, _)| ty == leaf) {
+                Some((_, count)) => *count = 2,
+                None => found.push((leaf.clone(), 1)),
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn walking_through_types_stays_the_same() {
+        let from_env = |name: &str, usual: usize| std::env::var(name).map_or(usual, |n| n.parse().expect("a number"));
+        let (rounds, mut seed) = (from_env("KRAKEN_STEPS", 400), from_env("KRAKEN_SEED", 3));
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let (mut several, mut one_place, mut beside) = (0, 0, 0);
+        for round in 0..rounds {
+            let count = 1 + next(5);
+            let mut r = TypeRegistry::default();
+            let named = |i: usize| match i % 3 {
+                2 => Type::Enum(format!("S{i}")),
+                _ => Type::Struct(format!("S{i}")),
+            };
+            for i in 0..count {
+                let mut field = |j: usize| {
+                    // Without a list, optional or pointer in between, only an earlier type fits.
+                    let (any, earlier) = (named(next(count)), if i > 0 { named(next(i)) } else { Type::Bool });
+                    let ty = match next(13) {
+                        0 => Type::StrView,
+                        1 => Type::Bool,
+                        2 => Type::Str,
+                        3 => Type::make_ref(true, Type::Bool),
+                        4 => Type::make_ref(true, any),
+                        5 => Type::make_ref(false, any),
+                        6 => Type::List(Box::new(any)),
+                        7 => Type::Optional(Box::new(any)),
+                        8 => Type::Map(Box::new(Type::Str), Box::new(any)),
+                        9 => Type::Array(Box::new(earlier), 2),
+                        10 => Type::List(Box::new(Type::StrView)),
+                        _ => earlier,
+                    };
+                    (format!("f{j}"), ty, Span::default())
+                };
+                let fields: Vec<_> = (0..1 + i % 3).map(&mut field).collect();
+                let (name, span) = (format!("S{i}"), Span::default());
+                if i % 3 == 2 {
+                    let fields = fields.into_iter().map(|(name, ty, span)| (Some(name), ty, span)).collect();
+                    let variants = vec![VariantDef { name: "V".to_string(), fields, span }];
+                    r.enums.insert(name.clone(), EnumDef { name, variants, span });
+                } else {
+                    r.structs.insert(name.clone(), StructDef { name, fields, span });
+                }
+            }
+            r.analyze_recursive_types();
+            let mut types: Vec<Type> = (0..count).map(named).collect();
+            types.extend((0..count).map(|i| Type::List(Box::new(named(i)))));
+            types.extend((0..count).map(|i| Type::make_ref(true, named(i))));
+            for ty in &types {
+                let mut all = Vec::new();
+                all_leaves(&r, ty, &mut all, &mut Vec::new());
+                let found = r.pointer_leaves(ty);
+                assert_eq!(counted(&found), counted(&all), "round {round}, {ty}: {:?}", r.structs);
+                assert!(found.len() <= 2 * counted(&all).len(), "{found:?}");
+                assert_eq!(r.keeps_several_pointers(ty), all.len() > 1, "round {round}, {ty}");
+                assert_eq!(r.pointer_fields(ty), all_fields(&r, ty).min(2), "round {round}, {ty}");
+                several += usize::from(all.len() > found.len());
+                for from in &types {
+                    let real = all_places(&r, ty, from, &mut Vec::new()).min(2);
+                    assert_eq!(r.places_of(ty, from, &mut HashMap::new()), real, "round {round}, {ty} in {from}: {:?} {:?}", r.structs, r.enums);
+                    one_place += usize::from(real == 1);
+                    beside += usize::from(r.view_beside(ty, from, &types[..1]));
+                }
+            }
+        }
+        assert!(several > 100 && one_place > 100 && beside > 100, "{several} {one_place} {beside}");
+    }
+
+    /// Two fields of the type before, twenty times. Without remembering, that is a million walks.
+    #[test]
+    fn many_types_inside_each_other() {
+        let mut r = TypeRegistry::default();
+        let last = 20;
+        for i in 0..=last {
+            let inner = |list: bool| match (i, list) {
+                (0, _) => Type::StrView,
+                (_, true) => Type::List(Box::new(Type::Struct(format!("S{}", i - 1)))),
+                (_, false) => Type::Struct(format!("S{}", i - 1)),
+            };
+            for (kind, list) in [("S", i % 2 == 0), ("I", false)] {
+                let ty = match (kind, i) {
+                    ("I", 1..) => Type::Struct(format!("I{}", i - 1)),
+                    ("I", _) => Type::make_ref(true, Type::Bool),
+                    _ => inner(list),
+                };
+                let field = |name: &str| (name.to_string(), ty.clone(), Span::default());
+                let name = format!("{kind}{i}");
+                r.structs.insert(name.clone(), StructDef { name, fields: vec![field("a"), field("b")], span: Span::default() });
+            }
+        }
+        let (lists, inline) = (Type::Struct(format!("S{last}")), Type::Struct(format!("I{last}")));
+        assert_eq!(r.pointer_leaves(&lists), [Type::StrView, Type::StrView]);
+        assert!(r.keeps_several_pointers(&lists));
+        assert_eq!(r.pointer_fields(&inline), 2);
+        assert_eq!(r.places_of(&Type::Struct("S0".to_string()), &lists, &mut HashMap::new()), 2);
+        assert_eq!(r.places_of(&Type::Bool, &inline, &mut HashMap::new()), 2);
+        assert!(!r.view_beside(&inline, &lists, std::slice::from_ref(&lists)));
+        let mut deep = Type::StrView;
+        for _ in 0..20 {
+            deep = Type::List(Box::new(deep));
+        }
+        assert_eq!(r.pointer_leaves(&deep), [Type::StrView, Type::StrView]);
+    }
 }

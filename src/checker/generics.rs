@@ -17,6 +17,12 @@ use std::collections::BTreeSet;
 const MAX_NESTING: usize = 48;
 const MAX_NAME: usize = 2000;
 const MAX_VERSIONS: usize = 2000;
+/// How much code all versions of a program can be together, in bytes. Many declarations that need new
+/// versions of each other would take all the memory before one of them has too many. The largest program
+/// of this project has 711 versions, and gets to 1.6 MB.
+const MAX_WRITTEN: usize = 20_000_000;
+/// What a version needs besides its code, for its signature and its places in the lists.
+const VERSION_SIZE: usize = 500;
 /// What `sync.catch_panic` is for a function without a result.
 pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
 
@@ -847,15 +853,28 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// True if there is room for one more version. Reports generics that would expand forever.
-    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span) -> bool {
+    /// True if there is room for one more version, of the code at `code`. Reports generics that would
+    /// expand forever.
+    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span, code: Span) -> bool {
         if self.registry.refused.contains(name) {
+            return false;
+        }
+        if self.too_many.is_some() {
+            self.registry.refused.insert(name.to_string());
             return false;
         }
         let versions = self.versions.entry(template.to_string()).or_default();
         *versions += 1;
         let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
         if deepest <= MAX_NESTING && name.len() <= MAX_NAME && *versions <= MAX_VERSIONS {
+            // Every expression keeps its type, so code with long types takes more memory.
+            let code = (code.end - code.start) * (1 + name.len() / 20);
+            self.written += VERSION_SIZE + name.len() + code;
+            if self.written > MAX_WRITTEN {
+                self.registry.refused.insert(name.to_string());
+                self.too_many = Some(self.too_many_versions(span));
+                return false;
+            }
             return true;
         }
         self.registry.refused.insert(name.to_string());
@@ -868,6 +887,16 @@ impl<'p> ProgramChecker<'p> {
         false
     }
 
+    fn too_many_versions(&self, span: Span) -> Diagnostic {
+        let all: usize = self.versions.values().sum();
+        let most = self.versions.iter().max_by_key(|&(name, count)| (count, name));
+        let (name, count) = most.expect("there is at least one version");
+        Diagnostic::error("the program requires too many generic versions", span)
+            .with_code("endless-versions")
+            .with_note(format!("there are {all} so far, and {count} of them are for `{name}`"))
+            .with_note("this happens when generic code instantiates other generic code with new types each time")
+    }
+
     /// Writes out one version of a generic struct or enum, and everything its fields need.
     pub(super) fn write_out_type(&mut self, template: &str, args: Vec<Type>, span: Span) {
         let name = version_name(template, &args);
@@ -877,7 +906,12 @@ impl<'p> ProgramChecker<'p> {
         let Some(item) = self.templates.types.get(template).copied() else {
             return;
         };
-        if !self.has_room(&name, template, &args, span) {
+        let code = match item {
+            Item::Struct(s) => s.span,
+            Item::Enum(e) => e.span,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
+        };
+        if !self.has_room(&name, template, &args, span, code) {
             return;
         }
         let params = self.registry.generic_types[template].clone();
@@ -969,7 +1003,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let all: Vec<Type> = owner_args.into_iter().chain(args).collect();
-        if !self.has_room(&key, template, &all, origin.span) {
+        if !self.has_room(&key, template, &all, origin.span, decl.span) {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
@@ -1097,13 +1131,13 @@ impl<'p> ProgramChecker<'p> {
     }
 
     fn settle_a_group(&mut self) {
-        let new = std::mem::take(&mut self.new_types);
-        let items: Vec<Item> = new.iter().map(|(item, _, _)| item.clone()).collect();
-        self.registry.analyze_recursive_types();
+        let new = std::mem::take(&mut self.new_types).into_iter();
+        let (items, new): (Vec<Item>, Vec<_>) = new.map(|(item, env, origin)| (item, (env, origin))).unzip();
+        self.registry.analyze_new_types(items.iter().filter_map(type_name).map(str::to_string).collect());
         let before = self.diagnostics.len();
         self.check_recursive_value_types(&items);
         let recursive = self.diagnostics.split_off(before);
-        for (item, env, origin) in &new {
+        for (item, (env, origin)) in items.iter().zip(&new) {
             let Some(name) = type_name(item) else {
                 continue;
             };
@@ -1120,7 +1154,7 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         // A type that closes itself uses its `close` everywhere, so that one is written out as well.
-        for (item, _, origin) in &new {
+        for (item, (_, origin)) in items.iter().zip(&new) {
             if let Some(name) = type_name(item)
                 && self.registry.closes_itself(name)
             {
@@ -1241,6 +1275,10 @@ impl<'p> ProgramChecker<'p> {
         let ordinary = functions.len();
         let used_types = loop {
             while let Some(mut v) = self.used.pop_front() {
+                if self.too_many.is_some() {
+                    self.used.clear();
+                    break;
+                }
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
                 let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
@@ -1259,6 +1297,8 @@ impl<'p> ProgramChecker<'p> {
             self.in_versions
                 .extend(self.in_types.remove(name).unwrap_or_default());
         }
+        // Something was refused, so there is always an error, even if it was only for a wrong guess.
+        self.diagnostics.extend(self.too_many.take());
         let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
         for d in std::mem::take(&mut self.in_versions) {
@@ -1269,6 +1309,8 @@ impl<'p> ProgramChecker<'p> {
         if !self.diagnostics.is_empty() {
             return;
         }
+        // The later stages go through the groups in the order that this gives them.
+        self.registry.analyze_recursive_types();
         let mut items = Vec::new();
         let mut test_idx = 0usize;
         for item in &program.items {
@@ -1346,7 +1388,7 @@ impl<'p> ProgramChecker<'p> {
         let stand_ins = &plain.registry.stand_ins;
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        for d in missing_from.chain(certain) {
+        for d in missing_from.chain(certain).chain(plain.too_many) {
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
