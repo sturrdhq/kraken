@@ -1,0 +1,550 @@
+Tests of Rust about traits, written again in Kraken: README.md says how to read this file.
+From github.com/rust-lang/rust, folder tests/ui, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25.
+Copyright (c) The Rust Project Contributors. MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
+
+=== error-codes/E0046.rs
+trait Foo { fn foo(&self) }
+struct Bar {}
+
+impl Foo for Bar {              //! E0046 `foo` of the trait `Foo` is missing in this `impl`
+}                               //-
+impl Foo for Bar {              //+
+    fn foo(&self) { print(1) }  //+
+}                               //+
+
+fn main() { Bar().foo() }
+//> 1
+
+=== error-codes/E0050.rs
+trait Foo {
+    fn foo(&self, x: int) -> bool
+    fn bar(&self, x: int, y: int, z: int)
+    fn less(&self)
+}
+struct Bar {}
+
+impl Foo for Bar {
+    fn foo(&self) -> bool { return true }           //! E0050 `foo` doesn't fit the trait `Foo`: it takes 0 arguments, but the trait says 1
+    fn foo(&self, x: int) -> bool { return x > 1 }  //+
+
+    fn bar(&self) { }                               //! E0050 `bar` doesn't fit the trait `Foo`: it takes 0 arguments, but the trait says 3
+    fn bar(&self, x: int, y: int, z: int) { print(x + y + z) }  //+
+
+    fn less(&self, x: int, y: int, z: int) { }      //! E0050 `less` doesn't fit the trait `Foo`: it takes 3 arguments, but the trait says 0
+    fn less(&self) { print("less") }                //+
+}
+
+fn main() {
+    print(Bar().foo(2))
+    Bar().bar(1, 2, 3)
+    Bar().less()
+}
+//> true
+//> 6
+//> less
+
+=== error-codes/E0185.rs
+# Kraken has functions in a trait without `self` in a later step, so the trait has the `&self` here and the `impl` has none.
+trait Foo { fn foo(&self) }
+struct Bar {}
+
+impl Foo for Bar {
+    fn foo() { print("foo") }       //! E0186 `foo` doesn't fit the trait `Foo`: it has no `self`, but the trait says `&self`
+    fn foo(&self) { print("foo") }  //+
+}
+
+fn main() { Bar().foo() }
+//> foo
+
+=== error-codes/E0407.rs
+trait Foo { fn a(&self) }
+struct Bar {}
+
+impl Foo for Bar {
+    fn a(&self) { print("a") }
+    fn b(&self) { print("b") }      //! E0407 the trait `Foo` has no function `b`
+}
+
+fn main() { Bar().a() }
+//> a
+
+=== traits/issue-3973.rs
+trait ToText { fn to_text(&self) -> str }
+struct Point { x: float, y: float }
+
+impl ToText for Point {
+    fn new(x: float, y: float) -> Point { return Point(x: x, y: y) }    //! E0407 the trait `ToText` has no function `new`
+    fn to_text(&self) -> str { return f"({self.x}, {self.y})" }
+}
+
+fn main() { print(Point(x: 0.5, y: 1.5).to_text()) }
+//> (0.5, 1.5)
+
+=== traits/issue-8153.rs
+trait Bar { fn bar(&self) -> int }
+struct Foo {}
+
+impl Bar for Foo {
+    fn bar(&self) -> int { return 1 }
+    fn bar(&self) -> int { return 2 }   //! E0201 duplicate function `Foo.bar`
+}
+
+fn main() { print(Foo().bar()) }
+//> 1
+
+=== traits/issue-35869.rs
+trait Foo {
+    fn foo(&self, f: fn(u8) -> int) -> int
+    fn bar(&self, x: u8?)
+    fn qux(&self) -> u8
+}
+struct Bar {}
+
+impl Foo for Bar {
+    fn foo(&self, f: fn(int) -> int) -> int { return f(1) }     //! E0053 `foo` doesn't fit the trait `Foo`: `f` is `fn(i64) -> i64`, but the trait says `fn(u8) -> i64`
+    fn foo(&self, f: fn(u8) -> int) -> int { return f(1) }    //+
+
+    fn bar(&self, x: int?) { }                                  //! E0053 `bar` doesn't fit the trait `Foo`: `x` is `i64?`, but the trait says `u8?`
+    fn bar(&self, x: u8?) { print(x) }                        //+
+
+    fn qux(&self) -> int { return 5 }                           //! E0053 `qux` doesn't fit the trait `Foo`: it gives `i64`, but the trait says `u8`
+    fn qux(&self) -> u8 { return 5 }                          //+
+}
+
+fn main() { print(Bar().qux()) }
+//> 5
+
+=== traits/impl-different-num-params.rs
+trait Foo { fn bar(&self, x: int) -> int }
+
+impl Foo for int {
+    fn bar(&self) -> int { return *self }               //! E0050 `bar` doesn't fit the trait `Foo`: it takes 0 arguments, but the trait says 1
+    fn bar(&self, x: int) -> int { return *self + x }   //+
+}
+
+fn main() {
+    let n = 3
+    print(n.bar(4))
+}
+//> 7
+
+=== traits/trait-method-signature-mismatch.rs
+trait Foo { fn foo(&mut self, x: int, y: int) -> int }
+
+impl Foo for int {
+    fn foo(&mut self, x: int) { }                                           //! E0050 `foo` doesn't fit the trait `Foo`: it takes 1 argument, but the trait says 2
+    fn foo(&mut self, x: int, y: int) -> int { *self += x; return y }       //+
+}
+
+fn main() {
+    let mut n = 3
+    print(n.foo(4, 5), n)
+}
+//> 5 7
+
+=== traits/test.rs
+trait Foo { fn foo(&self) }
+
+impl int for float { fn foo(&self) { } }                    //! E0404 `int` is a type, not a trait
+impl Foo for float { fn foo(&self) { print(*self) } }       //+
+fn main() {
+    let x = 1.5
+    x.foo()         //+
+}
+//> 1.5
+
+=== resolve/issue-2330.rs
+trait Channel { fn send(&self, v: int) }
+enum Chan { A }
+
+impl Chan for int { fn send(&self, v: int) { } }                        //! E0404 `Chan` is a type, not a trait
+impl Channel for int { fn send(&self, v: int) { print(*self, v) } }     //+
+fn main() {
+    let n = 1
+    n.send(2)       //+
+}
+//> 1 2
+
+=== coherence/coherence-error-suppression.rs
+trait Foo { fn foo(&self) -> int }
+
+impl Foo for int { fn foo(&self) -> int { return 1 } }
+impl Foo for u8 { fn foo(&self) -> int { return 2 } }
+impl Foo for DoesNotExist { fn foo(&self) -> int { return 3 } }     //! E0425 cannot find type `DoesNotExist`
+impl Foo for float { fn foo(&self) -> int { return 4 } }
+
+fn main() { let n = 1; let x = 1.5; print(n.foo(), x.foo()) }
+//> 1 4
+
+=== coherence/coherence-overlap-messages.rs
+# The original has an `impl` for every type and one for some of them. That is an error of its own in Kraken, so the two are for one type
+# here.
+trait Foo { fn foo(&self) -> int }
+struct Pair2[T, U] { a: T, b: U }
+
+impl Foo for int { fn foo(&self) -> int { return 1 } }
+impl Foo for int { fn foo(&self) -> int { return 2 } }                          //! E0119 there are two `impl Foo for i64`
+
+impl Foo for Pair2[T, U] { fn foo(&self) -> int { return 3 } }
+impl Foo for Pair2[U, T] { fn foo(&self) -> int { return 4 } }                  //! E0119 there are two `impl Foo for Pair2`
+
+fn main() { let n = 1; print(n.foo(), Pair2(a: 1, b: "b").foo()) }
+//> 1 3
+
+=== error-codes/E0119.rs
+trait MyTrait { fn get(&self) -> int }
+struct Foo { value: int }
+
+impl MyTrait for T { fn get(&self) -> int { return 0 } }                        //! E0119 cannot find type `T`
+
+impl MyTrait for Foo { fn get(&self) -> int { return self.value } }
+
+fn main() { print(Foo(value: 5).get()) }
+//> 5
+
+=== error-codes/E0034.rs
+trait Trait1 { fn foo(&self) }
+trait Trait2 { fn foo(&self) }
+struct Test {}
+
+impl Trait1 for Test { fn foo(&self) { print(1) } }
+impl Trait2 for Test { fn foo(&self) { print(2) } }
+
+fn main() {
+    let t = Test()
+    t.foo()                 //! E0034 two traits give `Test` a function `foo`
+    Trait1.foo(&t)          //+
+    Trait2.foo(&t)          //+
+}
+//> 1
+//> 2
+
+=== methods/method-ambig-two-traits-from-impls.rs
+trait A { fn foo(self) }
+trait B { fn foo(self) }
+struct AB {}
+
+impl A for AB { fn foo(self) { print("a") } }
+impl B for AB { fn foo(self) { print("b") } }
+
+fn main() {
+    AB().foo()              //! E0034 two traits give `AB` a function `foo`
+    B.foo(AB())             //+
+}
+//> b
+
+=== methods/trait-method-resolution-over-inherent-22684.rs
+# Rust has a method in the type and one in the trait here, and `foo.bar()` is the one of the type. In Kraken it is the same one, if the
+# signature is the same. Here it isn't.
+trait Baz { fn bar(&self) -> bool }
+struct Foo {
+    fn bar(&self) { print("own") }
+}
+
+impl Baz for Foo { fn bar(&self) -> bool { return true } }
+
+fn main() {
+    let x: bool = Foo().bar()       //! E0308 `bar` does not return a value
+    let x = Baz.bar(&Foo())         //+
+    print(x)
+}
+//> true
+
+=== coherence/coherence_inherent.rs
+--- lib.kr
+pub trait TheTrait { fn the_fn(&self) }
+pub struct TheStruct {}
+impl TheTrait for TheStruct { fn the_fn(&self) { print("the_fn") } }
+--- with.kr
+import { TheTrait, TheStruct } from "lib"
+
+pub fn call(s: &TheStruct) { s.the_fn() }
+--- without.kr
+import { TheStruct } from "lib"
+import { TheTrait } from "lib"    //+
+pub fn call(s: &TheStruct) {
+    s.the_fn()                      //! E0599 `the_fn` is a function of the trait `TheTrait`, which isn't imported in this file
+    s.the_fn()                      //+
+}
+--- main.kr
+import "with"
+import "without"
+import { TheStruct } from "lib"
+
+fn main() { with.call(&TheStruct()); without.call(&TheStruct()) }
+//> the_fn
+//> the_fn
+
+=== traits/inherent-method-order.rs
+# The original has the `impl` for `&&&Foo`. Kraken has none for pointers, so the trait has another signature here.
+trait Trait { fn foo(&self) -> int }
+struct Foo {
+    fn foo(self) { print("the type") }
+}
+impl Trait for Foo { fn foo(&self) -> int { return 7 } }
+
+fn main() {
+    let x = Foo()
+    print(Trait.foo(&x))
+    x.foo()
+}
+//> 7
+//> the type
+
+=== traits/issue-18412.rs
+trait Foo { fn foo(&self) -> int }
+struct A {
+    n: int
+    fn bar(&self) -> int { return self.n }
+}
+impl Foo for A { fn foo(&self) -> int { return self.bar() } }
+
+fn main() {
+    let a = A(n: 42)
+    print(a.foo(), a.bar(), Foo.foo(&a))
+}
+//> 42 42 42
+
+=== traits/trait-implementation-for-usize-5321.rs
+trait Fooable { fn yes(self) }
+impl Fooable for int { fn yes(self) { for i in 0..self { print("yes", i) } } }
+
+fn main() { let n = 2; n.yes() }
+//> yes 0
+//> yes 1
+
+=== traits/use-before-def.rs
+impl Foo for int { fn foo(&self) -> int { return 10 + *self } }
+trait Foo { fn foo(&self) -> int }
+
+fn main() { let n = 1; print(n.foo()) }
+//> 11
+
+=== traits/default-method/trivial.rs
+# Without the function that has a body in the trait: a later step.
+trait Cat {
+    fn meow(&self) -> bool
+    fn scratch(&self) -> bool
+    fn purr(&self) -> bool
+}
+impl Cat for int {
+    fn meow(&self) -> bool { return self.scratch() }
+    fn scratch(&self) -> bool { return self.purr() }
+    fn purr(&self) -> bool { return *self > 4 }
+}
+
+fn main() { let n = 5; print(n.meow()) }
+//> true
+
+=== self/by-value-self-in-mut-slot.rs
+trait Changer { fn change(self) -> int }
+struct X { a: int }
+impl Changer for X {
+    fn change(self) -> int {
+        let mut x = self
+        x.a = 55
+        return x.a
+    }
+}
+
+fn main() {
+    let x = X(a: 32)
+    print(x.change())
+    print(x.a)              //! E0382 `x` was already moved
+}
+//> 55
+
+=== autoref-autoderef/auto-ref.rs
+trait Stuff { fn show(&self) }
+struct Foo { x: int }
+impl Stuff for Foo { fn show(&self) { print(self.x) } }
+
+fn main() { let x = Foo(x: 3); let y = &x; let z = &y; x.show(); y.show(); z.show() }
+//> 3
+//> 3
+//> 3
+
+=== resolve/struct-function-same-name.rs
+trait Product { fn product(&self) -> int }
+struct Foo {
+    x: int
+    y: int
+    fn sum(&self) -> int { return self.x + self.y }
+}
+impl Product for Foo { fn product(&self) -> int { return self.x * self.y } }
+
+fn main() { let foo = Foo(x: 3, y: 20); print(foo.sum(), foo.product()) }
+//> 23 60
+
+=== resolve/point-at-type-parameter-shadowing-another-type.rs
+# The original gives the parameter of the `impl` the name of a struct, too.
+trait Foo { fn foo(&self) -> int }
+struct Baz { num: int }
+struct Bar[T] { baz: T }
+
+impl Foo for Bar[Baz] { fn foo(&self) -> int { return self.baz.num } }  //! E0574 an `impl` can't be for `Bar[Baz]` alone
+impl Foo for Bar[T] { fn foo(&self) -> int { return 1 } }               //+
+fn main() {
+    print(Bar(baz: Baz(num: 2)).foo())      //+
+}
+//> 1
+
+=== resolve/resolve-speculative-adjustment.rs
+trait Tr { fn method(&self) }
+struct S { field: int }
+
+impl Tr for S {
+    fn method(&self) {
+        print(field)            //! E0425 cannot find variable `field`
+
+        method()                //! E0425 cannot find function `method`
+
+        print(self.field)
+    }
+}
+
+fn main() { S(field: 4).method() }
+//> 4
+
+=== methods/method-self-arg-2.rs
+trait Fake { fn use_mut(&mut self); fn use_ref(&self) }
+struct Foo {
+    n: int
+    fn bar(&self) { print(self.n) }
+    fn baz(&mut self) { self.n += 1 }
+}
+impl Fake for Foo { fn use_mut(&mut self) { self.n += 10 }; fn use_ref(&self) { print(self.n) } }
+
+fn main() {
+    let mut x = Foo(n: 1)
+    let y = &mut x
+    x.bar()                     //! E0502 cannot borrow `x` while it is mutably borrowed
+    y.use_mut()
+
+    let mut x2 = Foo(n: 1)
+    let y2 = &mut x2
+    x2.baz()                    //! E0499 cannot mutably borrow `x2` while it is mutably borrowed
+    y2.use_mut()
+
+    x.use_ref()
+    x2.use_ref()
+}
+//> 11
+//> 11
+
+=== span/wf-method-late-bound-regions.rs
+# A temporary value has no `Box` around it here.
+trait Bar { fn longer(&self, u: &int) -> &int from u }
+struct Foo {}
+impl Bar for Foo { fn longer(&self, u: &int) -> &int from u { return u } }
+
+fn main() {
+    let f = Foo()
+    let start = 1
+    let mut dangling = &start
+    if true {
+        let pointer = 42
+        dangling = f.longer(&pointer)       //! E0597 cannot assign a shorter-lived borrow into `dangling`
+        dangling = f.longer(&start)         //+
+    }
+    print(*dangling)
+}
+//> 1
+
+=== traits/param-without-lifetime-constraint.rs
+# The `impl` gives a pointer into itself. The trait has to say that, too.
+trait HasReader {
+    fn reader(&self, other: &str) -> &str from other        //-
+    fn reader(&self, other: &str) -> &str from self         //+
+}
+struct Article { name: str }
+impl HasReader for Article {
+    fn reader(&self, other: &str) -> &str from self { return &self.name }   //= - `reader` doesn't fit the trait `HasReader`: its result can point into `self`, but the trait doesn't say that
+}
+
+fn main() { print(Article(name: str("Ada")).reader("Bob")) }
+//> Ada
+
+=== traits/method-private.rs
+--- inner.kr
+pub trait Bar { fn method(&self) }
+pub struct Foo {
+    fn method(&self) { print("own") }
+}
+impl Bar for Foo {}
+--- main.kr
+import { Foo } from "inner"
+import { Bar } from "inner"         //+
+fn main() {
+    let foo = Foo()
+    foo.method()                    //! E0624 method `method` of `inner.Foo` is private
+    foo.method()                    //+
+}
+//> own
+
+=== privacy/private-field-access-violation-3763.rs
+--- my_mod.kr
+pub struct MyStruct {
+    priv_field: int
+    fn happyfun(&self) { print("happy") }
+    pub fn show(&self) { print(self.priv_field) }
+}
+pub fn make() -> MyStruct { return MyStruct(priv_field: 4) }
+pub trait Opens { fn field(&self) -> int; fn fun(&self) }
+impl Opens for MyStruct { fn field(&self) -> int { return self.priv_field }; fn fun(&self) { self.happyfun() } }
+--- main.kr
+import "my_mod"
+
+fn main() {
+    let my_struct = my_mod.make()
+    print((&my_struct).priv_field)      //! E0616 field `priv_field` of `my_mod.MyStruct` is private
+    print(my_struct.field())            //+
+
+    (&my_struct).happyfun()             //! E0624 method `happyfun` of `my_mod.MyStruct` is private
+    my_struct.fun()                     //+
+
+    my_struct.show()
+}
+//> 4
+//> happy
+//> 4
+
+=== privacy/private-impl-method.rs
+# In Rust the second `impl` is one of the type itself. In Kraken only a trait can add a function from another module.
+--- a.kr
+pub struct Foo {
+    pub x: int
+    y: int
+    fn foo(&self) { print("foo") }
+}
+pub fn make() -> Foo { return Foo(x: 1, y: 2) }
+--- main.kr
+import "a"
+
+trait Bar { fn bar(&self) -> int }
+impl Bar for a.Foo {
+    fn bar(&self) -> int { return self.y }      //! E0616 field `y` of `a.Foo` is private
+    fn bar(&self) -> int { return self.x }      //+
+}
+
+fn main() {
+    let s = a.make()
+    print(s.bar())
+    s.foo()             //! E0624 method `foo` of `a.Foo` is private
+}
+//> 1
+
+=== privacy/struct-field-and-impl-expose-10545.rs
+--- a.kr
+struct S {}
+pub struct Open {}
+--- main.kr
+import "a"
+
+trait Foo { fn foo(&self) }
+impl Foo for a.S { fn foo(&self) { print("foo") } }         //! E0603 struct `S` is private to "a"
+impl Foo for a.Open { fn foo(&self) { print("foo") } }      //+
+fn main() {
+    a.Open().foo()      //+
+}
+//> foo

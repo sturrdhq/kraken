@@ -16,12 +16,17 @@ has something else in its place that asks the same of the borrow checker:
 | an arm of `match` with a condition | an `if` with the same condition |
 | `..start` | each field written out |
 
+`traits.txt` has programs about traits, from the folders `traits`, `coherence`, `methods`, `privacy` and others next to
+them. Their names have the folder in front. It asks which `impl` fits a trait, which function a call means, what is
+private, and what a call through a trait borrows and moves.
+
 `cargo test --test rust_borrowck` checks them all. `cargo test --test rust_borrowck -- --ignored` also runs the programs
 without a mistake and compares what they print.
 
 ## How to read a program
 
-`=== name.rs` is the name of the original, and the lines with `#` say what is different from it. Many originals have
+`=== name.rs` is the name of the original, and the lines with `#` say what is different from it. If a program has several
+files, `--- name.kr` stands before each of them. Many originals have
 several mistakes. The test makes one program for each mistake, in which only this one is wrong, and one program in which
 all are repaired. Kraken has to refuse each wrong program with exactly the errors of the file, in those lines, and
 accept the repaired one.

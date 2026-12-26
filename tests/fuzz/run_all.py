@@ -99,6 +99,7 @@ USUAL = {
     "methodfuzz": (RESULTS, 1, 0.5),
     "fnfuzz": (RESULTS, 1, 0.5),
     "fnfits": (r"^(?P<all>\d+) pairs of a function and a type", 1, 0),
+    "traitfits": (r"^(?P<all>\d+) pairs of an `impl` and a trait", 12, 0),
     "padfuzz": (RESULTS, 1, 0.05),
     "closefuzz": (RESULTS, 1, 0.5),
     "takefuzz2": (SOME, 40, 0.2),
@@ -129,6 +130,7 @@ USUAL = {
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
+    "traitfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
@@ -380,6 +382,23 @@ def check_shifted(out):
     return problems
 
 
+def check_traits(out):
+    """For traitfuzz.py. Half of its programs have an error, and it moves about as many functions as there are programs."""
+    m = re.search(
+        r"^\d+ of (\d+) programs run the same with traits, (\d+) have the same errors; (\d+) functions in traits, "
+        r"(\d+) times several together, (\d+) wrong `impl`s refused; (\d+) problems$",
+        out,
+        re.M,
+    )
+    if not m:
+        return ["missing summary line"]
+    all_, refused, moved, together, wrong, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if refused > all_ * 0.8 or moved < all_ * 0.5 or not together or wrong < all_ * 0.08 or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
 def check_deep(out):
     """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
     return check_stored(out, least=0.3)
@@ -395,6 +414,22 @@ def check_same(out):
     if m.group(4) != "0":
         problems.append(f"{m.group(4)} programs with a problem")
         problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+ [A-Z]", l)]
+    return problems
+
+
+def check_trait_fits(out):
+    """For compare.py -t -i, which asks the compiler twice: does a function fit in a type, and in a trait with the same signature?"""
+    m = re.search(
+        r"^(\d+) pairs of an `impl` and a trait: (\d+) fit, (\d+) do not, and (\d+) have another answer than a function type$",
+        out,
+        re.M,
+    )
+    if not m:
+        return ["missing summary line"]
+    _, yes, no, other = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if re.match(r"^\d+ (CRASH|STUCK|UNREADABLE|f\d+ fits)", l)]
+    if other and not problems or not yes or not no:
+        problems.append(m.group(0))
     return problems
 
 
@@ -523,10 +558,17 @@ def main():
                     [py, os.path.join(REPO_DIR, "proofs", "compare", "compare.py"), kraken, os.path.abspath(args.proof)]
                     + [os.path.join(tmp, "fits"), str(seed), str(cnt(100, 20)), "-t"],
                     check_fits,
-                )
+                ),
             ]
             if args.proof
             else []
+        ),
+        (
+            # Without the proof: `-i` compares the compiler with itself.
+            "traitfits",
+            [py, os.path.join(REPO_DIR, "proofs", "compare", "compare.py"), kraken, "-", os.path.join(tmp, "traitfits")]
+            + [str(seed), str(cnt(60, 12)), "-t", "-i"],
+            check_trait_fits,
         ),
         (
             "padfuzz",
@@ -668,6 +710,11 @@ def main():
             "shiftfuzz",
             [py, os.path.join(FUZZ_DIR, "shiftfuzz.py"), kraken, os.path.join(tmp, "shift"), str(seed), str(cnt(6, 1))],
             check_shifted,
+        ),
+        (
+            "traitfuzz",
+            [py, os.path.join(FUZZ_DIR, "traitfuzz.py"), kraken, os.path.join(tmp, "trait"), str(seed), str(cnt(1, 1))],
+            check_traits,
         ),
         (
             "libfuzz",
