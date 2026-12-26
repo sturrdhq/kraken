@@ -1709,7 +1709,8 @@ impl<'a> CGenerator<'a> {
                 let vct = self.c_type(v);
                 writeln!(
                     self.out,
-                    "struct KrMapEntry_{km}__{vm} {{ {kct} key; {vct} val; }};"
+                    "struct KrMapEntry_{km}__{vm} {{ {kct} key; {} }};",
+                    if self.has_nothing(v) { String::new() } else { format!("{vct} val;") }
                 )
                 .unwrap();
             }
@@ -2791,10 +2792,24 @@ impl<'a> CGenerator<'a> {
         .unwrap();
     }
 
+    /// True for a struct without fields. A map doesn't store such a value, so a `Set` only stores its keys.
+    fn has_nothing(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Struct(name) if self.structs_by_name.get(name).is_some_and(|s| s.fields.is_empty()))
+    }
+
+    /// The value of an entry in C. If the entries don't have one, all of them share one that nobody writes.
+    fn entry_val(&self, k: &Type, v: &Type, entry: &str) -> String {
+        if self.has_nothing(v) { format!("{}_nothing", self.map_names(k, v).prefix) } else { format!("{entry}.val") }
+    }
+
     /// The small functions of a map.
     fn emit_map_lookups(&mut self, k: &Type, v: &Type) {
         let MapNames { map, entry, prefix, val, lookup, .. } = self.map_names(k, v);
         let keys = self.map_keys(k);
+        let entry_val = self.entry_val(k, v, "m->entries[i]");
+        if self.has_nothing(v) {
+            writeln!(self.out, "KR_UNUSED static {val} {prefix}_nothing;").unwrap();
+        }
         // Most searches end in the first group of slots, so only that part is copied to each place that uses a map.
         let find = if Self::hash_is_a_call(k) {
             format!("    return {keys}_find(m->entries, m->cap, sizeof({entry}), key);")
@@ -2826,11 +2841,11 @@ impl<'a> CGenerator<'a> {
         let got = Type::Optional(Box::new(Type::make_ref(false, v.clone())));
         let got_ct = self.c_type(&got);
         let get = if is_nullable_pointer(&got) {
-            "    return i == KR_MAP_NOWHERE ? NULL : &m->entries[i].val;".to_string()
+            format!("    return i == KR_MAP_NOWHERE ? NULL : &{entry_val};")
         } else {
             let value = match v {
                 Type::Str => "kr_str_as_view(&m->entries[i].val)".to_string(),
-                _ => self.ref_to(v, "m->entries[i].val"),
+                _ => self.ref_to(v, &entry_val),
             };
             format!(
                 "    {got_ct} o;\n\
@@ -2855,12 +2870,12 @@ impl<'a> CGenerator<'a> {
              KR_UNUSED static inline {val}* {prefix}_idx_mut({map}* m, {lookup} key, const KrAt* at) {{\n\
              \x20   size_t i = {prefix}_find(m, key);\n\
              \x20   if (KR_UNLIKELY(i == KR_MAP_NOWHERE)) kr_panic_at(\"map key not found\", at);\n\
-             \x20   return &m->entries[i].val;\n\
+             \x20   return &{entry_val};\n\
              }}\n\
              KR_UNUSED static inline {val} const* {prefix}_idx_const(const {map}* m, {lookup} key, const KrAt* at) {{\n\
              \x20   size_t i = {prefix}_find(m, key);\n\
              \x20   if (KR_UNLIKELY(i == KR_MAP_NOWHERE)) kr_panic_at(\"map key not found\", at);\n\
-             \x20   return &m->entries[i].val;\n\
+             \x20   return &{entry_val};\n\
              }}"
         )
         .unwrap();
@@ -2872,7 +2887,9 @@ impl<'a> CGenerator<'a> {
         let keys = self.map_keys(k);
         let key_view = if *k == Type::Str { "kr_str_as_view(&key)" } else { "key" };
         let drop_key = self.emit_drop_call(k, "&m->entries[i].key").map(|c| format!("{c}; ")).unwrap_or_default();
-        let drop_val = self.emit_drop_call(v, "&m->entries[i].val").map(|c| format!("{c}; ")).unwrap_or_default();
+        let entry_val = self.entry_val(k, v, "m->entries[i]");
+        let set_val = if self.has_nothing(v) { "(void)val;".to_string() } else { "m->entries[i].val = val;".to_string() };
+        let drop_val = self.emit_drop_call(v, &format!("&{entry_val}")).map(|c| format!("{c}; ")).unwrap_or_default();
         let drop_old = if drop_key.is_empty() && drop_val.is_empty() {
             String::new()
         } else {
@@ -2886,7 +2903,7 @@ impl<'a> CGenerator<'a> {
              \x20   size_t i = put.slot;\n\
              {drop_old}\
              \x20   m->entries[i].key = key;\n\
-             \x20   m->entries[i].val = val;\n\
+             \x20   {set_val}\n\
              }}"
         )
         .unwrap();
@@ -2895,13 +2912,13 @@ impl<'a> CGenerator<'a> {
         let removed = Type::Optional(Box::new(v.clone()));
         let removed_ct = self.c_type(&removed);
         let (nothing, value) = if is_nullable_pointer(&removed) {
-            ("return NULL;".to_string(), "    return m->entries[i].val;".to_string())
+            ("return NULL;".to_string(), format!("    return {entry_val};"))
         } else if self.is_opt_boxed(&removed) {
             (
                 "return NULL;".to_string(),
                 format!(
                     "    {val}* box = ({val}*)kr_xmalloc(sizeof({val}));\n\
-                     \x20   *box = m->entries[i].val;\n\
+                     \x20   *box = {entry_val};\n\
                      \x20   return box;"
                 ),
             )
@@ -2911,7 +2928,7 @@ impl<'a> CGenerator<'a> {
                 format!(
                     "    {removed_ct} o;\n\
                      \x20   o.is_some = true;\n\
-                     \x20   o.val = m->entries[i].val;\n\
+                     \x20   o.val = {entry_val};\n\
                      \x20   return o;"
                 ),
             )
@@ -4874,7 +4891,7 @@ impl<'a> CGenerator<'a> {
                 let entry_ct = format!("KrMapEntry_{km}__{vm}");
                 writeln!(self.out, "    if (v->entries != NULL) {{").unwrap();
                 let dk = self.emit_drop_call(k, "&v->entries[i].key");
-                let dv = self.emit_drop_call(v, "&v->entries[i].val");
+                let dv = self.emit_drop_call(v, &format!("&{}", self.entry_val(k, v, "v->entries[i]")));
                 if dk.is_some() || dv.is_some() {
                     writeln!(
                         self.out,
@@ -5060,12 +5077,16 @@ impl<'a> CGenerator<'a> {
                      \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(v.cap, sizeof({entry_ct})));"
                 )
                 .unwrap();
-                if is_scalar_copy(k) && is_scalar_copy(v) {
+                if is_scalar_copy(k) && (is_scalar_copy(v) || self.has_nothing(v)) {
                     writeln!(self.out, "    memcpy(out.entries, v.entries, kr_map_bytes(v.cap, sizeof({entry_ct})));")
                         .unwrap();
                 } else {
                     let ck = self.emit_clone_expr(k, "v.entries[i].key");
-                    let cv = self.emit_clone_expr(v, "v.entries[i].val");
+                    let set_val = if self.has_nothing(v) {
+                        String::new()
+                    } else {
+                        format!("out.entries[i].val = {};", self.emit_clone_expr(v, "v.entries[i].val"))
+                    };
                     writeln!(
                         self.out,
                         "    memcpy(out.entries + v.cap, v.entries + v.cap, kr_map_marks(v.cap));\n\
@@ -5073,7 +5094,7 @@ impl<'a> CGenerator<'a> {
                          \x20   while (kr_map_go(v.entries, sizeof({entry_ct}), v.cap, &loop)) {{\n\
                          \x20       size_t i = kr_map_at(loop);\n\
                          \x20       out.entries[i].key = {ck};\n\
-                         \x20       out.entries[i].val = {cv};\n\
+                         \x20       {set_val}\n\
                          \x20   }}"
                     )
                     .unwrap();
@@ -5293,7 +5314,7 @@ impl<'a> CGenerator<'a> {
                 let prefix = format!("kr_map_{km}__{vm}");
                 let got_ref = Type::make_ref(false, (**v).clone());
                 let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
-                let value = format!("{a}.entries[i].val");
+                let value = self.entry_val(k, v, &format!("{a}.entries[i]"));
                 let (got_present, eq_val) = match &**v {
                     Type::Str => ("got.is_some", format!("kr_strview_eq(kr_str_as_view(&{value}), got.val)")),
                     Type::List(_) => ("got.is_some", self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
@@ -6691,6 +6712,11 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::StorePlace { place, val } => {
                 let p = self.emit_place(place, true);
+                // All entries of a map share a value that has nothing in it, so two tasks can write to it at once.
+                if self.has_nothing(self.local_type(*val)) {
+                    writeln!(self.out, "    (void)&{p};").unwrap();
+                    return;
+                }
                 let v = self.val_expr(*val);
                 writeln!(self.out, "    {p} = {v};").unwrap();
             }
@@ -7275,9 +7301,12 @@ impl<'a> CGenerator<'a> {
                 pos,
                 is_key,
             } => {
-                let part = if *is_key { "key" } else { "val" };
                 let at = if self.map_loops.contains(pos) { "kr_map_at" } else { "kr_map_key_at" };
-                let entry = format!("v{map}->entries[{at}(v{pos})].{part}");
+                let entry = format!("v{map}->entries[{at}(v{pos})]");
+                let entry = match behind_refs(self.local_type(*map)) {
+                    Type::Map(k, v) if !is_key => self.entry_val(k, v, &entry),
+                    _ => format!("{entry}.key"),
+                };
                 let pointer = match self.local_type(*dst) {
                     view if is_view(view) => self.ref_to(behind_refs(view), &entry),
                     _ => format!("&{entry}"),
@@ -7972,7 +8001,7 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
                 self.emit_print_expr("v->entries[i].key", k, true);
                 writeln!(self.out, "            fputs(\": \", stdout);").unwrap();
-                self.emit_print_expr("v->entries[i].val", val_ty, true);
+                self.emit_print_expr(&self.entry_val(k, val_ty, "v->entries[i]"), val_ty, true);
                 writeln!(self.out, "    }}\n    fputc('}}', stdout);").unwrap();
             }
             Type::Optional(inner) => {

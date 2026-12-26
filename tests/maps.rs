@@ -73,6 +73,8 @@ struct Tree {
     sub: [str: Tree]
 }
 
+struct Empty {}
+
 fn next(x: u64) -> u64 {
     let mut x = x ^ (x << 13)
     x = x ^ (x >> 7)
@@ -164,6 +166,8 @@ fn maps_do_the_same_as_a_plain_list() {
         ("bytes", "u8", "bool", "(n % 256) as u8", "n % 3 == 0", 256),
         ("chars", "char", "[int]", "(97 + n % 26) as u8 as char", "[n, n + 1]", 26),
         ("large", "u128", "float", "n as u128 * 1000000007", "n as float * 0.5", 300),
+        ("only_numbers", "int", "Empty", "n", "Empty()", 300),
+        ("only_texts", "str", "Empty", "f\"key {n}\"", "Empty()", 300),
         ("trees", "str", "Tree", "f\"{n}\"", "Tree(n: n, sub: [f\"a{n}\": Tree(n: 1, sub: [:]), f\"b{n}\": Tree(n: 2, sub: [:])])", 300),
     ];
     let mut program = START.to_string();
@@ -380,6 +384,32 @@ fn a_map_takes_one_byte_for_each_slot() {
         // A large table also has a number of 8 bytes.
         let bytes = slots * 16 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
         assert_eq!(out.split_whitespace().nth(1), Some(&*bytes.to_string()), "{n} entries");
+    }
+}
+
+#[test]
+fn a_set_only_stores_its_values() {
+    let dir = TempDir::new("set");
+    let set = r#"import "std/os"
+import { Set } from "std/collections"
+
+fn main() {
+    let args = os.args()
+    let n = args[2].parse_int() else 0
+    let mut s: Set[int] = Set.new()
+    for i in 0..n {
+        assert(s.insert(i * 7919))
+        assert(!s.insert(i * 7919))
+    }
+    assert(s.len() == n as usize)
+}
+"#;
+    let program = build(&dir.0, "counted", &counted(&c_code(&dir.0, set)), &["-O2"]);
+    // 8 bytes for the number and one mark for each slot.
+    for (n, slots) in [(3, 4), (7, 8), (14, 16), (100_000, 131_072)] {
+        let out = run(&program, &["nothing", &n.to_string()]);
+        let bytes = slots * 8 + slots.max(8) + if slots < 1024 { 0 } else { 8 };
+        assert_eq!(out.split_whitespace().nth(1), Some(&*bytes.to_string()), "{n} values");
     }
 }
 
