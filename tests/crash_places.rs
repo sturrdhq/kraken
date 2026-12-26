@@ -173,6 +173,17 @@ const CRASHES: &[Crash] = &[
         printed: "",
     },
     Crash {
+        name: "divide_after_a_comment",
+        helper: r#"fn divide_after_a_comment(a: int, b: int) -> int {
+    return (a // the `/` is below
+        @/ b)
+}"#,
+        call: "print(divide_after_a_comment(4, 0))",
+        message: "division by zero",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
         name: "remainder",
         helper: "fn remainder(a: u8, b: u8) -> u8 { return a @% b }",
         call: "print(remainder(4, 0))",

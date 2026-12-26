@@ -5269,10 +5269,13 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "const KrAt kr_at_{name}[] KR_HIDDEN = {{").unwrap();
             for at in checks {
                 let (file, start) = &sources[sources.partition_point(|(_, start)| *start <= at.start) - 1];
-                // The text between two values starts with a space, or with a `)`.
-                let between = file.slice(Span::new(at.start - start, at.end - start));
-                let before = between.len() - between.trim_start_matches(|c: char| c == ')' || c.is_whitespace()).len();
-                let (line, col) = file.line_col(at.start - start + before);
+                let text = file.slice(Span::new(at.start - start, at.end - start));
+                // The text between two values can start with a space, a `)` or a comment.
+                let mut rest = text.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+                while let Some((_, after)) = rest.strip_prefix("//").and_then(|comment| comment.split_once('\n')) {
+                    rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+                }
+                let (line, col) = file.line_col(at.start - start + text.len() - rest.len());
                 writeln!(self.out, "    {{\"{}\", {line}, {col}}},", escape_c_str(&file.name)).unwrap();
             }
             self.out.push_str("};\n");
