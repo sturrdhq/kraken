@@ -22,6 +22,7 @@ mod exprs;
 mod generics;
 mod lists;
 mod stmts;
+mod temporary;
 mod uses;
 mod wording;
 #[cfg(test)]
@@ -340,6 +341,11 @@ impl PlaceInfo {
         let only_fields = !self.deep && self.passed.is_empty() && self.key_borrows.is_empty();
         self.deref_of_mut_var && !self.through_immutable_ref && only_fields
     }
+
+    /// True for a part of a new value that no variable holds, like `make().items`.
+    fn is_temporary(&self) -> bool {
+        self.root.is_none() && !self.through_ref && !self.is_const
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -487,7 +493,7 @@ impl VarInfo {
 
 /// A new value that closes itself, while nothing keeps it. It closes at the end of the statement, so
 /// what it borrows stays locked until then.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct OpenTemp {
     id: usize,
     value: ClosingValue,
@@ -625,6 +631,8 @@ struct FnChecker<'a> {
     next_lock: usize,
     /// The new values in this statement that close at its end.
     open_temps: Vec<OpenTemp>,
+    /// The block of the `let .. else` that is being checked, and the first temporary value of its statement.
+    let_else: Option<(Span, usize)>,
     /// How many of those there have been.
     temp_count: usize,
     /// Arguments and parts of a new value that are worked out already, while the others are not. If
@@ -715,6 +723,7 @@ impl<'a> FnChecker<'a> {
             scoped_locks: Vec::new(),
             next_lock: 0,
             open_temps: Vec::new(),
+            let_else: None,
             temp_count: 0,
             waiting: Vec::new(),
             pinned: Vec::new(),

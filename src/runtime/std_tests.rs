@@ -1038,6 +1038,7 @@ fn many_tasks_share_a_few_threads() {
         "net_lowered",
         "net_limits",
         "net_quiet",
+        "net_memory",
     ];
     let build = |name, flags: &[&str]| {
         let flags = [flags, &["-Wno-infinite-recursion"]].concat();
@@ -1243,6 +1244,7 @@ fn connections_work() {
         "idle",
         "park",
         "room",
+        "pollers",
         "both",
         "closed",
         "share",
