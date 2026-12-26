@@ -164,6 +164,8 @@ impl<'a> FnChecker<'a> {
                             .with_code("text-in-view")
                             .with_note("formatted text creates a new owned `str`")
                             .with_help("remove the `&str` annotation so `let` owns the `str`")
+                    } else if value.behind_ref().is_some_and(Expr::is_part) {
+                        extra_ref(&Type::StrView, false, value.span)
                     } else {
                         Diagnostic::error("cannot borrow a temporary value", value.span)
                             .with_code("borrowed-temporary")
@@ -287,6 +289,15 @@ impl<'a> FnChecker<'a> {
             StmtKind::Expr { expr, .. } => {
                 let info = self.check_expr_with_mode(expr, None, false);
                 self.reject_unhandled_fallible(&info.ty, expr);
+                let gives_optional = match &self.return_type {
+                    Type::Fallible { ok, .. } => matches!(**ok, Type::Optional(_)),
+                    ty => matches!(ty, Type::Optional(_)),
+                };
+                let help = match gives_optional {
+                    true => "to give it back, write `return none`",
+                    false => "nothing uses this value, so leave it out",
+                };
+                self.reject_open_none(&info.ty, expr.span, help);
                 info.diverges
             }
         }
@@ -656,7 +667,10 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
-        let mut iter_info = self.check_place_no_lock(iter);
+        let mut iter_info = match &iter.kind {
+            ExprKind::Range { start, end } => self.check_range(start.as_deref(), end.as_deref(), iter.span),
+            _ => self.check_place_no_lock(iter),
+        };
         self.needs_value(&mut iter_info, iter);
 
         let loop_depth = self.block_depth + 1;
@@ -1056,6 +1070,14 @@ impl<'a> FnChecker<'a> {
         info.ty = Type::Error;
     }
 
+    /// Reports a value that can be `none`, where nothing says what else it could be.
+    pub(super) fn reject_open_none(&mut self, ty: &Type, span: Span, help: &str) {
+        if matches!(ty.behind_pointers(), Type::Optional(inner) if has_unknown_ty(inner)) {
+            let found = Diagnostic::error("cannot infer type of `none`", span).with_code("cannot-infer");
+            self.report(found.with_help(help));
+        }
+    }
+
     pub(super) fn finalize_inferred_type(&mut self, ty: &Type, span: Span) -> Type {
         match ty {
             Type::List(inner) if **inner == Type::Unknown => {
@@ -1075,7 +1097,7 @@ impl<'a> FnChecker<'a> {
             Type::Optional(inner) if **inner == Type::Unknown => {
                 let found = Diagnostic::error("cannot infer type of `none`", span)
                     .with_code("cannot-infer")
-                    .with_help("add a type annotation, such as `let x: int? = none`");
+                    .with_help(NONE_NEEDS_TYPE);
                 self.report(found);
                 Type::Error
             }
@@ -1290,20 +1312,14 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
         (Type::Map(_, _), Type::Map(k, v)) if **k == Type::Unknown && **v == Type::Unknown => true,
         (Type::Optional(_), Type::Optional(a)) if **a == Type::Unknown => true,
         (Type::Optional(inner), act) if **inner == *act => true,
-        (
-            Type::Ref { mutable: false, inner },
-            Type::Ref {
-                mutable: true,
-                inner: act,
-            },
-        ) => inner == act,
-        (
-            Type::Optional(inner),
-            Type::Ref {
-                mutable: true,
-                inner: act,
-            },
-        ) => matches!(&**inner, Type::Ref { mutable: false, inner } if inner == act),
+        (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) => match (&**inner, &**actual) {
+            // All of a fixed array, as a `&[T]`.
+            (Type::List(item), Type::Array(of, _)) => item == of,
+            _ => inner == actual,
+        },
+        (Type::Optional(inner), Type::Ref { .. }) if matches!(**inner, Type::Ref { mutable: false, .. }) => {
+            is_assignable(registry, inner, actual)
+        }
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
         (Type::Fn(expected), Type::Fn(actual)) => registry.fn_fits(expected, actual),
         (Type::Optional(inner), Type::Fn(actual)) => {

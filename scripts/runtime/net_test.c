@@ -555,6 +555,8 @@ static void stop(void) {
     CHECK(kr_net_stop() == 0 && kr_net_stop() == 0 && kr_net_stopping(), "stop");
     for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
     CHECK(kr_tasks_wait(20000), "tasks stop too, and a thread of `spawn_os`");
+    unsigned asked = kr_poll_known(a)->asked | kr_poll_known(listener)->asked;
+    CHECK((asked & KR_POLL_STOPS) == 0, "the system is only asked about what it can report");
     kr_spawn(waits_in_task, &a, sizeof(a));
     kr_spawn(accepts_in_task, &listener, sizeof(listener));
     CHECK(kr_tasks_wait(20000), "also those that only start to wait now");
@@ -1593,11 +1595,14 @@ static void wait_reports(void* args) {
     }
 }
 
+static _Atomic int64_t wait_wrote; /* when, or 0 */
+
 static void wait_writes(void* args) {
     int fd;
     memcpy(&fd, args, sizeof(fd));
     kr_task_sleep_ms(20);
     CHECK(kr_net_write(fd, lit("x"), 1000) == 0, "write");
+    atomic_store(&wait_wrote, kr_time_timer_ns());
 }
 
 /* It says that there is something only if that is true, and always if it is. */
@@ -1636,8 +1641,18 @@ static void wait_true(void* args) {
     EV_SET(&e, a, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     CHECK(kr_poll_tell(atomic_load(&kr_poll_all.fd), &e, 1) == 0, "no reports");
 #endif
-    kr_spawn(wait_writes, &b, sizeof(b));
-    CHECK(kr_net_wait(a, 200) == 0, "it looks once more at the end");
+    for (int err = ETIMEDOUT; err != 0;) {
+        char c;
+        atomic_store(&wait_wrote, 0);
+        int64_t limit = kr_time_timer_ns() + 200000000;
+        kr_spawn(wait_writes, &b, sizeof(b));
+        err = kr_net_wait(a, 200);
+        while (atomic_load(&wait_wrote) == 0) kr_task_sleep_ms(1);
+        /* On a busy computer the other task can be too late. Then this tries again. */
+        bool late = atomic_load(&wait_wrote) > limit;
+        CHECK(err == 0 || (err == ETIMEDOUT && late), "it looks once more at the end");
+        CHECK(recv(a, &c, 1, 0) == 1, "read");
+    }
     kr_str_drop(&got);
     kr_net_close(&a);
     kr_net_close(&b);

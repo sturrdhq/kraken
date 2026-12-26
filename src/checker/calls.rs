@@ -127,6 +127,7 @@ impl<'a> FnChecker<'a> {
                 }
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
+                self.reject_open_none(&info.ty, arg.span, NONE_NEEDS_TYPE);
                 self.lock_read_value(&info, true, arg.span);
             }
             self.unlock_to(lock_start);
@@ -602,7 +603,7 @@ impl<'a> FnChecker<'a> {
                         mutable: true,
                         inner: a_in,
                     },
-                ) if p_in == a_in && info.place.is_some() => Some(*p_mut),
+                ) if info.place.is_some() && (p_in == a_in || !p_mut && is_view(pty)) => Some(*p_mut),
                 (
                     Type::StrView,
                     Type::Ref {
@@ -1129,8 +1130,12 @@ impl<'a> FnChecker<'a> {
                     let found = self.borrows_through(&ty, &through, &[], span);
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
+                        let before = self.vars[t.target].known_pointers();
                         self.store_borrows_in(t, holders, depth, &borrows, true, from);
-                        through.forget(t.target);
+                        // Most stores in a loop add nothing new after its first rounds.
+                        if self.vars[t.target].known_pointers() != before {
+                            through.forget(t.target);
+                        }
                     }
                 }
             }
@@ -1690,6 +1695,15 @@ impl<'a> FnChecker<'a> {
         } else {
             // Temporary owned `str` / `[T]` / `[T; N]` / `[K: V]`:
             (self.block_depth + 1, recv.borrowed_vars.clone())
+        }
+    }
+
+    /// `fixed[1..9]` of a `[T; 3]` can never work.
+    pub(super) fn check_const_range_end(&mut self, end: &Expr, len: usize) {
+        if let ExprKind::Literal(Literal::Int { value, .. }) = end.kind
+            && value > len as u128
+        {
+            self.error(format!("{value} is past the end of a fixed array of length {len}"), end.span);
         }
     }
 
@@ -2297,6 +2311,7 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::void()
                 }
+                "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.get(index)` expects 1 positional argument", span);
@@ -2377,6 +2392,7 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::void()
                 }
+                "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.get(index)` expects 1 positional argument", span);

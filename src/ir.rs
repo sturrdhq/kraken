@@ -7,7 +7,7 @@ use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
-    item_expected, pointee_expected, version_name,
+    has_unknown_ty, is_view, item_expected, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -594,6 +594,15 @@ pub enum IrInst {
         /// If true, returns `&str?` (`none` on out-of-bounds); if false, panics on out-of-bounds.
         checked_opt: bool,
     },
+    /// `list[start..end]` of a `&[T]`. Without an `end` it goes up to the end of the list.
+    ListSlice {
+        dst: LocalId,
+        list: LocalId,
+        start: LocalId,
+        end: Option<LocalId>,
+        /// If true, gives a `&[T]?` (`none` if it is out of range); if false, stops the program then.
+        checked_opt: bool,
+    },
     ReadFile {
         dst: LocalId,
         path: LocalId,
@@ -850,7 +859,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
             for inst in &bb.insts {
                 if let IrInst::CopyLocal { dst, src } = inst
                     && let (Some(to), Some(from)) = (f.locals.get(*dst), f.locals.get(*src))
-                    && !same_layout(&to.ty, &from.ty)
+                    && !can_copy(&from.ty, &to.ty)
                 {
                     errors.push(format!(
                         "fn `{}` bb{}: copy of `{}` into `{}`",
@@ -929,6 +938,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         if let Some(m) = msg {
                             check_local(*m, "msg", &mut errors);
                         }
+                    }
+                    IrInst::ListSlice { dst, list, start, end, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*start, "start", &mut errors);
+                        end.iter().for_each(|end| check_local(*end, "end", &mut errors));
                     }
                     IrInst::StrSlice {
                         dst,
@@ -1482,6 +1497,11 @@ fn fmt_inst(inst: &IrInst) -> String {
                 "str_slice"
             };
             format!("%{dst} = {op}(%{s}, %{start}, %{end})")
+        }
+        IrInst::ListSlice { dst, list, start, end, checked_opt } => {
+            let op = if *checked_opt { "list_slice_opt" } else { "list_slice" };
+            let end = end.map_or("end".to_string(), |end| format!("%{end}"));
+            format!("%{dst} = {op}(%{list}, %{start}, {end})")
         }
         IrInst::ReadFile { dst, path } => format!("%{dst} = read_file(%{path})"),
         IrInst::CloneVal { dst, src, .. } => format!("%{dst} = clone(%{src})"),
@@ -2429,6 +2449,9 @@ impl<'a> FnLowerer<'a> {
         // Case 1: Integer range `for i in start..end` (with static bounds-check elision,
         // offset elision `i - k`, and innermost-loop bounds-check versioning).
         if let ExprKind::Range { start, end } = &iter.kind {
+            let (Some(start), Some(end)) = (start, end) else {
+                unreachable!("only an index can leave out an end of its range");
+            };
             let start_const_nonneg: Option<u128> = match &start.kind {
                 ExprKind::Literal(Literal::Int { value, .. }) => Some(*value),
                 _ => None,
@@ -4779,7 +4802,8 @@ impl<'a> FnLowerer<'a> {
             return Some((self.lower_expr(expr, expected)?, false));
         }
         let (place, ty, _) = self.lower_place_with_ty(expr)?;
-        let by_equals = self.registry.compares_by_equals(&ty);
+        // Copying a `&[T]` doesn't copy the items, so `equals` still gets the items themselves.
+        let by_equals = !is_view(&ty) && self.registry.compares_by_equals(&ty);
         if let (IrPlace::Local(id), false) = (&place, by_equals) {
             return Some((*id, false));
         }
@@ -5641,6 +5665,9 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Index { object, index } => match base_of(self.place_type(object)?) {
                 Type::Str | Type::StrView if matches!(index.kind, ExprKind::Range { .. }) => Some(Type::StrView),
+                Type::List(item) | Type::Array(item, _) if matches!(index.kind, ExprKind::Range { .. }) => {
+                    Some(Type::make_ref(false, Type::List(item)))
+                }
                 Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 Type::Map(_, value) => Some(*value),
                 _ => None,
@@ -5932,9 +5959,9 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        // Place-based read methods (`.get`, `.len`, `.is_empty`) on fixed arrays must borrow the
+        // Place-based read methods (`.get`, `.slice`, `.len`, `.is_empty`) on fixed arrays must borrow the
         // original storage directly (never copy a stack array by value before taking `&arr->data[i]`).
-        if matches!(method.name.as_str(), "get" | "len" | "is_empty")
+        if matches!(method.name.as_str(), "get" | "slice" | "len" | "is_empty")
             && is_place_expr(object)
             && let Some((place, pty, _)) = self.lower_place_with_ty(object)
         {
@@ -5990,6 +6017,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         return Some(dst);
                     }
+                    "slice" => return self.lower_slice(place, pty, args),
                     "get" => {
                         let arr_ptr = if ref_depth == 0 {
                             let p = self.new_local(
@@ -6324,6 +6352,10 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             Type::List(elem_ty) => match method.name.as_str() {
+                "slice" => {
+                    let ty = self.locals[recv].ty.clone();
+                    self.lower_slice(IrPlace::Local(recv), ty, args)
+                }
                 "len" => {
                     let dst = self.new_local("_llen", Type::Int(IntType::Usize));
                     self.emit(IrInst::ListLen {
@@ -6405,6 +6437,10 @@ impl<'a> FnLowerer<'a> {
                 _ => None,
             },
             Type::Array(elem_ty, len) => match method.name.as_str() {
+                "slice" => {
+                    let ty = self.locals[recv].ty.clone();
+                    self.lower_slice(IrPlace::Local(recv), ty, args)
+                }
                 "len" => {
                     let dst = self.new_local("_alen", Type::Int(IntType::Usize));
                     self.emit(IrInst::Const {
@@ -6732,15 +6768,33 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_index(&mut self, object: &Expr, index: &Expr) -> Option<LocalId> {
-        // String slicing `s[a..b]`
         if let ExprKind::Range { start, end } = &index.kind {
-            let s = self.lower_expr(object, None)?;
-            let s = self.value_behind_pointers(s);
-            let sty = self.locals[s].ty.clone();
-            let (base, is_ref) = unwrap_ref_type(&sty);
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            let (place, ty) = self.place_behind_pointers(place, ty);
+            if matches!(unwrap_ref_type(&ty).0, Type::List(_) | Type::Array(..)) {
+                let list = self.view_of_list(place, ty);
+                let start = self.lower_range_start(start.as_deref())?;
+                let end = match end {
+                    Some(end) => Some(self.lower_index_value(end)?),
+                    None => None,
+                };
+                let dst = self.new_local("_part", self.locals[list].ty.clone());
+                self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: false });
+                return Some(dst);
+            }
+            let s = self.new_local("_text", ty.clone());
+            self.emit(IrInst::LoadPlace { dst: s, place });
+            let (base, is_ref) = unwrap_ref_type(&ty);
             let is_owned = base == Type::Str;
-            let a = self.lower_index_value(start)?;
-            let b = self.lower_index_value(end)?;
+            let a = self.lower_range_start(start.as_deref())?;
+            let b = match end {
+                Some(end) => self.lower_index_value(end)?,
+                None => {
+                    let len = self.new_local("_slen", Type::Int(IntType::Usize));
+                    self.emit(IrInst::StrLen { dst: len, s, is_owned, is_ref });
+                    len
+                }
+            };
             let dst = self.new_local("_sslice", Type::StrView);
             self.emit(IrInst::StrSlice {
                 dst,
@@ -6764,6 +6818,47 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_elem", elem_ty);
         self.emit(IrInst::LoadPlace { dst, place });
         Some(dst)
+    }
+
+    /// `xs.slice(a, b)` of the list or fixed array that is in `place`, or behind a pointer in it.
+    fn lower_slice(&mut self, place: IrPlace, ty: Type, args: &[CallArg]) -> Option<LocalId> {
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        let list = self.view_of_list(place, ty);
+        let start = self.lower_index_value(&args[0].value)?;
+        let end = Some(self.lower_index_value(&args[1].value)?);
+        let dst = self.new_local("_slice", Type::Optional(Box::new(self.locals[list].ty.clone())));
+        self.emit(IrInst::ListSlice { dst, list, start, end, checked_opt: true });
+        Some(dst)
+    }
+
+    /// The first position of a range in an index: `xs[..3]` starts at 0.
+    fn lower_range_start(&mut self, start: Option<&Expr>) -> Option<LocalId> {
+        if let Some(start) = start {
+            return self.lower_index_value(start);
+        }
+        let zero = self.new_local("_start", Type::Int(IntType::Usize));
+        self.emit(IrInst::Const { dst: zero, value: IrConst::Int(0, false, IntType::Usize) });
+        Some(zero)
+    }
+
+    /// A `&[T]` of the list or fixed array that is in `place`, or that a pointer in `place` points at.
+    fn view_of_list(&mut self, place: IrPlace, ty: Type) -> LocalId {
+        let pointer = if let Type::Ref { .. } = ty {
+            let pointer = self.new_local("_list", ty);
+            self.emit(IrInst::LoadPlace { dst: pointer, place });
+            pointer
+        } else {
+            let pointer = self.new_local("_list", Type::make_ref(false, ty));
+            self.emit(IrInst::AddrOf { dst: pointer, place, mutable: false });
+            pointer
+        };
+        let Type::Ref { inner, .. } = self.locals[pointer].ty.clone() else {
+            unreachable!("both of them are pointers");
+        };
+        let (Type::List(item) | Type::Array(item, _)) = *inner else {
+            unreachable!("only lists and arrays have parts");
+        };
+        self.coerce_if_needed(pointer, &Type::make_ref(false, Type::List(item)))
     }
 
     /// Like `lower_place_with_ty`, but uses `lowered` if the expression was already worked out, so
@@ -6847,7 +6942,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Index { object, index } if matches!(index.kind, ExprKind::Range { .. }) => {
                 let slice = self.lower_index(object, index)?;
-                Some((IrPlace::Local(slice), Type::StrView, false))
+                Some((IrPlace::Local(slice), self.locals[slice].ty.clone(), false))
             }
             ExprKind::Index { object, index } => {
                 let (base, base_ty, _) = self.lower_place_with_ty(object)?;
@@ -7542,16 +7637,7 @@ impl<'a> FnLowerer<'a> {
                 return dst;
             }
             // Freeze `&mut T` into `&T?`.
-            if let Type::Ref {
-                mutable: false,
-                inner: opt_ref_in,
-            } = inner.as_ref()
-                && let Type::Ref {
-                    mutable: true,
-                    inner: act_in,
-                } = &actual
-                && opt_ref_in == act_in
-            {
+            if goes_as(&actual, inner) {
                 let frozen = self.new_local("_freeze", (**inner).clone());
                 self.emit(IrInst::CopyLocal {
                     dst: frozen,
@@ -7567,18 +7653,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
         // Freeze `&mut T` into `&T`.
-        if let (
-            Type::Ref {
-                mutable: false,
-                inner: exp_in,
-            },
-            Type::Ref {
-                mutable: true,
-                inner: act_in,
-            },
-        ) = (expected, &actual)
-            && exp_in == act_in
-        {
+        if goes_as(&actual, expected) {
             let dst = self.new_local("_freeze", expected.clone());
             self.emit(IrInst::CopyLocal { dst, src: val });
             return dst;
@@ -7607,13 +7682,28 @@ fn unwrap_ref_type(ty: &Type) -> (Type, bool) {
     }
 }
 
-/// True if a value of one type can be copied into a place of the other. `&mut T` goes where `&T` is
-/// wanted, and a function type can have another `from`.
-fn same_layout(a: &Type, b: &Type) -> bool {
-    match (a, b) {
-        (Type::Ref { inner: a, .. }, Type::Ref { inner: b, .. }) => same_layout(a, b),
-        (Type::Fn(a), Type::Fn(b)) => a.types().eq(b.types()),
-        _ => a == b,
+/// True for a `&mut T` where a `&T` is wanted, and for a `&[T; N]` where a `&[T]` is.
+fn goes_as(actual: &Type, wanted: &Type) -> bool {
+    let (Type::Ref { inner: actual, mutable }, Type::Ref { inner: wanted, mutable: false }) = (actual, wanted) else {
+        return false;
+    };
+    match (&**actual, &**wanted) {
+        (Type::Array(item, _), Type::List(of)) => item == of,
+        _ => *mutable && actual == wanted,
+    }
+}
+
+/// True if a value of the type `from` can be copied into a place of the type `to`. A function type can
+/// have another `from`, also behind a pointer.
+fn can_copy(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        _ if goes_as(from, to) => true,
+        // A `&[T]` is made in another way than a `&mut [T]`.
+        (Type::Ref { inner: from, .. }, Type::Ref { inner: to, .. }) => {
+            can_copy(from, to) && is_view(from) == is_view(to)
+        }
+        (Type::Fn(from), Type::Fn(to)) => from.types().eq(to.types()),
+        _ => from == to,
     }
 }
 
@@ -7622,17 +7712,6 @@ fn is_const_scalar_elem_ty(ty: &Type) -> bool {
         ty,
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::StrView
     )
-}
-
-fn has_unknown_ty(ty: &Type) -> bool {
-    match ty {
-        Type::Unknown => true,
-        Type::Optional(i) | Type::List(i) | Type::Array(i, _) | Type::Ref { inner: i, .. } => {
-            has_unknown_ty(i)
-        }
-        Type::Map(k, v) => has_unknown_ty(k) || has_unknown_ty(v),
-        _ => false,
-    }
 }
 
 /// True when `expr` designates an addressable memory place (variable, deref, field, or index).
@@ -7712,7 +7791,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             if let ExprKind::Field { object, field } = &callee.kind
                 && matches!(
                     field.name.as_str(),
-                    "len" | "is_empty" | "get" | "swap" | "contains" | "join" | "byte"
+                    "len" | "is_empty" | "get" | "slice" | "swap" | "contains" | "join" | "byte"
                 )
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
@@ -7726,11 +7805,8 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         | ExprKind::Field { object: inner, .. }
         | ExprKind::TypeArgs { object: inner, .. }
         | ExprKind::Try(inner) => expr_may_mutate_var(inner, var_name),
+        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_may_mutate_var(e, var_name)),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
-        }
         | ExprKind::ElseValue {
             expr: left,
             fallback: right,
@@ -7856,11 +7932,8 @@ fn expr_has_loops(expr: &Expr) -> bool {
         | ExprKind::TypeArgs { object: e, .. }
         | ExprKind::Try(e)
         | ExprKind::ArrayRepeat { value: e, .. } => expr_has_loops(e),
+        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_has_loops(e)),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
-        }
         | ExprKind::Index {
             object: left,
             index: right,
@@ -7992,11 +8065,8 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
         | ExprKind::TypeArgs { object: e, .. }
         | ExprKind::Try(e)
         | ExprKind::ArrayRepeat { value: e, .. } => expr_shadows_var(e, var_name),
+        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_shadows_var(e, var_name)),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
-        }
         | ExprKind::Index {
             object: left,
             index: right,
@@ -8098,11 +8168,8 @@ fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
             FormatPart::Text(_) => false,
             FormatPart::Value { expr: e, .. } => expr_may_assign_var(e, var_name),
         }),
+        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_may_assign_var(e, var_name)),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
-        }
         | ExprKind::Index {
             object: left,
             index: right,
@@ -8268,11 +8335,10 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
         | ExprKind::ArrayRepeat { value: e, .. } => {
             collect_expr_index_accesses(e, binding_name, out);
         }
+        ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| {
+            collect_expr_index_accesses(e, binding_name, out);
+        }),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
-        }
         | ExprKind::ElseValue {
             expr: left,
             fallback: right,

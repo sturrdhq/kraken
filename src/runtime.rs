@@ -1761,7 +1761,6 @@ pub const KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
 
 pub mod sqlite;
 
-#[allow(dead_code)] // The compiler does not have the module yet.
 pub mod awslc;
 
 #[cfg(test)]
