@@ -365,6 +365,11 @@ language has two branches with the same statements. So the proof already covers 
 `p` is a `&(T?)` or a `&mut (T?)`: in the small language, all of these look at the optional through the pointer. In `../tests/fuzz`,
 `whenfuzz.py` and `optfuzz.py` test only these two, with more types, and run the programs with memory checks.
 
+A choice can have different kinds of pointers in its branches: in `let w: &[int] = c ? p : v`, `p` can be a `&mut [int]` and `v` a
+`&[int]`. In the small language, the branch with the `&mut` ends with a new `&` to the same place, so the proof needs no rule for
+this. A compiler older than `4c60734` refuses such a choice, and then `compare.py` leaves it out. `../tests/fuzz/choicefuzz.py`
+tests only choices, also with `&` to fixed arrays and with a `?` in one branch, and runs the programs with memory checks.
+
 With `-b`, every `&str` is a `&[u8]` instead, made with `text.bytes()`. The small language has one type for a text and a list of
 numbers, so its rules for pointers into a text are the ones for a list. These programs put many such pointers in lists, structs and
 `T?`, and then change the text. They need a compiler with `bytes` (`60fc153` or later). `../tests/fuzz/bytefuzz.py` writes the same
