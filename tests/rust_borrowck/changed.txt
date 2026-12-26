@@ -1486,7 +1486,8 @@ fn main() {
 === borrowck/alias-liveness/drop-liveness-invariance-issue-160670.rs
 === borrowck/alias-liveness/marker-trait-blanket-151861.rs
 === borrowck/alias-liveness/rpit-shorten-through-impl-161038.rs
-# The struct keeps the pointer, without a trait. It is used when it closes.
+# The struct keeps the pointer, without a trait. It is used when it closes. In the first original, `d` gets its value in a
+# statement of its own. In `drop_later`, it has another one before that.
 struct D {
     r: &str
 
@@ -1505,6 +1506,17 @@ fn drop_first() {
     let b = str("b")
     {                                       //+
         let _d = mk(&b)
+    }                                       //+
+    gone(b)                                 //= E0505 cannot move `b` while it is borrowed
+}
+
+fn drop_later() {
+    let other = str("other")
+    let b = str("b")
+    {                                       //+
+        let mut d = mk(&other)
+        print(d.r)
+        d = mk(&b)
     }                                       //+
     gone(b)                                 //= E0505 cannot move `b` while it is borrowed
 }
@@ -1535,9 +1547,13 @@ fn through() {
 
 fn main() {
     drop_first()
+    drop_later()
     escapes()
     through()
 }
+//> close b
+//> other
+//> close other
 //> close b
 //> close long
 //> hi
@@ -1599,7 +1615,7 @@ fn main() {
 === nll/polonius/lending-iterator-sanity-checks.rs
 === nll/polonius/filtering-lending-iterator-issue-92985.rs
 # Kraken has no traits yet: `Windows` is one such iterator. In the original, a value that is only dropped counts as used,
-# because its type could have a `Drop`. In `next_big`, Rust counts the item as borrowed also when it isn't returned. That is
+# because its type could have a `Drop`. Here `Item` has a `close`. In `next_big`, Rust counts the item as borrowed also when it isn't returned. That is
 # the known bug from the other files of `nll`.
 struct Windows {
     list: [str]
@@ -1628,6 +1644,30 @@ fn use_live(t: &mut Windows) {
     j.push_str("2")
 }
 
+struct Item {
+    text: &mut str
+
+    auto fn close(self) { print("close", &*self.text) }
+}
+
+struct Items {
+    list: [str]
+    at: usize
+
+    fn next(&mut self) -> Item? {
+        self.at += 1
+        if self.at > self.list.len() { return none }
+        return Item(text: &mut self.list[self.at - 1])
+    }
+}
+
+fn drop_live(t: &mut Items) {
+    {                                       //+
+        let _i = t.next()
+    }                                       //+
+    let _j = t.next()                       //= E0499 cannot mutably borrow `t` while it is mutably borrowed
+}
+
 fn manually_non_overlapping(t: &mut Windows) {
     {
         let _i = t.next()
@@ -1639,6 +1679,8 @@ fn manually_non_overlapping(t: &mut Windows) {
 fn main() {
     let mut w = Windows(list: [str("a"), str("b"), str("c"), str("dd")], at: 0)
     use_live(&mut w)
+    let mut two = Items(list: [str("x"), str("y")], at: 0)
+    drop_live(&mut two)
     w.at = 0
     manually_non_overlapping(&mut w)
     w.at = 1
@@ -1646,6 +1688,8 @@ fn main() {
     print(big)
     print(w.list)
 }
+//> close x
+//> close y
 //> b2
 //> ["a1", "b2", "c", "dd"]
 

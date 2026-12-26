@@ -31,7 +31,7 @@ const FILES: [(&str, &str, [usize; 3]); 5] = [
     (
         "changed",
         include_str!("rust_borrowck/changed.txt"),
-        [34, 99, 101],
+        [34, 101, 103],
     ),
 ];
 
