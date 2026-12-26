@@ -2,7 +2,7 @@
 //! place in the file.
 
 use super::Fix;
-use crate::analysis::{Analysis, Kind, Symbol, SymbolId, Ty};
+use crate::analysis::{Analysis, Kind, Len, Symbol, SymbolId, Ty};
 use crate::ast::{
     Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind, Item,
     Program, Stmt, StmtKind, TypeKind, UnaryOp,
@@ -118,8 +118,10 @@ impl<'a> Repair<'a> {
                 _ => return self.empty_item(ty, depth),
             },
             Ty::Generic(..) => return self.empty_item(ty, depth),
-            Ty::Array(_, 0) => "[]",
-            Ty::Array(item, len) => {
+            Ty::Array(_, Len::Number(0)) => "[]",
+            // The constants in it can belong to another file.
+            Ty::Array(_, Len::Written(_)) => return None,
+            Ty::Array(item, Len::Number(len)) => {
                 let value = self.empty_value(item, depth)?;
                 // Only a value that can be copied can stand in front of the `;`.
                 return match len {
@@ -1000,6 +1002,7 @@ fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
         }
         ExprKind::List(items) => items.iter().for_each(|item| all(&[item])),
         ExprKind::Map(entries) => entries.iter().for_each(|(key, value)| all(&[key, value])),
+        // Only constants can be in the length.
         ExprKind::ArrayRepeat { value: inner, .. }
         | ExprKind::Unary { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
@@ -1078,13 +1081,14 @@ mod tests {
             .collect()
     }
 
-    const ALL: [&str; 13] = [
+    const ALL: [&str; 14] = [
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/values_run.txt"),
         include_str!("../../tests/programs/generics_run.txt"),
         include_str!("../../tests/programs/functions_run.txt"),
         include_str!("../../tests/programs/closing_run.txt"),
+        include_str!("../../tests/programs/lengths_run.txt"),
         include_str!("../../tests/programs/loops_run.txt"),
         include_str!("../../tests/programs/equality_run.txt"),
         include_str!("../../tests/programs/lists_run.txt"),

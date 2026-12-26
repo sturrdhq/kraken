@@ -1050,3 +1050,45 @@ fn main() {
           (block
             (expression_statement
               (identifier))))))))
+
+================================================================================
+Lengths made of constants
+================================================================================
+
+struct Grid { cells: [[int; WIDTH]; sizes.HEIGHT * 2] }
+
+fn main() {
+    let row = [0; (WIDTH + 1) * 2]
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct
+    (identifier)
+    (field
+      (identifier)
+      (array_type
+        (array_type
+          (named_type
+            (identifier))
+          (identifier))
+        (binary_expression
+          (member
+            (identifier)
+            (identifier))
+          (number)))))
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (repeated_list
+          (number)
+          (binary_expression
+            (parenthesized_expression
+              (binary_expression
+                (identifier)
+                (number)))
+            (number)))))))

@@ -1123,7 +1123,7 @@ impl<'a> Printer<'a> {
                 concat(vec![self.tok(), self.tok(), self.type_expr(item)])
             }
             TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
-            TypeKind::Array { elem, .. } => self.item_and_length(|p| p.type_expr(elem)),
+            TypeKind::Array { elem, len } => self.item_and_length(|p| p.type_expr(elem), len),
             TypeKind::Map(key, value) => concat(vec![
                 self.tok(),
                 self.type_expr(key),
@@ -1194,10 +1194,14 @@ impl<'a> Printer<'a> {
         concat(vec![open, doc, close])
     }
 
-    /// Prints `[int; 16]` or `[0; 16]`. The length is printed as it was written.
-    fn item_and_length(&mut self, item: impl FnOnce(&mut Self) -> Doc) -> Doc {
+    /// Prints `[int; 16]` or `[0; SIZE * 2]`. A number is printed as it was written.
+    fn item_and_length(&mut self, item: impl FnOnce(&mut Self) -> Doc, len: &ArrayLen) -> Doc {
         let open = self.tok();
-        let inside = vec![Doc::Soft, item(self), self.tok(), Doc::Line, self.tok()];
+        let mut inside = vec![Doc::Soft, item(self), self.tok(), Doc::Line];
+        inside.push(match len {
+            ArrayLen::Number(_) => self.tok(),
+            ArrayLen::Constant(len) => self.expr(&len.expr),
+        });
         group(concat(vec![
             open,
             Doc::Indent(Box::new(concat(inside))),
@@ -1406,7 +1410,7 @@ impl<'a> Printer<'a> {
                     });
                 self.delimited(items.len(), true, literals, |p, i| p.expr(&items[i]))
             }
-            ExprKind::ArrayRepeat { value, .. } => self.item_and_length(|p| p.expr(value)),
+            ExprKind::ArrayRepeat { value, len } => self.item_and_length(|p| p.expr(value), len),
             ExprKind::Map(entries) if entries.is_empty() => self.empty_brackets(),
             ExprKind::Map(entries) => self.delimited(entries.len(), true, false, |p, i| {
                 let key = p.expr(&entries[i].0);
@@ -2144,10 +2148,19 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
         }
+    }
+
+    #[test]
+    fn lengths_made_of_constants() {
+        let messy = "struct S{a:[int;N*2],b:[[u8;(N+1)*2];sizes.WIDTH]}\nfn f(){return [0;(4)]}\nfn g(){return [0; // items\nN]}";
+        let clean = "struct S { a: [int; N * 2], b: [[u8; (N + 1) * 2]; sizes.WIDTH] }\nfn f() { return [0; (4)] }\nfn g() {\n    return [\n        0; // items\n        N\n    ]\n}\n";
+        assert_eq!(fmt(messy), clean);
+        assert_eq!(fmt(clean), clean);
     }
 
     #[test]
@@ -2326,6 +2339,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -2530,6 +2544,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);

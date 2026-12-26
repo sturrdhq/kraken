@@ -20,7 +20,7 @@ use crate::analysis::{
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
-    Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
+    ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
     ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
@@ -5304,7 +5304,16 @@ impl Around<'_> {
         if let TypeKind::Fn(f) = &ty.kind {
             f.params.iter().for_each(|p| _ = self.add(p.span));
         }
+        if let TypeKind::Array { len, .. } = &ty.kind {
+            self.length(len);
+        }
         ty.parts().into_iter().for_each(|part| self.ty(part));
+    }
+
+    fn length(&mut self, len: &ArrayLen) {
+        if let ArrayLen::Constant(len) = len {
+            self.expr(&len.expr);
+        }
     }
 
     fn block(&mut self, block: &Block) {
@@ -5362,8 +5371,11 @@ impl Around<'_> {
                     self.expr(value);
                 }
             }
-            ExprKind::ArrayRepeat { value: inner, .. }
-            | ExprKind::Unary { expr: inner, .. }
+            ExprKind::ArrayRepeat { value, len } => {
+                self.expr(value);
+                self.length(len);
+            }
+            ExprKind::Unary { expr: inner, .. }
             | ExprKind::Try(inner)
             | ExprKind::Field { object: inner, .. } => self.expr(inner),
             ExprKind::Binary { left, right, .. } => {
@@ -5997,6 +6009,31 @@ fn return_it() {}
             let reply = ask(src, "rename", vec![("newName", bad.into())]);
             assert!(!reply.get("error").is_null(), "{bad}");
         }
+    }
+
+    /// The length of an array can be made of constants.
+    #[test]
+    fn constants_in_lengths() {
+        let src = "const SI|ZE: int = 2\nstruct Grid { cells: [int; SIZE * 2] }\nfn f(g: &Grid) -> [int; SIZE] { return [g.cells[0]; SIZE] }";
+        let reply = ask(src, "rename", vec![("newName", "WIDTH".into())]);
+        let changes = reply.get("result").get("changes").get(URI).clone();
+        assert_eq!(edited(src, &changes), src.replace('|', "").replace("SIZE", "WIDTH"));
+
+        // The editor doesn't work a length out, so it shows what is written.
+        let used = "const SIZE: int = 2\nconst BITS: [int; 2] = [3, 4]\nfn main() { let a = [0; (SIZE + 1) * BITS[0] - 4 / 2]; print(a|) }";
+        let shown = hover(used);
+        assert!(shown.contains("[int; (SIZE + 1) * BITS[0] - 4 / 2]"), "{shown}");
+        let defined = ask(&used.replace("a|)", "a)").replace("(SIZE", "(SI|ZE"), "definition", Vec::new());
+        assert_eq!(defined.get("result").get("range").get("start").get("line").as_usize(), Some(0));
+
+        // A click on the hint must not write a constant that this file may not have.
+        let hint = |src: &str| {
+            let hints = read(src.to_string()).type_hints(&Json::Null, true);
+            let hint = hints.as_arr()[0].clone();
+            (hint.get("label").as_str().map(String::from), hint.get("textEdits").is_null())
+        };
+        assert_eq!(hint("const N: int = 2\nfn main() { let a = [0; N]; print(a) }"), (Some(": [int; N]".into()), true));
+        assert_eq!(hint("fn main() { let a = [0; 2]; print(a) }"), (Some(": [int; 2]".into()), false));
     }
 
     #[test]
@@ -8158,6 +8195,7 @@ fn return_it() {}
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/if_let_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),

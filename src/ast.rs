@@ -341,11 +341,37 @@ impl ConstLen {
 }
 
 impl fmt::Display for ArrayLen {
+    /// The number, or the constants if the checker didn't work it out.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.get() {
-            Some(len) => write!(f, "{len}"),
-            None => write!(f, "..."),
+        match (self, self.get()) {
+            (Self::Constant(len), None) => write!(f, "{}", fmt_len(&len.expr)),
+            (_, len) => write!(f, "{}", len.unwrap_or(0)),
         }
+    }
+}
+
+/// `SIZE * 2`, with `...` for what is rare in a length.
+fn fmt_len(expr: &Expr) -> String {
+    let strength = |op: BinaryOp| match op {
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 2,
+        BinaryOp::Add | BinaryOp::Sub => 1,
+        _ => 0,
+    };
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int { value, .. }) => value.to_string(),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Field { object, field } => format!("{}.{}", fmt_len(object), field.name),
+        ExprKind::Index { object, index } => format!("{}[{}]", fmt_len(object), fmt_len(index)),
+        ExprKind::Binary { op, left, right } => {
+            // With brackets around a part, unless it is clear that it comes first.
+            let part = |part: &Expr, least: i32| match part.kind {
+                ExprKind::Binary { op, .. } if strength(op) < least.max(1) => format!("({})", fmt_len(part)),
+                _ => fmt_len(part),
+            };
+            let own = strength(*op);
+            format!("{} {} {}", part(left, own), op.as_str(), part(right, own + 1))
+        }
+        _ => "...".to_string(),
     }
 }
 

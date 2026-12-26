@@ -231,11 +231,15 @@
       "required": true,
       "types": [
         {
+          "type": "_expression",
+          "named": true
+        },
+        {
           "type": "_type",
           "named": true
         },
         {
-          "type": "number",
+          "type": "optional_argument",
           "named": true
         }
       ]

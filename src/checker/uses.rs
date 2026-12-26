@@ -459,6 +459,7 @@ mod tests {
             include_str!("../../tests/programs/borrows_refused.txt"),
             include_str!("../../tests/programs/closing_run.txt"),
             include_str!("../../tests/programs/generics_run.txt"),
+            include_str!("../../tests/programs/lengths_run.txt"),
             include_str!("../../tests/programs/loops_run.txt"),
             include_str!("../../tests/programs/methods_run.txt"),
         ];

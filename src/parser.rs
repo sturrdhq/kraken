@@ -1612,9 +1612,11 @@ impl<'a> Parser<'a> {
 
     /// Parses a number, or an expression made of constants. The checker works that out.
     fn parse_array_len(&mut self) -> Result<ArrayLen, ()> {
+        let has_brackets = matches!(self.peek_kind(), TokenKind::LParen);
         let expr = self.parse_expr()?;
-        let ExprKind::Literal(Literal::Int { value, suffix: None }) = expr.kind else {
-            return Ok(ArrayLen::constant(expr));
+        let value = match expr.kind {
+            ExprKind::Literal(Literal::Int { value, suffix: None }) if !has_brackets => value,
+            _ => return Ok(ArrayLen::constant(expr)),
         };
         Ok(ArrayLen::Number(match usize::try_from(value) {
             Ok(len) if len <= MAX_ARRAY_LEN => len,
@@ -3723,11 +3725,11 @@ fn demo(p: &mut [int; 4]?) {
         };
         assert!(matches!(
             s.fields[0].ty.kind,
-            TypeKind::Array { len: 3, .. }
+            TypeKind::Array { len: ArrayLen::Number(3), .. }
         ));
         assert!(matches!(
             s.fields[1].ty.kind,
-            TypeKind::Array { len: 0, .. }
+            TypeKind::Array { len: ArrayLen::Number(0), .. }
         ));
 
         let Item::Fn(f) = &prog.items[1] else {
@@ -3741,21 +3743,16 @@ fn demo(p: &mut [int; 4]?) {
                     TypeKind::Ref {
                         mutable: true,
                         inner: ref arr
-                    } if matches!(arr.kind, TypeKind::Array { len: 4, .. })
+                    } if matches!(arr.kind, TypeKind::Array { len: ArrayLen::Number(4), .. })
                 )
         ));
         let StmtKind::Let { value, .. } = &f.body.stmts[1].kind else {
             panic!("expected let");
         };
-        assert!(matches!(value.kind, ExprKind::ArrayRepeat { len: 256, .. }));
+        assert!(matches!(value.kind, ExprKind::ArrayRepeat { len: ArrayLen::Number(256), .. }));
 
-        // Invalid array lengths must fail cleanly
-        for bad in [
-            "fn f() { let a: [int; -1] = [] }",
-            "fn f() { let a = [0; x] }",
-            "fn f() { let a = [0; 4u8] }",
-            "fn f() { let a = [0; 999999999] }",
-        ] {
+        // The checker works out all others, see lengths_refused.txt.
+        for bad in ["fn f() { let a = [0; 999999999] }", "fn f() { let a = [0; ] }", "fn f() { let a: [int; let] = [] }"] {
             let tokens = lexer::lex(bad).unwrap();
             assert!(parse(&tokens).is_err(), "expected error for `{bad}`");
         }

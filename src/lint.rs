@@ -1578,6 +1578,18 @@ fn all() -> int fails str {
         (found.collect(), fix_all(src).expect("parses").0)
     }
 
+    /// Without this, `kraken lint --fix` would take away what a length needs.
+    #[test]
+    fn a_length_uses_its_constants() {
+        for used in ["fn main() { print([0; N]) }", "fn main() { let a: [int; N * 2] = [0; 4]; print(a) }", "struct _S { a: [[int; 1 + N]] }\nfn main() {}"] {
+            assert_eq!(found(&format!("const N: int = 2\n{used}")), [], "{used}");
+            let imported = used.replace('N', "sizes.N");
+            assert_eq!(found(&format!("import \"sizes\"\n{imported}")), [], "{imported}");
+        }
+        let not_used = found("const N: int = 2\nfn main() { print([0; 2]) }");
+        assert_eq!(not_used, [("unused-constant", "N".to_string())]);
+    }
+
     #[test]
     fn unused_imports_go_away() {
         let rest = "\nfn main() { a.run() }\n";
@@ -2619,6 +2631,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
@@ -2803,6 +2816,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];

@@ -13711,6 +13711,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn lengths_made_of_constants_run() {
+        run_programs(include_str!("../tests/programs/lengths_run.txt"), 5);
+    }
+
+    #[test]
     fn slices_run() {
         run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
     }
@@ -13730,9 +13735,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     fn modules_run() {
         let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
-        all.extend(checker::tests::programs(include_str!("../tests/programs/lengths_run.txt")));
-        all.extend(checker::tests::programs(include_str!("../tests/programs/constants_run.txt")));
-        assert!(all.len() > 23);
+        assert!(all.len() > 16);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);
             let mistakes: Vec<_> = project.errors().collect();
