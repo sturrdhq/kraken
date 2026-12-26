@@ -1,0 +1,258 @@
+//! Finds out which values have to be closed when a task crashes.
+//!
+//! In a program that starts tasks, a crash ends only its task, and everything that the task owned is
+//! closed on the way out. For that, a value needs a guard in the C code, but only if something can crash
+//! while the value is there. This file finds these values, so that all others cost nothing.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::ir::{BlockId, DropPart, IrCallee, IrConst, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId};
+use crate::types::{ListOp, Type, TypeRegistry};
+
+/// Modules of the library whose functions are written in C. Their bodies in Kraken are empty.
+const IN_C: [&str; 9] = ["clock", "compress", "exec", "fs", "net", "os", "sqlite", "sync", "tls"];
+
+/// A value that is closed if something crashes while `flag` is true.
+#[derive(Clone)]
+pub struct Guard {
+    pub local: LocalId,
+    pub flag: LocalId,
+    /// What is left to close if parts of the value can be moved away.
+    pub parts: Option<Vec<DropPart>>,
+}
+
+pub struct Crashes<'a> {
+    registry: &'a TypeRegistry,
+    check_overflow: bool,
+    /// The functions that never crash.
+    calm: HashSet<&'a str>,
+}
+
+/// True if the program can start a task or catch a crash, so that a crash doesn't have to end everything.
+pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
+    let starts = |name: &str| {
+        let template = template_of(registry, name);
+        let in_net = template.starts_with("std/net::") || template.starts_with("std/tls::");
+        template.starts_with("std/sync::spawn")
+            || template.starts_with("std/sync::catch_panic")
+            || in_net && (template.ends_with(".park") || template.ends_with(".park_with"))
+    };
+    let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
+    functions.flat_map(|f| &f.blocks).flat_map(|block| &block.insts).any(|inst| match inst {
+        IrInst::Call { callee: IrCallee::Function(name), .. } | IrInst::Const { value: IrConst::Function(name), .. } => starts(name),
+        _ => false,
+    })
+}
+
+/// The name under which a function was declared, also for a version of a generic one.
+fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
+    registry.written_from.get(name).map_or(name, String::as_str)
+}
+
+fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
+    let module = template_of(registry, name).strip_prefix("std/").and_then(|rest| rest.split_once("::"));
+    module.is_some_and(|(module, _)| IN_C.contains(&module))
+}
+
+impl<'a> Crashes<'a> {
+    pub fn new(module: &'a IrModule, registry: &'a TypeRegistry, check_overflow: bool) -> Self {
+        let functions = module.functions.iter().filter(|f| !is_in_c(registry, &f.name));
+        let mut found = Self { registry, check_overflow, calm: functions.map(|f| f.name.as_str()).collect() };
+        // Every function is calm until something in it can crash, and then the ones that call it aren't either.
+        let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut open = Vec::new();
+        for f in module.functions.iter().filter(|f| found.calm.contains(f.name.as_str())) {
+            for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+                match inst {
+                    IrInst::Call { callee: IrCallee::Function(name), .. } if found.calm.contains(name.as_str()) => {
+                        callers.entry(name).or_default().push(&f.name);
+                    }
+                    inst if found.can_crash(f, inst) => open.push(f.name.as_str()),
+                    _ => {}
+                }
+            }
+        }
+        while let Some(name) = open.pop() {
+            if found.calm.remove(name) {
+                open.extend(callers.remove(name).into_iter().flatten());
+            }
+        }
+        found
+    }
+
+    /// The values in `f` that are there while something can crash.
+    pub fn guards(&self, f: &IrFunction) -> Vec<Guard> {
+        let mut owners: Vec<Option<Guard>> = f.locals.iter().map(|_| None).collect();
+        for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            match inst {
+                IrInst::Drop { local, flag: Some(flag) } => {
+                    owners[*flag] = Some(Guard { local: *local, flag: *flag, parts: None });
+                }
+                IrInst::DropParts { flag: Some(flag), parts } => {
+                    let Some(local) = parts.iter().find_map(|part| part.place.path_in_local()) else { continue };
+                    owners[*flag] = Some(Guard { local: local.0, flag: *flag, parts: Some(parts.clone()) });
+                }
+                _ => {}
+            }
+        }
+        if owners.iter().all(Option::is_none) {
+            return Vec::new();
+        }
+        // The flags that can be on at the start of each block.
+        let mut at_start: Vec<Option<HashSet<LocalId>>> = f.blocks.iter().map(|_| None).collect();
+        let mut needed = HashSet::new();
+        at_start[0] = Some(HashSet::new());
+        let mut open: Vec<BlockId> = vec![0];
+        while let Some(id) = open.pop() {
+            let mut on = at_start[id].clone().unwrap_or_default();
+            for inst in &f.blocks[id].insts {
+                match inst {
+                    IrInst::SetFlag { flag, active: true } if owners[*flag].is_some() => {
+                        on.insert(*flag);
+                    }
+                    IrInst::SetFlag { flag, active: false }
+                    | IrInst::Drop { flag: Some(flag), .. }
+                    | IrInst::DropParts { flag: Some(flag), .. } => {
+                        on.remove(flag);
+                    }
+                    inst if self.can_crash(f, inst) => needed.extend(on.iter().copied()),
+                    _ => {}
+                }
+            }
+            for next in targets(&f.blocks[id].term) {
+                let grows = match &mut at_start[next] {
+                    Some(known) => {
+                        let before = known.len();
+                        known.extend(on.iter().copied());
+                        known.len() > before
+                    }
+                    slot => {
+                        *slot = Some(on.clone());
+                        true
+                    }
+                };
+                if grows {
+                    open.push(next);
+                }
+            }
+        }
+        owners.into_iter().flatten().filter(|guard| needed.contains(&guard.flag)).collect()
+    }
+
+    /// True if something in one of these blocks can crash.
+    pub fn can_crash_in(&self, f: &IrFunction, blocks: &[BlockId]) -> bool {
+        blocks.iter().flat_map(|id| &f.blocks[*id].insts).any(|inst| self.can_crash(f, inst))
+    }
+
+    /// True if `inst` can crash. Closing a value can't: if a `close` that runs by itself crashes, the
+    /// whole program ends. The same is true if there is no memory left.
+    pub fn can_crash(&self, f: &IrFunction, inst: &IrInst) -> bool {
+        let ty = |local: &LocalId| &f.locals[*local].ty;
+        let own_equals = |ty: &Type| self.registry.compares_by_equals(ty);
+        match inst {
+            IrInst::Call { callee, .. } => match callee {
+                IrCallee::Function(name) => !self.calm.contains(name.as_str()),
+                IrCallee::Value(_) => true,
+                IrCallee::Text(_) => false,
+            },
+            IrInst::AssertFail { .. }
+            | IrInst::Clamp { .. }
+            | IrInst::ListSwap { .. }
+            | IrInst::ArraySwap { .. }
+            | IrInst::StrSlice { checked_opt: false, .. }
+            | IrInst::ListSlice { checked_opt: false, .. } => true,
+            IrInst::Unary { op, val, .. } => self.check_overflow && *op == UnaryOp::Neg && matches!(ty(val), Type::Int(_)),
+            IrInst::Binary { op, left, .. } => match op {
+                BinaryOp::Div | BinaryOp::Rem => matches!(ty(left), Type::Int(_)),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => self.check_overflow && matches!(ty(left), Type::Int(_)),
+                BinaryOp::Eq | BinaryOp::NotEq => own_equals(ty(left)),
+                _ => false,
+            },
+            IrInst::EqBehind { ty, .. } => own_equals(ty),
+            IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
+            IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
+            IrInst::AddrOf { place, .. }
+            | IrInst::LoadPlace { place, .. }
+            | IrInst::StorePlace { place, .. }
+            | IrInst::UnwrapSomeRef { place, .. }
+            | IrInst::TakeOptional { place, .. }
+            | IrInst::DropPlace { place, .. }
+            | IrInst::ListPush { list: place, .. }
+            | IrInst::ListPop { list: place, .. } => is_checked(place),
+            IrInst::MapSet { map, key_ty, .. } | IrInst::MapRemove { map, key_ty, .. } => is_checked(map) || own_equals(key_ty),
+            IrInst::MapGet { key_ty, .. } | IrInst::MapContains { key_ty, .. } => own_equals(key_ty),
+            IrInst::Const { .. }
+            | IrInst::CopyLocal { .. }
+            | IrInst::SetFlag { .. }
+            | IrInst::Cast { .. }
+            | IrInst::MakeStruct { .. }
+            | IrInst::MakeEnum { .. }
+            | IrInst::EnumTag { .. }
+            | IrInst::EnumField { .. }
+            | IrInst::MakeSome { .. }
+            | IrInst::MakeNone { .. }
+            | IrInst::IsSome { .. }
+            | IrInst::UnwrapSome { .. }
+            | IrInst::MakeOk { .. }
+            | IrInst::MakeErr { .. }
+            | IrInst::IsOk { .. }
+            | IrInst::UnwrapOk { .. }
+            | IrInst::UnwrapErr { .. }
+            | IrInst::ListNew { .. }
+            | IrInst::ListConst { .. }
+            | IrInst::ListInit { .. }
+            | IrInst::ListLen { .. }
+            | IrInst::ListGet { .. }
+            | IrInst::ListJoin { .. }
+            | IrInst::ArrayInit { .. }
+            | IrInst::ArrayConst { .. }
+            | IrInst::ArrayRepeat { .. }
+            | IrInst::ArrayGet { .. }
+            | IrInst::MapNew { .. }
+            | IrInst::MapLen { .. }
+            | IrInst::MapNext { .. }
+            | IrInst::MapEntry { .. }
+            | IrInst::TextNext { .. }
+            | IrInst::LinesNext { .. }
+            | IrInst::StrFromView { .. }
+            | IrInst::StrAsView { .. }
+            | IrInst::ViewAsStr { .. }
+            | IrInst::StrLen { .. }
+            | IrInst::StrTrim { .. }
+            | IrInst::StrLines { .. }
+            | IrInst::StrByte { .. }
+            | IrInst::StrSlice { .. }
+            | IrInst::ListSlice { .. }
+            | IrInst::ReadFile { .. }
+            | IrInst::CloneVal { .. }
+            | IrInst::FloatPred { .. }
+            | IrInst::FloatMathUnary { .. }
+            | IrInst::FloatMathBinary { .. }
+            | IrInst::IntAbs { .. }
+            | IrInst::IntMath { .. }
+            | IrInst::Print { .. }
+            | IrInst::Format { .. }
+            | IrInst::Drop { .. }
+            | IrInst::DropParts { .. } => false,
+        }
+    }
+}
+
+/// True if finding `place` runs a check that can fail.
+fn is_checked(place: &IrPlace) -> bool {
+    match place {
+        IrPlace::Local(_) | IrPlace::Const(_) | IrPlace::Deref(_) => false,
+        IrPlace::Field { base, .. } => is_checked(base),
+        IrPlace::Index { base, bounds_elided, .. } => !bounds_elided || is_checked(base),
+    }
+}
+
+fn targets(term: &IrTerm) -> Vec<BlockId> {
+    match term {
+        IrTerm::Jump(next) => vec![*next],
+        IrTerm::Branch { then_bb, else_bb, .. } | IrTerm::BranchLikely { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
+        IrTerm::SwitchTag { cases, default_bb, .. } => cases.iter().map(|(_, bb)| *bb).chain([*default_bb]).collect(),
+        IrTerm::Return(_) | IrTerm::Unreachable => Vec::new(),
+    }
+}

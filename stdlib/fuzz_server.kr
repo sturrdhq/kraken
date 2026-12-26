@@ -72,6 +72,48 @@ fn dated(_app: &App, _request: &Request) -> Response {
     return response
 }
 
+/// Makes a mistake that the program notices, in the way that the address says.
+fn crash(app: &App, request: &Request) -> Response {
+    // All of this has to be given back.
+    let mut response = Response.text(Status.Ok, &f"{request.raw_query} {request.body.len()}")
+    let numbers = [1, 2, 3]
+    let texts = [request.raw_path.copy(), str("something")]
+    let visits = app.visits.clone_handle()
+    let count = request.body.len()
+    when request.param("how") else "" {
+        "index" { print(numbers[count + 3]) }
+        "zero" { print(numbers[0] / count as int) }
+        "text" { print(request.raw_path[0..count + 1000]) }
+        "assert" { assert(texts.len() == count, "a wrong count") }
+        "later" {
+            sync.sleep_ms(30)
+            print(numbers[count + 3])
+        }
+        "deep" { deep(app, request, 50) }
+        "caught" {
+            let result = sync.catch_panic(third, numbers.copy())
+            response = Response.text(Status.Ok, &f"{result.is_none()}")
+        }
+        "locked" { visits.update(crash_inside) }
+        _ {}
+    }
+    return response
+}
+
+fn third(numbers: [int]) -> int { return numbers[numbers.len()] }
+
+fn crash_inside(visits: &mut int) {
+    let numbers = [*visits]
+    *visits += numbers[numbers.len()]
+}
+
+fn deep(app: &App, request: &Request, level: usize) {
+    let text = f"{request.raw_path} {level}"
+    let visits = app.visits.clone_handle()
+    if level > 0 { deep(app, request, level - 1) }
+    print(text[0..text.len() + 1 + level], visits.with_lock(add_one))
+}
+
 fn stop(_app: &App, _request: &Request) -> Response {
     net.stop() else _ { return Response.error(Status.InternalServerError) }
     return Response.text(Status.Ok, "stopping\n")
@@ -104,6 +146,8 @@ fn run() fails str {
     try server.get("/shared", shared)
     try server.get("/slow/:number", slow)
     try server.get("/dated", dated)
+    try server.get("/crash/:how", crash)
+    try server.post("/crash/:how", crash)
     try server.post("/stop", stop)
     let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
     print(listener.port())

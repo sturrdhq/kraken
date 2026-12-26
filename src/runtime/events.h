@@ -313,7 +313,7 @@ KR_UNUSED static void kr_poll_get(KrPollEvents* e, bool wait) {
     const struct timespec now = {0, 0};
     e->len = kevent(fd, NULL, 0, e->all, KR_POLL_EVENTS, wait ? NULL : &now);
 #endif
-    if (e->len < 0 && errno != EINTR) kr_panic("could not wait for connections");
+    if (e->len < 0 && errno != EINTR) kr_fatal("could not wait for connections");
 }
 
 KR_UNUSED static void kr_poll_handle(KrPollEvents* e) {
@@ -589,7 +589,7 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
     if (err != 0) return err;
     KrPollFile* f = kr_poll_file(fd);
     if (f == NULL) return EBADF;
-    if (size > SIZE_MAX - sizeof(KrNote)) kr_panic("out of memory");
+    if (size > SIZE_MAX - sizeof(KrNote)) kr_fatal("out of memory");
     KrNote* n = (KrNote*)kr_xmalloc(sizeof(KrNote) + size);
     memset(n, 0, sizeof(*n));
     memcpy(n->args, args, size);

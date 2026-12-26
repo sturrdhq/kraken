@@ -743,6 +743,21 @@ pub fn spawn_os2[A, B](f: fn(A, B), a: A, b: B) {}
 /// Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into the thread.
 pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 
+/// Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large.
+/// If `f` has no result, this returns a `bool` instead: `true` if there was no panic.
+///
+/// The message of the panic is still written. Everything that `f` owned is closed, and then the program goes on
+/// after this call. In the end, its exit code is 1. A panic while a `Mutex` is locked still ends the program,
+/// because the value in it can be half changed.
+pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
+    return none
+}
+
+/// `catch_panic` for a function without a result.
+fn catch_panic_only[T](f: fn(T), value: T) -> bool {
+    return false
+}
+
 /// Cooperatively yields the current task so other ready tasks can run.
 pub fn yield_now() {}
 

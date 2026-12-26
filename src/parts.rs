@@ -50,6 +50,14 @@ impl MovedParts {
                         }
                         None => insts.push(IrInst::DropPlace { place, ty }),
                     },
+                    // The fields of a value that is being closed.
+                    IrInst::DropParts { flag, parts } => {
+                        let left = parts.into_iter().flat_map(|part| match self.moved_in(&part.place) {
+                            Some((local, path)) => self.parts(registry, local, &part.ty, part.place, &path),
+                            None => vec![part],
+                        });
+                        insts.push(IrInst::DropParts { flag, parts: left.collect() });
+                    }
                     // A new value is there as a whole.
                     IrInst::SetFlag { flag, active: true } => {
                         insts.push(inst);

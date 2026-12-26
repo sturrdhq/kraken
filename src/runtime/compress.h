@@ -80,7 +80,7 @@ KR_UNUSED static struct libdeflate_compressor* kr_packer_get(int level) {
         libdeflate_free_compressor(atomic_exchange(&kr_packers[i], c));
     }
     struct libdeflate_compressor* c = libdeflate_alloc_compressor(level);
-    if (c == NULL) kr_panic("out of memory");
+    if (c == NULL) kr_fatal("out of memory");
     return c;
 }
 
@@ -113,7 +113,7 @@ KR_UNUSED static int kr_pack(KrPacked as, int level, KrStrView data, KrStr* to) 
     const void* in = data.len > 0 ? (const void*)data.ptr : "";
     size_t n = packs[as](c, in, data.len, to->ptr + to->len, to->cap - to->len);
     kr_packer_give(c);
-    if (n == 0) kr_panic("packing needs more room than libdeflate has said");
+    if (n == 0) kr_fatal("packing needs more room than libdeflate has said");
     to->len += n;
     return 0;
 }
@@ -181,7 +181,7 @@ KR_UNUSED static int kr_unpack_part(struct libdeflate_decompressor* d, KrPacked 
  * before. */
 KR_UNUSED static int kr_unpack(KrPacked as, KrStrView data, size_t most, KrStr* to) {
     struct libdeflate_decompressor* d = libdeflate_alloc_decompressor();
-    if (d == NULL) kr_panic("out of memory");
+    if (d == NULL) kr_fatal("out of memory");
     size_t before = to->len;
     int err;
     do err = kr_unpack_part(d, as, &data, &most, to);

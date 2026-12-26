@@ -63,7 +63,7 @@ KR_UNUSED static uintptr_t kr_lock_me(void) {
 
 KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
     if ((atomic_load(&l->holder) & ~KR_LOCK_WAITED) == me) {
-        kr_panic("this task waits for a lock that it holds itself");
+        kr_fatal("this task waits for a lock that it holds itself");
     }
     KrLockWait w = {.who = me, .since = 0};
     for (;;) {
@@ -101,6 +101,7 @@ KR_UNUSED static void kr_mutex_lock(KrMutex m) {
     if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, me)) {
         kr_mutex_lock_slow(m.lock, me);
     }
+    kr_crash_off(); /* the value could be half changed */
 }
 
 KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
@@ -117,17 +118,18 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
 
 /* Only the task that locked it can do this. */
 KR_UNUSED static void kr_mutex_unlock(KrMutex m) {
+    kr_crash_on();
     uintptr_t me = kr_lock_me();
     uintptr_t holder = me;
     if (atomic_compare_exchange_strong(&m.lock->holder, &holder, 0)) return;
-    if (holder != (me | KR_LOCK_WAITED)) kr_panic("could not unlock");
+    if (holder != (me | KR_LOCK_WAITED)) kr_fatal("could not unlock");
     kr_mutex_unlock_slow(m.lock);
 }
 
 /* Nobody may hold the lock. Drop the value that it guards as well. */
 KR_UNUSED static void kr_mutex_drop(KrMutex* m) {
     if (m->lock == NULL) return;
-    if (atomic_load(&m->lock->holder) != 0) kr_panic("dropped a lock that is still in use");
+    if (atomic_load(&m->lock->holder) != 0) kr_fatal("dropped a lock that is still in use");
     pthread_mutex_destroy(&m->lock->lock);
     kr_free(m->lock, sizeof(KrLock));
     m->lock = NULL;
@@ -146,7 +148,7 @@ KR_UNUSED static atomic_size_t* kr_shared_count(void* value) {
 
 /* Room for a value of `size` bytes, with one owner. */
 KR_UNUSED static void* kr_shared_new(size_t size) {
-    if (size > SIZE_MAX - KR_SHARED_HEAD) kr_panic("out of memory");
+    if (size > SIZE_MAX - KR_SHARED_HEAD) kr_fatal("out of memory");
     void* value = (uint8_t*)kr_xmalloc(KR_SHARED_HEAD + size) + KR_SHARED_HEAD;
     atomic_init(kr_shared_count(value), 1u);
     return value;
@@ -156,7 +158,7 @@ KR_UNUSED static void* kr_shared_new(size_t size) {
 KR_UNUSED static void* kr_shared_keep(void* value) {
     /* Whoever calls this is an owner, so the value stays here without more care. */
     size_t before = atomic_fetch_add_explicit(kr_shared_count(value), 1u, memory_order_relaxed);
-    if (before > SIZE_MAX / 2u) kr_panic("too many owners of one shared value");
+    if (before > SIZE_MAX / 2u) kr_fatal("too many owners of one shared value");
     return value;
 }
 
@@ -234,7 +236,7 @@ KR_UNUSED static void kr_channel_grow(KrChannel* c) {
     size_t room = c->room == 0 ? 8u : c->room <= SIZE_MAX / 2u ? c->room * 2u : SIZE_MAX;
     if (room > c->most) room = c->most;
     if (c->size > 0) {
-        if (room > SIZE_MAX / c->size) kr_panic("out of memory");
+        if (room > SIZE_MAX / c->size) kr_fatal("out of memory");
         uint8_t* items = (uint8_t*)kr_xmalloc(room * c->size);
         if (c->items != NULL) {
             size_t to_end = c->room - c->first;
@@ -381,7 +383,7 @@ KR_UNUSED static void kr_channel_close(KrChannel* c) {
 /* Adds an owner. */
 KR_UNUSED static KrChannel* kr_channel_keep(KrChannel* c) {
     size_t before = atomic_fetch_add_explicit(&c->owners, 1u, memory_order_relaxed);
-    if (before > SIZE_MAX / 2u) kr_panic("too many owners of one channel");
+    if (before > SIZE_MAX / 2u) kr_fatal("too many owners of one channel");
     return c;
 }
 
@@ -498,7 +500,7 @@ KR_UNUSED static int kr_select_in(KrSelectCase* s, KrCase* cases, size_t n, int6
  * this case. The same channel can be there more than once. */
 KR_UNUSED static int kr_select(KrCase* cases, size_t n, int64_t timeout_ms, KrChannelResult* result) {
     if (n == 0 && timeout_ms < 0) kr_panic("a `select` without channels would wait forever");
-    if (n > INT32_MAX / 4) kr_panic("out of memory");
+    if (n > INT32_MAX / 4) kr_fatal("out of memory");
     KrSelectCase small[KR_SELECT_SMALL];
     size_t size = n * sizeof(KrSelectCase);
     KrSelectCase* s = n <= KR_SELECT_SMALL ? small : (KrSelectCase*)kr_xmalloc(size);
