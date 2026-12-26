@@ -5,7 +5,7 @@ use super::Fix;
 use crate::analysis::{Analysis, Kind, Symbol, SymbolId, Ty, methods_on};
 use crate::ast::{
     BinaryOp, Block, CallArg, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, Import, ImportKind,
-    Item, Program, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
+    Item, Program, Stmt, StmtKind, TypeKind, UnaryOp,
 };
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -563,7 +563,7 @@ impl<'a> Repair<'a> {
         let name = labels.find(|at| *at != error.span)?;
         let (mut statement, mut statements) = (None, Vec::new());
         // The parts around the new value, as in `keep().names[0]`, up to the first call.
-        let (mut around, mut is_part, mut changes) = (Vec::new(), false, false);
+        let (mut around, mut has_and, mut changes) = (Vec::new(), false, false);
         self.each_around(error.span, &mut |node| match node {
             Node::Stmt(stmt) => {
                 let is_it =
@@ -577,13 +577,7 @@ impl<'a> Repair<'a> {
             Node::Expr(_) => {}
         });
         let statement = statement?;
-        let StmtKind::Let {
-            name: own,
-            ty,
-            value,
-            ..
-        } = &statement.kind
-        else {
+        let StmtKind::Let { name: own, .. } = &statement.kind else {
             return None;
         };
         // The `let` of `if let x = f(); x < 50 { .. }` has no place in front of it, only the whole `if` does.
@@ -592,19 +586,15 @@ impl<'a> Repair<'a> {
             true => statements.pop()?,
             false => statement,
         };
+        // After the `;` of another `if let`, nothing fits in front of the condition.
+        if let StmtKind::Expr { expr, .. } = &whole.kind
+            && let ExprKind::If { cond, .. } = &expr.kind
+            && cond.span.start == expr.span.start
+        {
+            return None;
+        }
         let start = whole.span.start;
         let inside = self.without_parens(new.span);
-        let is_whole = value
-            .behind_ref()
-            .is_some_and(|inner| inner.span == new.span);
-        if is_whole && let Some(of_type) = self.without_ref(ty.as_ref(), name, new) {
-            let own_value = (value.span, self.text(inside).to_string());
-            return Some(Fix {
-                title: "Leave out the `&`".to_string(),
-                safe: false,
-                edits: of_type.into_iter().chain([own_value]).collect(),
-            });
-        }
         // In front of the statement, the value would always be made, and only once.
         let mut parts = around
             .iter()
@@ -618,12 +608,16 @@ impl<'a> Repair<'a> {
         for expr in around.into_iter().rev() {
             match &expr.kind {
                 ExprKind::Field { object, field } if object.span == place.span => {
-                    is_part |= place.span == new.span;
+                    has_and |= place.span == new.span;
                     changes |= self.changes_its_object(field.span, &field.name, object);
                 }
                 ExprKind::Index { object, .. } if object.span == place.span => {
-                    is_part |= place.span == new.span;
+                    has_and |= place.span == new.span;
                 }
+                ExprKind::Unary {
+                    op: UnaryOp::Ref,
+                    expr: inner,
+                } if inner.span == place.span => has_and |= place.span == new.span,
                 ExprKind::Unary {
                     op: UnaryOp::RefMut,
                     expr: inner,
@@ -634,9 +628,10 @@ impl<'a> Repair<'a> {
             place = expr;
         }
         let keeper = self.free_name(new, &own.name, start)?;
-        // Formatted text gives a `&str` by itself where one is needed. A variable needs the `&`.
+        // Formatted text gives a `&str` by itself where one is needed. A variable needs the `&`, but not in
+        // front of a field or an index.
         let and = match new.kind {
-            ExprKind::Format(_) if !is_part => "&",
+            ExprKind::Format(_) if !has_and => "&",
             _ => "",
         };
         let word = if changes { "let mut" } else { "let" };
@@ -689,27 +684,6 @@ impl<'a> Repair<'a> {
                 .type_at(object.span)
                 .is_some_and(|ty| methods_on(ty).any(|m| m.name == name && m.changes)),
         }
-    }
-
-    /// What to change in the type of `let x: &[str] = &names()`, so that `x` can own the new value. `None` if
-    /// the value has another type than the pointer says. Without a type, there is nothing to change.
-    fn without_ref(
-        &self,
-        ty: Option<&TypeExpr>,
-        name: Span,
-        new: &Expr,
-    ) -> Option<Option<(Span, String)>> {
-        let Some(ty) = ty else {
-            return Some(None);
-        };
-        let TypeKind::Ref { inner, .. } = &ty.kind else {
-            return None;
-        };
-        let Ty::Ref { inner: wanted, .. } = &self.analysis.symbols[self.symbol(name)?].ty else {
-            return None;
-        };
-        let is_same = self.type_at(new.span)?.settled() == wanted.settled();
-        is_same.then(|| Some((ty.span, self.text(inner.span).to_string())))
     }
 
     /// A name for a variable that keeps this value, which nothing else has at this place. The variable `taken`
@@ -1906,8 +1880,8 @@ mod tests {
             ),
             (
                 "fn f() fails str {\n    let x = &((try load()))\n    print(x)\n}\nfn main() { f() else { return } }",
-                "Leave out the `&`".to_string(),
-                "fn f() fails str {\n    let x = try load()\n    print(x)\n}\nfn main() { f() else { return } }",
+                kept("list"),
+                "fn f() fails str {\n    let list = try load()\n    let x = &list\n    print(x)\n}\nfn main() { f() else { return } }",
             ),
             (
                 "fn main() {\n    let x = longest(\"a\", f\"a{1}\")\n    print(x)\n}",
@@ -1919,11 +1893,15 @@ mod tests {
                 kept("list"),
                 "fn main() {\n    if 2 > 1 {\n        let list = [1, 2]\n        let x = list[0..1]\n        print(x)\n    }\n}",
             ),
-            // The type changes too, or if it is another one, the `&` stays.
             (
                 "fn main() { let x: &Keep = &keep(); print(x.text) }",
-                "Leave out the `&`".to_string(),
-                "fn main() { let x: Keep = keep(); print(x.text) }",
+                kept("value"),
+                "fn main() { let value = keep(); let x: &Keep = &value; print(x.text) }",
+            ),
+            (
+                "fn main() { let x = &f\"a{1}\"; let y = x; print(x, y) }",
+                kept("text"),
+                "fn main() { let text = f\"a{1}\"; let x = &text; let y = x; print(x, y) }",
             ),
             (
                 "fn main() { let x: &str = &keep().text; print(x) }",
@@ -1981,6 +1959,7 @@ mod tests {
             "if let b = 1; n > b { print(n) } else if let a = keep().view(); a.len() > 0 { print(a) }",
             "while (if let a = keep().view(); a.len() > 5 { true } else { false }) { print(n) }",
             "print(n > 1 ? (if let a = keep().view(); a.len() > 5 { 1 } else { 2 }) : 3)",
+            "if let b = n; (if let a = keep().view(); a.len() > 0 { b > 1 } else { false }) { print(n) }",
         ] {
             let code = format!("fn f(n: int) {{ {line} }}\nfn main() {{}}");
             assert_eq!(answers(&format!("{more}{code}")), [], "{line}");
