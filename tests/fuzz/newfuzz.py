@@ -13,8 +13,13 @@ The program goes through them one by one. Each step is an expression around the 
 any of the steps: as a statement, as a later argument, item or field of the same expression, or at the end, when the pointer was kept in
 a variable, a list, a map or a field outside.
 
+A function can make the value and give it back in many ways: with `return`, with `return try ..`, as an optional, or as an error with
+`fail`. The mistake can also be in there: the value points to a text of the function itself, or the text is changed before the value
+goes back, or the `from` names another parameter. What was read at the end is printed, or it leaves with `return` or `fail` as a text.
+In some programs the new value owns its text, and the mistake is to keep a pointer to it until the value is gone.
+
 Each choice gives a wrong program, which the compiler has to refuse, and two safe ones that it has to accept:
-- beside: the same, but the change is made to another value.
+- beside: the same, but the change is made to another value, or the function has no mistake.
 - before: the change is made before the value is made.
 
 Usage: newfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for each of `count`. `-v` shows why safe programs were refused.
@@ -65,7 +70,8 @@ fn same[T](x: T) -> T from x { return x }
 fn keep[T](x: T, n: int) -> T from x { return x }
 fn late[T](n: int, x: T) -> T from x { return x }
 fn may[T](x: T) -> T? from x { return x }
-fn try_it[T](x: T) -> T from x fails int { return x }
+fn try_it[T](x: T) -> T from x fails str { return x }
+fn bad[T](x: T) -> int fails T from x { fail x }
 fn show(t: &str, n: int) { print("<", t) }
 '''
 # The layers: the type of one, and a new value of it. V is what is in it.
@@ -83,15 +89,31 @@ STEPS = {
     'struct': [('new', 'E.v', 'new'), ('new', 'E.take()', 'new'), ('new', '(&E.v)', 'pointer'), ('any', 'E.look()', 'pointer'), ('pointer', '(&E.v)', 'pointer')],
     'closes': [('new', '(&E.v)', 'pointer'), ('any', 'E.look()', 'pointer'), ('pointer', '(&E.v)', 'pointer')],
     'list': [('any', '(&E[0])', 'pointer'), ('no name', '(E.pop() else { return })', 'new'), ('any', 'for X in E {', 'pointer'), ('new', 'for X in &E {', 'pointer'),
-             ('any', 'for X in E[..] {', 'pointer'), ('any', '(&E[..][0])', 'pointer')],
+             ('any', 'for X in E[..] {', 'pointer'), ('any', '(&E[..][0])', 'pointer'), ('any', 'for X in try try_it(E) {', 'pointer'), ('any', 'for X in try_it(E) else { return } {', 'pointer')],
     'optional': [('any', '(E else { return })', None), ('new', '((&E) else { return })', 'pointer'), ('any', 'let X = E else { return }; if yes() {', None)],
     'enum': [('any', 'when E { Nil { } Has(X) {', None), ('new', 'when &E { Nil { } Has(X) {', 'pointer'), 
              ('any', '(when E { Nil { return } Has(X) { X } })', None), ('new', '(when &E { Nil { return } Has(X) { X } })', 'pointer')],
-    'map': [('any', '(&E[1])', 'pointer'), ('any', 'for _, X in E {', 'pointer'), ('new', 'for _, X in &E {', 'pointer'), ('no name', '(E.remove(1) else { return })', 'new')],
+    'map': [('any', '(&E[1])', 'pointer'), ('any', 'for _, X in E {', 'pointer'), ('new', 'for _, X in &E {', 'pointer'), ('any', 'for _, X in try try_it(E) {', 'pointer'), ('no name', '(E.remove(1) else { return })', 'new')],
 }
 # These change nothing about the value.
 WRAPS = ['same(E)', 'same({ let q = E; q })', '(if yes() { E } else { E })', '(yes() ? E : E)', 'Two(v: E, w: 1).v', '([E].pop() else { return })', '(may(E) else { return })',
-         '(try_it(E) else { return })', '(when Ex.Has(E) { Has(q) { q } Nil { return } })', '{ let X = E; {', 'if yes() { let X = E; {']
+         '(try_it(E) else { return })', '(try try_it(E))', '(try_it(E) else err { fail err })', '(may(E) else { fail f"nothing {1 + 1}" })', '(when Ex.Has(E) { Has(q) { q } Nil { return } })', '{ let X = E; {', 'if yes() { let X = E; {']
+# How a function gives the value E back: what comes after the type, what its body does, and what the caller writes around the call. After
+# `fail` the value is the error, so it has a name in the block of the caller.
+LEAVES = {
+    'return': ('', 'return E', ['E']), 'early': ('', 'if yes() { return E }; return E', ['E']), 'late': ('', 'let q2 = E; return q2', ['E']),
+    'try': (' fails str', 'return try try_it(E)', ['(E else { return })', '(try E)', '(E else err { fail err })']),
+    'let try': (' fails str', 'let q2 = try try_it(E); return q2', ['(E else { return })', '(try E)']),
+    'else': (' fails str', 'return try_it(E) else err { fail err }', ['(E else { return })', '(try E)']),
+    'optional': ('?', 'return may(E) else { return none }', ['(E else { return })', '(E else { fail str("nothing") })']),
+    'fail': ('fails', 'fail E', ['E']), 'fail try': ('fails', 'return try bad(E)', ['E']), 'fail let': ('fails', 'let q2 = try bad(E); return q2', ['E']),
+    'fail else': ('fails', 'return bad(E) else err { fail err }', ['E']), 'fail in else': ('fails', 'let q2 = bad(1) else { fail E }; return q2', ['E']),
+}
+# The mistakes in that function: it points to a text of its own, or to one without a name, it changes the text after the value was made,
+# or its `from` names another parameter (then the caller makes the change).
+FAULTS = ['own text', 'new text', 'changed', 'from']
+# How the text K that was read leaves in the end. All but the first need a function that can fail.
+LAST = ['print("<", K)', 'fail f"< {(K)}"', 'return f"< {(K)}"', 'fail keep(f"< {(K)}", 1)']
 # The change after the value was made, in the same expression. C is the change, and I the change as an `int`.
 LATE = ['keep(E, I)', 'Sx(v: E).with(I)', 'Two(v: E, w: I).v', 'same({ let q = E; C; q })', '(when Ex.Has(E) { Has(q) { C; q } Nil { return } })', 'keep(x: E, n: I)',
         'same({ let q = E; if yes() { C }; q })', 'same({ let q = E; for _ in 0..2 { C }; q })', 'keep(E, { let y = 1; C; y })']
@@ -124,16 +146,19 @@ READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 
 
 
 def pick(r):
-    layers = r.choices(list(LAYERS), [3, 1, 3, 2, 3, 2], k=r.choice([1, 1, 2, 2, 3])); c = {'layers': layers, 'core': r.choice(['&str', '&str', 'At', 'At', 'Edit']), 'place': r.choice(list(PLACES)), 'change': r.choice(CHANGES)}
+    layers = r.choices(list(LAYERS), [3, 1, 3, 2, 3, 2], k=r.choice([1, 1, 2, 2, 3])); c = {'layers': layers, 'core': r.choice(['&str', '&str', '&str', 'At', 'At', 'At', 'Edit', 'Edit', 'str']), 'place': r.choice(list(PLACES)), 'change': r.choice(CHANGES)}
     if c['core'] == 'Edit': layers[:] = ['struct' if l == 'closes' else l for l in layers]   # there is only one `&mut`
     # A function that makes it, or all of it in the program itself.
-    c['made'] = r.choice(['function', 'here', 'method'])
+    c['made'] = r.choice(['function', 'function', 'here', 'method']); c['fault'] = r.choice(FAULTS) if c['made'] != 'here' and c['core'] != 'str' and r.random() < .25 else None
+    if c['fault'] == 'new text' and c['core'] == 'Edit': c['fault'] = 'own text'
+    c['leave'] = r.choice(list(LEAVES)); calls = LEAVES[c['leave']][2]; c['call'] = r.choice([w for w in calls if layers[0] != 'optional' or 'fails' not in LEAVES[c['leave']][0] or 'else' not in w])
+    c['last'] = r.choice(LAST[:1] * 5 + LAST[1:])
     # `state` is what comes after each step: is it a pointer, and does it have a name? A pointer without one leads into a new value that is
     # gone at the end of the statement, so no variable can keep it. `twice` is a pointer to a `&str`.
-    steps = []; of = []; pointer = named = twice = False; states = [(pointer, named)]; short = lambda s: 'let ' in s or 'q }' in s or 'if ' in s
+    steps = []; of = []; pointer = twice = False; named = c['made'] != 'here' and LEAVES[c['leave']][0] == 'fails'; states = [(pointer, named)]; short = lambda s: 'let ' in s or 'q }' in s or 'if ' in s
     for at, l in enumerate(layers):
         # An `else` on something that can fail and is an optional too would have two meanings.
-        for w in r.choices([w for w in WRAPS if l != 'optional' or 'try_it' not in w], k=r.choice([0, 0, 0, 1, 1, 2])):
+        for w in r.choices([w for w in WRAPS if l != 'optional' or 'try_it(E) else' not in w], k=r.choice([0, 0, 0, 1, 1, 2])):
             if pointer and not named and short(w): continue
             steps.append(w); of.append((at, True)); named = named and pointer or w.endswith('{'); states.append((pointer, named))
         _, s, gives = r.choice([s for s in STEPS[l] if not (s[0] == 'new' and pointer or s[0] == 'pointer' and not pointer or s[0] == 'no name' and (pointer or named) or pointer and not named and short(s[1]))])
@@ -143,27 +168,47 @@ def pick(r):
     # The change comes after one of the steps (0 is right after the value was made), when the pointer is read, at the end, when it is kept, or
     # after the pointer was read for the last time, when the value may still be there and read the text once more as it closes.
     c['when'] = r.choice(['step'] * 2 * len(steps) + ['read', 'kept', 'kept', 'end']); c['step'] = r.randrange(len(steps)) if c['when'] == 'step' else None
+    if c['core'] == 'str': c['when'], c['step'] = 'gone', None
+    elif c['fault'] and c['fault'] != 'from': c['when'], c['step'] = 'maker', None
     c['late'] = r.choice([l for l in LATE if c['step'] is None or states[c['step']] != (True, False) or not short(l)]); c['read'] = r.choice(READS); c['kept'] = r.choice(list(KEPT))
-    c['get'] = 'E.text()' if c['core'] == 'Edit' else r.choice(['E.t', 'E.t', 'E.text()']) if c['core'] == 'At' else '(*E)' if twice else 'E'
+    c['get'] = 'E[..]' if c['core'] == 'str' else 'E.text()' if c['core'] == 'Edit' else r.choice(['E.t', 'E.t', 'E.text()']) if c['core'] == 'At' else '(*E)' if twice else 'E'
     return c
 
 
 def program(c, kind, i):
-    V = lambda t, l: re.sub(r'\bV\b', lambda _: t, l); T = c['core']; e = {'&str': 'P', 'At': 'At(t: P)', 'Edit': 'Edit(t: P)'}[T]
+    V = lambda t, l: re.sub(r'\bV\b', lambda _: t, l); T = c['core']; e = {'&str': 'P', 'str': 'str(P)', 'At': 'At(t: P)', 'Edit': 'Edit(t: P)'}[T]
     for l in reversed(c['layers']): T = V(T, LAYERS[l][0]); e = V(e, LAYERS[l][1])
     make, here = PLACES[c['place']]; place = here if kind == 'wrong' else OTHER; fill = lambda t, p: re.sub(r'\b[OPML]\b', lambda m: p['OPML'.index(m[0])], t)
     C = fill(c['change'], place); I = 'change(%s)' % place[2] if 'change' in c['change'] else f'{{ {C}; 1 }}'
     if kind == 'before': before, C, I = [fill(c['change'], here), here[3] + f' = str("{TEXT}")'], 'm += 1', 'm'
     else: before = []
     put = lambda t, **k: re.sub(r'\b[EXCIK]\b', lambda m: k.get(m[0], m[0]), t)
-    top = ''; T0 = c['core']; PT, SELF = ('&mut str', 'self') if T0 == 'Edit' else ('&str', '&self')
-    if T0 == 'Edit': here = (here[0], here[2], here[2], here[3])   # it holds a `&mut` to the text
-    if c['made'] == 'function': top = f'fn made(p: {PT}) -> {T} {{ return {e.replace("P", "p")} }}\n'; e = f'made({here[1]})'
-    elif c['made'] == 'method': top = f'struct Maker {{\n    p: {PT}\n\n    fn made({SELF}) -> {T} from self.p {{ return {e.replace("P", "self.p")} }}\n}}\n'; e = f'Maker(p: {here[1]}).made()'
+    if c['when'] in ('maker', 'gone'): before, C, I = [], 'm += 1', 'm'
+    top = ''; T0 = c['core']; fault = c['fault'] if c['made'] != 'here' else None; PT, SELF = ('&mut str', 'self') if T0 == 'Edit' or fault == 'changed' else ('&str', '&self')
+    if PT == '&mut str': here = (here[0], here[2], here[2], here[3])   # it holds a `&mut` to the text
+    if c['made'] != 'here':
+        # In the function, `p` is what it got, and `o` is another text.
+        method = c['made'] == 'method'; p, o = ('self.p', 'self.o') if method else ('p', 'o'); P = p; first = ''; gives, body, call = (*LEAVES[c['leave']][:2], c['call'])
+        if PT == '&mut str' and T0 != 'Edit': P = f'&*{p}'
+        if fault == 'own text' and kind == 'wrong': first = f'let mut q0 = str(&*{p}); '; P = '&mut q0' if T0 == 'Edit' else '&q0'
+        if fault == 'new text' and kind == 'wrong': P = f'f"{{{p}}}!"[..]'
+        e = re.sub(r'\bP\b', lambda _: P, e)
+        if fault == 'changed':
+            change = fill(c['change'], (p, f'&*{p}', f'&mut *{p}', f'*{p}'))
+            if kind == 'wrong': first = f'let q1 = {e}; {change}; '; e = 'q1'
+            else: first = f'{change}; *{p} = str("{TEXT}"); '
+        origin = o if fault == 'from' and kind == 'wrong' else p; origin = f' from {origin}' if T0 != 'str' and (fault == 'from' or LEAVES[c['leave']][0]) else ''
+        type_ = {'': f'{T}{origin}', '?': f'({T})?{origin}', 'fails': f'int fails {T}{origin}'}.get(gives, f'{T}{origin}{gives}')
+        more = fault == 'from'; body = f'{{ {first}{put(body, E=e)} }}'
+        if method:
+            top = f'struct Maker {{\n    p: {PT}\n' + '    o: &str\n' * more + f'\n    fn made({SELF}) -> {type_} {body}\n}}\n'; e = f'Maker(p: {here[1]}{", o: M".replace("M", chr(34) * 2) if more else ""}).made()'
+        else: top = f'fn made(p: {PT}{", o: &str" * more}) -> {type_} {body}\n'; e = f'made({here[1]}{", M".replace("M", chr(34) * 2) if more else ""})'
+        e = put(call, E=e)
     else: e = fill(e, here)
     lines = ['let mut m = 0', V(f'str("{TEXT}")', make), 'let mut z = str("another text that goes to the heap")', *before]; kept, store, read = KEPT[c['kept']]
-    if c['when'] == 'kept': lines.append(kept)
+    if c['when'] in ('kept', 'gone'): lines.append(kept)
     ends = []; name = None
+    if c['made'] != 'here' and LEAVES[c['leave']][0] == 'fails': name = 'x9'; lines.append(f'for _ in 0..1 {{ let _ = {e} else x9 {{'); ends.append('continue } }'); e = name
     def late():
         nonlocal e
         if e == name: lines.append(C)
@@ -174,13 +219,18 @@ def program(c, kind, i):
         else: e = put(s, E=e, X='x')
         if c['when'] == 'step' and c['step'] == k + 1: late()
     e = put(c['get'], E=e)
-    if c['when'] in ('step', 'end'): lines.append(f'print("<", {e})'); lines += [C] * (c['when'] == 'end')
+    last = lambda k: put(c['last'] if c['when'] != 'end' else LAST[0], K=k)
+    if c['when'] in ('step', 'end', 'maker') or c['when'] == 'gone' and kind != 'wrong': lines.append(last(e)); lines += [C] * (c['when'] == 'end')
     elif c['when'] == 'read': lines.append(put(c['read'], K=e, C=C, I=I))
     else: lines.append(put(store, K=e))
     lines += ends[::-1]
-    if c['when'] == 'kept': lines += [C, f'print("<", {read})']
-    lines.append('print("m", m, z)'); text = top + 'fn go() {\n' + ''.join(f'    {l.strip()}\n' for l in lines) + '}\n'
-    return re.sub(r'\b(go|made|Maker)\b', rf'\1_{i}', text)
+    if c['when'] in ('kept', 'gone') and (c['when'] == 'kept' or kind == 'wrong'): lines += [C, last(read)]
+    lines.append('print("m", m, z)'); body = ''.join(f'    {l.strip()}\n' for l in lines)
+    if re.search(r'\b(try|fail) |\breturn f"', body):
+        # Something in it can fail, or the text leaves with the function. `go` prints what comes out.
+        body = body.replace('{ return }', '{ fail str("nothing") }'); text = top + f'fn run() -> str fails str {{\n{body}    return str("")\n}}\nfn go() {{\n    let t = run() else err {{ print(err); return }}\n    print(t)\n}}\n'
+    else: text = top + f'fn go() {{\n{body}}}\n'
+    return re.sub(r'\b(go|run|made|Maker)\b', rf'\1_{i}', text)
 
 
 def fits(out):
@@ -188,11 +238,12 @@ def fits(out):
     return '' if seen == [TEXT] else f'it printed {seen}'
 def programs(c):
     # What is read through a pointer into the new value can't be kept for longer than the pointer, although the text would still be there.
-    sure = c['when'] in ('step', 'end') or not c['pointer'] and c['core'] != 'Edit'
+    sure = c['when'] in ('step', 'end', 'maker', 'gone') or not c['pointer'] and c['core'] != 'Edit'
     # An `else` on a field gives a pointer into the value, so the value needs a name.
     sure = sure and not re.search(r'\.v\)* else ', program(c, 'beside', 0))
-    # With the change at the end, the program can be right. Then it only has to run without a problem.
-    return lambda i: program(c, 'wrong', i), [(k, lambda i, k=k: program(c, k, i), sure, fits) for k in ('beside', 'before')], c['when'] != 'end'
+    # With the change at the end, or with a value that owns its text and has a name, the program can be right. Then it only has to run
+    # without a problem.
+    return lambda i: program(c, 'wrong', i), [(k, lambda i, k=k: program(c, k, i), sure, fits) for k in ('beside', 'before')], c['when'] not in ('end', 'gone')
 def smaller(c):
     """The same choice with one thing less, or with one part that is simpler."""
     def without(gone, **more):
@@ -206,8 +257,10 @@ def smaller(c):
         yield d
         yield from ({**d, 'get': g} for g in ('E', '(*E)') if d['core'] == '&str' and g != d['get'])
     yield from ({**c, 'core': '&str', 'get': g} for g in ('E', '(*E)') if c['core'] == 'At')
-    for part, simple in (('place', 'variable'), ('change', CHANGES[0]), ('made', 'here'), ('kept', 'variable'), ('read', READS[0]), ('late', LATE[0])):
+    for part, simple in (('place', 'variable'), ('change', CHANGES[0]), ('made', 'function' if c['fault'] else 'here'), ('last', LAST[0]), ('kept', 'variable'), ('read', READS[0]), ('late', LATE[0])):
         if c[part] != simple: yield {**c, part: simple}
+    if LEAVES[c['leave']][0] != 'fails' and c['leave'] != 'return': yield {**c, 'leave': 'return', 'call': 'E'}
+    if c['fault'] == 'from': yield {**c, 'fault': None}
 
 
 if __name__ == '__main__': main(SHARED, pick, programs, smaller)
