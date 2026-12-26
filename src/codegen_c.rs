@@ -146,8 +146,12 @@ pub(crate) fn cached_sqlite_object(
         fnv1a_128_update(&mut h, &[0]);
     }
 
+    let name = format!("sqlite3-{h:032x}.o");
+    if let Some(finished) = cache::finished(&name) {
+        return Ok(finished);
+    }
     let cache_dir = cache::folder()?;
-    let obj_path = cache_dir.join(format!("sqlite3-{h:032x}.o"));
+    let obj_path = cache_dir.join(name);
     if cache::has(&obj_path) {
         return Ok(obj_path);
     }

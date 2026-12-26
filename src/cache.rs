@@ -130,6 +130,27 @@ fn make_private(path: &Path, user: u32, shared: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The library `name` if it came with the compiler. Then it is in `lib/kraken`, next to the `bin` folder that has
+/// `kraken` in it. The name has the checksum of what the library is made from, so an old one is not used.
+pub fn finished(name: &str) -> Option<PathBuf> {
+    let program = env::current_exe().and_then(fs::canonicalize).ok()?;
+    finished_with(&program, name, geteuid())
+}
+
+fn finished_with(program: &Path, name: &str, user: u32) -> Option<PathBuf> {
+    let folder = program.parent()?.parent()?.join("lib/kraken");
+    let owner = fs::metadata(program).ok()?.uid();
+    // Everybody can guess the name. So if the compiler is in `/tmp/bin`, for example, somebody else could have made
+    // this folder.
+    let is_safe = |path: &Path| {
+        fs::metadata(path).is_ok_and(|about| {
+            [0, owner, user].contains(&about.uid()) && about.mode() & 0o022 == 0
+        })
+    };
+    let file = folder.join(name);
+    (is_safe(&folder) && file.is_file() && is_safe(&file)).then_some(file)
+}
+
 /// Says if the cache has this file, for a build that will use it. That keeps the file for longer.
 pub fn has(file: &Path) -> bool {
     let Ok(about) = fs::metadata(file) else {
@@ -214,6 +235,37 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn libraries_that_came_with_the_compiler() {
+        let top = TempDir::new("finished");
+        let me = geteuid();
+        let (bin, lib) = (top.0.join("bin"), top.0.join("lib/kraken"));
+        let (program, file) = (bin.join("kraken"), lib.join("a.o"));
+        fs::create_dir(&bin).unwrap();
+        fs::write(&program, "").unwrap();
+        let find = |name: &str| finished_with(&program, name, me);
+        assert_eq!(find("a.o"), None);
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(&file, "").unwrap();
+        for path in [&lib, &file] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find("a.o"), Some(file.clone()));
+        assert_eq!(find("b.o"), None);
+        fs::create_dir(lib.join("folder.o")).unwrap();
+        assert_eq!(find("folder.o"), None);
+
+        // Others can change the file, or put another one there.
+        for path in [&lib, &file] {
+            for open in [0o777, 0o775] {
+                fs::set_permissions(path, fs::Permissions::from_mode(open)).unwrap();
+                assert_eq!(find("a.o"), None, "{} {open:o}", path.display());
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(find("a.o"), Some(file));
     }
 
     #[test]

@@ -16,5 +16,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/kraken /usr/local/bin/kraken
 COPY docker/sandbox /opt/sandbox
+# Building SQLite and AWS-LC takes minutes, and a job has 10 seconds. So this keeps them where `kraken` looks for
+# finished libraries.
+RUN mkdir /tmp/libraries \
+    && XDG_CACHE_HOME=/tmp/libraries kraken build /opt/sandbox/libraries.kr -o /tmp/libraries/program \
+    && install -D -m 644 -t /usr/local/lib/kraken \
+        /tmp/libraries/kraken/sqlite3-*.o /tmp/libraries/kraken/libawslc-*.a \
+    && rm -r /tmp/libraries
 RUN clang -std=c11 -O2 -Wall -Wextra -Werror -o /usr/local/bin/sandbox /opt/sandbox/sandbox.c
 CMD ["/opt/sandbox/test.sh"]

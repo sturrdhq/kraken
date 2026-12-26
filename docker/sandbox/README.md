@@ -56,6 +56,12 @@ ends with 1.
 
 On a Mac, a small program takes about 0.1 s to compile and 0.01 s to run.
 
+Programs with `std/sqlite` or `std/tls` also need SQLite or AWS-LC, and building those takes
+minutes. So `Dockerfile` builds them once and puts them into `/usr/local/lib/kraken`, where
+`kraken` looks for finished libraries. They only fit the same `kraken` and the same `clang`.
+An image with another version of one of them has to build them again. Otherwise such programs
+reach the time limit. `test.sh` has a program for each.
+
 ## Why it is not built on namespaces
 
 Pier runs an app as one Docker container with Docker's normal limits. In there,
