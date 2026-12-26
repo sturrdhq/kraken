@@ -1,4 +1,5 @@
 import KrakenProofs.Auto
+import KrakenProofs.World
 /-!
 Reads one program per line in a simple text form, and prints whether the proven checker accepts it
 what happens when it runs, and which functions closed a value, in order. `Auto` puts in the closing first.
@@ -26,6 +27,9 @@ partial def ty : P Ty := do
   | "n" => return .name (← nat)
   | "d" => return .due (← nat)
   | "f" => return .fn (← nat)
+  | "x" => return .cell (← ty)
+  | "h" => return .shared (← ty)
+  | "c" => return .chan (← ty)
   | _ => failure
 
 def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
@@ -42,6 +46,13 @@ def step : P Step := do
   | _ => failure
 
 def place : P Place := do return ⟨← nat, ← many step⟩
+
+def wait : P Wait := do
+  match ← word with
+  | "no" => return .no
+  | "limit" => return .limit
+  | "long" => return .long
+  | _ => failure
 
 def rhs : P Rhs := do
   match ← word with
@@ -68,6 +79,15 @@ def rhs : P Rhs := do
   | "due" => return .due (← nat)
   | "fn" => return .fn (← nat) (← nat)
   | "recast" => return .recast (← nat) (← nat)
+  | "cell" => return .cell (← ty) (← nat)
+  | "lock" => return .lock (← place)
+  | "shared" => return .shared (← ty) (← nat)
+  | "share" => return .share (← place)
+  | "chan" => return .chan (← ty) (← nat)
+  | "send" => return .send (← wait) (← place) (← nat)
+  | "recv" => return .recv (← wait) (← ty) (← place)
+  | "shut" => return .shut (← place)
+  | "waitall" => return .waitAll (← wait)
   | _ => failure
 
 partial def stmt : P Stmt := do
@@ -93,6 +113,8 @@ partial def stmt : P Stmt := do
   | "exit" => return .exit (← nat)
   | "stop" => return .stop
   | "close" => return .close (← nat) (← nat)
+  | "unlock" => return .unlock (← place) (← nat)
+  | "spawn" => return .spawn (← nat) (← many nat)
   | _ => failure
 
 def spot : P Spot := do return ⟨← nat, ← many step, ← flag, ← flag, ← flag, ← flag, ← many step⟩
@@ -131,11 +153,21 @@ def why (fns : List Fn) (p : Stmt) : String :=
 
 end
 
-/-- What happens, and what closed. -/
+/-- Give every task a turn, over and over, until all are over. In every eighth round, the time limits run out. After `n`
+rounds, the tasks that are left wait for each other. -/
+def finish (fns : List Stmt) : Nat → World → World
+  | 0, W => W
+  | n + 1, W => if W.tasks.all (·.over) then W else
+    finish fns n (W.steps fns 2000 ((List.range W.tasks.length).map (if n % 8 = 0 then .late else .run)))
+
+/-- What happens in the main program, and what closed there. A fault or a leak counts in any task. -/
 def result (fns : List Fn) (p : Stmt) : String :=
-  match run (fns.map (·.body)) 2000 p with
-  | .ok s => (if (List.range s.next).all fun c => !s.mem c then "clean " else "leak ") ++
-      ",".intercalate (s.log.reverse.map toString)
+  let fns := fns.map (·.body)
+  let ends := (finish fns 300 (World.start fns 2000 p)).tasks
+  if ends.any fun | .fault => true | _ => false then "fault" else
+  if ends.any fun | .ok s => (List.range s.next).any s.mem | _ => false then "leak" else
+  match ends.headD .stop with
+  | .ok s => "clean " ++ ",".intercalate (s.log.reverse.map toString)
   | .left _ _ => "left"
   | .stop => "stop"
   | .fault => "fault"

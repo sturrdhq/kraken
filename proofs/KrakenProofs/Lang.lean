@@ -24,6 +24,11 @@ structure Place where
 /-- The same place in a frame that starts at variable `k`. -/
 def Place.shift (k : Nat) (pl : Place) : Place := ⟨k + pl.x, pl.f⟩
 
+/-- How long a task waits: not at all, until a time limit is over, or as long as it takes. -/
+inductive Wait
+  | no | limit | long
+  deriving DecidableEq, Repr
+
 inductive Rhs
   | int (n : Int)
   | add (y z : Nat)
@@ -72,8 +77,22 @@ inductive Rhs
   | cell (t : Ty) (y : Nat)
   /-- `Shared(y)`: move a variable's value into a new `Shared[T]`. The value can't have pointers in it. -/
   | shared (t : Ty) (y : Nat)
-  /-- `.share()`: another `Shared[T]` with the same value. -/
+  /-- `.share()`: another `Shared[T]` with the same value, or the same channel or mutex once more. Kraken calls it
+  `.clone_handle()`. -/
   | share (pl : Place)
+  /-- `Channel[T].new(y)`: a new channel that has room for `y` values of type `t`. They can't have pointers in them. -/
+  | chan (t : Ty) (y : Nat)
+  /-- `pl.send(y)`: put a variable's value in a channel, which can be behind a `&`. Gives 1, or 0 if it isn't in there: the
+  channel was closed, or it was full for too long. The value is gone then too. -/
+  | send (w : Wait) (pl : Place) (y : Nat)
+  /-- `pl.recv()`: take the oldest value out of a channel. Gives a `T?`, where `t` is `T`. It is `none` if the channel
+  is empty and closed, or if it was empty for too long. -/
+  | recv (w : Wait) (t : Ty) (pl : Place)
+  /-- `pl.close_channel()`: nothing can be put in any more. What is in it can still be taken out. -/
+  | shut (pl : Place)
+  /-- `sync.wait_all(..)`: wait until all other tasks have finished. Gives 0 if that took too long. Only the main program
+  can do it. Another task stops. -/
+  | waitAll (w : Wait)
   /-- The part of a new struct that says that it still has to close, with function `f`. -/
   | due (f : Nat)
   /-- Function `f` as a value of type `n`. -/
@@ -108,6 +127,11 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .cell t y => .cell t (k + y)
   | .shared t y => .shared t (k + y)
   | .share pl => .share (pl.shift k)
+  | .chan t y => .chan t (k + y)
+  | .send w pl y => .send w (pl.shift k) (k + y)
+  | .recv w t pl => .recv w t (pl.shift k)
+  | .shut pl => .shut (pl.shift k)
+  | .waitAll w => .waitAll w
   | .due f => .due f
   | .fn f n => .fn f n
   | .recast y n => .recast (k + y) n
@@ -215,6 +239,17 @@ inductive Event
   | unlock (t : Ty) (k : Nat) (v : Val)
   /-- A new task that calls function `f`. -/
   | spawn (f : Nat) (vs : List Val)
+  /-- A new channel with room for `cap` values. The answer is the channel. -/
+  | chan (t : Ty) (cap : Nat)
+  /-- Put `v` in channel `k`. The answer is 1 if it is in there now, and 0 if not. While the channel is full, there is no
+  answer, so the task waits. -/
+  | send (t : Ty) (k : Nat) (v : Val) (w : Wait)
+  /-- The oldest value in channel `k`, as a `u?`. While the channel is empty, there is no answer. -/
+  | recv (t : Ty) (k : Nat) (u : Ty) (w : Wait)
+  /-- Close channel `k`. -/
+  | shut (t : Ty) (k : Nat)
+  /-- Have all other tasks finished? There is no answer until they have. Only the main program gets one. -/
+  | waitAll (w : Wait)
 
 inductive Out (α : Type)
   | ok (a : α)
@@ -397,7 +432,7 @@ def Val.canCopy : Val → Bool
   | .cons a b => a.canCopy && b.canCopy
   | .inl _ a => a.canCopy
   | .inr _ b => b.canCopy
-  | .mutex _ _ | .cell _ _ | .shared _ _ _ | .due _ _ => false
+  | .mutex _ _ | .cell _ _ | .shared _ _ _ | .chan _ _ | .due _ _ => false
   | _ => true
 
 /-- This value can go to another task: there is no pointer in it, and no mutex that only one task can use. -/
@@ -507,8 +542,28 @@ def eval : Rhs → St → Out (Val × St)
   | .share pl, s =>
     (need (s.loadAt false pl)).bind fun r =>
       match r.val with
-      | .shared _ _ _ => .ok (s.recv r.val)
+      | .shared _ _ _ | .cell _ _ | .chan _ _ => .ok (s.recv r.val)
       | _ => .fault
+  -- A channel without room for any value is a mistake that ends the task.
+  | .chan t y, s =>
+    (need (s.loadInt y)).bind fun n => if 0 < n then .ask (.chan t n.toNat) fun a => .ok (s.recv a) else .stop
+  -- No task would close what is in a channel, because none of them knows if it is the last one.
+  | .send w pl y, s =>
+    (need (s.send y)).bind fun a => (need (a.2.loadAt false pl)).bind fun r =>
+      match r.val with
+      | .chan t k => if a.1.quiet then .ask (.send t k a.1 w) fun b => .ok (a.2.recv b) else .fault
+      | _ => .fault
+  | .recv w t pl, s =>
+    (need (s.loadAt false pl)).bind fun r =>
+      match r.val with
+      | .chan t' k => .ask (.recv t' k t w) fun a => .ok (s.recv a)
+      | _ => .fault
+  | .shut pl, s =>
+    (need (s.loadAt false pl)).bind fun r =>
+      match r.val with
+      | .chan t k => .ask (.shut t k) fun a => .ok (s.recv a)
+      | _ => .fault
+  | .waitAll w, s => .ask (.waitAll w) fun a => .ok (s.recv a)
   | .due f, s => .ok (.due f s.next, { s with mem := s.mem.set s.next true, next := s.next + 1 })
   | .fn f n, s => .ok (.fn f n, s)
   | .recast y n, s =>
