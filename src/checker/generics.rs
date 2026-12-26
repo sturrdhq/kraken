@@ -1444,7 +1444,7 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        for d in missing_from.chain(certain).chain(plain.by_limits) {
+        for d in missing_from.chain(with_borrow.by_limits).chain(certain).chain(plain.by_limits) {
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
@@ -1526,6 +1526,7 @@ impl<'p> ProgramChecker<'p> {
             alone.registry.limit(limited);
             alone.write_out_function(name, owner, own, origin, Impossible::RefuseIfCertain);
         }
+        alone.registry.limit(HashSet::new());
         alone.settle_new_types();
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
@@ -1550,7 +1551,10 @@ impl<'p> ProgramChecker<'p> {
             let limited = alone.limited_in(&template);
             alone.registry.limit(limited);
             alone.check_function(&v.decl, &v.env);
-            let found = alone.take_certain_by_limits(&template, before);
+            let found = match holds_borrow {
+                true => alone.take_stored_by_limits(before),
+                false => alone.take_certain_by_limits(&template, before),
+            };
             alone.by_limits.extend(found);
         }
         let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();

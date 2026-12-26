@@ -1718,7 +1718,6 @@ impl TypeRegistry {
             Type::Map(k, v) => {
                 self.contains_borrow_inner(k, visited) || self.contains_borrow_inner(v, visited)
             }
-            Type::Struct(name) if self.limited.contains(name) => true,
             Type::Struct(name) => {
                 if !visited.insert(name.clone()) {
                     return false;
@@ -1756,6 +1755,7 @@ impl TypeRegistry {
 
     /// Collects all types reachable inside `ty` that a borrow could point into (including `StrView` from `Str`).
     fn reachable_borrowable_targets(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
+        self.add_unknown_slot(ty, out);
         match ty {
             Type::Str => {
                 out.insert(Type::Str);
@@ -1930,6 +1930,7 @@ impl TypeRegistry {
     /// The type of every place reachable from a `ty` without going through a `&T` or `&str`.
     fn owned_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
         add_slot(ty, out);
+        self.add_unknown_slot(ty, out);
         match ty {
             Type::Ref { mutable, inner } => {
                 if *mutable {
@@ -2507,6 +2508,7 @@ impl TypeRegistry {
 
     fn inline_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
         add_slot(ty, out);
+        self.add_unknown_slot(ty, out);
         self.for_each_part(ty, visited, &mut |part, visited| {
             self.inline_slots(part, out, visited);
         });
@@ -2723,18 +2725,27 @@ impl TypeRegistry {
         self.stand_ins.insert(name.to_string());
     }
 
-    /// Says which stand-ins have a limit in the code that is checked next. Such a type could hold anything, so only the
-    /// signatures in its traits tell what a borrow points into, as they do for whoever calls them.
+    /// Says which stand-ins have a limit in the code that is checked next. Any borrow can point into a value of such a
+    /// type, so only the signatures in its traits tell what a borrow is from, as they do for whoever calls them. And
+    /// one that holds a borrow can hold any.
     pub fn limit(&mut self, limited: HashSet<String>) {
         const ANYTHING: &str = "anything";
         for name in self.limited.symmetric_difference(&limited) {
             let Some(def) = self.structs.get_mut(name) else { continue };
             match limited.contains(name) {
+                true if def.fields.is_empty() => {}
                 true => def.fields.push((ANYTHING.to_string(), Type::Unknown, Span::default())),
                 false => def.fields.retain(|(field, ..)| field != ANYTHING),
             }
         }
         self.limited = limited;
+    }
+
+    /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit.
+    fn add_unknown_slot(&self, ty: &Type, slots: &mut HashSet<Type>) {
+        if matches!(ty, Type::Struct(name) if self.limited.contains(name)) {
+            slots.insert(Type::Unknown);
+        }
     }
 
     /// Takes away what `add_stand_in` added.

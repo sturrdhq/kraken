@@ -152,6 +152,16 @@ impl<'p> ProgramChecker<'p> {
         found
     }
 
+    /// Takes the mistakes after `before` where a function of a trait stores a borrow for too long. The plain stand-in
+    /// holds no borrow, so only the other one shows them.
+    pub(super) fn take_stored_by_limits(&self, before: usize) -> Vec<Diagnostic> {
+        let is_by_limit = |d: &&Diagnostic| {
+            let called = d.message.split('`').nth(1).and_then(|name| name.split_once('.'));
+            d.code == Some("short-lived-store") && called.is_some_and(|(of, _)| self.registry.limited.contains(of))
+        };
+        self.diagnostics[before..].iter().filter(is_by_limit).cloned().collect()
+    }
+
     /// Reports a type such as `Sorted[int]`, if `int` doesn't have a trait that `Sorted` needs.
     pub(super) fn check_limits_of_type(&mut self, template: &str, args: &[Type], at: Span) {
         if !self.registry.limits.contains_key(template) {
