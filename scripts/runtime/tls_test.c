@@ -1962,16 +1962,296 @@ static void park_many(void) {
     meet_end();
 }
 
-static void park_stops(void) {
+/* ---- Sending what there is room for ---- */
+
+#define SOME_BYTES ((size_t)3000000)
+static uint8_t some_text[SOME_BYTES];
+
+static void some_start(void) {
+    for (size_t i = 0; i < SOME_BYTES; i++) some_text[i] = (uint8_t)(i * 31 + (i >> 8));
     meet_start();
-    KrTls* ours[3];
-    KrTls* theirs[3];
+}
+
+/* The system only keeps a little of what the other side has not read. */
+static void some_room(const KrTls* t, int other) {
+    int room = 100000;
+    CHECK(setsockopt(t->fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room)) == 0, "room");
+    CHECK(setsockopt(other, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room)) == 0, "room");
+}
+
+/* What is left of the text. The first 1000 bytes are a text of their own. */
+static int some_more(KrTls* t, size_t done, size_t* sent) {
+    const size_t head = 1000;
+    KrStrView first = done < head ? (KrStrView){some_text + done, head - done} : (KrStrView){NULL, 0};
+    size_t from = done > head ? done : head;
+    return kr_tls_write_some(t, first, (KrStrView){some_text + from, SOME_BYTES - from}, sent);
+}
+
+/* Writes from here until there is no more room. Returns up to where the text has gone out. */
+static size_t some_fill_from(KrTls* t, size_t done) {
+    size_t sent;
+    for (int full = 0; full < 3;) {
+        IS(some_more(t, done, &sent), 0, "write");
+        done += sent;
+        CHECK(done < SOME_BYTES, "nobody reads, so it cannot take everything");
+        if (sent > 0) full = 0;
+        else full++;
+        if (sent == 0) kr_time_sleep_ms(5);
+    }
+    CHECK(done > 0 && t->kept > 0 && t->kept <= KR_TLS_SOME, "some of it is only encrypted");
+    CHECK(t->out.cap < KR_TLS_SOME + 4000, "it needs only so much memory");
+    return done;
+}
+
+static size_t some_fill(KrTls* t) { return some_fill_from(t, 0); }
+
+/* The visitor. */
+typedef struct SomeReader {
+    SSL* ssl;
+    size_t wants;
+} SomeReader;
+
+static void* some_reads(void* arg) {
+    SomeReader* r = arg;
+    static uint8_t part[20000];
+    for (size_t done = 0; done < r->wants;) {
+        size_t most = r->wants - done < sizeof(part) ? r->wants - done : sizeof(part);
+        int n = SSL_read(r->ssl, part, (int)most);
+        CHECK(n > 0 && memcmp(part, some_text + done, (size_t)n) == 0, "the right bytes in the right order");
+        done += (size_t)n;
+    }
+    return NULL;
+}
+
+/* Only has a task while there is room. */
+typedef struct Some {
+    int why;
+    KrTls* t;
+    size_t done;
+} Some;
+static atomic_int some_parks;
+
+static void some_sends(void* args) {
+    Some s;
+    memcpy(&s, args, sizeof(s));
+    IS(s.why, 0, "there is room");
+    size_t sent = 1;
+    while (sent > 0 && s.done < SOME_BYTES) {
+        IS(some_more(s.t, s.done, &sent), 0, "write");
+        s.done += sent;
+    }
+    if (s.done == SOME_BYTES) {
+        CHECK(s.t->kept == 0 && s.t->out.cap == 0, "nothing is kept");
+        return;
+    }
+    atomic_fetch_add(&some_parks, 1);
+    IS(kr_tls_park_to_write(s.t, 60000, some_sends, &s, sizeof(s)), 0, "park");
+}
+
+static void some_all(int version) {
+    Hand h;
+    KrTls* t = hand_start(&h, version);
+    some_room(t, h.fd);
+    size_t sent;
+    KrStrView none = {NULL, 0};
+    atomic_store(&sends, 0);
+    IS(kr_tls_write_some(t, none, none, &sent), 0, "nothing at all");
+    CHECK(sent == 0 && atomic_load(&sends) == 0, "nothing at all");
+    IS(kr_tls_write_some(t, lit("ab"), lit("c"), &sent), 0, "write");
+    CHECK(sent == 3 && atomic_load(&sends) == 1 && t->out.cap == 0, "both go out together");
+    char got[4] = {0};
+    while (strlen(got) < 3) CHECK(SSL_read(h.ssl, got + strlen(got), 1) == 1, "read");
+    CHECK(strcmp(got, "abc") == 0, "both of them");
+    Some s = {.t = t};
+    SomeReader r = {h.ssl, SOME_BYTES};
+    pthread_t thread;
+    atomic_store(&some_parks, 0);
+    kr_spawn(some_sends, &s, sizeof(s));
+    while (atomic_load(&some_parks) == 0) kr_time_sleep_ms(1); /* it has to wait for room */
+    CHECK(pthread_create(&thread, NULL, some_reads, &r) == 0, "thread");
+    CHECK(kr_tasks_wait(60000), "everything is sent");
+    CHECK(pthread_join(thread, NULL) == 0, "join");
+    kr_tls_close(&t);
+    hand_end(&h);
+}
+
+/* What is encrypted already must not go out twice, whoever sends the rest. */
+static void some_kept(int version) {
+    for (int how = 0; how < 5; how++) {
+        Hand h;
+        KrTls* t = hand_start(&h, version);
+        some_room(t, h.fd);
+        size_t done = some_fill(t);
+        size_t sent;
+        SomeReader r = {h.ssl, SOME_BYTES};
+        pthread_t thread;
+        if (how == 2) r.wants = done + t->kept;
+        if (how == 3) {
+            /* The visitor wants new keys. Our answer to that has to wait too, and the order counts. */
+            if (version == TLS1_3_VERSION) CHECK(SSL_key_update(h.ssl, SSL_KEY_UPDATE_REQUESTED) == 1, "new keys");
+            KrStr message = hand_message(&h, lit("k"));
+            hand_sends(&h, message.ptr, message.len);
+            kr_str_drop(&message);
+            KrStr got = {NULL, 0, 0};
+            size_t n;
+            IS(kr_tls_read(t, &got, 100, 20000, &n), 0, "read");
+            CHECK(n == 1, "the message after the new keys");
+            kr_str_drop(&got);
+        }
+        CHECK(pthread_create(&thread, NULL, some_reads, &r) == 0, "thread");
+        KrStrView left = {some_text + done, SOME_BYTES - done};
+        KrStrView none = {NULL, 0};
+        if (how == 0) IS(kr_tls_write_parts(t, left, none, 65536, 20000), 0, "the rest");
+        if (how == 1) IS(kr_tls_write_parts(t, (KrStrView){left.ptr, 1},
+                                            (KrStrView){left.ptr + 1, left.len - 1}, 65536, 20000), 0, "the rest");
+        if (how == 2) IS(kr_tls_write(t, (KrStrView){left.ptr, t->kept}, 20000), 0, "only what is encrypted");
+        while (how >= 3 && done < SOME_BYTES) {
+            IS(some_more(t, done, &sent), 0, "write");
+            done += sent;
+            if (sent == 0) kr_time_sleep_ms(1);
+        }
+        CHECK(t->kept == 0 && t->out.cap == 0, "nothing is kept");
+        CHECK(pthread_join(thread, NULL) == 0, "join");
+        kr_tls_close(&t);
+        hand_end(&h);
+    }
+}
+
+/* Whoever stops in the middle of a text cannot say goodbye. The visitor has to see that it is cut. */
+static void some_cut(void) {
+    static uint8_t part[20000];
+    for (int how = 0; how < 3; how++) {
+        Hand h;
+        KrTls* t = hand_start(&h, TLS1_3_VERSION);
+        some_room(t, h.fd);
+        size_t done = some_fill(t);
+        size_t sent;
+        KrStrView less = {some_text + done, t->kept - 1};
+        KrStrView none = {NULL, 0};
+        if (how == 0) {
+            IS(kr_tls_write_some(t, less, none, &sent), EINVAL, "another text");
+            CHECK(sent == 0, "nothing");
+            IS(some_more(t, done, &sent), EINVAL, "nothing can follow");
+        } else if (how == 1) {
+            IS(kr_tls_write(t, less, 20000), EINVAL, "another text");
+        } else {
+            IS(kr_tls_end_writing(t, 20000), EPIPE, "in the middle of a text");
+        }
+        CHECK(t->kept == 0 && t->out.cap == 0, "nothing is kept");
+        kr_tls_close(&t);
+        size_t all = 0;
+        int n;
+        while ((n = SSL_read(h.ssl, part, sizeof(part))) > 0) {
+            CHECK(memcmp(part, some_text + all, (size_t)n) == 0, "the right bytes");
+            all += (size_t)n;
+        }
+        CHECK(all <= done && SSL_get_error(h.ssl, n) != SSL_ERROR_ZERO_RETURN, "that was no goodbye");
+        hand_end(&h);
+    }
+}
+
+static void some_blocks(void* args) {
+    KrTls* t;
+    memcpy(&t, args, sizeof(t));
+    IS(kr_tls_write(t, (KrStrView){some_text, SOME_BYTES}, -1), EBADF, "closed while it writes");
+    kr_tls_close(&t);
+}
+
+/* It never waits, also not for another task. */
+static void some_busy(void) {
+    KrTls* ours;
+    KrTls* theirs;
+    size_t sent;
+    meet(&ours, &theirs);
+    some_room(ours, theirs->fd);
+    KrTls* second = kr_tls_share(ours);
+    kr_spawn(some_blocks, &second, sizeof(second));
+    while (atomic_load(&ours->turn.holder) == 0) kr_time_sleep_ms(1);
+    IS(kr_tls_write_some(ours, lit("x"), lit(""), &sent), EBUSY, "another task is writing");
+    CHECK(sent == 0, "nothing");
+    kr_tls_close(&ours);
+    kr_tls_close(&theirs);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+}
+
+static void woke_to_write(void* args) {
+    Wakes w;
+    memcpy(&w, args, sizeof(w));
+    CHECK((uintptr_t)args % 16 == 0 && strcmp(w.more, "all the arguments") == 0, "the arguments");
+    woken.why = w.why;
+    woken.err = 0;
+    woken.n = 0;
+    atomic_fetch_add(&woken.count, 1);
+}
+
+static void parks_to_write(KrTls* t, int64_t ms) {
+    Wakes w = {.why = 77, .t = t, .more = "all the arguments"};
+    atomic_store(&woken.count, 0);
+    woken.since = kr_time_timer_ns();
+    IS(kr_tls_park_to_write(t, ms, woke_to_write, &w, sizeof(w)), 0, "park");
+}
+
+static void some_reasons(void) {
+    Hand h;
+    KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    some_room(t, h.fd);
+    parks_to_write(t, 20000);
+    woke(0, 0, "", "there is room");
+    size_t done = some_fill(t);
+    parks_to_write(t, 50);
+    woke(ETIMEDOUT, 0, "", "nobody reads");
+    CHECK(ms_since(woken.since) >= 50, "not before the limit");
+    /* The visitor reads all that was sent. */
+    parks_to_write(t, 20000);
+    SomeReader r = {h.ssl, done};
+    some_reads(&r);
+    woke(0, 0, "", "there is room again");
+    /* Another owner closes it. */
+    some_fill_from(t, done);
+    parks_to_write(t, 20000);
+    KrTls* second = kr_tls_share(t);
+    kr_tls_close(&second);
+    woke(EBADF, 0, "", "closed");
+    CHECK(atomic_load(&t->users) == 1, "one owner is left");
+    kr_tls_close(&t);
+    hand_end(&h);
+    CHECK(kr_tasks_wait(20000), "nobody is left");
+}
+
+static void some(void) {
+    some_start();
+    for (int version = TLS1_2_VERSION; version <= TLS1_3_VERSION; version++) {
+        some_all(version);
+        some_kept(version);
+    }
+    some_cut();
+    some_busy();
+    some_reasons();
+    meet_end();
+}
+
+/* If the program stops, this still sends the rest to somebody who did not read. */
+static void some_stopped(void* args) {
+    Some s;
+    memcpy(&s, args, sizeof(s));
+    IS(s.why, KR_ERR_STOPPED, "it stops");
+    KrStrView rest = {some_text + s.done, SOME_BYTES - s.done};
+    IS(kr_tls_write_parts(s.t, rest, lit(""), 65536, 20000), 0, "the rest");
+}
+
+static void park_stops(void) {
+    some_start();
+    KrTls* ours[4];
+    KrTls* theirs[4];
     KrStr got = {NULL, 0, 0};
     size_t n;
-    for (int i = 0; i < 3; i++) meet(&ours[i], &theirs[i]);
+    for (int i = 0; i < 4; i++) meet(&ours[i], &theirs[i]);
     /* AWS-LC still has something for this one, but stopping is more important. */
     IS(kr_tls_write(theirs[1], lit("hello"), 20000), 0, "write");
     IS(kr_tls_read(ours[1], &got, 1, 20000, &n), 0, "read");
+    some_room(ours[3], theirs[3]->fd);
+    Some stuck = {.t = ours[3], .done = some_fill(ours[3])};
+    IS(kr_tls_park_to_write(ours[3], 60000, some_stopped, &stuck, sizeof(stuck)), 0, "park");
     parks(ours[0], 60000);
     sleeps("nothing has happened");
     IS(kr_net_stop(), 0, "stop");
@@ -1980,9 +2260,17 @@ static void park_stops(void) {
     woke(KR_ERR_STOPPED, 0, "", "it was already stopping");
     parks(ours[2], 60000);
     woke(KR_ERR_STOPPED, 0, "", "it was already stopping");
+    parks_to_write(ours[2], 60000);
+    woke(KR_ERR_STOPPED, 0, "", "it was already stopping");
     IS(kr_tls_read(ours[1], &got, 100, 20000, &n), 0, "nothing is lost");
     CHECK(n == 4 && memcmp(got.ptr, "hello", 5) == 0, "all of it");
-    for (int i = 0; i < 3; i++) {
+    for (size_t done = 0; done < SOME_BYTES; done += n) {
+        got.len = 0;
+        IS(kr_tls_read(theirs[3], &got, 60000, 20000, &n), 0, "read");
+        CHECK(n > 0 && memcmp(got.ptr, some_text + done, n) == 0, "the right bytes");
+    }
+    CHECK(kr_tasks_wait(20000), "the rest is sent");
+    for (int i = 0; i < 4; i++) {
         kr_tls_close(&ours[i]);
         kr_tls_close(&theirs[i]);
     }
@@ -2545,6 +2833,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "shared_keys") == 0) shared_keys();
     else if (strcmp(mode, "gathers") == 0) gathers();
     else if (strcmp(mode, "parts") == 0) parts();
+    else if (strcmp(mode, "some") == 0) some();
     else if (strcmp(mode, "shared_ends") == 0) both(shared_ends);
     else if (strcmp(mode, "texts") == 0) texts();
 #if defined(__APPLE__)

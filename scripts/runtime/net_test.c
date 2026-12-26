@@ -11,6 +11,7 @@
  *   net_test many         many open connections on a few threads
  *   net_test idle         how much memory visitors need who do nothing
  *   net_test park         visitors without a task, which starts when something arrives
+ *   net_test room         visitors who don't read, without a task until there is room to write
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
@@ -1145,6 +1146,12 @@ static void park_it(int fd, int64_t timeout_ms, atomic_int* started) {
     CHECK(kr_net_park(fd, timeout_ms, parked_starts, &p, sizeof(p)) == 0, "park");
 }
 
+static void park_to_write(int fd, int64_t timeout_ms, atomic_int* started) {
+    atomic_store(started, 0);
+    Parked p = {77, fd, started, kr_str_from_view(lit("arguments"))};
+    CHECK(kr_net_park_to_write(fd, timeout_ms, parked_starts, &p, sizeof(p)) == 0, "park");
+}
+
 static void starts_with(atomic_int* started, int why) {
     int64_t from = kr_time_timer_ns();
     while (atomic_load(started) == 0) {
@@ -1714,6 +1721,364 @@ static void park(void) {
     park_stops();
     CHECK(kr_tasks_wait(180000), "it waits for those that are parked");
     park_stopped();
+}
+
+/* ---- room ---- */
+
+/* The byte at this place of a long text. */
+static uint8_t byte_at(size_t at) { return (uint8_t)(at * 31 + (at >> 8)); }
+
+#define ROOM_TEXT ((size_t)1 << 20)
+static uint8_t room_text[ROOM_TEXT];
+
+/* Two connections: over a Unix socket the system never moves anything on by itself. */
+static void room_pair(int* a, int* b, bool local) {
+    if (!local) {
+        small_pair(a, b, 32768);
+        return;
+    }
+    int both[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, both) == 0, "a pair");
+    for (int i = 0; i < 2; i++) {
+        CHECK(fcntl(both[i], F_SETFL, O_NONBLOCK) == 0 && kr_net_prepare(both[i], AF_UNIX) == 0, "prepare");
+    }
+    *a = both[0];
+    *b = both[1];
+}
+
+/* Writes until there is no more room, also not a little later: with TCP, macOS moves some bytes on every
+ * 13 ms. Returns how much that was. */
+static size_t fills(int fd, bool local) {
+    size_t all = 0;
+    for (int full = 0; full < (local ? 1 : 15);) {
+        size_t sent;
+        KrStrView rest = {room_text, 60000};
+        CHECK(kr_net_write_some(fd, lit("first"), rest, &sent) == 0, "write");
+        all += sent;
+        if (sent > 0) full = 0;
+        else full++;
+        if (sent == 0 && !local) kr_task_sleep_ms(10);
+    }
+    CHECK(all > 0, "there was room");
+    return all;
+}
+
+static void drains(int fd, size_t all) {
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    for (size_t done = 0; done < all; done += n) {
+        got.len = 0;
+        CHECK(kr_net_read(fd, &got, 65536, 60000, &n) == 0 && n > 0, "read");
+    }
+    kr_str_drop(&got);
+}
+
+/* `expect` for something that may still be on its way. */
+static void arrives(int fd, const char* wanted) {
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    while (got.len < strlen(wanted)) CHECK(kr_net_read(fd, &got, 100, 60000, &n) == 0 && n > 0, "read");
+    CHECK(kr_strview_eq(view(&got), lit(wanted)), "the right text");
+    kr_str_drop(&got);
+}
+
+static void room_reasons(bool local) {
+#if defined(__linux__)
+    const bool stays = true;
+#else
+    const bool stays = local; /* with TCP, any packet can make macOS move some more bytes on */
+#endif
+    int a;
+    int b;
+    size_t sent;
+    atomic_int s;
+    atomic_int reads;
+    room_pair(&a, &b, local);
+    /* There is room, also if it has waited for that before. */
+    for (int i = 0; i < 3; i++) {
+        park_to_write(a, i == 1 ? -1 : 60000, &s);
+        starts_with(&s, 0);
+    }
+    for (int i = 0; i < 3; i++) {
+        size_t all = fills(a, local);
+        park_to_write(a, i == 1 ? -1 : 60000, &s);
+        waits(&s);
+        drains(b, all);
+        starts_with(&s, 0);
+        CHECK(kr_net_write_some(a, lit("x"), lit(""), &sent) == 0 && sent == 1, "there is room");
+        drains(b, 1);
+    }
+    /* Nobody reads. */
+    size_t all = fills(a, local);
+    int64_t from = kr_time_timer_ns();
+    park_to_write(a, 50, &s);
+    starts_with(&s, ETIMEDOUT);
+    CHECK(ms_since(from) >= 50, "too early");
+    park_to_write(a, 0, &s);
+    starts_with(&s, ETIMEDOUT);
+    /* Another task waits for something to read. Each one gets its own reason. */
+    park_it(a, 60000, &reads);
+    park_to_write(a, 60000, &s);
+    CHECK(kr_net_write(b, lit("question"), 1000) == 0, "write");
+    starts_with(&reads, 0);
+    if (stays) waits(&s);
+    expect(a, "question");
+    park_it(a, 60000, &reads);
+    drains(b, all);
+    starts_with(&s, 0);
+    waits(&reads);
+    CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+    starts_with(&reads, 0);
+    expect(a, "x");
+    /* The other side says that it sends nothing more. It can still read. */
+    all = fills(a, local);
+    park_to_write(a, 60000, &s);
+    CHECK(kr_net_end_writing(b) == 0, "end");
+    if (stays) waits(&s);
+    drains(b, all);
+    starts_with(&s, 0);
+    CHECK(kr_net_write_some(a, lit(""), lit("more"), &sent) == 0 && sent == 4, "it still reads");
+    arrives(b, "more");
+    /* Somebody closes it here. */
+    fills(a, local);
+    park_to_write(a, -1, &s);
+    waits(&s);
+    kr_net_close(&a);
+    starts_with(&s, EBADF);
+    kr_net_close(&b);
+    /* The other side is gone, before and after. */
+    for (int i = 0; i < 2; i++) {
+        room_pair(&a, &b, local);
+        fills(a, local);
+        if (i == 1) kr_net_close(&b);
+        park_to_write(a, 60000, &s);
+        if (i == 0) {
+            waits(&s);
+            kr_net_close(&b);
+        }
+        starts_with(&s, 0);
+        int err = kr_net_write_some(a, lit("x"), lit("y"), &sent);
+        CHECK((err == EPIPE || err == ECONNRESET) && sent == 0, "the error");
+        kr_net_close(&a);
+    }
+}
+
+/* A report can come when the room is gone already. Then it goes on waiting, with the same limit. */
+static void room_late_reports(void) {
+    int a;
+    int b;
+    atomic_int s;
+    room_pair(&a, &b, true);
+    size_t all = fills(a, true);
+    park_to_write(a, 60000, &s);
+    for (int i = 0; i < 3; i++) {
+        waits(&s);
+        kr_poll_event(a, KR_POLL_OUT, 0, NULL);
+    }
+    waits(&s);
+    drains(b, all);
+    starts_with(&s, 0);
+    fills(a, true);
+    int64_t from = kr_time_timer_ns();
+    park_to_write(a, 300, &s);
+    while (atomic_load(&s) == 0) {
+        kr_poll_event(a, KR_POLL_OUT, 0, NULL);
+        kr_task_sleep_ms(1);
+        CHECK(ms_since(from) < 60000, "the limit has to end it");
+    }
+    starts_with(&s, ETIMEDOUT);
+    CHECK(ms_since(from) >= 300, "too early");
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* Somebody closes the connection while a worker is about to look at it, and the next visitor gets the
+ * same number. The new task must not take that one for its own. Here it is always closed with
+ * `kr_net_close`. Otherwise nothing could tell: the next one has room at once, and the note would wait
+ * for just that. */
+static void room_closes(void) {
+    int a;
+    int b;
+    int c;
+    int d;
+    atomic_int s;
+    for (int i = 0; i < 400; i++) {
+        room_pair(&a, &b, true);
+        room_pair(&c, &d, true);
+        int number = a;
+        fills(a, true);
+        park_to_write(a, i % 3 == 0 ? -1 : 60000, &s);
+        kr_poll_event(a, KR_POLL_OUT, 0, NULL);
+        int64_t until = kr_time_timer_ns() + i % 10 * 2000;
+        while (kr_time_timer_ns() < until) {}
+        kr_net_close(&a);
+        if (i % 2 != 0) next_visitor(number, &c, d, i % 4 == 3);
+        starts_with(&s, EBADF);
+        if (i % 2 != 0) kr_net_close(&number);
+        kr_net_close(&b);
+        kr_net_close(&c);
+        kr_net_close(&d);
+    }
+}
+
+static void room_errors(void) {
+    atomic_int s;
+    size_t sent;
+    atomic_store(&s, 0);
+    Parked p = {77, -1, &s, kr_str_from_view(lit("arguments"))};
+    CHECK(kr_net_park_to_write(-1, 1000, parked_starts, &p, sizeof(p)) == EBADF, "no connection");
+    CHECK(p.why == 77 && kr_strview_eq(view(&p.own), lit("arguments")), "the arguments are still here");
+    kr_str_drop(&p.own);
+    CHECK(kr_net_write_some(-1, lit("x"), lit(""), &sent) == EBADF && sent == 0, "no connection");
+}
+
+/* Every way to cut 20 bytes, as in `parts_cut`. */
+static void room_cut(void) {
+    int a;
+    int b;
+    size_t sent;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    KrStrView none = {NULL, 0};
+    room_pair(&a, &b, false);
+    atomic_store(&sends, 0);
+    CHECK(kr_net_write_some(a, none, none, &sent) == 0 && sent == 0 && atomic_load(&sends) == 0, "nothing at all");
+    size_t usual = atomic_load(&sys_most);
+    const uint8_t* text = (const uint8_t*)"0123456789abcdefghij";
+    for (int most = 1; most <= 21; most++) {
+        atomic_store(&sys_most, (size_t)most);
+        for (size_t len = 0; len <= 20; len++) {
+            atomic_store(&sends, 0);
+            for (size_t done = 0; done < 20; done += sent) {
+                KrStrView first = done < len ? (KrStrView){text + done, len - done} : none;
+                size_t from = done > len ? done : len;
+                KrStrView rest = from < 20 ? (KrStrView){text + from, 20 - from} : none;
+                CHECK(kr_net_write_some(a, first, rest, &sent) == 0 && sent > 0, "write");
+            }
+            CHECK(atomic_load(&sends) == (20 + most - 1) / most, "one system call each time");
+            got.len = 0;
+            while (got.len < 20) CHECK(kr_net_read(b, &got, 100, 60000, &n) == 0 && n > 0, "read");
+            CHECK(got.len == 20 && memcmp(got.ptr, text, 20) == 0, "both texts in this order");
+        }
+    }
+    atomic_store(&sys_most, usual);
+    kr_str_drop(&got);
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* A server that only has a task for somebody while there is room to write. */
+#define ROOM_VISITORS (SLOW ? 40 : 200)
+#define ROOM_REPLY ((size_t)(SLOW ? 300000 : 1000000))
+static atomic_int room_parks;
+static atomic_int room_starts;
+static atomic_int room_lates;
+static atomic_int room_done;
+
+typedef struct RoomServer {
+    int why;
+    int fd;
+    int round;
+    size_t done;
+} RoomServer;
+
+static void room_serves(void* args) {
+    RoomServer p;
+    memcpy(&p, args, sizeof(p));
+    if (p.round++ > 0) atomic_fetch_add(&room_starts, 1);
+    CHECK(p.why == 0 || p.why == ETIMEDOUT, "the reason");
+    if (p.why == ETIMEDOUT) atomic_fetch_add(&room_lates, 1);
+    size_t sent = 1;
+    while (p.done < ROOM_REPLY && sent > 0) {
+        size_t in_text = p.done % ROOM_TEXT;
+        size_t len = ROOM_REPLY - p.done < ROOM_TEXT - in_text ? ROOM_REPLY - p.done : ROOM_TEXT - in_text;
+        size_t half = len / 3;
+        KrStrView first = {room_text + in_text, half};
+        KrStrView rest = {room_text + in_text + half, len - half};
+        CHECK(kr_net_write_some(p.fd, first, rest, &sent) == 0, "write");
+        p.done += sent;
+    }
+    if (p.done == ROOM_REPLY) {
+        kr_net_finish(&p.fd, 60000);
+        return;
+    }
+    atomic_fetch_add(&room_parks, 1);
+    CHECK(kr_net_park_to_write(p.fd, p.round % 5 == 0 ? 1 : 60000, room_serves, &p, sizeof(p)) == 0, "park");
+}
+
+static void room_reads(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t all = 0;
+    size_t n = 1;
+    for (int i = 0; n > 0; i++) {
+        if (i % 16 == 0) kr_task_sleep_ms(i % 3);
+        got.len = 0;
+        CHECK(kr_net_read(fd, &got, (size_t)(i * 7919 % 60000 + 1), 60000, &n) == 0, "read");
+        CHECK(memcmp(got.ptr, room_text + all, n) == 0, "the right bytes in the right order");
+        all += n;
+    }
+    CHECK(all == ROOM_REPLY, "all of it");
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+    atomic_fetch_add(&room_done, 1);
+}
+
+static void room_storm(void) {
+    _Static_assert(ROOM_TEXT >= 1000000, "a reader compares with one text");
+    for (int i = 0; i < ROOM_VISITORS; i++) {
+        int a;
+        int b;
+        room_pair(&a, &b, i % 2 == 0);
+        RoomServer p = {.fd = a};
+        kr_spawn(room_serves, &p, sizeof(p));
+        kr_spawn(room_reads, &b, sizeof(b));
+    }
+}
+
+/* If the program should stop, everybody hears about it, and the rest can still be sent. */
+static void room_stops(void) {
+    enum { STUCK = 20 };
+    int a[STUCK];
+    int b[STUCK];
+    size_t all[STUCK];
+    atomic_int s[STUCK];
+    for (int i = 0; i < STUCK; i++) {
+        room_pair(&a[i], &b[i], i % 2 == 0);
+        all[i] = fills(a[i], i % 2 == 0);
+        park_to_write(a[i], i % 3 == 0 ? -1 : 60000, &s[i]);
+    }
+    waits(&s[0]);
+    CHECK(kr_net_stop() == 0, "stop");
+    for (int i = 0; i < STUCK; i++) starts_with(&s[i], KR_ERR_STOPPED);
+    for (int i = 0; i < STUCK; i++) {
+        park_to_write(a[i], 60000, &s[i]);
+        starts_with(&s[i], KR_ERR_STOPPED);
+        drains(b[i], all[i]);
+        CHECK(kr_net_write_parts(a[i], lit("the "), lit("rest"), 1, 60000) == 0, "write");
+        arrives(b[i], "the rest");
+        kr_net_close(&a[i]);
+        kr_net_close(&b[i]);
+    }
+}
+
+static void room(void) {
+    for (size_t i = 0; i < ROOM_TEXT; i++) room_text[i] = byte_at(i);
+    room_reasons(true);
+    room_reasons(false);
+    room_late_reports();
+    room_closes();
+    room_errors();
+    room_cut();
+    CHECK(kr_tasks_wait(180000), "all of them end");
+    room_storm();
+    CHECK(kr_tasks_wait(180000), "all of them end");
+    CHECK(atomic_load(&room_done) == ROOM_VISITORS, "every visitor got everything");
+    CHECK(atomic_load(&room_parks) == atomic_load(&room_starts), "each one starts once");
+    CHECK(atomic_load(&room_parks) > ROOM_VISITORS, "they had to wait for room");
+    if (getenv("SHOW") != NULL) printf("%d parked, %d late\n", atomic_load(&room_parks), atomic_load(&room_lates));
+    room_stops();
 }
 
 /* ---- both ---- */
@@ -3007,6 +3372,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "many") == 0) many();
     else if (strcmp(mode, "idle") == 0) idle();
     else if (strcmp(mode, "park") == 0) park();
+    else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();

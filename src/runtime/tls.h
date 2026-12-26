@@ -722,8 +722,10 @@ typedef struct KrTls {
      * was too much here. An idle connection has nothing here. */
     KrStr ahead;
     size_t ahead_used;
-    KrStr out; /* messages that still have to be sent, only while somebody writes */
+    KrStr out; /* messages that still have to be sent, only while somebody writes, or after
+                * `kr_tls_write_some` */
     size_t out_used;
+    size_t kept; /* so many bytes of a text are in `out`, see there. For the one who has the turn */
 
     KrStr host;  /* ends in a zero byte */
     int checked; /* what macOS says: 0, an error, or KR_TLS_NOT_CHECKED */
@@ -1394,12 +1396,20 @@ KR_UNUSED static void kr_tls_out_drop(KrTls* t) {
     t->out_used = 0;
 }
 
+/* Everything has been sent, so an idle connection needs no memory for it. */
+KR_UNUSED static void kr_tls_out_done(KrTls* t) {
+    kr_sys_lock(&t->lock);
+    if (t->out.len == 0) kr_tls_out_drop(t);
+    kr_sys_unlock(&t->lock);
+}
+
 /* Nothing can be written any more, but reading still works. The caller has the turn. */
 KR_UNUSED static void kr_tls_stop_writing(KrTls* t, int err) {
     kr_sys_lock(&t->lock);
     if (t->failed[1] == 0) t->failed[1] = err;
     kr_tls_out_drop(t);
     kr_sys_unlock(&t->lock);
+    t->kept = 0;
 }
 
 /* `kr_tls_wait` for a write. It also returns 0 when it is time for the early try, see KrNetPace. */
@@ -1417,27 +1427,34 @@ KR_UNUSED static void kr_tls_sent(KrTlsTry* now, KrNetPace* pace) {
     now->sent = 0;
 }
 
+/* Sends once what `kr_tls_send` has gathered. Returns how much is left. `full` means that there is no
+ * more room. */
+KR_UNUSED static size_t kr_tls_flush_once(KrTls* t, KrTlsTry* now, bool* full) {
+    kr_sys_lock(&t->lock);
+    now->system = 0;
+    now->err = t->failed[1];
+    *full = false;
+    size_t rest = t->out.len - t->out_used;
+    if (now->err == 0 && rest > 0) {
+        ssize_t n = kr_tls_send_some(t, now, t->out.ptr + t->out_used, rest);
+        now->err = now->system;
+        now->what = KR_SSL_ERROR_WANT_WRITE;
+        *full = n < 0 || (size_t)n < (rest < KR_SYS_MOST ? rest : KR_SYS_MOST);
+        if (n > 0) {
+            t->out_used += (size_t)n;
+            rest -= (size_t)n;
+        }
+    }
+    if (rest == 0) t->out.len = t->out_used = 0;
+    kr_sys_unlock(&t->lock);
+    return rest;
+}
+
 /* Sends everything that `kr_tls_send` has gathered. */
 KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
     for (;;) {
-        kr_sys_lock(&t->lock);
-        now->system = 0;
-        now->err = t->failed[1];
-        ssize_t n = 0;
-        bool full = false;
-        size_t rest = t->out.len - t->out_used;
-        if (now->err == 0 && rest > 0) {
-            n = kr_tls_send_some(t, now, t->out.ptr + t->out_used, rest);
-            now->err = now->system;
-            now->what = KR_SSL_ERROR_WANT_WRITE;
-            full = n < 0 || (size_t)n < (rest < KR_SYS_MOST ? rest : KR_SYS_MOST);
-            if (n > 0) {
-                t->out_used += (size_t)n;
-                rest -= (size_t)n;
-            }
-        }
-        if (rest == 0) t->out.len = t->out_used = 0;
-        kr_sys_unlock(&t->lock);
+        bool full;
+        size_t rest = kr_tls_flush_once(t, now, &full);
         if (now->err != 0) return now->err;
         kr_tls_sent(now, pace); /* also after the last bytes, because the caller looks at the limit too */
         if (rest == 0) return 0;
@@ -1449,11 +1466,20 @@ KR_UNUSED static int kr_tls_flush(KrTls* t, KrTlsTry* now, KrNetPace* pace) {
 KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest, KrNetPace* pace) {
     KrTlsTry now = {.writes = true};
     const size_t all = first.len + rest.len;
+    size_t done = t->kept;
+    if (done > 0) {
+        /* `kr_tls_write_some` has encrypted these already. */
+        int err = done > all ? EINVAL : kr_tls_flush(t, &now, pace);
+        if (err != 0) {
+            kr_tls_stop_writing(t, err);
+            return err;
+        }
+        t->kept = 0;
+    }
     if (all > KR_NET_PART || (first.len > 0 && rest.len > 0)) {
         now.gathers = all < KR_TLS_GATHER ? all : KR_TLS_GATHER;
     }
-    size_t done = 0;
-    size_t flushed = 0;
+    size_t flushed = done;
     while (done < all) {
         KrStrView a = first;
         KrStrView b = rest;
@@ -1481,12 +1507,61 @@ KR_UNUSED static int kr_tls_write_now(KrTls* t, KrStrView first, KrStrView rest,
             return err;
         }
     }
-    if (now.gathers > 0) {
-        kr_sys_lock(&t->lock);
-        kr_tls_out_drop(t);
-        kr_sys_unlock(&t->lock);
-    }
+    kr_tls_out_done(t);
     return 0;
+}
+
+/* The most that `kr_tls_write_some` encrypts before it knows whether there is room. */
+#define KR_TLS_SOME ((size_t)32768)
+
+KR_UNUSED static int kr_tls_write_some_now(KrTls* t, KrStrView first, KrStrView rest, size_t* sent) {
+    KrTlsTry now = {.writes = true};
+    const size_t all = first.len + rest.len;
+    size_t done = t->kept;
+    if (done > all) return EINVAL;
+    for (;;) {
+        bool full = false;
+        while (*sent < done && !full) {
+            size_t left = kr_tls_flush_once(t, &now, &full);
+            if (now.err != 0) return now.err;
+            if (left == 0) *sent = done;
+        }
+        t->kept = done - *sent;
+        if (full || done == all) return 0;
+        size_t until = all - done < KR_TLS_SOME ? all : done + KR_TLS_SOME;
+        now.gathers = until - done;
+        while (done < until) {
+            KrStrView a = first;
+            KrStrView b = rest;
+            kr_net_left(&a, &b, done, until - done);
+            if (a.len == 0) a = b;
+            int n = -1;
+            if (kr_tls_start(t, &now)) {
+                n = SSL_write(t->ssl, a.ptr, (int)a.len);
+                kr_tls_end(t, &now, n);
+            }
+            if (now.err != 0) return now.err;
+            if (n <= 0) return EPROTO; /* it only gathers, so there is nothing to wait for */
+            done += (size_t)n;
+        }
+    }
+}
+
+/* Like `kr_net_write_some`. A message that is encrypted has to go out as it is. So if there is no more
+ * room, up to KR_TLS_SOME bytes can stay here. They are not in `sent`. What is written next has to
+ * start with the byte after `sent`, with this or with `kr_tls_write_parts`. Both leave out what is
+ * encrypted already.
+ *
+ * Returns EBUSY if another task is writing. */
+KR_UNUSED static int kr_tls_write_some(KrTls* t, KrStrView first, KrStrView rest, size_t* sent) {
+    *sent = 0;
+    KrMutex turn = {&t->turn};
+    if (!kr_mutex_try(turn)) return EBUSY;
+    int err = kr_tls_write_some_now(t, first, rest, sent);
+    if (err != 0) kr_tls_stop_writing(t, err);
+    else if (t->kept == 0) kr_tls_out_done(t);
+    kr_mutex_unlock(turn);
+    return err;
 }
 
 /* Like `kr_net_write_parts`. After an error nothing more can be written, but what the other side
@@ -1511,9 +1586,10 @@ KR_UNUSED static int kr_tls_write(KrTls* t, KrStrView data, int64_t timeout_ms) 
 KR_UNUSED static int kr_tls_goodbye(KrTls* t, int64_t limit) {
     KrMutex turn = {&t->turn};
     KrTlsTry now = {.writes = true};
-    int err = 0;
     kr_mutex_lock(turn);
-    for (;;) {
+    /* In the middle of a text, a goodbye would be wrong. The other side takes this for a cut. */
+    int err = t->kept > 0 ? EPIPE : 0;
+    while (err == 0) {
         int n = -1;
         if (kr_tls_start(t, &now)) {
             n = SSL_shutdown(t->ssl);
@@ -1521,7 +1597,6 @@ KR_UNUSED static int kr_tls_goodbye(KrTls* t, int64_t limit) {
         }
         if (n >= 0) break;
         err = kr_tls_wait(t, &now, limit);
-        if (err != 0) break;
     }
     kr_tls_stop_writing(t, err != 0 ? err : EPIPE);
     kr_mutex_unlock(turn);
@@ -1553,6 +1628,7 @@ KR_UNUSED static void kr_tls_finish(KrTls** at, int64_t timeout_ms) {
 /* What waits for a connection. The arguments for `run` follow. */
 typedef struct KrTlsNote {
     int why; /* has to be the first, see `kr_net_park` */
+    unsigned what; /* KR_POLL_IN or KR_POLL_OUT */
     KrTls* t;
     int64_t limit;
     void (*run)(void* args);
@@ -1578,13 +1654,14 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
     kr_sys_unlock(&t->lock);
     if (closed) {
         why = EBADF;
-    } else if (why == 0 && !kr_tls_has(t)) {
+    } else if (why == 0 && n->what == KR_POLL_IN && !kr_tls_has(t)) {
         /* That was only a part of a message, or a message of TLS itself. The limit stays the
          * same, so nobody can stay for ever by sending a little at a time.
          *
          * If the system has no room for that, `run` starts now and reading waits instead. */
         if (kr_time_left(n->limit) == 0) why = ETIMEDOUT;
-        else if (kr_net_park_by(t->fd, n->limit, KR_NOTE_TRIES, kr_tls_wakes, n, sizeof(*n) + n->size) == 0) return;
+        else if (kr_net_park_by(t->fd, KR_POLL_IN, n->limit, KR_NOTE_TRIES, kr_tls_wakes, n,
+                                sizeof(*n) + n->size) == 0) return;
     }
     /* Whoever parked it is still an owner. If not, `run` may not use it any more. */
     if (atomic_fetch_sub(&t->users, 1) == 1) {
@@ -1595,6 +1672,28 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
     n->run(n->args);
 }
 
+KR_UNUSED static int kr_tls_park_by(KrTls* t, unsigned what, int64_t timeout_ms, void (*run)(void* args),
+                                    const void* args, size_t size) {
+    if (size < sizeof(int)) kr_fatal("the arguments have to start with a number");
+    if (size > SIZE_MAX - sizeof(KrTlsNote)) kr_fatal("out of memory");
+    size_t all = sizeof(KrTlsNote) + size;
+    KrTlsNote* n = (KrTlsNote*)kr_xmalloc(all);
+    memset(n, 0, sizeof(*n));
+    n->what = what;
+    n->t = kr_tls_share(t);
+    n->limit = kr_time_limit(timeout_ms);
+    n->run = run;
+    n->size = size;
+    memcpy(n->args, args, size);
+    KrNoteLooks looks = KR_NOTE_LOOKS;
+    /* AWS-LC can already have something that the system does not know about any more. */
+    if (what == KR_POLL_IN) looks = kr_tls_has(t) ? KR_NOTE_SURE : KR_NOTE_TRIES;
+    int err = kr_net_park_by(t->fd, what, n->limit, looks, kr_tls_wakes, n, all);
+    if (err != 0) atomic_fetch_sub(&t->users, 1); /* the caller still has one */
+    kr_free(n, all);
+    return err;
+}
+
 /* Like `kr_net_park`, for a connection that may be quiet for a long time: this task should end
  * now, and `run` starts in a new one with a copy of `args`, which begins with an `int` that says
  * why. 0 means that there is something to read, or the end, or an error.
@@ -1603,22 +1702,13 @@ KR_UNUSED static void kr_tls_wakes(void* args) {
  * then `kr_tls_accept` in `run`. */
 KR_UNUSED static int kr_tls_park(KrTls* t, int64_t timeout_ms, void (*run)(void* args), const void* args,
                                  size_t size) {
-    if (size < sizeof(int)) kr_fatal("the arguments have to start with a number");
-    if (size > SIZE_MAX - sizeof(KrTlsNote)) kr_fatal("out of memory");
-    size_t all = sizeof(KrTlsNote) + size;
-    KrTlsNote* n = (KrTlsNote*)kr_xmalloc(all);
-    memset(n, 0, sizeof(*n));
-    n->t = kr_tls_share(t);
-    n->limit = kr_time_limit(timeout_ms);
-    n->run = run;
-    n->size = size;
-    memcpy(n->args, args, size);
-    /* AWS-LC can already have something that the system does not know about any more. */
-    KrNoteLooks looks = kr_tls_has(t) ? KR_NOTE_SURE : KR_NOTE_TRIES;
-    int err = kr_net_park_by(t->fd, n->limit, looks, kr_tls_wakes, n, all);
-    if (err != 0) atomic_fetch_sub(&t->users, 1); /* the caller still has one */
-    kr_free(n, all);
-    return err;
+    return kr_tls_park_by(t, KR_POLL_IN, timeout_ms, run, args, size);
+}
+
+/* Like `kr_net_park_to_write`, after `kr_tls_write_some` found no more room. */
+KR_UNUSED static int kr_tls_park_to_write(KrTls* t, int64_t timeout_ms, void (*run)(void* args),
+                                          const void* args, size_t size) {
+    return kr_tls_park_by(t, KR_POLL_OUT, timeout_ms, run, args, size);
 }
 
 #endif /* KR_STD_TLS */
