@@ -141,6 +141,9 @@ pub fn http_date(unix_ms: int) -> str {
 /// It reads every date of RFC 3339, also with an offset such as `2026-12-24T21:03:00+01:00`. A day alone,
 /// such as `2026-12-24`, is its first moment in UTC. A time without `Z` or an offset gives `none`, because
 /// nobody knows which part of the world it is for.
+///
+/// Years go from 0 to 9999. After the point, only the first three digits count. The second 60 is allowed,
+/// and it is the first one of the next minute.
 pub fn parse_iso(text: &str) -> int? {
     if !has(text, 4, "-") || !has(text, 7, "-") { return none }
     let year = digits(text, 0, 4) else { return none }
@@ -200,7 +203,7 @@ pub fn parse_http_date(text: &str) -> int? {
     let day = digits(rest, 0, 2) else { return none }
     let mut year = digits(rest, 7, is_old ? 2 : 4) else { return none }
     if is_old {
-        let latest = 1970 + now_ms() / 31556952000 + 50
+        let latest = (digits(&iso_text(now_ms()), 0, 4) else { return none }) + 50
         year = latest - (latest - year) % 100
     }
     return moment(year, month_of(rest.slice(3, 6) else ""), day, rest.slice(time, time + 8) else "")

@@ -271,14 +271,6 @@ fn main() {
         if (clock.parse_http_date(&clock.http_date(ms)) else 1) != second { print("HTTP", ms, clock.http_date(ms)) }
         ms += 3600061001
     }
-
-    // A year with two digits is the one from 49 years ago until 50 years ahead.
-    let this_year = 1970 + clock.now_ms() / 31556952000
-    for year in this_year - 49..this_year + 51 {
-        let two = year % 100 < 10 ? f"0{year % 100}" : f"{year % 100}"
-        let found = show(clock.parse_http_date(&f"Monday, 15-Jun-{two} 12:00:00 GMT"))
-        if found != f"{year}-06-15T12:00:00.000Z" { print("two digits:", year, found) }
-    }
     print("done")
 }
 "#,
@@ -313,6 +305,54 @@ done
 "
     );
     assert!(out.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A year with two digits is the one from 49 years ago to 50 years ahead. The clock is moved to the first and the last
+/// moments of a year, because a year that is only roughly right is wrong there.
+#[test]
+fn std_clock_reads_years_with_two_digits() {
+    let dir = temp_dir("two_digits");
+    let source = emit_c_output(
+        &dir,
+        r#"
+import "std/clock"
+
+fn main() {
+    let now = clock.iso_text(clock.now_ms())
+    let mut this_year = 0
+    for byte in now[0..4].bytes() { this_year = this_year * 10 + (byte - 48) as int }
+    for year in this_year - 49..this_year + 51 {
+        let two = year % 100 < 10 ? f"0{year % 100}" : f"{year % 100}"
+        let ms = clock.parse_http_date(&f"Monday, 15-Jun-{two} 12:00:00 GMT") else 0
+        let found = clock.iso_text(ms)
+        if found != f"{year}-06-15T12:00:00.000Z" { print("wrong at", now, year, found) }
+    }
+    print(now)
+}
+"#,
+    );
+    let head = "static int64_t kr_time_now_ms(void) {\n";
+    assert_eq!(source.matches(head).count(), 1);
+    let moved = format!("{head}    if (getenv(\"NOW\")) return atoll(getenv(\"NOW\"));\n");
+    fs::write(dir.join("moved.c"), source.replace(head, &moved)).unwrap();
+    let built = Command::new("clang")
+        .args(["-std=c11", "-fwrapv", "-w", "-O1", "moved.c", "-o", "moved", "-lm"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    for (now, shown) in [
+        ("1798761599999", "2026-12-31T23:59:59.999Z"),
+        ("1798761600000", "2027-01-01T00:00:00.000Z"),
+        ("1830297600000", "2028-01-01T00:00:00.000Z"),
+        ("1861919999999", "2028-12-31T23:59:59.999Z"),
+        ("4102444799999", "2099-12-31T23:59:59.999Z"),
+        ("4102444800000", "2100-01-01T00:00:00.000Z"),
+    ] {
+        let out = Command::new(dir.join("moved")).env("NOW", now).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{shown}\n"));
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
