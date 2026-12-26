@@ -230,6 +230,8 @@ def is_sure(c, kind):
     if not part and (c['where'] == 'all' or 'mut' in c['around'] or gets_pointer(c)): return False
     if kind == 'number': return c['number'] != 'views' or c['view'] and not (part and (two or c['from h']))
     if points == '&int' and 'map' in [c['store'], *c['in a']]: return False   # it could point to a key of that map
+    # A new pointer after the store, when the H is behind a `&mut` in a place that needs a pointer: these two are refused
+    if c['again'] and gets_pointer(c) and (points == '&int' and {'map', 'mut'} <= {*c['around']} or c['around'].count('mut') > 1): return False
     return not two and not ('&mut' in points and (part or c['cut a'] and (c['holder'] == 'enums' or 'list' in (c['result'], c['holder'][:4]))))
 
 def one(K, D, seed):
