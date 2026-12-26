@@ -629,6 +629,24 @@ fn main() {
 }
 //> unhandled error from `json.parse`
 
+=== json_number_made_of_any_text
+import { BigInt, Json } from "json"
+
+fn main() { print(Json.BigInt(BigInt(digits: str("no number"))).to_text()) }
+//> cannot construct `json.BigInt` here because field `digits` is private
+
+=== json_number_changed_to_any_text
+import { Json, parse } from "json"
+
+fn main() {
+    let mut value = parse("99999999999999999999") else Json.Null
+    when &mut value {
+        BigInt(number) { number.digits = str("no number") }
+        _ {}
+    }
+}
+//> field `digits` of `json.BigInt` is private
+
 === docs_page_outlives_its_docs
 import { Docs, DocsPage } from "docs"
 
