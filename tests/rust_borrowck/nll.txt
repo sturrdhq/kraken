@@ -1368,7 +1368,7 @@ fn to_refs[T](list: &mut List[T]) -> [&mut T] {             //+
     let mut result: [&mut T] = []
     while true {
         result.push(&mut at[0].value)                       //! E0499 cannot use `at` while it is mutably borrowed
-        let n = &mut at[0].next else { return result }      //! E0499 cannot mutably borrow `at` while it is mutably borrowed | cannot use `at` while it is mutably borrowed
+        let n = &mut at[0].next else { return result }      //! E0499 cannot use `at` while it is mutably borrowed
         at[0] = n                                           //! OK cannot mutate `at` while it is mutably borrowed | cannot store a borrow of `at` into `at` itself
         let one = at                                        //+
         result.push(&mut one.value)                         //+
@@ -1400,7 +1400,7 @@ fn to_refs[T](two: Two[T]) -> [&mut T] {
         result.push(&mut one.value)                             //+
         let n = &mut one.next else { return result }            //+
         result.push(&mut list.a.value)                          //! E0499 cannot use `list.a` while it is mutably borrowed
-        let n = &mut list.a.next else { return result }         //! E0499 cannot mutably borrow `list.a` while it is mutably borrowed | cannot use `list.a` while it is mutably borrowed
+        let n = &mut list.a.next else { return result }         //! E0499 cannot use `list.a` while it is mutably borrowed
         list.b = n                                              //! OK cannot store a borrow of `list` into `list` itself
         list.a = n                                              //+
     }
@@ -1878,8 +1878,8 @@ fn assignment_to_field_projection[T](first: One[T]) -> [&mut T] {
         let one = list.a                                        //+
         result.push(&mut one.value)                             //+
         let n = &mut one.next else { return result }            //+
-        result.push(&mut list.a.value)                          //! OK cannot mutably borrow `list.a` while it is mutably borrowed | cannot use `list.a` while it is mutably borrowed
-        let n = &mut list.a.next else { return result }         //! OK cannot mutably borrow `list.a` while it is mutably borrowed | cannot use `list.a` while it is mutably borrowed
+        result.push(&mut list.a.value)                          //! OK cannot use `list.a` while it is mutably borrowed
+        let n = &mut list.a.next else { return result }         //! OK cannot use `list.a` while it is mutably borrowed
         list.a = n                                              //= OK cannot mutate `list.a` while it is mutably borrowed | cannot store a borrow of `list` into `list` itself
     }
 }
@@ -1891,8 +1891,8 @@ fn assignment_through_projection_chain[T](first: Two[T]) -> [&mut T] {
         let one = list.one.a                                    //+
         result.push(&mut one.value)                             //+
         let n = &mut one.next else { return result }            //+
-        result.push(&mut list.one.a.value)                      //! OK cannot mutably borrow `list.one.a` while it is mutably borrowed | cannot use `list.one.a` while it is mutably borrowed
-        let n = &mut list.one.a.next else { return result }     //! OK cannot mutably borrow `list.one.a` while it is mutably borrowed | cannot use `list.one.a` while it is mutably borrowed
+        result.push(&mut list.one.a.value)                      //! OK cannot use `list.one.a` while it is mutably borrowed
+        let n = &mut list.one.a.next else { return result }     //! OK cannot use `list.one.a` while it is mutably borrowed
         list.one.a = n                                          //= OK cannot mutate `list.one.a` while it is mutably borrowed | cannot store a borrow of `list` into `list` itself
     }
 }
@@ -1921,7 +1921,7 @@ fn assignment_to_field_projection[T](first: Two[T]) -> [&mut T] {
         result.push(&mut one.value)                             //+
         let n = &mut one.next else { return result }            //+
         result.push(&mut list.a.value)                          //! E0499 cannot use `list.a` while it is mutably borrowed
-        let n = &mut list.a.next else { return result }         //! E0499 cannot mutably borrow `list.a` while it is mutably borrowed | cannot use `list.a` while it is mutably borrowed
+        let n = &mut list.a.next else { return result }         //! E0499 cannot use `list.a` while it is mutably borrowed
         list.b = n                                              //! OK cannot store a borrow of `list` into `list` itself
         list.a = n                                              //+
     }
@@ -1935,7 +1935,7 @@ fn assignment_through_projection_chain[T](first: Chain[T]) -> [&mut T] {
         result.push(&mut one.value)                             //+
         let n = &mut one.next else { return result }            //+
         result.push(&mut list.two.a.value)                      //! E0499 cannot use `list.two.a` while it is mutably borrowed
-        let n = &mut list.two.a.next else { return result }     //! E0499 cannot mutably borrow `list.two.a` while it is mutably borrowed | cannot use `list.two.a` while it is mutably borrowed
+        let n = &mut list.two.a.next else { return result }     //! E0499 cannot use `list.two.a` while it is mutably borrowed
         list.two.b = n                                          //! OK cannot store a borrow of `list` into `list` itself
         list.two.a = n                                          //+
     }
@@ -3073,7 +3073,7 @@ fn three() {
         Some(y) { print(y) }
         Nothing { }
     }
-    let z = x               //= E0382 `x` was already moved
+    let z = x               //= E0382 `x` may have already been moved
     print(z)
 }
 

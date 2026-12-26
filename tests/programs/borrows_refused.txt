@@ -7770,3 +7770,301 @@ fn main() {
     } { print(c) }
 }
 //> block result borrows data that is dropped at the end of this block
+
+=== kept_pointer__its_own_text_by_a_name
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+fn put(b: &mut Book) {
+    let page = &mut *b.page
+    add(Line(out: &mut page.lines, doc: &page.doc))
+}
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let doc = Doc(text: &mut text)
+    let mut title = str("a long title for the heap")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    put(&mut book)
+    *book.page.doc.text = str("new")
+    print(book.page.lines)
+}
+//> cannot store a borrow of `b` into `b` itself
+
+=== kept_pointer__its_own_text
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+fn put(b: &mut Book) { add(Line(out: &mut b.page.lines, doc: &b.page.doc)) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let doc = Doc(text: &mut text)
+    let mut title = str("a long title for the heap")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    put(&mut book)
+    *book.page.doc.text = str("new")
+    print(book.page.lines)
+}
+//> cannot use `b.page` while it is mutably borrowed
+
+=== kept_pointer__its_own_text_pushed
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+fn put(b: &mut Book) {
+    let page = &mut *b.page
+    let lines = &mut page.lines
+    lines.push(&*page.doc.text)
+}
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let doc = Doc(text: &mut text)
+    let mut title = str("a long title for the heap")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    put(&mut book)
+    *book.page.doc.text = str("new")
+    print(book.page.lines)
+}
+//> cannot store a borrow of `b` into `b` itself
+
+=== kept_pointer__the_text_changes_later
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+fn put(b: &mut Book from d, d: &Doc) { add(Line(out: &mut b.page.lines, doc: d)) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let doc = Doc(text: &mut text)
+    let mut title = str("a long title for the heap")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    put(&mut book, &doc)
+    text = str("new")
+    print(book.page.lines)
+}
+//> cannot reassign `text` while it is mutably borrowed
+
+=== kept_pointer__the_text_goes_first
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+fn put(b: &mut Book from d, d: &Doc) { add(Line(out: &mut b.page.lines, doc: d)) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let doc = Doc(text: &mut text)
+    let mut title = str("a long title for the heap")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    if true {
+        let mut short = str("a long text that goes first")
+        let own = Doc(text: &mut short)
+        put(&mut book, &own)
+    }
+    print(book.page.lines)
+}
+//> `put` may store a shorter-lived borrow into `book`
+
+=== kept_pointer__stored_without_from
+struct Doc { text: &mut str }
+
+struct Line {
+    out: &mut [&str]
+    doc: &Doc
+}
+
+struct Page {
+    lines: [&str]
+    doc: Doc
+}
+
+struct Book { page: &mut Page }
+
+struct Shelf { book: &mut Book }
+
+fn add(x: Line) { x.out.push(&*x.doc.text) }
+
+fn put(b: &mut Book, d: &Doc) { add(Line(out: &mut b.page.lines, doc: d)) }
+
+fn main() {
+    let mut text = str("a long text for the heap")
+    let doc = Doc(text: &mut text)
+    let mut title = str("a long title for the heap")
+    let mut page = Page(lines: [], doc: Doc(text: &mut title))
+    let mut book = Book(page: &mut page)
+    put(&mut book, &doc)
+    print(book.page.lines)
+}
+//> `put` stores a borrow from `d` in `b`
+
+=== kept_pointer__a_call_leads_further_in
+// `lines` of the page can't hold a pointer. `head` says that it gives something in the page, so `lines` is another one.
+struct Part { lines: [&str] }
+
+struct Page {
+    lines: [int]
+    head: Part
+}
+
+struct Book { page: &mut Page }
+
+fn head(b: &mut Book) -> &mut Part from b.page { return &mut b.page.head }
+
+fn put(lines: &mut [&str] from text, text: &str) { lines.push(text) }
+
+fn note(b: &mut Book, text: &str) { put(&mut head(b).lines, text) }
+
+fn main() {
+    let mut page = Page(lines: [], head: Part(lines: []))
+    let mut book = Book(page: &mut page)
+    let mut text = str("a long text for the heap")
+    note(&mut book, &text)
+    text = str("new")
+    print(book.page.head.lines)
+}
+//> `note` stores a borrow from `text` in `b`
+
+=== kept_pointer__a_call_leads_further_in_from_a_holder
+// `lines` of the page can't hold a pointer. `head` says that it gives something in the page, so `lines` is another one.
+struct Part { lines: [&str] }
+
+struct Page {
+    lines: [int]
+    head: Part
+}
+
+struct Book { page: &mut Page }
+
+fn head(b: &mut Book) -> &mut Part from b.page { return &mut b.page.head }
+
+struct Hold { part: &mut Part }
+
+fn first(b: &mut Book, text: &str) -> &str from text {
+    let h = Hold(part: head(b))
+    return h.part.lines[0]
+}
+
+fn main() {
+    let mut page = Page(lines: [], head: Part(lines: []))
+    let mut book = Book(page: &mut page)
+    let mut text = str("a long text for the heap")
+    book.page.head.lines = [&text]
+    let line = first(&mut book, "")
+    book.page.head.lines = []
+    text = str("new")
+    print(line)
+}
+//> `first` can return a borrow from `b`
+
+=== kept_pointer__a_call_leads_further_in_from_another_parameter
+// `lines` of the page can't hold a pointer. `head` says that it gives something in the page, so `lines` is another one.
+struct Part { lines: [&str] }
+
+struct Page {
+    lines: [int]
+    head: Part
+}
+
+struct Book { page: &mut Page }
+
+fn head(b: &mut Book) -> &mut Part from b.page { return &mut b.page.head }
+
+struct Hold { part: &mut Part }
+
+fn note(h: &mut Hold from b.page, b: &mut Book, text: &str) {
+    h.part = head(b)
+    h.part.lines.push(text)
+}
+
+fn main() {
+    let mut page = Page(lines: [], head: Part(lines: []))
+    let mut book = Book(page: &mut page)
+    let mut text = str("a long text for the heap")
+    let mut other = Part(lines: [])
+    let mut h = Hold(part: &mut other)
+    note(&mut h, &mut book, &text)
+    text = str("new")
+    print(book.page.head.lines)
+}
+//> `note` stores a borrow from `text` in `h`

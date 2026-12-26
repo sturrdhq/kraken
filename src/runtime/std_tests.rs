@@ -301,6 +301,42 @@ fn text_cases(cases: &mut Cases, random: &mut Random) {
             .collect();
         cases.add('c', &codes, b"", b"", text.clone().into_bytes());
     }
+    // Long texts of nearly the same letters, where the search jumps ahead or changes to its steady form.
+    for _ in 0..4_000 {
+        let piece = random.pick(&[&b"a"[..], b"ab", b"x y ", b"aab", b"the end, "]);
+        let mut text = piece.repeat(1 + random.below(600 / piece.len()));
+        let other = |random: &mut Random, bytes: &mut Vec<u8>| {
+            let at = random.below(bytes.len());
+            bytes[at] = random.pick(b"abz, ");
+        };
+        for _ in 0..random.below(4) {
+            other(random, &mut text);
+        }
+        let start = random.below(text.len());
+        let most = random.pick(&[1, 2, 3, 20, 200]).min(text.len() - start);
+        let mut needle = text[start..start + 1 + random.below(most)].to_vec();
+        if random.below(2) == 0 {
+            other(random, &mut needle);
+        }
+        let places: Vec<usize> = (0..text.len()).filter(|&at| text[at..].starts_with(&needle)).collect();
+        let all: Vec<u64> = places.iter().map(|&at| at as u64).collect();
+        cases.add('f', &text, &needle, b"", numbers(&all));
+        let (mut parts, mut replaced, mut done) = (Vec::new(), Vec::new(), 0);
+        for at in places {
+            if at >= done {
+                parts.extend(((at - done) as u64).to_le_bytes());
+                parts.extend(&text[done..at]);
+                replaced.extend(&text[done..at]);
+                replaced.push(b'-');
+                done = at + needle.len();
+            }
+        }
+        parts.extend(((text.len() - done) as u64).to_le_bytes());
+        parts.extend(&text[done..]);
+        replaced.extend(&text[done..]);
+        cases.add('s', &text, &needle, b"", parts);
+        cases.add('r', &text, &needle, b"-", replaced);
+    }
     let every: Vec<u8> = (0..128).collect();
     cases.add('l', &every, b"", b"", every.to_ascii_lowercase());
     cases.add('U', &every, b"", b"", every.to_ascii_uppercase());
