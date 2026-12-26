@@ -1134,6 +1134,7 @@ fn connections_work() {
         "both",
         "closed",
         "share",
+        "wait",
         "ends",
         "busy",
         "lookups",
