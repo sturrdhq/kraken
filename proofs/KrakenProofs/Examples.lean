@@ -929,14 +929,14 @@ def seven (n : Nat) : List Stmt := [letv (int 7), letv (new .int), push (var (n 
 A `&`, a `&mut` and a `MutexGuard[T]` can't. Every program here is run with its tasks in different orders. -/
 
 /-- One step of each task in this list, over and over. -/
-def rounds (l : List Nat) : List Nat := (List.replicate 40 l).flatten
-def orders : List (List Nat) :=
+def rounds (l : List Turn) : List Turn := (List.replicate 40 l).flatten
+def orders : List (List Turn) :=
   [rounds [0, 1, 2, 3], rounds [3, 2, 1, 0], rounds [0, 0, 0, 1, 1, 2, 3], rounds [0] ++ rounds [1] ++ rounds [2] ++ rounds [3] ++ rounds [0, 1, 2, 3]]
 
-def after (fns : List Fn) (l : List Stmt) (order : List Nat) : World :=
+def after (fns : List Fn) (l : List Stmt) (order : List Turn) : World :=
   (World.start (fns.map (·.body)) 400 (prog l)).steps (fns.map (·.body)) 400 order
 /-- The worst that happens in any task. -/
-def runAll (fns : List Fn) (l : List Stmt) (order : List Nat) : Result :=
+def runAll (fns : List Fn) (l : List Stmt) (order : List Turn) : Result :=
   let ends := (after fns l order).tasks.map ending
   ([.fault, .leak, .timeout, .stop, .waits].find? ends.contains).getD .clean
 def goodT (fns : List Fn) (l : List Stmt) : Bool := accepts fns (prog l) && orders.all fun o => runAll fns l o == .clean

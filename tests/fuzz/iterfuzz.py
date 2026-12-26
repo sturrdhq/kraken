@@ -1,7 +1,7 @@
 """Random functions with loops over maps, text and types with a `next`. Every one that the compiler accepts runs with
 memory checks. Usage: iterfuzz.py <kraken> <out> <seed> <count>, with 40 functions for each of `count`."""
 import random,subprocess,sys,os,re,concurrent.futures as cf
-from ask import ask,run
+from ask import QUIET,ask,lost,run
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 HEAD='''struct Words {
     text: &str
@@ -124,17 +124,17 @@ def batch(seed):
                 if l.startswith('error: '): l=re.sub(r'`[^`]*`','_',l); msgs[l]=msgs.get(l,0)+1
         os.remove(p)
     if not ok: return seed,0,'',msgs
-    p=f'{D}b{seed}'; open(p+'.kr','w').write(HEAD+'\n'.join(f for _,f in ok)+'\nfn main() {\n'+''.join(f'    t{i}()\n' for i,_ in ok)+'}\n')
+    p=f'{D}b{seed}'; open(p+'.kr','w').write(HEAD+'\n'.join(f for _,f in ok)+'\nfn main() {\n'+''.join(f'    t{i}()\n' for i,_ in ok)+'    print("end")\n}\n')
     q,wrong=ask(K,'emit-c',p+'.kr')
     if wrong: return seed,len(ok),wrong,msgs
     if q.returncode: return seed,len(ok),'EMIT '+q.stderr[:500],msgs
     open(p+'.c','w').write(q.stdout)
-    c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
+    c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,'-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,len(ok),'CLANG '+c.stderr[:500],msgs
     q,wrong=run(p)
     if wrong: return seed,len(ok),wrong,msgs
     bad=''
-    if q.returncode: bad=f'RUN {q.returncode} '+q.stderr[:700]
+    if q.returncode or lost(q): bad=f'RUN {q.returncode} '+(lost(q) or q.stderr[:700])
     else:
         for e in('','.c','.kr'): os.remove(p+e)
     return seed,len(ok),bad,msgs

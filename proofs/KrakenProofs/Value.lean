@@ -30,6 +30,9 @@ inductive Ty
   | cell (inside : Ty)
   /-- `Shared[T]`: a value without pointers that several tasks can read. -/
   | shared (inside : Ty)
+  /-- `Channel[T]`: tasks can put values in it, and others can take them out. The values aren't in the task's own memory.
+  They have no pointers. -/
+  | chan (inside : Ty)
   | ref (mutable : Bool) (target : Ty)
   /-- A type by its name. Its definition is in `Defs`, and may mention the same name again. Names can only
   be used right inside `own`, `box`, `ref` and the ones for tasks: a struct that has itself inline would be endless. -/
@@ -51,6 +54,7 @@ def Ty.noRefBy (f : Nat → Bool) : Ty → Bool
   | .mutex _ => false
   | .cell t => t.noRefBy f
   | .shared t => t.noRefBy f
+  | .chan t => t.noRefBy f
   | .pair a b => a.noRefBy f && b.noRefBy f
   | .sum a b => a.noRefBy f && b.noRefBy f
   | .ref _ _ => false
@@ -67,6 +71,7 @@ def Ty.plainBy (f : Nat → Bool) : Ty → Bool
   | .mutex _ => false
   | .cell _ => false
   | .shared _ => false
+  | .chan _ => false
   | .pair a b => a.plainBy f && b.plainBy f
   | .sum a b => a.plainBy f && b.plainBy f
   | .ref m _ => !m
@@ -83,6 +88,7 @@ def Ty.quietBy (f : Nat → Bool) : Ty → Bool
   | .mutex t => t.quietBy f
   | .cell t => t.quietBy f
   | .shared t => t.quietBy f
+  | .chan t => t.quietBy f
   | .pair a b => a.quietBy f && b.quietBy f
   | .sum a b => a.quietBy f && b.quietBy f
   | .ref _ _ => true
@@ -158,6 +164,8 @@ inductive Val
   /-- `Shared[T]`. In a real program every task has a pointer to one value and a count of the pointers. Nobody can
   change it, so here each task has its own copy, in buffer `c`. -/
   | shared (c : Nat) (t : Ty) (v : Val)
+  /-- Channel number `k` of the ones for a `t`. What is in it is in `World`. -/
+  | chan (t : Ty) (k : Nat)
   /-- The struct around this still has to close, with function `f`. Its number `c` counts as a buffer, so it can't
   be used twice, and it can't be forgotten. -/
   | due (f c : Nat)
@@ -289,6 +297,7 @@ variable [d : Defs]
 @[simp] theorem noRef_mutex (t : Ty) : (Ty.mutex t).noRef = false := rfl
 @[simp] theorem noRef_cell (t : Ty) : (Ty.cell t).noRef = t.noRef := rfl
 @[simp] theorem noRef_shared (t : Ty) : (Ty.shared t).noRef = t.noRef := rfl
+@[simp] theorem noRef_chan (t : Ty) : (Ty.chan t).noRef = t.noRef := rfl
 @[simp] theorem noRef_pair (a b : Ty) : (Ty.pair a b).noRef = (a.noRef && b.noRef) := rfl
 @[simp] theorem noRef_sum (a b : Ty) : (Ty.sum a b).noRef = (a.noRef && b.noRef) := rfl
 @[simp] theorem noRef_ref (m : Bool) (t : Ty) : (Ty.ref m t).noRef = false := rfl
@@ -308,6 +317,7 @@ variable [d : Defs]
 @[simp] theorem plain_mutex (t : Ty) : (Ty.mutex t).plain = false := rfl
 @[simp] theorem plain_cell (t : Ty) : (Ty.cell t).plain = false := rfl
 @[simp] theorem plain_shared (t : Ty) : (Ty.shared t).plain = false := rfl
+@[simp] theorem plain_chan (t : Ty) : (Ty.chan t).plain = false := rfl
 @[simp] theorem plain_pair (a b : Ty) : (Ty.pair a b).plain = (a.plain && b.plain) := rfl
 @[simp] theorem plain_sum (a b : Ty) : (Ty.sum a b).plain = (a.plain && b.plain) := rfl
 @[simp] theorem plain_ref (m : Bool) (t : Ty) : (Ty.ref m t).plain = !m := rfl
@@ -371,6 +381,7 @@ def Val.wt [Defs] : Val → Bool → Ty → Prop
   | .inr s b, false, .sum s' t => s = s' ∧ b.wt false t
   | .mutex t xs, false, .mutex t' => t = t' ∧ xs.wt true t'.open
   | .cell t _, false, .cell t' => t = t'
+  | .chan t _, false, .chan t' => t = t'
   | .shared _ t v, false, .shared t' => t = t' ∧ v.wt false t'.open
   | .due f _, false, .due f' => f = f'
   | .fn f n, false, .fn n' => n = n' ∧ Defs.Fits f n
@@ -508,7 +519,7 @@ theorem wt_unique {v : Val} {b : Bool} {t t' : Ty} (h : v.wt b t) (h' : v.wt fal
     cases t' <;> simp only [Val.wt] at h'
     cases b <;> cases t <;> simp only [Val.wt] at h
     exact ⟨rfl, by rw [← h.1, h'.1]⟩
-  | cell u k | due u k =>
+  | cell u k | chan u k | due u k =>
     cases t' <;> simp only [Val.wt] at h'
     cases b <;> cases t <;> simp only [Val.wt] at h
     exact ⟨rfl, by rw [← h, h']⟩

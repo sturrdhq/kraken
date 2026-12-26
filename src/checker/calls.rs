@@ -1044,10 +1044,18 @@ impl<'a> FnChecker<'a> {
     pub(super) fn data_behind(&self, param: &Type, start: &[BorrowEntry]) -> Vec<Reached> {
         let mut out: Vec<Reached> = Vec::new();
         let mut types: Vec<BorrowTypes> = Vec::new();
-        let mut waiting: Vec<BorrowEntry> = start.to_vec();
-        while let Some(b) = waiting.pop() {
+        // Whether a `&` leads to the data. An entry that is mutable can stand for a `&` too: a call that
+        // returns `Reader(text: &h.text, words: &mut h.words)` only says that it can change `h`.
+        let own_leaves = self.leaves_of(param);
+        let is_lent = |b: &BorrowEntry| {
+            let types = self.borrow_types(b);
+            let mut shared = own_leaves.iter().filter(|leaf| leaf.is_shared);
+            !b.through && (!b.mutable || shared.any(|leaf| self.fits(*leaf, &types)))
+        };
+        let mut waiting: Vec<(BorrowEntry, bool)> = start.iter().map(|b| (b.clone(), is_lent(b))).collect();
+        while let Some((b, is_lent)) = waiting.pop() {
             let depth = self.vars[b.target].value_depth;
-            let of_caller = self.stand_in_param(b.target).is_some();
+            let of_caller = self.stand_in_param(b.target);
             let stand_in = self.stand_ins.start + b.target;
             let holders = self.types_at_borrow(&b);
             let leaves: Vec<Leaf> = holders.iter().flat_map(|t| self.leaves_of(t).to_vec()).collect();
@@ -1064,15 +1072,21 @@ impl<'a> FnChecker<'a> {
                     let mut led = led.iter().flatten().flat_map(|leaves| leaves.iter());
                     led.any(|leaf| self.fits(*leaf, types) || self.goes_through(*leaf, types))
                 };
-                // The first entry of a parameter stands for everything the caller put there. And if
-                // the data isn't in `b` itself, the other pointers in `b` can't be reached.
-                let is_new = !b.through && if of_caller { i > 0 } else { borrow.target != stand_in };
+                // The first entry of a parameter stands for everything the caller put there. But a `&` to
+                // what is behind a `&mut` there is new: nobody can read that while the `&mut` is in use, so
+                // this function lent it out. And if the data isn't in `b` itself, the other pointers in `b`
+                // can't be reached.
+                let is_new = match of_caller {
+                    Some(id) => i > 0 || is_lent && self.can_change_through(id, &borrow.fields),
+                    None => borrow.target != stand_in,
+                };
+                let is_new = is_new && !b.through;
                 let is_new = is_new && (led.is_none() || is_led());
                 // If a `&mut` to it can be kept there, and if a `&` can. A lock on the way to the data says
                 // nothing about the pointer itself.
                 let mut fits = leaves.iter().filter(|leaf| self.fits(**leaf, types));
                 let is_mut = borrow.is_pointer_mut() && fits.clone().any(|leaf| !leaf.is_shared);
-                let is_view = !is_mut || fits.any(|leaf| leaf.is_shared);
+                let is_view = !is_mut || is_lent || fits.any(|leaf| leaf.is_shared);
                 let kept_by = is_new.then_some(b.target);
                 let is_mut = is_new && is_mut;
                 if is_new {
@@ -1081,6 +1095,11 @@ impl<'a> FnChecker<'a> {
                     let others = out.iter_mut().filter(|r| r.kept_by.is_some_and(|id| id != b.target));
                     let others = others.filter(|r| r.is_mut || is_mut);
                     others.for_each(|r| mark_two_pointers(&mut r.borrow, &mut borrow));
+                }
+                // What is behind it has to be looked at again if there is a new way to it.
+                let is_seen = |r: &Reached| !is_new || r.is_new && (r.is_view || !is_view);
+                if !known.is_some_and(|known| is_seen(&out[known])) {
+                    waiting.push((borrow.clone(), is_new && is_view));
                 }
                 match known {
                     Some(known) => {
@@ -1091,10 +1110,7 @@ impl<'a> FnChecker<'a> {
                         seen.is_view |= is_view;
                         seen.is_new |= is_new;
                     }
-                    None => {
-                        waiting.push(borrow.clone());
-                        out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new });
-                    }
+                    None => out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new }),
                 }
             }
         }

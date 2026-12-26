@@ -490,15 +490,16 @@ KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsign
 
 /* ---- Tasks that start later ----
  *
- * A server can have a lot of visitors who say nothing for a long time. A task for each one
- * would need a stack. So there is only a note of what to start when something arrives.
+ * A server can have a lot of visitors who say nothing for a long time, or who don't read the
+ * answer. A task for each one would need a stack. So there is only a note of what to start when
+ * something arrives, or when there is room to write more.
  *
  * A note waits just as a task does: it is in the list of its file, and in the limits. The
  * one who wins puts `task` in a queue. Only the worker that takes it out gives it a stack.
  * So if thousands become ready at once, they use the same few stacks, one after the other. */
 
 typedef enum KrNoteLooks {
-    KR_NOTE_LOOKS, /* it looks whether there is something to read, before the task starts */
+    KR_NOTE_LOOKS, /* it looks whether there is something to read, or room, before the task starts */
     KR_NOTE_TRIES, /* the task looks itself, and can wait again */
     KR_NOTE_SURE,  /* there is something, even if the system does not know it: start at once */
 } KrNoteLooks;
@@ -529,29 +530,45 @@ KR_UNUSED static int kr_note_why(int won) {
     }
 }
 
-/* Returns 0 if a read would find nothing, KR_POLL_LOOK if it would give something or find the
- * end or an error, and KR_POLL_CLOSED if there is no such file. */
-KR_UNUSED static int kr_poll_peek(int fd) {
+/* For KR_POLL_IN, this returns 0 if a read would find nothing, and KR_POLL_LOOK if it would give
+ * something or find the end or an error. For KR_POLL_OUT, 0 means that there is no room to write,
+ * and KR_POLL_LOOK that there is some, or an error. KR_POLL_CLOSED means that there is no such file. */
+KR_UNUSED static int kr_poll_peek(int fd, unsigned what) {
 #if !defined(__linux__)
     /* On macOS, `poll` can take a quarter of a millisecond to find nothing. This is fast, and
      * the next read still gets the same bytes, or the same error. On Linux the error would be
      * gone, but there `poll` is fast. */
-    char c;
-    ssize_t got;
-    do got = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-    while (got < 0 && errno == EINTR);
-    if (got >= 0) return KR_POLL_LOOK;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-    if (errno == EBADF) return KR_POLL_CLOSED;
-    /* For something that is no connection, only `poll` knows. */
-    if (errno != ENOTSOCK && errno != ENOTCONN) return KR_POLL_LOOK;
+    if (what == KR_POLL_IN) {
+        char c;
+        ssize_t got;
+        do got = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        while (got < 0 && errno == EINTR);
+        if (got >= 0) return KR_POLL_LOOK;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (errno == EBADF) return KR_POLL_CLOSED;
+        /* For something that is no connection, only `poll` knows. */
+        if (errno != ENOTSOCK && errno != ENOTCONN) return KR_POLL_LOOK;
+    }
 #endif
-    struct pollfd p = {fd, POLLIN, 0};
+    struct pollfd p = {fd, what == KR_POLL_IN ? POLLIN : POLLOUT, 0};
     int n;
     do n = poll(&p, 1, 0);
     while (n < 0 && errno == EINTR);
     if (n == 0) return 0;
     return n > 0 && (p.revents & POLLNVAL) ? KR_POLL_CLOSED : KR_POLL_LOOK;
+}
+
+/* What it waits for: KR_POLL_IN or KR_POLL_OUT. */
+KR_UNUSED static unsigned kr_note_what(const KrNote* n) { return n->poll.what & (KR_POLL_IN | KR_POLL_OUT); }
+
+/* Whether the system can have reported already what this waits for. */
+KR_UNUSED static bool kr_note_missed(const KrPollFile* f, unsigned what) {
+    if (what == KR_POLL_IN) return !kr_poll_is_empty(atomic_load(&f->state));
+#if defined(__linux__)
+    return true;
+#else
+    return false; /* after a report about room, it is not in `asked` any more */
+#endif
 }
 
 /* The caller holds the lock of the file. Returns 0 if the note waits from now on. Without the
@@ -564,12 +581,13 @@ KR_UNUSED static int kr_note_wait(KrNote* n) {
     atomic_store(&n->task.state, KR_TASK_WAITS);
     if (n->stop != NULL && atomic_load(n->stop)) return KR_POLL_STOPPED;
     if (n->looks == KR_NOTE_SURE) return KR_POLL_LOOK;
-    if ((f->asked & KR_POLL_IN) == 0) {
+    unsigned what = kr_note_what(n);
+    if ((f->asked & what) == 0) {
         /* If there is something already, the system reports that first. */
-        int err = kr_poll_ask(f, n->fd, KR_POLL_IN);
+        int err = kr_poll_ask(f, n->fd, what);
         if (err != 0) return -err;
-    } else if (!kr_poll_is_empty(atomic_load(&f->state))) {
-        int won = kr_poll_peek(n->fd);
+    } else if (kr_note_missed(f, what)) {
+        int won = kr_poll_peek(n->fd, what);
         if (won != 0) return won;
     }
     kr_poll_list_add(f, &n->poll);
@@ -577,13 +595,13 @@ KR_UNUSED static int kr_note_wait(KrNote* n) {
     return 0;
 }
 
-/* Starts `run` in a new task when there is something to read, at the end, after an error,
- * after the limit, or if `stop` is set and somebody calls `kr_poll_stop_all`. The first
- * bytes of `args` are an `int` that says why, see `kr_note_why`.
+/* Starts `run` in a new task when there is something to read, or for KR_POLL_OUT when there is room
+ * to write. Also at the end, after an error, after the limit, or if `stop` is set and somebody
+ * calls `kr_poll_stop_all`. The first bytes of `args` are an `int` that says why, see `kr_note_why`.
  *
  * Returns 0, or an error of the system. Then nothing starts, and the arguments still belong
  * to the caller. */
-KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop, bool counts,
+KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const atomic_bool* stop, bool counts,
                                   KrNoteLooks looks, void (*run)(void* args), const void* args, size_t size) {
     int err = kr_poll_open();
     if (err != 0) return err;
@@ -599,7 +617,7 @@ KR_UNUSED static int kr_poll_note(int fd, int64_t limit, const atomic_bool* stop
     n->place.wait.task = &n->task;
     n->place.wait.limit = limit;
     n->poll.wait = &n->place.wait;
-    n->poll.what = stop != NULL ? KR_POLL_IN | KR_POLL_STOPS : KR_POLL_IN;
+    n->poll.what = stop != NULL ? what | KR_POLL_STOPS : what;
     n->file = f;
     n->fd = fd;
     n->counts = counts;
@@ -644,8 +662,8 @@ KR_UNUSED static void kr_poll_stop_all(void) {
 }
 
 /* A worker has taken this note out of a queue. Returns a real task for it. Or NULL if there is
- * nothing more to do now: it waits again, for something to read or because there are too many
- * tasks, or it needed no task. */
+ * nothing more to do now: it waits again, for the same or because there are too many tasks, or it
+ * needed no task. */
 KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
     KrTasks* p = &kr_tasks;
     KrNote* n = (KrNote*)(void*)t;
@@ -665,8 +683,8 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
     if (f->version != n->version) {
         won = KR_POLL_CLOSED;
     } else if (!has_place && won == KR_POLL_LOOK && n->looks == KR_NOTE_LOOKS) {
-        won = kr_poll_peek(n->fd);
-        /* If the report came late, somebody has already read what it was about. */
+        won = kr_poll_peek(n->fd, kr_note_what(n));
+        /* If the report came late, somebody has already used what it was about. */
         if (won == 0) won = kr_note_wait(n);
         if (won == 0) {
             kr_sys_unlock(&f->lock);

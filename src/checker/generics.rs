@@ -2174,8 +2174,10 @@ impl<'a> FnChecker<'a> {
             | "std/sync::spawn_os2"
             | "std/sync::spawn_os3"
             | "std/net::TcpStream.park_with"
+            | "std/net::TcpStream.park_writing_with"
             | "std/net::UnixStream.park_with"
-            | "std/tls::TlsStream.park_with" => {
+            | "std/tls::TlsStream.park_with"
+            | "std/tls::TlsStream.park_writing_with" => {
                 let found = wrong_to_send(self.registry, args, call);
                 found.into_iter().for_each(|d| self.report(d));
             }

@@ -14,7 +14,9 @@ Both are in `KrakenProofs/Soundness.lean`. `KrakenProofs/Auto.lean` proves the s
 themselves (`auto fn close(self)`): no value closes twice, and at the end every value has closed (`auto_never_faults`,
 `auto_never_leaks`). A program can start other tasks with `spawn`. `KrakenProofs/Tasks.lean`
 proves the same for all of them, in whatever order they run (`tasks_never_fault`, `tasks_never_leak`). It also proves
-that no pointer ever goes from one task to another (`sent_without_pointers`, `cells_have_no_pointers`).
+that no pointer ever goes from one task to another (`sent_without_pointers`, `cells_have_no_pointers`,
+`channels_have_no_pointers`), and that a channel gives every value to one task, in the order they were sent
+(`channels_keep_order`).
 `KrakenProofs/MovedOut.lean` proves that the checker always knows where a pointer leads: every place that a usable
 variable points at is one that the checker has listed for it (`pointers_known`).
 `KrakenProofs/FnValues.lean` is about function values. A value of a function type always has a function in it that does
@@ -27,8 +29,8 @@ copying, `push`, `pop`, `take()`, `if`, `when`, `while`, a pointer to every item
 `return`, `break` and `continue` anywhere, and functions, which may call themselves. A function can also be a value: in a
 variable, a field or a list, as an argument, or as a result. `fails`, `fail`, `try` and `else err` are written with these (see "Leaving early" and
 "Errors" below). So are `for` loops, `replace`, `insert` and more (see "Loops over a list" and "List methods"). A struct can
-close itself. It also has `Mutex[T]`, `Shared[T]` and `spawn`, which the compiler doesn't have yet. Both kinds of pointer can
-be kept anywhere: in a struct, in a list, in an enum, in a `T?`, in a mutex, or behind another pointer.
+close itself. It also has `Mutex[T]`, `Shared[T]`, `Channel[T]` and `spawn`. Both kinds of
+pointer can be kept anywhere: in a struct, in a list, in an enum, in a `T?`, in a mutex, or behind another pointer.
 
 Changing something through a `&`, or copying a `&mut` or a mutex, also counts as an error when the program
 runs. So does sending a pointer to another task, or changing what is in a `Shared[T]`. So the proof shows that an
@@ -193,7 +195,9 @@ to last. `Closing.lean` has a small program for every rule below.
 
 ### `Mutex` and its guard
 
-These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` and gives a `MutexGuard[T]`.
+In the proof, `m.lock()` takes a `&Mutex[T]` and gives a `MutexGuard[T]`. Kraken has no guards. There, `m.update(f)` and
+`m.with_lock(f)` lock the mutex, call `f` with a `&mut T`, and unlock it. That is one use of these rules: nothing that `f`
+returns or keeps can point into the value.
 
 - **The guard depends on the mutex.** It has the `&` that was used to lock it. While the guard is in use, the
   mutex can't be moved, replaced, freed or borrowed with `&mut`, and neither can the struct it is in.
@@ -220,26 +224,46 @@ These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` a
   from y`, the result can be `a` if the caller passes one mutex as both `x` and `y`. The caller has to count what
   is stored in `x` before it looks at what `y` has.
 
-### `spawn`, `Shared` and `Mutex` between tasks
-
-These are the rules to build into the compiler too.
+### `spawn`, `Shared`, `Mutex` and `Channel` between tasks
 
 - **`spawn f(x)` moves `x`,** like a call does. It can't be used after that, and nothing may still point into it.
 - **No pointers.** A type can go to another task if there is no `&`, `&mut` or `MutexGuard[T]` anywhere in it: not in a
   struct, a list, a box, an enum or a `T?` either. The compiler can decide this from the type alone.
-- **`Mutex[T]` can go to another task if `T` can.** `Mutex[&str]` is fine in one task, but can't be sent.
+- **`Mutex[T]` can go to another task if `T` can.** `Mutex[&str]` is fine in one task, but can't be sent. Kraken is
+  stricter: it refuses a `Mutex` or a `Channel` with pointers in it, also in one task.
 - **`Shared[T]` needs a `T` that can go to another task.** `Shared(&s)` is an error, and so is a `Shared` of a
   `Mutex[&str]`.
 - **What is in a `Shared[T]` can only be read.** It can't be changed, replaced or moved out, and `&mut c.a` is an error.
   A mutex in it can be locked, because that only needs a `&`.
-- **`c.share()` gives another `Shared[T]`.** `.copy()` on it is an error, but `.copy()` on what is in it is fine.
+- **`c.clone_handle()` gives another `Shared[T]`.** `.copy()` on it is an error, but `.copy()` on what is in it is fine.
 - **A pointer into a `Shared[T]` depends on the variable it was made from.** With `let p = &c.name`, `spawn f(c)` ends
-  `p`, and `spawn f(c.share())` doesn't. A guard for a mutex in `c` depends on `c` in the same way.
+  `p`, and `spawn f(c.clone_handle())` doesn't. A guard for a mutex in `c` depends on `c` in the same way.
+
+- **`Channel[T]` needs a `T` that can go to another task,** and can then go to another task itself. `Channel[&str]` is an
+  error. `Channel[Channel[T]]` is fine.
+- **`c.send(v)` moves `v`.** It is gone also if the channel is closed or full, or the time is over. Then `v` is freed.
+- **`c.recv()` gives a `T?`,** and the value in it belongs to the task that got it.
+- **A `&Channel[T]` is enough** to send, receive, close the channel and get another handle. Nothing can point into a
+  channel, so these don't end any pointer.
 
 Why no two tasks can change the same data at the same time: each task has its own memory in the proof, and using
 anything else is an error. Nothing that a task sends has a pointer in it, and what is in a `Shared[T]` never changes.
 What is in a mutex is with one task at a time: the others wait until it is unlocked (`lock_waits`,
-`locked_until_unlock`).
+`locked_until_unlock`). What is in a channel isn't with any task.
+
+What a channel does, for every program, also one that the checker rejects:
+
+- What was taken out of it, and then what is still in it, is what was put in, in the same order (`channels_keep_order`). So
+  nothing gets lost in it or comes out twice.
+- It never has more values in it than it has room for (`channels_have_room`).
+- `send` waits while it is full, and `recv` while it is empty (`send_waits`, `recv_waits`). After `close_channel()` nobody
+  waits: nothing can be put in any more (`shut_drops`), and `recv` still gives what is in it (`recv_gives`), and then
+  `none` (`shut_ends`).
+- `try_send` and `try_recv` never wait. `send_timeout` and `recv_timeout` may also stop waiting at any moment, because the
+  proof has no clock.
+- `sync.wait_all(ms)` waits while another task still runs (`waitAll_waits`), and goes on when all of them are over
+  (`waitAll_ends`), or when its time is. Only the main program can wait like that. Another task that tries it stops at once
+  (`waitAll_stops`).
 
 Two tasks that wait for each other wait forever. That is a bug, but not a memory error, so it is accepted.
 
@@ -261,7 +285,8 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   put it at every place where a guard is freed.
 - **Some details of closing:**
   - Where the compiler puts the call to `close` in the C code. `closefuzz.py` compares the order with the proof.
-  - A value that closes itself can't be in a `Mutex` or a `Shared` in the proof, and a new task can't return one.
+  - A value that closes itself can't be in a `Mutex`, a `Shared` or a `Channel` in the proof, and a new task can't return
+    one. Kraken allows all of these.
   - Inside `close`, `self` has a type of its own, without the number. So a `close` that passes `&self` to a function that
     takes a `&` to the struct isn't covered.
   - A `close` that fails with an error that has to close something itself. Other errors are covered: `else err` gets them
@@ -279,7 +304,12 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   that leads back to the same mutex, that never happens.
 - **Two kinds of mutex.** The small language has a `mutex` for one task, which can have pointers in it, and a `cell` that
   other tasks can reach. Kraken has one `Mutex[T]`, which is a `cell` if `T` has no pointers.
-- `Channel[T]`, `select`, and waiting for a task to finish.
+- **When a channel is freed.** The same as for a mutex: what nobody took out isn't in any task's memory. A real program frees
+  it with the last handle.
+- **A task that crashes.** In the proof, a task that stops early ends without closing or freeing anything, and the other
+  tasks go on. In Kraken it closes what it had. `crashfuzz.py` tests that.
+- **When a task gets its turn.** The proof covers every order, but it doesn't say that a task that could go on ever does.
+- `select`.
 - **How a map is stored.** The proof has no hash table. A map is a list of keys and values, and a lookup goes
   through that list and compares the keys. `Examples.lean` and `compare.py` write `m.get(k)`, `m[k] = v` and
   `m.remove(k)` this way. `Examples.lean` also has a loop over a map, which `compare.py` doesn't make yet. So the rules for
@@ -321,7 +351,7 @@ accepts it. The proven checker should accept it too.
 - `reject` means they differ. Either the compiler has a bug, or the proven checker is too strict.
   `-s` prints a short version of the program so you can tell which.
 - `clean` means that the program ran to the end, and `stop` that it ended early, for example because an
-  index was too large. `timeout` is for a program with more steps than the test allows.
+  index was too large. `waits` is explained below. `timeout` is for a program with more steps than the test allows.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 - `fault` or `leak` next to `reject` means that the compiler accepts a program with a real memory error.
 - `SLOW proof` means that the proven checker needs over 20 seconds of computing time for that program. It says nothing about
@@ -348,6 +378,12 @@ close at the end of the statement, or leaves the function. Many of these program
 `Order.lean`, in a random form. In a sixth case, a loop or a new struct uses a list behind `m`, and `m` gets another list in
 the middle of it, often in one branch only. After that, the first list changes. The compiler once forgot there that the first
 list was still in use.
+
+About a third of the programs have tasks. They start some with `spawn`, and use channels, mutexes and `Shared` values, also in
+structs, lists and other channels: send, receive, close, lock, swap, take another handle, and point at what is in a `Shared`.
+Some of these programs try to do it with types that have pointers in them, which the compiler has to refuse. In the small
+language, all tasks run, one step at a time, and the result is that of `main`. `waits` means that `main` waits for something
+that never comes, for example because it sends to a full channel. Values that close themselves aren't sent, see above.
 
 Many programs move fields out of structs: in one branch, in both, in a loop, or right before a `break` or a `return`. Then they
 use the fields that are left, and often give the field or the whole struct a new value. `compare.py` works out which
@@ -462,6 +498,11 @@ signature. Two aren't clear yet. In both, a struct with two pointers closes itse
 other one puts its second pointer in the list behind the first one, with `replace`. None of the 13 comes from arms with `|`, from
 `else` on a pointer or from bytes.
 
+In 780 random programs for the compiler at `ada7a96`, about a third of them with tasks, 8 were rejected. All 8 run without an
+error in the small language. One showed that `compare.py` didn't know that a result can point into a `Shared`, and is accepted
+now. Four have one of these causes. Three aren't clear yet. One of those three is like the three above: a method can store a
+pointer between a list and `self`. None of the seven comes from tasks, channels, mutexes or `Shared`.
+
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 
 - Calling a function with a parameter of type `&mut Chain`, where `Chain` has a `&mut Chain?` in it.
@@ -474,6 +515,11 @@ stays locked while its items are kept. Each mistake was found within 120 program
 a function store one pointer of a struct behind the other one. With the seeds 10000 to 10119, the test rejects 59 programs of
 the compiler at `47acf9b` and 50 at `0762c9e`. 14 and nine of them have a `fault`. With the compiler at `e416ac8`, it rejects
 one safe program, and none has a `fault`.
+
+Seven rules about tasks were switched off in a copy of the compiler at `ada7a96`: no type is checked, only `spawn` or only
+`with_lock` isn't, `Shared`, `Channel` or `Mutex` isn't, or only a `&` itself is found and not one inside a struct or a list.
+For six of them, 40 programs that try such types were enough, and 8 to 26 of them were rejected. For `with_lock`, 6 of 60
+programs with tasks were. The correct compiler had none in either.
 
 The five rules for the order inside a statement were switched off in a copy of the compiler at `222d4f4`, one at a time. Each time,
 100 programs were enough to find the mistake, with at least one `fault`.
@@ -501,12 +547,13 @@ Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switc
 | --- | --- |
 | `Value.lean` | types, values, and paths into values |
 | `Lang.lean` | the language, and what running one task does |
-| `World.lean` | running many tasks, and what is in the mutexes that they share |
+| `World.lean` | running many tasks, and what is in the mutexes and channels that they share |
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
 | `TwoParts.lean` | the same for structs with two pointers into one value, where the compiler once had a bug |
 | `Lists.lean` | `for` loops, `replace` and the list methods, written with small steps, with good and bad uses of each |
 | `Slices.lean` | parts of lists, `xs[a..b]`: what is in them, and what they keep locked |
+| `Channels.lean` | programs with channels, in one task and between tasks |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
 | `Steps.lean` | the basic steps: take, store, free, make one pointer or many, `pop`, `take()`, `lock`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
@@ -527,5 +574,4 @@ Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switc
 2. Add its rule to `Check.lean`, with good and bad programs in `Examples.lean`.
 3. Run `lake build`. Lean stops at each place in the proof that has to cover the new case. A result about all programs has to
    say `[Defs]`. Without it, the result would only be about the types in `Examples.lean`, and the build stops.
-4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler. `Mutex`, `Shared` and
-   `spawn` aren't there yet, because the compiler doesn't have them.
+4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler.

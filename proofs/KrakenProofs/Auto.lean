@@ -42,7 +42,7 @@ def Ty.item : Ty → Ty
   | _ => .int
 
 def Rhs.ty (Γ : List Ty) : Rhs → Ty
-  | .int _ | .add _ _ | .len _ | .eq _ _ => .int
+  | .int _ | .add _ _ | .len _ | .eq _ _ | .send _ _ _ | .shut _ | .waitAll _ => .int
   | .new t => .own t
   | .move y | .slice y _ _ => tyAt Γ y
   | .copy pl | .clone pl | .share pl | .take _ pl => pl.ty Γ
@@ -57,6 +57,8 @@ def Rhs.ty (Γ : List Ty) : Rhs → Ty
   | .mutex t _ => .mutex t
   | .cell t _ => .cell t
   | .shared t _ => .shared t
+  | .chan t _ => .chan t
+  | .recv _ t _ => .sum .int t
   | .due f => .due f
   | .fn _ n | .recast _ n => .fn n
 

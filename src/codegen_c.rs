@@ -8248,9 +8248,10 @@ impl<'a> CGenerator<'a> {
             .and_then(|(_, args)| args.first().cloned())
     }
 
-    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`. Before it comes the
-    /// function that starts the new task, which gives everything to the handler.
-    fn emit_park(&mut self, f: &IrFunction, tls: bool) {
+    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`, or for `writing` the
+    /// same as `park_with` until there is room to write. Before it comes the function that starts the new task, which
+    /// gives everything to the handler.
+    fn emit_park(&mut self, f: &IrFunction, tls: bool, writing: bool) {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let cname = c_fn_name(&f.name);
         let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
@@ -8274,13 +8275,14 @@ impl<'a> CGenerator<'a> {
                 drops = format!("{drops};\n        {drop}");
             }
         }
+        let to_write = if writing { "_to_write" } else { "" };
         let (closed, start, keep) = if tls {
             // The handle in the arguments is still an owner, also when somebody has closed the connection.
-            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
+            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park{to_write}((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
         } else {
             let keep = "    /* Its number can already belong to something else, so the stream must not close it again. */\n    \
                         if (_reason.tag == 3) _a.stream.f_fd = -1;\n";
-            (format!("v{stream}.f_fd < 0"), format!("kr_net_park((int)v{stream}.f_fd"), keep)
+            (format!("v{stream}.f_fd < 0"), format!("kr_net_park{to_write}((int)v{stream}.f_fd"), keep)
         };
         writeln!(
             self.out,
@@ -8387,12 +8389,14 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             template,
             "std/net::TcpStream.park"
                 | "std/net::TcpStream.park_with"
+                | "std/net::TcpStream.park_writing_with"
                 | "std/net::UnixStream.park"
                 | "std/net::UnixStream.park_with"
                 | "std/tls::TlsStream.park"
                 | "std/tls::TlsStream.park_with"
+                | "std/tls::TlsStream.park_writing_with"
         ) {
-            self.emit_park(f, template.starts_with("std/tls::"));
+            self.emit_park(f, template.starts_with("std/tls::"), template.ends_with(".park_writing_with"));
             return true;
         }
 
@@ -8604,6 +8608,22 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             "std/clock::sleep_ms" => format!("    kr_time_sleep_ms(v{});", p(0)),
             "std/clock::iso_text" => format!("    return kr_time_iso_text(v{});", p(0)),
             "std/clock::http_date" => format!("    return kr_time_http_text(v{});", p(0)),
+            "std/clock::this_year" => "    return kr_time_to_date(kr_time_now_ms()).year;".to_string(),
+            "std/clock::from_date" => format!(
+                "\
+    if (v{0} < 0 || v{0} > 9999 || v{1} < 1 || v{1} > 12 || v{2} < 1 || v{2} > 31) return ({ret_ct}){{ false, 0 }};
+    if (v{3} < 0 || v{3} > 23 || v{4} < 0 || v{4} > 59 || v{5} < 0 || v{5} > 59) return ({ret_ct}){{ false, 0 }};
+    const KrDate _date = {{ v{0}, (int)v{1}, (int)v{2}, (int)v{3}, (int)v{4}, (int)v{5}, 0, 0 }};
+    int64_t _ms = 0;
+    const bool _is_date = kr_time_from_date(&_date, &_ms);
+    return ({ret_ct}){{ _is_date, _ms }};",
+                p(0),
+                p(1),
+                p(2),
+                p(3),
+                p(4),
+                p(5)
+            ),
 
             // ---- std/math ----
             "std/math::sin" => format!("    return sin(v{});", p(0)),
@@ -9103,6 +9123,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 p(1),
                 p(2)
             ),
+            "std/net::TcpStream.write_some" => {
+                let call = format!("kr_net_write_some((int)v{}->f_fd, {}, &_sent)", p(0), two_texts(p(1), p(2)));
+                sent_or_error(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
             "std/net::TcpStream.write_parts" => {
                 let call = format!("kr_net_write_parts((int)v{}->f_fd, {}, v{}, v{})", p(0), two_texts(p(1), p(2)), p(3), p(4));
                 fallible_unit(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
@@ -10251,6 +10275,10 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
         ),
         "TlsStream.write_all" => write(&format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))),
         "TlsStream.write_str" => write(&format!("v{}", p(1))),
+        "TlsStream.write_some" => {
+            let call = format!("kr_tls_write_some({}, {}, &_sent)", own("KrTls"), two_texts(p(1), p(2)));
+            sent_or_error(ret_ct, &format!("{closed} ? EBADF : {call}"))
+        }
         "TlsStream.write_parts" => {
             let call = format!("kr_tls_write_parts({}, {}, v{}, v{})", own("KrTls"), two_texts(p(1), p(2)), p(3), p(4));
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : {call}"))
@@ -10311,6 +10339,20 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     int _err = {call};
     _res.is_ok = _err == 0;
     if (_err == 0) _res.u.ok.f_fd = _fd;
+    else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// The same for `write_some`: `call` writes to `_sent` how many bytes it has sent.
+fn sent_or_error(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    size_t _sent = 0;
+    int _err = {call};
+    {ret_ct} _res;
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok = _sent;
     else _res.u.err = kr_err_text(_err);
     return _res;"
     )

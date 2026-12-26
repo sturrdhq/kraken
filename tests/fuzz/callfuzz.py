@@ -4,7 +4,7 @@ which numbers should come, from left to right, and leaves out the parts that don
 before the statement after it runs.
 Usage: callfuzz.py <kraken> <out> <seed> <count> [-v], with 100 functions for each of `count`."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
-from ask import ask,run
+from ask import ask,run, QUIET
 HEAD='''struct In { t: str, n: int, o: int?, l: [int], a: [int; 2] }
 enum E { One(int), Two(str, int), Non }
 struct N { k: int
@@ -245,7 +245,7 @@ def one(seed):
             drop.add(x[0])
         if not drop: return seed,0,0,['CAN NOT PLACE '+q.stderr[:300]],why
         cases=[c for c in cases if c[0] not in drop]
-    open(b+'.c','w').write(q.stdout); c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
+    open(b+'.c','w').write(q.stdout); c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,'-O0',b+'.c','-o',b,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,0,0,bads+['CLANG '+c.stderr[:400]],why
     x,wrong=run(b)
     if wrong: return seed,0,0,bads+[wrong],why

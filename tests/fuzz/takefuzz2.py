@@ -2,7 +2,7 @@
 it still uses the result. What the compiler accepts runs with memory checks.
 Usage: takefuzz2.py <kraken> <out> <seed> <count>, with 40 functions and 200 callers for each of `count`."""
 import sys,random,subprocess,os,re,concurrent.futures as cf
-from ask import ask,run
+from ask import QUIET,ask,lost,run
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 HEAD='''struct Pair { view: &str, owned: str }
 
@@ -362,7 +362,7 @@ def batch(seed):
         for n,c in items.items():
             src+=c+'\n'; at.append((line,n)); line+=c.count('\n')+1
         names=[n for n in items if n[0]=='c']
-        src+='fn main() {\n'+''.join(f'    print("## {c}")\n    {c}()\n' for c in names)+'}\n'
+        src+='fn main() {\n'+''.join(f'    print("## {c}")\n    {c}()\n' for c in names)+'    print("end")\n}\n'
         q,wrong=check(p+'.kr',src)
         if wrong: return seed,(0,0,0,0),wrong,msgs
         if q.returncode==0: break
@@ -384,7 +384,7 @@ def batch(seed):
     if wrong: return seed,st,wrong,msgs
     if q.returncode: return seed,st,'EMIT '+q.stderr[:500],msgs
     open(p+'.c','w').write(q.stdout)
-    c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
+    c=subprocess.run(['clang','-std=c11','-fwrapv',*QUIET,'-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,st,'CLANG '+c.stderr[:500],msgs
     q,wrong=run(p)
     if wrong: return seed,st,wrong,msgs
@@ -392,6 +392,7 @@ def batch(seed):
     elif q.returncode:
         at=[l for l in q.stdout.split('\n') if l.startswith('## ')]
         return seed,st,f'RUN {q.returncode} in {at[-1] if at else "?"} '+' '.join(l for l in q.stderr.split('\n') if 'ERROR' in l or 'panic' in l or 'runtime error' in l)[:300],msgs
+    if lost(q): return seed,st,'RUN '+lost(q),msgs
     for e in('','.c','.kr'): os.remove(p+e)
     return seed,st,'',msgs
 tot=[0]*4; allm={}; bads=[]

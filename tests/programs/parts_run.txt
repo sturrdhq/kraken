@@ -1005,3 +1005,89 @@ fn main() {
     print(hs[0].list, hs[0].item)
 }
 //> [[1, 2, 3]] [4]
+
+=== lent_doc_of_another_variable
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn put(h: &mut H from o, o: &Doc) { take(FM(a: &mut h.a, b: o)) }
+
+fn main() {
+    let mut far = str("far")
+    let mut other = str("other")
+    let mut d = Doc(text: &mut far)
+    let o = Doc(text: &mut other)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0], &o)
+    *hs[0].b.text = str("new")
+    print(hs[0].a[0], hs[0].b.text)
+}
+//> other new
+
+=== lent_doc_that_was_lent_already
+struct Doc { text: &mut str }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+    c: &Doc
+}
+
+fn take(x: FM) { x.a.push(&*x.b.text) }
+
+fn put(h: &mut H) { take(FM(a: &mut h.a, b: h.c)) }
+
+fn main() {
+    let mut far = str("far")
+    let mut other = str("other")
+    let mut d = Doc(text: &mut far)
+    let o = Doc(text: &mut other)
+    let mut hs = [H(a: [], b: &mut d, c: &o)]
+    put(&mut hs[0])
+    *hs[0].b.text = str("new")
+    print(hs[0].a[0], hs[0].b.text)
+}
+//> other new
+
+=== lent_doc_with_numbers
+struct Doc { numbers: &mut [int] }
+
+struct FM {
+    a: &mut [&str]
+    b: &Doc
+}
+
+struct H {
+    a: [&str]
+    b: &mut Doc
+}
+
+fn take(x: FM) { x.a.push(if x.b.numbers.len() > 2 { "many" } else { "few" }) }
+
+fn put(h: &mut H) { take(FM(a: &mut h.a, b: &*h.b)) }
+
+fn main() {
+    let mut far = [1, 2, 3]
+    let mut d = Doc(numbers: &mut far)
+    let mut hs = [H(a: [], b: &mut d)]
+    put(&mut hs[0])
+    *hs[0].b.numbers = [4]
+    print(hs[0].a[0], hs[0].b.numbers)
+}
+//> many [4]
