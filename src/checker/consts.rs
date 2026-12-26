@@ -472,7 +472,7 @@ impl<'p> ProgramChecker<'p> {
                     Some((Type::Int(it), ConstVal::Int(*value, false, it)))
                 }
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = match suffix {
                     Some(s) => FloatType::from_suffix(*s),
                     None => match expected {
@@ -480,13 +480,11 @@ impl<'p> ProgramChecker<'p> {
                         _ => FloatType::F64,
                     },
                 };
-                let v = if neg { -*value } else { *value };
-                if ft == FloatType::F32 && (v as f32).is_infinite() && !v.is_infinite() {
+                if ft == FloatType::F32 && single.is_infinite() {
                     self.error("float literal is too large for `f32`", span);
                     return None;
                 }
-                let stored = if ft == FloatType::F32 { (v as f32) as f64 } else { v };
-                Some((Type::Float(ft), ConstVal::Float(stored, ft)))
+                Some((Type::Float(ft), ConstVal::Float(ft.of_literal(*value, *single, neg), ft)))
             }
             Literal::Char(c) => Some((Type::Char, ConstVal::Char(*c))),
             Literal::Bool(b) => Some((Type::Bool, ConstVal::Bool(*b))),
@@ -874,14 +872,13 @@ fn eval_cast_val(src: &ConstVal, dst: &Type) -> Option<ConstVal> {
             let (m, n) = bits_to_int(extended, *dit);
             Some(ConstVal::Int(m, n, *dit))
         }
-        (ConstVal::Int(mag, neg, sit), Type::Float(ft)) => {
-            let v = if sit.is_signed() {
-                sign_extend_i128(int_to_bits(*mag, *neg, *sit), sit.bits()) as f64
-            } else {
-                *mag as f64
+        (ConstVal::Int(mag, neg, _), Type::Float(ft)) => {
+            // Straight to an `f32`, because a stop at `f64` would round twice.
+            let size = match ft {
+                FloatType::F32 => (*mag as f32) as f64,
+                FloatType::F64 => *mag as f64,
             };
-            let out = if *ft == FloatType::F32 { (v as f32) as f64 } else { v };
-            Some(ConstVal::Float(out, *ft))
+            Some(ConstVal::Float(if *neg { -size } else { size }, *ft))
         }
         (ConstVal::Float(v, _), Type::Float(ft)) => {
             let out = if *ft == FloatType::F32 { (*v as f32) as f64 } else { *v };

@@ -4161,7 +4161,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 dst
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = unwrapped {
@@ -4170,7 +4170,7 @@ impl<'a> FnLowerer<'a> {
                     FloatType::F64
                 };
                 let dst = self.new_local("_f", Type::Float(ft));
-                let v = if neg { -*value } else { *value };
+                let v = ft.of_literal(*value, *single, neg);
                 self.emit(IrInst::Const {
                     dst,
                     value: IrConst::Float(v, ft),
@@ -4233,7 +4233,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 Some((Type::Int(it), IrConst::Int(*value, neg, it)))
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = expected {
@@ -4241,8 +4241,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     FloatType::F64
                 };
-                let v = if neg { -*value } else { *value };
-                Some((Type::Float(ft), IrConst::Float(v, ft)))
+                Some((Type::Float(ft), IrConst::Float(ft.of_literal(*value, *single, neg), ft)))
             }
             Literal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
             Literal::Str(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),

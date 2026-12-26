@@ -362,7 +362,7 @@ impl<'a> FnChecker<'a> {
 
                 ExprInfo::primitive(Type::Int(target_int))
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { single, suffix, .. } => {
                 let target_float = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = unwrapped_expected {
@@ -370,7 +370,7 @@ impl<'a> FnChecker<'a> {
                 } else {
                     FloatType::F64
                 };
-                if target_float == FloatType::F32 && !(*value as f32).is_finite() {
+                if target_float == FloatType::F32 && !single.is_finite() {
                     self.error("float literal is too large for `f32`", span);
                     return ExprInfo::error();
                 }

@@ -152,6 +152,15 @@ impl FloatType {
         }
     }
 
+    /// The value of a literal with this type, from the two values that `Literal::Float` has.
+    pub fn of_literal(self, value: f64, single: f32, neg: bool) -> f64 {
+        let size = match self {
+            Self::F32 => f64::from(single),
+            Self::F64 => value,
+        };
+        if neg { -size } else { size }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "f32",

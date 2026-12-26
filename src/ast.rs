@@ -695,6 +695,8 @@ pub enum Literal {
     },
     Float {
         value: f64,
+        /// The nearest `f32` to the number in the source. It isn't always `value as f32`, which rounds twice.
+        single: f32,
         suffix: Option<FloatSuffix>,
     },
     Char(char),
@@ -872,7 +874,7 @@ fn fmt_literal(lit: &Literal) -> String {
             Some(s) => format!("{value}{}", s.as_str()),
             None => value.to_string(),
         },
-        Literal::Float { value, suffix } => match suffix {
+        Literal::Float { value, suffix, .. } => match suffix {
             Some(s) => format!("{value}{}", s.as_str()),
             None => format!("{value:?}"),
         },

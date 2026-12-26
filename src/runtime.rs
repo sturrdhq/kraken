@@ -30,6 +30,11 @@ pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
  * Kraken C11 Runtime (v0.1)
  * ============================================================================ */
 
+/* Like the flag in `c_flags`, for somebody who compiles this file with other flags. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 typedef __int128 kr_i128;
 typedef unsigned __int128 kr_u128;
 
@@ -1488,6 +1493,28 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
     if (v >= 0x1p128) return KR_U128_MAX;
     return (kr_u128)v;
 }
+
+/* `x.min(y)` and `x.max(y)`. If one of the two is a nan, the result is the other one. C leaves open whether
+ * -0.0 or 0.0 is the smaller one, and x86-64 just takes the second. On ARM it is -0.0, so it is everywhere. */
+#if defined(__aarch64__)
+#define KR_KNOWS_ZEROS true
+#else
+#define KR_KNOWS_ZEROS false
+#endif
+#define KR_MIN_MAX(name, type, bits, op, c_name)                              \
+    KR_UNUSED static inline type name(type a, type b) {                       \
+        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        bits x, y;                                                            \
+        memcpy(&x, &a, sizeof(x));                                            \
+        memcpy(&y, &b, sizeof(y));                                            \
+        x = x op y; /* a and b are equal, so only the sign of a 0 can change */ \
+        memcpy(&a, &x, sizeof(a));                                            \
+        return a;                                                             \
+    }
+KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
+KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
+KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
+KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
 
 /* ============================================================================
  * Printing Helpers (space-separated values + newline)
