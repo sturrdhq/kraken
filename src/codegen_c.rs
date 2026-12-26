@@ -2674,6 +2674,10 @@ impl<'a> CGenerator<'a> {
     }
 
     /// True if each search calls a function anyway, for the hash. Then all of the search is in there.
+    ///
+    /// For other keys, the program looks at the first 8 marks in place, at each `m[key]`. That makes reading faster: 2.7 ns,
+    /// and 3.3 ns if all of it is in the function. The price is about 155 bytes for each place: a program with 300 of them
+    /// has 77,328 bytes of machine code, and would have 30,912.
     fn hash_is_a_call(k: &Type) -> bool {
         matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
     }
