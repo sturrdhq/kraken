@@ -4,6 +4,7 @@ usage: padfuzz.py <kraken> <out> <seed> <count> [-r run the accepted ones]"""
 import concurrent.futures as cf, os, random, re, subprocess, sys
 from collections import Counter
 from ask import QUIET, ends, lost
+from jobs import JOBS
 
 TRACK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'track.h')
 HEAD = 'struct W { r: &mut [int] }\nstruct R { e: &int }\n'
@@ -107,7 +108,7 @@ def one(seed):
 if __name__ == '__main__':
     KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); RUN = '-r' in sys.argv
     os.makedirs(OUT, exist_ok=True)
-    with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
     print(dict(Counter(s.split('\n')[0][:12] for _, s in rs)), '|', len(rs), 'pairs compared')
     for seed, s in rs:
         if s not in ('refused', 'ok', 'ran', 'panic'): print(seed, s)

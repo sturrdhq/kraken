@@ -2,6 +2,7 @@
 import random,subprocess,sys,os,re,concurrent.futures as cf
 from collections import Counter
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from jobs import JOBS
 from ask import QUIET,lost
 K,out,seed,n=os.path.abspath(sys.argv[1]),os.path.abspath(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]); os.makedirs(out,exist_ok=True)
 TR=os.path.dirname(os.path.abspath(__file__))+'/track.h'
@@ -96,7 +97,7 @@ def run(b):
         if lost(a): res.append(f't{sd} '+lost(a)); continue
         res.append(f't{sd} {m[0]}' if m else ('ran' if a.returncode==0 else f't{sd} exit {a.returncode} {a.stderr[:80]}'))
     return res
-with cf.ThreadPoolExecutor(5) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     rs=list(ex.map(chk,range(seed,seed+n))); ok=[(s,b) for s,b,_ in rs if b]; print(f'{len(ok)} of {n} accepted')
     for s,_,e in rs:
         if e.startswith('CRASH'): print(s,e)

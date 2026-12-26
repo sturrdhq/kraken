@@ -10,6 +10,8 @@ also fails if no program was accepted.
 
 Each run starts from a new random seed and prints it. Pass --seed to repeat a run.
 
+Each fuzzer works on 3 programs at the same time. KRAKEN_FUZZ_JOBS=N changes that for all of them, also when one runs alone.
+
 Usage:
     python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick]
                                     [--proof PATH] [--keep-temp]
@@ -216,16 +218,58 @@ def check_crashes(out):
     return problems
 
 
-def check_stored(out, least=0.5):
-    """For storefuzz.py, which writes three programs for each choice: two safe ones and a wrong one."""
+def check_stored(out, least=0.8):
+    """For forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
     m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
     if not m:
         return ["missing summary line"]
     accepted, safe, refused, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    # About three in four safe programs are accepted, and more than half of the wrong ones have a safe twin that is accepted.
+    # More than nine in ten safe programs are accepted, and a lot fewer mean that the compiler has become stricter by accident. More than
+    # half of the wrong ones have a safe twin that is accepted.
     if accepted < safe * least or refused * 10 < safe:
         problems.append(f"only {accepted} of {safe} safe programs were accepted, and only {refused} wrong ones say something")
+    return problems
+
+
+def check_stores(out):
+    """For storefuzz.py, where about three in four safe programs are accepted."""
+    return check_stored(out, least=0.5)
+
+
+def check_rust(out):
+    """For rustfuzz.py, where every program is right in Rust too, so nearly all of them have to be accepted and print the same."""
+    m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    same, all_, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
+    if same < all_ and not problems or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_jumps(out):
+    """For jumpfuzz.py. About half of its programs are right, and one in a hundred right ones is refused only by Kraken."""
+    m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust, (\d+) are refused by both, (\d+) only by Kraken; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    same, all_, both, only, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
+    if same < all_ * 0.3 or both < all_ * 0.1 or only > all_ * 0.05 or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_split(out):
+    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right."""
+    m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    accepted, refused, tests, private, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if accepted * 3 < accepted + refused or not tests or not private or bad and not problems:
+        problems.append(m.group(0))
     return problems
 
 
@@ -483,12 +527,42 @@ def main():
         (
             "storefuzz",
             [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
-            check_stored,
+            check_stores,
         ),
         (
             "deepfuzz",
             [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 2))],
             check_deep,
+        ),
+        (
+            "forfuzz",
+            [py, os.path.join(FUZZ_DIR, "forfuzz.py"), kraken, os.path.join(tmp, "for"), str(seed), str(cnt(12, 2))],
+            check_stored,
+        ),
+        (
+            "newfuzz",
+            [py, os.path.join(FUZZ_DIR, "newfuzz.py"), kraken, os.path.join(tmp, "new"), str(seed), str(cnt(15, 2))],
+            check_stored,
+        ),
+        (
+            "jumpfuzz",
+            [py, os.path.join(FUZZ_DIR, "jumpfuzz.py"), kraken, os.path.join(tmp, "jump"), str(seed), str(cnt(12, 2))],
+            check_jumps,
+        ),
+        (
+            "libfuzz",
+            [py, os.path.join(FUZZ_DIR, "libfuzz.py"), kraken, os.path.join(tmp, "lib"), str(seed), str(cnt(6, 1))],
+            check_stored,
+        ),
+        (
+            "rustfuzz",
+            [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
+            check_rust,
+        ),
+        (
+            "splitfuzz",
+            [py, os.path.join(FUZZ_DIR, "splitfuzz.py"), kraken, os.path.join(tmp, "split"), str(seed), str(cnt(15, 4))],
+            check_split,
         ),
         (
             "callfuzz",

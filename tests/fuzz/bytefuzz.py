@@ -1,6 +1,7 @@
 """Random programs written three times: with `&str`, with `&[u8]` made by `.bytes()`, and with a `&u8` to the first byte. The
 compiler must find the same mistakes in all of them. usage: bytefuzz.py <kraken> <out> <seed> <count>"""
 import os, sys
+from jobs import JOBS
 HERE = os.path.dirname(os.path.abspath(__file__))
 src = open(os.path.join(HERE, '..', '..', 'proofs', 'compare', 'compare.py')).read()
 args = sys.argv; sys.argv = [args[0], '-b']; exec(src[:src.rindex('\nmain()')]); sys.argv = args
@@ -37,7 +38,7 @@ def make(sd):
 
 if __name__ == '__main__':
     KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(OUT, exist_ok=True)
-    with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as ex: rs = list(ex.map(make, range(SEED, SEED + COUNT)))
     for sd, w, *_ in rs:
         if w: print(sd, w)
     print(f'{sum(r[3] for r in rs)} of {COUNT} programs compared to the end, {sum(r[2] for r in rs)} versions with the same errors; {sum(bool(r[1]) for r in rs)} programs with a problem')

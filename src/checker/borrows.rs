@@ -148,13 +148,46 @@ impl<'a> FnChecker<'a> {
         !self.registry.types_behind_mut(self.param_ty(param), path).is_empty()
     }
 
+    /// The type of the variable, or of the new value, that `b` points at.
+    pub(super) fn ty_of_target<'b>(&'b self, b: &'b BorrowEntry) -> &'b Type {
+        b.new_value.as_ref().map_or(&self.vars[b.target].ty, |new| &new.ty)
+    }
+
+    /// How long the variable, or the new value, lives that `b` points at.
+    fn depth_of_target(&self, b: &BorrowEntry) -> usize {
+        b.new_value.as_ref().map_or(self.vars[b.target].declared_depth, |new| new.depth)
+    }
+
+    /// What a pointer to the new value `info` borrows: the value itself, and through it everything that the
+    /// pointers in there lead to.
+    pub(super) fn to_new_value(&self, info: &ExprInfo, mutable: bool, span: Span) -> Vec<BorrowEntry> {
+        let itself = BorrowEntry {
+            target: self.new_values,
+            fields: Vec::new(),
+            deep: true,
+            flat: !self.registry.contains_borrow(&info.ty),
+            from_mut_reborrow: false,
+            through: false,
+            several: false,
+            came_in: None,
+            // When this value closes, it can change the data that the pointers in it lead to. So they can't be
+            // used any longer than the value.
+            in_new: u8::from(self.registry.closing_of(&info.ty).changes()),
+            new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
+            // Nothing else can point at it, so it needs no lock.
+            mutable: false,
+            span,
+        };
+        info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).chain([itself]).collect()
+    }
+
     /// The types of the data at a borrow.
     pub(super) fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
         match self.stand_in_param(b.target) {
             Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
             Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
             None => {
-                let whole = &self.vars[b.target].ty;
+                let whole = self.ty_of_target(b);
                 let mut found = self.registry.types_at(whole, &b.fields);
                 if matches!(whole, Type::Ref { .. } | Type::StrView)
                     || found.contains(&Type::Unknown)
@@ -197,7 +230,7 @@ impl<'a> FnChecker<'a> {
             return types.iter().any(|t| self.points_into(holder, t));
         }
         // `b` can also stand for the data behind this variable, if it is a pointer.
-        let mut ty = &self.vars[b.target].ty;
+        let mut ty = self.ty_of_target(b);
         loop {
             if self.points_into(holder, ty) {
                 return true;
@@ -776,6 +809,8 @@ impl<'a> FnChecker<'a> {
                         through: false,
                         several: false,
                         came_in: None,
+                        in_new: 0,
+                        new_value: None,
                         mutable,
                         span,
                     },
@@ -794,6 +829,8 @@ impl<'a> FnChecker<'a> {
                         through: false,
                         several: false,
                         came_in: None,
+                        in_new: 0,
+                        new_value: None,
                         mutable,
                         span,
                     },
@@ -819,6 +856,8 @@ impl<'a> FnChecker<'a> {
                         through: true,
                         several: false,
                         came_in: None,
+                        in_new: 0,
+                        new_value: None,
                         mutable,
                         span,
                     },
@@ -840,23 +879,36 @@ impl<'a> FnChecker<'a> {
 
     /// Collects borrows stored INSIDE the data referenced by `targets` (`Place.content` in Lean).
     /// `inside` is the place read through those pointers, so a parameter's data keeps its path.
+    /// `pointer_depth` says how long the data lives that the pointers lead to.
     /// Returns `(content_borrows, max_value_depth, min_write_depth)`.
     pub(super) fn collect_content_borrows(
         &self,
         targets: &[BorrowEntry],
         inside: Option<&PlaceInfo>,
+        pointer_depth: usize,
         mark_deep: bool,
     ) -> (Vec<BorrowEntry>, usize, usize) {
         let mut out = Vec::new();
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         for b in targets {
-            if b.from_mut_reborrow || b.flat {
-                continue;
-            }
             let Some(j) = self.vars.get(b.target) else {
                 continue;
             };
+            if b.in_new > 0 {
+                // What is read is in a new value, and it leads to `b` itself.
+                let depth = match b.points_at_target() {
+                    _ if b.in_new > 1 => pointer_depth,
+                    true => self.depth_of_target(b),
+                    false => j.value_depth,
+                };
+                max_depth = max_depth.max(depth);
+                min_write_depth = min_write_depth.min(self.depth_of_target(b));
+                push_borrow_unique(&mut out, BorrowEntry { in_new: b.in_new - 1, ..b.clone() });
+            }
+            if b.from_mut_reborrow || b.flat {
+                continue;
+            }
             max_depth = max_depth.max(j.value_depth);
             min_write_depth = min_write_depth.min(j.write_depth);
             let content = match inside {
@@ -915,13 +967,19 @@ impl<'a> FnChecker<'a> {
         Some(further)
     }
 
+    /// True if the pointers that lead to `place` say what the data there borrows. A pointer that lives only
+    /// as long as this statement says so if it leads to a new value.
+    pub(super) fn knows_inside(&self, place: &PlaceInfo) -> bool {
+        place.place_depth <= self.block_depth || place.ref_targets.iter().any(BorrowEntry::leads_to_new)
+    }
+
     /// Computes the value-content lifetime depth stored inside `place` (for non-flat `&place`).
     pub(super) fn place_content_depth(&self, place: &PlaceInfo, info: &ExprInfo) -> usize {
-        if !place.through_ref || place.place_depth > self.block_depth {
+        if !place.through_ref || !self.knows_inside(place) {
             info.value_depth
         } else {
             let (_, d, _) =
-                self.collect_content_borrows(&place.ref_targets, Some(place), false);
+                self.collect_content_borrows(&place.ref_targets, Some(place), place.place_depth, false);
             d
         }
     }
@@ -940,12 +998,11 @@ impl<'a> FnChecker<'a> {
         if !place.through_ref {
             return;
         }
-        // Deref of a temporary ref (`(&Pair(a: [&local], b: 0)).a[0]`): keep its temporary borrows & depth.
-        if place.place_depth > self.block_depth {
+        if !self.knows_inside(place) {
             return;
         }
         let (content, depth, wdepth) =
-            self.collect_content_borrows(&place.ref_targets, Some(place), false);
+            self.collect_content_borrows(&place.ref_targets, Some(place), place.place_depth, false);
         info.borrowed_vars = content;
         info.value_depth = depth;
         info.write_depth = if place.ref_targets.is_empty() {
@@ -1188,6 +1245,8 @@ impl<'a> FnChecker<'a> {
                 through: false,
                 several: false,
                 came_in: None,
+                in_new: 0,
+                new_value: None,
                 mutable: true,
                 span: Span::default(),
             });
@@ -1223,7 +1282,8 @@ impl<'a> FnChecker<'a> {
 
     /// The variable that `borrows` point at but that isn't declared at `depth` or further out.
     pub(super) fn short_lived_source(&self, borrows: &[BorrowEntry], depth: usize) -> Option<VarId> {
-        let is_short = |b: &&BorrowEntry| b.points_at_target() && self.vars[b.target].declared_depth > depth;
+        let is_named = |b: &BorrowEntry| b.new_value.is_none() && b.points_at_target();
+        let is_short = |b: &&BorrowEntry| is_named(b) && self.vars[b.target].declared_depth > depth;
         borrows.iter().find(is_short).map(|b| b.target)
     }
 
