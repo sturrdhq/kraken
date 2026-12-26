@@ -4882,9 +4882,11 @@ def unread_replies(program):
 
 def waiting_limit(program):
     """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
-    after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything."""
-    with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait)]
+    after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything, and those who need the
+    most memory together lose something first."""
+    with concurrent.futures.ThreadPoolExecutor(7) as pool:
+        tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait,
+                                                        slow_uploads_stay, slow_download_stays)]
         tasks += [pool.submit(whole_or_refused, program, *case) for case in ((0, 50_001_000), (400, 50_125_600))]
         return next((task.result() for task in tasks if task.result()), None)
 
@@ -4936,6 +4938,51 @@ def large_answers_wait(program):
     for visitor in last:
         visitor.close()
     return server.stop() or problem
+
+
+def slow_uploads_stay(program):
+    # They have waited for longer than the large answers that nobody reads, but they need much less memory.
+    server = RunningServer(program, waiting=50_000_000)
+    slow = [server.connect() for _ in range(10)]
+    for visitor in slow:
+        visitor.sendall(b"POST /echo/a HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 40000\r\n\r\n" + b"x" * 20_000)
+    others = []
+    # 6 have room. The last 4 only get some when the server drops something.
+    for count in (6, 4):
+        for _ in range(count):
+            others.append(server.connect())
+            others[-1].sendall(b"GET /large/8000000 HTTP/1.0\r\n\r\n")
+        time.sleep(2.5)
+    arrived = 0
+    for visitor in slow:
+        try:
+            visitor.sendall(b"x" * 20_000)
+            arrived += receive_until_closed(visitor)[9:12] == b"200"
+        except OSError:
+            pass  # The server has dropped it.
+    for visitor in slow + others:
+        visitor.close()
+    return server.stop() or (None if arrived == 10 else f"only {arrived} of 10 slow uploads arrived while others read nothing")
+
+
+def slow_download_stays(program):
+    # The same the other way round: 250 small answers that nobody reads need more memory than this large one.
+    server = RunningServer(program, waiting=20_000_000)
+    size, others = 8_000_000, []
+    with server.connect() as slow:
+        slow.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+        got = slow.recv(100_000)
+        time.sleep(0.3)
+        for count in (250, 60):
+            for _ in range(count):
+                others.append(server.connect())
+                others[-1].sendall(b"GET /large/60000 HTTP/1.1\r\nhost: a\r\n\r\n" * 150)
+            time.sleep(2.5)
+        got += receive_all(slow)
+    for visitor in others:
+        visitor.close()
+    is_whole = got.partition(b"\r\n\r\n")[2] == some_bytes(size)
+    return server.stop() or (None if is_whole else f"a slow download got only {len(got)} bytes while others read nothing")
 
 
 def whole_or_refused(program, behind, limit):
