@@ -736,8 +736,11 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
  *   somebody who reads nothing.
  *
  * The bytes are counted from 0 when the time starts, and again after the early try. If nobody reads,
- * macOS still takes some KB about 5 seconds after the others. Together with earlier ones, they could
- * be enough for a part. */
+ * macOS still takes some more about 5 seconds after the others. Mostly that is less than 16 KB, but
+ * together with earlier ones it could be enough for a part. For a few connections it is about 1 MB at
+ * once. Then the time starts again, so on macOS somebody who reads nothing can stay about 5 seconds
+ * longer than the limit. A server in Rust gets these bytes too, and nothing tells them from those of
+ * somebody who reads. */
 typedef struct KrNetPace {
     int64_t timeout_ms;
     int64_t limit;
@@ -820,9 +823,10 @@ KR_UNUSED static int kr_net_write_some(int fd, KrStrView first, KrStrView rest, 
 
 /* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
  * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
- * take at least `part` bytes within the limit. The system can report room late, after the other side
- * has read 1 to 2 MB, so the limit has to be long enough for that. After an error, some of it may
- * have been sent, so the connection is of no more use. */
+ * take at least `part` bytes within the limit. What goes out before the early try only counts if it is
+ * a whole part, see KrNetPace. The system can report room late, after the other side has read 1 to 2 MB,
+ * so the limit has to be long enough for that. After an error, some of it may have been sent, so the
+ * connection is of no more use. */
 KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
     if (part == 0) return EINVAL;
     KrNetPace pace = kr_net_pace(part, timeout_ms);
