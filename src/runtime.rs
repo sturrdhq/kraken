@@ -137,6 +137,10 @@ KR_UNUSED KR_NOINLINE static bool kr_can_have(size_t bytes) {
     return can;
 }
 
+/* So many items fit into a list after the first `push`. Most lists stay short, so this is as little as in Rust. But the
+ * smallest block has 16 bytes, and small items fill it. */
+KR_UNUSED static inline size_t kr_first_room(size_t item) { return item < 4u ? 16u / item : item <= 1024u ? 4u : 1u; }
+
 /* The new size of a list or a text with `len` of `cap` items that needs room for `more`. If it had room before, it gets at
  * least twice as much, so that many small calls aren't slow. */
 KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) {
@@ -842,10 +846,11 @@ extern kern_return_t mach_vm_remap(
  * without a copy. A few freed ones are kept for the next large block, because
  * new pages from the system take longer than a copy into old ones.
  *
- * One case is slower than with `realloc`: a finished block of 4 to 8 MB that
- * grows once. It has to be copied. For 6 MB that takes 0.35 instead of 0.15 ms. */
-#define KR_LARGE ((size_t)(8 * 1024 * 1024))
-#define KR_KEPT 4
+ * With 8 MB here, a list that grows to that size would leave its last block of
+ * 4 MB behind. With 1 MB, building a list or a text of a few MB would take up
+ * to 50 % longer, because of the calls to the system. */
+#define KR_LARGE ((size_t)(4 * 1024 * 1024))
+#define KR_KEPT 16
 #define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
 
 typedef struct KrLarge {
@@ -2390,7 +2395,7 @@ fn main() {
                     std::thread::scope(|s| {
                         let tests = [
                             "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
-                            "large", "large-again", "large-zeros",
+                            "large", "large-once", "large-again", "large-zeros",
                         ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));

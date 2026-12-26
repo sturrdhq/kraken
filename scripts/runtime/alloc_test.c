@@ -8,6 +8,7 @@
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
  *   alloc_test large     threads grow, shrink and swap blocks of many MB
+ *   alloc_test large-once  one block grows, and leaves little behind
  *   alloc_test large-again  many blocks grow one after the other
  *   alloc_test large-zeros  the same with a new block of zeros for each size
  *
@@ -468,7 +469,7 @@ static void large_check(const Large* l, size_t size) {
 
 static size_t large_size(uint32_t* s) {
     /* Often exactly at the size where another kind of block begins, or next to it. */
-    if (next_random(s) % 4u == 0) return 8u * MIB - 1u + next_random(s) % 3u;
+    if (next_random(s) % 4u == 0) return 4u * MIB - 1u + next_random(s) % 3u;
     return 1u + (size_t)next_random(s) % (next_random(s) % 3u == 0 ? MIB : LARGE_MOST);
 }
 
@@ -525,8 +526,7 @@ static void large(void) {
     CHECK(live == (long)kept, "large: %ld bytes came from the system, %zu are kept", live, kept);
 }
 
-/* On macOS, `realloc` and `free` alone need more than 250 MB for this. */
-static void needs_little(const char* test) {
+static void needs_little(const char* test, size_t limit) {
 #if !defined(KR_SANITIZER_ACTIVE)
     struct rusage used;
     getrusage(RUSAGE_SELF, &used);
@@ -534,12 +534,28 @@ static void needs_little(const char* test) {
 #if !defined(__APPLE__)
     most *= 1024u;
 #endif
-    CHECK(most < 64u * MIB, "%s: needed %zu bytes", test, most);
+    CHECK(most < limit, "%s: needed %zu bytes", test, most);
 #else
     (void)test;
+    (void)limit;
 #endif
 }
 
+/* The bytes in use, 2 MB for the last block that was copied, and the program itself. If blocks of 4 MB still came from
+ * `malloc` on macOS, this would need 2 MB more. */
+static void large_once(void) {
+    size_t size = 8;
+    uint8_t* p = (uint8_t*)kr_xmalloc(size);
+    for (; size < 8u * MIB; size *= 2u) {
+        memset(p, 1, size);
+        p = (uint8_t*)kr_xrealloc(p, size, size * 2u);
+    }
+    memset(p, 1, 5u * MIB + MIB / 2u);
+    needs_little("large-once", 10u * MIB);
+    kr_free(p, size);
+}
+
+/* On macOS, `realloc` and `free` alone need more than 250 MB for this. */
 static void large_again(void) {
     for (size_t round = 0; round < 64u; round++) {
         size_t size = 8;
@@ -552,7 +568,7 @@ static void large_again(void) {
         memset(p, 1, 12u * MIB);
         kr_free(p, size);
     }
-    needs_little("large-again");
+    needs_little("large-again", 64u * MIB);
 }
 
 static void large_zeros(void) {
@@ -571,7 +587,7 @@ static void large_zeros(void) {
         memset(p, 255, size);
         kr_free(p, size);
     }
-    needs_little("large-zeros");
+    needs_little("large-zeros", 64u * MIB);
 }
 
 static void* kept_blocks[KEEP_STEPS];
@@ -586,10 +602,11 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "swap") == 0) swap();
     else if (strcmp(mode, "exits") == 0) exits();
     else if (strcmp(mode, "large") == 0) large();
+    else if (strcmp(mode, "large-once") == 0) large_once();
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there|large|large-once|large-again|large-zeros\n");
         return 2;
     }
     return 0;

@@ -2378,7 +2378,7 @@ impl<'a> CGenerator<'a> {
              }}\n\
              KR_UNUSED static inline void kr_list_{m}_push({list_ct}* l, {ct} val) {{\n\
              \x20   if (KR_UNLIKELY(l->len == l->cap)) {{\n\
-             \x20       size_t ncap = l->cap == 0 ? 8u : l->cap * 2u;\n\
+             \x20       size_t ncap = l->cap == 0 ? kr_first_room(sizeof({ct})) : l->cap * 2u;\n\
              \x20       l->data = kr_list_{m}_grow(l->data, l->cap, ncap);\n\
              \x20       l->cap = ncap;\n\
              \x20   }}\n\
