@@ -66,4 +66,14 @@ renew='kept=target/kept && { [ -d $kept ] || { rm -rf $kept.new && mkdir -p $kep
 git archive HEAD | tar -x -C $kept.new && mv $kept.new $kept; }; } &&
 rsync -rlpc --delete --exclude=/target --exclude=/.git ./ $kept/ && rsync -rlptc $kept/ ./'
 renew="mkdir -p target && flock target/kept.lock bash -c $(printf '%q' "$renew")"
-exec blacksmith testbox run --id "$(cat "$file")" "$renew && $(printf '%q ' "$@")"
+
+# If main moves on GitHub after a machine has started, the tool can leave out files that the machine only has in an old
+# version, without a word. So both sides compare a sum of all files before anything runs.
+sum="git ls-files -co --exclude-standard -z | xargs -0 shasum -a 256 2>/dev/null | LC_ALL=C sort -u | shasum -a 256 | cut -c1-64"
+# Starting takes a while, and the files should be read when they are sent.
+blacksmith testbox status --id "$(cat "$file")" --wait --wait-timeout 15m >/dev/null 2>&1 || true
+here=$(bash -c "$sum")
+same="[ \"\$($sum)\" = $here ] || { echo 'remote-linux.sh: the machine has other files than this folder, so nothing ran.' \
+'Either files changed here just now, or a command changed files there, or main moved after the machine started.' \\
+'Run scripts/remote-linux.sh stop and try again.' >&2; exit 3; }"
+exec blacksmith testbox run --id "$(cat "$file")" "$same; $renew && $(printf '%q ' "$@")"
