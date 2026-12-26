@@ -884,16 +884,21 @@ class Gen:
         if y: g.scopes[-1].append((y, t))
         return o + (g.clash([(y, t)] if y and t != I else [], None) if r.random() < .6 else [])
     def choice(g):
-        """A choice between pointers to two variables. One of these changes, and then the pointer is used."""
+        """A choice between pointers to two variables. One of these changes, or goes away, and then the pointer is used."""
         r = g.r; u = r.choice([u for u in g.plain if g.may(u)]); s = []; y = g.new_name(); xs = []
         t = span(u[1]) if u[0] == 'o' and u != STR and not BYTES and r.random() < .4 else ref(u)
-        for _ in 0, 1: a, x = g.val(u, 1, True); s += a + (g.fill(u[1], ('v', x), (), 1) if u[0] == 'o' else []); xs.append(x)
-        a, c = g.let(I, ('int', r.choice([0, 1]))); s += a
+        def new(): a, x = g.val(u, 1, True); xs.append(x); return a + (g.fill(u[1], ('v', x), (), 1) if u[0] == 'o' else [])
+        short = r.random() < .3   # the second one is in a block of its own
+        s += new()
+        if short: last = g.new_name(); s.append(('let', last, t, ('range', ('v', xs[0]), (), None, None) if t[0] == 'z' else ('borrow', 0, u, ('v', xs[0]), ()))); outer = s; s = []; g.scopes.append([])
+        s += new(); r.shuffle(xs); a, c = g.let(I, ('int', r.choice([0, 1]))); s += a
         def way(x, change):
             if change: a, z = g.let(mut(u), ('borrow', 1, u, ('v', x), ())); return a + [('let', y, t, ('shared', z))]
             return [('let', y, t, ('range', ('v', x), (), None, None) if t[0] == 'z' else ('borrow', 0, u, ('v', x), ()))]
         how = r.choice([(0, 0), (0, 1), (1, 0), (1, 1)]) if t != VIEW or not BYTES else (0, 0)
-        s.append(('in', y, t, [('pick', y, t, c, way(xs[0], how[0]), way(xs[1], how[1]))])); g.scopes[-1].append((y, t)); g.lent += [(('v', x), ()) for x in xs]
+        s.append(('in', y, t, [('pick', y, t, c, way(xs[0], how[0]), way(xs[1], how[1]))]))
+        if short: g.scopes.pop(); return outer + [('block', s + [('assign', last, y)])] + g.look([(last, t)])
+        g.scopes[-1].append((y, t)); g.lent += [(('v', x), ()) for x in xs]
         return s + (g.change(u, ('v', r.choice(xs)), ()) if u != I and r.random() < .8 else []) + g.look([(y, t)])
     def ordered(g):
         """One statement where the order of its parts matters: a pointer into a list is made, moved or read on the way, and the list

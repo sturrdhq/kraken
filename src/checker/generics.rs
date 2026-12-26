@@ -151,6 +151,7 @@ fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
         TypeKind::List(inner)
         | TypeKind::Array { elem: inner, .. }
         | TypeKind::Ref { inner, .. }
+        | TypeKind::CPtr { inner, .. }
         | TypeKind::Optional(inner) => walk_type(inner, r),
         TypeKind::Map(k, v) => {
             walk_type(k, r);
@@ -466,14 +467,14 @@ pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
         Item::Enum(e) => &e.type_params,
-        Item::Fn(_) | Item::Const(_) | Item::Test(_) => &[],
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => &[],
     }
 }
 
 fn type_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
-        Item::Fn(_) | Item::Const(_) | Item::Test(_) => None,
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => None,
     }
 }
 
@@ -520,6 +521,10 @@ fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
         Type::Map(k, v) => TypeKind::Map(inner(k), inner(v)),
         Type::Optional(t) => TypeKind::Optional(inner(t)),
         Type::Ref { mutable, inner: t } => TypeKind::Ref {
+            mutable: *mutable,
+            inner: inner(t),
+        },
+        Type::CPtr { mutable, inner: t } => TypeKind::CPtr {
             mutable: *mutable,
             inner: inner(t),
         },
@@ -625,6 +630,11 @@ fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
             mutable: *op == UnaryOp::RefMut,
             inner: inner(e)?,
         },
+        // `*mut T` is in `TypeArgs`, because it can't be a value.
+        ExprKind::Unary { op: UnaryOp::Deref, expr: e } => TypeKind::CPtr {
+            mutable: false,
+            inner: inner(e)?,
+        },
         ExprKind::Index { object, index } => generic(object, vec![expr_to_type(index)?])?,
         ExprKind::TypeArgs { object, args } => generic(object, args.clone())?,
         ExprKind::Field { object, field } => {
@@ -654,6 +664,13 @@ pub(crate) fn bracket_types(expr: &Expr) -> Option<(&Expr, Vec<TypeExpr>)> {
         ExprKind::TypeArgs { object, args } => Some((object, args.clone())),
         _ => None,
     }
+}
+
+fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("cannot send `{ty}` across tasks"), span)
+        .with_code("c-pointer-in-task")
+        .with_note(format!("`{ty}` contains a C pointer, and many C libraries don't work with several tasks at once"))
+        .with_help("make the value in the task that uses it")
 }
 
 fn cannot_send(ty: &Type, span: Span) -> Diagnostic {
@@ -692,6 +709,7 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
         TypeKind::List(t)
         | TypeKind::Array { elem: t, .. }
         | TypeKind::Ref { inner: t, .. }
+        | TypeKind::CPtr { inner: t, .. }
         | TypeKind::Optional(t) => mentions(t, params),
         TypeKind::Map(k, v) => mentions(k, params) || mentions(v, params),
         TypeKind::Fn(f) => f.types().any(|t| mentions(t, params)),
@@ -759,7 +777,7 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return false,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return false,
         };
         let is_it = self
             .templates
@@ -821,6 +839,7 @@ impl<'p> ProgramChecker<'p> {
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
+            | TypeKind::CPtr { inner: t, .. }
             | TypeKind::Optional(t) => self.write_out_types_in(t),
             TypeKind::Map(k, v) => {
                 self.write_out_types_in(k);
@@ -904,6 +923,7 @@ impl<'p> ProgramChecker<'p> {
                     type_params: Vec::new(),
                     fields,
                     methods: Vec::new(),
+                    is_c: s.is_c,
                     span: s.span,
                 };
                 self.as_version(&env, &name, origin, |me| me.resolve_fields(&decl));
@@ -931,7 +951,7 @@ impl<'p> ProgramChecker<'p> {
                 self.as_version(&env, &name, origin, |me| me.resolve_variants(&decl));
                 Item::Enum(decl)
             }
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
@@ -1037,12 +1057,19 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        for arg in &args {
-            if !arg.is_error()
-                && !self.registry.mentions_stand_in(arg)
-                && self.registry.contains_borrow(arg)
-            {
-                self.report(cannot_send(arg, origin));
+        self.check_can_be_sent(&args, origin);
+    }
+
+    /// Reports the types whose values can't go to another task.
+    fn check_can_be_sent(&mut self, types: &[Type], origin: Span) {
+        for ty in types {
+            if ty.is_error() || self.registry.mentions_stand_in(ty) {
+                continue;
+            }
+            if self.registry.contains_borrow(ty) {
+                self.report(cannot_send(ty, origin));
+            } else if self.registry.holds_c_pointer(ty) {
+                self.report(cannot_send_c(ty, origin));
             }
         }
     }
@@ -1060,14 +1087,7 @@ impl<'p> ProgramChecker<'p> {
             | "std/net::UnixStream.park_with"
             | "std/tls::TlsStream.park_with"
             | "std/tls::TlsStream.park_writing_with" => {
-                for arg in args {
-                    if !arg.is_error()
-                        && !self.registry.mentions_stand_in(arg)
-                        && self.registry.contains_borrow(arg)
-                    {
-                        self.report(cannot_send(arg, origin));
-                    }
-                }
+                self.check_can_be_sent(args, origin);
             }
             // After a crash, the caller goes on, and it must not see something that is half changed.
             "std/sync::catch_panic" | CATCH_PANIC_ONLY => {
@@ -1200,7 +1220,7 @@ impl<'p> ProgramChecker<'p> {
                 Item::Fn(f) => std::slice::from_mut(f),
                 Item::Struct(s) => &mut s.methods,
                 Item::Enum(e) => &mut e.methods,
-                Item::Const(_) => continue,
+                Item::Const(_) | Item::Extern(_) => continue,
                 Item::Test(t) => {
                     let key = TestDecl::fn_key(test_idx);
                     test_idx += 1;
@@ -1612,6 +1632,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             (TypeKind::Ref { inner, .. }, Type::Ref { inner: t, .. }) => self.fit(inner, t, params, found),
+            (TypeKind::CPtr { inner, .. }, Type::CPtr { inner: t, .. }) => self.fit(inner, t, params, found),
             (TypeKind::Ref { inner, .. }, Type::StrView) => self.fit(inner, &Type::Str, params, found),
             (TypeKind::Ref { inner, .. }, t) => self.fit(inner, t, params, found),
             (TypeKind::Optional(inner), Type::Optional(t)) => self.fit(inner, t, params, found),
@@ -1765,6 +1786,7 @@ impl<'a> FnChecker<'a> {
             TypeKind::Array { elem, len } => Type::Array(part(elem)?, *len),
             TypeKind::Optional(t) => Type::Optional(part(t)?),
             TypeKind::Ref { mutable, inner } => Type::make_ref(*mutable, *part(inner)?),
+            TypeKind::CPtr { mutable, inner } => Type::CPtr { mutable: *mutable, inner: part(inner)? },
             TypeKind::Map(k, v) => Type::Map(part(k)?, part(v)?),
             TypeKind::Fn(f) => {
                 let params: Option<Vec<Type>> = f.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
@@ -1877,6 +1899,7 @@ impl<'a> FnChecker<'a> {
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
+            | TypeKind::CPtr { inner: t, .. }
             | TypeKind::Optional(t) => self.need_types_in(t),
             TypeKind::Map(k, v) => {
                 self.need_types_in(k);
@@ -2313,6 +2336,13 @@ impl<'a> FnChecker<'a> {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
+        if self.registry.c_functions.contains(&sig.name) {
+            let found = Diagnostic::error(format!("the C function `{}` can only be called", sig.name), span)
+                .with_code("not-a-value")
+                .with_help("write a function of Kraken that calls it, and use that one as the value");
+            self.report(found);
+            return ExprInfo::error();
+        }
         if !self.registry.type_says_all(sig) {
             let name = &sig.name;
             let note = format!(

@@ -4302,8 +4302,8 @@ def refused(kraken, folder, name, code, want):
 class RunningServer:
     """Runs fuzz_server.kr. The times are in milliseconds."""
 
-    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None):
-        command = [program, *map(str, (read, write, shutdown, most))]
+    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None, tasks=None):
+        command = [program, *map(str, (read, write, shutdown, most) + ((tasks,) if tasks else ()))]
         if files:
             command = ["sh", "-c", f'ulimit -n {files}; exec "$0" "$@"', *command]
         self.has_leaks = program.endswith("-leaks")
@@ -4746,6 +4746,111 @@ def steady_visitor(program):
     return server.stop() or problem
 
 
+def stuck_visitors(program):
+    """Visitors who begin a request and then send nothing must not keep the others out, however many they are. Here only
+    5 tasks can live at once, so that a few visitors are enough on every computer."""
+    head, last = b"POST /echo/a HTTP/1.1\r\nhost: a\r\n", b"connection: close\r\n"
+    # What they send at first, and what is missing.
+    kinds = {
+        "a part of the first line": (b"PO", head[2:] + last + b"content-length: 3\r\n\r\nabc"),
+        "a part of a header": (head + b"x-some: th", b"ing\r\n" + last + b"content-length: 3\r\n\r\nabc"),
+        "a part of the body": (head + last + b"content-length: 3\r\n\r\na", b"bc"),
+        "a part of a chunk": (head + last + b"transfer-encoding: chunked\r\n\r\n3\r\nab", b"c\r\n0\r\n\r\n"),
+        "an empty line": (b"\r\n", head + last + b"content-length: 3\r\n\r\nabc"),
+        "a question": (head + last + b"expect: 100-continue\r\ncontent-length: 3\r\n\r\n", b"abc"),
+    }
+    server = RunningServer(program, tasks=5)
+    normal, problem, stuck = b"GET /echo/b HTTP/1.0\r\n\r\n", None, []
+    for name, (first, rest) in kinds.items():
+        for _ in range(12):
+            stuck.append((name, rest, server.connect()))
+            stuck[-1][2].sendall(first)
+        try:
+            if not server.ask(normal).endswith(b"GET b  127.0.0.1 0\n"):
+                problem = f"a wrong answer while others have only sent {name}"
+        except OSError as err:
+            problem = f"no answer while others have only sent {name}: {err}"
+        if problem:
+            server.process.kill()
+            return problem
+    # The rest arrives in two pieces with a pause, so each of them has to wait twice.
+    for _, rest, visitor in stuck:
+        visitor.sendall(rest[:1])
+    time.sleep(0.1)
+    for name, rest, visitor in stuck:
+        visitor.sendall(rest[1:])
+        got = receive_all(visitor)
+        visitor.close()
+        if not got.endswith(b"POST a  127.0.0.1 3\nabc") or got.count(b" 200 OK\r\n") != 1:
+            problem = f"a wrong answer after {name}: {got[:300]}"
+    # Visitors who don't close after the last answer. The server waits 1 second for them. If each of them kept a task
+    # for so long, this would take 75 seconds.
+    quiet = []
+    for _ in range(300):
+        quiet.append(server.connect())
+        quiet[-1].sendall(normal)
+    start = time.monotonic()
+    server.ask(normal)
+    if time.monotonic() - start > 40:
+        problem = problem or "visitors who don't close keep the others out"
+    for visitor in quiet:
+        visitor.close()
+    return server.stop() or problem
+
+
+def stop_after_empty_lines(program):
+    """Somebody who has only sent an empty line has no request, so the server doesn't wait for one when it stops."""
+    server = RunningServer(program, shutdown=20_000)
+    visitors = [server.connect() for _ in range(20)]
+    server.count()
+    # It finds the empty lines and the signal at the same time.
+    server.process.send_signal(signal.SIGSTOP)
+    for visitor in visitors:
+        visitor.sendall(b"\r\n")
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGTERM)
+    server.process.send_signal(signal.SIGCONT)
+    problem = server.end()
+    for visitor in visitors:
+        visitor.close()
+    return problem
+
+
+def last_answers_at_stop(program):
+    """Visitors have 1 second to read their last answer, also if the server has to stop in this time."""
+    want = some_bytes(300_000)
+    for _ in range(20):
+        server = RunningServer(program)
+        visitors, got = [server.connect() for _ in range(10)], []
+        start = time.monotonic()
+        for visitor in visitors:
+            visitor.sendall(b"GET /large/300000 HTTP/1.0\r\n\r\n")
+        firsts = [visitor.recv(1000) for visitor in visitors]
+        time.sleep(0.2)
+        server.process.send_signal(signal.SIGTERM)
+        time.sleep(0.1)
+        for first, visitor in zip(firsts, visitors):
+            try:
+                # If the connection is closed already, this makes the system throw away what they haven't read.
+                visitor.sendall(b"x")
+                time.sleep(0.01)
+                got.append(first + receive_all(visitor))
+            except OSError as err:
+                got.append(str(err).encode())
+        took = time.monotonic() - start
+        for visitor in visitors:
+            visitor.close()
+        problem = server.end()
+        if problem:
+            return problem
+        if all(answer.partition(b"\r\n\r\n")[2] == want for answer in got):
+            return None
+        # Otherwise this program was too slow itself.
+        if took < 0.9:
+            return f"the server stopped, and visitors got only {sorted(map(len, got))} bytes of their last answer"
+    return "the computer is too busy for this test"
+
+
 def resident_bytes(pid):
     if sys.platform == "linux":
         with open(f"/proc/{pid}/statm") as f:
@@ -5141,6 +5246,9 @@ def main():
             jobs[f"crowded server ({kind})"] = pool.submit(crowded_server, program)
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
+            jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
+            jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
+            jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)
             jobs[f"quiet visitors ({kind})"] = pool.submit(quiet_visitors, program)
             if kind == "fast":

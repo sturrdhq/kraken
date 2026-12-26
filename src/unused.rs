@@ -47,6 +47,8 @@ impl<'a> Search<'a> {
         match ty {
             Type::Struct(name) | Type::Enum(name) => self.named_type(name),
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Range(inner) => self.ty(inner),
+            // Only C knows what is behind it, or it is a number or another pointer.
+            Type::CPtr { .. } => {}
             Type::Ref { inner, .. } => self.ty(inner),
             Type::Map(first, second) | Type::Fallible { ok: first, err: second } => {
                 self.ty(first);
