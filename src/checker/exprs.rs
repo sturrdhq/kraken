@@ -1293,7 +1293,7 @@ impl<'a> FnChecker<'a> {
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            leaves = arms.iter().map(|arm| self.left_by(arm, arms, edef)).collect();
+            leaves = arms.iter().enumerate().map(|(i, arm)| self.left_by(arm, &arms[..i], edef)).collect();
             if leaves.iter().any(Option::is_none) {
                 let place = scr_info.place.as_ref().filter(|place| !place.through_ref);
                 let kept = place.and_then(|place| place.root).map(|root| (root, self.vars[root].clone()));
@@ -1695,8 +1695,9 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// What `arm` leaves in an enum that is matched by value. `None` if it takes something out of it.
-    fn left_by(&self, arm: &WhenArm, arms: &[WhenArm], edef: &EnumDef) -> Option<Left> {
+    /// What `arm`, which comes after the arms `before`, leaves in an enum that is matched by value. `None` if it takes
+    /// something out of it.
+    fn left_by(&self, arm: &WhenArm, before: &[WhenArm], edef: &EnumDef) -> Option<Left> {
         let variant = |name: &str| edef.variants.iter().find(|v| v.name == name);
         let field_moves = |name: &str, i: usize| {
             variant(name).and_then(|v| v.fields.get(i)).is_some_and(|(_, ty, _)| !self.registry.is_auto_copy(ty))
@@ -1706,10 +1707,10 @@ impl<'a> FnChecker<'a> {
         }
         let in_pattern = |p: &Pattern, name: &str| matches!(p, Pattern::Variant { name: n, .. } if n.name == name);
         let has_wildcard = arm.patterns().any(|p| matches!(p, Pattern::Wildcard(_)));
-        // A `_` stands for every variant that no arm names.
+        // A `_` stands for every variant that no arm before it names.
         let is_here = |name: &str| {
             arm.patterns().any(|p| in_pattern(p, name))
-                || has_wildcard && !arms.iter().flat_map(WhenArm::patterns).any(|p| in_pattern(p, name))
+                || has_wildcard && !before.iter().flat_map(WhenArm::patterns).any(|p| in_pattern(p, name))
         };
         let left = edef.variants.iter().filter(|v| is_here(&v.name)).flat_map(|v| &v.fields).map(|(_, ty, _)| ty);
         let left: Vec<&Type> = left.collect();
