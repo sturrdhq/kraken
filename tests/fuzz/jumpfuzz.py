@@ -151,7 +151,12 @@ class Program:
         if w == 2:
             c, c2 = self.int(d - 1); (k, s), (k2, s2), (k3, s3) = self.branches(make, make, make)
             return f'(when {c} {{ 1 | 2 {{ {k} }} 4 {{ {k2} }} _ {{ {k3} }} }})', f'(match {c2} {{ 1 | 2 => {{ {s} }} 4 => {{ {s2} }} _ => {{ {s3} }} }})'
-        v = self.name('b'); k, s = self.note(d - 1); k2, s2 = self.within([v], make); return f'{{ let mut {v} = {k}; {k2} }}', f'{{ let mut {v} = {s}; {s2} }}'
+        v = self.name('b'); k, s = self.note(d - 1)
+        if r.random() < .5:
+            # `if let x = value; condition` is the same as a block with a `let` and an `if`. The condition can use the variable, and move it.
+            def both(): c, c2 = self.bool(d - 1); (k, s), (k2, s2) = self.branches(make, make); return f'{c} {{ {k} }} else {{ {k2} }}', f'if {c2} {{ {s} }} else {{ {s2} }}'
+            k2, s2 = self.within([v], both); return f'(if let mut {v} = {k}; {k2})', f'{{ let mut {v} = {s}; {s2} }}'
+        k2, s2 = self.within([v], make); return f'{{ let mut {v} = {k}; {k2} }}', f'{{ let mut {v} = {s}; {s2} }}'
 
     def note(self, d):
         """A value of the type `Note`."""
@@ -202,9 +207,12 @@ class Program:
         elif w == 14 and self.lists: x = self.name('x'); v = r.choice(self.lists); self.block(f'for {x} in &{v} {{', f'for {x} in &{v} {{', True, notes=[x], fixed=[v] if r.random() < .95 else []); self.line('}', '}')
         elif w == 15: self.while_(d)
         elif w < 18:
-            c, c2 = self.bool(d); before = set(self.gone); self.block(f'if {c} {{', f'if {c2} {{'); one = self.gone; self.gone = before
+            # Half of them have a variable in front of the condition, which is there until the last `}`.
+            v = self.name('a') if r.random() < .5 else ''; notes = list(self.notes); front = ''
+            if v: k, s = self.note(d); front = f'let mut {v} = {k}; '; self.line('', f'{{ let mut {v} = {s};'); self.notes.append(v)
+            c, c2 = self.bool(d); before = set(self.gone); self.block(f'if {front}{c} {{', f'if {c2} {{'); one = self.gone; self.gone = before
             if r.random() < .6: self.block('} else {', '} else {')
-            self.gone = self.gone | one; self.line('}', '}')
+            self.gone = self.gone | one; self.line('}', '} }' if v else '}'); self.notes = notes
         elif w == 18:
             c, c2 = self.int(d); before = set(self.gone); self.line(f'when {c} {{', f'match {c2} {{'); self.depth += 1; self.block('1 | 2 {', '1 | 2 => {'); one = self.gone; self.gone = before; self.line('}', '}')
             self.block('_ {', '_ => {'); self.line('}', '}'); self.gone |= one; self.depth -= 1; self.line('}', '}')

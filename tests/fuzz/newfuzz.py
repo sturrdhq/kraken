@@ -100,7 +100,8 @@ STEPS = {
 }
 # These change nothing about the value.
 WRAPS = ['same(E)', 'same({ let q = E; q })', '(if yes() { E } else { E })', '(yes() ? E : E)', 'Two(v: E, w: 1).v', '([E].pop() else { return })', '(may(E) else { return })',
-         '(try_it(E) else { return })', '(try try_it(E))', '(try_it(E) else err { fail err })', '(may(E) else { fail f"nothing {1 + 1}" })', '(when Ex.Has(E) { Has(q) { q } Nil { return } })', '{ let X = E; {', 'if yes() { let X = E; {']
+         '(try_it(E) else { return })', '(try try_it(E))', '(try_it(E) else err { fail err })', '(may(E) else { fail f"nothing {1 + 1}" })', '(when Ex.Has(E) { Has(q) { q } Nil { return } })', '{ let X = E; {', 'if yes() { let X = E; {',
+         'if let X = E; yes() {', 'if let X = E; !yes() { } else {', '(if let q = E; yes() { q } else { return })', '(if let n = 1; n > 0 { E } else { return })']
 # How a function gives the value E back: what comes after the type, what its body does, and what the caller writes around the call. After
 # `fail` the value is the error, so it has a name in the block of the caller.
 LEAVES = {
@@ -146,6 +147,9 @@ KEPT = {
 TEXT = 'the first text that goes to the heap'
 READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 'let k = [K, "x"]; C; print("<", k[0])', 'let k = Sx(v: K); C; print("<", k.v)',
          'let k = Two(v: K, w: I); print("<", k.v)', 'let k = [K: I]; for y in k { print("<", y) }', 'At(t: K).show(I)', 'if K != f"{(I)}" { print("<", "' + TEXT + '") }',
+         # A variable in front of a condition. The change is in the condition or in one of the blocks.
+         'if let k = K; (I) >= 0 { print("<", k) }', 'if let k = K; (I) < 0 { } else { print("<", k) }', 'if let k = K; yes() { C; print("<", k) }', 'if let k = [K]; !yes() { } else if (I) >= 0 { print("<", k[0]) }',
+         'print("<", (if let k = K; (I) >= 0 { k } else { "" }))', 'if let k = K; k.starts_with("the") { let n = I; print("<", k); m += n - n }',
          # The text methods and `when` over a text, with the change in an argument, or with a part of the text that is kept.
          'print("<", K.replace("zz", f"{(I)}"[..]))', 'print("<", K.replace(keep("zz", I), ""))', 'print("<", [K, keep("", I)].join(""))', 'print("<", [K, ""].join(keep("", I)))',
          'print("<", K.split(keep("zz", I))[0])', 'let k = K.trim(); C; print("<", k)', 'let k = K.split("zz"); C; print("<", k[0])', 'let k = K.lines(); C; for y in k { print("<", y) }',
@@ -156,7 +160,8 @@ READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 
 # A branch in which the value E gets the name X, and B is what leaves it. The first two need an enum. `$` is what the other branch gives.
 BRANCHES = ['(when E { Has(X) { B } Nil { $ } })', '(when E { Nil { return } Has(X) { let b = B; b } })', '(when Ex.Has(E) { Has(X) { B } Nil { $ } })', '(when Ex.Has(E) { Nil { $ } Has(X) { let b = B; b } })',
             '(when Ex.Has(Ex.Has(E)) { Has(o) { when o { Has(X) { B } Nil { $ } } } Nil { $ } })', '{ let X = E; B }', '(if yes() { let X = E; B } else { $ })', '(yes() ? { let X = E; B } : $)', '(when m { 0 { let X = E; B } _ { $ } })',
-            '(yes() ? (when Ex.Has(E) { Has(X) { B } Nil { $ } }) : $)', '(when (may(Ex.Has(E)) else { return }) { Has(X) { B } Nil { $ } })']
+            '(yes() ? (when Ex.Has(E) { Has(X) { B } Nil { $ } }) : $)', '(when (may(Ex.Has(E)) else { return }) { Has(X) { B } Nil { $ } })', '(if let X = E; yes() { B } else { $ })', '(if let X = E; !yes() { $ } else { B })',
+            '(if let n = 0; n > 0 { $ } else if let X = E; n == 0 { B } else { $ })']
 # More readers for what comes out of a branch.
 DIRECT = ['show(K, I)', 'print("<", K)', 'print("<", same(K))', 'print("<", (yes() ? K : ""))', 'for c in K { if c == \'t\' { print("<", "' + TEXT + '") }; break }', 'if K == "' + TEXT + '" { print("<", "' + TEXT + '") }', 'let k = [K]; print("<", k[0])']
 
@@ -201,7 +206,7 @@ def pick(r):
     c['last'] = r.choice(LAST[:1] * 5 + LAST[1:])
     # `state` is what comes after each step: is it a pointer, and does it have a name? A pointer without one leads into a new value that is
     # gone at the end of the statement, so no variable can keep it. `twice` is a pointer to a `&str`.
-    steps = []; of = []; pointer = twice = False; named = c['made'] != 'here' and LEAVES[c['leave']][0] == 'fails'; states = [(pointer, named)]; short = lambda s: 'let ' in s or 'q }' in s or 'if ' in s
+    steps = []; of = []; pointer = twice = False; named = c['made'] != 'here' and LEAVES[c['leave']][0] == 'fails'; states = [(pointer, named)]; short = lambda s: 'let ' in s or 'q }' in s or 'if ' in s   # `if let X = E; ..` too
     for at, l in enumerate(layers):
         # An `else` on something that can fail and is an optional too would have two meanings.
         for w in r.choices([w for w in WRAPS if l != 'optional' or 'try_it(E) else' not in w], k=r.choice([0, 0, 0, 1, 1, 2])):
