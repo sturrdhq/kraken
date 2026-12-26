@@ -262,6 +262,16 @@ impl<'a> FnChecker<'a> {
                 true
             }
 
+            StmtKind::Break | StmtKind::Continue if self.condition_at == Some(self.loop_frames.len()) => {
+                let jump = if matches!(stmt.kind, StmtKind::Break) { "break" } else { "continue" };
+                let form = "while true { let x = f(n) else { break }; if !(x > 3) { break }; .. }";
+                let found = Diagnostic::error(format!("`{jump}` in the condition of a `while`"), stmt.span)
+                    .with_code("outside-loop")
+                    .with_help(format!("move it into the loop: `{form}`"));
+                self.report(found);
+                true
+            }
+
             StmtKind::Break => {
                 self.leave_round(false, stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
@@ -624,10 +634,11 @@ impl<'a> FnChecker<'a> {
                 break;
             }
             self.restore_vars(iter_entry.clone());
-            self.start_round();
 
             let open = self.temp_count;
+            let around = self.condition_at.replace(self.loop_frames.len());
             let mut cond_info = self.check_expr(cond, Some(&Type::Bool));
+            self.condition_at = around;
             self.needs_value(&mut cond_info, cond);
             self.close_temps(open);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
@@ -641,6 +652,7 @@ impl<'a> FnChecker<'a> {
             cond_end.truncate(entry_len);
             last_cond_state = cond_end;
 
+            self.start_round();
             let (_, body_div) = self.check_block(body, None, false);
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();
