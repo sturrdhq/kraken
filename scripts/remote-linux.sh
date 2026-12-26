@@ -50,4 +50,13 @@ if [ ! -f "$file" ]; then
     [ -n "$id" ] || { printf 'No machine: %s\n' "$started" >&2; exit 1; }
     printf '%s\n' "$id" > "$file"
 fi
-exec blacksmith testbox run --id "$(cat "$file")" "$(printf '%q ' "$@")"
+
+# Cargo goes by the time of a file, and each sync can give the files the times they have here. The machine has already
+# built main by then, so an older file would count as built, and main would be tested instead. So target/kept has a copy
+# of the files, where a file only gets a new time when its content changes. It begins with main, and before each command
+# the files get their times from there. Only run one command at a time on a machine.
+renew='kept=target/kept && { [ -d $kept ] || { rm -rf $kept.new && mkdir -p $kept.new &&
+git archive HEAD | tar -x -C $kept.new && mv $kept.new $kept; }; } &&
+rsync -rlpc --delete --exclude=/target --exclude=/.git ./ $kept/ && rsync -rlptc $kept/ ./'
+renew="mkdir -p target && flock target/kept.lock bash -c $(printf '%q' "$renew")"
+exec blacksmith testbox run --id "$(cat "$file")" "$renew && $(printf '%q ' "$@")"
