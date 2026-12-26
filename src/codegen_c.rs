@@ -8363,7 +8363,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 "\
     {ret_ct} _res;
     KrStr _out = {{ NULL, 0, 0 }};
-    int _err = kr_fs_read_text(v{}, (size_t)64u << 20, &_out);
+    int _err = kr_fs_read_text(v{}, SIZE_MAX, &_out);
     if (_err != 0) {{
         kr_str_drop(&_out);
         _res.is_ok = false;
@@ -8379,7 +8379,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 "\
     {ret_ct} _res;
     KrStr _out = {{ NULL, 0, 0 }};
-    int _err = kr_fs_read(v{}, (size_t)64u << 20, &_out);
+    int _err = kr_fs_read(v{}, SIZE_MAX, &_out);
     if (_err != 0) {{
         kr_str_drop(&_out);
         _res.is_ok = false;
@@ -8391,6 +8391,12 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/fs::open" => fallible_fd(&ret_ct, &format!("kr_fs_open_read(v{}, &_fd)", p(0))),
+            "std/fs::File.read" => {
+                let call = format!("kr_fs_read_next((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
+                read_piece(&ret_ct, p(0), p(1), &call)
+            }
+            "std/fs::File.close" => format!("    int _fd = (int)v{}.f_fd;\n    kr_sys_close(&_fd);", p(0)),
             "std/fs::write_file" => format!(
                 "\
     {ret_ct} _res;
@@ -8773,33 +8779,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 p(0),
                 p(1)
             ),
-            "std/net::TcpStream.read" | "std/net::UnixStream.read" => format!(
-                "\
-    {ret_ct} _res;
-    if (v{0}->f_fd < 0) {{
-        _res.is_ok = false;
-        _res.u.err = kr_err_text(EBADF);
-        return _res;
-    }}
-    KrStr _tmp = {{ v{1}->data, v{1}->len, v{1}->cap }};
-    size_t _got = 0;
-    int _err = kr_net_read((int)v{0}->f_fd, &_tmp, v{2}, v{3}, &_got);
-    v{1}->data = _tmp.ptr;
-    v{1}->len = _tmp.len;
-    v{1}->cap = _tmp.cap;
-    if (_err != 0) {{
-        _res.is_ok = false;
-        _res.u.err = kr_err_text(_err);
-        return _res;
-    }}
-    _res.is_ok = true;
-    _res.u.ok = _got;
-    return _res;",
-                p(0),
-                p(1),
-                p(2),
-                p(3)
-            ),
+            "std/net::TcpStream.read" | "std/net::UnixStream.read" => {
+                let call = format!("kr_net_read((int)v{}->f_fd, &_tmp, v{}, v{}, &_got)", p(0), p(2), p(3));
+                read_piece(&ret_ct, p(0), p(1), &call)
+            }
             "std/net::TcpStream.write_all" | "std/net::UnixStream.write_all" => format!(
                 "\
     {ret_ct} _res;
@@ -10020,7 +10003,7 @@ fn fallible_bytes(ret_ct: &str, call: &str) -> String {
     fallible_out(ret_ct, call, "(KrList_u8){ _out.ptr, _out.len, _out.cap }")
 }
 
-/// The same for one that returns a struct with only a socket, which `call` writes to `_fd`.
+/// The same for one that returns a struct with only the number of an open file, which `call` writes to `_fd`.
 fn fallible_fd(ret_ct: &str, call: &str) -> String {
     format!(
         "\
@@ -10030,6 +10013,34 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     _res.is_ok = _err == 0;
     if (_err == 0) _res.u.ok.f_fd = _fd;
     else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// Reads from the open file or connection `v{from}` to the end of the list `v{to}`: `call` adds the bytes to `_tmp` and
+/// writes their number to `_got`.
+fn read_piece(ret_ct: &str, from: usize, to: usize, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    if (v{from}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    KrStr _tmp = {{ v{to}->data, v{to}->len, v{to}->cap }};
+    size_t _got = 0;
+    int _err = {call};
+    v{to}->data = _tmp.ptr;
+    v{to}->len = _tmp.len;
+    v{to}->cap = _tmp.cap;
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _got;
     return _res;"
     )
 }
