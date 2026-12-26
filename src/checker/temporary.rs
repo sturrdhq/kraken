@@ -1,0 +1,183 @@
+//! What the error says when a variable gets a pointer to a new value that no variable keeps, as in
+//! `let args = os.args().get(1) else { .. }`.
+
+use super::*;
+use crate::names::module_of;
+
+impl<'a> FnChecker<'a> {
+    /// The error for `let name = value`, where `value` points at something that is gone after the statement.
+    pub(super) fn borrowed_temporary(&mut self, name: &Ident, mutable: bool, value: &'a Expr) -> Diagnostic {
+        let code = "borrowed-temporary";
+        let Some(new) = self.temporary_in(value) else {
+            return Diagnostic::error("cannot borrow a temporary value", value.span)
+                .with_code(code)
+                .with_help("bind the value to a variable with `let` first");
+        };
+        let word = if mutable { "let mut" } else { "let" };
+        let help = if value.behind_ref().is_some_and(|behind| behind.span == new.span) {
+            let lines = new.text_with(None).map(|new| format!(":\n{word} {} = {new}", name.name));
+            format!("leave out the `&`, so that `{}` owns the value{}", name.name, lines.unwrap_or_default())
+        } else {
+            let keeper = self.name_for(new, &name.name);
+            // Formatted text gives a `&str` by itself where one is wanted. A variable needs the `&`.
+            let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
+            let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
+            let own = if self.is_changed(value, new) { "let mut" } else { "let" };
+            let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\n{word} {} = {rest}", name.name));
+            format!("keep the value in a variable first{}", lines.unwrap_or_default())
+        };
+        Diagnostic::error(format!("this value is gone after this statement, but `{}` still needs it", name.name), new.span)
+            .with_code(code)
+            .with_primary_label("no variable keeps it")
+            .with_label(name.span, "points into it")
+            .with_help(help)
+    }
+
+    /// The part of `expr` that makes the new value which the result of `expr` points at.
+    fn temporary_in(&mut self, expr: &'a Expr) -> Option<&'a Expr> {
+        match &expr.kind {
+            ExprKind::Format(_) => Some(expr),
+            ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr: inside }
+            | ExprKind::Field { object: inside, .. }
+            | ExprKind::Index { object: inside, .. } => self.temporary_behind(inside),
+            ExprKind::Try(inside) | ExprKind::ElseBlock { expr: inside, .. } => self.temporary_in(inside),
+            ExprKind::ElseValue { expr: first, fallback: second }
+            | ExprKind::Ternary { then_expr: first, else_expr: second, .. } => {
+                self.temporary_in(first).or_else(|| self.temporary_in(second))
+            }
+            ExprKind::List(items) => items.iter().find_map(|item| self.temporary_in(item)),
+            ExprKind::Call { callee, args } => {
+                let sig = match &callee.kind {
+                    ExprKind::Ident(name) => self.registry.functions.get(name),
+                    _ => None,
+                };
+                let lent = sig.map(|sig| sig.sources_of(Gives::Result).iter().map(|s| s.param).collect::<Vec<_>>());
+                let object = match &callee.kind {
+                    ExprKind::Field { object, .. } => self.temporary_behind(object),
+                    _ => None,
+                };
+                let is_lent = |i: usize| lent.as_ref().is_none_or(|lent| lent.contains(&i));
+                let mut args = args.iter().enumerate().filter(|(i, _)| is_lent(*i));
+                object.or_else(|| args.find_map(|(_, arg)| self.temporary_in(&arg.value)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The same for `expr.name`, `expr[i]` or `&expr`, which can also point into the value of `expr` itself.
+    fn temporary_behind(&mut self, expr: &'a Expr) -> Option<&'a Expr> {
+        match &expr.kind {
+            ExprKind::Ident(_) | ExprKind::Literal(_) => return None,
+            ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => return self.temporary_behind(object),
+            _ => {}
+        }
+        let (ty, _) = self.type_of(expr);
+        let ty = if let Type::Optional(inner) = &ty { inner } else { &ty };
+        let is_new = !matches!(ty, Type::Ref { .. } | Type::StrView | Type::Error);
+        if is_new && !self.registry.contains_borrow(ty) {
+            return Some(expr);
+        }
+        self.temporary_in(expr).or(is_new.then_some(expr))
+    }
+
+    /// True if a method in `expr` changes the value of `new`, so that its variable has to be `mut`.
+    fn is_changed(&mut self, expr: &'a Expr, new: &'a Expr) -> bool {
+        let is_new = |mut expr: &Expr| {
+            while let ExprKind::Field { object, .. } | ExprKind::Index { object, .. } = &expr.kind {
+                expr = object;
+            }
+            expr.span == new.span
+        };
+        match &expr.kind {
+            _ if expr.span == new.span => false,
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    if !is_new(object) {
+                        return self.is_changed(object, new) || args.iter().any(|arg| self.is_changed(&arg.value, new));
+                    }
+                    let (ty, _) = self.type_of(object);
+                    return match self.registry.method(&ty, &field.name) {
+                        Some(sig) => matches!(sig.params.first(), Some((_, Type::Ref { mutable: true, .. }, ..))),
+                        None => matches!(&field.name[..], "pop" | "remove" | "take"),
+                    };
+                }
+                args.iter().any(|arg| self.is_changed(&arg.value, new))
+            }
+            ExprKind::Field { object: inside, .. }
+            | ExprKind::Index { object: inside, .. }
+            | ExprKind::Unary { expr: inside, .. }
+            | ExprKind::Try(inside)
+            | ExprKind::ElseBlock { expr: inside, .. } => self.is_changed(inside, new),
+            ExprKind::ElseValue { expr: first, fallback: second } => {
+                self.is_changed(first, new) || self.is_changed(second, new)
+            }
+            _ => false,
+        }
+    }
+
+    /// A free name for a variable that keeps the value of `new`.
+    fn name_for(&mut self, new: &'a Expr, taken: &str) -> String {
+        let by_type = match self.type_of(new).0 {
+            Type::List(_) | Type::Array(..) => "list",
+            Type::Map(..) => "map",
+            Type::Str => "text",
+            _ => "value",
+        };
+        let is_function = |name: &str| self.registry.functions.keys().any(|function| short(function) == name);
+        let is_free = |name: &&str| *name != taken && self.lookup_var(name).is_none() && !is_function(name);
+        [by_type, "value", "owner", "kept"].into_iter().find(is_free).unwrap_or("first").to_string()
+    }
+}
+
+impl Expr {
+    /// How a short expression is written, with the `(place, name)` replaced by that name, and with `..` for what is
+    /// in a block or in formatted text. `None` for one that is too long to repeat it.
+    fn text_with(&self, new: Option<(Span, &str)>) -> Option<String> {
+        if let Some((_, name)) = new.filter(|(span, _)| *span == self.span) {
+            return Some(name.to_string());
+        }
+        let object = |expr: &Expr| {
+            let is_simple = matches!(
+                expr.kind,
+                ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Call { .. }
+                    | ExprKind::Literal(_) | ExprKind::List(_)
+            );
+            expr.text_with(new).map(|text| if is_simple { text } else { format!("({text})") })
+        };
+        let all = |exprs: &[Expr]| exprs.iter().map(|e| e.text_with(new)).collect::<Option<Vec<_>>>();
+        let end = |end: &Option<Box<Expr>>| end.as_ref().map_or(Some(String::new()), |end| end.text_with(new));
+        let text = match &self.kind {
+            ExprKind::Ident(name) => self.written_name(name)?,
+            ExprKind::Field { object: of, field } => format!("{}.{}", object(of)?, field.name),
+            ExprKind::Index { object: of, index } => format!("{}[{}]", object(of)?, index.text_with(new)?),
+            ExprKind::Range { start, end: to } => format!("{}..{}", end(start)?, end(to)?),
+            ExprKind::Call { callee, args } => {
+                let args = args.iter().map(|arg| {
+                    let name = arg.name.as_ref().map(|name| format!("{}: ", name.name));
+                    Some(format!("{}{}", name.unwrap_or_default(), arg.value.text_with(new)?))
+                });
+                format!("{}({})", object(callee)?, args.collect::<Option<Vec<_>>>()?.join(", "))
+            }
+            ExprKind::Format(_) => "f\"..\"".to_string(),
+            ExprKind::List(items) => format!("[{}]", all(items)?.join(", ")),
+            ExprKind::Unary { op: UnaryOp::Ref, expr } => format!("&{}", object(expr)?),
+            ExprKind::Try(expr) => format!("try {}", object(expr)?),
+            ExprKind::ElseValue { expr, fallback } => format!("{} else {}", object(expr)?, object(fallback)?),
+            ExprKind::ElseBlock { expr, binding, .. } => {
+                let binding = binding.as_ref().map(|name| format!("{} ", name.name));
+                format!("{} else {}{{ .. }}", object(expr)?, binding.unwrap_or_default())
+            }
+            _ => self.short_text()?,
+        };
+        (text.chars().count() <= 70).then_some(text)
+    }
+
+    /// The name of something as it is written here: a function of `std/os` can be `args` or `os.args`.
+    fn written_name(&self, full: &str) -> Option<String> {
+        let name = short(full);
+        let module = module_of(full);
+        let with_module = format!("{}.{name}", module.rsplit('/').next().unwrap_or(module));
+        let length = self.span.end - self.span.start;
+        [name.to_string(), with_module].into_iter().find(|text| text.len() == length)
+    }
+}

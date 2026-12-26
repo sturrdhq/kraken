@@ -87,6 +87,7 @@ pub struct Server {
 fn server_config() -> ServerConfig {
     let mut config = ServerConfig.standard()
     config.read_timeout_ms = 15000
+    config.write_timeout_ms = 15000
     config.max_requests_per_conn = 100
     // Longer than the slowest answer: a program can wait for 10 s, and then the sandbox has 15 s to compile it
     // and 10 s to run it.

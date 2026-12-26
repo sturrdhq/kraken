@@ -196,8 +196,9 @@ pub(crate) fn uses_compress(c: &str) -> bool {
 /// kept in the cache.
 pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let flags = [libdeflate::FLAGS, APART].concat();
     let mut key = Sha256::new();
-    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(libdeflate::FLAGS) {
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?].iter().chain(&flags) {
         key.update(part.as_bytes());
         key.update(b"\0");
     }
@@ -216,7 +217,7 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
         .and_then(|()| {
-            compile_c_to_cached_obj(&source, None, None, libdeflate::FLAGS, cache_root, &object, "libdeflate")
+            compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "libdeflate")
         });
     let _ = fs::remove_file(&source);
     match made {
@@ -263,6 +264,16 @@ fn make_tls_library_once(
     })
 }
 
+/// For the linker in a release build, so that a program has no code that it doesn't use. The parts of a program see
+/// each other's functions, and clang keeps all of those. Debug builds go without it: on Linux, they took 4 to 9%
+/// longer with it when only the linker had something to do.
+pub(crate) const DROP_UNUSED: &str =
+    if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
+
+/// For each file, so that the linker can drop single functions. On macOS it always can.
+pub(crate) const APART: &[&str] =
+    if cfg!(target_os = "macos") { &[] } else { &["-ffunction-sections", "-fdata-sections"] };
+
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
 
@@ -275,7 +286,8 @@ pub(crate) const CLEANS_UP_LINK: &str = "-static-libgcc";
 fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = c_flags(werror);
     if release {
-        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
+        flags.extend(["-O3", "-fno-math-errno"]);
+        flags.extend(APART);
     } else {
         flags.push("-O0");
         flags.push("-g");
@@ -291,7 +303,8 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
 fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = c_flags(werror);
     if release {
-        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
+        flags.extend(["-O3", "-fno-math-errno"]);
+        flags.extend(APART);
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
@@ -955,6 +968,9 @@ fn compile_sharded(
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = Command::new("clang");
+    if release {
+        link.arg(DROP_UNUSED);
+    }
     link.arg("-o").arg(out_bin).arg(&rt_obj_path);
     if let Some(sq) = &sqlite_path {
         link.arg(sq);
@@ -1080,7 +1096,10 @@ typedef struct KrRes_str_strview {
 typedef struct KrHashKeys {
     uint64_t sip[2];
     kr_u128 int_mul;
-    kr_u128 int_add;
+    uint64_t int_add;
+    uint64_t int_mix;
+    uint64_t loop_xor;
+    uint64_t loop_mul;
 } KrHashKeys;
 
 typedef struct KrSplit {
@@ -1132,7 +1151,8 @@ KR_CALM extern KrRes_str_strview kr_rt_read_file(KrStrView path);
 
 KR_CALM extern void kr_rt_random_bytes(uint8_t* out, size_t len);
 KR_CALM extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
-KR_CALM extern uint64_t kr_rt_hash_u128(kr_u128 x);
+KR_CALM extern uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, size_t cap);
+KR_CALM extern uint64_t kr_rt_hash_u128(kr_u128 x, size_t cap);
 
 KR_CALM extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
@@ -1181,6 +1201,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_read_file kr_rt_read_file
 #define kr_random_bytes kr_rt_random_bytes
 #define kr_hash_bytes kr_rt_hash_bytes
+#define kr_hash_key_bytes kr_rt_hash_key_bytes
 #define kr_hash_u128 kr_rt_hash_u128
 #define kr_fmt_u128 kr_rt_fmt_u128
 #define kr_fmt_i128 kr_rt_fmt_i128
@@ -1282,11 +1303,12 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
     return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
 }
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
-    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
-    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33; return x;
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, uint64_t salt) {
+    x ^= salt;
+    x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
+        kr_hash_keys.int_add;
+    x ^= x >> 32;
+    return x * kr_hash_keys.int_mix;
 }
 KR_UNUSED static inline int8_t kr_div_i8(int8_t a, int8_t b, const KrAt* at) {
     if (KR_UNLIKELY(b == 0)) kr_panic_at("division by zero", at);
@@ -1536,7 +1558,8 @@ KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
 
 void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }
 uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_bytes(data, len); }
-uint64_t kr_rt_hash_u128(kr_u128 x) { return kr_hash_u128(x); }
+uint64_t kr_rt_hash_key_bytes(const uint8_t* data, size_t len, uint64_t salt) { return kr_hash_key_bytes(data, len, salt); }
+uint64_t kr_rt_hash_u128(kr_u128 x, uint64_t salt) { return kr_hash_u128(x, salt); }
 
 size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out) { return kr_fmt_u128(v, out); }
 size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out) { return kr_fmt_i128(v, out); }

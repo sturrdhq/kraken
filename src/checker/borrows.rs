@@ -111,6 +111,12 @@ impl<'a> FnChecker<'a> {
         &self.vars[self.stand_ins.start + param].ty
     }
 
+    /// True if the data at `path` can change through the parameter, because every pointer on the way is
+    /// a `&mut`.
+    pub(super) fn can_change_through(&self, param: usize, path: &[String]) -> bool {
+        !self.registry.types_behind_mut(self.param_ty(param), path).is_empty()
+    }
+
     /// The types of the data at a borrow.
     pub(super) fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
         match self.stand_in_param(b.target) {
@@ -413,24 +419,46 @@ impl<'a> FnChecker<'a> {
         let var = &self.vars[id];
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
+        let uses = self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default());
+        let search = Search::new(uses, name, &self.skip_spans);
 
-        for scope in self.remaining_scopes.iter().rev() {
+        // Where the value goes if it can't get to the end of a block. The rest of the loop is left out then.
+        let mut jump = None;
+        let mut in_loop = self.remaining_scopes.len();
+        for (i, scope) in self.remaining_scopes.iter().enumerate().rev() {
             if scope.block_depth < decl_depth {
                 break;
             }
-            // An inner variable can have the same name. These statements then mean that one.
-            if self.lookup_var_at(name, scope.block_depth) == Some(id) {
-                match next_use(scope.remaining, name, &self.skip_spans) {
-                    NextUse::Read(span) => return Some(NextRead { span, next_round: false }),
-                    NextUse::Overwritten => return None,
-                    NextUse::None => {}
-                }
+            if jump.is_some() && scope.loop_depth.is_none() {
+                continue;
             }
-            if let Some(loop_d) = scope.loop_depth
-                && decl_depth < loop_d
-            {
-                let in_cond = scope.loop_cond.and_then(|cond| use_in_expr(cond, name, &[]));
-                let found = in_cond.or_else(|| use_in_stmts(scope.loop_stmts?, name, &[]));
+            // An inner variable can have the same name. These statements then mean that one, and all that
+            // counts here is whether they get to the end of the block.
+            let is_same = |scope: &RemainingScope| self.lookup_var_at(name, scope.block_depth) == Some(id);
+            let next = if is_same(scope) { search.next_use(scope.remaining) } else { NextUse::None };
+            let gone = match next {
+                NextUse::Read(span) => return Some(NextRead { span, next_round: false }),
+                NextUse::Gone(at) => Some(at),
+                NextUse::Hidden(_) | NextUse::None => uses.end(scope.remaining),
+            };
+            if let Some(at) = gone {
+                let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| (inner.remaining, is_same(inner)));
+                let passed = inner.chain([(&scope.remaining[..=at], is_same(scope))]);
+                jump = passed.map(|(stmts, is_same)| search.jump(stmts, is_same)).max();
+                if jump == Some(Jump::Return) {
+                    return None;
+                }
+                continue;
+            }
+            let Some(loop_d) = scope.loop_depth else {
+                continue;
+            };
+            in_loop = i;
+            if jump.take() != Some(Jump::Break) && decl_depth < loop_d {
+                // In the next round, nothing is over.
+                let search = Search { skip: &[], ..search };
+                let in_cond = scope.loop_cond.and_then(|cond| search.in_expr(cond));
+                let found = in_cond.or_else(|| search.in_stmts(scope.loop_stmts?));
                 if let Some(span) = found {
                     return Some(NextRead { span, next_round: true });
                 }
@@ -1211,136 +1239,6 @@ impl<'a> FnChecker<'a> {
         if min_write_depth == 0 {
             self.keep_borrows_for_caller(&val.borrowed_vars);
         }
-    }
-}
-
-// =============================================================================
-// AST reference scan for NLL last-use borrow unlocking (respecting shadowing)
-// =============================================================================
-
-/// What happens next to a variable's value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NextUse {
-    /// Something reads it here.
-    Read(Span),
-    /// The variable gets a new value first, so nothing can read the old one.
-    Overwritten,
-    None,
-}
-
-/// Looked up as a name, this finds any `break` or `continue` that leaves the statements.
-const JUMP: &str = "break";
-
-/// What the statements do first with the value that `name` has now. Parts in `skip` are over already,
-/// or on another branch.
-fn next_use(stmts: &[Stmt], name: &str, skip: &[Span]) -> NextUse {
-    let read = |expr| use_in_expr(expr, name, skip);
-    for (i, stmt) in stmts.iter().enumerate() {
-        let found = match &stmt.kind {
-            StmtKind::Let { name: binding, value, .. } => {
-                let found = read(value);
-                if found.is_none() && binding.name == name {
-                    return NextUse::None;
-                }
-                found
-            }
-            StmtKind::Assign { op, target, value } => {
-                let whole = matches!(&target.kind, ExprKind::Ident(n) if n == name);
-                if whole && *op == AssignOp::Assign && read(value).is_none() {
-                    // A `break` on the way there would skip the new value.
-                    if use_in_stmts(&stmts[..=i], JUMP, &[]).is_none() {
-                        return NextUse::Overwritten;
-                    }
-                    None
-                } else {
-                    read(target).or_else(|| read(value))
-                }
-            }
-            StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => read(e),
-            StmtKind::Return(None) => None,
-            StmtKind::Break | StmtKind::Continue => (name == JUMP).then_some(stmt.span),
-            // A `break` inside a loop only leaves that loop.
-            StmtKind::While { cond, body } => {
-                read(cond).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP))
-            }
-            StmtKind::For { binding, value, iter, body } => {
-                let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
-                read(iter).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP && !hidden))
-            }
-        };
-        if let Some(span) = found {
-            return NextUse::Read(span);
-        }
-    }
-    NextUse::None
-}
-
-fn use_in_stmts(stmts: &[Stmt], name: &str, skip: &[Span]) -> Option<Span> {
-    match next_use(stmts, name, skip) {
-        NextUse::Read(span) => Some(span),
-        NextUse::Overwritten | NextUse::None => None,
-    }
-}
-
-fn use_in_block(block: &Block, name: &str, skip: &[Span]) -> Option<Span> {
-    match skip.contains(&block.span) {
-        true => None,
-        false => use_in_stmts(&block.stmts, name, skip),
-    }
-}
-
-/// The first place in `expr` that reads the variable `name`.
-fn use_in_expr(expr: &Expr, name: &str, skip: &[Span]) -> Option<Span> {
-    if skip.contains(&expr.span) {
-        return None;
-    }
-    let read = |expr| use_in_expr(expr, name, skip);
-    let block_reads = |block| use_in_block(block, name, skip);
-    match &expr.kind {
-        ExprKind::Ident(s) => (s == name).then_some(expr.span),
-        ExprKind::Literal(_) => None,
-        ExprKind::Format(parts) => parts.iter().find_map(|part| match part {
-            FormatPart::Text(_) => None,
-            FormatPart::Value { expr, .. } => read(expr),
-        }),
-        ExprKind::List(xs) => xs.iter().find_map(read),
-        ExprKind::ArrayRepeat { value, .. } => read(value),
-        ExprKind::Map(entries) => entries.iter().find_map(|(k, v)| read(k).or_else(|| read(v))),
-        // `*p` is one thing to look at.
-        ExprKind::Unary { op: UnaryOp::Deref, expr: inner } if matches!(inner.kind, ExprKind::Ident(_)) => {
-            read(inner).map(|_| expr.span)
-        }
-        ExprKind::Unary { expr, .. }
-        | ExprKind::Cast { expr, .. }
-        | ExprKind::Field { object: expr, .. }
-        | ExprKind::TypeArgs { object: expr, .. }
-        | ExprKind::Try(expr) => read(expr),
-        ExprKind::Range { start, end } => start.iter().chain(end).find_map(|e| read(e)),
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Index { object: left, index: right }
-        | ExprKind::ElseValue { expr: left, fallback: right } => read(left).or_else(|| read(right)),
-        ExprKind::Ternary { cond, then_expr, else_expr } => {
-            read(cond).or_else(|| read(then_expr)).or_else(|| read(else_expr))
-        }
-        ExprKind::If { cond, then_branch, else_branch } => {
-            read(cond).or_else(|| block_reads(then_branch)).or_else(|| match else_branch.as_deref()? {
-                ElseBranch::Block(b) => block_reads(b),
-                ElseBranch::If(e) => read(e),
-            })
-        }
-        ExprKind::When { scrutinee, arms } => read(scrutinee).or_else(|| {
-            arms.iter().find_map(|arm| {
-                let names = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == name));
-                let shadowed = arm.patterns().any(names);
-                block_reads(&arm.body).filter(|_| !shadowed)
-            })
-        }),
-        ExprKind::Call { callee, args } => read(callee).or_else(|| args.iter().find_map(|a| read(&a.value))),
-        ExprKind::ElseBlock { expr, binding, block } => {
-            let shadowed = binding.as_ref().is_some_and(|b| b.name == name);
-            read(expr).or_else(|| block_reads(block).filter(|_| !shadowed))
-        }
-        ExprKind::Block(b) => block_reads(b),
     }
 }
 

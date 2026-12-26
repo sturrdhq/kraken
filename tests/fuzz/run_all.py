@@ -216,6 +216,24 @@ def check_crashes(out):
     return problems
 
 
+def check_stored(out, least=0.5):
+    """For storefuzz.py, which writes three programs for each choice: two safe ones and a wrong one."""
+    m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    accepted, safe, refused, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    # About three in four safe programs are accepted, and more than half of the wrong ones have a safe twin that is accepted.
+    if accepted < safe * least or refused * 10 < safe:
+        problems.append(f"only {accepted} of {safe} safe programs were accepted, and only {refused} wrong ones say something")
+    return problems
+
+
+def check_deep(out):
+    """For deepfuzz.py, which writes a safe and a wrong program for each choice. A bit more than half of the safe ones are accepted."""
+    return check_stored(out, least=0.3)
+
+
 def check_same(out):
     """For bytefuzz.py, which writes each program in three ways and ends with how many of those had the same errors."""
     m = re.search(r"^(\d+) of (\d+) programs compared to the end, (\d+) versions with the same errors; (\d+) programs with a problem$", out, re.M)
@@ -461,6 +479,16 @@ def main():
             "crashfuzz",
             [py, os.path.join(FUZZ_DIR, "crashfuzz.py"), kraken, os.path.join(tmp, "crash"), str(seed), str(cnt(12, 3))],
             check_crashes,
+        ),
+        (
+            "storefuzz",
+            [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
+            check_stored,
+        ),
+        (
+            "deepfuzz",
+            [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 2))],
+            check_deep,
         ),
         (
             "callfuzz",

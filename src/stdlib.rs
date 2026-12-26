@@ -132,8 +132,8 @@ pub fn read_bytes(p: *u8, len: usize) -> [u8] {
 }
 "#;
 
-const STD_CLOCK_KR: &str = r#"/// Wall clock, monotonic timer, sleeping, and UTC date formatting.
-// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+const STD_CLOCK_KR: &str = r#"/// Wall clock, monotonic timer, sleeping, and dates as text.
+// The implementations of the functions with a placeholder as their body live in the Kraken runtime.
 
 /// Returns the current wall-clock time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
 pub fn now_ms() -> int {
@@ -156,6 +156,145 @@ pub fn iso_text(unix_ms: int) -> str {
 /// Formats `unix_ms` as an HTTP GMT date header (`Thu, 01 Jan 1970 00:00:00 GMT`).
 pub fn http_date(unix_ms: int) -> str {
     return str("")
+}
+
+/// Reads a date like the ones from `iso_text` and returns its milliseconds since 1970, or `none` if there
+/// is no such date, such as 30 February.
+///
+/// It reads every date of RFC 3339, also with an offset such as `2026-12-24T21:03:00+01:00`. A day alone,
+/// such as `2026-12-24`, is its first moment in UTC. A time without `Z` or an offset gives `none`, because
+/// nobody knows which part of the world it is for.
+///
+/// Years go from 0 to 9999. After the point, only the first three digits count. The second 60 is allowed,
+/// and it is the first one of the next minute.
+pub fn parse_iso(text: &str) -> int? {
+    let all = text.bytes()
+    let len = all.len()
+    if len < 10 || all[4] as char != '-' || all[7] as char != '-' { return none }
+    let year = two_digits(all, 0) * 100 + two_digits(all, 2)
+    let month = two_digits(all, 5)
+    let day = two_digits(all, 8)
+    if len == 10 { return from_date(year, month, day, 0, 0, 0) }
+    let between = all[10] as char
+    if len < 20 || between != 'T' && between != 't' && between != ' ' { return none }
+    let mut unix_ms = moment(year, month, day, all, 11) else { return none }
+    let mut at = 19usize
+    if all[19] as char == '.' {
+        at = 20
+        let mut worth = 100
+        while at < len && all[at] >= 48 && all[at] <= 57 {
+            unix_ms += (all[at] - 48) as int * worth
+            worth /= 10
+            at += 1
+        }
+        if at == 20 || at == len { return none }
+    }
+    let zone = all[at] as char
+    if zone == 'Z' || zone == 'z' { return at + 1 == len ? unix_ms : none }
+    if at + 6 != len || zone != '+' && zone != '-' || all[at + 3] as char != ':' { return none }
+    let hours = two_digits(all, at + 1)
+    let minutes = two_digits(all, at + 4)
+    if hours > 23 || minutes > 59 { return none }
+    let offset = (hours * 60 + minutes) * 60000
+    return zone == '+' ? unix_ms - offset : unix_ms + offset
+}
+
+/// Reads the date of an HTTP header such as `If-Modified-Since` and returns its milliseconds since 1970,
+/// or `none` if there is no such date.
+///
+/// It also reads the two older forms that HTTP still allows: `Sunday, 06-Nov-94 08:49:37 GMT` and
+/// `Sun Nov  6 08:49:37 1994`. A year with two digits is never more than 50 years ahead of this one.
+///
+/// It doesn't check whether the date is on that day of the week. For a date before 1970, the number is
+/// negative. The second 60 is allowed, and it is the first one of the next minute.
+pub fn parse_http_date(text: &str) -> int? {
+    let all = text.bytes()
+    let len = all.len()
+    if len == 24 {
+        // Sun Nov  6 08:49:37 1994
+        if !is_weekday(all[..3], false) || !is_space(all, 3) || !is_space(all, 7) { return none }
+        if !is_space(all, 10) || !is_space(all, 19) { return none }
+        let day = is_space(all, 8) ? two_digits(&[48, all[9]], 0) : two_digits(all, 8)
+        let year = two_digits(all, 20) * 100 + two_digits(all, 22)
+        return moment(year, month_at(all, 4), day, all, 11)
+    }
+    // Sun, 06 Nov 1994 08:49:37 GMT, or Sunday, 06-Nov-94 08:49:37 GMT
+    if len < 29 { return none }
+    let is_old = len > 29
+    let comma = is_old ? len - 24 : 3
+    if !is_weekday(all[..comma], is_old) || all[comma] as char != ',' { return none }
+    if !is_space(all, comma + 1) || !is_space(all, len - 13) || all[len - 4..] != " GMT".bytes() {
+        return none
+    }
+    let between = is_old ? '-' : ' '
+    if all[comma + 4] as char != between || all[comma + 8] as char != between { return none }
+    let mut year = two_digits(all, comma + 9)
+    if !is_old {
+        year = year * 100 + two_digits(all, 14)
+    } else if year < 100 {
+        let latest = this_year() + 50
+        year = latest - (latest - year) % 100
+    }
+    return moment(year, month_at(all, comma + 5), two_digits(all, comma + 2), all, len - 12)
+}
+
+/// Adds the time at `at`, such as `20:03:00`, to a day. The second 60 is allowed, because some years have one
+/// more second, and it counts as the first one of the next minute.
+fn moment(year: int, month: int, day: int, all: &[u8], at: usize) -> int? {
+    if all[at + 2] as char != ':' || all[at + 5] as char != ':' { return none }
+    let hour = two_digits(all, at)
+    let minute = two_digits(all, at + 3)
+    let second = two_digits(all, at + 6)
+    if second != 60 { return from_date(year, month, day, hour, minute, second) }
+    let before = from_date(year, month, day, hour, minute, 59) else { return none }
+    return before + 1000
+}
+
+/// Returns `none` if there is no such date or time, or if the year isn't from 0 to 9999.
+fn from_date(year: int, month: int, day: int, hour: int, minute: int, second: int) -> int? {
+    return none
+}
+
+/// The year that it is now, in UTC.
+fn this_year() -> int {
+    return 0
+}
+
+/// Whether it is a name such as `Sun`, or `Sunday` if `is_whole`.
+fn is_weekday(name: &[u8], is_whole: bool) -> bool {
+    let first = three_letters(name, 0)
+    let names = "SunMonTueWedThuFriSat".bytes()
+    for i in 0usize..7 {
+        if first == three_letters(names, i * 3) {
+            let rest = ["day", "day", "sday", "nesday", "rsday", "day", "urday"]
+            return is_whole ? name[3..] == rest[i].bytes() : name.len() == 3
+        }
+    }
+    return false
+}
+
+/// Returns 1 for `Jan` and 12 for `Dec`, or 0 if there is no such month.
+fn month_at(all: &[u8], at: usize) -> int {
+    let name = three_letters(all, at)
+    let names = "JanFebMarAprMayJunJulAugSepOctNovDec".bytes()
+    for i in 0usize..12 {
+        if name == three_letters(names, i * 3) { return i as int + 1 }
+    }
+    return 0
+}
+
+/// Three letters as one number, so that they can be compared in one step.
+fn three_letters(all: &[u8], at: usize) -> int {
+    return all[at] as int * 65536 + all[at + 1] as int * 256 + all[at + 2] as int
+}
+
+fn is_space(all: &[u8], at: usize) -> bool { return all[at] as char == ' ' }
+
+/// Reads two digits. If they aren't digits, the result is too large for every part of a date.
+fn two_digits(all: &[u8], at: usize) -> int {
+    let tens = all[at] as int - 48
+    let ones = all[at + 1] as int - 48
+    return tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9 ? tens * 10 + ones : 1000000
 }
 "#;
 
@@ -391,9 +530,10 @@ pub struct TcpListener {
 
 /// Why a parked connection resumed.
 pub enum WakeReason {
-    /// Data arrived, the peer closed the connection, or an error is ready to read.
+    /// Data arrived, the peer closed the connection, or an error is ready to read. After `park_writing_with`, there is
+    /// room to write, or an error that `write_some` returns.
     Ready
-    /// No data arrived before `timeout_ms` elapsed.
+    /// None of this happened before `timeout_ms` elapsed.
     TimedOut
     /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
     Stopped
@@ -434,6 +574,13 @@ pub struct TcpStream {
     /// steps what the other side has read. Fails if `part` is `0`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
+    /// Sends as much of `first` and then of `rest` as there is room for right now, and never waits. Returns how many
+    /// bytes of both together that was, or `0` if there is no room. The next write must go on with exactly the bytes
+    /// after these. Only one task may write at a time, and after an error the connection is of no more use.
+    pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
+        return 0
+    }
+
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
 
@@ -448,6 +595,23 @@ pub struct TcpStream {
     /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
     /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(TcpStream, A, WakeReason),
+    ) fails str {}
+
+    /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
+    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
+    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    ///
+    /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+    /// more before you give up.
+    ///
+    /// After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+    /// then, instead of parking again.
+    pub fn park_writing_with[A](
         self,
         timeout_ms: int,
         state: A,
@@ -1271,6 +1435,15 @@ pub struct TlsStream {
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
+    /// Encrypts and sends as much of `first` and then of `rest` as there is room for right now, and never waits.
+    /// Returns how many bytes of both together that was, or `0` if there is no room. The next write must go on with
+    /// exactly the bytes after these, and with at least 32768 of them, or all that are left. So many can be encrypted
+    /// already, and with fewer it fails. Only one task may write at a time, and after an error the connection is of no
+    /// more use.
+    pub fn write_some(&mut self, first: &[u8], rest: &[u8]) -> usize fails str {
+        return 0
+    }
+
     /// Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent.
     /// Reading from the connection still works afterward.
     pub fn shutdown_write(&mut self, timeout_ms: int) fails str {}
@@ -1286,6 +1459,23 @@ pub struct TlsStream {
     /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
     /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(TlsStream, A, WakeReason),
+    ) fails str {}
+
+    /// Parks a connection until there is room to write, without holding a task stack while waiting. Use it when
+    /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
+    /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
+    /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    ///
+    /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+    /// more before you give up.
+    ///
+    /// After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
+    /// then, instead of parking again.
+    pub fn park_writing_with[A](
         self,
         timeout_ms: int,
         state: A,

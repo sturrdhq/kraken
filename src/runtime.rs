@@ -1,7 +1,8 @@
 //! Self-contained C11 runtime header (`kraken_rt.h`) embedded into generated C files.
 //! Zero external dependencies beyond standard C11 libc + `<math.h>`.
 
-pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+pub const KRAKEN_RUNTIME_H: &str = concat!(
+    r#"#define _POSIX_C_SOURCE 200809L
 /* The signal handler below needs more than POSIX has. */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
@@ -29,6 +30,11 @@ pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
 /* ============================================================================
  * Kraken C11 Runtime (v0.1)
  * ============================================================================ */
+
+/* Like the flag in `c_flags`, for somebody who compiles this file with other flags. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 typedef __int128 kr_i128;
 typedef unsigned __int128 kr_u128;
@@ -789,9 +795,131 @@ KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
     return p;
 }
 
+#if defined(__APPLE__)
+/* mach/mach.h and mach/mach_vm.h would add 11 ms to every build. */
+#include <mach/boolean.h>
+#include <mach/kern_return.h>
+#include <mach/vm_inherit.h>
+#include <mach/vm_prot.h>
+#include <mach/vm_statistics.h>
+#include <mach/vm_types.h>
+extern mach_port_t mach_task_self_;
+extern kern_return_t mach_vm_remap(
+    mach_port_t to_task, mach_vm_address_t* to, mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+    mach_port_t from_task, mach_vm_address_t from, boolean_t copy, vm_prot_t* now, vm_prot_t* most,
+    vm_inherit_t inherit
+);
+
+/* Large blocks on macOS. If a large block of `malloc` has grown, macOS keeps it
+ * after `free` and usually doesn't use it again, until 400 MB or more lie there.
+ * So blocks of this size or more come straight from the system. They can grow
+ * without a copy. A few freed ones are kept for the next large block, because
+ * new pages from the system take longer than a copy into old ones.
+ *
+ * One case is slower than with `realloc`: a finished block of 4 to 8 MB that
+ * grows once. It has to be copied. For 6 MB that takes 0.35 instead of 0.15 ms. */
+#define KR_LARGE ((size_t)(8 * 1024 * 1024))
+#define KR_KEPT 4
+#define KR_KEPT_BYTES ((size_t)(128 * 1024 * 1024))
+
+typedef struct KrLarge {
+    uint8_t* ptr;
+    size_t size; /* whole pages */
+} KrLarge;
+
+static pthread_mutex_t kr_kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static KrLarge kr_kept[KR_KEPT];
+static size_t kr_kept_bytes;
+
+/* 16 KB is a multiple of the page size on every Mac. */
+static size_t kr_whole_pages(size_t size) {
+    if (size > SIZE_MAX / 2u) kr_fatal("out of memory");
+    return (size + 16383u) & ~(size_t)16383u;
+}
+
+/* `place` is only a wish. */
+static uint8_t* kr_map(void* place, size_t size) {
+    void* p = mmap(place, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) kr_fatal("out of memory");
+    return (uint8_t*)p;
+}
+
+static void* kr_large_resize(KrLarge b, size_t size) {
+    if (size < b.size) munmap(b.ptr + size, b.size - size);
+    if (size <= b.size) return b.ptr;
+    uint8_t* more = kr_map(b.ptr + b.size, size - b.size);
+    if (more == b.ptr + b.size) return b.ptr;
+    munmap(more, size - b.size);
+    /* Something else is behind it, so the pages move to another place. They are
+     * only copied if the system refuses that. */
+    uint8_t* p = kr_map(NULL, size);
+    mach_vm_address_t to = (mach_vm_address_t)(uintptr_t)p;
+    vm_prot_t now, most;
+    kern_return_t moved = mach_vm_remap(
+        mach_task_self_, &to, b.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self_,
+        (mach_vm_address_t)(uintptr_t)b.ptr, FALSE, &now, &most, VM_INHERIT_COPY
+    );
+    if (moved != KERN_SUCCESS) memcpy(p, b.ptr, b.size);
+    munmap(b.ptr, b.size);
+    return p;
+}
+
+typedef enum KrLargeUse {
+    KR_LARGE_GROWS, /* It will probably grow more. */
+    KR_LARGE_STAYS,
+    KR_LARGE_ZEROS, /* It keeps its size, and all bytes have to be 0. */
+} KrLargeUse;
+
+/* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
+ * it soon needs the pages. One that keeps its size doesn't: when a map doubles its table, the smaller blocks have
+ * to stay for the small tables of the next map. */
+KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
+    size_t size = kr_whole_pages(bytes);
+    KrLarge* best = NULL;
+    KrLarge b = {NULL, 0};
+    kr_lock(&kr_kept_lock);
+    for (size_t i = 0; i < KR_KEPT; i++) {
+        KrLarge* k = &kr_kept[i];
+        if (k->ptr == NULL) continue;
+        if (use != KR_LARGE_GROWS && k->size < size) continue;
+        if (best == NULL || (best->size < size ? k->size > best->size
+                                               : k->size >= size && k->size < best->size)) {
+            best = k;
+        }
+    }
+    if (best != NULL) {
+        b = *best;
+        best->ptr = NULL;
+        kr_kept_bytes -= b.size;
+    }
+    kr_unlock(&kr_kept_lock);
+    if (b.ptr == NULL) return kr_map(NULL, size);
+    /* New pages are all zero already. */
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, size);
+    return kr_large_resize(b, size);
+}
+
+KR_UNUSED KR_NOINLINE static void kr_large_free(void* ptr, size_t bytes) {
+    KrLarge b = {(uint8_t*)ptr, kr_whole_pages(bytes)};
+    kr_lock(&kr_kept_lock);
+    for (size_t i = 0; i < KR_KEPT && b.size <= KR_KEPT_BYTES - kr_kept_bytes; i++) {
+        if (kr_kept[i].ptr != NULL) continue;
+        kr_kept[i] = b;
+        kr_kept_bytes += b.size;
+        b.ptr = NULL;
+        break;
+    }
+    kr_unlock(&kr_kept_lock);
+    if (b.ptr != NULL) munmap(b.ptr, b.size);
+}
+#endif
+
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
     if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) return kr_large_new(size, KR_LARGE_STAYS);
+#endif
         void* p = malloc(size);
         if (!p) kr_fatal("out of memory");
         return p;
@@ -820,6 +948,12 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
     if (ptr == NULL || size == 0) return;
     if (size > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (size >= KR_LARGE) {
+            kr_large_free(ptr, size);
+            return;
+        }
+#endif
         free(ptr);
         return;
     }
@@ -831,6 +965,9 @@ KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
     if (count > SIZE_MAX / size) kr_fatal("out of memory");
     size_t total = count * size;
     if (total > KR_SMALL_MAX) {
+#if defined(__APPLE__)
+        if (total >= KR_LARGE) return kr_large_new(total, KR_LARGE_ZEROS);
+#endif
         void* p = calloc(count, size);
         if (!p) kr_fatal("out of memory");
         return p;
@@ -848,7 +985,15 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     if (ptr == NULL) {
         return kr_xmalloc(new_size);
     }
-    if (old_size > KR_SMALL_MAX && new_size > KR_SMALL_MAX) {
+    bool same_kind = old_size > KR_SMALL_MAX && new_size > KR_SMALL_MAX;
+#if defined(__APPLE__)
+    if (old_size >= KR_LARGE && new_size >= KR_LARGE) {
+        KrLarge b = {(uint8_t*)ptr, kr_whole_pages(old_size)};
+        return kr_large_resize(b, kr_whole_pages(new_size));
+    }
+    if (old_size >= KR_LARGE || new_size >= KR_LARGE) same_kind = false;
+#endif
+    if (same_kind) {
         void* p = realloc(ptr, new_size);
         if (!p) kr_fatal("out of memory");
         return p;
@@ -858,7 +1003,11 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
         size_t nc = (new_size + 15u) >> 4;
         if (oc == nc) return ptr;
     }
+#if defined(__APPLE__)
+    void* q = new_size >= KR_LARGE ? kr_large_new(new_size, KR_LARGE_GROWS) : kr_xmalloc(new_size);
+#else
     void* q = kr_xmalloc(new_size);
+#endif
     size_t copy_n = old_size < new_size ? old_size : new_size;
     if (copy_n > 0) memcpy(q, ptr, copy_n);
     kr_free(ptr, old_size);
@@ -1146,16 +1295,20 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
  * FNV-1a would not be enough, because some strings clash under FNV-1a whatever
  * value it starts from.
  *
- * Integers up to 64 bits use `(x * mul + add) >> 64` with 128-bit random `mul`
- * and `add`, then a fixed mixing step. Any two integers chosen without knowing
- * `mul` and `add` are no more likely to share a slot than two random numbers.
- * This is about twice as fast as SipHash for maps with integer keys.
+ * Integers up to 64 bits use the upper half of `x * mul`, and `add`, with a random
+ * `mul` of 128 bits and a random `add`. Then comes a mixing step that never gives two
+ * numbers the same result. Any two integers chosen without knowing `mul` and `add` are
+ * at most twice as likely to share a slot as two random numbers. This is much faster
+ * than SipHash.
  * ============================================================================ */
 
 typedef struct KrHashKeys {
     uint64_t sip[2];
     kr_u128 int_mul;
-    kr_u128 int_add;
+    uint64_t int_add;
+    uint64_t int_mix;
+    uint64_t loop_xor;
+    uint64_t loop_mul;
 } KrHashKeys;
 
 static KrHashKeys kr_hash_keys;
@@ -1208,6 +1361,11 @@ __attribute__((constructor)) static void kr_hash_keys_init(void) {
     uint8_t raw[sizeof(kr_hash_keys)];
     kr_random_bytes(raw, sizeof(raw));
     memcpy(&kr_hash_keys, raw, sizeof(raw));
+    kr_hash_keys.int_mix |= 1u;
+    /* For `kr_map_go`, which has bit 0 of each byte, and gets bit `i ^ loop_xor` of the top byte for byte `i`. */
+    kr_hash_keys.loop_xor &= 7u;
+    kr_hash_keys.loop_mul = 0;
+    for (unsigned i = 0; i < 8u; i++) kr_hash_keys.loop_mul |= 1ULL << (56u + (i ^ kr_hash_keys.loop_xor) - 8u * i);
 }
 
 typedef struct KrSip {
@@ -1231,11 +1389,12 @@ KR_UNUSED static inline void kr_sip_round(KrSip* s) {
     s->v2 = kr_rotl64(s->v2, 32u);
 }
 
-KR_UNUSED static inline KrSip kr_sip_start(void) {
+/* `salt` is a number of the table, see map.h. */
+KR_UNUSED static inline KrSip kr_sip_start(uint64_t salt) {
     KrSip s;
-    s.v0 = kr_hash_keys.sip[0] ^ 0x736f6d6570736575ULL;
+    s.v0 = kr_hash_keys.sip[0] ^ salt ^ 0x736f6d6570736575ULL;
     s.v1 = kr_hash_keys.sip[1] ^ 0x646f72616e646f6dULL;
-    s.v2 = kr_hash_keys.sip[0] ^ 0x6c7967656e657261ULL;
+    s.v2 = kr_hash_keys.sip[0] ^ salt ^ 0x6c7967656e657261ULL;
     s.v3 = kr_hash_keys.sip[1] ^ 0x7465646279746573ULL;
     return s;
 }
@@ -1275,8 +1434,8 @@ KR_UNUSED static inline uint64_t kr_load_le_tail(const uint8_t* p, size_t len) {
            (uint64_t)p[len - 1u] << (8u * (len - 1u));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) {
-    KrSip s = kr_sip_start();
+KR_UNUSED static inline uint64_t kr_hash_key_bytes(const uint8_t* data, size_t len, uint64_t salt) {
+    KrSip s = kr_sip_start(salt);
     size_t left = len;
     while (left >= 8u) {
         kr_sip_add(&s, kr_load_le64(data));
@@ -1286,18 +1445,20 @@ KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) 
     return kr_sip_finish(&s, (uint64_t)len << 56 | kr_load_le_tail(data, left));
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
-    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
+/* For everything that isn't a map. */
+KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_key_bytes(data, len, 0); }
+
+/* The lowest bits of the result are not good ones. `kr_map_start` takes the middle ones. */
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x, uint64_t salt) {
+    x ^= salt;
+    x = (uint64_t)(((kr_u128)(uint64_t)kr_hash_keys.int_mul * x) >> 64) + (uint64_t)(kr_hash_keys.int_mul >> 64) * x +
+        kr_hash_keys.int_add;
+    x ^= x >> 32;
+    return x * kr_hash_keys.int_mix;
 }
 
-KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x) {
-    KrSip s = kr_sip_start();
+KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x, uint64_t salt) {
+    KrSip s = kr_sip_start(salt);
     kr_sip_add(&s, (uint64_t)x);
     kr_sip_add(&s, (uint64_t)(x >> 64));
     return kr_sip_finish(&s, (uint64_t)16 << 56);
@@ -1489,6 +1650,38 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
     return (kr_u128)v;
 }
 
+/* `x.min(y)` and `x.max(y)`. If one of the two is a nan, the result is the other one. C leaves open whether
+ * -0.0 or 0.0 is the smaller one, and x86-64 just takes the second. On ARM it is -0.0, so it is everywhere.
+ *
+ * Other ways were measured on x86-64. The least of a list / of each pair in two lists / a sum of such results, in
+ * ms, with clang 18, and nearly the same with clang 21:
+ *   this one                                       41 / 8.4 / 14
+ *   `f64::min` of Rust 1.93, either zero           38 / 5.8 / 13
+ *   `fmin` alone, either zero                      38 / 5.8 / 13, a list with clang 21: 9.5
+ *   `isnan` first, then `signbit` if a == b        16 / 17 / 15
+ *   `a < b`, then `b < a`, each with a jump        5.6 / 95 / 101
+ *   no jumps: masks, choices, or both orders       37 to 103 / 6.4 to 15 / 17 to 22
+ * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero. */
+#if defined(__aarch64__)
+#define KR_KNOWS_ZEROS true
+#else
+#define KR_KNOWS_ZEROS false
+#endif
+#define KR_MIN_MAX(name, type, bits, op, c_name)                              \
+    KR_UNUSED static inline type name(type a, type b) {                       \
+        if (KR_KNOWS_ZEROS || a != b) return c_name(a, b);                    \
+        bits x, y;                                                            \
+        memcpy(&x, &a, sizeof(x));                                            \
+        memcpy(&y, &b, sizeof(y));                                            \
+        x = x op y; /* a and b are equal, so only the sign of a 0 can change */ \
+        memcpy(&a, &x, sizeof(a));                                            \
+        return a;                                                             \
+    }
+KR_MIN_MAX(kr_min_f32, float, uint32_t, |, fminf)
+KR_MIN_MAX(kr_max_f32, float, uint32_t, &, fmaxf)
+KR_MIN_MAX(kr_min_f64, double, uint64_t, |, fmin)
+KR_MIN_MAX(kr_max_f64, double, uint64_t, &, fmax)
+
 /* ============================================================================
  * Printing Helpers (space-separated values + newline)
  * ============================================================================ */
@@ -1613,81 +1806,9 @@ KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
     return kr_utf8_encode(cp, out);
 }
 
-KR_UNUSED static void kr_strip_trailing_zeros(char* buf) {
-    char* dot = strchr(buf, '.');
-    if (!dot) return;
-    char* end = buf + strlen(buf);
-    while (end > dot + 1 && end[-1] == '0') end--;
-    if (end > dot && end[-1] == '.') end--;
-    *end = '\0';
-}
-
-KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
-    if (isnan(v)) return kr_fmt_text("nan", out);
-    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
-    /* The fewest digits that read back as the same number. */
-    char buf[KR_FMT_MOST];
-    int best_p = 9;
-    for (int p = 1; p <= 9; p++) {
-        snprintf(buf, sizeof(buf), "%.*g", p, (double)v);
-        if (strtof(buf, NULL) == v) {
-            best_p = p;
-            break;
-        }
-    }
-    /* Numbers of a normal size are written without an `e`. */
-    float av = fabsf(v);
-    if (av >= 1e-5f && av < 1e8f && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
-        char cand[KR_FMT_MOST];
-        if (av >= 1.0f) {
-            for (int p = best_p + 1; p <= 9; p++) {
-                snprintf(cand, sizeof(cand), "%.*g", p, (double)v);
-                if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtof(cand, NULL) == v) {
-                    return kr_fmt_text(cand, out);
-                }
-            }
-        } else {
-            snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, (double)v);
-            kr_strip_trailing_zeros(cand);
-            if (strtof(cand, NULL) == v) return kr_fmt_text(cand, out);
-        }
-    }
-    return kr_fmt_text(buf, out);
-}
-
-KR_UNUSED static size_t kr_fmt_f64(double v, uint8_t* out) {
-    if (isnan(v)) return kr_fmt_text("nan", out);
-    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
-    /* The fewest digits that read back as the same number. */
-    char buf[KR_FMT_MOST];
-    int best_p = 17;
-    for (int p = 1; p <= 17; p++) {
-        snprintf(buf, sizeof(buf), "%.*g", p, v);
-        if (strtod(buf, NULL) == v) {
-            best_p = p;
-            break;
-        }
-    }
-    /* Numbers of a normal size are written without an `e`. */
-    double av = fabs(v);
-    if (av >= 1e-5 && av < 1e16 && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
-        char cand[KR_FMT_MOST];
-        if (av >= 1.0) {
-            for (int p = best_p + 1; p <= 16; p++) {
-                snprintf(cand, sizeof(cand), "%.*g", p, v);
-                if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtod(cand, NULL) == v) {
-                    return kr_fmt_text(cand, out);
-                }
-            }
-        } else {
-            snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, v);
-            kr_strip_trailing_zeros(cand);
-            if (strtod(cand, NULL) == v) return kr_fmt_text(cand, out);
-        }
-    }
-    return kr_fmt_text(buf, out);
-}
-
+"#,
+    include_str!("runtime/floats.h"),
+    r#"
 /* ---- Printing ---- */
 
 KR_UNUSED static void kr_print_u64(uint64_t v) {
@@ -1737,7 +1858,8 @@ KR_UNUSED static inline void kr_print_strview(KrStrView v) {
 KR_UNUSED static inline void kr_print_str(KrStr s) {
     if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
 }
-"#;
+"#
+);
 
 // The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
 // and only into programs that use the module, so other programs stay small. Some
@@ -1756,6 +1878,9 @@ typedef struct KrAt {
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+
+/// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
+pub const KRAKEN_MAP_H: &str = include_str!("runtime/map.h");
 
 /// `std/bytes`.
 #[allow(dead_code)] // The compiler does not have the module yet.
@@ -1847,6 +1972,7 @@ mod tests {
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
             for (name, code) in [
                 ("text.h", KRAKEN_TEXT_H),
+                ("map.h", KRAKEN_MAP_H),
                 ("bytes.h", KRAKEN_BYTES_H),
                 ("sys.h", KRAKEN_SYS_H),
                 ("fs.h", KRAKEN_FS_H),
@@ -2153,12 +2279,9 @@ fn main() {
 
         // The keys that `hash_test vectors` sets.
         const MUL: u128 = 0x9e3779b97f4a7c15_f39cc0605cedc835;
-        const ADD: u128 = 0x8000000000000000_ffffffffffffffff;
         let int_hash = |x: u64| {
-            let mut h = (MUL.wrapping_mul(x.into()).wrapping_add(ADD) >> 64) as u64;
-            h = (h ^ (h >> 33)).wrapping_mul(0xff51afd7ed558ccd);
-            h = (h ^ (h >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53);
-            format!("{:016x}\n", h ^ (h >> 33))
+            let h = ((MUL.wrapping_mul(x.into()) >> 64) as u64).wrapping_add(0x8000000000000001);
+            format!("{:016x}\n", (h ^ (h >> 32)).wrapping_mul(0xd1342543de82ef95))
         };
         // `DefaultHasher::new()` is SipHash-1-3 with an all-zero key.
         let sip = |bytes: &[u8]| {
@@ -2168,9 +2291,11 @@ fn main() {
         };
         let data: Vec<u8> = (0..64u32).map(|i| (i * 37 + 200) as u8).collect();
         let mut expected: String = (0..=64).map(|len| sip(&data[..len])).collect();
-        expected += &int_hash(0);
-        expected += &int_hash(0x0123456789abcdef);
-        expected += &int_hash(-1_i64 as u64);
+        for slots in [0, 4096] {
+            for x in [0, 0x0123456789abcdef, u64::MAX] {
+                expected += &int_hash(x ^ slots);
+            }
+        }
         expected += &sip(&0x0123456789abcdef_fedcba9876543210_u128.to_le_bytes());
 
         for bin in [&fast, &checked] {
@@ -2199,8 +2324,10 @@ fn main() {
                 s.spawn(move || {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
-                        let tests =
-                            ["order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits"];
+                        let tests = [
+                            "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
+                            "large", "large-again", "large-zeros",
+                        ];
                         for test in tests {
                             s.spawn(move || run(bin, &[test]));
                         }

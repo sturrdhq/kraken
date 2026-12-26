@@ -8,15 +8,28 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
+use super::library::{InVersion, number};
 use super::stmts::is_assignable;
 use crate::types::{NOTHING, version_name};
 use std::collections::BTreeSet;
 
-/// How deep the types of one version can nest, how long its name can get, and how many versions one
-/// declaration can have. Only generics that would expand forever get this far.
+/// How deep the types of one version can nest, and how long its name can get. Generics that would expand
+/// forever always get this far, because there are only so many types up to a certain depth.
 const MAX_NESTING: usize = 48;
 const MAX_NAME: usize = 2000;
-const MAX_VERSIONS: usize = 2000;
+/// How many versions of types can be inside each other, each as a field of the one before. The compiler
+/// goes as deep, and its stack has room for more than twice as many.
+const MAX_INSIDE: usize = 3000;
+/// Versions with deeper types than this are checked before all others. So a program that needs endless
+/// versions gets to the limit soon, and not after all the versions with fewer levels, which can be
+/// millions. For a program that has an end, only the order changes.
+const DEEP: usize = 4;
+/// How much code all versions of a program can be together, in bytes. This is only for a program that
+/// has an end, but far too many versions. One with 300 types, each of them in two collections and sorted,
+/// gets to 15 MB.
+pub(super) const MAX_WRITTEN: usize = 200_000_000;
+/// What a version needs besides its code, for its signature and its places in the lists.
+const VERSION_SIZE: usize = 500;
 /// What `sync.catch_panic` is for a function without a result.
 pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
 
@@ -77,7 +90,7 @@ pub(super) struct Version {
     pub(super) env: HashMap<String, Type>,
     pub(super) origin: Origin,
     /// Mistakes in its signature. They only matter once something really calls this version.
-    pub(super) found: Vec<Diagnostic>,
+    pub(super) found: Vec<InVersion>,
 }
 
 /// What kind of function body is being checked.
@@ -673,6 +686,18 @@ fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
         .with_help("make the value in the task that uses it")
 }
 
+/// The errors for the types whose values can't go to another task.
+fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
+    let known = types.iter().filter(|ty| !ty.is_error() && !registry.mentions_stand_in(ty));
+    known
+        .filter_map(|ty| match ty {
+            _ if registry.contains_borrow(ty) => Some(cannot_send(ty, span)),
+            _ if registry.holds_c_pointer(ty) => Some(cannot_send_c(ty, span)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn cannot_send(ty: &Type, span: Span) -> Diagnostic {
     Diagnostic::error(format!("cannot send `{ty}` across tasks"), span)
         .with_code("borrow-in-task")
@@ -825,9 +850,16 @@ impl<'p> ProgramChecker<'p> {
         let outer = self.origin.replace(origin);
         let before = self.diagnostics.len();
         let result = f(self);
-        let found = self.diagnostics.split_off(before);
+        let mut found = self.diagnostics.split_off(before);
         let alone = self.alone;
-        self.in_versions.extend(found.into_iter().map(|d| if alone { d } else { in_version(d, name, env, origin) }));
+        // Only the first one of these is shown.
+        if !alone && name.starts_with("std/") {
+            let mut known = HashSet::new();
+            found.retain(|d| known.insert(d.message.clone()));
+        }
+        let function = self.registry.functions.contains_key(name).then(|| number(name));
+        let found = found.into_iter().map(|d| if alone { d } else { in_version(d, name, env, origin) });
+        self.in_versions.extend(found.map(|found| InVersion { found, function }));
         self.origin = outer;
         result
     }
@@ -866,25 +898,51 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    /// True if there is room for one more version. Reports generics that would expand forever.
-    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span) -> bool {
+    /// True if there is room for one more version, with `code` bytes of code. Reports generics that would
+    /// expand forever.
+    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span, code: usize) -> bool {
         if self.registry.refused.contains(name) {
             return false;
         }
-        let versions = self.versions.entry(template.to_string()).or_default();
-        *versions += 1;
-        let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
-        if deepest <= MAX_NESTING && name.len() <= MAX_NAME && *versions <= MAX_VERSIONS {
-            return true;
+        if self.over_limit.is_none() {
+            *self.versions.entry(template.to_string()).or_default() += 1;
+            // Every expression keeps its type, so code with long types takes more memory.
+            self.written += VERSION_SIZE + name.len() + code * (1 + name.len() / 50);
+            let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
+            let found = if deepest > MAX_NESTING || name.len() > MAX_NAME {
+                Diagnostic::error(format!("`{template}` requires infinitely many generic versions"), span)
+                    .with_code("endless-versions")
+                    .with_note("each version instantiates another with a deeper type")
+            } else if self.types_inside > MAX_INSIDE {
+                // There may be an end to it, so this can't say "infinitely many".
+                Diagnostic::error("the program has too many generic types inside each other", span)
+                    .with_code("endless-versions")
+                    .with_note(format!("the fields of one need the next one, more than {MAX_INSIDE} times in a row"))
+            } else if self.written > MAX_WRITTEN {
+                self.too_many_versions(span)
+            } else {
+                return true;
+            };
+            let mut all = self.diagnostics.clone();
+            self.add_version_mistakes(&mut all, self.in_versions.clone(), self.calls.clone());
+            all.push(match self.origin {
+                Some(origin) if !self.alone => found.with_label(origin.span, origin.label).with_origin(origin.span),
+                _ => found,
+            });
+            self.over_limit = Some(all);
         }
         self.registry.refused.insert(name.to_string());
-        if self.endless.insert(template.to_string()) {
-            let found = Diagnostic::error(format!("`{template}` requires infinitely many generic versions"), span)
-                .with_code("endless-versions")
-                .with_note("each version instantiates another with a deeper type");
-            self.report(found);
-        }
         false
+    }
+
+    fn too_many_versions(&self, span: Span) -> Diagnostic {
+        let all: usize = self.versions.values().sum();
+        let most = self.versions.iter().max_by_key(|&(name, count)| (count, name));
+        let (name, count) = most.expect("there is at least one version");
+        Diagnostic::error("the program requires too many generic versions", span)
+            .with_code("endless-versions")
+            .with_note(format!("there are {all} so far, and {count} of them are for `{name}`"))
+            .with_note("this happens when generic code instantiates other generic code with new types each time")
     }
 
     /// Writes out one version of a generic struct or enum, and everything its fields need.
@@ -896,7 +954,18 @@ impl<'p> ProgramChecker<'p> {
         let Some(item) = self.templates.types.get(template).copied() else {
             return;
         };
-        if !self.has_room(&name, template, &args, span) {
+        // The methods aren't a part of it. Each has versions of its own.
+        let size = |span: Span, methods: &[FnDecl]| {
+            let of_methods: usize = methods.iter().map(|m| m.span.end - m.span.start).sum();
+            (span.end - span.start).saturating_sub(of_methods)
+        };
+        let (code, declared) = match item {
+            Item::Struct(s) => (size(s.span, &s.methods), s.name.span),
+            Item::Enum(e) => (size(e.span, &e.methods), e.name.span),
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return,
+        };
+        let place = if span == Span::default() { declared } else { span };
+        if !self.has_room(&name, template, &args, place, code) {
             return;
         }
         let params = self.registry.generic_types[template].clone();
@@ -926,7 +995,9 @@ impl<'p> ProgramChecker<'p> {
                     is_c: s.is_c,
                     span: s.span,
                 };
+                self.types_inside += 1;
                 self.as_version(&env, &name, origin, |me| me.resolve_fields(&decl));
+                self.types_inside -= 1;
                 Item::Struct(decl)
             }
             Item::Enum(e) => {
@@ -948,7 +1019,9 @@ impl<'p> ProgramChecker<'p> {
                     methods: Vec::new(),
                     span: e.span,
                 };
+                self.types_inside += 1;
                 self.as_version(&env, &name, origin, |me| me.resolve_variants(&decl));
+                self.types_inside -= 1;
                 Item::Enum(decl)
             }
             Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return,
@@ -989,7 +1062,8 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let all: Vec<Type> = owner_args.into_iter().chain(args).collect();
-        if !self.has_room(&key, template, &all, origin.span) {
+        let place = if origin.span == Span::default() { decl.name.span } else { origin.span };
+        if !self.has_room(&key, template, &all, place, decl.span.end - decl.span.start) {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
@@ -1003,9 +1077,6 @@ impl<'p> ProgramChecker<'p> {
         walk_block(&mut decl.body, &mut r);
 
         let origin = self.origin.unwrap_or(origin);
-        if !self.alone {
-            self.check_std_sync_fn_send_safety(template, &all, origin.span);
-        }
         let before = self.in_versions.len();
         self.as_version(&env, &key, origin, |me| {
             me.record_signature(&decl);
@@ -1061,73 +1132,18 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        self.check_can_be_sent(&args, origin);
-    }
-
-    /// Reports the types whose values can't go to another task.
-    fn check_can_be_sent(&mut self, types: &[Type], origin: Span) {
-        for ty in types {
-            if ty.is_error() || self.registry.mentions_stand_in(ty) {
-                continue;
-            }
-            if self.registry.contains_borrow(ty) {
-                self.report(cannot_send(ty, origin));
-            } else if self.registry.holds_c_pointer(ty) {
-                self.report(cannot_send_c(ty, origin));
-            }
-        }
-    }
-
-    fn check_std_sync_fn_send_safety(&mut self, template: &str, args: &[Type], origin: Span) {
-        match template {
-            "std/sync::spawn1"
-            | "std/sync::spawn2"
-            | "std/sync::spawn3"
-            | "std/sync::spawn_os1"
-            | "std/sync::spawn_os2"
-            | "std/sync::spawn_os3"
-            | "std/net::TcpStream.park_with"
-            | "std/net::UnixStream.park_with"
-            | "std/tls::TlsStream.park_with" => {
-                self.check_can_be_sent(args, origin);
-            }
-            // After a crash, the caller goes on, and it must not see something that is half changed.
-            "std/sync::catch_panic" | CATCH_PANIC_ONLY => {
-                if let Some(ty) = args.first()
-                    && let Some(changed) = self.registry.mut_ref_inner_types(ty).first()
-                {
-                    let found = Diagnostic::error(format!("`{ty}` can't be changed inside `catch_panic`"), origin)
-                        .with_code("borrow-in-catch")
-                        .with_note(format!("after a panic, the `{changed}` behind the `&mut` could be half changed"))
-                        .with_help("move the value into the function, and return it together with the result");
-                    self.report(found);
-                }
-            }
-            "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
-                if let Some(ret_ty) = args.last()
-                    && !ret_ty.is_error()
-                    && !self.registry.mentions_stand_in(ret_ty)
-                    && self.registry.contains_borrow(ret_ty)
-                {
-                    let found = Diagnostic::error(format!("cannot return `{ret_ty}` from a mutex lock"), origin)
-                        .with_code("borrow-out-of-lock")
-                        .with_note(format!("`{ret_ty}` contains a borrow that would outlive the lock"))
-                        .with_help("return owned data without borrows instead");
-                    self.report(found);
-                }
-            }
-            _ => {}
-        }
+        let found = wrong_to_send(&self.registry, &args, origin);
+        found.into_iter().for_each(|d| self.report(d));
     }
 
     fn settle_a_group(&mut self) {
-        let new = std::mem::take(&mut self.new_types);
-        let items: Vec<Item> = new.iter().map(|(item, _, _)| item.clone()).collect();
-        self.registry.analyze_recursive_types();
+        let new = std::mem::take(&mut self.new_types).into_iter();
+        let (items, new): (Vec<Item>, Vec<_>) = new.map(|(item, env, origin)| (item, (env, origin))).unzip();
+        self.registry.analyze_new_types(items.iter().filter_map(type_name).map(str::to_string).collect());
         let before = self.diagnostics.len();
         self.check_recursive_value_types(&items);
         let recursive = self.diagnostics.split_off(before);
-        for (item, env, origin) in &new {
+        for (item, (env, origin)) in items.iter().zip(&new) {
             let Some(name) = type_name(item) else {
                 continue;
             };
@@ -1137,14 +1153,14 @@ impl<'p> ProgramChecker<'p> {
             found.extend(self.diagnostics.split_off(before));
             if !self.alone {
                 found = found.into_iter().map(|d| in_version(d, name, env, *origin)).collect();
-            }
-            self.in_types.entry(name.to_string()).or_default().extend(found);
-            if !self.alone {
                 self.check_std_sync_type_send_safety(name, origin.span);
+                found.extend(self.diagnostics.split_off(before).into_iter().map(|d| d.with_origin(origin.span)));
             }
+            let found = found.into_iter().map(|found| InVersion { found, function: None });
+            self.in_types.entry(name.to_string()).or_default().extend(found);
         }
         // A type that closes itself uses its `close` everywhere, so that one is written out as well.
-        for (item, _, origin) in &new {
+        for (item, (_, origin)) in items.iter().zip(&new) {
             if let Some(name) = type_name(item)
                 && self.registry.closes_itself(name)
             {
@@ -1191,7 +1207,7 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if self.has_generics() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
-                    self.use_findings(findings);
+                    self.use_findings(&f.key(), kind, findings);
                 }
                 return decl;
             }
@@ -1241,7 +1257,7 @@ impl<'p> ProgramChecker<'p> {
         self.registry.expanded = Some(program);
     }
 
-    fn use_findings(&mut self, findings: Findings) {
+    fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
@@ -1251,9 +1267,20 @@ impl<'p> ProgramChecker<'p> {
         self.types_in_brackets.extend(findings.types_in_brackets);
         let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
         calls.sort_by_key(|(span, _)| span.start);
+        match kind {
+            BodyKind::Version => {
+                let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
+                self.calls.add_inside(caller, called.map(String::as_str));
+            }
+            BodyKind::Ordinary | BodyKind::Alone => self.calls.add(caller, &calls),
+        }
         for key in calls.into_iter().map(|(_, key)| key).chain(findings.equals) {
             if let Some(version) = self.waiting.remove(&key) {
-                self.used.push_back(version);
+                if version.env.values().any(|ty| self.registry.nesting(ty) > DEEP) {
+                    self.used.push_front(version);
+                } else {
+                    self.used.push_back(version);
+                }
             }
         }
     }
@@ -1265,6 +1292,10 @@ impl<'p> ProgramChecker<'p> {
         let ordinary = functions.len();
         let used_types = loop {
             while let Some(mut v) = self.used.pop_front() {
+                if self.over_limit.is_some() {
+                    self.used.clear();
+                    break;
+                }
                 self.in_versions.append(&mut v.found);
                 let key = v.decl.key();
                 let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
@@ -1285,14 +1316,15 @@ impl<'p> ProgramChecker<'p> {
         }
         let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
         let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
-        for d in std::mem::take(&mut self.in_versions) {
-            if !self.diagnostics.iter().any(|old| old.span == d.span) {
-                self.diagnostics.push(d);
-            }
-        }
-        if !self.diagnostics.is_empty() {
+        let (mut found, in_versions) = (std::mem::take(&mut self.diagnostics), std::mem::take(&mut self.in_versions));
+        let calls = std::mem::take(&mut self.calls);
+        self.add_version_mistakes(&mut found, in_versions, calls);
+        self.diagnostics = found;
+        if !self.diagnostics.is_empty() || self.over_limit.is_some() {
             return;
         }
+        // The later stages go through the groups in the order that this gives them.
+        self.registry.analyze_recursive_types();
         let mut items = Vec::new();
         let mut test_idx = 0usize;
         for item in &program.items {
@@ -1363,10 +1395,16 @@ impl<'p> ProgramChecker<'p> {
     ///
     /// Mistakes that depend on the actual type are left for the versions that are used.
     pub(super) fn check_generics_alone(&mut self) {
-        let with_borrow = self.check_alone(true);
+        let mut with_borrow = self.check_alone(true);
+        if self.stopped_with(&mut with_borrow) {
+            return;
+        }
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
         self.registry.taken_out = with_borrow.registry.taken_out;
-        let plain = self.check_alone(false);
+        let mut plain = self.check_alone(false);
+        if self.stopped_with(&mut plain) {
+            return;
+        }
         let stand_ins = &plain.registry.stand_ins;
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
@@ -1377,10 +1415,22 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
+    /// True if a check with stand-ins got to a limit. Then only that is reported, because the rest of the
+    /// generic code wasn't checked, and what was found before could be a mistake only for the stand-in.
+    fn stopped_with(&mut self, alone: &mut Self) -> bool {
+        let limit = alone.over_limit.take().and_then(|mut found| found.pop());
+        let is_over = limit.is_some();
+        if is_over {
+            self.over_limit = Some(self.diagnostics.iter().cloned().chain(limit).collect());
+        }
+        is_over
+    }
+
     fn check_alone(&self, holds_borrow: bool) -> Self {
         let mut alone = ProgramChecker {
             registry: self.registry.clone(),
             templates: self.templates.clone(),
+            written: self.written,
             alone: true,
             ..ProgramChecker::default()
         };
@@ -1445,8 +1495,8 @@ impl<'p> ProgramChecker<'p> {
             alone.check_function(&v.decl, &v.env);
         }
         let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();
-        alone.diagnostics.extend(in_types);
-        alone.diagnostics.append(&mut alone.in_versions);
+        let found = in_types.chain(std::mem::take(&mut alone.in_versions));
+        alone.diagnostics.extend(found.map(|v| v.found));
         alone
             .diagnostics
             .sort_by(|a, b| (a.span.start, &a.message).cmp(&(b.span.start, &b.message)));
@@ -1739,6 +1789,10 @@ impl<'a> FnChecker<'a> {
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
     /// the expected type. In `let b: Box[Node?] = Box(v: node)`, where the field is a `T?` and `node`
     /// is a `Node?`, that tells `T` is `Node?` and not `Node`.
+    ///
+    /// `before_else` is for a call before `try` or `else`. The expected type is only what is left after them, so
+    /// the result can also be an optional of it. And it only counts if the arguments don't tell the types, or tell
+    /// something that doesn't fit: in `let x: int? = same(5) else 0`, `T` is `int`.
     fn solve_for_result(
         &mut self,
         params: &[String],
@@ -1746,16 +1800,30 @@ impl<'a> FnChecker<'a> {
         args: &[(&TypeExpr, &'a Expr)],
         result: Option<&TypeExpr>,
         expected: Option<&Type>,
+        before_else: bool,
     ) {
         let known = found.clone();
-        self.solve(params, found, args, result, expected);
         let (Some(result), Some(expected)) = (result, expected) else {
+            self.solve(params, found, args, result, expected);
             return;
         };
         let fits = |me: &Self, found: &HashMap<String, Type>| {
-            let ty = me.filled_in(result, found);
+            let ty = match me.filled_in(result, found) {
+                Some(Type::Optional(inner)) if before_else => Some(*inner),
+                ty => ty,
+            };
             ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
         };
+        if before_else {
+            let guessed = self.guessed;
+            self.solve(params, found, args, None, None);
+            if params.iter().all(|p| found.contains_key(p)) && fits(self, found) {
+                return;
+            }
+            self.guessed = guessed;
+            *found = known.clone();
+        }
+        self.solve(params, found, args, Some(result), Some(expected));
         if fits(self, found) {
             return;
         }
@@ -2062,7 +2130,8 @@ impl<'a> FnChecker<'a> {
             _ => Vec::new(),
         };
         let mut found = HashMap::new();
-        self.solve_for_result(&all, &mut found, &written, result, expected);
+        let before_else = member.is_some_and(|m| self.call_before_else == Some(m.span));
+        self.solve_for_result(&all, &mut found, &written, result, expected, before_else);
         let types = self.all_found(template, &params, &found, args, site)?;
         let full = self.type_version(template, types, site);
         match &full {
@@ -2120,7 +2189,8 @@ impl<'a> FnChecker<'a> {
                 .zip(args)
                 .map(|(p, a)| (&p.ty, &a.value))
                 .collect();
-            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
+            let before_else = self.call_before_else == Some(name.span);
+            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before_else);
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
         let sig = self.version_sig(template, owner, types, name, Origin::call(name.span));
@@ -2181,6 +2251,10 @@ impl<'a> FnChecker<'a> {
         };
         if let Some(sig) = self.registry.functions.get(&key) {
             let sig = sig.clone();
+            let of_owner = owner.and_then(|owner| self.registry.instances.get(owner));
+            let of_owner = of_owner.map(|(_, args)| args.clone()).unwrap_or_default();
+            let all: Vec<Type> = of_owner.into_iter().chain(types.iter().cloned()).collect();
+            self.check_what_leaves(template, &all, name.span);
             self.findings.calls.insert(name.span, key);
             if !types.is_empty() {
                 self.findings.names.insert(name.span, full);
@@ -2196,6 +2270,53 @@ impl<'a> FnChecker<'a> {
             });
         }
         None
+    }
+
+    /// Rejects values with borrows that a call gives to another task, or takes out of a lock, and a `&mut` inside
+    /// `catch_panic`. `args` are the types that this version is for.
+    fn check_what_leaves(&mut self, template: &str, args: &[Type], call: Span) {
+        match template {
+            "std/sync::spawn1"
+            | "std/sync::spawn2"
+            | "std/sync::spawn3"
+            | "std/sync::spawn_os1"
+            | "std/sync::spawn_os2"
+            | "std/sync::spawn_os3"
+            | "std/net::TcpStream.park_with"
+            | "std/net::TcpStream.park_writing_with"
+            | "std/net::UnixStream.park_with"
+            | "std/tls::TlsStream.park_with"
+            | "std/tls::TlsStream.park_writing_with" => {
+                let found = wrong_to_send(self.registry, args, call);
+                found.into_iter().for_each(|d| self.report(d));
+            }
+            // After a crash, the caller goes on, and it must not see something that is half changed.
+            "std/sync::catch_panic" | CATCH_PANIC_ONLY => {
+                if let Some(ty) = args.first()
+                    && let Some(changed) = self.registry.mut_ref_inner_types(ty).first()
+                {
+                    let found = Diagnostic::error(format!("`{ty}` can't be changed inside `catch_panic`"), call)
+                        .with_code("borrow-in-catch")
+                        .with_note(format!("after a panic, the `{changed}` behind the `&mut` could be half changed"))
+                        .with_help("move the value into the function, and return it together with the result");
+                    self.report(found);
+                }
+            }
+            "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
+                if let Some(ret_ty) = args.last()
+                    && !ret_ty.is_error()
+                    && !self.registry.mentions_stand_in(ret_ty)
+                    && self.registry.contains_borrow(ret_ty)
+                {
+                    let found = Diagnostic::error(format!("cannot return `{ret_ty}` from a mutex lock"), call)
+                        .with_code("borrow-out-of-lock")
+                        .with_note(format!("`{ret_ty}` contains a borrow that would outlive the lock"))
+                        .with_help("return owned data without borrows instead");
+                    self.report(found);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Handles a loop over a type with its own `next`. True if there is nothing more to check in it

@@ -11,6 +11,7 @@ struct LoopItem {
 impl<'a> FnChecker<'a> {
     /// Checks the function body and verifies non-void functions return or fail along every path.
     pub(super) fn check_body(&mut self, body: &'a Block) {
+        self.body = Some(body);
         let (_, diverges) = self.check_block(body, None, false);
         if !diverges {
             self.leave(0, &[], Way::Out, body.span);
@@ -147,7 +148,10 @@ impl<'a> FnChecker<'a> {
                 value,
             } => {
                 let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+                let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
+                let around = std::mem::replace(&mut self.let_else, of_let);
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                self.let_else = around;
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
@@ -167,9 +171,7 @@ impl<'a> FnChecker<'a> {
                     } else if value.behind_ref().is_some_and(Expr::is_part) {
                         extra_ref(&Type::StrView, false, value.span)
                     } else {
-                        Diagnostic::error("cannot borrow a temporary value", value.span)
-                            .with_code("borrowed-temporary")
-                            .with_help("bind the value to a variable with `let` first")
+                        self.borrowed_temporary(name, *mutable, value)
                     };
                     self.report(found);
                 }
@@ -251,6 +253,16 @@ impl<'a> FnChecker<'a> {
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
                 self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
+                true
+            }
+
+            StmtKind::Break | StmtKind::Continue if self.condition_at == Some(self.loop_frames.len()) => {
+                let jump = if matches!(stmt.kind, StmtKind::Break) { "break" } else { "continue" };
+                let form = "while true { let x = f(n) else { break }; if !(x > 3) { break }; .. }";
+                let found = Diagnostic::error(format!("`{jump}` in the condition of a `while`"), stmt.span)
+                    .with_code("outside-loop")
+                    .with_help(format!("move it into the loop: `{form}`"));
+                self.report(found);
                 true
             }
 
@@ -463,7 +475,13 @@ impl<'a> FnChecker<'a> {
         let field_of = place.root.filter(|root| is_field && there(self, root));
         let field_of = field_of.filter(|root| self.check_place_is_there(*root, &place.fields, target.span));
         let lock_start = self.held();
-        if place.kind != PlaceKind::DirectVar && !is_field {
+        // The same goes for a field behind a `&mut` variable, as in `self.last = self.next()`, as long as
+        // the variable keeps its pointer.
+        let behind = place.root.filter(|_| op == AssignOp::Assign && place.is_field_behind_mut());
+        let behind = behind.filter(|root| there(self, root));
+        if let Some(root) = behind {
+            self.pinned.push(root);
+        } else if place.kind != PlaceKind::DirectVar && !is_field {
             self.push_two_phase_read_locks(&place, span);
         }
 
@@ -480,6 +498,9 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
             self.check_still_free(&place, &[&val_info.borrowed_vars], is_mut_ref_reassign, value.span);
+            if let Some(root) = behind {
+                self.check_var_available(root, target.span);
+            }
             self.close_replaced(&target_info, &target_info.ty);
             if let Some(root) = field_of
                 && self.check_place_is_there(root, &place.fields, target.span)
@@ -607,10 +628,11 @@ impl<'a> FnChecker<'a> {
                 break;
             }
             self.restore_vars(iter_entry.clone());
-            self.start_round();
 
             let open = self.temp_count;
+            let around = self.condition_at.replace(self.loop_frames.len());
             let mut cond_info = self.check_expr(cond, Some(&Type::Bool));
+            self.condition_at = around;
             self.needs_value(&mut cond_info, cond);
             self.close_temps(open);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
@@ -624,6 +646,7 @@ impl<'a> FnChecker<'a> {
             cond_end.truncate(entry_len);
             last_cond_state = cond_end;
 
+            self.start_round();
             let (_, body_div) = self.check_block(body, None, false);
             let mut frame = self.loop_frames.pop().unwrap();
             let mut body_end = self.snapshot_vars();

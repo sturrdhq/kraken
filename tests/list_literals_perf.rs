@@ -121,7 +121,7 @@ fn run_all_modes(label: &str, source: &str) -> (String, String) {
         &[
             "-O3",
             "-fno-math-errno",
-            "-ffp-contract=on",
+            "-ffp-contract=off",
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
         ],

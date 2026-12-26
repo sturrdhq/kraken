@@ -10,12 +10,14 @@
  *   sync_test waits        many tasks that wait for locks and channels
  *   sync_test select       waiting for several channels
  *   sync_test storm        everybody sends and takes in every way, and no value is lost
+ *   sync_test bursts       a wait ends soon after a send, also while others compute (only on Linux)
  *   sync_test panic WHAT   mistakes that have to end the program with a message
  */
 #define KR_TASKS 1
 #include "kraken_rt.h"
 #include "clock.h"
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 
 /* Lets a test pretend that the system refuses new threads. */
@@ -901,6 +903,34 @@ static void until_all_wait(void* args) {
     while (atomic_load(&step) < 1) kr_task_sleep_ms(1);
 }
 
+/* Somebody can win just before the limit, and still prepare something after it. The waiter
+ * may not go on before that is done. */
+typedef struct LateWin {
+    KrWait wait;
+    int prepared;
+} LateWin;
+
+static void* win_late(void* arg) {
+    LateWin* w = (LateWin*)arg;
+    CHECK(kr_wait_win(&w->wait, 5), "nobody else wins");
+    kr_time_sleep_ms(30);
+    w->prepared = 1;
+    kr_wait_wake(&w->wait);
+    return NULL;
+}
+
+static void wait_for_late_win(void* unused) {
+    (void)unused;
+    LateWin w = {.prepared = 0};
+    pthread_t thread;
+    kr_wait_start(&w.wait);
+    CHECK(pthread_create(&thread, NULL, win_late, &w) == 0, "thread");
+    while (atomic_load(&w.wait.won) == 0) sched_yield();
+    int won = kr_wait(&w.wait, kr_time_limit(5));
+    CHECK(won == 5 && w.prepared == 1, "the winner is ready");
+    pthread_join(thread, NULL);
+}
+
 static void waits(void) {
     const int n = 1000;
     CHECK((size_t)n > 2 * KR_THREADS_MOST, "if each kept a thread, not all could wait at once");
@@ -978,6 +1008,12 @@ static void waits(void) {
     until(&here, n);
     atomic_store(&step, 1);
     CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == n, "all could start another one");
+
+    for (int in_task = 0; in_task < 2; in_task++) {
+        if (in_task) kr_spawn(wait_for_late_win, NULL, 0);
+        else wait_for_late_win(NULL);
+        kr_tasks_wait(-1);
+    }
 }
 
 /* ---- select ---- */
@@ -1206,6 +1242,109 @@ static void storming(void) {
     }
 }
 
+/* ---- Bursts ----
+ *
+ * A thread or task that waits has to go on soon after somebody has sent a value, also if others
+ * compute on the same processor. A wait that first gives them a turn, to save a sleep, would find a
+ * lot of values after it, but much too late. */
+
+#if defined(__linux__)
+static cpu_set_t processors; /* that this program had at the start */
+
+/* From now on, this thread and those that it starts only have one processor. Tests that run at the
+ * same time should not all take the same one. */
+static void use_processor(int which) {
+    cpu_set_t only;
+    int skip = ((int)getpid() + which) % CPU_COUNT(&processors);
+    int one = 0;
+    while (!CPU_ISSET(one, &processors) || skip-- > 0) one++;
+    CPU_ZERO(&only);
+    CPU_SET(one, &only);
+    CHECK(sched_setaffinity(0, sizeof(only), &only) == 0, "sched_setaffinity");
+}
+
+/* What a thread computes while others use the processor in between. This is counted and not timed, so
+ * it does not matter what else this computer does. */
+static atomic_long computed;
+static atomic_bool computed_enough;
+
+static void* computes(void* unused) {
+    while (!atomic_load(&computed_enough)) {
+        for (volatile int i = 0; i < 1000; i++) {}
+        atomic_fetch_add(&computed, 1);
+    }
+    return unused;
+}
+
+enum { BURSTS = 200, BURST_VALUES = 300 };
+
+static atomic_long late_bursts;
+static atomic_long late_after;
+
+/* Each value says how much was computed when it was sent. */
+static void* takes_bursts(void* in) {
+    long at;
+    for (long i = 0; kr_channel_take((KrChannel*)in, &at, -1) == KR_CHANNEL_OK; i++) {
+        bool late = atomic_load(&computed) - at > atomic_load(&late_after);
+        if (i % BURST_VALUES == 0 && late) atomic_fetch_add(&late_bursts, 1);
+    }
+    return NULL;
+}
+
+static void takes_bursts_task(void* c) { takes_bursts(*(KrChannel**)c); }
+
+/* The taker shares its processor with threads that compute. The sender is there too, or it has
+ * another one. In both cases nothing becomes ready any sooner if the taker gives the others a long
+ * turn, but it takes it too late. Returns how many bursts were late. */
+static long bursts_late(bool with_task, bool apart) {
+    KrChannel* c = kr_channel_new(1024, sizeof(long));
+    pthread_t taker;
+    use_processor(0);
+    atomic_store(&late_bursts, 0);
+    if (with_task) kr_spawn(takes_bursts_task, &c, sizeof(c));
+    else CHECK(pthread_create(&taker, NULL, takes_bursts, c) == 0, "thread");
+    if (apart) use_processor(1);
+    for (int i = 0; i < BURSTS; i++) {
+        kr_time_sleep_ms(3);
+        for (int k = 0; k < BURST_VALUES; k++) {
+            long now = atomic_load(&computed);
+            CHECK(kr_channel_send(c, &now, -1) == KR_CHANNEL_OK, "send");
+        }
+    }
+    kr_channel_close(c);
+    if (with_task) kr_tasks_wait(-1);
+    else pthread_join(taker, NULL);
+    kr_channel_free(c);
+    return atomic_load(&late_bursts);
+}
+
+static void bursts(void) {
+    CHECK(sched_getaffinity(0, sizeof(processors), &processors) == 0, "sched_getaffinity");
+    use_processor(0);
+    pthread_t others[2];
+    for (int n = 0; n < 2; n++) CHECK(pthread_create(&others[n], NULL, computes, NULL) == 0, "thread");
+    for (int i = 0; i < 4; i++) {
+        bool with_task = i % 2 == 1;
+        bool apart = i >= 2;
+        if (apart && CPU_COUNT(&processors) < 2) break;
+        /* Other programs can keep this processor for a while, so it can try again. */
+        long late = BURSTS;
+        for (int k = 0; k < 6 && late > BURSTS / 5; k++) {
+            long before = atomic_load(&computed);
+            kr_time_sleep_ms(100);
+            atomic_store(&late_after, (atomic_load(&computed) - before) / 500); /* 0.2 ms */
+            late = bursts_late(with_task, apart);
+            if (getenv("SHOW") != NULL) printf("task %d, apart %d: %ld late\n", with_task, apart, late);
+        }
+        CHECK(late <= BURSTS / 5, "too many bursts are taken late");
+    }
+    atomic_store(&computed_enough, true);
+    for (int n = 0; n < 2; n++) pthread_join(others[n], NULL);
+}
+#else
+static void bursts(void) {}
+#endif
+
 /* ---- Mistakes ---- */
 
 static void start_and_wait(void* args) {
@@ -1342,6 +1481,8 @@ int main(int argc, char** argv) {
         selecting();
     } else if (strcmp(mode, "storm") == 0) {
         storming();
+    } else if (strcmp(mode, "bursts") == 0) {
+        bursts();
     } else if (strcmp(mode, "panic") == 0 && argc > 2) {
         panics(argv[2]);
         fprintf(stderr, "no panic\n");

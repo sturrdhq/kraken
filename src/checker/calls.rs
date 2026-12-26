@@ -825,8 +825,12 @@ impl<'a> FnChecker<'a> {
             })
             .collect()
         };
+        // A new value goes away after the statement, so a built-in method without a result does nothing for it.
+        // What a method stores in it isn't followed, so it must not be able to hold a borrow.
+        let is_lost = sig.places.name == Span::default() && sig.return_type == Type::Void;
+        let can_change_new = !is_lost && !self.registry.contains_borrow(self_ty.behind_pointers());
         let Some(p) = &place else {
-            if mutable {
+            if mutable && !can_change_new {
                 let found = self.cannot_change(Change::Call(method), None, span);
                 self.report(found);
             }
@@ -841,7 +845,7 @@ impl<'a> FnChecker<'a> {
             };
         };
 
-        if mutable && !p.mutable {
+        if mutable && !p.mutable && !(p.is_temporary() && can_change_new) {
             let found = self.cannot_change(Change::Call(method), Some(p), span);
             // A generic method can be fine with other types.
             let code = if p.through_immutable_ref { "read-only-borrow" } else { "receiver-not-mutable" };
@@ -1044,10 +1048,18 @@ impl<'a> FnChecker<'a> {
     pub(super) fn data_behind(&self, param: &Type, start: &[BorrowEntry]) -> Vec<Reached> {
         let mut out: Vec<Reached> = Vec::new();
         let mut types: Vec<BorrowTypes> = Vec::new();
-        let mut waiting: Vec<BorrowEntry> = start.to_vec();
-        while let Some(b) = waiting.pop() {
+        // Whether a `&` leads to the data. An entry that is mutable can stand for a `&` too: a call that
+        // returns `Reader(text: &h.text, words: &mut h.words)` only says that it can change `h`.
+        let own_leaves = self.leaves_of(param);
+        let is_lent = |b: &BorrowEntry| {
+            let types = self.borrow_types(b);
+            let mut shared = own_leaves.iter().filter(|leaf| leaf.is_shared);
+            !b.through && (!b.mutable || shared.any(|leaf| self.fits(*leaf, &types)))
+        };
+        let mut waiting: Vec<(BorrowEntry, bool)> = start.iter().map(|b| (b.clone(), is_lent(b))).collect();
+        while let Some((b, is_lent)) = waiting.pop() {
             let depth = self.vars[b.target].value_depth;
-            let of_caller = self.stand_in_param(b.target).is_some();
+            let of_caller = self.stand_in_param(b.target);
             let stand_in = self.stand_ins.start + b.target;
             let holders = self.types_at_borrow(&b);
             let leaves: Vec<Leaf> = holders.iter().flat_map(|t| self.leaves_of(t).to_vec()).collect();
@@ -1064,15 +1076,21 @@ impl<'a> FnChecker<'a> {
                     let mut led = led.iter().flatten().flat_map(|leaves| leaves.iter());
                     led.any(|leaf| self.fits(*leaf, types) || self.goes_through(*leaf, types))
                 };
-                // The first entry of a parameter stands for everything the caller put there. And if
-                // the data isn't in `b` itself, the other pointers in `b` can't be reached.
-                let is_new = !b.through && if of_caller { i > 0 } else { borrow.target != stand_in };
+                // The first entry of a parameter stands for everything the caller put there. But a `&` to
+                // what is behind a `&mut` there is new: nobody can read that while the `&mut` is in use, so
+                // this function lent it out. And if the data isn't in `b` itself, the other pointers in `b`
+                // can't be reached.
+                let is_new = match of_caller {
+                    Some(id) => i > 0 || is_lent && self.can_change_through(id, &borrow.fields),
+                    None => borrow.target != stand_in,
+                };
+                let is_new = is_new && !b.through;
                 let is_new = is_new && (led.is_none() || is_led());
                 // If a `&mut` to it can be kept there, and if a `&` can. A lock on the way to the data says
                 // nothing about the pointer itself.
                 let mut fits = leaves.iter().filter(|leaf| self.fits(**leaf, types));
                 let is_mut = borrow.is_pointer_mut() && fits.clone().any(|leaf| !leaf.is_shared);
-                let is_view = !is_mut || fits.any(|leaf| leaf.is_shared);
+                let is_view = !is_mut || is_lent || fits.any(|leaf| leaf.is_shared);
                 let kept_by = is_new.then_some(b.target);
                 let is_mut = is_new && is_mut;
                 if is_new {
@@ -1081,6 +1099,11 @@ impl<'a> FnChecker<'a> {
                     let others = out.iter_mut().filter(|r| r.kept_by.is_some_and(|id| id != b.target));
                     let others = others.filter(|r| r.is_mut || is_mut);
                     others.for_each(|r| mark_two_pointers(&mut r.borrow, &mut borrow));
+                }
+                // What is behind it has to be looked at again if there is a new way to it.
+                let is_seen = |r: &Reached| !is_new || r.is_new && (r.is_view || !is_view);
+                if !known.is_some_and(|known| is_seen(&out[known])) {
+                    waiting.push((borrow.clone(), is_new && is_view));
                 }
                 match known {
                     Some(known) => {
@@ -1091,10 +1114,7 @@ impl<'a> FnChecker<'a> {
                         seen.is_view |= is_view;
                         seen.is_new |= is_new;
                     }
-                    None => {
-                        waiting.push(borrow.clone());
-                        out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new });
-                    }
+                    None => out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new }),
                 }
             }
         }
@@ -1885,7 +1905,7 @@ impl<'a> FnChecker<'a> {
                     self.materialize_place_value(&mut val);
                     let mut moved_borrows = val.borrowed_vars;
                     if let Some(place) = &recv.place {
-                        if !place.mutable {
+                        if !place.mutable && !place.is_temporary() {
                             let is_variable = place.root.is_some() && !place.through_immutable_ref;
                             let found = if is_variable {
                                 self.cannot_change(Change::Call("take"), Some(place), object.span)
@@ -1945,17 +1965,12 @@ impl<'a> FnChecker<'a> {
             // In generic code, a copy of a `T` is a `T`, also where that is a pointer.
             self.copies_item(&recv.ty, object.span);
             let is_whole = self.findings.open_sites.contains(&object.span);
-            let out_ty = match &recv.ty {
-                ty if is_whole => ty.clone(),
-                Type::StrView => Type::Str,
-                Type::Ref {
-                    mutable: false,
-                    inner,
-                } => (**inner).clone(),
-                other => other.clone(),
-            };
+            let out_ty = if is_whole { recv.ty.clone() } else { recv.ty.copied() };
             if !self.registry.can_explicit_copy(&out_ty) {
                 let found = self.cannot_copy(&out_ty, &recv.ty, span);
+                let behind = object.short_text().filter(|_| matches!(&recv.ty, Type::Ref { mutable: true, inner }
+                    if self.registry.can_explicit_copy(inner)));
+                let found = found.with_some_help(behind.map(|p| format!("to copy what is behind it, write `(*{p}).copy()`")));
                 self.report(found);
                 return ExprInfo::error();
             }
@@ -1964,8 +1979,14 @@ impl<'a> FnChecker<'a> {
                 self.check_place_not_locked(p, false, "copy", object.span);
             }
 
-            if matches!(recv.ty, Type::Ref { mutable: false, .. }) && !is_whole {
-                return self.copy_of_target(&recv, out_ty, object.span);
+            if out_ty != recv.ty || matches!(recv.ty, Type::Ref { .. }) && !is_whole {
+                let mut from = recv;
+                if let Type::Optional(pointer) = &from.ty {
+                    let pointer = (**pointer).clone();
+                    self.materialize_place_value(&mut from);
+                    from = ExprInfo { ty: pointer, place: None, ..from };
+                }
+                return self.copy_of_target(&from, out_ty, object.span);
             }
             let (value_depth, borrowed_vars) = if self.registry.contains_borrow(&out_ty) {
                 let mut val = recv.clone();
@@ -1987,6 +2008,7 @@ impl<'a> FnChecker<'a> {
         let can_mutate_recv = deref_place
             .as_ref()
             .is_some_and(|p| p.mutable && !p.through_immutable_ref);
+        let can_take_out = can_mutate_recv || deref_place.as_ref().is_none_or(PlaceInfo::is_temporary);
 
         if let Type::List(item) = &base_ty
             && let Some(op) = ListOp::method(&method.name)
@@ -2248,7 +2270,7 @@ impl<'a> FnChecker<'a> {
                     ExprInfo::void()
                 }
                 "pop" => {
-                    if !can_mutate_recv {
+                    if !can_take_out {
                         let found = self.cannot_change(Change::Call("pop"), deref_place.as_ref(), object.span);
                         self.report(found.with_code("read-only-borrow"));
                     }
@@ -2300,6 +2322,7 @@ impl<'a> FnChecker<'a> {
                     let ref_ty = Type::make_ref(false, *elem_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
+                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
                         value_depth: recv_borrow_depth,
                         borrowed_vars: recv_borrows,
                         ..ExprInfo::error()
@@ -2382,6 +2405,7 @@ impl<'a> FnChecker<'a> {
                     let ref_ty = Type::make_ref(false, *elem_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
+                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
                         value_depth: recv_borrow_depth,
                         borrowed_vars: recv_borrows,
                         ..ExprInfo::error()
@@ -2449,13 +2473,14 @@ impl<'a> FnChecker<'a> {
                     let ref_ty = Type::make_ref(false, *v_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
+                        beyond_depth: deref_place.is_none().then_some(recv.value_depth),
                         value_depth: recv_borrow_depth,
                         borrowed_vars: recv_borrows,
                         ..ExprInfo::error()
                     }
                 }
                 "remove" => {
-                    if !can_mutate_recv {
+                    if !can_take_out {
                         let found = self.cannot_change(Change::Call("remove"), deref_place.as_ref(), object.span);
                         self.report(found.with_code("read-only-borrow"));
                     }
@@ -2615,7 +2640,8 @@ impl<'a> FnChecker<'a> {
     pub(super) fn copy_of_target(&mut self, from: &ExprInfo, ty: Type, at: Span) -> ExprInfo {
         let mut found = (0, Vec::new());
         if self.registry.contains_borrow(&ty) {
-            found = (from.value_depth, from.borrowed_vars.clone());
+            // The pointers inside a temporary value can live longer than the value.
+            found = (from.beyond_depth.unwrap_or(from.value_depth), from.borrowed_vars.clone());
             let (_, target) = self.auto_deref_place(from, at);
             if let Some(p) = target.filter(|p| p.place_depth <= self.block_depth) {
                 let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(&p), false);

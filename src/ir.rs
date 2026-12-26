@@ -1752,6 +1752,8 @@ struct FnLowerer<'a> {
     /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
     /// at statement/branch exit or early divergence (`try` / `return` / `fail` / `break` / `continue`).
     temp_flags: HashMap<LocalId, LocalId>,
+    /// The block of the `let .. else` that is being lowered.
+    let_else: Option<Span>,
     /// The start of a method's object, like `mk()` in `mk().leaf.get()`, once it was worked out.
     lowered: Vec<(Span, LocalId)>,
     /// The `self` of an `auto fn close(self)`. It is closed already, so only its fields are freed.
@@ -1790,6 +1792,7 @@ impl<'a> FnLowerer<'a> {
             scopes: Vec::new(),
             loops: Vec::new(),
             temp_flags: HashMap::new(),
+            let_else: None,
             lowered: Vec::new(),
             closing_self: None,
             moved_parts: MovedParts::default(),
@@ -2190,7 +2193,10 @@ impl<'a> FnLowerer<'a> {
                 };
 
                 self.push_scope();
-                let Some(val_id) = self.lower_expr_move(value, annotated.as_ref()) else {
+                let around = std::mem::replace(&mut self.let_else, value.let_else_block().map(|block| block.span));
+                let lowered = self.lower_expr_move(value, annotated.as_ref());
+                self.let_else = around;
+                let Some(val_id) = lowered else {
                     self.pop_scope();
                     return;
                 };
@@ -3941,7 +3947,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Cast { expr: inner, ty } => {
                 let mut dummy = Vec::new();
                 let dst_ty = resolve_type_for_ir(self.registry, ty, &mut dummy);
-                let val = self.lower_expr(inner, None)?;
+                let val = self.lower_expr(inner, inner.cast_expects(&dst_ty))?;
                 let dst = self.new_local("_cast", dst_ty.clone());
                 self.emit(IrInst::Cast {
                     dst,
@@ -4161,7 +4167,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 dst
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = unwrapped {
@@ -4170,7 +4176,7 @@ impl<'a> FnLowerer<'a> {
                     FloatType::F64
                 };
                 let dst = self.new_local("_f", Type::Float(ft));
-                let v = if neg { -*value } else { *value };
+                let v = ft.of_literal(*value, *single, neg);
                 self.emit(IrInst::Const {
                     dst,
                     value: IrConst::Float(v, ft),
@@ -4233,7 +4239,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 Some((Type::Int(it), IrConst::Int(*value, neg, it)))
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = expected {
@@ -4241,8 +4247,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     FloatType::F64
                 };
-                let v = if neg { -*value } else { *value };
-                Some((Type::Float(ft), IrConst::Float(v, ft)))
+                Some((Type::Float(ft), IrConst::Float(ft.of_literal(*value, *single, neg), ft)))
             }
             Literal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
             Literal::Str(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
@@ -6198,6 +6203,29 @@ impl<'a> FnLowerer<'a> {
         self.lower_method_call_on_recv(recv, recv_ty, method, args, is_copy.then_some(object.span))
     }
 
+    /// The copy of a `&T?`: a `T?` with a copy of what the pointer leads to.
+    fn lower_copy_behind_optional(&mut self, opt: LocalId, pointer: &Type, dst_ty: Type) -> LocalId {
+        let dst = self.new_local("_clone", dst_ty.clone());
+        let (some_bb, none_bb, done_bb) = (self.new_block(), self.new_block(), self.new_block());
+        let opt_ty = Type::Optional(Box::new(pointer.clone()));
+        let is_some = self.new_local("_is_some", Type::Bool);
+        self.emit(IrInst::IsSome { dst: is_some, opt, opt_ty: opt_ty.clone() });
+        self.terminate(IrTerm::Branch { cond: is_some, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let from = self.new_local("_pointer", pointer.clone());
+        self.emit(IrInst::UnwrapSome { dst: from, opt, opt_ty });
+        let copy = self.new_local("_clone", pointer.copied());
+        self.emit(IrInst::CloneVal { dst: copy, src: from, src_ty: pointer.clone(), dst_ty: pointer.copied() });
+        self.emit(IrInst::MakeSome { dst, val: copy, opt_ty: dst_ty.clone() });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(none_bb);
+        self.emit(IrInst::MakeNone { dst, opt_ty: dst_ty });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(done_bb);
+        self.register_temp(dst);
+        dst
+    }
+
     fn lower_method_call_on_recv(
         &mut self,
         recv: LocalId,
@@ -6209,19 +6237,15 @@ impl<'a> FnLowerer<'a> {
         // `.copy()`
         if let Some(object) = copied {
             // In generic code, a copy of a `T` is a `T`, also where that is a pointer.
-            if self.registry.pointer_sites.contains(&object) && matches!(recv_ty, Type::StrView | Type::Ref { .. }) {
+            if self.registry.pointer_sites.contains(&object) && recv_ty.copied() != recv_ty {
                 let dst = self.new_local("_copy", recv_ty);
                 self.emit(IrInst::CopyLocal { dst, src: recv });
                 return Some(dst);
             }
-            let dst_ty = match &recv_ty {
-                Type::StrView => Type::Str,
-                Type::Ref {
-                    mutable: false,
-                    inner,
-                } => (**inner).clone(),
-                other => other.clone(),
-            };
+            let dst_ty = recv_ty.copied();
+            if let (Type::Optional(pointer), true) = (&recv_ty, dst_ty != recv_ty) {
+                return Some(self.lower_copy_behind_optional(recv, pointer, dst_ty));
+            }
             let dst = self.new_local("_clone", dst_ty.clone());
             self.emit(IrInst::CloneVal {
                 dst,
@@ -7464,6 +7488,21 @@ impl<'a> FnLowerer<'a> {
         Some(dst)
     }
 
+    /// Closes the new values made for `let x = value else { .. }`, because the block can't use them any more. They are
+    /// still there when the block is left out, so they have to go back into the scope after it.
+    fn close_before_else(&mut self, block: &Block) -> Vec<(LocalId, Option<LocalId>)> {
+        if self.let_else != Some(block.span) {
+            return Vec::new();
+        }
+        let scope = self.scopes.len() - 1;
+        self.emit_scope_cleanup(scope);
+        std::mem::take(&mut self.scopes[scope].drops)
+    }
+
+    fn reopen_after_else(&mut self, closed: Vec<(LocalId, Option<LocalId>)>) {
+        self.scopes.last_mut().unwrap().drops.extend(closed);
+    }
+
     fn lower_else_block(
         &mut self,
         inner: &Expr,
@@ -7472,10 +7511,12 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<LocalId> {
         if let Some(found) = self.lower_mut_optional(inner) {
             self.switch_to(found.none_bb);
+            let closed = self.close_before_else(block);
             self.lower_block_stmts(block, None, false);
             if !self.terminated {
                 self.terminate(IrTerm::Unreachable);
             }
+            self.reopen_after_else(closed);
             self.switch_to(found.some_bb);
             return Some(found.pointer);
         }
@@ -7506,10 +7547,12 @@ impl<'a> FnLowerer<'a> {
                 else_bb: err_bb,
             });
             self.switch_to(err_bb);
+            let closed = self.close_before_else(block);
             self.lower_block_stmts(block, None, false);
             if !self.terminated {
                 self.terminate(IrTerm::Unreachable);
             }
+            self.reopen_after_else(closed);
             self.switch_to(ok_bb);
             let whole = self.registry.pointer_sites.contains(&inner.span);
             match opt_inner.as_ref() {
@@ -7594,6 +7637,7 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(err_bb);
+        let closed = self.close_before_else(block);
         self.push_scope();
         if let (Some(b), Some(ety)) = (binding, err_ty) {
             self.consume_temp(scr_id);
@@ -7637,6 +7681,7 @@ impl<'a> FnLowerer<'a> {
         if !self.terminated {
             self.terminate(IrTerm::Unreachable);
         }
+        self.reopen_after_else(closed);
 
         self.switch_to(ok_bb);
         self.consume_temp(scr_id);

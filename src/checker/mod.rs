@@ -20,8 +20,11 @@ mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod library;
 mod lists;
 mod stmts;
+mod temporary;
+mod uses;
 mod wording;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -33,6 +36,7 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
+use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
     listed, or_similar, short, takes_no_self, takes_self,
@@ -332,6 +336,19 @@ struct PlaceInfo {
     closer: Option<String>,
 }
 
+impl PlaceInfo {
+    /// True for `p.a`, where `p` is a `&mut` variable. It is always at the same place behind `p`.
+    fn is_field_behind_mut(&self) -> bool {
+        let only_fields = !self.deep && self.passed.is_empty() && self.key_borrows.is_empty();
+        self.deref_of_mut_var && !self.through_immutable_ref && only_fields
+    }
+
+    /// True for a part of a new value that no variable holds, like `make().items`.
+    fn is_temporary(&self) -> bool {
+        self.root.is_none() && !self.through_ref && !self.is_const
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExprInfo {
     ty: Type,
@@ -477,7 +494,7 @@ impl VarInfo {
 
 /// A new value that closes itself, while nothing keeps it. It closes at the end of the statement, so
 /// what it borrows stays locked until then.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct OpenTemp {
     id: usize,
     value: ClosingValue,
@@ -610,11 +627,15 @@ struct FnChecker<'a> {
     block_depth: usize,
     /// Recorded `break` and `continue` states for active loops.
     loop_frames: Vec<LoopFrame>,
+    /// How many loops are around the `while` whose condition is being checked. A `break` can't leave one of them there.
+    condition_at: Option<usize>,
     /// Temporary locks held by `for` loops, multi-arg calls, and two-phase mutations.
     scoped_locks: Vec<ScopedLock>,
     next_lock: usize,
     /// The new values in this statement that close at its end.
     open_temps: Vec<OpenTemp>,
+    /// The block of the `let .. else` that is being checked, and the first temporary value of its statement.
+    let_else: Option<(Span, usize)>,
     /// How many of those there have been.
     temp_count: usize,
     /// Arguments and parts of a new value that are worked out already, while the others are not. If
@@ -625,10 +646,16 @@ struct FnChecker<'a> {
     pinned: Vec<VarId>,
     /// Set for the `p.a` of `p.a.b`: only the whole path has to be there, not everything in `p.a`.
     path_goes_on: bool,
+    /// The name in the call that is being checked, if it stands right before `try` or `else`.
+    call_before_else: Option<Span>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
     remaining_scopes: Vec<RemainingScope<'a>>,
+    /// The body being checked, and which of its statements mention a name. That is only worked out if a
+    /// variable holds a pointer.
+    body: Option<&'a Block>,
+    uses: OnceCell<Uses<'a>>,
     /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
     skip_spans: Vec<Span>,
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
@@ -698,15 +725,20 @@ impl<'a> FnChecker<'a> {
             held_outside: Vec::new(),
             block_depth: 1,
             loop_frames: Vec::new(),
+            condition_at: None,
             scoped_locks: Vec::new(),
             next_lock: 0,
             open_temps: Vec::new(),
+            let_else: None,
             temp_count: 0,
             waiting: Vec::new(),
             pinned: Vec::new(),
             path_goes_on: false,
+            call_before_else: None,
             closing_now: None,
             remaining_scopes: Vec::new(),
+            body: None,
+            uses: OnceCell::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
             templates,
