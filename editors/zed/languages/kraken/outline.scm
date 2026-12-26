@@ -8,6 +8,17 @@
   "enum" @context
   name: (identifier) @name) @item
 
+(trait
+  "pub"? @context
+  "trait" @context
+  name: (identifier) @name) @item
+
+(impl
+  "impl" @context
+  trait: (_) @name
+  "for" @context
+  type: (_) @name) @item
+
 (function
   "pub"? @context
   "auto"? @context

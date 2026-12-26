@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{IrCallee, IrConst, IrFunction, IrInst, IrModule};
+use crate::names::is_std;
 use crate::types::Type;
 
 /// Finds what is used, beginning with the code of the program itself.
@@ -94,10 +95,6 @@ impl<'a> Search<'a> {
             }
         }
     }
-}
-
-fn is_std(name: &str) -> bool {
-    name.starts_with("std/")
 }
 
 /// Removes every function and type of the standard library that the program can't reach.

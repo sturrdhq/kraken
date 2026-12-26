@@ -351,7 +351,7 @@ fn log(msg: &str) {
 ```
 
 ### Methods
-Functions can be written inside a `struct` or `enum`, after its fields or variants. There is no separate `impl` block.
+Functions can be written inside a `struct` or `enum`, after its fields or variants. Only the functions of a trait can also go into an `impl`, outside of the type (see Traits below).
 
 ```kraken
 struct Counter {
@@ -406,6 +406,49 @@ struct Deque[T] {
 - **`equals` gets pointers to the two values themselves,** not to copies. So `self == other`, which compares addresses, is a quick way to see that both are the same value.
 - **`*self == *other` inside `equals` is an error,** because it would call `equals` again and never end.
 - **It is only compiled if the program uses it.** A `Deque[fn(int)]` is fine as long as nothing compares it.
+
+### Traits (`trait` and `impl`)
+
+A trait is a list of functions that different types can have, each with its own code:
+
+```kraken
+trait Shape {
+    fn area(&self) -> float
+    fn grow(&mut self, by: float)
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return 3.14 * self.r * self.r }
+
+    fn grow(&mut self, by: float) { self.r *= by }
+}
+
+impl Shape for float {
+    fn area(&self) -> float { return *self * *self }
+
+    fn grow(&mut self, by: float) { *self *= by }
+}
+
+fn main() {
+    let mut c = Circle(r: 2.0)
+    c.grow(2.0)
+    print(c.area(), 3.0.area(), Shape.area(&c))
+}
+```
+
+- **A call costs the same as any other method call.** Which `area` it is, is known when the program is built.
+- **An `impl` always stands outside of the type**, in any file. The type can be from another module or built in: a struct, an enum, a number, `bool`, `char` or `str`. For a generic type it is for all versions: `impl Shape for Pair[T]`, and not for `Pair[int]` alone. Lists, maps, optionals and pointers can't have one.
+- **Only one for each pair.** Two `impl Shape for Circle` are an error, wherever they are in the program. `int` and `i64` are the same type, and so are `float` and `f64`.
+- **What the type already has counts.** If `Circle` has a function `area` with the same signature, `impl Shape for Circle {}` is enough. Writing `area` again in the `impl` is an error then.
+- **The signature has to be the same:** `&self`, `&mut self` or `self`, the types, `fails`, and what a result can point into. An `impl` can borrow or store less than the trait says, but not more, because whoever calls it only sees the trait: with `fn put(&mut self, x: &str)` in the trait, no `impl` can keep `x`. If one should, the trait says so with `fn put(&mut self from x, x: &str)`.
+- **The trait has to be in the file of the call**, declared in the module or imported. Otherwise the error says which import is missing. So a new `impl` somewhere else never changes what a call means. Importing its whole module is enough too: after `import "shapes"`, the functions of all traits in it can be called. If that module gets another trait later, a call can become ambiguous, which is an error, but it never means another function without one.
+- **An `impl` sees what its own module sees.** It can't use the private fields of a type from another module. Its functions are as public as the trait, so they are written without `pub`.
+- **If two traits give a type the same function**, `value.area()` is an error. `Shape.area(&value)` says which one is meant. This also works if the type has another function with that name: a function that is written in the type itself always comes first, and so does everything that the language gives to its own types: methods such as `len` on a `str`, constants such as `int.max`, and `char.from`. `Way.Near(3)` is always the variant `Near`, and `way.Near()` is the function of the trait.
+- `trait` and `impl` are only words of the language where a declaration can start. Everywhere else, they are ordinary names.
+
+Left for later: limits such as `[T: Shape]`, `Self` as a type, functions with code in the trait, type parameters on a trait, and traits for `==`, `print` and loops.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
@@ -732,12 +775,12 @@ pub struct User {
 | `import Client as Web from "net/http"` | `Web` |
 | `import { Client, get as fetch } from "net/http"` | `Client`, `fetch` |
 
-- Structs, enums and functions can be imported. A method or a variant comes with its type.
+- Structs, enums, traits and functions can be imported. A method or a variant comes with its type. The functions of an `impl` can be called where its trait is imported.
 - An import can't have the name of something else in the module, of another import in the file, or of something built in. `as` gives it another name.
 - A local variable hides an import with the same name, as it hides a function or a type.
 - Modules can't import each other in a circle.
 
-**`pub`** goes before a `struct`, `enum`, `fn`, field or method. The variants of a `pub enum` are always visible.
+**`pub`** goes before a `struct`, `enum`, `trait`, `fn`, field or method. The variants of a `pub enum` are always visible.
 - Outside its module, a private field can't be read, changed, borrowed or named in a `from`, and a struct that has one can't be made with `User(...)`. `==`, `.copy()` and `print` still work.
 - A `pub` item can't show a private type in its parameters, result, `fails`, `pub` fields or variants.
 - Generic code follows the rules of the module it is written in. If a library function reads `x.name` and `T` is your `User`, then `name` has to be `pub`.
@@ -1284,4 +1327,5 @@ These features are agreed on and scheduled in implementation order:
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
 - Done: between text and bytes without a loop: `bytes`, `str.from_utf8`, `extend` and `index_of` (Section 3).
 - Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
+- Done: `trait` and `impl` (Section 4). Left for later: limits on type parameters, and traits for `print`, `==` and loops.
 - Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).

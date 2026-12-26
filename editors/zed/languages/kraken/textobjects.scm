@@ -20,6 +20,16 @@
   (_)* @class.inside
   "}") @class.around
 
+(trait
+  "{"
+  (_)* @class.inside
+  "}") @class.around
+
+(impl
+  "{"
+  (_)* @class.inside
+  "}") @class.around
+
 (line_comment)+ @comment.around
 
 (block_comment) @comment.around

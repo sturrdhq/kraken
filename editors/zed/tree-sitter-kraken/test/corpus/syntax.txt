@@ -1168,3 +1168,83 @@ fn main() {
                 (identifier)
                 (number)))
             (number)))))))
+
+================================================================================
+Traits
+================================================================================
+
+pub trait Shape {
+    fn area(&self) -> float
+
+    fn pick(&self, a: &str) -> &str from self, a fails str
+    fn grow(&mut self, by: float)
+}
+
+impl shapes.Shape for Pair[T] {
+    fn grow(&mut self, by: float) { trait = by }
+}
+
+const trait = impl
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (trait
+    (identifier)
+    (function
+      (identifier)
+      (parameters
+        (self_parameter))
+      (named_type
+        (identifier)))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter)
+        (parameter
+          (identifier)
+          (reference_type
+            (named_type
+              (identifier)))))
+      (reference_type
+        (named_type
+          (identifier)))
+      (from_clause
+        (from_path
+          (identifier))
+        (from_path
+          (identifier)))
+      (named_type
+        (identifier)))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter)
+        (parameter
+          (identifier)
+          (named_type
+            (identifier))))))
+  (impl
+    (named_type
+      (identifier)
+      (identifier))
+    (named_type
+      (identifier)
+      (type_arguments
+        (named_type
+          (identifier))))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter)
+        (parameter
+          (identifier)
+          (named_type
+            (identifier))))
+      (block
+        (assignment
+          (identifier)
+          (identifier)))))
+  (constant
+    (identifier)
+    (identifier)))
