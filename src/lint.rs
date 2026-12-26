@@ -73,7 +73,7 @@ pub struct Fix {
 /// warnings, advice and fixes.
 pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
     let errors = checker::check_with_recovery(program).1;
-    with_errors(src, program, analysis, errors)
+    with_errors(src, program, analysis, errors, true)
 }
 
 /// The same for the opened file of a project, which has to be free of syntax errors.
@@ -86,7 +86,7 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
         let mut lints = Vec::new();
         // Another file of this module could use what looks unused here.
         if broken.iter().all(|file| file.module != 0) {
-            lints = with_errors(src, &file.program, analysis, Vec::new());
+            lints = with_errors(src, &file.program, analysis, Vec::new(), false);
         }
         lints.insert(0, blocked_by(project, first));
         return lints;
@@ -95,7 +95,10 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
     let is_here = |span: Span| span.start <= src.len();
     let errors = project.check().2.into_iter();
     let (here, elsewhere): (Vec<_>, Vec<_>) = errors.partition(|error| is_here(error.span));
-    let mut lints = with_errors(src, &file.program, analysis, here);
+    let items = || project.files.iter().flat_map(|f| &f.program.items);
+    let is_known = project.files.iter().all(|f| f.errors.is_empty())
+        && elsewhere.iter().all(|e| body_with(items(), e).is_some());
+    let mut lints = with_errors(src, &file.program, analysis, here, is_known);
     // This file can also use generic code of another one with types that don't fit.
     for mut error in elsewhere {
         let Some(origin) = error.origin.take().filter(|origin| is_here(*origin)) else {
@@ -158,7 +161,10 @@ fn circles(project: &Project) -> Vec<Lint> {
     let lint = |path: &str, span: Span| {
         let own = &project.modules[0].path;
         let message = format!("import cycle: \"{path}\" leads back to \"{own}\"");
-        Lint::error("import", Diagnostic::error(message, span))
+        Lint::error(
+            "import",
+            Diagnostic::error(message, span).with_code("import-cycle"),
+        )
     };
     circles
         .map(|(import, _)| lint(&import.path.name, import.span))
@@ -185,8 +191,9 @@ fn duplicates(project: &Project) -> Vec<Lint> {
         let is_same = |other: &&(&str, Ident)| other.0 == kind && other.1.name == name.name;
         let (_, other) = others.iter().find(is_same)?;
         let message = format!("duplicate {kind} `{}`", name.name);
-        let error =
-            Diagnostic::error(message, name.span).with_label(other.span, "also defined here");
+        let error = Diagnostic::error(message, name.span)
+            .with_code("duplicate-declaration")
+            .with_label(other.span, "also defined here");
         Some(Lint::error("error", error))
     })
     .collect()
@@ -233,29 +240,22 @@ fn blocked_by(project: &Project, broken: &LoadedFile) -> Lint {
     Lint::error("import", blocked)
 }
 
+/// Adds the errors in this file to what the analysis found. `is_known` is false if a mistake in
+/// another file can hide more errors in this one.
 fn with_errors(
     src: &str,
     program: &Program,
     analysis: &Analysis,
     errors: Vec<Diagnostic>,
+    is_known: bool,
 ) -> Vec<Lint> {
     let (mut advice, mut lints): (Vec<Lint>, Vec<Lint>) = analysis
         .lints
         .iter()
         .cloned()
         .partition(|l| l.severity == Severity::Error);
+    remove_early_mut_advice(program, &errors, is_known, &mut lints);
     remove_allowed(src, &mut lints);
-    // After `grow(&xs)`, which has to be `grow(&mut xs)`, `xs` does need its `mut`. So this has to
-    // wait until the function has no errors.
-    let is_open = |at: Span| {
-        let mut around = program.items.iter().flat_map(bodies);
-        let body = around.find(|body| body.start <= at.start && at.end <= body.end);
-        body.is_some_and(|body| {
-            let mut spans = errors.iter().map(|error| error.span);
-            spans.any(|span| body.start <= span.start && span.end <= body.end)
-        })
-    };
-    lints.retain(|lint| lint.rule != "unused-mut" || !is_open(lint.span));
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
@@ -313,12 +313,41 @@ fn with_errors(
     lints
 }
 
-/// The functions and tests in an item.
-fn bodies(item: &Item) -> Vec<Span> {
-    match item {
-        Item::Test(test) => vec![test.span],
-        _ => item.functions().iter().map(|f| f.span).collect(),
-    }
+/// After `grow(&xs)`, which has to be `grow(&mut xs)`, `xs` does need its `mut`. So the advice to remove
+/// it has to wait until no error is left that can be about it.
+fn remove_early_mut_advice(
+    program: &Program,
+    errors: &[Diagnostic],
+    is_known: bool,
+    lints: &mut Vec<Lint>,
+) {
+    let wrong = errors.iter().map(|e| body_with(&program.items, e));
+    let wrong: Option<Vec<Span>> = wrong.collect::<Option<_>>().filter(|_| is_known);
+    let is_sure = |at: Span| {
+        let is_in = |body: &Span| body.start <= at.start && at.end <= body.end;
+        wrong.as_ref().is_some_and(|all| !all.iter().any(is_in))
+    };
+    lints.retain(|lint| lint.rule != "unused-mut" || is_sure(lint.span));
+}
+
+/// The function or test with this error in its body. It is None if other functions can be wrong too: a
+/// mistake in a signature or a type can hide more of them, and one in generic code is only shown with
+/// the first call that leads to it.
+fn body_with<'a>(items: impl IntoIterator<Item = &'a Item>, error: &Diagnostic) -> Option<Span> {
+    let bodies = |item: &Item| -> Vec<Span> {
+        let params = match item {
+            Item::Struct(s) => &s.type_params[..],
+            Item::Enum(e) => &e.type_params,
+            Item::Test(test) => return vec![test.body.span],
+            Item::Fn(_) | Item::Const(_) => &[],
+        };
+        let functions = item.functions().iter();
+        let functions = functions.filter(|f| params.is_empty() && f.type_params.is_empty());
+        functions.map(|f| f.body.span).collect()
+    };
+    let mut bodies = items.into_iter().flat_map(bodies);
+    let is_inside = |b: &Span| b.start <= error.span.start && error.span.end <= b.end;
+    bodies.find(is_inside).filter(|_| error.origin.is_none())
 }
 
 /// The function or constant that nothing uses.
@@ -1099,9 +1128,60 @@ fn all() -> int fails str {
             );
             assert_eq!(muts(&src), want, "{src}");
         }
-        // An error in another function says nothing about this one.
-        let src = "fn main() {\n    let mut a = 1\n    print(a)\n}\n\nfn other() { let mut b = 1; print(b + \"\") }\n";
-        assert_eq!(muts(src), 1);
+        for (src, want) in [
+            // An error in the body of another function says nothing about this one.
+            (
+                "fn main() { let mut a = 1; print(a) }\nfn other() { let mut b = 1; print(b + \"\") }",
+                1,
+            ),
+            // The compiler names only the first call that leads to a mistake in generic code.
+            (
+                "fn add[T](xs: T) { xs.push(1) }\nfn main() { let mut a = [1]; add(&a) }",
+                0,
+            ),
+            (
+                "fn add[T](xs: T) { xs.push(1) }\nfn main() { let mut a = [1]; add(&a) }\nfn other() { let mut b = [1]; add(&b) }",
+                0,
+            ),
+            (
+                "fn add[T](xs: T) { xs.push(1) }\nfn mid[T](x: T) { let mut a = [x]; add(&a) }\nfn main() { mid(1) }",
+                0,
+            ),
+            (
+                "fn add[T](xs: T) { xs.push(1) }\nstruct Box[T] {\n    v: T\n    fn go(&self) { let mut a = [1]; add(&a) }\n}\nfn main() { Box(v: 1).go() }",
+                0,
+            ),
+            (
+                "fn add[T](xs: T) { nope() }\nfn main() { let mut a = [1]; add(&a) }",
+                0,
+            ),
+            // Nothing is said about a call of a function with a mistake in its signature.
+            (
+                "fn change(n: &mut Nope) {}\nfn main() { let mut a = [1]; change(&a) }",
+                0,
+            ),
+        ] {
+            assert_eq!(muts(src), want, "{src}");
+        }
+    }
+
+    /// The same for mistakes in other files.
+    #[test]
+    fn mut_and_errors_in_other_files() {
+        const MAIN: &str =
+            "import \"lib\"\n\nfn main() {\n    let mut xs = [1]\n    lib.add(&xs)\n}\n";
+        for (lib, want) in [
+            ("pub fn add(xs: &[int]) {}", 1),
+            ("pub fn add(xs: &[int]) { nope() }", 1),
+            ("pub fn add(xs: &mut [int]) {}", 0),
+            ("pub fn add[T](xs: T) { xs.push(1) }", 0),
+            ("pub fn add(xs: &mut Nope) {}", 0),
+            ("import \"nope\"\npub fn add(xs: &mut nope.List) {}", 0),
+        ] {
+            let (_, lints) = lints_in_first(&[("main.kr", MAIN), ("lib.kr", lib)]);
+            let found = lints.iter().filter(|l| l.rule == "unused-mut").count();
+            assert_eq!(found, want, "{lib}: {lints:?}");
+        }
     }
 
     /// Nothing has to call an `auto fn close`, because it runs by itself.
@@ -1803,15 +1883,49 @@ fn all() -> int fails str {
         );
     }
 
-    /// The errors in the first of these files, as `line: message`, with every other place.
-    fn errors_in_first(files: &[(&str, &str)]) -> Vec<String> {
+    /// What there is to say about the first of these files.
+    fn lints_in_first(files: &[(&str, &str)]) -> (Project, Vec<Lint>) {
         let text = files
             .iter()
             .map(|(path, text)| format!("--- {path}\n{text}\n"));
         let project = modules::tests::project_in(&text.collect::<String>());
         let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
-        let lints = check_project(&project, &analysis).into_iter();
-        let errors = lints.filter(|l| l.severity == Severity::Error);
+        let lints = check_project(&project, &analysis);
+        (project, lints)
+    }
+
+    /// Mistakes that involve two files have the same code in both of them.
+    #[test]
+    fn codes_of_mistakes_in_two_files() {
+        let (a, b) = (
+            ("a.kr", "import \"b\"\nfn main() { b.go() }"),
+            ("b.kr", "import \"a\"\npub fn go() {}"),
+        );
+        let main = (
+            "main.kr",
+            "import \"shapes\"\nfn main() { print(shapes.Part()) }",
+        );
+        let (one, two) = (
+            ("shapes/a.kr", "pub struct Part {}"),
+            ("shapes/b.kr", "struct Part {}"),
+        );
+        for (files, want) in [
+            (&[a, b][..], "import-cycle"),
+            (&[b, a], "import-cycle"),
+            (&[one, two, main], "duplicate-declaration"),
+            (&[two, one, main], "duplicate-declaration"),
+        ] {
+            let (_, lints) = lints_in_first(files);
+            let errors = lints.iter().filter(|l| l.severity == Severity::Error);
+            let codes: Vec<_> = errors.map(|l| l.code).collect();
+            assert_eq!(codes, [Some(want)], "{files:?}: {lints:?}");
+        }
+    }
+
+    /// The errors in the first of these files, as `line: message`, with every other place.
+    fn errors_in_first(files: &[(&str, &str)]) -> Vec<String> {
+        let (project, lints) = lints_in_first(files);
+        let errors = lints.into_iter().filter(|l| l.severity == Severity::Error);
         let show = |lint: Lint| {
             let place = |span: Span| {
                 let place = project.place(span.start);
@@ -1895,7 +2009,7 @@ fn all() -> int fails str {
             let mut error = Diagnostic::error("wrong", span).with_label(Span::new(20, 24), "here");
             error.notes.extend(note.map(String::from));
             error.help = help.map(String::from);
-            let mut lints = with_errors(src, &program, &analysis, vec![error]);
+            let mut lints = with_errors(src, &program, &analysis, vec![error], true);
             lints.retain(|l| l.severity == Severity::Error);
             assert_eq!(lints.len(), 1, "{lints:?}");
             let mut lint = lints.remove(0);
