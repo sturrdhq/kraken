@@ -1695,10 +1695,7 @@ impl Doc {
             ("source", "kraken".into()),
             ("message", lines.join("\n").into()),
             ("tags", tags.into()),
-            (
-                "relatedInformation",
-                others.collect::<Vec<_>>().into(),
-            ),
+            ("relatedInformation", others.collect::<Vec<_>>().into()),
         ])
     }
 
@@ -2150,7 +2147,11 @@ impl Doc {
                     .collect()
             }
             "private-field" | "private-method" => {
-                let kind = if code == "private-field" { Kind::Field } else { Kind::Method };
+                let kind = if code == "private-field" {
+                    Kind::Field
+                } else {
+                    Kind::Method
+                };
                 let owner = self.item_called(words.get(1)?)?;
                 member(owner, words.first()?, kind).into_iter().collect()
             }
@@ -3464,8 +3465,10 @@ impl Doc {
             let probed = format!("{}{rest}{}", &self.text.src[..start], &self.text.src[end..]);
             return self.type_at_probe(&probed).unwrap_or_default();
         }
+        // The last word before `start` is the dot itself, except in front of a range.
+        let dot = if self.is_before_range(start) { "." } else { "" };
         let value = self.value_before(start);
-        let found = value.and_then(|value| self.probe_alone(value, start, ""));
+        let found = value.and_then(|value| self.probe_alone(value, start, dot));
         found.unwrap_or_default()
     }
 
@@ -3582,9 +3585,20 @@ impl Doc {
         }
     }
 
+    /// True between the first dot and the others in `xs[user...]`, where the name of a field is still
+    /// missing. The lexer reads the first two dots as one word.
+    fn is_before_range(&self, start: usize) -> bool {
+        let (before, after) = self.text.src.split_at(start);
+        before.ends_with('.') && !before.ends_with("..") && after.starts_with("..")
+    }
+
     /// Where the value before a dot begins: `users[0].name` in `print(users[0].name.`.
     fn value_before(&self, after_dot: usize) -> Option<usize> {
-        let is_dot = |t: &Token| t.kind == TokenKind::Dot && t.span.end <= after_dot;
+        let is_range = self.is_before_range(after_dot);
+        let is_dot = |t: &Token| match is_range {
+            true => t.kind == TokenKind::DotDot && t.span.start + 1 == after_dot,
+            false => t.kind == TokenKind::Dot && t.span.end <= after_dot,
+        };
         let dot = self.tokens.iter().rposition(is_dot)?;
         self.value_start(self.word_before(dot)?)
     }
@@ -3720,7 +3734,8 @@ impl Doc {
         // The dot can be on an earlier line, but not in a comment.
         let mut before = self.tokens.iter().rev().filter(|t| is_before(t, start));
         let last = before.find(|t| t.kind != TokenKind::Newline);
-        let items = if last.is_some_and(|t| t.kind == TokenKind::Dot) {
+        let is_dot = last.is_some_and(|t| t.kind == TokenKind::Dot) || self.is_before_range(start);
+        let items = if is_dot {
             let value = self.value_type_before(start);
             let mut items = self.members_of(&value, snippets);
             if value.ty == Ty::Unknown
@@ -6737,6 +6752,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -7118,6 +7134,83 @@ fn return_it() {}
         }
     }
 
+    /// `xs[1..]` points at a part of a list or of a fixed array, so it can only be read.
+    #[test]
+    fn parts_of_lists() {
+        const START: &str = "struct User {\n    name: str\n    tags: [str]\n}\n\nfn f(xs: &mut [int], fixed: [int; 3], us: &[User], s: &str, n: usize) {\n    let mut own = [1]\n    ";
+        let main = |line: &str| format!("{START}{line}\n}}\n");
+        let read = ["len", "is_empty", "contains", "get", "slice", "copy"];
+        for value in [
+            "xs[1..]",
+            "xs[..n]",
+            "xs[..]",
+            "xs[1..n]",
+            "xs[1..][..n]",
+            "fixed[1..]",
+            "own[..n + 1]",
+            "(xs[1..])",
+            "xs[xs[0]..]",
+        ] {
+            assert_eq!(labels(&main(&format!("{value}.|"))), read, "{value}");
+            assert_eq!(labels(&main(&format!("if {value}.|"))), read, "{value}");
+        }
+        let text = labels(&main("us[0].tags[1..].|"));
+        assert!(text.contains(&"join".to_string()), "{text:?}");
+        assert!(!text.contains(&"push".to_string()), "{text:?}");
+        let text = labels(&main("s[1..].|"));
+        assert!(text.contains(&"trim".to_string()), "{text:?}");
+        // The ends are values of their own.
+        for line in [
+            "xs[us[0].|..]",
+            "print(us[0].tags, xs[us[0].|..n])",
+            "for i in us[0].|..n {}",
+            "xs[..us[0].|]",
+            "xs[1..us[0].|",
+            "xs[..us[0].|",
+            // The line isn't finished yet.
+            "xs[us[0].|..",
+            "let p = xs[us[0].|..",
+            "if xs[us[0].|..n",
+            "for i in us[0].|..",
+            "print(f\"{xs[us[0].|..",
+            "print(us[0].tags, xs[us[n].|..",
+            "let p = xs[us[0].|.. + n * (xs[n..2].len()",
+            "f(xs[n..2], xs[us[0].|.., xs[n..], fixed",
+            "xs[(us[0]).|.. // the start",
+        ] {
+            assert_eq!(labels(&main(line)), ["name", "tags", "copy"], "{line}");
+        }
+        for line in ["xs[..|]", "xs[1..|]", "xs[|..]", "xs[n..|"] {
+            assert!(labels(&main(line)).contains(&"n".to_string()), "{line}");
+        }
+
+        for (line, want) in [
+            ("let p| = xs[1..]", "let p: &[int]"),
+            ("let p| = fixed[..]", "let p: &[int]"),
+            ("let p| = us[..n]", "let p: &[User]"),
+            ("let p| = us[0].tags[1..n]", "let p: &[str]"),
+            ("let p| = s[1..]", "let p: &str"),
+            ("let p| = own.slice(0, 1)", "let p: &[int]?"),
+            (
+                "let p| = fixed.slice(0, 1) else { return }",
+                "let p: &[int]",
+            ),
+            ("let p| = s.slice(0, 1)", "let p: &str?"),
+            ("let p| = us[1..][0].name", "let p: str"),
+            ("for p| in us[1..] {}", "p: &User"),
+        ] {
+            let shown = hover(&main(line));
+            assert!(shown.contains(&format!("\n{want}\n")), "{line}: {shown}");
+        }
+        const SLICE: &str = "slice(start: usize, end: usize) -> &[T]?";
+        for list in ["xs", "fixed", "own", "xs[1..]"] {
+            let shown = hover(&main(&format!("print({list}.sl|ice(0, 1))")));
+            assert!(shown.contains(&format!("\n{SLICE}\n")), "{list}: {shown}");
+            let help = call_help(&main(&format!("print({list}.slice(|")));
+            assert_eq!(help.as_deref(), Some(SLICE), "{list}");
+        }
+    }
+
     /// `replace` and `assert` are part of the language, unless the program has its own.
     #[test]
     fn built_in_functions_and_own_ones() {
@@ -7175,9 +7268,9 @@ fn return_it() {}
             ),
             (
                 "[int]",
-                &["len", "is_empty", "contains", "get"],
+                &["len", "is_empty", "contains", "get", "slice"],
                 &[
-                    "len", "is_empty", "contains", "push", "pop", "get", "swap", "insert",
+                    "len", "is_empty", "contains", "push", "pop", "get", "slice", "swap", "insert",
                     "remove", "append", "truncate", "clear", "reverse",
                 ],
             ),
@@ -7275,7 +7368,7 @@ fn return_it() {}
                 "{function}"
             );
         }
-        let shared = ["len", "is_empty", "contains", "get"];
+        let shared = ["len", "is_empty", "contains", "get", "slice"];
         for (ty, value) in [
             ("&mut &[int]", "x"),
             ("&&mut [int]", "x"),
@@ -7588,6 +7681,7 @@ fn return_it() {}
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -7678,9 +7772,15 @@ fn return_it() {}
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
                     let same = |m: &String| {
-                        ["same name", "already declared", "already has", "duplicate", "redefine built-in"]
-                            .iter()
-                            .any(|part| m.contains(part))
+                        [
+                            "same name",
+                            "already declared",
+                            "already has",
+                            "duplicate",
+                            "redefine built-in",
+                        ]
+                        .iter()
+                        .any(|part| m.contains(part))
                     };
                     let fixes = before.iter().any(same) && found.len() < before.len();
                     let count = (found.len(), if fixes { found.len() } else { before.len() });
@@ -10668,6 +10768,13 @@ fn main() {
         };
         assert_eq!(after("http."), ["Box", "Page", "Status", "get"]);
         assert_eq!(after("print(http."), ["Box", "Page", "Status", "get"]);
+        // In front of a range, also if the line isn't finished yet.
+        for rest in ["..]", "..", "..2"] {
+            let start = "let part = page.body[http.";
+            let mut server = main(&format!("{start}{rest}"));
+            let found = labels_in(&mut server, "main.kr", (start, ""));
+            assert!(found.contains(&"get".to_string()), "{rest}: {found:?}");
+        }
         assert_eq!(after("http.Status."), ["Bad", "Ok"]);
         assert_eq!(after("page."), ["body", "size", "status"]);
         assert_eq!(
