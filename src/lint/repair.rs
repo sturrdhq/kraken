@@ -1825,6 +1825,12 @@ mod tests {
                 "Take `c` as `&mut C`, and write `&mut c.s`",
                 "fn f(c: &mut C) { word(&mut c.s) }\nfn main() {}",
             ),
+            // The field changes, and not the text behind it.
+            (
+                "fn f(c: &C) { c.s = \"a\" }\nfn main() {}",
+                "Take `c` as `&mut C`",
+                "fn f(c: &mut C) { c.s = \"a\" }\nfn main() {}",
+            ),
             // `c` stays the same, because `o` leads to another place.
             (
                 "fn f(c: C) { let o = &*c.o; o.push(1) }\nfn main() {}",

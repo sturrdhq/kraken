@@ -194,6 +194,15 @@ def check_tried(out):
     return problems
 
 
+def check_filled(out):
+    """For fillfuzz.py. The compiler accepts nearly all of its functions."""
+    problems = check_tried(out)
+    m = re.search(r"^(\d+) of (\d+) functions accepted", out, re.M)
+    if m and int(m.group(1)) * 2 < int(m.group(2)):
+        problems.append(f"only {m.group(1)} of {m.group(2)} functions were accepted")
+    return problems
+
+
 def check_same(out):
     """For bytefuzz.py, which writes each program in three ways and ends with how many of those had the same errors."""
     m = re.search(r"^(\d+) of (\d+) programs compared to the end, (\d+) versions with the same errors; (\d+) programs with a problem$", out, re.M)
@@ -421,9 +430,19 @@ def main():
             check_tried,
         ),
         (
+            "choicefuzz",
+            [py, os.path.join(FUZZ_DIR, "choicefuzz.py"), kraken, os.path.join(tmp, "choice"), str(seed), str(cnt(20, 5))],
+            check_tried,
+        ),
+        (
             "bytefuzz",
             [py, os.path.join(FUZZ_DIR, "bytefuzz.py"), kraken, os.path.join(tmp, "bytes"), str(seed), str(cnt(40, 10))],
             check_same,
+        ),
+        (
+            "fillfuzz",
+            [py, os.path.join(FUZZ_DIR, "fillfuzz.py"), kraken, os.path.join(tmp, "fill"), str(seed), str(cnt(13, 1))],
+            check_filled,
         ),
         (
             "callfuzz",
