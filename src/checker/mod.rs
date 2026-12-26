@@ -601,6 +601,8 @@ struct ScopedLock {
     id: usize,
     entry: BorrowEntry,
     in_call: bool,
+    /// For what a `for` loop goes over: where the loop is in `remaining_scopes`.
+    of_loop: Option<usize>,
 }
 
 /// How much a statement had locked, waiting and pinned at some moment (see `FnChecker::held`).

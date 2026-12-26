@@ -13613,6 +13613,38 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn if_with_a_variable_runs() {
+        run_programs(include_str!("../tests/programs/if_let_run.txt"), 7);
+    }
+
+    /// `if let x = f(); x < 50 { .. }` costs nothing: it gives the same C code as the long form.
+    #[test]
+    fn if_with_a_variable_is_the_long_form() {
+        let program = |body: &str| {
+            let types = "struct Log {\n    name: str\n    auto fn close(self) { print(self.name) }\n}";
+            let f = "fn f(n: int) -> int { return n * 10 }\nfn log(n: int) -> Log { return Log(name: f\"{n}\") }";
+            let src = format!("{types}\n{f}\nfn main() {{\n    for i in 0..9 {{ {body} }}\n}}");
+            let prog = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let reg = checker::check(&prog).expect("is right");
+            emit_c(&ir::lower(&prog, &reg), &reg)
+        };
+        let pairs = [
+            ("if let x = f(i); x < 50 { print(x) }", "{ let x = f(i); if x < 50 { print(x) } }"),
+            (
+                "if let x = log(i); i == 1 { continue } else if i == 2 { break } else if let mut y: u8 = 1; y > 3 { y = 2 } else { print(x.name, y) }",
+                "{ let x = log(i); if i == 1 { continue } else if i == 2 { break } else { let mut y: u8 = 1; if y > 3 { y = 2 } else { print(x.name, y) } } }",
+            ),
+            (
+                "print(if let x = log(i); i < 3 { x.name.copy() } else if let y = x; true { y.name.copy() } else { str(\"\") })",
+                "print({ let x = log(i); if i < 3 { x.name.copy() } else { let y = x; if true { y.name.copy() } else { str(\"\") } } })",
+            ),
+        ];
+        for (short, long) in pairs {
+            assert_eq!(program(short), program(long), "{short}");
+        }
+    }
+
+    #[test]
     fn arms_with_several_values_run() {
         run_programs(include_str!("../tests/programs/patterns_run.txt"), 18);
     }

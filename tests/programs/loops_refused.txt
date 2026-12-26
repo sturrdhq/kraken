@@ -468,6 +468,286 @@ fn main() {
 }
 //> cannot mutably borrow `x.s` while it is mutably borrowed
 
+=== the_text_of_lines_grows
+fn main() {
+    let mut s = str("a\nb")
+    for line in s.lines() { s.push_str("x") }
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== the_text_of_split_gets_replaced
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        print(part)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== what_a_new_list_borrows_gets_replaced
+fn parts(t: &str) -> [&str] { return [t[..1], t[1..]] }
+
+fn main() {
+    let mut s = str("abc")
+    for _ in parts(&s) { s = str("x") }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== what_a_new_list_borrows_gets_moved
+fn take(s: str) {}
+
+fn main() {
+    let s = str("a\nb")
+    for line in s.lines() { take(s) }
+}
+//> cannot move `s` while it is borrowed
+
+=== what_an_array_of_pointers_borrows_gets_replaced
+fn main() {
+    let mut s = str("abc")
+    for p in [&s, &s] {
+        print(p)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== what_a_new_map_borrows_gets_replaced
+fn make(t: &str) -> [&str: int] { return [t[..1]: 1, t[1..]: 2] }
+
+fn main() {
+    let mut s = str("abc")
+    for key in make(&s) {
+        print(key)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== what_a_field_of_a_new_value_borrows_gets_replaced
+struct Page { words: [&str] }
+
+fn page(t: &str) -> Page { return Page(words: [t, t]) }
+
+fn main() {
+    let mut s = str("abc")
+    for word in page(&s).words {
+        print(word)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== what_the_list_of_a_new_value_borrows_gets_replaced
+struct Page {
+    words: [&str]
+
+    fn list(&self) -> [&str] { return self.words.copy() }
+}
+
+fn page(t: &str) -> Page { return Page(words: [t, t]) }
+
+fn main() {
+    let mut s = str("abc")
+    for word in page(&s).list() {
+        print(word)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== lines_through_a_mut_pointer_that_changes_the_text
+fn double(s: &mut str) {
+    for line in s.lines() { s.push_str("x") }
+}
+
+fn main() {
+    let mut s = str("a\nb")
+    double(&mut s)
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== a_mut_pointer_that_is_lent_to_the_list
+fn parts(t: &str) -> [&str] { return [t[..1], t[1..]] }
+
+fn main() {
+    let mut s = str("abc")
+    let r = &mut s
+    for p in parts(r) {
+        print(p)
+        r.push_str("x")
+    }
+}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== the_struct_around_the_text_of_lines_gets_replaced
+struct Note { text: str, n: int }
+
+fn main() {
+    let mut note = Note(text: str("a\nb"), n: 1)
+    for line in note.text.lines() { note = Note(text: str("x"), n: 2) }
+}
+//> cannot reassign `note` while it is borrowed
+
+=== one_of_two_new_lists
+fn yes() -> bool { return true }
+
+fn main() {
+    let mut s = str("a\nb")
+    for line in yes() ? s.lines() : s.split(",") {
+        print(line)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_new_list_from_a_block
+fn main() {
+    let mut s = str("a\nb")
+    for line in { s.lines() } {
+        print(line)
+        s = str("x")
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_with_a_break_that_does_not_always_come
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        s = str("x")
+        if s.len() > 5 { break }
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_with_a_continue_before_the_break
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        s = str("x")
+        if s.len() > 5 { continue }
+        break
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_with_a_continue_in_the_same_statement
+fn change(s: &mut str) -> int? {
+    *s = str("x")
+    return none
+}
+
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        let n = change(&mut s) else { continue }
+        print(n)
+        break
+    }
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== a_change_in_a_condition_with_a_continue
+fn change(s: &mut str) -> int? {
+    *s = str("x")
+    return none
+}
+
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        if (change(&mut s) else { continue }) > 1 { break }
+        break
+    }
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== a_change_with_a_break_out_of_an_inner_loop
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        for i in 0..2 {
+            s = str("x")
+            break
+        }
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_with_a_break_in_one_arm
+fn main() {
+    let mut s = str("a,b")
+    for part in s.split(",") {
+        s = str("x")
+        when s.len() {
+            1 { break }
+            _ { print("on") }
+        }
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_before_a_break_that_closes_the_items
+struct Guard {
+    t: &str
+
+    auto fn close(self) { print("closes", self.t) }
+}
+
+fn guards(t: &str) -> [Guard] { return [Guard(t: t), Guard(t: t)] }
+
+fn main() {
+    let mut s = str("abc")
+    for guard in &guards(&s) {
+        s = str("x")
+        break
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_before_a_break_with_an_item_that_is_kept
+fn main() {
+    let mut s = str("a,b")
+    let mut last = ""
+    for part in s.split(",") {
+        last = part
+        s = str("x")
+        break
+    }
+    print(last)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_before_a_break_with_a_pointer_into_a_new_list
+fn parts(t: &str) -> [&str] { return [t[..1], t[1..]] }
+
+fn main() {
+    let mut s = str("abc")
+    for p in &parts(&s) {
+        s = str("x")
+        print(p)
+        break
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_before_a_break_with_a_part_of_a_new_list
+fn parts(t: &str) -> [&str] { return [t[..1], t[1..]] }
+
+fn main() {
+    let mut s = str("abc")
+    let mut kept: [&str] = []
+    for p in parts(&s)[0..1] {
+        kept.push(p)
+        s = str("x")
+        break
+    }
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
+
 === jumps_and_conditions_held
 fn yes(n: int) -> int? {
     if n > 100 { return n }
@@ -1171,3 +1451,94 @@ fn main() {
     }) > 3 { print("outer") }
 }
 //> `break` in the condition of a `while`
+
+=== a_change_before_a_return_with_a_break_on_the_way
+fn main() {
+    let mut l = [str("one"), str("two")]
+    let mut n = 0
+    for x in &l {
+        print(x)
+        n += 1
+        while n < 9 {
+            l = [str("new")]
+            if n < 2 { break }
+            return
+        }
+    }
+}
+//> cannot reassign `l` while it is borrowed
+
+=== a_change_of_the_text_of_lines_with_a_break_on_the_way
+fn main() {
+    let mut text = str("one\ntwo")
+    let mut n = 0
+    for line in text.lines() {
+        print(line)
+        n += 1
+        while n < 9 {
+            text = str("new")
+            if n < 2 { break }
+            return
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== a_change_with_a_break_in_an_else_on_the_way
+fn yes(n: int) -> int? {
+    if n > 100 { return n }
+    return none
+}
+
+fn main() {
+    let mut l = [str("one"), str("two")]
+    let mut n = 0
+    for x in &l {
+        print(x)
+        n += 1
+        for i in 0..3 {
+            l = [str("new")]
+            let q = yes(i) else { break }
+            print(q)
+            return
+        }
+    }
+}
+//> cannot reassign `l` while it is borrowed
+
+=== a_change_with_breaks_out_of_two_loops_on_the_way
+fn main() {
+    let mut l = [str("one"), str("two")]
+    let mut n = 0
+    for x in &l {
+        print(x)
+        n += 1
+        while n < 9 {
+            while n < 8 {
+                if n > 0 { l = [str("new")] }
+                if n < 2 { break }
+                return
+            }
+            if n < 2 { break }
+            return
+        }
+    }
+}
+//> cannot reassign `l` while it is borrowed
+
+=== a_change_with_a_continue_behind_the_inner_loop
+fn main() {
+    let mut l = [str("one"), str("two")]
+    let mut n = 0
+    for x in &l {
+        print(x)
+        n += 1
+        while n < 9 {
+            l = [str("new")]
+            break
+        }
+        if n < 2 { continue }
+        return
+    }
+}
+//> cannot reassign `l` while it is borrowed

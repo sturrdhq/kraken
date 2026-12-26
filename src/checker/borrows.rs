@@ -21,15 +21,46 @@ impl<'a> FnChecker<'a> {
 
     /// Keeps `entry` locked until `unlock_to` lets go of it.
     pub(super) fn lock(&mut self, entry: BorrowEntry, in_call: bool) {
-        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call });
+        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call, of_loop: None });
         self.next_lock += 1;
     }
 
-    fn active_locks(&self) -> impl Iterator<Item = &ScopedLock> {
-        let has_ended = |lock: &ScopedLock| {
-            self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
-        };
-        self.scoped_locks.iter().filter(move |lock| !has_ended(lock))
+    /// Locks what the `for` loop goes over that starts now.
+    pub(super) fn lock_for_loop(&mut self, entry: BorrowEntry) {
+        self.lock(entry, false);
+        self.scoped_locks.last_mut().unwrap().of_loop = Some(self.remaining_scopes.len());
+    }
+
+    fn has_ended(&self, lock: &ScopedLock) -> bool {
+        self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
+            || lock.of_loop.is_some_and(|at| self.has_no_next_round(at))
+    }
+
+    /// True if the loop at `at` in `remaining_scopes` surely ends in this round, because the statements after this one
+    /// lead to a `break` or a `return`. Then nothing reads what it goes over any more.
+    fn has_no_next_round(&self, at: usize) -> bool {
+        let uses = self.uses();
+        let search = Search::new(uses, "", &self.skip_spans);
+        let mut jump = None;
+        let mut in_loop = self.remaining_scopes.len();
+        for (i, scope) in self.remaining_scopes.iter().enumerate().skip(at + 1).rev() {
+            if scope.loop_depth.is_some() {
+                // What comes after an inner loop runs next, however that loop ends.
+                jump = None;
+                in_loop = i;
+            } else if jump.is_none()
+                && let Some(end) = uses.end(scope.remaining)
+            {
+                let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| inner.remaining);
+                let passed = inner.chain([&scope.remaining[..=end]]);
+                jump = passed.map(|stmts| search.jump(stmts, false)).max();
+                if jump == Some(Jump::Return) {
+                    return true;
+                }
+            }
+        }
+        // The loop isn't in there any more while a `break` is checked.
+        jump == Some(Jump::Break) || self.remaining_scopes.len() <= at
     }
 
     /// Ends the locks that went through the `&mut` in the variable `id`, because it gets another one.
@@ -52,7 +83,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.active_locks().map(|l| &l.entry);
+        let locks = self.scoped_locks.iter().filter(|lock| !self.has_ended(lock)).map(|lock| &lock.entry);
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -442,12 +473,16 @@ impl<'a> FnChecker<'a> {
         id == self.caller_var || self.next_read(id).is_some()
     }
 
+    fn uses(&self) -> &Uses<'a> {
+        self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default())
+    }
+
     /// Where the value that the variable `id` has now is read next.
     fn next_read(&self, id: VarId) -> Option<NextRead> {
         let var = &self.vars[id];
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
-        let uses = self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default());
+        let uses = self.uses();
         let search = Search::new(uses, name, &self.skip_spans);
 
         // Where the value goes if it can't get to the end of a block. The rest of the loop is left out then.
@@ -525,12 +560,12 @@ impl<'a> FnChecker<'a> {
         need_mut: bool,
         ignore_mut_reborrow: bool,
     ) -> Option<ActiveLock> {
-        for lock in self.active_locks() {
+        for lock in &self.scoped_locks {
             let entry = &lock.entry;
             if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
-            if entry.hits(target, fields) && (need_mut || entry.mutable) {
+            if entry.hits(target, fields) && (need_mut || entry.mutable) && !self.has_ended(lock) {
                 return Some(ActiveLock { entry: entry.clone(), in_call: lock.in_call, holder: None });
             }
         }

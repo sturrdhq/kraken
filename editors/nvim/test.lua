@@ -214,6 +214,44 @@ struct Reader {
                 .len() :
             size +
                 1
+        if let count = self.text.len();
+            count > 5
+        {
+            print(count)
+        }
+        if let count = self.text.len(); // a comment
+            count > 5 &&
+                count < size ||
+                self.is_open(
+                    "a",
+                )
+        {
+            print(count)
+        } else if let sum = size +
+            size +
+            1;
+            sum > size && sum < count {
+            print(sum)
+        } else if let found = self.text.find("a") else {
+            return none
+        };
+            found > 1
+        {
+            print(found)
+        }
+        let kind = if let sizes = [
+            1,
+            2,
+        ];
+            sizes[0] > 1 { 1 } else { 2 }
+        if let a = size; a > 1 { print(a) };
+        if let a = size; a > 1 {
+            print(a)
+        };
+        let after = kind;
+        if let a = size; a > 1 {
+        }
+        self.at = none;
         return none
     }
 }

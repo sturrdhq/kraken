@@ -154,6 +154,15 @@ fn parts_that_run_sometimes_or_later_are_checked() {
 }
 
 #[test]
+fn if_with_a_variable_is_checked() {
+    let all = programs(include_str!("../../tests/programs/if_let_refused.txt"));
+    assert!(all.len() > 14);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
 fn arms_with_several_values_and_pointers_to_optionals_are_checked() {
     let all = programs(include_str!("../../tests/programs/patterns_refused.txt"));
     let pointers = programs(include_str!("../../tests/programs/optional_refused.txt"));

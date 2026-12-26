@@ -247,6 +247,22 @@ fn main() {
 //>            let value = make().copied()
 //>            let b = value.first() else { .. }
 
+=== a new value in an if with a variable
+fn names() -> [str] { return [str("a")] }
+fn main() {
+    if let a = names().get(0); a != none { print(1) }
+}
+//> error: this value is gone after this statement, but `a` still needs it
+//>  --> main.kr:3:16
+//>   |
+//> 3 |     if let a = names().get(0); a != none { print(1) }
+//>   |            -   ^^^^^^^ no variable keeps it
+//>   |            |
+//>   |            points into it
+//>   = help: keep the value in a variable first:
+//>           let list = names()
+//>           if let a = list.get(0); ..
+
 === parameter without from
 fn keep(out: &mut [&str], s: &str) { out.push(s) }
 fn main() {}
