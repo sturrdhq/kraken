@@ -196,11 +196,17 @@ static void* serve(void* arg) {
  *
  * A Mac has about 16,000 ports, and each one is blocked for 30 seconds after its use. So most
  * connections do not need one. */
-static atomic_bool only_tcp;
+typedef enum Pairs {
+    MIXED,
+    ONLY_TCP,
+    ONLY_UNIX, /* the system never moves anything on by itself, so it stays full if nobody reads */
+} Pairs;
+static atomic_int pairs;
 
 static void pair(int* a, int* b) {
     static atomic_uint count;
-    if (!atomic_load(&only_tcp) && atomic_fetch_add(&count, 1) % 4 != 0) {
+    int which = atomic_load(&pairs);
+    if (which == ONLY_UNIX || (which == MIXED && atomic_fetch_add(&count, 1) % 4 != 0)) {
         int both[2];
         CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, both) == 0, "a pair");
         *a = both[0];
@@ -1696,7 +1702,8 @@ static void park_starts(void) {
         /* If the limit is over, it does not wait again. */
         KrTlsNote* note = kr_xmalloc(sizeof(KrTlsNote) + sizeof(Wakes));
         Wakes w = {.t = t, .more = "all the arguments"};
-        *note = (KrTlsNote){.t = kr_tls_share(t), .limit = kr_time_limit(0), .run = wakes, .size = sizeof(w)};
+        *note = (KrTlsNote){.what = KR_POLL_IN, .t = kr_tls_share(t), .limit = kr_time_limit(0), .run = wakes,
+                             .size = sizeof(w)};
         memcpy(note->args, &w, sizeof(w));
         atomic_store(&woken.count, 0);
         kr_tls_wakes(note);
@@ -1990,14 +1997,11 @@ static int some_more(KrTls* t, size_t done, size_t* sent) {
 /* Writes from here until there is no more room. Returns up to where the text has gone out. */
 static size_t some_fill_from(KrTls* t, size_t done) {
     size_t sent;
-    for (int full = 0; full < 3;) {
+    do {
         IS(some_more(t, done, &sent), 0, "write");
         done += sent;
         CHECK(done < SOME_BYTES, "nobody reads, so it cannot take everything");
-        if (sent > 0) full = 0;
-        else full++;
-        if (sent == 0) kr_time_sleep_ms(5);
-    }
+    } while (sent > 0);
     CHECK(done > 0 && t->kept > 0 && t->kept <= KR_TLS_SOME, "some of it is only encrypted");
     CHECK(t->out.cap < KR_TLS_SOME + 4000, "it needs only so much memory");
     return done;
@@ -2193,7 +2197,9 @@ static void parks_to_write(KrTls* t, int64_t ms) {
 
 static void some_reasons(void) {
     Hand h;
+    atomic_store(&pairs, ONLY_UNIX);
     KrTls* t = hand_start(&h, TLS1_3_VERSION);
+    atomic_store(&pairs, MIXED);
     some_room(t, h.fd);
     parks_to_write(t, 20000);
     woke(0, 0, "", "there is room");
@@ -2245,7 +2251,10 @@ static void park_stops(void) {
     KrTls* theirs[4];
     KrStr got = {NULL, 0, 0};
     size_t n;
-    for (int i = 0; i < 4; i++) meet(&ours[i], &theirs[i]);
+    for (int i = 0; i < 4; i++) {
+        atomic_store(&pairs, i == 3 ? ONLY_UNIX : MIXED);
+        meet(&ours[i], &theirs[i]);
+    }
     /* AWS-LC still has something for this one, but stopping is more important. */
     IS(kr_tls_write(theirs[1], lit("hello"), 20000), 0, "write");
     IS(kr_tls_read(ours[1], &got, 1, 20000, &n), 0, "read");
@@ -2595,7 +2604,7 @@ static void parts_nobody_reads(void) {
     uint8_t* much = calloc(1, MUCH);
     CHECK(much != NULL, "memory");
     int64_t took_ms = INT64_MAX;
-    atomic_store(&only_tcp, true);
+    atomic_store(&pairs, ONLY_TCP);
     for (int i = 0; i < 4 && took_ms > LIMIT_MS * 8 / 5; i++) {
         KrTls* ours;
         KrTls* theirs;
@@ -2607,7 +2616,7 @@ static void parts_nobody_reads(void) {
         kr_tls_close(&ours);
         kr_tls_close(&theirs);
     }
-    atomic_store(&only_tcp, false);
+    atomic_store(&pairs, MIXED);
     CHECK(took_ms <= LIMIT_MS * 8 / 5, "the limit counts twice");
     free(much);
 }
