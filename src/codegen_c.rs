@@ -2536,7 +2536,6 @@ impl<'a> CGenerator<'a> {
         .unwrap();
     }
 
-    /// The function for one of the methods in `ListOp`. Only the ones that are used are written out.
     /// The lists, texts and maps that have a `.reserve(n)` in the program.
     fn reserved_types(&self) -> Vec<Type> {
         let mut types: Vec<Type> = Vec::new();
@@ -2572,6 +2571,7 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// The function for one of the methods in `ListOp`. Only the ones that are used are written out.
     fn emit_list_change(&mut self, op: ListOp, elem: &Type) {
         let m = self.mangle(elem);
         let ct = self.c_type(elem);
