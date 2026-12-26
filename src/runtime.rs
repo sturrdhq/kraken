@@ -1498,14 +1498,15 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
 /* `x.min(y)` and `x.max(y)`. If one of the two is a nan, the result is the other one. C leaves open whether
  * -0.0 or 0.0 is the smaller one, and x86-64 just takes the second. On ARM it is -0.0, so it is everywhere.
  *
- * Other ways were measured on x86-64 with clang 18. The least of a list / of each pair in two lists / a sum of such
- * results, in ms:
- *   this one                                       40 / 8.8 / 15
- *   `fmin` alone, with the wrong zero              40 / 6.3 / 11
- *   `isnan` first, then `signbit` if a == b        20 / 18 / 18
- *   `a < b`, then `b < a`, each with a jump        7.7 / 80 / 95
- *   no jumps: masks, choices, or both orders       50 to 58 / 6.8 to 9.8 / 18 to 25
- * `__builtin_fminimum_num` of clang 20 gives the wrong zero. */
+ * Other ways were measured on x86-64. The least of a list / of each pair in two lists / a sum of such results, in
+ * ms, with clang 18, and nearly the same with clang 21:
+ *   this one                                       41 / 8.4 / 14
+ *   `f64::min` of Rust 1.93, either zero           38 / 5.8 / 13
+ *   `fmin` alone, either zero                      38 / 5.8 / 13, a list with clang 21: 9.5
+ *   `isnan` first, then `signbit` if a == b        16 / 17 / 15
+ *   `a < b`, then `b < a`, each with a jump        5.6 / 95 / 101
+ *   no jumps: masks, choices, or both orders       37 to 103 / 6.4 to 15 / 17 to 22
+ * `__builtin_fminimum_num` of clang 20 and 21 gives the wrong zero. */
 #if defined(__aarch64__)
 #define KR_KNOWS_ZEROS true
 #else
