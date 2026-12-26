@@ -1234,8 +1234,10 @@ impl<'a> FnChecker<'a> {
 
         let (info, diverges) = self.check_block(block, expected, expect_value);
         if !diverges {
-            if expect_value {
-                self.check_block_result(&info, block.span);
+            // The value can't point into the variable either.
+            if expect_value && info.value_depth >= self.block_depth {
+                let source = self.short_lived_source(&info.borrowed_vars, self.block_depth - 1);
+                self.block_borrows_local(source, block.span);
             }
             self.leave(first_var, &info.borrowed_vars, Way::End, block.span);
         }
@@ -1602,6 +1604,15 @@ impl<'a> FnChecker<'a> {
             let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
+            // The names in the pattern are in a scope around the block, and go away with it. A new value that
+            // the `when` is over is as deep as they are, but stays, so only a pointer to one of them counts.
+            if expect_value
+                && !arm_div
+                && arm_info.value_depth >= self.block_depth
+                && let Some(source) = self.short_lived_source(&arm_info.borrowed_vars, self.block_depth - 1)
+            {
+                self.block_borrows_local(Some(source), arm.body.span);
+            }
             if !arm_div {
                 self.leave(first_var, &arm_info.borrowed_vars, Way::End, arm.span);
             }

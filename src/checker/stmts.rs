@@ -78,8 +78,10 @@ impl<'a> FnChecker<'a> {
             self.remaining_scopes.pop();
         }
 
-        if expect_value && !diverges {
-            self.check_block_result(&tail_info, block.span);
+        // If the block produces a value, make sure no borrow created inside THIS block escapes it.
+        if expect_value && !diverges && tail_info.value_depth >= self.block_depth {
+            let source = self.short_lived_source(&tail_info.borrowed_vars, self.block_depth - 1);
+            self.block_borrows_local(source, block.span);
         }
         if !diverges {
             let span = block.stmts.last().map_or(block.span, |s| s.span);
@@ -95,14 +97,11 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Makes sure that the value of a block has no borrow of something that was made in the block.
-    pub(super) fn check_block_result(&mut self, info: &ExprInfo, block: Span) {
-        if info.value_depth < self.block_depth {
-            return;
-        }
+    /// Reports that the value of a block leads to something that goes away with it, such as the variable `source`.
+    pub(super) fn block_borrows_local(&mut self, source: Option<VarId>, span: Span) {
         let message = "block result borrows data that is dropped at the end of this block";
-        let mut found = Diagnostic::error(message, block).with_code("block-borrows-local");
-        if let Some(source) = self.short_lived_source(&info.borrowed_vars, self.block_depth - 1) {
+        let mut found = Diagnostic::error(message, span).with_code("block-borrows-local");
+        if let Some(source) = source {
             found = found.with_label(self.vars[source].decl_span, "dropped at the end of this block");
         }
         self.report(found);
