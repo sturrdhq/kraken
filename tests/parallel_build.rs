@@ -575,14 +575,14 @@ fn sharded_build_sync_radix_sort_ergonomics_and_noalias_loops() {
 
     let mut src = String::from(
         r#"import "std/sync"
-import { Channel, Mutex } from "std/sync"
+import { Channel, Mutex, Sender } from "std/sync"
 import "std/collections"
 
 fn add_one(v: &mut int) {
     *v += 1
 }
 
-fn worker(ch: Channel[int], mu: Mutex[int], val: int) {
+fn worker(ch: Sender[int], mu: Mutex[int], val: int) {
     mu.update(add_one)
     let _ = ch.send(val * 2)
 }
@@ -647,11 +647,11 @@ fn dot_prod(a: &[int], b: &[int]) -> int {
     let ch = Channel[int].new(8)
     let mu = Mutex[int].new(0)
     for k in 1..5 {
-        sync.spawn3(worker, ch.clone_handle(), mu.clone_handle(), k)
+        sync.spawn3(worker, ch.sender.clone_handle(), mu.clone_handle(), k)
     }
     let mut ch_sum = 0
     for _ in 0..4 {
-        let v = ch.recv() else { break }
+        let v = ch.receiver.recv() else { break }
         ch_sum += v
     }
     let done = sync.wait_all(10000)

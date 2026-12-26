@@ -57,12 +57,12 @@ fn std_sync_thousand_tasks_channels_and_heap_strings() {
         "main.kr",
         r#"
 import "std/sync"
-import { Channel } from "std/sync"
+import { Channel, Sender } from "std/sync"
 
 struct Job {
     id: int
-    nums: Channel[int]
-    msgs: Channel[str]
+    nums: Sender[int]
+    msgs: Sender[str]
 }
 
 fn worker(job: Job) {
@@ -73,7 +73,7 @@ fn worker(job: Job) {
     let _ = job.msgs.send(f"msg-{job.id}-owned-heap-string-payload")
 }
 
-fn spawner(nums: Channel[int], msgs: Channel[str]) {
+fn spawner(nums: Sender[int], msgs: Sender[str]) {
     for i in 0..1000 {
         sync.spawn1(worker, Job(id: i, nums: nums.clone_handle(), msgs: msgs.clone_handle()))
     }
@@ -84,14 +84,14 @@ fn main() {
     let nums = Channel[int].new(32)
     let msgs = Channel[str].new(32)
 
-    sync.spawn_os2(spawner, nums.clone_handle(), msgs.clone_handle())
+    sync.spawn_os2(spawner, nums.sender, msgs.sender)
 
     let mut sum = 0
     let mut non_empty = 0
     for _ in 0..1000 {
-        let n = nums.recv() else { break }
+        let n = nums.receiver.recv() else { break }
         sum += n
-        let s = msgs.recv() else { break }
+        let s = msgs.receiver.recv() else { break }
         if s.starts_with("msg-") {
             non_empty += 1
         }
@@ -129,7 +129,7 @@ fn std_sync_os_threads_mutex_shared_and_timeouts() {
         "main.kr",
         r#"
 import "std/sync"
-import { Channel, Mutex, Shared } from "std/sync"
+import { Channel, Mutex, NotSent, Receiver, Sender, Shared } from "std/sync"
 
 struct Config {
     prefix: str
@@ -137,6 +137,21 @@ struct Config {
 }
 
 fn noop() {}
+
+fn why(back: NotSent[int]) -> str {
+    let name = when &back { Full(_) { "full" } TimedOut(_) { "too late" } NoReceiver(_) { "nobody" } }
+    return f"{name} {back.value()}"
+}
+
+fn tried(out: &Sender[int], value: int) -> str {
+    out.try_send(value) else back { return why(back) }
+    return str("sent")
+}
+
+fn waited(out: &Sender[int], value: int) -> str {
+    out.send_timeout(value, 1) else back { return why(back) }
+    return str("sent")
+}
 
 fn add_delta(total: &mut int, delta: int) {
     *total += delta
@@ -161,7 +176,7 @@ fn count_matching(items: &mut [str], prefix: &str) -> int {
 }
 
 struct OsArgs {
-    ch: Channel[int]
+    ch: Receiver[int]
     m: Mutex[int]
     items: Mutex[[str]]
     cfg: Shared[Config]
@@ -180,7 +195,7 @@ fn run_os_worker(a: OsArgs) {
 
 struct FiberArgs {
     id: int
-    ch: Channel[int]
+    ch: Sender[int]
     m: Mutex[int]
     items: Mutex[[str]]
     cfg: Shared[Config]
@@ -207,7 +222,7 @@ fn main() {
 
     sync.spawn_os1(
         run_os_worker,
-        OsArgs(ch: ch.clone_handle(), m: total.clone_handle(), items: items.clone_handle(), cfg: cfg.clone_handle()),
+        OsArgs(ch: ch.receiver, m: total.clone_handle(), items: items.clone_handle(), cfg: cfg.clone_handle()),
     )
 
     for i in 0..20 {
@@ -215,7 +230,7 @@ fn main() {
             run_fiber_sender,
             FiberArgs(
                 id: i,
-                ch: ch.clone_handle(),
+                ch: ch.sender.clone_handle(),
                 m: total.clone_handle(),
                 items: items.clone_handle(),
                 cfg: cfg.clone_handle(),
@@ -225,21 +240,32 @@ fn main() {
 
     let ok = sync.wait_all(15000)
 
-    // Test try_recv / recv_timeout / send_timeout / close_channel behavior.
+    // One end is gone, and the other one still works.
     let small = Channel[int].new(1)
-    let s1 = small.try_send(42)
-    let s2 = small.try_send(99)
-    let s3 = small.send_timeout(100, 1)
-    let r1 = small.try_recv() else -1
-    let r2 = small.recv_timeout(1) else -1
-    small.close_channel()
-    let s4 = small.send(7)
-    let r3 = small.recv() else -1
+    let s1 = tried(&small.sender, 42)
+    let s2 = tried(&small.sender, 99)
+    let s3 = waited(&small.sender, 100)
+    let r1 = small.receiver.try_recv() else -1
+    let r2 = small.receiver.recv_timeout(1) else -1
+    let e1 = small.receiver.has_ended()
+    let s4 = small.sender.send(7)
+    small.sender.close()
+    let e2 = small.receiver.has_ended()
+    let r3 = small.receiver.recv() else -1
+    let r4 = small.receiver.recv() else -1
+    let e3 = small.receiver.has_ended()
+    let gone = Channel[int].new(1)
+    gone.receiver.close()
+    let s5 = gone.sender.send(1)
+    let s6 = tried(&gone.sender, 2)
+    let s7 = waited(&gone.sender, 3)
 
     let final_total = total.with_lock(take_sum)
     let matched = items.with_lock_with("srv:", count_matching)
     let cfg_ref = cfg.get()
-    print(ok, final_total, matched, cfg_ref.base, s1, s2, s3, r1, r2, s4, r3)
+    print(ok, final_total, matched, cfg_ref.base)
+    print(s1, s2, s3, r1, r2, s4, r3, r4)
+    print(e1, e2, e3, s5, s6, s7)
 }
 "#,
     );
@@ -254,7 +280,7 @@ fn main() {
     // Each of 20 fibers adds (10 + i) = 20*10 + 190 = 390; os_worker sums all 20 (390) and adds it -> 780.
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),
-        "true 780 21 10 true false false 42 -1 false -1"
+        "true 780 21 10\nsent full 99 too late 100 42 -1 true 7 -1\nfalse false true false nobody 2 nobody 3"
     );
 }
 

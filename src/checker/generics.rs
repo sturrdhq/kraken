@@ -1130,7 +1130,11 @@ impl<'p> ProgramChecker<'p> {
         };
         if !matches!(
             template.as_str(),
-            "std/sync::Channel" | "std/sync::Mutex" | "std/sync::Shared"
+            "std/sync::Channel"
+                | "std/sync::Sender"
+                | "std/sync::Receiver"
+                | "std/sync::Mutex"
+                | "std/sync::Shared"
         ) {
             return;
         }

@@ -480,9 +480,9 @@ fn std_net_sends_two_texts_in_parts() {
     let dir = temp_dir("net_parts");
     let src = r#"import { TcpListener, TcpStream } from "std/net"
 import "std/sync"
-import { Channel } from "std/sync"
+import { Sender } from "std/sync"
 
-fn send(stream: TcpStream, said: Channel[str]) {
+fn send(stream: TcpStream, said: Sender[str]) {
     let mut stream = stream
     let error = sent(&mut stream) else err {
         let _ = said.send(f"failed: {err}")
@@ -513,12 +513,12 @@ fn work() fails str {
     let said = sync.channel[str](1)
     let visitor = try TcpStream.connect("127.0.0.1", listener.port(), 5000)
     let mut stream = try listener.accept(5000)
-    sync.spawn2(send, visitor, said.clone_handle())
+    sync.spawn2(send, visitor, said.sender)
     let all = try read_all(&mut stream)
     print(all.len(), str.from_utf8(all[..5]), str.from_utf8(all[300005..]))
     let mut right = true
     for i in 0..300000 { right = right && all[i + 5] == (i % 251) as u8 }
-    print(right, said.recv_timeout(10000) else str("nothing"))
+    print(right, said.receiver.recv_timeout(10000) else str("nothing"))
 
     // Nobody reads this, so at some point there is no more room.
     let mut late = try TcpStream.connect("127.0.0.1", listener.port(), 5000)
@@ -561,7 +561,7 @@ import "std/net"
 import { Datagram, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream, WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Channel } from "std/sync"
+import { Sender } from "std/sync"
 
 fn why(reason: &WakeReason) -> &str {
     return when reason {
@@ -574,7 +574,7 @@ fn why(reason: &WakeReason) -> &str {
 
 struct Visitor {
     name: str
-    said: Channel[str]
+    said: Sender[str]
 
     auto fn close(self) { print("visitor gone:", self.name) }
 }
@@ -593,7 +593,7 @@ fn answer(stream: TcpStream, visitor: Visitor, reason: WakeReason) {
     let _ = visitor.said.send(f"{visitor.name}: {why(&reason)}, {got} bytes")
 }
 
-fn answer_unix(stream: UnixStream, said: Channel[str], reason: WakeReason) {
+fn answer_unix(stream: UnixStream, said: Sender[str], reason: WakeReason) {
     let mut stream = stream
     let mut buf: [u8] = []
     let got = stream.read(&mut buf, 100, 1000) else _ { return }
@@ -607,9 +607,9 @@ fn tcp() fails str {
 
     let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
-    try there.park_with(5000, Visitor(name: str("ann"), said: said.clone_handle()), answer)
+    try there.park_with(5000, Visitor(name: str("ann"), said: said.sender.clone_handle()), answer)
     try out.write_str("hello", 1000)
-    print(sync.wait_all(5000), said.recv() else str("nothing"))
+    print(sync.wait_all(5000), said.receiver.recv() else str("nothing"))
 
     let quiet = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there2 = try listener.accept(1000)
@@ -618,7 +618,7 @@ fn tcp() fails str {
 
     let mut gone = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     gone.close_now(0)
-    gone.park_with(5000, Visitor(name: str("bob"), said: said.clone_handle()), answer) else err {
+    gone.park_with(5000, Visitor(name: str("bob"), said: said.sender), answer) else err {
         print("not parked:", err)
         return
     }
@@ -629,12 +629,12 @@ fn unix(path: &str) fails str {
     let said = sync.channel[str](4)
     let mut out = try UnixStream.connect(path, 1000)
     let there = try listener.accept(1000)
-    try there.park_with(5000, said.clone_handle(), answer_unix)
+    try there.park_with(5000, said.sender, answer_unix)
     try out.write_str("hi", 1000)
     try out.wait(1000)
     let mut buf: [u8] = []
     print("unix answer:", try out.read(&mut buf, 100, 1000), buf)
-    print(said.recv() else str("nothing"))
+    print(said.receiver.recv() else str("nothing"))
     let again = UnixListener.bind(path) else err {
         print("second bind:", err)
         return
@@ -745,14 +745,14 @@ fn tcp_sends_without_waiting() {
 import "std/net"
 import { TcpListener, TcpStream, WakeReason } from "std/net"
 import "std/sync"
-import { Channel } from "std/sync"
+import { Receiver, Sender } from "std/sync"
 
 struct Reply {
     text: [u8]
     /// How much of `text` is sent.
     at: usize
     timeout_ms: int
-    said: Channel[str]
+    said: Sender[str]
 
     auto fn close(self) { print("reply gone") }
 }
@@ -808,7 +808,7 @@ fn large() -> [u8] {
 }
 
 /// Lets a visitor in and starts to send.
-fn visitor(listener: &TcpListener, said: &Channel[str], timeout_ms: int) -> TcpStream fails str {
+fn visitor(listener: &TcpListener, said: &Sender[str], timeout_ms: int) -> TcpStream fails str {
     let out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
     send(there, Reply(text: large(), at: 0, timeout_ms: timeout_ms, said: said.clone_handle()))
@@ -816,7 +816,7 @@ fn visitor(listener: &TcpListener, said: &Channel[str], timeout_ms: int) -> TcpS
 }
 
 /// Waits until all tasks are done, and shows how it ended.
-fn show_end(said: &Channel[str]) {
+fn show_end(said: &Receiver[str]) {
     let done = sync.wait_all(20000)
     let mut last = str("no room")
     while last == "no room" { last = said.try_recv() else str("nothing") }
@@ -831,7 +831,7 @@ fn refused(stream: &mut TcpStream) {
     print("sent:", sent)
 }
 
-fn closed(listener: &TcpListener, said: &Channel[str]) fails str {
+fn closed(listener: &TcpListener, said: &Sender[str]) fails str {
     let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
     let there = try listener.accept(1000)
     print("nothing to send:", try out.write_some(&[], &[]))
@@ -849,31 +849,31 @@ fn work() fails str {
     let said = sync.channel[str](100000)
 
     print("a visitor who reads later")
-    let mut slow = try visitor(&listener, &said, 10000)
-    print(said.recv() else str("nothing"))
+    let mut slow = try visitor(&listener, &said.sender, 10000)
+    print(said.receiver.recv() else str("nothing"))
     let mut got: [u8] = []
     while got.len() < 16064000 {
         if (try slow.read(&mut got, 1000000, 10000)) == 0 { break }
     }
-    show_end(&said)
+    show_end(&said.receiver)
     print(got == large())
 
     print("a visitor who reads nothing")
-    let quiet = try visitor(&listener, &said, 100)
-    show_end(&said)
+    let quiet = try visitor(&listener, &said.sender, 100)
+    show_end(&said.receiver)
 
     print("a visitor who leaves")
-    let mut leaves = try visitor(&listener, &said, 10000)
+    let mut leaves = try visitor(&listener, &said.sender, 10000)
     leaves.close_now(0)
-    show_end(&said)
+    show_end(&said.receiver)
 
     print("a closed connection")
-    try closed(&listener, &said)
+    try closed(&listener, &said.sender)
 
     print("a program that stops")
-    let waits = try visitor(&listener, &said, -1)
+    let waits = try visitor(&listener, &said.sender, -1)
     try net.stop()
-    show_end(&said)
+    show_end(&said.receiver)
 }
 
 fn main() {
