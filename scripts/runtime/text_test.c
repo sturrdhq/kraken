@@ -144,13 +144,18 @@ static void answer(char what, const KrStrView in[3], KrStr* out) {
         uint8_t other[32];
         kr_sha256(a, hash);
         for (size_t step = 1; step <= b.len; step++) {
-            KrSha256 h = kr_sha256_start();
+            uint32_t state[8];
+            uint64_t len = 0;
+            uint8_t rest[64];
+            memcpy(state, kr_sha256_first, sizeof(state));
             for (size_t i = 0; i < a.len; i += step) {
                 size_t n = a.len - i < step ? a.len - i : step;
-                kr_sha256_add(&h, (KrStrView){a.ptr + i, n});
+                kr_sha256_add(state, &len, rest, (KrStrView){a.ptr + i, n});
             }
-            kr_sha256_finish(&h, other);
+            kr_sha256_finish(state, len, rest, other);
             CHECK(memcmp(hash, other, 32) == 0, "hashing in pieces");
+            kr_sha256_finish(state, len, rest, other);
+            CHECK(memcmp(hash, other, 32) == 0, "the end changes nothing");
         }
         kr_text_add(out, (KrStrView){hash, 32});
         break;

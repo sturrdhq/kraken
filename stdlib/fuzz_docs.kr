@@ -1,7 +1,7 @@
 // Does what `docs.txt` says and prints one line for each step. `run_tests.py` checks the lines in Python.
 // Texts are in hexadecimal digits, so they can have anything in them.
 import Docs from "docs"
-import { decode_hex, encode_hex } from "encoding"
+import { decode_hex, encode_hex } from "std/encoding"
 import { to_bytes, to_text } from "http"
 import render from "markdown"
 import { Values, fill } from "template"

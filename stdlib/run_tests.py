@@ -95,7 +95,7 @@ SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
 DEBUG = "kraken build --debug"
-MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
+MODULES = ["collections", "csv", "docs", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
 DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "regex", "toml", "website", "server"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
