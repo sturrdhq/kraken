@@ -63,6 +63,7 @@ let ratio: f64 = 0.5
   - Every number: `x.min(other)`, `x.max(other)`, `x.clamp(low, high)`. `clamp` panics if `low` is above `high`. A `nan` stays a `nan`.
   - Floats and signed integers: `x.abs()`
   - Floats: `x.sqrt()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`
+- **Constants**: `const SIZE: int = 4 * 1024` is worked out by the compiler. If the result of an integer `+`, `-`, `*`, `/`, `%` or `-x` doesn't fit in the type, that is an error, and so is a shift by a negative number or by as many bits as the type has. This is the same in every build. `200u8 << 1` and `300 as u8` just lose bits. In `N > 5 ? N - 5 : 0`, and with `&&` and `||`, only the part that counts has to fit. Rust has the same rules.
 - **The same result everywhere**: `+`, `-`, `*`, `/`, `%` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
 
 ### Operators
@@ -192,6 +193,7 @@ struct Tree {
   let mut buf = [0u8; 256]
   ```
   - `[val; N]` repeats a copyable value `N` times (evaluating `val` once). `[a, b, c]` creates `[T; N]` when the expected type is `[T; N]` and stays a dynamic list `[T]` otherwise.
+  - The length is a number, or a calculation with constants: `[0; SIZE]`, `[int; SIZE * 2]`, `[u8; sizes.LINE]`. It can use the same things as a `const`, so no function and no `.len()`. Every integer type is allowed, so `const SIZE: int = 16` works. In Rust only `usize` does. `[int; SIZE]` and `[int; 16]` are the same type. A variable can't be a length, and neither can a type parameter, as in `fn f[N](xs: [int; N])`.
   - Auto-copy when `T` is auto-copy (such as `[u8; 16]`), move-only when `T` owns dynamic memory (such as `[str; 2]`). Supports `a[i]`, `a[i] = v`, `.len()`, `.is_empty()`, `.get(i) -> &T?`, `.swap(i, j)`, `.copy()`, `for` loops, `==` / `!=`, and `print(a)`.
   - Because items live inline in the variable's stack slot (not a separate buffer), borrows like `&a[0]` and `a.get(i)` are always bounded by `a`'s own lexical scope. Constant out-of-bounds indices (`a[3]` on `[int; 3]`) and oversized stack arrays are rejected at compile time.
   - A function that only reads takes a `&[T]`, and `&fixed` works for it too. `&mut [T]` always points to a dynamic list, because it can `push`. To change a fixed array, take a `&mut [T; N]`.
@@ -256,7 +258,8 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `out.push(c: char)`, `out.push_str(text: &str)` | Nothing. They add to the end of `out`. |
 | `s.len() -> usize`, `s.is_empty() -> bool` | The length in bytes, and whether that is 0. |
 | `s.byte(i) -> u8?` | One byte, or `none` after the end. `i` can have any integer type. |
-| `s.slice(a, b) -> &str?`, `s.trim() -> &str` | A part of the text, without copying. |
+| `s.slice(a, b) -> &str?` | A part of the text, without copying. |
+| `s.trim() -> &str` | The text without the white space at both ends, without copying. White space is what Unicode says, as in Rust, so also a no-break space. |
 | `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | All parts, without copying the text. `lines` leaves out each `\n` and one `\r` before it. It also leaves out one `\r` at the very end of the text, where no `\n` follows. |
 | `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
 | `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |
@@ -629,7 +632,7 @@ kraken panic: list index out of bounds: index 5, len 2
   --> src/main.kr:14:9
 ```
 
-- **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-` or `*` whose result is too large panics too. With `--release` it wraps.
+- **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-`, `*` or `-x` whose result doesn't fit panics too, and so does a shift by a negative number or by as many bits as the type has. With `--release` the result wraps, and `x << 8` is `x << 0` for a `u8`.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
@@ -638,6 +641,41 @@ kraken panic: list index out of bounds: index 5, len 2
 - **The exit code** isn't 0 if there was any panic, also if the program went on to its end.
 - **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it. In a program that starts tasks, the code that closes everything after a panic is beside the normal code and only runs then.
 - Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
+
+### Channels (`std/sync`)
+
+A channel is a queue between tasks with two ends. What goes into a `Sender[T]` comes out of a `Receiver[T]`, in the same order:
+
+```kraken
+import "std/sync"
+import { Receiver, Sender } from "std/sync"
+
+fn measure(words: Receiver[str], sizes: Sender[usize]) {
+    while true {
+        let word = words.recv() else { return }
+        if !sizes.send(word.len()) { return }
+    }
+}
+
+fn main() {
+    let words = sync.channel[str](8)
+    let sizes = sync.channel[usize](8)
+    sync.spawn2(measure, words.receiver, sizes.sender)
+    for word in ["one", "three"] {
+        if !words.sender.send(str(word)) { return }
+    }
+    words.sender.close()
+    while true { print(sizes.receiver.recv() else { break }) }
+}
+```
+
+- **`sync.channel[T](room)`** gives a `Channel[T]` with the fields `sender` and `receiver`. Each end moves on its own, so a task gets only the one it needs. `clone_handle()` makes another end of the same kind. Several tasks can receive from one channel, and each value goes to one of them.
+- **When the last sender is gone**, also because its task had a panic, the receivers get what is left, and then `recv()` gives `none`. That is how a loop over a channel ends. So close the sender that you don't need any more: a task that waits for the end and has a sender itself waits forever.
+- **When the last receiver is gone**, nothing can be sent any more, also by a task that already waits for room. What is still inside closes at once.
+- **`send`** waits while there is no room. It gives `false`, and drops the value, if nobody receives any more.
+- **`try_send`** doesn't wait, and **`send_timeout`** waits only for some time. Both `fails NotSent[T]`, which is `Full`, `TimedOut` or `NoReceiver`, and `value()` gives the value back. `send_timeout(value, -1)` waits like `send`, and gives the value back too.
+- **`recv`** waits for a value, `try_recv` doesn't, and `recv_timeout` waits for some time. All three give a `T?`. After a `none`, `has_ended()` says whether more can come. Once it is `true`, it stays `true`.
+- A value in a channel can't have a pointer to something else, as for every value that goes to another task.
 
 ### Modules (`import` and `pub`)
 

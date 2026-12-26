@@ -1179,6 +1179,7 @@ KR_CALM extern void kr_rt_print_bool(bool v);
 KR_CALM extern void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len);
 KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
 
+KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
 KR_CALM extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
 KR_CALM extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
@@ -1229,6 +1230,7 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_bool kr_rt_print_bool
 #define kr_print_quoted_bytes kr_rt_print_quoted_bytes
 #define kr_print_quoted_char kr_rt_print_quoted_char
+#define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_split_next kr_rt_split_next
 #define kr_text_replace kr_rt_text_replace
@@ -1305,10 +1307,15 @@ KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
-    size_t start = 0; size_t end = s.len;
+    size_t start = 0;
+    size_t end = s.len;
     while (start < end && kr_is_ascii_space(s.ptr[start])) start++;
     while (end > start && kr_is_ascii_space(s.ptr[end - 1])) end--;
-    KrStrView out; out.ptr = s.ptr + start; out.len = end - start; return out;
+    KrStrView out;
+    out.ptr = s.ptr + start;
+    out.len = end - start;
+    if (start < end && (s.ptr[start] >= 0x80u || s.ptr[end - 1] >= 0x80u)) return kr_strview_trim_wide(out);
+    return out;
 }
 KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
     return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
@@ -1622,6 +1629,7 @@ void kr_rt_print_bool(bool v) { kr_print_bool(v); }
 void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len) { kr_print_quoted_bytes(ptr, len); }
 void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
 
+KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }

@@ -841,6 +841,14 @@ fn main() {}
 //> 2 | struct A { y: int }
 //>   |        ^
 //>
+//> error: duplicate constant `N`
+//>  --> main.kr:6:7
+//>   |
+//> 5 | const N: int = 1
+//>   |       - first defined here
+//> 6 | const N: int = 2
+//>   |       ^
+//>
 //> error: duplicate field `x` in `A`
 //>  --> main.kr:1:20
 //>   |
@@ -864,14 +872,6 @@ fn main() {}
 //>   |    - first defined here
 //> 4 | fn f() {}
 //>   |    ^
-//>
-//> error: duplicate constant `N`
-//>  --> main.kr:6:7
-//>   |
-//> 5 | const N: int = 1
-//>   |       - first defined here
-//> 6 | const N: int = 2
-//>   |       ^
 
 === generic code
 fn less[T](a: &T, b: &T) -> bool { return *a < *b }
@@ -1865,3 +1865,54 @@ fn main() { opn(); let s: *mut T? = none }
 //>    |
 //> 11 | fn main() { opn(); let s: *mut T? = none }
 //>    |                                ^
+
+=== a channel from before it had two ends
+import { Channel, channel, spawn1 } from "std/sync"
+
+struct Work { jobs: Channel[int] }
+
+fn work(out: Channel[int]) {
+    let _ = out.send(1)
+    out.close_channel()
+}
+
+fn main() {
+    let c = channel[int](4)
+    let all = Work(jobs: channel(1))
+    spawn1(work, c.clone_handle())
+    print(c.recv(), all.jobs.recv_timeout(5))
+}
+//> error: `std/sync.Channel[i64]` has no method `send`
+//>  --> main.kr:6:17
+//>   |
+//> 6 |     let _ = out.send(1)
+//>   |                 ^^^^
+//>   = help: a channel has two ends now: `out.sender.send(...)`
+//>
+//> error: `std/sync.Channel[i64]` has no method `close_channel`
+//>  --> main.kr:7:9
+//>   |
+//> 7 |     out.close_channel()
+//>   |         ^^^^^^^^^^^^^
+//>   = help: a channel has two ends now: `out.sender.close()`
+//>
+//> error: `std/sync.Channel[i64]` has no method `clone_handle`
+//>   --> main.kr:13:20
+//>    |
+//> 13 |     spawn1(work, c.clone_handle())
+//>    |                    ^^^^^^^^^^^^
+//>    = help: a channel has two ends now: give the task the one that it needs, `c.sender` or `c.receiver`. For more tasks, both have `clone_handle()`, but a receiver waits until every sender is gone
+//>
+//> error: `std/sync.Channel[i64]` has no method `recv`
+//>   --> main.kr:14:13
+//>    |
+//> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
+//>    |             ^^^^
+//>    = help: a channel has two ends now: `c.receiver.recv()`
+//>
+//> error: `std/sync.Channel[i64]` has no method `recv_timeout`
+//>   --> main.kr:14:30
+//>    |
+//> 14 |     print(c.recv(), all.jobs.recv_timeout(5))
+//>    |                              ^^^^^^^^^^^^
+//>    = help: a channel has two ends now: `all.jobs.receiver.recv_timeout(...)`

@@ -966,63 +966,128 @@ pub fn wait_all(timeout_ms: int) -> bool {
 /// Sets the maximum number of concurrently live M:N tasks (`limit >= 1`).
 pub fn set_task_limit(limit: usize) {}
 
-/// A bounded multi-producer, multi-consumer channel.
+/// A queue between tasks with two ends: what one task sends into `sender`, another one takes out of
+/// `receiver`, in the same order. Give each task only the end that it needs, because the queue ends when
+/// one side is gone:
 ///
-/// Use `clone_handle` to share the channel across tasks. When the last handle closes,
-/// any unread values still in the queue are dropped and the channel is freed.
+/// ```
+/// let jobs = sync.channel[str](8)
+/// sync.spawn1(work, jobs.receiver)
+/// for name in names {
+///     if !jobs.sender.send(str(name)) { return }
+/// }
+/// jobs.sender.close()
+/// ```
+///
+/// Here, `work` gets `none` from `recv` after the last job. Without the last line, or if `work` had a clone
+/// of `sender`, it would wait forever.
 pub struct Channel[T] {
+    pub sender: Sender[T]
+    pub receiver: Receiver[T]
+
+    /// Creates a channel with room for `room` values that nobody has taken yet (`room >= 1`).
+    pub fn new(room: usize) -> Channel[T] {
+        while true {}
+    }
+}
+
+/// Why `try_send` or `send_timeout` could not send a value. The value is still in it: `value()` gives it back.
+pub enum NotSent[T] {
+    /// There was no room. Only `try_send` fails with this.
+    Full(value: T)
+    /// There was no room before the time was over. Only `send_timeout` fails with this.
+    TimedOut(value: T)
+    /// All receivers are gone, so nothing can be sent any more.
+    NoReceiver(value: T)
+
+    /// The value that was not sent.
+    pub fn value(self) -> T {
+        when self {
+            Full(value) { return value }
+            TimedOut(value) { return value }
+            NoReceiver(value) { return value }
+        }
+    }
+}
+
+/// The end of a channel that values go into. When the last one is gone, also because its task has crashed,
+/// the receivers get what is left and then `none`.
+pub struct Sender[T] {
     raw: usize
     _t: [T; 0]
 
-    /// Creates a new bounded channel with room for `cap` queued values (`cap >= 1`).
-    pub fn new(cap: usize) -> Channel[T] {
-        while true {}
-    }
-
-    /// Sends `val` into the channel, waiting if it is full.
-    /// Returns `false` (and drops `val`) if the channel is closed.
+    /// Sends `val`, waiting while there is no room. Returns `false` if all receivers are gone, and then `val` is
+    /// dropped. `send_timeout(val, -1)` waits in the same way and gives the value back.
     pub fn send(&self, val: T) -> bool {
         return false
     }
 
-    /// Tries to send `val` without waiting.
-    /// Returns `false` (and drops `val`) if the channel is full or closed.
-    pub fn try_send(&self, val: T) -> bool {
-        return false
+    /// Sends `val` if there is room now. If not, the error has the value: see `NotSent`.
+    pub fn try_send(&self, val: T) fails NotSent[T] {
+        let mut ended = false
+        let value = self.offer(val, 0, &mut ended) else { return }
+        if ended { fail NotSent.NoReceiver(value: value) }
+        fail NotSent.Full(value: value)
     }
 
-    /// Sends `val`, waiting up to `timeout_ms` (negative for no limit).
-    /// Returns `false` (and drops `val`) if the channel is closed or the timeout expires.
-    pub fn send_timeout(&self, val: T, timeout_ms: int) -> bool {
-        return false
+    /// Sends `val`, waiting up to `timeout_ms` for room (negative for no limit). If it can't, the error has the
+    /// value: see `NotSent`.
+    pub fn send_timeout(&self, val: T, timeout_ms: int) fails NotSent[T] {
+        let mut ended = false
+        let value = self.offer(val, timeout_ms, &mut ended) else { return }
+        if ended { fail NotSent.NoReceiver(value: value) }
+        fail NotSent.TimedOut(value: value)
     }
 
-    /// Waits for and removes the next value from the channel.
-    /// Returns `none` once the channel is closed and empty.
+    /// Gives `val` back if it was not sent. `ended` says whether that is because all receivers are gone.
+    fn offer(&self, val: T, timeout_ms: int, ended: &mut bool) -> T? {
+        return none
+    }
+
+    /// Returns another sender for the same channel, for another task. The receivers only get `none` when all
+    /// senders are gone, so close the ones that you don't need any more.
+    pub fn clone_handle(&self) -> Sender[T] {
+        while true {}
+    }
+
+    /// Closes this sender. This also happens by itself when it goes out of scope.
+    pub auto fn close(self) {}
+}
+
+/// The end of a channel that values come out of. Several tasks can have one, and each value goes to one of
+/// them. When the last one is gone, nothing can be sent any more, and the values that are left are dropped.
+pub struct Receiver[T] {
+    raw: usize
+    _t: [T; 0]
+
+    /// Takes the next value, waiting if there is none. Returns `none` when all senders are gone and nothing is
+    /// left.
     pub fn recv(&self) -> T? {
         return none
     }
 
-    /// Removes the next value if one is immediately available, or returns `none`.
+    /// Takes the next value if there is one now. `has_ended` tells whether another one can come.
     pub fn try_recv(&self) -> T? {
         return none
     }
 
-    /// Waits up to `timeout_ms` (negative for no limit) for the next value.
-    /// Returns `none` if the channel is closed and empty or the timeout expires.
+    /// Takes the next value, waiting up to `timeout_ms` (negative for no limit). Returns `none` if the time is
+    /// over, or if no other value can come. `has_ended` tells which.
     pub fn recv_timeout(&self, timeout_ms: int) -> T? {
         return none
     }
 
-    /// Marks the channel closed so no more values can be sent and wakes all waiting tasks.
-    pub fn close_channel(&self) {}
+    /// Whether all senders are gone and nothing is left. Once this is true, it stays true.
+    pub fn has_ended(&self) -> bool {
+        return false
+    }
 
-    /// Creates another handle referring to the same underlying channel.
-    pub fn clone_handle(&self) -> Channel[T] {
+    /// Returns another receiver for the same channel, for another task.
+    pub fn clone_handle(&self) -> Receiver[T] {
         while true {}
     }
 
-    /// Releases this handle (also runs automatically at end of scope).
+    /// Closes this receiver. This also happens by itself when it goes out of scope.
     pub auto fn close(self) {}
 }
 
@@ -1096,9 +1161,9 @@ pub struct Shared[T] {
     pub auto fn close(self) {}
 }
 
-/// Creates a new bounded channel with room for `cap` queued values (`cap >= 1`).
-pub fn channel[T](cap: usize) -> Channel[T] {
-    return Channel[T].new(cap)
+/// Creates a channel with room for `room` values that nobody has taken yet (`room >= 1`).
+pub fn channel[T](room: usize) -> Channel[T] {
+    return Channel[T].new(room)
 }
 
 /// Creates a new mutex guarding `val` (inferring `T` from `val`).

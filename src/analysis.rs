@@ -114,7 +114,7 @@ pub const METHODS: &[Method] = &[
         "trim",
         "trim() -> &str",
         false,
-        "The text without spaces at both ends.",
+        "The text without the white space at both ends: spaces, tabs, line ends and all others that Unicode has.",
     ),
     method(
         On::Text,
@@ -729,7 +729,7 @@ pub enum Ty {
     Module(String),
     List(Box<Ty>),
     /// A fixed number of items, like `[int; 4]`.
-    Array(Box<Ty>, usize),
+    Array(Box<Ty>, Len),
     Map(Box<Ty>, Box<Ty>),
     Range(Box<Ty>),
     Ref {
@@ -740,6 +740,42 @@ pub enum Ty {
     Fails(Box<Ty>, Box<Ty>),
     /// A function as a value: `fn(&str) -> int`.
     Fn(Box<FnTy>),
+}
+
+/// The length of an array.
+#[derive(Debug, Clone)]
+pub enum Len {
+    Number(usize),
+    /// Made of constants, as in `SIZE * 2`. Only the checker works these out.
+    Written(String),
+}
+
+impl Len {
+    fn new(len: &ArrayLen) -> Len {
+        match len {
+            ArrayLen::Number(number) => Len::Number(*number),
+            ArrayLen::Constant(len) => Len::Written(fmt_len(&len.expr)),
+        }
+    }
+}
+
+impl PartialEq for Len {
+    /// True if they can be the same.
+    fn eq(&self, other: &Len) -> bool {
+        match (self, other) {
+            (Len::Number(a), Len::Number(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+impl fmt::Display for Len {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Len::Number(number) => write!(f, "{number}"),
+            Len::Written(text) => write!(f, "{text}"),
+        }
+    }
 }
 
 /// The type of a function that is used as a value.
@@ -817,7 +853,7 @@ impl Ty {
                 other => other,
             },
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
-            TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
+            TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), Len::new(len)),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
@@ -906,7 +942,7 @@ impl Ty {
             Ty::Generic(name, args) => Ty::Generic(name.clone(), all(args)),
             Ty::TypeName(name, args) => Ty::TypeName(name.clone(), all(args)),
             Ty::List(inner) => Ty::List(boxed(inner)),
-            Ty::Array(inner, len) => Ty::Array(boxed(inner), *len),
+            Ty::Array(inner, len) => Ty::Array(boxed(inner), len.clone()),
             Ty::Map(k, v) => Ty::Map(boxed(k), boxed(v)),
             Ty::Range(inner) => Ty::Range(boxed(inner)),
             Ty::Ref { mutable, inner } => Ty::reference(*mutable, inner.map(change)),
@@ -1587,6 +1623,8 @@ impl Analysis {
         ty.map(&|part| {
             let fits = match part {
                 Ty::Fn(function) => self.can_lend(function),
+                // The constants in it can belong to another file.
+                Ty::Array(_, Len::Written(_)) => false,
                 _ => part.parts().is_none_or(|(name, _)| has_name(name)),
             };
             can.set(can.get() && fits);
@@ -2586,7 +2624,7 @@ impl Walker {
             ExprKind::ArrayRepeat { value, len } => {
                 let elem = self.const_expr_ty(value).settled();
                 if elem.is_known() {
-                    Ty::Array(Box::new(elem), *len)
+                    Ty::Array(Box::new(elem), Len::new(len))
                 } else {
                     Ty::Unknown
                 }
@@ -3095,8 +3133,11 @@ impl Walker {
                     self.type_expr(arg);
                 }
             }
+            TypeKind::Array { elem, len } => {
+                self.type_expr(elem);
+                self.length(len);
+            }
             TypeKind::List(inner)
-            | TypeKind::Array { elem: inner, .. }
             | TypeKind::Optional(inner)
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Ref { inner, .. } => {
@@ -3117,6 +3158,13 @@ impl Walker {
                     }
                 }
             }
+        }
+    }
+
+    /// The names in the length of an array.
+    fn length(&mut self, len: &ArrayLen) {
+        if let ArrayLen::Constant(len) = len {
+            self.expr(&len.expr);
         }
     }
 
@@ -3991,7 +4039,11 @@ impl Walker {
                 let ty = types.into_iter().next().unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
-            ExprKind::ArrayRepeat { value, len } => Ty::Array(Box::new(self.expr(value)), *len),
+            ExprKind::ArrayRepeat { value, len } => {
+                let item = self.expr(value);
+                self.length(len);
+                Ty::Array(Box::new(item), Len::new(len))
+            }
             ExprKind::Map(entries) => {
                 let mut first = None;
                 for (key, value) in entries {
@@ -5937,7 +5989,7 @@ fn closes(
     seen: &mut Vec<Ty>,
 ) -> bool {
     // Nothing is in an array without items. What is behind a pointer belongs to something else.
-    let has_none = |ty: &Ty| matches!(ty, Ty::Array(_, 0) | Ty::Ref { .. });
+    let has_none = |ty: &Ty| matches!(ty, Ty::Array(_, Len::Number(0)) | Ty::Ref { .. });
     holds(symbols, types, ty, seen, &|ty| {
         has_none(ty).then_some(false)
     })
@@ -6704,7 +6756,34 @@ pub(crate) mod tests {
     /// names of its own, so then the texts can be different.
     fn is_same(ours: &str, real: &str) -> bool {
         let read = |types: &str| read(&format!("fn({types})"));
-        ours == real || (real.contains("fn(") && read(ours) == read(real))
+        ours == real || (real.contains("fn(") && read(ours) == read(real)) || is_same_but_lengths(ours, real)
+    }
+
+    /// The same for arrays, where the compiler works out `SIZE * 2`, and the editor shows it.
+    fn is_same_but_lengths(ours: &str, real: &str) -> bool {
+        let split = |types: &str| {
+            let (mut rest, mut lengths, mut open) = (String::new(), Vec::new(), None);
+            for c in types.chars() {
+                match (&mut open, c) {
+                    (Some(0), ']') => open = None,
+                    (Some(depth), '[') => *depth += 1,
+                    (Some(depth), ']') => *depth -= 1,
+                    _ => {}
+                }
+                match open {
+                    Some(_) => lengths.last_mut().map_or((), |len: &mut String| len.push(c)),
+                    None => rest.push(c),
+                }
+                if open.is_none() && c == ';' {
+                    open = Some(0);
+                    lengths.push(String::new());
+                }
+            }
+            (rest, lengths)
+        };
+        let (ours, real) = (split(ours), split(real));
+        let fits = |(ours, real): (&String, &String)| ours == real || ours.trim().parse::<usize>().is_err();
+        ours.0 == real.0 && ours.1.len() == real.1.len() && ours.1.iter().zip(&real.1).all(fits)
     }
 
     fn parsed(src: &str) -> Program {
@@ -6862,6 +6941,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
@@ -7102,6 +7182,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -7594,7 +7675,7 @@ import "std/sync"
 import "std/tls"
 import { catch_panic as caught } from "std/sync"
 
-fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
+fn work(jobs: sync.Receiver[int], total: sync.Mutex[int]) {
     while true {
         let job = jobs.recv() else { break }
         total.update_with(job, add)
@@ -7672,11 +7753,18 @@ fn main() {
     let jobs = sync.channel[int](4)
     let names = sync.Channel[str].new(2)
     let total = sync.mutex(0)
-    let same = jobs.clone_handle()
+    let same = jobs.receiver.clone_handle()
+    let other = jobs.sender.clone_handle()
     sync.spawn2(work, same, total.clone_handle())
-    let was_sent = jobs.send(1)
-    let name = names.try_recv()
-    let next = jobs.recv_timeout(10)
+    let was_sent = jobs.sender.send(1)
+    let name = names.receiver.try_recv()
+    let has_ended = names.receiver.has_ended()
+    names.sender.send_timeout(str("a"), 1) else back {
+        let text = back.value()
+        print(text)
+        return
+    }
+    let next = jobs.receiver.recv_timeout(10)
     let is_done = sync.wait_all(100)
     let sum = total.with_lock(read)
     let config = sync.shared([str("a")])
@@ -7710,6 +7798,7 @@ fn main() {
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -8096,6 +8185,7 @@ fn main() {
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),

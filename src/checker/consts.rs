@@ -9,60 +9,125 @@ use super::decls::{ProgramChecker, check_array_size_limits};
 use super::wording::{count, how_to_fit, in_module_of, or_similar};
 use super::{is_builtin_function, is_builtin_type};
 
-impl<'p> ProgramChecker<'p> {
-    /// Validates and evaluates all top-level `const` declarations in `program`.
-    pub(super) fn resolve_consts(&mut self, program: &'p Program) {
-        let mut decls: HashMap<String, &'p ConstDecl> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
+/// The constants of the program.
+#[derive(Default)]
+pub(super) struct Consts<'p> {
+    items: &'p [Item],
+    decls: HashMap<&'p str, &'p ConstDecl>,
+    order: Vec<&'p ConstDecl>,
+    /// The ones that are being worked out now. Each needs the one after it.
+    resolving: Vec<&'p str>,
+    done: HashSet<&'p str>,
+    /// Whether this is a part that doesn't count, as `b` in `true ? a : b`.
+    is_skipped: bool,
+}
 
+impl Consts<'_> {
+    /// Functions aren't in the registry yet when the length of an array is worked out.
+    fn is_function(&self, name: &str) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Fn(f) if f.name.name == name))
+    }
+}
+
+impl<'p> ProgramChecker<'p> {
+    /// Finds all constants, so that each can be worked out as soon as something needs it.
+    pub(super) fn collect_consts(&mut self, program: &'p Program) {
+        self.consts.items = &program.items;
         for item in &program.items {
             let Item::Const(c) = item else {
                 continue;
             };
-            let name = &c.name.name;
+            let name = c.name.name.as_str();
             if is_builtin_type(name) || is_builtin_function(name) {
                 let what = if is_builtin_type(name) { "type" } else { "function" };
                 self.error(format!("cannot redefine built-in {what} `{name}`"), c.name.span);
                 continue;
             }
-            if decls.contains_key(name) {
+            if let Some(first) = self.consts.decls.get(name) {
                 let found = Diagnostic::error(format!("duplicate constant `{name}`"), c.name.span)
-                    .with_label(decls[name].name.span, "first defined here");
+                    .with_label(first.name.span, "first defined here");
                 self.report(found);
                 continue;
             }
+            self.consts.decls.insert(name, c);
+            self.consts.order.push(c);
+        }
+    }
+
+    /// Works out the constants that no length needed, and compares all names with those of types and functions.
+    pub(super) fn resolve_consts(&mut self) {
+        let order = std::mem::take(&mut self.consts.order);
+        for c in &order {
+            let name = c.name.name.as_str();
             let function = self.registry.functions.get(name).map(|sig| sig.places.name);
             let function = function.or_else(|| self.templates.functions.get(name).map(|t| t.decl.name.span));
             let ty = self.registry.type_places.get(name).copied();
             if let Some((what, place)) = ty.map(|at| ("type", at)).or(function.map(|at| ("function", at))) {
                 let message = format!("constant `{name}` conflicts with existing {what} `{name}`");
                 self.report(Diagnostic::error(message, c.name.span).with_label(place, "defined here"));
-                continue;
+                self.consts.decls.remove(name);
+                self.registry.consts.remove(name);
             }
-            decls.insert(name.clone(), c);
-            order.push(name.clone());
         }
-
-        let mut resolving: Vec<String> = Vec::new();
-        let mut done: HashSet<String> = HashSet::new();
-        for name in &order {
-            let _ = self.resolve_one_const(name, &decls, &mut resolving, &mut done);
+        for c in &order {
+            self.resolve_one_const(&c.name.name);
         }
     }
 
-    fn resolve_one_const(
-        &mut self,
-        name: &str,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
-    ) -> Option<ConstDef> {
-        if done.contains(name) {
+    /// Works out the length of an array, if that wasn't done yet.
+    pub(super) fn work_out_length(&mut self, len: &ConstLen) {
+        if len.value().is_none() {
+            let outer = std::mem::take(&mut self.consts.is_skipped);
+            let found = self.eval_length(&len.expr);
+            self.consts.is_skipped = outer;
+            len.set(found);
+        }
+    }
+
+    fn eval_length(&mut self, expr: &Expr) -> Option<usize> {
+        let (ty, value) = self.eval_const_expr(expr, None)?;
+        let place = match &expr.kind {
+            ExprKind::Ident(name) => self.consts.decls.get(name.as_str()).map(|c| c.name.span),
+            _ => None,
+        };
+        let found = match value {
+            ConstVal::Int(len, false, _) if len <= MAX_ARRAY_LEN as u128 => return Some(len as usize),
+            ConstVal::Int(len, false, _) => array_too_long(len, expr.span),
+            ConstVal::Int(len, true, _) => {
+                Diagnostic::error(format!("the length of an array can't be negative, but this is `-{len}`"), expr.span)
+            }
+            _ => Diagnostic::error(format!("the length of an array must be an integer, but this is `{ty}`"), expr.span),
+        };
+        let found = found.with_code("array-length");
+        self.report(match place {
+            Some(place) => found.with_label(place, "defined here"),
+            None => found,
+        });
+        None
+    }
+
+    fn resolve_one_const(&mut self, name: &str) -> Option<ConstDef> {
+        let decl = *self.consts.decls.get(name)?;
+        let name = decl.name.name.as_str();
+        if self.consts.done.contains(name) {
             return self.registry.consts.get(name).cloned();
         }
-        let decl = *decls.get(name)?;
-        resolving.push(name.to_string());
+        self.consts.resolving.push(name);
+        let outer = std::mem::take(&mut self.consts.is_skipped);
+        let def = self.eval_const(decl);
+        self.consts.is_skipped = outer;
+        self.consts.resolving.pop();
+        self.consts.done.insert(name);
+        if let Some(def) = &def {
+            self.registry.consts.insert(name.to_string(), def.clone());
+        } else {
+            self.registry.wrong_consts.insert(name.to_string());
+        }
+        def
+    }
 
+    fn eval_const(&mut self, decl: &ConstDecl) -> Option<ConstDef> {
+        let name = &decl.name.name;
         let mut expected: Option<Type> = None;
         let mut declared_invalid = false;
         if let Some(te) = &decl.ty {
@@ -81,11 +146,8 @@ impl<'p> ProgramChecker<'p> {
         let evaluated = if declared_invalid {
             None
         } else {
-            self.eval_const_expr(&decl.value, expected.as_ref(), decls, resolving, done)
+            self.eval_const_expr(&decl.value, expected.as_ref())
         };
-
-        resolving.pop();
-        done.insert(name.to_string());
 
         let (val_ty, val) = evaluated?;
         let final_ty = if let Some(exp) = expected {
@@ -105,14 +167,12 @@ impl<'p> ProgramChecker<'p> {
             val_ty
         };
 
-        let def = ConstDef {
+        Some(ConstDef {
             name: name.to_string(),
             ty: final_ty,
             value: val,
             span: decl.name.span,
-        };
-        self.registry.consts.insert(name.to_string(), def.clone());
-        Some(def)
+        })
     }
 
     fn report_non_const_type(&mut self, ty: &Type, span: Span) {
@@ -131,11 +191,8 @@ impl<'p> ProgramChecker<'p> {
 
     fn eval_const_expr(
         &mut self,
-        expr: &'p Expr,
+        expr: &Expr,
         expected: Option<&Type>,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
     ) -> Option<(Type, ConstVal)> {
         match &expr.kind {
             ExprKind::Literal(lit) => self.eval_const_literal(lit, false, expected, expr.span),
@@ -144,27 +201,27 @@ impl<'p> ProgramChecker<'p> {
                 if name == REPORTED {
                     return None;
                 }
-                if let Some(pos) = resolving.iter().position(|n| n == name) {
-                    if resolving.len() - pos == 1 {
+                if let Some(pos) = self.consts.resolving.iter().position(|n| n == name) {
+                    if self.consts.resolving.len() - pos == 1 {
                         self.error(format!("constant `{name}` depends on itself"), expr.span);
                     } else {
-                        let mut chain: Vec<&str> = resolving[pos..].iter().map(String::as_str).collect();
+                        let mut chain = self.consts.resolving[pos..].to_vec();
                         chain.push(name.as_str());
                         self.error(format!("constant cycle: {}", chain.join(" -> ")), expr.span);
                     }
                     return None;
                 }
-                if decls.contains_key(name) {
-                    let def = self.resolve_one_const(name, decls, resolving, done)?;
+                if self.consts.decls.contains_key(name.as_str()) {
+                    let def = self.resolve_one_const(name)?;
                     return Some((def.ty, def.value));
                 }
-                if self.registry.functions.contains_key(name)
-                    || self.templates.functions.contains_key(name)
-                {
+                if self.consts.is_function(name) {
                     self.error("constant value must be known at compile time", expr.span);
+                } else if self.registry.type_places.contains_key(name) || is_builtin_type(name) {
+                    self.error(format!("`{name}` is a type, not a constant"), expr.span);
                 } else {
                     let found = Diagnostic::error(format!("cannot find constant `{name}`"), expr.span);
-                    let known = decls.iter().map(|(name, decl)| (name.as_str(), decl.name.span));
+                    let known = self.consts.decls.iter().map(|(name, decl)| (*name, decl.name.span));
                     self.report(or_similar(found, name, in_module_of(name, known), "defined here"));
                 }
                 None
@@ -225,17 +282,17 @@ impl<'p> ProgramChecker<'p> {
             }
 
             ExprKind::Unary { op, expr: inner } => {
-                self.eval_const_unary(*op, inner, expected, expr.span, decls, resolving, done)
+                self.eval_const_unary(*op, inner, expected, expr.span)
             }
 
             ExprKind::Binary { left, op, right } => {
-                self.eval_const_binary(left, *op, right, expected, expr.span, decls, resolving, done)
+                self.eval_const_binary(left, *op, right, expected, expr.span)
             }
 
             ExprKind::Cast { expr: inner, ty } => {
                 let dst_ty = self.resolve_value_type(ty);
                 let wanted = inner.cast_expects(&dst_ty);
-                let (src_ty, src_val) = self.eval_const_expr(inner, wanted, decls, resolving, done)?;
+                let (src_ty, src_val) = self.eval_const_expr(inner, wanted)?;
                 if dst_ty.is_error() {
                     return None;
                 }
@@ -250,7 +307,7 @@ impl<'p> ProgramChecker<'p> {
             ExprKind::List(elems) => {
                 let Some(Type::Array(elem_ty, exp_len)) = expected else {
                     let elem_hint = if let Some(first) = elems.first()
-                        && let Some((t, _)) = self.eval_const_expr(first, None, decls, resolving, done)
+                        && let Some((t, _)) = self.eval_const_expr(first, None)
                     {
                         format!("{t}")
                     } else {
@@ -281,7 +338,7 @@ impl<'p> ProgramChecker<'p> {
                 let mut vals = Vec::with_capacity(elems.len());
                 let mut ok = true;
                 for elem in elems {
-                    match self.eval_const_expr(elem, Some(elem_ty), decls, resolving, done) {
+                    match self.eval_const_expr(elem, Some(elem_ty)) {
                         Some((et, ev)) => {
                             if et != **elem_ty {
                                 self.error(
@@ -309,9 +366,13 @@ impl<'p> ProgramChecker<'p> {
             }
 
             ExprKind::ArrayRepeat { value, len } => {
+                if let ArrayLen::Constant(len) = len {
+                    self.work_out_length(len);
+                }
+                let len = len.get()?;
                 let elem_expected = match expected {
                     Some(Type::Array(elem_ty, exp_len)) => {
-                        if *len != *exp_len {
+                        if len != *exp_len {
                             self.error(
                                 format!("array length mismatch: expected {}, found {len}", count(*exp_len, "element")),
                                 expr.span,
@@ -323,7 +384,7 @@ impl<'p> ProgramChecker<'p> {
                     _ => None,
                 };
                 let (elem_ty, elem_val) =
-                    self.eval_const_expr(value, elem_expected, decls, resolving, done)?;
+                    self.eval_const_expr(value, elem_expected)?;
                 if let Some(exp) = elem_expected
                     && elem_ty != *exp
                 {
@@ -338,28 +399,24 @@ impl<'p> ProgramChecker<'p> {
                     return None;
                 }
                 Some((
-                    Type::Array(Box::new(elem_ty.clone()), *len),
+                    Type::Array(Box::new(elem_ty.clone()), len),
                     ConstVal::ArrayRepeat {
                         elem_ty,
                         elem: Box::new(elem_val),
-                        len: *len,
+                        len,
                     },
                 ))
             }
 
             ExprKind::Index { object, index } => {
-                let (obj_ty, obj_val) = self.eval_const_expr(object, None, decls, resolving, done)?;
+                let (obj_ty, obj_val) = self.eval_const_expr(object, None)?;
                 let Type::Array(elem_ty, len) = obj_ty else {
                     self.error("constant value must be known at compile time", expr.span);
                     return None;
                 };
                 let (idx_ty, idx_val) = self.eval_const_expr(
                     index,
-                    Some(&Type::Int(IntType::Usize)),
-                    decls,
-                    resolving,
-                    done,
-                )?;
+                    Some(&Type::Int(IntType::Usize)))?;
                 if !idx_ty.is_int() {
                     self.error(
                         format!("array index must be an integer, found `{idx_ty}`"),
@@ -370,6 +427,8 @@ impl<'p> ProgramChecker<'p> {
                 let ConstVal::Int(mag, neg, _) = idx_val else {
                     return None;
                 };
+                // The type counts here, and not which item it is.
+                let (mag, neg) = if self.consts.is_skipped && len > 0 { (0, false) } else { (mag, neg) };
                 if neg {
                     self.error(
                         format!("negative array index -{mag} is out of bounds for fixed array of length {len}"),
@@ -397,7 +456,7 @@ impl<'p> ProgramChecker<'p> {
                 then_expr,
                 else_expr,
             } => {
-                let (cty, cval) = self.eval_const_expr(cond, Some(&Type::Bool), decls, resolving, done)?;
+                let (cty, cval) = self.eval_const_expr(cond, Some(&Type::Bool))?;
                 if cty != Type::Bool {
                     self.error(
                         format!("ternary condition must be `bool`, found `{cty}`"),
@@ -405,9 +464,10 @@ impl<'p> ProgramChecker<'p> {
                     );
                     return None;
                 }
-                let (tty, tval) = self.eval_const_expr(then_expr, expected, decls, resolving, done)?;
+                let is_true = matches!(cval, ConstVal::Bool(true));
+                let (tty, tval) = self.eval_part(then_expr, expected, is_true)?;
                 let else_exp = expected.or(Some(&tty));
-                let (ety, eval) = self.eval_const_expr(else_expr, else_exp, decls, resolving, done)?;
+                let (ety, eval) = self.eval_part(else_expr, else_exp, !is_true)?;
                 if tty != ety {
                     self.error(
                         format!("ternary branches have incompatible types `{tty}` and `{ety}`"),
@@ -501,19 +561,16 @@ impl<'p> ProgramChecker<'p> {
     fn eval_const_unary(
         &mut self,
         op: UnaryOp,
-        inner: &'p Expr,
+        inner: &Expr,
         expected: Option<&Type>,
         span: Span,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
     ) -> Option<(Type, ConstVal)> {
         match op {
             UnaryOp::Neg => {
                 if let ExprKind::Literal(lit @ (Literal::Int { .. } | Literal::Float { .. })) = &inner.kind {
                     return self.eval_const_literal(lit, true, expected, span);
                 }
-                let (ty, val) = self.eval_const_expr(inner, expected, decls, resolving, done)?;
+                let (ty, val) = self.eval_const_expr(inner, expected)?;
                 match val {
                     ConstVal::Int(mag, neg, it) => {
                         if !it.is_signed() {
@@ -523,9 +580,11 @@ impl<'p> ProgramChecker<'p> {
                             );
                             return None;
                         }
-                        let raw = int_to_bits(mag, neg, it).wrapping_neg();
-                        let (m, n) = bits_to_int(raw, it);
-                        Some((ty, ConstVal::Int(m, n, it)))
+                        if neg && mag == it.max_neg_magnitude() {
+                            let found = does_not_fit(&format!("-(-{mag})"), it, span);
+                            return Some((ty, self.not_calculated(found, it)?));
+                        }
+                        Some((ty, ConstVal::Int(mag, !neg && mag != 0, it)))
                     }
                     ConstVal::Float(v, ft) => {
                         let out = if ft == FloatType::F32 { ((-v) as f32) as f64 } else { -v };
@@ -538,7 +597,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
             UnaryOp::Not => {
-                let (ty, val) = self.eval_const_expr(inner, Some(&Type::Bool), decls, resolving, done)?;
+                let (ty, val) = self.eval_const_expr(inner, Some(&Type::Bool))?;
                 match val {
                     ConstVal::Bool(b) => Some((Type::Bool, ConstVal::Bool(!b))),
                     _ => {
@@ -548,7 +607,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
             UnaryOp::BitNot => {
-                let (ty, val) = self.eval_const_expr(inner, expected, decls, resolving, done)?;
+                let (ty, val) = self.eval_const_expr(inner, expected)?;
                 match val {
                     ConstVal::Int(mag, neg, it) => {
                         let raw = !int_to_bits(mag, neg, it);
@@ -571,14 +630,11 @@ impl<'p> ProgramChecker<'p> {
     #[allow(clippy::too_many_arguments)]
     fn eval_const_binary(
         &mut self,
-        left: &'p Expr,
+        left: &Expr,
         op: BinaryOp,
-        right: &'p Expr,
+        right: &Expr,
         expected: Option<&Type>,
         span: Span,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
     ) -> Option<(Type, ConstVal)> {
         let is_arith_or_bit = matches!(
             op,
@@ -605,17 +661,18 @@ impl<'p> ProgramChecker<'p> {
             && is_untyped_numeric(left)
             && !is_untyped_numeric(right)
         {
-            let (rty, rval) = self.eval_const_expr(right, None, decls, resolving, done)?;
+            let (rty, rval) = self.eval_const_expr(right, None)?;
             let l_exp = rty.is_numeric().then_some(&rty);
-            let (lty, lval) = self.eval_const_expr(left, l_exp, decls, resolving, done)?;
+            let (lty, lval) = self.eval_const_expr(left, l_exp)?;
             ((lty, lval), (rty, rval))
         } else {
-            let (lty, lval) = self.eval_const_expr(left, left_expected, decls, resolving, done)?;
-            let right_expected = match op {
-                BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
-                _ => Some(&lty),
+            let (lty, lval) = self.eval_const_expr(left, left_expected)?;
+            let (right_expected, counts) = match op {
+                BinaryOp::And => (Some(&Type::Bool), !matches!(lval, ConstVal::Bool(false))),
+                BinaryOp::Or => (Some(&Type::Bool), !matches!(lval, ConstVal::Bool(true))),
+                _ => (Some(&lty), true),
             };
-            let (rty, rval) = self.eval_const_expr(right, right_expected, decls, resolving, done)?;
+            let (rty, rval) = self.eval_part(right, right_expected, counts)?;
             ((lty, lval), (rty, rval))
         };
 
@@ -741,51 +798,87 @@ impl<'p> ProgramChecker<'p> {
         let bits = it.bits();
         let lb = int_to_bits(lm, ln, it);
         let rb = int_to_bits(rm, rn, it);
+        // Bits of the result, or None if it doesn't fit in 128 bits.
         let raw = match op {
-            BinaryOp::Add => lb.wrapping_add(rb),
-            BinaryOp::Sub => lb.wrapping_sub(rb),
-            BinaryOp::Mul => lb.wrapping_mul(rb),
-            BinaryOp::BitAnd => lb & rb,
-            BinaryOp::BitOr => lb | rb,
-            BinaryOp::BitXor => lb ^ rb,
-            BinaryOp::Shl => lb.wrapping_shl((rb as u32) & (bits - 1)),
-            BinaryOp::Shr => {
-                let shift = (rb as u32) & (bits - 1);
-                if it.is_signed() {
-                    let signed = sign_extend_i128(lb, bits);
-                    (signed.wrapping_shr(shift)) as u128
-                } else {
-                    lb.wrapping_shr(shift)
-                }
+            BinaryOp::BitAnd => Some(lb & rb),
+            BinaryOp::BitOr => Some(lb | rb),
+            BinaryOp::BitXor => Some(lb ^ rb),
+            BinaryOp::Shl | BinaryOp::Shr if rn || rm >= bits as u128 => {
+                let message = format!("cannot shift {} by {}", an(it), count_bits(rm, rn));
+                let help = format!("the number of bits must be 0 to {}", bits - 1);
+                return self.not_calculated(Diagnostic::error(message, span).with_help(help), it);
             }
-            BinaryOp::Div | BinaryOp::Rem => {
-                if rm == 0 {
-                    let what = if op == BinaryOp::Div { "division" } else { "remainder" };
-                    self.error(format!("{what} by zero in constant expression"), span);
-                    return None;
-                }
-                if it.is_signed() {
-                    let a = sign_extend_i128(lb, bits);
-                    let b = sign_extend_i128(rb, bits);
-                    let min_val = sign_extend_i128(1u128 << (bits - 1), bits);
-                    if a == min_val && b == -1 {
-                        let what = if op == BinaryOp::Div { "division" } else { "remainder" };
-                        self.error(format!("integer overflow in constant {what}"), span);
-                        return None;
-                    }
-                    let q = if op == BinaryOp::Div { a / b } else { a % b };
-                    q as u128
-                } else if op == BinaryOp::Div {
-                    lb / rb
-                } else {
-                    lb % rb
-                }
+            BinaryOp::Shl => Some(lb << rm),
+            BinaryOp::Shr if it.is_signed() => Some((sign_extend_i128(lb, bits) >> rm) as u128),
+            BinaryOp::Shr => Some(lb >> rm),
+            BinaryOp::Div | BinaryOp::Rem if rm == 0 => {
+                let what = if op == BinaryOp::Div { "division" } else { "remainder" };
+                return self.not_calculated(Diagnostic::error(format!("{what} by zero in constant expression"), span), it);
             }
-            _ => unreachable!(),
+            _ if it.is_signed() => {
+                let (a, b) = (sign_extend_i128(lb, bits), sign_extend_i128(rb, bits));
+                let out = match op {
+                    BinaryOp::Add => a.checked_add(b),
+                    BinaryOp::Sub => a.checked_sub(b),
+                    BinaryOp::Mul => a.checked_mul(b),
+                    BinaryOp::Div => a.checked_div(b),
+                    // The result would be 0, but the processor can't do it, and Rust refuses it too.
+                    _ if b == -1 && a == sign_extend_i128(1 << (bits - 1), bits) => None,
+                    _ => a.checked_rem(b),
+                };
+                out.filter(|&out| sign_extend_i128(out as u128, bits) == out).map(|out| out as u128)
+            }
+            _ => {
+                let out = match op {
+                    BinaryOp::Add => lb.checked_add(rb),
+                    BinaryOp::Sub => lb.checked_sub(rb),
+                    BinaryOp::Mul => lb.checked_mul(rb),
+                    BinaryOp::Div => lb.checked_div(rb),
+                    _ => lb.checked_rem(rb),
+                };
+                out.filter(|&out| out & !bit_mask(bits) == 0)
+            }
+        };
+        let Some(raw) = raw else {
+            let sign = |neg| if neg { "-" } else { "" };
+            let calculation = format!("{}{lm} {} {}{rm}", sign(ln), op.as_str(), sign(rn));
+            return self.not_calculated(does_not_fit(&calculation, it, span), it);
         };
         let (m, n) = bits_to_int(raw, it);
         Some(ConstVal::Int(m, n, it))
     }
+
+    /// Reports a calculation without a result. In a part of a constant that doesn't count, such as `N - 5` in
+    /// `N > 5 ? N - 5 : 0`, it only matters which type it has.
+    fn not_calculated(&mut self, found: Diagnostic, it: IntType) -> Option<ConstVal> {
+        if self.consts.is_skipped {
+            return Some(ConstVal::Int(0, false, it));
+        }
+        self.report(found);
+        None
+    }
+
+    /// Works out a part of a constant that only counts if `counts` is true.
+    fn eval_part(&mut self, expr: &Expr, expected: Option<&Type>, counts: bool) -> Option<(Type, ConstVal)> {
+        let outer = self.consts.is_skipped;
+        self.consts.is_skipped = outer || !counts;
+        let found = self.eval_const_expr(expr, expected);
+        self.consts.is_skipped = outer;
+        found
+    }
+}
+
+fn an(it: IntType) -> String {
+    format!("{} `{}`", if it.as_str().starts_with('i') { "an" } else { "a" }, it.as_str())
+}
+
+fn count_bits(amount: u128, is_negative: bool) -> String {
+    format!("{}{amount} bits", if is_negative { "-" } else { "" })
+}
+
+fn does_not_fit(calculation: &str, it: IntType, span: Span) -> Diagnostic {
+    let message = format!("integer overflow in a constant: `{calculation}` does not fit in `{}`", it.as_str());
+    Diagnostic::error(message, span).with_code("constant-overflow")
 }
 
 fn is_untyped_numeric(expr: &Expr) -> bool {

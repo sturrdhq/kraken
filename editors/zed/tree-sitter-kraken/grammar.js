@@ -197,7 +197,7 @@ module.exports = grammar({
 
     list_type: ($) => seq("[", $._type, "]"),
 
-    array_type: ($) => seq("[", $._type, ";", $.number, "]"),
+    array_type: ($) => seq("[", $._type, ";", $._value, "]"),
 
     map_type: ($) => seq("[", field("key", $._type), ":", field("value", $._type), "]"),
 
@@ -335,7 +335,7 @@ module.exports = grammar({
 
     list: ($) => seq("[", list($._value), "]"),
 
-    repeated_list: ($) => seq("[", $._value, ";", $.number, "]"),
+    repeated_list: ($) => seq("[", $._value, ";", $._value, "]"),
 
     map: ($) => seq("[", choice(":", seq($.entry, repeat(seq(",", $.entry)), optional(","))), "]"),
 

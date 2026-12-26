@@ -1097,7 +1097,8 @@ impl<'a> FnChecker<'a> {
         while let Some((b, is_lent)) = waiting.pop() {
             let depth = self.vars[b.target].value_depth;
             let of_caller = self.stand_in_param(b.target);
-            let stand_in = self.stand_ins.start + b.target;
+            // What a parameter pointed at when the function was called. No other variable has this.
+            let from_caller = (b.target < self.stand_ins.start).then(|| self.stand_ins.start + b.target);
             let holders = self.types_at_borrow(&b);
             let leaves: Vec<Leaf> = holders.iter().flat_map(|t| self.leaves_of(t).to_vec()).collect();
             // The pointers in there that a value of type `param` leads to.
@@ -1119,7 +1120,7 @@ impl<'a> FnChecker<'a> {
                 // can't be reached.
                 let is_new = match of_caller {
                     Some(id) => i > 0 || is_lent && self.can_change_through(id, &borrow.fields),
-                    None => borrow.target != stand_in,
+                    None => Some(borrow.target) != from_caller,
                 };
                 let is_new = is_new && !b.through;
                 let is_new = is_new && (led.is_none() || is_led());
@@ -2543,7 +2544,10 @@ impl<'a> FnChecker<'a> {
             },
 
             _ => {
-                let found = self.no_method(&recv.ty, method);
+                let mut found = self.no_method(&recv.ty, method);
+                if let Some(help) = self.end_of_channel(&recv.ty, object, method) {
+                    found = found.with_help(help);
+                }
                 self.report(found);
                 ExprInfo::error()
             }

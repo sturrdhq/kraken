@@ -1,6 +1,6 @@
 Markdown, and after `=>` the HTML that `render` has to make of it. Each example starts with `=== name`.
 Some characters that are hard to see have a sign here: · is a space at the end of a line, → is a tab,
-␍ is a carriage return, and ␀ is a zero byte.
+␍ is a carriage return, ␀ is a zero byte, and ⍽ is a no-break space.
 
 === headings
 # One
@@ -47,6 +47,24 @@ c
 <p>a
 b</p>
 <p>c</p>
+
+=== a no-break space stays
+⍽a⍽
+
+# ⍽b⍽
+|⍽c⍽|⍽|
+|-|-|
+=>
+<p>⍽a⍽</p>
+<h1 id="-b-">⍽b⍽</h1>
+<table>
+<thead>
+<tr>
+<th>⍽c⍽</th>
+<th>⍽</th>
+</tr>
+</thead>
+</table>
 
 === line ends
 two spaces··

@@ -1085,7 +1085,6 @@ static void own_threads(void) {
     }
     kr_channel_close(c[0]);
     all_end(2);
-    for (int i = 0; i < 3; i++) CHECK(kr_channel_release(c[i]), "the last owner");
     for (int i = 0; i < 3; i++) kr_channel_free(c[i]);
 
     static Huge h;

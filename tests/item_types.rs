@@ -50,7 +50,7 @@ function | fn(int) -> int | twice | next | call(it) | 20 | 11
 "#;
 
 const HEAD: &str = r#"import "std/sync"
-import { Channel, Mutex, Shared } from "std/sync"
+import { Channel, Mutex, Sender, Shared } from "std/sync"
 
 struct Point { x: int, y: int }
 struct Team { name: str, sizes: [int] }
@@ -99,14 +99,14 @@ fn trade_NAME(it: &mut (TYPE), new: TYPE) -> TYPE {
     return first_NAME()
 }
 
-fn send_both_NAME(jobs: Channel[TYPE]) {
+fn send_both_NAME(jobs: Sender[TYPE]) {
     let _ = jobs.send(first_NAME())
     let _ = jobs.send(second_NAME())
 }
 
-fn send_NAME(it: TYPE, jobs: Channel[TYPE]) { let _ = jobs.send(it) }
+fn send_NAME(it: TYPE, jobs: Sender[TYPE]) { let _ = jobs.send(it) }
 
-fn send_shared_NAME(it: TYPE, shared: Shared[TYPE], jobs: Channel[TYPE]) {
+fn send_shared_NAME(it: TYPE, shared: Shared[TYPE], jobs: Sender[TYPE]) {
     look_NAME("shared in a task", shared.get())
     let _ = jobs.send(it)
 }
@@ -130,20 +130,20 @@ fn all_NAME() {
     look_NAME("swap", &swapped)
 
     let jobs: Channel[TYPE] = sync.channel(8)
-    sync.spawn1(send_both_NAME, jobs.clone_handle())
-    let a = jobs.recv() else { return }
+    sync.spawn1(send_both_NAME, jobs.sender.clone_handle())
+    let a = jobs.receiver.recv() else { return }
     look_NAME("recv", &a)
-    let b = jobs.recv_timeout(60000) else { return }
+    let b = jobs.receiver.recv_timeout(60000) else { return }
     look_NAME("recv_timeout", &b)
-    sync.spawn2(send_NAME, second_NAME(), jobs.clone_handle())
-    let c = jobs.recv() else { return }
+    sync.spawn2(send_NAME, second_NAME(), jobs.sender.clone_handle())
+    let c = jobs.receiver.recv() else { return }
     look_NAME("spawn2", &c)
-    sync.spawn3(send_shared_NAME, first_NAME(), shared.clone_handle(), jobs.clone_handle())
-    let d = jobs.recv() else { return }
+    sync.spawn3(send_shared_NAME, first_NAME(), shared.clone_handle(), jobs.sender.clone_handle())
+    let d = jobs.receiver.recv() else { return }
     look_NAME("spawn3", &d)
-    assert(jobs.try_send(first_NAME()))
-    assert(jobs.send_timeout(second_NAME(), 5))
-    let e = jobs.try_recv() else { return }
+    jobs.sender.try_send(first_NAME()) else { return }
+    jobs.sender.send_timeout(second_NAME(), 5) else { return }
+    let e = jobs.receiver.try_recv() else { return }
     look_NAME("try_recv", &e)
 }
 "#;
