@@ -19,9 +19,16 @@ pub const SOURCE: &[u8] = include_bytes!("awslc/source.tar.gz");
 pub const FILES: &str = include_str!("awslc/files.txt");
 
 /// For the command that links the program, on this system. On Linux the library has to come after
-/// the program's own file, because the linker only takes what is missing at that moment.
+/// the program's own file, because the linker only takes what is missing at that moment. macOS
+/// decides itself about certificates, and that needs two frameworks.
 pub const LINK: &[&str] = if cfg!(target_os = "macos") {
-    &["-Wl,-dead_strip"]
+    &[
+        "-Wl,-dead_strip",
+        "-framework",
+        "Security",
+        "-framework",
+        "CoreFoundation",
+    ]
 } else {
     &["-Wl,--gc-sections", "-lpthread"]
 };

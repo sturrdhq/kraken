@@ -1754,6 +1754,11 @@ pub const KRAKEN_NET_H: &str = include_str!("runtime/net.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
 
+/// `std/tls`. Needs `KRAKEN_NET_H` and what that needs, and the program has to be linked with
+/// what `awslc::build` makes.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_TLS_H: &str = include_str!("runtime/tls.h");
+
 pub mod sqlite;
 
 #[allow(dead_code)] // The compiler does not have the module yet.
@@ -1798,6 +1803,7 @@ mod tests {
                 ("sync.h", KRAKEN_SYNC_H),
                 ("net.h", KRAKEN_NET_H),
                 ("sqlite.h", KRAKEN_SQLITE_H),
+                ("tls.h", KRAKEN_TLS_H),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }
