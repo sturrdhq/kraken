@@ -13,7 +13,7 @@ use crate::modules::{LoadedFile, Project};
 use crate::scaffold;
 use crate::span::{Diagnostic, SourceFile, Span};
 
-const FILE: &str = "kraken.toml";
+pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
 
 /// What a `kraken.toml` says. The paths start from the current folder.

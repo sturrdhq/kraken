@@ -4,6 +4,7 @@
 //! types (`T?` and recursive enum payloads), stack-safe iterative drop/copy/eq,
 //! fast sized-free allocation, and bounds-check elision.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
@@ -21,9 +22,10 @@ use crate::ir::{
 };
 use crate::parallel_build;
 use crate::runtime::{
-    KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H,
+    KR_AT_TYPE, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H,
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
+use crate::span::Span;
 use crate::types::{is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
@@ -61,6 +63,8 @@ pub(crate) struct ShardedC {
     pub helpers_shard: String,
     pub std_main_shard: Option<String>,
     pub user_shards: Vec<String>,
+    /// Where each check is in the source. It is on its own, because it changes with every new line.
+    pub checks_shard: String,
     pub uses_tasks: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uses_net: bool,
@@ -368,6 +372,11 @@ struct LoopOutlinePlan {
 struct CGenerator<'a> {
     module: &'a IrModule,
     registry: &'a TypeRegistry,
+    /// The checks in the function that is being written, each with its number, and what that function is called in C.
+    checks: RefCell<HashMap<Span, usize>>,
+    checks_of: String,
+    /// The checks of the functions that are done.
+    all_checks: Vec<(String, Vec<Span>)>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
     check_overflow: bool,
@@ -439,6 +448,9 @@ impl<'a> CGenerator<'a> {
         Self {
             module,
             registry,
+            checks: RefCell::default(),
+            checks_of: String::new(),
+            all_checks: Vec::new(),
             structs_by_name,
             enums_by_name,
             check_overflow,
@@ -701,11 +713,16 @@ impl<'a> CGenerator<'a> {
             user_shards.push(std::mem::take(&mut self.out));
         }
 
+        self.out.push_str(KR_AT_TYPE);
+        self.emit_checks();
+        let checks_shard = std::mem::take(&mut self.out);
+
         ShardedC {
             shared_header,
             helpers_shard,
             std_main_shard,
             user_shards,
+            checks_shard,
             uses_tasks: uses_sync,
             uses_net,
             uses_sqlite,
@@ -794,6 +811,7 @@ impl<'a> CGenerator<'a> {
         self.emit_fn_decls();
         self.emit_fn_defs();
         self.emit_c_main_if_present();
+        self.emit_checks();
     }
 
     // -------------------------------------------------------------------------
@@ -1262,10 +1280,8 @@ impl<'a> CGenerator<'a> {
     fn emit_container_headers(&mut self) {
         if !self.lists.is_empty() {
             self.out.push_str(
-                "KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len) {\n\
-                 \x20   fflush(stdout);\n\
-                 \x20   fprintf(stderr, \"kraken panic: list part out of bounds: %zu..%zu, len %zu\\n\", from, to, len);\n\
-                 \x20   abort();\n\
+                "KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {\n\
+                 \x20   KR_PANIC_SHOW(at, \"list part out of bounds: %zu..%zu, len %zu\", from, to, len);\n\
                  }\n",
             );
         }
@@ -2082,11 +2098,11 @@ impl<'a> CGenerator<'a> {
         if len == 0 {
             writeln!(
                 self.out,
-                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
-                 \x20   (void)a; kr_panic_array_oob(idx, 0); return ({ct}*)NULL;\n\
+                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx, const KrAt* at) {{\n\
+                 \x20   (void)a; kr_panic_array_oob(idx, 0, at); return ({ct}*)NULL;\n\
                  }}\n\
-                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
-                 \x20   (void)a; kr_panic_array_oob(idx, 0); return ({ct} const*)NULL;\n\
+                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx, const KrAt* at) {{\n\
+                 \x20   (void)a; kr_panic_array_oob(idx, 0, at); return ({ct} const*)NULL;\n\
                  }}"
             )
             .unwrap();
@@ -2109,20 +2125,20 @@ impl<'a> CGenerator<'a> {
             }
             writeln!(
                 self.out,
-                "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
-                 \x20   (void)a; (void)j; kr_panic_array_oob(i, 0);\n\
+                "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j, const KrAt* at_i, const KrAt* at_j) {{\n\
+                 \x20   (void)a; (void)j; (void)at_j; kr_panic_array_oob(i, 0, at_i);\n\
                  }}"
             )
             .unwrap();
         } else {
             writeln!(
                 self.out,
-                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
-                 \x20   if (KR_UNLIKELY(idx >= {len}ULL)) kr_panic_array_oob(idx, {len}ULL);\n\
+                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx, const KrAt* at) {{\n\
+                 \x20   if (KR_UNLIKELY(idx >= {len}ULL)) kr_panic_array_oob(idx, {len}ULL, at);\n\
                  \x20   return &a->data[idx];\n\
                  }}\n\
-                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
-                 \x20   if (KR_UNLIKELY(idx >= {len}ULL)) kr_panic_array_oob(idx, {len}ULL);\n\
+                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx, const KrAt* at) {{\n\
+                 \x20   if (KR_UNLIKELY(idx >= {len}ULL)) kr_panic_array_oob(idx, {len}ULL, at);\n\
                  \x20   return &a->data[idx];\n\
                  }}"
             )
@@ -2163,9 +2179,9 @@ impl<'a> CGenerator<'a> {
             };
             writeln!(
                 self.out,
-                "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
-                 \x20   if (KR_UNLIKELY(i >= {len}ULL)) kr_panic_array_oob(i, {len}ULL);\n\
-                 \x20   if (KR_UNLIKELY(j >= {len}ULL)) kr_panic_array_oob(j, {len}ULL);\n\
+                "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j, const KrAt* at_i, const KrAt* at_j) {{\n\
+                 \x20   if (KR_UNLIKELY(i >= {len}ULL)) kr_panic_array_oob(i, {len}ULL, at_i);\n\
+                 \x20   if (KR_UNLIKELY(j >= {len}ULL)) kr_panic_array_oob(j, {len}ULL, at_j);\n\
                  {swap_body}\n\
                  }}"
             )
@@ -2324,34 +2340,34 @@ impl<'a> CGenerator<'a> {
         };
         writeln!(
             self.out,
-            "KR_UNUSED static inline {ct} const* kr_list_{m}_idx_const(const {list_ct}* l, size_t idx) {{\n\
-             \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len);\n\
+            "KR_UNUSED static inline {ct} const* kr_list_{m}_idx_const(const {list_ct}* l, size_t idx, const KrAt* at) {{\n\
+             \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len, at);\n\
              \x20   return &l->data[idx];\n\
              }}\n\
-             KR_UNUSED static inline {ct} const* kr_view_{m}_at(KrView_{m} v, size_t idx) {{\n\
-             \x20   if (KR_UNLIKELY(idx >= v.len)) kr_panic_oob(idx, v.len);\n\
+             KR_UNUSED static inline {ct} const* kr_view_{m}_at(KrView_{m} v, size_t idx, const KrAt* at) {{\n\
+             \x20   if (KR_UNLIKELY(idx >= v.len)) kr_panic_oob(idx, v.len, at);\n\
              \x20   return &v.data[idx];\n\
              }}\n\
-             KR_UNUSED static inline {ct}* kr_list_{m}_idx_mut({list_ct}* l, size_t idx) {{\n\
-             \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len);\n\
+             KR_UNUSED static inline {ct}* kr_list_{m}_idx_mut({list_ct}* l, size_t idx, const KrAt* at) {{\n\
+             \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len, at);\n\
              \x20   return &l->data[idx];\n\
              }}\n\
-             KR_UNUSED static inline void kr_list_{m}_swap({list_ct}* l, size_t i, size_t j) {{\n\
-             \x20   if (KR_UNLIKELY(i >= l->len)) kr_panic_oob(i, l->len);\n\
-             \x20   if (KR_UNLIKELY(j >= l->len)) kr_panic_oob(j, l->len);\n\
+             KR_UNUSED static inline void kr_list_{m}_swap({list_ct}* l, size_t i, size_t j, const KrAt* at_i, const KrAt* at_j) {{\n\
+             \x20   if (KR_UNLIKELY(i >= l->len)) kr_panic_oob(i, l->len, at_i);\n\
+             \x20   if (KR_UNLIKELY(j >= l->len)) kr_panic_oob(j, l->len, at_j);\n\
              {swap_body}\n\
              }}\n\
-             KR_UNUSED static inline {ct} const* kr_ptr_{m}_idx_const({ct} const* d, size_t len, size_t idx) {{\n\
-             \x20   if (KR_UNLIKELY(idx >= len)) kr_panic_oob(idx, len);\n\
+             KR_UNUSED static inline {ct} const* kr_ptr_{m}_idx_const({ct} const* d, size_t len, size_t idx, const KrAt* at) {{\n\
+             \x20   if (KR_UNLIKELY(idx >= len)) kr_panic_oob(idx, len, at);\n\
              \x20   return &d[idx];\n\
              }}\n\
-             KR_UNUSED static inline {ct}* kr_ptr_{m}_idx_mut({ct}* d, size_t len, size_t idx) {{\n\
-             \x20   if (KR_UNLIKELY(idx >= len)) kr_panic_oob(idx, len);\n\
+             KR_UNUSED static inline {ct}* kr_ptr_{m}_idx_mut({ct}* d, size_t len, size_t idx, const KrAt* at) {{\n\
+             \x20   if (KR_UNLIKELY(idx >= len)) kr_panic_oob(idx, len, at);\n\
              \x20   return &d[idx];\n\
              }}\n\
-             KR_UNUSED static inline void kr_ptr_{m}_swap({ct}* d, size_t len, size_t i, size_t j) {{\n\
-             \x20   if (KR_UNLIKELY(i >= len)) kr_panic_oob(i, len);\n\
-             \x20   if (KR_UNLIKELY(j >= len)) kr_panic_oob(j, len);\n\
+             KR_UNUSED static inline void kr_ptr_{m}_swap({ct}* d, size_t len, size_t i, size_t j, const KrAt* at_i, const KrAt* at_j) {{\n\
+             \x20   if (KR_UNLIKELY(i >= len)) kr_panic_oob(i, len, at_i);\n\
+             \x20   if (KR_UNLIKELY(j >= len)) kr_panic_oob(j, len, at_j);\n\
              {ptr_swap_body}\n\
              }}\n\
              {ptr_get_def}"
@@ -2378,8 +2394,8 @@ impl<'a> CGenerator<'a> {
         );
         let code = match op {
             ListOp::Insert => format!(
-                "void kr_list_{m}_insert({list}* l, size_t i, {ct} val) {{\n\
-                 \x20   if (i > l->len) kr_panic_oob(i, l->len);\n\
+                "void kr_list_{m}_insert({list}* l, size_t i, {ct} val, const KrAt* at) {{\n\
+                 \x20   if (i > l->len) kr_panic_oob(i, l->len, at);\n\
                  \x20   kr_list_{m}_push(l, val);\n\
                  \x20   memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
                  \x20   l->data[i] = val;\n\
@@ -2489,8 +2505,8 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "extern bool {prefix}_contains(const {map_ct}* m, {lookup_kct} key);").unwrap();
         writeln!(self.out, "extern {opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key);").unwrap();
         writeln!(self.out, "extern {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key);").unwrap();
-        writeln!(self.out, "extern {vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key);").unwrap();
-        writeln!(self.out, "extern {vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key);").unwrap();
+        writeln!(self.out, "extern {vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key, const KrAt* at);").unwrap();
+        writeln!(self.out, "extern {vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key, const KrAt* at);").unwrap();
     }
 
     fn emit_map_methods(&mut self, k: &Type, v: &Type) {
@@ -2756,13 +2772,13 @@ impl<'a> CGenerator<'a> {
         // idx_const & idx_mut (panics if missing)
         writeln!(
             self.out,
-            "{link}{vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key) {{\n\
-             \x20   if (m->cap == 0) kr_panic(\"map key not found\");\n\
+            "{link}{vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key, const KrAt* at) {{\n\
+             \x20   if (m->cap == 0) kr_panic_at(\"map key not found\", at);\n\
              \x20   size_t mask = m->cap - 1u;\n\
              \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
              \x20   for (;;) {{\n\
              \x20       uint8_t st = m->entries[idx].state;\n\
-             \x20       if (st == 0) kr_panic(\"map key not found\");\n\
+             \x20       if (st == 0) kr_panic_at(\"map key not found\", at);\n\
              \x20       if (st == 1 && {lookup_key_eq}) return &m->entries[idx].val;\n\
              \x20       idx = (idx + 1u) & mask;\n\
              \x20   }}\n\
@@ -2771,13 +2787,13 @@ impl<'a> CGenerator<'a> {
         .unwrap();
         writeln!(
             self.out,
-            "{link}{vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key) {{\n\
-             \x20   if (m->cap == 0) kr_panic(\"map key not found\");\n\
+            "{link}{vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key, const KrAt* at) {{\n\
+             \x20   if (m->cap == 0) kr_panic_at(\"map key not found\", at);\n\
              \x20   size_t mask = m->cap - 1u;\n\
              \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
              \x20   for (;;) {{\n\
              \x20       uint8_t st = m->entries[idx].state;\n\
-             \x20       if (st == 0) kr_panic(\"map key not found\");\n\
+             \x20       if (st == 0) kr_panic_at(\"map key not found\", at);\n\
              \x20       if (st == 1 && {lookup_key_eq}) return &m->entries[idx].val;\n\
              \x20       idx = (idx + 1u) & mask;\n\
              \x20   }}\n\
@@ -5217,6 +5233,9 @@ impl<'a> CGenerator<'a> {
         self.out.push_str("/* Forward function declarations */\n");
         for f in self.all_functions() {
             writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
+            if !self.module.sources.is_empty() {
+                writeln!(self.out, "extern const KrAt kr_at_{}[] KR_HIDDEN;", c_fn_name(&f.name)).unwrap();
+            }
         }
         self.out.push('\n');
     }
@@ -5224,6 +5243,40 @@ impl<'a> CGenerator<'a> {
     fn emit_fn_defs(&mut self) {
         for f in self.all_functions() {
             self.emit_fn(f);
+        }
+    }
+
+    /// A pointer to the place of a check. Only a check that fails reads what is there.
+    ///
+    /// The code has only the number of the check in its function, so it stays the same if the function moves to
+    /// another line.
+    fn at(&self, at: Span) -> String {
+        if self.module.sources.is_empty() || at == Span::default() {
+            return "NULL".into();
+        }
+        let mut checks = self.checks.borrow_mut();
+        let next = checks.len();
+        let number = *checks.entry(at).or_insert(next);
+        format!("&kr_at_{}[{number}]", self.checks_of)
+    }
+
+    /// The tables with the places of all checks.
+    fn emit_checks(&mut self) {
+        let sources = &self.module.sources;
+        for (name, checks) in &self.all_checks {
+            writeln!(self.out, "const KrAt kr_at_{name}[] KR_HIDDEN = {{").unwrap();
+            for at in checks {
+                let (file, start) = &sources[sources.partition_point(|(_, start)| *start <= at.start) - 1];
+                let text = file.slice(Span::new(at.start - start, at.end - start));
+                // The text between two values can start with a space, a `)` or a comment.
+                let mut rest = text.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+                while let Some((_, after)) = rest.strip_prefix("//").and_then(|comment| comment.split_once('\n')) {
+                    rest = after.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+                }
+                let (line, col) = file.line_col(at.start - start + text.len() - rest.len());
+                writeln!(self.out, "    {{\"{}\", {line}, {col}}},", escape_c_str(&file.name)).unwrap();
+            }
+            self.out.push_str("};\n");
         }
     }
 
@@ -5473,6 +5526,7 @@ impl<'a> CGenerator<'a> {
         }
 
         let cname = c_fn_name(&f.name);
+        self.checks_of.clone_from(&cname);
         let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
 
         // Only consider basic blocks actually targeted by a jump/branch/switch (plus entry `bb0`).
@@ -5963,6 +6017,12 @@ impl<'a> CGenerator<'a> {
         self.active_drop_actions.clear();
         self.addr_taken.clear();
         self.const_ints.clear();
+
+        let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
+        if !checks.is_empty() {
+            checks.sort_by_key(|(_, number)| *number);
+            self.all_checks.push((cname, checks.into_iter().map(|(at, _)| at).collect()));
+        }
     }
 
     fn emit_hoist_decl(&mut self, indent: &str, ptr_name: &str, len_name: &str, h: &HoistEntry) {
@@ -6040,7 +6100,7 @@ impl<'a> CGenerator<'a> {
         match inst {
             IrInst::Const { dst, value } => Some((*dst, self.emit_const(value))),
             IrInst::CopyLocal { dst, src } => Some((*dst, self.val_expr(*src))),
-            IrInst::Unary { dst, op, val } => {
+            IrInst::Unary { dst, op, val, .. } => {
                 let ty = &f.locals[*dst].ty;
                 let op_str = match op {
                     UnaryOp::Neg => "-",
@@ -6057,9 +6117,10 @@ impl<'a> CGenerator<'a> {
                 op,
                 left,
                 right,
+                at,
             } => {
                 let lty = &f.locals[*left].ty;
-                Some((*dst, self.emit_binary_expr(*op, lty, *left, *right)))
+                Some((*dst, self.emit_binary_expr(*op, lty, *left, *right, *at)))
             }
             IrInst::Cast { dst, val, to } => {
                 let ct = self.c_type(to);
@@ -6098,6 +6159,7 @@ impl<'a> CGenerator<'a> {
                 container_ty,
                 auto_deref_count,
                 bounds_elided,
+                at,
             } => {
                 match container_ty {
                     Type::List(_) => {
@@ -6147,15 +6209,16 @@ impl<'a> CGenerator<'a> {
                                 format!("kr_ptr_{m}_idx_const")
                             };
                             return format!(
-                                "(*{fn_name}({}, {}, (size_t){idx_expr}))",
-                                hb.ptr_name, hb.len_name
+                                "(*{fn_name}({}, {}, (size_t){idx_expr}, {}))",
+                                hb.ptr_name, hb.len_name, self.at(*at)
                             );
                         }
                         if let Some(view) = self.view_of(base, *auto_deref_count, mutable) {
                             return match bounds_elided {
                                 true => format!("{view}.data[(size_t){idx_expr}]"),
                                 false => {
-                                    format!("(*kr_view_{}_at({view}, (size_t){idx_expr}))", self.mangle(elem_ty))
+                                    let (m, at) = (self.mangle(elem_ty), self.at(*at));
+                                    format!("(*kr_view_{m}_at({view}, (size_t){idx_expr}, {at}))")
                                 }
                             };
                         }
@@ -6175,7 +6238,7 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_list_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), (size_t){idx_expr}))")
+                            format!("(*{fn_name}(&({container_expr}), (size_t){idx_expr}, {}))", self.at(*at))
                         }
                     }
                     Type::Array(_, len) => {
@@ -6196,7 +6259,7 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_arr_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), (size_t){idx_expr}))")
+                            format!("(*{fn_name}(&({container_expr}), (size_t){idx_expr}, {}))", self.at(*at))
                         }
                     }
                     Type::Map(k, v) => {
@@ -6215,7 +6278,7 @@ impl<'a> CGenerator<'a> {
                         } else {
                             format!("kr_map_{km}__{vm}_idx_const")
                         };
-                        format!("(*{fn_name}(&({container_expr}), {idx_expr}))")
+                        format!("(*{fn_name}(&({container_expr}), {idx_expr}, {}))", self.at(*at))
                     }
                     _ => {
                         let b = self.emit_place(base, mutable);
@@ -6308,7 +6371,7 @@ impl<'a> CGenerator<'a> {
                 let v = if *active { "true" } else { "false" };
                 writeln!(self.out, "    v{flag} = {v};").unwrap();
             }
-            IrInst::Unary { dst, op, val } => {
+            IrInst::Unary { dst, op, val, at } => {
                 let ty = &f.locals[*dst].ty;
                 let v = self.val_expr(*val);
                 if self.check_overflow
@@ -6317,7 +6380,8 @@ impl<'a> CGenerator<'a> {
                     && it.is_signed()
                 {
                     let suf = it.as_str();
-                    writeln!(self.out, "    v{dst} = kr_neg_{suf}({v});").unwrap();
+                    let at = self.at(*at);
+                    writeln!(self.out, "    v{dst} = kr_neg_{suf}({v}, {at});").unwrap();
                 } else {
                     let op_str = match op {
                         UnaryOp::Neg => "-",
@@ -6345,9 +6409,10 @@ impl<'a> CGenerator<'a> {
                 op,
                 left,
                 right,
+                at,
             } => {
                 let lty = &f.locals[*left].ty;
-                let expr = self.emit_binary_expr(*op, lty, *left, *right);
+                let expr = self.emit_binary_expr(*op, lty, *left, *right, *at);
                 writeln!(self.out, "    v{dst} = {expr};").unwrap();
             }
             IrInst::Cast { dst, val, to } => {
@@ -6694,12 +6759,12 @@ impl<'a> CGenerator<'a> {
                 let lp = self.emit_place_container_ptr(list, *auto_deref);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_pop({lp});").unwrap();
             }
-            IrInst::ListChange { op, dst, list, auto_deref, args, elem_ty } => {
+            IrInst::ListChange { op, dst, list, auto_deref, args, elem_ty, at } => {
                 let m = self.mangle(elem_ty);
                 let lp = self.emit_place_container_ptr(list, *auto_deref);
                 let position = |i: usize| emit_index_to_size_t(&f.locals[args[i]].ty, args[i]);
                 let call = match op {
-                    ListOp::Insert => format!("insert({lp}, {}, v{})", position(0), args[1]),
+                    ListOp::Insert => format!("insert({lp}, {}, v{}, {})", position(0), args[1], self.at(*at)),
                     ListOp::Remove => format!("remove({lp}, {})", position(0)),
                     ListOp::Append => format!("append({lp}, v{})", args[0]),
                     ListOp::Extend => format!("extend({lp}, v{})", args[0]),
@@ -6776,7 +6841,9 @@ impl<'a> CGenerator<'a> {
                 i,
                 j,
                 elem_ty,
+                at,
             } => {
+                let at = format!("{}, {}", self.at(at[0]), self.at(at[1]));
                 let m = self.mangle(elem_ty);
                 let ie = emit_index_to_size_t(&f.locals[*i].ty, *i);
                 let je = emit_index_to_size_t(&f.locals[*j].ty, *j);
@@ -6794,13 +6861,13 @@ impl<'a> CGenerator<'a> {
                 if let Some(hb) = hoisted {
                     writeln!(
                         self.out,
-                        "    kr_ptr_{m}_swap({}, {}, {ie}, {je});",
+                        "    kr_ptr_{m}_swap({}, {}, {ie}, {je}, {at});",
                         hb.ptr_name, hb.len_name
                     )
                     .unwrap();
                 } else {
                     let lp = self.emit_place_container_ptr(list, *auto_deref);
-                    writeln!(self.out, "    kr_list_{m}_swap({lp}, {ie}, {je});").unwrap();
+                    writeln!(self.out, "    kr_list_{m}_swap({lp}, {ie}, {je}, {at});").unwrap();
                 }
             }
             IrInst::ArrayInit { dst, elems, .. } => {
@@ -6884,12 +6951,14 @@ impl<'a> CGenerator<'a> {
                 j,
                 elem_ty,
                 len,
+                at,
             } => {
+                let at = format!("{}, {}", self.at(at[0]), self.at(at[1]));
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
                 let ap = self.emit_place_container_ptr(arr, *auto_deref);
                 let ie = emit_index_to_size_t(&f.locals[*i].ty, *i);
                 let je = emit_index_to_size_t(&f.locals[*j].ty, *j);
-                writeln!(self.out, "    kr_arr_{m}_swap({ap}, {ie}, {je});").unwrap();
+                writeln!(self.out, "    kr_arr_{m}_swap({ap}, {ie}, {je}, {at});").unwrap();
             }
             IrInst::MapNew {
                 dst,
@@ -7110,6 +7179,7 @@ impl<'a> CGenerator<'a> {
                 start,
                 end,
                 checked_opt,
+                at,
             } => {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
                 let fn_name = if *checked_opt {
@@ -7119,13 +7189,10 @@ impl<'a> CGenerator<'a> {
                 };
                 let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
                 let to = emit_index_to_size_t(&f.locals[*end].ty, *end);
-                writeln!(
-                    self.out,
-                    "    v{dst} = {fn_name}({vw}, {from}, {to});"
-                )
-                .unwrap();
+                let at = if *checked_opt { String::new() } else { format!(", {}", self.at(*at)) };
+                writeln!(self.out, "    v{dst} = {fn_name}({vw}, {from}, {to}{at});").unwrap();
             }
-            IrInst::ListSlice { dst, list, start, end, checked_opt } => {
+            IrInst::ListSlice { dst, list, start, end, checked_opt, at } => {
                 let m = self.mangle(item_of(behind_refs(self.local_type(*list))));
                 let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
                 let to = match end {
@@ -7138,7 +7205,8 @@ impl<'a> CGenerator<'a> {
                     let opt = self.c_type(self.local_type(*dst));
                     format!("v{dst} = ({opt}){{0}}; if ({fits}) {{ v{dst}.is_some = true; v{dst}.val = {part}; }}")
                 } else {
-                    format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len); v{dst} = {part};")
+                    let at = self.at(*at);
+                    format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len, {at}); v{dst} = {part};")
                 };
                 writeln!(self.out, "    {{ size_t _from = {from}; size_t _to = {to}; {make} }}").unwrap();
             }
@@ -7201,10 +7269,11 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{dst} = {func}(v{left}, v{right});").unwrap();
             }
             // Written like this, a `nan` stays a `nan`, and one as `low` or `high` is refused.
-            IrInst::Clamp { dst, val, low, high } => {
+            IrInst::Clamp { dst, val, low, high, at } => {
+                let at = self.at(*at);
                 writeln!(
                     self.out,
-                    "    if (KR_UNLIKELY(!(v{low} <= v{high}))) kr_panic(\"`low` is above `high` in `.clamp(low, high)`\");\n    \
+                    "    if (KR_UNLIKELY(!(v{low} <= v{high}))) kr_panic_at(\"`low` is above `high` in `.clamp(low, high)`\", {at});\n    \
                      v{dst} = v{val} < v{low} ? v{low} : v{val} > v{high} ? v{high} : v{val};"
                 )
                 .unwrap();
@@ -7287,9 +7356,9 @@ impl<'a> CGenerator<'a> {
                     }
                 }
             }
-            IrInst::AssertFail { msg } => match msg {
-                Some(m) => writeln!(self.out, "    kr_panic_assert(v{m});").unwrap(),
-                None => writeln!(self.out, "    kr_panic(\"assertion failed\");").unwrap(),
+            IrInst::AssertFail { msg, at } => match (msg, self.at(*at)) {
+                (Some(m), at) => writeln!(self.out, "    kr_panic_assert(v{m}, {at});").unwrap(),
+                (None, at) => writeln!(self.out, "    kr_panic_at(\"assertion failed\", {at});").unwrap(),
             },
             IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
@@ -7438,7 +7507,7 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_binary_expr(&self, op: BinaryOp, lty: &Type, left: LocalId, right: LocalId) -> String {
+    fn emit_binary_expr(&self, op: BinaryOp, lty: &Type, left: LocalId, right: LocalId, at: Span) -> String {
         let l = self.val_expr(left);
         let r = self.val_expr(right);
         match op {
@@ -7467,35 +7536,35 @@ impl<'a> CGenerator<'a> {
                     match it {
                         IntType::I8 => {
                             let f = if is_div { "kr_div_i8" } else { "kr_rem_i8" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         IntType::I16 => {
                             let f = if is_div { "kr_div_i16" } else { "kr_rem_i16" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         IntType::I32 => {
                             let f = if is_div { "kr_div_i32" } else { "kr_rem_i32" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         IntType::I64 => {
                             let f = if is_div { "kr_div_i64" } else { "kr_rem_i64" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         IntType::Isize => {
                             let f = if is_div { "kr_div_isize" } else { "kr_rem_isize" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         IntType::I128 => {
                             let f = if is_div { "kr_div_i128" } else { "kr_rem_i128" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         IntType::U128 => {
                             let f = if is_div { "kr_div_u128" } else { "kr_rem_u128" };
-                            format!("{f}({l}, {r})")
+                            format!("{f}({l}, {r}, {})", self.at(at))
                         }
                         _ => {
                             let f = if is_div { "kr_div_u64" } else { "kr_rem_u64" };
-                            format!("({ct}){f}((uint64_t){l}, (uint64_t){r})")
+                            format!("({ct}){f}((uint64_t){l}, (uint64_t){r}, {})", self.at(at))
                         }
                     }
                 } else {
@@ -7535,7 +7604,7 @@ impl<'a> CGenerator<'a> {
                         BinaryOp::Mul => "kr_mul",
                         _ => unreachable!(),
                     };
-                    format!("{fn_name}_{suf}({l}, {r})")
+                    format!("{fn_name}_{suf}({l}, {r}, {})", self.at(at))
                 } else {
                     let ct = self.c_type(lty);
                     format!("({ct})({l} {} {r})", op.as_str())
@@ -8294,7 +8363,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 "\
     {ret_ct} _res;
     KrStr _out = {{ NULL, 0, 0 }};
-    int _err = kr_fs_read_text(v{}, (size_t)64u << 20, &_out);
+    int _err = kr_fs_read_text(v{}, SIZE_MAX, &_out);
     if (_err != 0) {{
         kr_str_drop(&_out);
         _res.is_ok = false;
@@ -8310,7 +8379,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 "\
     {ret_ct} _res;
     KrStr _out = {{ NULL, 0, 0 }};
-    int _err = kr_fs_read(v{}, (size_t)64u << 20, &_out);
+    int _err = kr_fs_read(v{}, SIZE_MAX, &_out);
     if (_err != 0) {{
         kr_str_drop(&_out);
         _res.is_ok = false;
@@ -8322,6 +8391,12 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     return _res;",
                 p(0)
             ),
+            "std/fs::open" => fallible_fd(&ret_ct, &format!("kr_fs_open_read(v{}, &_fd)", p(0))),
+            "std/fs::File.read" => {
+                let call = format!("kr_fs_read_next((int)v{}->f_fd, &_tmp, v{}, &_got)", p(0), p(2));
+                read_piece(&ret_ct, p(0), p(1), &call)
+            }
+            "std/fs::File.close" => format!("    int _fd = (int)v{}.f_fd;\n    kr_sys_close(&_fd);", p(0)),
             "std/fs::write_file" => format!(
                 "\
     {ret_ct} _res;
@@ -8704,33 +8779,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 p(0),
                 p(1)
             ),
-            "std/net::TcpStream.read" | "std/net::UnixStream.read" => format!(
-                "\
-    {ret_ct} _res;
-    if (v{0}->f_fd < 0) {{
-        _res.is_ok = false;
-        _res.u.err = kr_err_text(EBADF);
-        return _res;
-    }}
-    KrStr _tmp = {{ v{1}->data, v{1}->len, v{1}->cap }};
-    size_t _got = 0;
-    int _err = kr_net_read((int)v{0}->f_fd, &_tmp, v{2}, v{3}, &_got);
-    v{1}->data = _tmp.ptr;
-    v{1}->len = _tmp.len;
-    v{1}->cap = _tmp.cap;
-    if (_err != 0) {{
-        _res.is_ok = false;
-        _res.u.err = kr_err_text(_err);
-        return _res;
-    }}
-    _res.is_ok = true;
-    _res.u.ok = _got;
-    return _res;",
-                p(0),
-                p(1),
-                p(2),
-                p(3)
-            ),
+            "std/net::TcpStream.read" | "std/net::UnixStream.read" => {
+                let call = format!("kr_net_read((int)v{}->f_fd, &_tmp, v{}, v{}, &_got)", p(0), p(2), p(3));
+                read_piece(&ret_ct, p(0), p(1), &call)
+            }
             "std/net::TcpStream.write_all" | "std/net::UnixStream.write_all" => format!(
                 "\
     {ret_ct} _res;
@@ -9578,23 +9630,19 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 p(0)
             ),
             "std/sync::Shared.get" => {
-                if ret_ty == Type::StrView {
-                    format!(
-                        "\
-    KrStr const* _p = (KrStr const*)(uintptr_t)v{0}->f_raw;
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Shared[T].get elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let item = match elem_ty {
+                    Type::Str => "kr_str_as_view(_p)".to_string(),
+                    _ => self.ref_to(&elem_ty, "*_p"),
+                };
+                format!(
+                    "\
+    {elem_ct} const* _p = ({elem_ct} const*)(uintptr_t)v{0}->f_raw;
     if (_p == NULL) kr_panic(\"used a closed shared value\");
-    return kr_str_as_view(_p);",
-                        p(0)
-                    )
-                } else {
-                    format!(
-                        "\
-    {ret_ct} _p = ({ret_ct})(uintptr_t)v{0}->f_raw;
-    if (_p == NULL) kr_panic(\"used a closed shared value\");
-    return _p;",
-                        p(0)
-                    )
-                }
+    return {item};",
+                    p(0)
+                )
             }
             "std/sync::Shared.close" => {
                 let elem_ty = self.sync_owner_elem_type(f, false).expect("Shared[T].close elem type");
@@ -9706,9 +9754,16 @@ fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Op
         _ => return None,
     };
     let data = format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(0));
-    // Packing needs room for the worst case. A server may keep the result, so the rest goes back. It is never empty.
     let pack = |level: &str| format!("kr_pack({format}, {level}, {data}, &_out)");
+    // Packing needs room for the worst case, and unpacking begins with a guess. A program may keep the result, so the
+    // rest goes back. For an empty result, that is everything, and `_out.ptr` is NULL.
     let fit = "    _out.ptr = kr_xrealloc(_out.ptr, _out.cap, _out.len);\n    _out.cap = _out.len;\n";
+    let fitting = |call: &str| {
+        let body = fallible_bytes(ret_ct, call);
+        let done = "    _res.is_ok = true;\n";
+        assert!(body.contains(done));
+        body.replace(done, &format!("{fit}{done}"))
+    };
     let body = match name {
         "gzip" | "zlib" | "deflate" => format!(
             "\
@@ -9719,13 +9774,11 @@ fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Op
             pack("6")
         ),
         "gunzip" | "unzlib" | "inflate" => {
-            fallible_bytes(ret_ct, &format!("kr_unpack({format}, {data}, v{}, &_out)", p(1)))
+            fitting(&format!("kr_unpack({format}, {data}, v{}, &_out)", p(1)))
         }
         _ => {
             let level = p(1);
-            let packs = fallible_bytes(ret_ct, &pack(&format!("(int)v{level}")));
-            let done = "    _res.is_ok = true;\n";
-            assert!(packs.contains(done));
+            let packs = fitting(&pack(&format!("(int)v{level}")));
             let text = "Compression level must be from 1 to 12";
             format!(
                 "\
@@ -9737,7 +9790,7 @@ fn std_compress_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Op
     }}
 {}",
                 text.len(),
-                packs.replace(done, &format!("{fit}{done}"))
+                packs
             )
         }
     };
@@ -9950,7 +10003,7 @@ fn fallible_bytes(ret_ct: &str, call: &str) -> String {
     fallible_out(ret_ct, call, "(KrList_u8){ _out.ptr, _out.len, _out.cap }")
 }
 
-/// The same for one that returns a struct with only a socket, which `call` writes to `_fd`.
+/// The same for one that returns a struct with only the number of an open file, which `call` writes to `_fd`.
 fn fallible_fd(ret_ct: &str, call: &str) -> String {
     format!(
         "\
@@ -9960,6 +10013,34 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     _res.is_ok = _err == 0;
     if (_err == 0) _res.u.ok.f_fd = _fd;
     else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// Reads from the open file or connection `v{from}` to the end of the list `v{to}`: `call` adds the bytes to `_tmp` and
+/// writes their number to `_got`.
+fn read_piece(ret_ct: &str, from: usize, to: usize, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    if (v{from}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    KrStr _tmp = {{ v{to}->data, v{to}->len, v{to}->cap }};
+    size_t _got = 0;
+    int _err = {call};
+    v{to}->data = _tmp.ptr;
+    v{to}->len = _tmp.len;
+    v{to}->cap = _tmp.cap;
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _got;
     return _res;"
     )
 }
@@ -10005,29 +10086,29 @@ fn mangled_type(kind: &str, name: &str) -> String {
 /// Checked integer arithmetic helpers emitted when overflow checking is enabled.
 const CHECKED_INT_HELPERS: &str = "
 #define KR_DEFINE_INT_OVF_ADD_SUB(SUF, T) \\
-KR_UNUSED static inline T kr_add_##SUF(T a, T b) { \\
+KR_UNUSED static inline T kr_add_##SUF(T a, T b, const KrAt* at) { \\
     T out; \\
-    if (KR_UNLIKELY(__builtin_add_overflow(a, b, &out))) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_add_overflow(a, b, &out))) kr_panic_at(\"integer overflow\", at); \\
     return out; \\
 } \\
-KR_UNUSED static inline T kr_sub_##SUF(T a, T b) { \\
+KR_UNUSED static inline T kr_sub_##SUF(T a, T b, const KrAt* at) { \\
     T out; \\
-    if (KR_UNLIKELY(__builtin_sub_overflow(a, b, &out))) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_sub_overflow(a, b, &out))) kr_panic_at(\"integer overflow\", at); \\
     return out; \\
 }
 
 #define KR_DEFINE_INT_OVF(SUF, T) \\
 KR_DEFINE_INT_OVF_ADD_SUB(SUF, T) \\
-KR_UNUSED static inline T kr_mul_##SUF(T a, T b) { \\
+KR_UNUSED static inline T kr_mul_##SUF(T a, T b, const KrAt* at) { \\
     T out; \\
-    if (KR_UNLIKELY(__builtin_mul_overflow(a, b, &out))) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_mul_overflow(a, b, &out))) kr_panic_at(\"integer overflow\", at); \\
     return out; \\
 }
 
 #define KR_DEFINE_SIGNED_NEG_OVF(SUF, T) \\
-KR_UNUSED static inline T kr_neg_##SUF(T a) { \\
+KR_UNUSED static inline T kr_neg_##SUF(T a, const KrAt* at) { \\
     T out; \\
-    if (KR_UNLIKELY(__builtin_sub_overflow((T)0, a, &out))) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_sub_overflow((T)0, a, &out))) kr_panic_at(\"integer overflow\", at); \\
     return out; \\
 }
 
@@ -10037,9 +10118,9 @@ KR_DEFINE_INT_OVF(i32, int32_t)
 KR_DEFINE_INT_OVF(i64, int64_t)
 KR_DEFINE_INT_OVF(isize, ptrdiff_t)
 KR_DEFINE_INT_OVF_ADD_SUB(i128, kr_i128)
-KR_UNUSED static inline kr_i128 kr_mul_i128(kr_i128 a, kr_i128 b) {
+KR_UNUSED static inline kr_i128 kr_mul_i128(kr_i128 a, kr_i128 b, const KrAt* at) {
     kr_i128 out;
-    if (KR_UNLIKELY(kr_mul_ovf_i128(a, b, &out))) kr_panic(\"integer overflow\");
+    if (KR_UNLIKELY(kr_mul_ovf_i128(a, b, &out))) kr_panic_at(\"integer overflow\", at);
     return out;
 }
 KR_DEFINE_INT_OVF(u8, uint8_t)
@@ -10048,9 +10129,9 @@ KR_DEFINE_INT_OVF(u32, uint32_t)
 KR_DEFINE_INT_OVF(u64, uint64_t)
 KR_DEFINE_INT_OVF(usize, size_t)
 KR_DEFINE_INT_OVF_ADD_SUB(u128, kr_u128)
-KR_UNUSED static inline kr_u128 kr_mul_u128(kr_u128 a, kr_u128 b) {
+KR_UNUSED static inline kr_u128 kr_mul_u128(kr_u128 a, kr_u128 b, const KrAt* at) {
     kr_u128 out;
-    if (KR_UNLIKELY(kr_mul_ovf_u128(a, b, &out))) kr_panic(\"integer overflow\");
+    if (KR_UNLIKELY(kr_mul_ovf_u128(a, b, &out))) kr_panic_at(\"integer overflow\", at);
     return out;
 }
 
@@ -11003,7 +11084,7 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*val);
         }
-        IrInst::Clamp { dst, val, low, high } => {
+        IrInst::Clamp { dst, val, low, high, .. } => {
             disq!(*dst);
             disq!(*val);
             disq!(*low);
@@ -11146,7 +11227,7 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*src);
         }
-        IrInst::AssertFail { msg } => {
+        IrInst::AssertFail { msg, .. } => {
             if let Some(m) = msg {
                 disq!(*m);
             }
@@ -11889,6 +11970,7 @@ fn analyze_loop_elem_promo(
                     container_ty: Type::List(_),
                     auto_deref_count,
                     bounds_elided: true,
+                    ..
                 },
             mutable: true,
         }) if idx_aliases.contains(index) => {
@@ -12573,7 +12655,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*end);
         }
         IrInst::ReadFile { path, .. } => on_read(*path),
-        IrInst::AssertFail { msg } => {
+        IrInst::AssertFail { msg, .. } => {
             if let Some(m) = msg {
                 on_read(*m);
             }
@@ -12848,7 +12930,7 @@ fn analyze_fn_folding(
                 {
                     Some((*dst, vec![*src]))
                 }
-                IrInst::Unary { dst, op, val }
+                IrInst::Unary { dst, op, val, .. }
                     if is_foldable_scalar(&f.locals[*dst].ty)
                         && !(check_overflow
                             && *op == UnaryOp::Neg
@@ -12861,6 +12943,7 @@ fn analyze_fn_folding(
                     op,
                     left,
                     right,
+                    ..
                 } => {
                     let lty = &f.locals[*left].ty;
                     let safe = is_foldable_scalar(lty)
@@ -12967,13 +13050,30 @@ fn analyze_fn_folding(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ast::Program;
     use crate::{checker, ir, lexer, parser};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
+    pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
+        let module = ir::lower(prog, reg);
+        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(&module, reg);
+        let mut clang = Command::new("clang")
+            .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-x", "c", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("clang");
+        std::io::Write::write_all(&mut clang.stdin.take().unwrap(), c_src.as_bytes()).unwrap();
+        let out = clang.wait_with_output().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "the checker accepts this, but its C code is wrong:\n{errors}");
+    }
 
     fn build_and_run(src: &str, cwd: Option<&Path>) -> std::process::Output {
         let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));

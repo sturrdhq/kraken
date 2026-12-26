@@ -805,6 +805,7 @@ fn text_and_bytes_give_the_right_answers() {
                         });
                     }
                     s.spawn(move || check_sha256(bin));
+                    s.spawn(move || println!("{}", run(bin, &["sha256"])));
                     s.spawn(move || println!("{}", run(bin, &["locale"])));
                     s.spawn(move || run(bin, &["threads"]));
                 });
@@ -958,6 +959,7 @@ fn files_clocks_and_other_programs_work() {
         "threads",
         "here",
         "more_files",
+        "starts",
     ];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
@@ -968,7 +970,7 @@ fn files_clocks_and_other_programs_work() {
                 dir,
                 "os_threads",
                 OS_TEST,
-                &["exec", "threads", "more_files"],
+                &["exec", "threads", "more_files", "starts"],
             )
         });
     });

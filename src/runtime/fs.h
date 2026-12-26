@@ -30,8 +30,13 @@ KR_UNUSED static int kr_fs_open(KrStrView path, int flags, int* fd) {
 
 /* ---- Whole files ---- */
 
+/* What does not say its size, such as a pipe or a device, may never end. */
+#define KR_FS_UNKNOWN_MOST ((size_t)64 << 20)
+
 /* Reads a file as bytes. A file of more than `max` bytes is an error, so a server
- * can protect its memory. SIZE_MAX means no limit. */
+ * can protect its memory. SIZE_MAX means no limit of your own. Then the most is half of the
+ * memory that the computer or the container has, because the program needs some for itself.
+ * For what does not say its size, it is 64 MB. */
 KR_UNUSED static int kr_fs_read(KrStrView path, size_t max, KrStr* out) {
     *out = (KrStr){NULL, 0, 0};
     int fd;
@@ -40,6 +45,10 @@ KR_UNUSED static int kr_fs_read(KrStrView path, size_t max, KrStr* out) {
     struct stat st;
     size_t size = 0;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) size = (size_t)st.st_size;
+    if (max == SIZE_MAX) {
+        /* The file can grow while this reads it. */
+        max = size > KR_FS_UNKNOWN_MOST && size > kr_sys_memory() / 2u ? 0 : size + KR_FS_UNKNOWN_MOST;
+    }
     err = size > max ? KR_ERR_TOO_LARGE : kr_sys_read_all(fd, size, max, out);
     close(fd);
     return err;
@@ -53,6 +62,47 @@ KR_UNUSED static int kr_fs_read_text(KrStrView path, size_t max, KrStr* out) {
         err = KR_ERR_NOT_TEXT;
     }
     return err;
+}
+
+/* ---- A file in pieces ---- */
+
+/* Opens a file for `kr_fs_read_next`. Close it with `kr_sys_close`. */
+KR_UNUSED static int kr_fs_open_read(KrStrView path, int* fd) {
+    *fd = -1;
+    int err = kr_fs_open(path, O_RDONLY, fd);
+    if (err != 0) return err;
+    struct stat st;
+    if (fstat(*fd, &st) != 0) err = errno;
+    else if (S_ISDIR(st.st_mode)) err = EISDIR;
+    if (err != 0) kr_sys_close(fd);
+    return err;
+}
+
+/* How much room a piece gets if nobody knows how much is left. */
+#define KR_FS_PIECE ((size_t)1 << 20)
+
+/* Adds the next bytes of the file to the end of `to`, at most `most`. It can be fewer, also
+ * before the end. Only at the end, `*got` is 0. A character of a text can be cut in two.
+ * After an error, `to` has the same bytes as before. */
+KR_UNUSED static int kr_fs_read_next(int fd, KrStr* to, size_t most, size_t* got) {
+    *got = 0;
+    if (most == 0) return EINVAL; /* 0 bytes would look like the end */
+    if (most > KR_FS_PIECE) { /* no more room than there are bytes in the file */
+        struct stat st;
+        off_t at = lseek(fd, 0, SEEK_CUR);
+        size_t room = KR_FS_PIECE;
+        if (at >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size - at > (off_t)room) {
+            room = (size_t)(st.st_size - at);
+        }
+        if (most > room) most = room;
+    }
+    if (most > KR_SYS_MOST) most = KR_SYS_MOST;
+    kr_text_reserve(to, most);
+    ssize_t n = kr_sys_read(fd, to->ptr + to->len, most);
+    if (n < 0) return errno;
+    to->len += (size_t)n;
+    *got = (size_t)n;
+    return 0;
 }
 
 KR_UNUSED static int kr_fs_put(KrStrView path, KrStrView data, int flags) {

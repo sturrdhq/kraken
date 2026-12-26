@@ -9,6 +9,13 @@
 #ifndef KR_STD_BYTES
 #define KR_STD_BYTES
 
+#include <stdatomic.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
 KR_UNUSED static KrStr kr_bytes_new(size_t len) {
     KrStr out = {NULL, len, len};
     if (len > 0) out.ptr = (uint8_t*)kr_xmalloc(len);
@@ -169,18 +176,19 @@ KR_UNUSED static inline uint32_t kr_rotr32(uint32_t x, unsigned r) {
     return x >> r | x << (32u - r);
 }
 
-KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size_t count) {
-    static const uint32_t k[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
-        0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
-        0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
-        0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
-        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
-        0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
-        0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
-        0xc67178f2u};
+KR_UNUSED static const uint32_t kr_sha256_numbers[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
+    0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
+    0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
+    0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+    0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
+    0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
+    0xc67178f2u};
+
+KR_UNUSED static void kr_sha256_blocks_plain(uint32_t state[8], const uint8_t* p, size_t count) {
     for (; count > 0; count--, p += 64) {
         uint32_t w[64];
         for (size_t i = 0; i < 16; i++) {
@@ -197,7 +205,7 @@ KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size
         memcpy(s, state, sizeof(s));
         for (size_t i = 0; i < 64; i++) {
             uint32_t t1 = s[7] + (kr_rotr32(s[4], 6) ^ kr_rotr32(s[4], 11) ^ kr_rotr32(s[4], 25)) +
-                          ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
+                          ((s[4] & s[5]) ^ (~s[4] & s[6])) + kr_sha256_numbers[i] + w[i];
             uint32_t t2 = (kr_rotr32(s[0], 2) ^ kr_rotr32(s[0], 13) ^ kr_rotr32(s[0], 22)) +
                           ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
             s[7] = s[6];
@@ -211,6 +219,119 @@ KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size
         }
         for (size_t i = 0; i < 8; i++) state[i] += s[i];
     }
+}
+
+/* ---- With the processor's own instructions for SHA-256 ----
+ *
+ * All 64-bit ARM processors of Apple and most others have them, and x86-64 processors since
+ * about 2017 (AMD) or 2019 (Intel). The program finds out when it runs.
+ *
+ * Each of these works on four numbers at once. ARM keeps the state as `abcd` and `efgh`, and
+ * x86-64 as `feba` and `hgdc`. */
+
+#if (defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))) || defined(__x86_64__)
+#define KR_SHA256_FAST 1
+
+typedef uint32_t KrFour __attribute__((vector_size(16)));
+
+#if defined(__aarch64__)
+#define KR_SHA256_CODE KR_UNUSED static inline
+
+KR_UNUSED static bool kr_sha256_look(void) {
+#if defined(__APPLE__)
+    return true;
+#else
+    return (getauxval(AT_HWCAP) & 1ul << 6) != 0; /* HWCAP_SHA2 */
+#endif
+}
+
+/* Four of the 64 rounds. */
+KR_SHA256_CODE void kr_sha256_rounds(KrFour s[2], KrFour w) {
+    KrFour abcd = s[0];
+    __asm__(".arch_extension sha2\n\tsha256h %q0, %q1, %2.4s" : "+w"(s[0]) : "w"(s[1]), "w"(w));
+    __asm__(".arch_extension sha2\n\tsha256h2 %q0, %q1, %2.4s" : "+w"(s[1]) : "w"(abcd), "w"(w));
+}
+
+/* The next four words, from the last 16. */
+KR_SHA256_CODE KrFour kr_sha256_next(KrFour a, KrFour b, KrFour c, KrFour d) {
+    __asm__(".arch_extension sha2\n\tsha256su0 %0.4s, %1.4s" : "+w"(a) : "w"(b));
+    __asm__(".arch_extension sha2\n\tsha256su1 %0.4s, %1.4s, %2.4s" : "+w"(a) : "w"(c), "w"(d));
+    return a;
+}
+
+KR_SHA256_CODE void kr_sha256_load(KrFour s[2], const uint32_t from[8]) { memcpy(s, from, 32); }
+KR_SHA256_CODE void kr_sha256_store(uint32_t to[8], const KrFour s[2]) { memcpy(to, s, 32); }
+
+#else
+#define KR_SHA256_CODE KR_UNUSED __attribute__((target("sha,sse4.1"))) static inline
+typedef int KrFourInts __attribute__((vector_size(16)));
+
+KR_UNUSED static bool kr_sha256_look(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || (c & bit_SSE4_1) == 0) return false;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & 1u << 29) != 0; /* SHA */
+}
+
+KR_SHA256_CODE void kr_sha256_rounds(KrFour s[2], KrFour w) {
+    s[1] = (KrFour)__builtin_ia32_sha256rnds2((KrFourInts)s[1], (KrFourInts)s[0], (KrFourInts)w);
+    w = (KrFour){w[2], w[3], w[2], w[3]};
+    s[0] = (KrFour)__builtin_ia32_sha256rnds2((KrFourInts)s[0], (KrFourInts)s[1], (KrFourInts)w);
+}
+
+KR_SHA256_CODE KrFour kr_sha256_next(KrFour a, KrFour b, KrFour c, KrFour d) {
+    KrFour sum = (KrFour)__builtin_ia32_sha256msg1((KrFourInts)a, (KrFourInts)b);
+    sum += (KrFour){c[1], c[2], c[3], d[0]};
+    return (KrFour)__builtin_ia32_sha256msg2((KrFourInts)sum, (KrFourInts)d);
+}
+
+KR_SHA256_CODE void kr_sha256_load(KrFour s[2], const uint32_t from[8]) {
+    s[0] = (KrFour){from[5], from[4], from[1], from[0]};
+    s[1] = (KrFour){from[7], from[6], from[3], from[2]};
+}
+
+KR_SHA256_CODE void kr_sha256_store(uint32_t to[8], const KrFour s[2]) {
+    const uint32_t all[8] = {s[0][3], s[0][2], s[1][3], s[1][2], s[0][1], s[0][0], s[1][1], s[1][0]};
+    memcpy(to, all, sizeof(all));
+}
+#endif
+
+KR_SHA256_CODE void kr_sha256_blocks_fast(uint32_t state[8], const uint8_t* p, size_t count) {
+    KrFour s[2];
+    kr_sha256_load(s, state);
+    for (; count > 0; count--, p += 64) {
+        const KrFour before[2] = {s[0], s[1]};
+        KrFour w[4];
+        memcpy(w, p, sizeof(w));
+        for (size_t i = 0; i < 16; i++) w[i / 4u][i % 4u] = __builtin_bswap32(w[i / 4u][i % 4u]);
+#pragma clang loop unroll(full)
+        for (size_t i = 0; i < 16; i++) {
+            KrFour numbers;
+            memcpy(&numbers, kr_sha256_numbers + i * 4u, sizeof(numbers));
+            kr_sha256_rounds(s, w[i % 4u] + numbers);
+            if (i < 12) w[i % 4u] = kr_sha256_next(w[i % 4u], w[(i + 1u) % 4u], w[(i + 2u) % 4u], w[(i + 3u) % 4u]);
+        }
+        s[0] += before[0];
+        s[1] += before[1];
+    }
+    kr_sha256_store(state, s);
+}
+#endif
+
+/* Works `count` blocks of 64 bytes into the state. */
+KR_UNUSED static void kr_sha256_blocks(uint32_t state[8], const uint8_t* p, size_t count) {
+#if defined(KR_SHA256_FAST)
+    static atomic_int fast; /* 0 until somebody has looked, then 1 for no and 2 for yes */
+    int known = atomic_load_explicit(&fast, memory_order_relaxed);
+    if (known == 0) {
+        known = kr_sha256_look() ? 2 : 1;
+        atomic_store_explicit(&fast, known, memory_order_relaxed);
+    }
+    if (known == 2) {
+        kr_sha256_blocks_fast(state, p, count);
+        return;
+    }
+#endif
+    kr_sha256_blocks_plain(state, p, count);
 }
 
 KR_UNUSED static void kr_sha256_add(KrSha256* h, KrStrView data) {

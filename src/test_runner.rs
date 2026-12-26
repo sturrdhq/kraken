@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::diagnostics::{ColorMode, Failure, why};
-use crate::{ir, lexer, modules, parallel_build, parser, print_usage, unknown_option};
+use crate::{ir, lexer, modules, parallel_build, parser, print_usage, unknown_option, unused};
 
 struct Options {
     paths: Vec<String>,
@@ -98,7 +98,8 @@ pub fn run(args: &[String]) {
             continue;
         }
 
-        let module = ir::lower_tests(&program, &registry);
+        let mut module = ir::lower_tests(&program, &registry);
+        module.sources = project.shown_sources();
         if let Err(errs) = ir::verify(&module) {
             for e in errs {
                 eprintln!("error: internal IR error in `{path}`: {e}");
@@ -106,6 +107,7 @@ pub fn run(args: &[String]) {
             compile_errors += 1;
             continue;
         }
+        unused::remove_unused_std(&mut module);
 
         let check_overflow = !opts.release;
         let tmp_bin = temp_binary_path();

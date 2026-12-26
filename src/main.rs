@@ -25,6 +25,7 @@ mod stdlib;
 mod test_runner;
 mod token;
 mod types;
+mod unused;
 
 use std::env;
 use std::fs;
@@ -428,7 +429,7 @@ fn project_folder() -> Option<String> {
 }
 
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
-fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry) {
+fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
     let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
         Ok(project) => project,
         Err(err) => fail(format, Failure::unreadable(path, &err)),
@@ -454,7 +455,7 @@ fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeR
     stop_after(&project.errors().collect::<Vec<_>>());
     let (program, registry, errors) = project.check();
     stop_after(&errors.iter().collect::<Vec<_>>());
-    (program, registry)
+    (program, registry, project)
 }
 
 fn run_check(args: &[String]) {
@@ -478,7 +479,7 @@ fn run_check(args: &[String]) {
         open_project("check", format).entry.display().to_string()
     });
 
-    let (_, registry) = check_program(&path, format);
+    let (_, registry, _) = check_program(&path, format);
     if format == ErrorFormat::Json {
         print_json(Vec::new());
         return;
@@ -502,8 +503,9 @@ fn run_ir(path: &str) {
 }
 
 fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry) {
-    let (program, registry) = check_program(path, format);
-    let module = ir::lower(&program, &registry);
+    let (program, registry, project) = check_program(path, format);
+    let mut module = ir::lower(&program, &registry);
+    module.sources = project.shown_sources();
     if let Err(errs) = ir::verify(&module) {
         let failure = |e| Failure::new("internal-error", format!("internal IR error: {e}")).in_file(path);
         let errs = errs.iter().map(failure);
@@ -513,6 +515,7 @@ fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeR
         }
         process::exit(1);
     }
+    unused::remove_unused_std(&mut module);
     (module, registry)
 }
 
