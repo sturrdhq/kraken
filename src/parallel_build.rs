@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
 use crate::codegen_c::{
-    self, PRINT_QUOTED_HELPERS, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
+    self, PRINT_QUOTED_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
 };
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
@@ -298,10 +298,7 @@ pub(crate) const CLEANS_UP_LINK: &str = "-static-libgcc";
 
 /// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
 fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
-    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
-    if werror {
-        flags.push("-Werror");
-    }
+    let mut flags = c_flags(werror);
     if release {
         flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
     } else {
@@ -317,10 +314,7 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
 }
 
 fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
-    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
-    if werror {
-        flags.push("-Werror");
-    }
+    let mut flags = c_flags(werror);
     if release {
         flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
     } else {
@@ -1790,6 +1784,41 @@ mod tests {
             "expected kr_hash_keys export in runtime.c"
         );
         assert!(!rt.contains("static KrHashKeys kr_hash_keys;"));
+    }
+
+    /// Such C code would run and read the wrong memory.
+    #[test]
+    fn a_pointer_of_the_wrong_type_stops_every_build() {
+        let start = "typedef struct { int* data; long len; } View;\n";
+        let wrong = [
+            "long f(int** a) { View const* v = a; return v->len; }",
+            "long f(int* a) { long b = a; return b; }",
+            "int* f(long a) { return a; }",
+        ];
+        let harmless = "int f(int const* a) { int* b = a; return *b; }";
+        let dir = env::temp_dir().join(format!("kraken_wrong_pointer_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, program) = (dir.join("part.c"), dir.join("program"));
+        for release in [false, true] {
+            for flags in [common_compile_flags(release, false, true), runtime_compile_flags(release, false, true)] {
+                let compile = |code: &str| {
+                    fs::write(&file, format!("{start}{code}\n")).unwrap();
+                    compile_c_to_cached_obj(&file, None, None, &flags, &dir, &dir.join("part.o"), "part")
+                };
+                for code in wrong {
+                    let err = compile(code).expect_err(code);
+                    assert!(err.contains("error: incompatible"), "{err}");
+                }
+                compile(harmless).unwrap();
+            }
+            let whole = |code: &str| {
+                let code = format!("{start}{code}\nint main(void) {{ return 0; }}\n");
+                codegen_c::compile_c(&code, &program, release, false)
+            };
+            wrong.iter().for_each(|code| assert!(whole(code).is_err(), "{code}"));
+            whole(harmless).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
