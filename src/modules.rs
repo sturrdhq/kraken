@@ -313,17 +313,19 @@ impl Loader<'_> {
         let start = self.next_start;
         self.next_start += text.len() + 1;
         let (mut tokens, mut errors) = lexer::lex_with_recovery(&text);
+        let mut repair = lexer::repair(&text, &errors);
         for token in &mut tokens {
             token.span = token.span.moved(start);
         }
-        for error in &mut errors {
-            error.span = error.span.moved(start);
+        let of_new_text = match &mut repair {
+            lexer::Repair::StillWrong(wrong) => &mut wrong[..],
+            _ => &mut [],
+        };
+        for error in errors.iter_mut().chain(of_new_text) {
+            error.each_place(|span| *span = span.moved(start));
         }
         let (program, wrong) = parser::parse_with_recovery(&tokens);
-        // A character that can't be read makes the parser stumble too, and says more by itself.
-        if errors.is_empty() {
-            errors = wrong;
-        }
+        let errors = lexer::to_show(errors, &wrong, &repair);
         LoadedFile {
             source: SourceFile::new(path.to_string_lossy(), text),
             path,

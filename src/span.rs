@@ -146,6 +146,13 @@ pub struct Diagnostic {
 // The checker doesn't use all of these yet.
 #[allow(dead_code)]
 impl Diagnostic {
+    /// Calls `f` for every place that this shows.
+    pub fn each_place(&mut self, mut f: impl FnMut(&mut Span)) {
+        f(&mut self.span);
+        self.labels.iter_mut().for_each(|label| f(&mut label.span));
+        self.origin.iter_mut().for_each(f);
+    }
+
     pub fn error(message: impl Into<String>, span: Span) -> Self {
         Self {
             message: message.into(),
