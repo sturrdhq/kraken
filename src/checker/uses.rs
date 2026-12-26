@@ -53,7 +53,7 @@ impl<'a> Uses<'a> {
     }
 
     /// The first of `stmts` that never gets to the next one, like a `return`.
-    fn end(&self, stmts: &[Stmt]) -> Option<usize> {
+    pub(super) fn end(&self, stmts: &[Stmt]) -> Option<usize> {
         let Some(&first) = self.numbers.get(&address(stmts.first()?)) else {
             return end_of(stmts);
         };
@@ -190,6 +190,8 @@ pub(super) enum NextUse {
     Read(Span),
     /// The value never gets past this statement: the variable gets a new one, or the block is left.
     Gone(usize),
+    /// From this `let` on, the name means another variable.
+    Hidden(usize),
     None,
 }
 
@@ -227,9 +229,12 @@ impl<'s> Search<'s> {
     pub(super) fn next_use(&self, stmts: &[Stmt]) -> NextUse {
         let name = self.name;
         let gone = self.until.map(|until| Search::new(self.uses, until, self.skip).next_use(stmts));
-        let stmts = match gone {
-            Some(NextUse::Gone(at)) => &stmts[..=at],
-            _ => stmts,
+        let (stmts, hidden) = match gone {
+            Some(NextUse::Gone(at)) => (&stmts[..=at], None),
+            Some(NextUse::Hidden(at)) => (stmts, Some(at)),
+            // It is read before, but what comes after can still hide it.
+            Some(NextUse::Read(_)) => (stmts, self.until.and_then(|until| hides(stmts, until))),
+            _ => (stmts, None),
         };
         let end = self.uses.end(stmts);
         let can_run = end.map_or(stmts, |end| &stmts[..=end]);
@@ -237,37 +242,40 @@ impl<'s> Search<'s> {
         while let Some(i) = self.uses.next(can_run, next, name) {
             let stmt = &stmts[i];
             next = i + 1;
+            let search = match hidden.is_some_and(|at| at < i) {
+                true => Search { until: None, ..*self },
+                false => *self,
+            };
             let found = match &stmt.kind {
                 StmtKind::Let { name: binding, value, .. } => {
-                    let found = self.in_expr(value);
+                    let found = search.in_expr(value);
                     if found.is_none() && binding.name == name {
-                        return NextUse::None;
+                        return NextUse::Hidden(i);
                     }
                     found
                 }
                 StmtKind::Assign { op, target, value } => {
                     let whole = matches!(&target.kind, ExprKind::Ident(n) if n == name);
-                    if whole && *op == AssignOp::Assign && self.in_expr(value).is_none() {
+                    if whole && *op == AssignOp::Assign && search.in_expr(value).is_none() {
                         return NextUse::Gone(i);
                     }
-                    self.in_expr(target).or_else(|| self.in_expr(value))
+                    search.in_expr(target).or_else(|| search.in_expr(value))
                 }
-                StmtKind::Expr { expr, .. } => match self.in_expr(expr) {
-                    None if self.is_gone_after(expr) => return NextUse::Gone(i),
+                StmtKind::Expr { expr, .. } => match search.in_expr(expr) {
+                    None if search.is_gone_after(expr) => return NextUse::Gone(i),
                     found => found,
                 },
-                StmtKind::Return(Some(e)) | StmtKind::Fail(e) => self.in_expr(e),
+                StmtKind::Return(Some(e)) | StmtKind::Fail(e) => search.in_expr(e),
                 StmtKind::Return(None) => None,
                 StmtKind::Break => (name == BREAK).then_some(stmt.span),
                 StmtKind::Continue => (name == CONTINUE).then_some(stmt.span),
                 // A `break` inside a loop only leaves that loop.
                 StmtKind::While { cond, body } => {
-                    self.in_expr(cond).or_else(|| self.in_block(body).filter(|_| !self.is_for_jump()))
+                    search.in_expr(cond).or_else(|| search.in_block(body).filter(|_| !self.is_for_jump()))
                 }
                 StmtKind::For { binding, value, iter, body } => {
-                    let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
-                    let hidden = hidden || self.is_for_jump();
-                    self.in_expr(iter).or_else(|| self.in_block(body).filter(|_| !hidden))
+                    let binds = |name: &str| binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
+                    search.in_expr(iter).or_else(|| search.in_block(body).filter(|_| !binds(name) && !self.is_for_jump()))
                 }
             };
             if let Some(span) = found {
@@ -278,8 +286,10 @@ impl<'s> Search<'s> {
     }
 
     /// Where a `break` or a `continue` in the statements can take the value.
-    pub(super) fn jump(&self, stmts: &[Stmt]) -> Jump {
-        let has = |name| Search { name, until: Some(self.name), ..*self }.in_stmts(stmts).is_some();
+    /// `is_same` is false if the name means another variable in them.
+    pub(super) fn jump(&self, stmts: &[Stmt], is_same: bool) -> Jump {
+        let until = is_same.then_some(self.name);
+        let has = |name| Search { name, until, ..*self }.in_stmts(stmts).is_some();
         match () {
             () if has(CONTINUE) => Jump::Continue,
             () if has(BREAK) => Jump::Break,
@@ -314,7 +324,7 @@ impl<'s> Search<'s> {
     pub(super) fn in_stmts(&self, stmts: &[Stmt]) -> Option<Span> {
         match self.next_use(stmts) {
             NextUse::Read(span) => Some(span),
-            NextUse::Gone(_) | NextUse::None => None,
+            NextUse::Gone(_) | NextUse::Hidden(_) | NextUse::None => None,
         }
     }
 
@@ -374,12 +384,18 @@ impl<'s> Search<'s> {
             }),
             ExprKind::Call { callee, args } => read(callee).or_else(|| args.iter().find_map(|a| read(&a.value))),
             ExprKind::ElseBlock { expr, binding, block } => {
-                let shadowed = binding.as_ref().is_some_and(|b| b.name == name);
-                read(expr).or_else(|| block_reads(block).filter(|_| !shadowed))
+                let binds = |name: &str| binding.as_ref().is_some_and(|b| b.name == name);
+                let until = self.until.filter(|until| !binds(until));
+                read(expr).or_else(|| Search { until, ..*self }.in_block(block).filter(|_| !binds(name)))
             }
             ExprKind::Block(b) => block_reads(b),
         }
     }
+}
+
+/// The first `let` in the statements that makes another variable with this name.
+fn hides(stmts: &[Stmt], name: &str) -> Option<usize> {
+    stmts.iter().position(|stmt| matches!(&stmt.kind, StmtKind::Let { name: binding, .. } if binding.name == name))
 }
 
 /// True if a pattern of the arm makes a variable with this name.

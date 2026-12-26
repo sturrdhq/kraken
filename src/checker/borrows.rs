@@ -432,21 +432,23 @@ impl<'a> FnChecker<'a> {
             if jump.is_some() && scope.loop_depth.is_none() {
                 continue;
             }
-            // An inner variable can have the same name. These statements then mean that one.
-            if self.lookup_var_at(name, scope.block_depth) == Some(id) {
-                match search.next_use(scope.remaining) {
-                    NextUse::Read(span) => return Some(NextRead { span, next_round: false }),
-                    NextUse::Gone(at) => {
-                        let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|scope| scope.remaining);
-                        let passed = inner.chain([&scope.remaining[..=at]]);
-                        jump = passed.map(|stmts| search.jump(stmts)).max();
-                        if jump == Some(Jump::Return) {
-                            return None;
-                        }
-                        continue;
-                    }
-                    NextUse::None => {}
+            // An inner variable can have the same name. These statements then mean that one, and all that
+            // counts here is whether they get to the end of the block.
+            let is_same = |scope: &RemainingScope| self.lookup_var_at(name, scope.block_depth) == Some(id);
+            let next = if is_same(scope) { search.next_use(scope.remaining) } else { NextUse::None };
+            let gone = match next {
+                NextUse::Read(span) => return Some(NextRead { span, next_round: false }),
+                NextUse::Gone(at) => Some(at),
+                NextUse::Hidden(_) | NextUse::None => uses.end(scope.remaining),
+            };
+            if let Some(at) = gone {
+                let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| (inner.remaining, is_same(inner)));
+                let passed = inner.chain([(&scope.remaining[..=at], is_same(scope))]);
+                jump = passed.map(|(stmts, is_same)| search.jump(stmts, is_same)).max();
+                if jump == Some(Jump::Return) {
+                    return None;
                 }
+                continue;
             }
             let Some(loop_d) = scope.loop_depth else {
                 continue;
