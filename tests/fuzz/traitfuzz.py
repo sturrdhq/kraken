@@ -7,6 +7,10 @@
 This takes the programs of other tests, right and wrong ones: storefuzz, deepfuzz, forfuzz, newfuzz, libfuzz, jumpfuzz and letfuzz. Then it
 writes them again. Functions whose first parameter is a struct, an enum, a text or a number go into traits, and so do methods. One trait can
 have several functions, or several types. The traits and the `impl`s stand before or after the code that uses them.
+Some calls go through a generic function that takes every type with the trait. It has the same signature:
+
+    fn zl_put[Zz: Zt0](zme: &mut Zz from s, s: &str) { zme.put(s) }        zl_put(&mut h, s)
+
 - All versions of a program need the same errors in the same lines.
 - What is right prints the same, closes the same values, and frees everything.
 - With one mistake in the signature of the trait, each `impl` needs an error of its own: another number of parameters, another type, another
@@ -22,6 +26,7 @@ from jobs import JOBS
 from storefuzz import build_and_run
 
 VERSIONS = 3
+KNOWS_LIMITS = False   # does the compiler know `[T: Shape]`? Without that, a `T` can be used in any way, and the function looks the same
 SOURCES = {**shiftfuzz.SOURCES, 'jump': None, 'let': None}
 WORD = re.compile(r'f"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|//.*|[A-Za-z_]\w*')
 # The language itself calls these, or decides something by them.
@@ -108,13 +113,16 @@ def functions(t):
 
 class Version:
     """The text with some functions in traits. `at` finds the place in the first text for a place in this one. With `shared`, each trait and
-    `impl` stands next to its function or type, and only functions before that place come together in a trait. splitfuzz.py uses that."""
-    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None):
+    `impl` stands next to its function or type, and only functions before that place come together in a trait. splitfuzz.py uses that.
+    `limits` is the share of functions that are also called through a generic function."""
+    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None, limits=0):
         self.t, self.r, self.methods, self.out, self.src, self.exact, self.size = t, r, methods, [], [], [], 0; self.starts = []
         fs, self.ends = functions(t); fs = [f for f in fs if r.random() < share and not (methods and (f.owner or f.type in PLAIN)) and (methods or not f.of_field)]
         self.moved = {f.name: (f, f'Zt{i}', f.name) for i, f in enumerate(fs)}; self.groups = {f'Zt{i}': [f] for i, f in enumerate(fs)}; self.wrong = []; self.many = 0
         if not methods and not wrong: self.group([f for f in fs if shared is None or f.end <= shared])
-        cut = sorted((f.start, f.end, f) for f in fs); blocks = collections.defaultdict(list); self.names = {f.name for f in fs} | {n for _, _, n in self.moved.values()}
+        # A `&str` is a type of its own and not a pointer to a `str`, so it doesn't fit in a `&T`.
+        self.limited = {self.moved[f.name][1:]: f for f in fs if r.random() < limits and f.type != 'str'} if limits and not methods else {}
+        cut = sorted((f.start, f.end, f) for f in fs); blocks = collections.defaultdict(list); self.names = {f.name for f in fs} | {n for _, _, n in self.moved.values()} | {f'zl_{n}' for _, n in self.limited}
         first = max([m.end() + 1 for m in re.finditer(r'^import .*$', t, re.M)], default=0)
         for zt, group in self.groups.items():
             here = [f.start if f.owner is None else self.ends[f.type] for f in group]; places = [first, len(t), min(here), max(here)]
@@ -123,6 +131,7 @@ class Version:
             blocks[r.choice(places)].append(('trait', zt, group)); by_type = collections.defaultdict(list)
             for f in group: by_type[f.type].append(f)
             for x in by_type.values(): blocks[r.choice(places)].append(('impl', zt, x))
+            if any(z == zt for z, _ in self.limited): blocks[r.choice(places)].append(('limit', zt, group))
         i = 0
         for p in sorted({*blocks, *(a for a, *_ in cut), len(t)}):
             if p < i: raise ValueError('a block inside of a function')
@@ -183,7 +192,7 @@ class Version:
                 if path: self.code(first[1] - len(value), first[1], me)
                 else: self.put('(', first[0]); self.code(first[1] - len(value), first[1], me); self.put(')', first[1] - 1)
                 self.put(f'.{name}(', m.start()); args = args[1:]
-            else: self.put(f'{zt}.{name}(', m.start())
+            else: self.put(f'zl_{name}(' if (zt, name) in self.limited else f'{zt}.{name}(', m.start())
             for k, x in enumerate(args): self.put(', ' if k else '', x[0]); self.code(*x, me)
             self.put(')', end)
         self.put(t[i:b], i, True)
@@ -201,6 +210,13 @@ class Version:
             if name in names: continue
             names.append(name); s = self.mistake(g, name) if wrong else g.signature(name); self.put(s + ('' if g is group[-1] else '; '), g.start)
         self.put(' }\n', f.start)
+
+    def limit(self, zt, group, wrong):
+        for (z, name), f in self.limited.items():
+            if z != zt: continue
+            kind, _, more = f.self_.partition(' from '); me = lambda s: re.sub(r'\bself\b', 'zme', s); sig = ', '.join([f'zme: {kind.replace("self", "Zz")}' + (f' from {me(more)}' if more else ''), *(me(re.sub(r'( from .*)?$', lambda m: me(m[0]), x, count=1)) for x in f.rest)])
+            call = ('try ' if re.search(r'(?:^| )fails ', f.after) else '') + f'zme.{name}({", ".join(x.split(":")[0].removeprefix("mut ") for x in f.rest)})'
+            self.put(f'fn zl_{name}[Zz{f": {zt}" if KNOWS_LIMITS else ""}]({sig}){f" {me(f.after)}" if f.after else ""} {{ {"return " if f.after.startswith("->") else ""}{call} }}\n', f.start)
 
     def impl(self, zt, group, wrong):
         f = group[0]; twice = wrong and self.r.random() < .1
@@ -239,7 +255,14 @@ def plain(message, names):
     """Without the names of functions, traits and `self`, which are others in each version, and without the kind of use: a `&mut` in front of
     the point isn't written."""
     message = re.sub(r'^cannot (?:use|move|mutate|borrow|mutably borrow) (`.*?`) while it is (?:mutably )?borrowed$', r'cannot use \1 while it is borrowed', message)
-    return re.sub(r'`(?:Zt\d+\.)?(\w+)(\(\))?`', lambda m: '`_`' if m[1] in names else m[0], re.sub(r'\bself\b', '_', message))
+    return re.sub(r'`(?:Zt\d+\.)?(\w+)(\(\))?`', lambda m: '`_`' if m[1] in names else m[0], re.sub(r'\b(?:self|zme)\b', '_', message))
+
+
+def without_gap(v, got):
+    """`fn f(x: S) { g(x) }` is refused for some structs with pointers in several levels, although it is safe. Rust accepts it. The functions
+    with a limit do just that, so this error in one of them doesn't count."""
+    lines = v.text.split('\n')
+    return [(l, c, m) for l, c, m in got if not (m == 'cannot store a borrow of `zme` into `zme` itself' and lines[l - 1].startswith('fn zl_'))]
 
 
 def base(source, r, ids=None, programs=None):
@@ -284,10 +307,10 @@ def one(K, D, seed, source, methods):
     def compare(v, g, want):
         got, wrong = answer(K, g, v.text, v.names)
         if wrong: bad.append(f'{seed} {wrong}'); return
-        a = {(l, plain(re.sub(rf'\b{v.me[l]}\b', 'self', m) if l in v.me else m, v.names)) for l, _, m in want}; b = {(v.at(l, c), plain(m, v.names)): l for l, c, m in got}; n['versions'] += 1; n['moved'] += len(v.moved); n['together'] += v.many
+        got = without_gap(v, got); a = {(l, plain(re.sub(rf'\b{v.me[l]}\b', 'self', m) if l in v.me else m, v.names)) for l, _, m in want}; b = {(v.at(l, c), plain(m, v.names)): l for l, c, m in got}; n['versions'] += 1; n['moved'] += len(v.moved); n['together'] += v.many; n['limited'] += len(v.limited)
         if a == set(b): os.remove(g); return
         l, m = min(a ^ set(b)); seen.append((source, m)); bad.append(f'{seed} ANOTHER ANSWER for {of[l]}, line {l} of {f}.kr' + (f' and line {b[l, m]}' if (l, m) in b else '') + f' of {g}: only the {"second" if (l, m) in b else "first"} has "{m}"')
-    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3]), f'{f}_{k}.kr', first)
+    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3], limits=[0, .7, 1][k % 3]), f'{f}_{k}.kr', first)
     good = [i for i in programs if i not in refused]
     while good:   # one error can hide another
         t2, _ = base(source, r, good, programs); again, wrong = answer(K, f + '_run.kr', t2, ())
@@ -295,7 +318,10 @@ def one(K, D, seed, source, methods):
         if not again: break
         less = [i for i in good if i not in {int(m[1]) for l, _, _ in again if (m := re.search(r'_(\d+)$', owners(t2)[l] or ''))}]; good = less if len(less) < len(good) else []
     if good:
-        v = Version(t2, r, methods); g = f'{f}_run.kr'; open(g, 'w').write(t2); want, wrong = build_and_run(K, g); h = f'{f}_run_trait.kr'; open(h, 'w').write(v.text); got, wrong2 = build_and_run(K, h)
+        v = Version(t2, r, methods, limits=.6); g = f'{f}_run.kr'; open(g, 'w').write(t2); want, wrong = build_and_run(K, g); h = f'{f}_run_trait.kr'
+        errors, _ = answer(K, h, v.text, v.names)
+        if errors and not without_gap(v, errors): v = Version(t2, r, methods); open(h, 'w').write(v.text)
+        n['limited'] += len(v.limited); got, wrong2 = build_and_run(K, h)
         if wrong: bad.append(f'{seed} {wrong} in {g}')
         elif wrong2 or got != want and (source != 'for' or not same_some_time(K, g, h, want, got)):
             a, b = want.split('\n'), got.split('\n'); k = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))); bad.append(f'{seed} ANOTHER OUTPUT of {h}: {wrong2 or repr(b[k:k + 2])}, but {g} prints {a[k:k + 2]!r} in line {k + 1}')
@@ -314,9 +340,10 @@ def one(K, D, seed, source, methods):
 
 if __name__ == '__main__':
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
+    KNOWS_LIMITS = answer(K, f'{D}/limits.kr', 'trait Z { fn f(&self) -> int }\nfn g[T: Z](x: &T) -> int { return x.f() }\nfn main() { }\n', ())[0] == []
     with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda x: one(K, D, *x, '-m' in sys.argv), [(s, k) for s in range(SEED, SEED + COUNT) for k in SOURCES]))
     n = sum((x for x, _, _ in results), collections.Counter()); bad = [b for _, bs, _ in results for b in bs]
     for b in bad: print(b)
     if '-v' in sys.argv:
         for w, k in collections.Counter(w for _, _, ws in results for w in ws).most_common(): print(k, *w)
-    print(f'{n["ran"]} of {n["functions"]} programs run the same with traits, {n["refused"]} have the same errors; {n["moved"]} functions in traits, {n["together"]} times several together, {n["wrong"]} wrong `impl`s refused; {len(bad)} problems')
+    print(f'{n["ran"]} of {n["functions"]} programs run the same with traits, {n["refused"]} have the same errors; {n["moved"]} functions in traits, {n["together"]} times several together, {n["limited"]} through a `[T: ..]`, {n["wrong"]} wrong `impl`s refused; {len(bad)} problems')
