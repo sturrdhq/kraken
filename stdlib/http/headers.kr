@@ -16,21 +16,27 @@ pub struct Headers {
 
     /// Returns the first value with this name.
     pub fn get(&self, name: &str) -> &str? {
-        let name = name.to_lower()
         for item in &self.items {
-            if item.name == name { return &item.value }
+            if is_same_name(&item.name, name) { return &item.value }
         }
         return none
     }
 
     /// Returns every value with this name.
     pub fn all(&self, name: &str) -> [&str] {
-        let name = name.to_lower()
         let mut values: [&str] = []
         for item in &self.items {
-            if item.name == name { values.push(&item.value) }
+            if is_same_name(&item.name, name) { values.push(&item.value) }
         }
         return values
+    }
+
+    fn count(&self, name: &str) -> usize {
+        let mut count = 0usize
+        for item in &self.items {
+            if is_same_name(&item.name, name) { count += 1 }
+        }
+        return count
     }
 
     pub fn list(&self) -> &[Header] { return &self.items }
@@ -56,14 +62,13 @@ pub struct Headers {
 
     /// Removes every header with this name.
     pub fn remove(&mut self, name: &str) {
-        let name = name.to_lower()
         let mut kept = 0usize
         for i in 0..self.items.len() {
-            if self.items[i].name == name { continue }
+            if is_same_name(&self.items[i].name, name) { continue }
             self.items.swap(kept, i)
             kept += 1
         }
-        while self.items.len() > kept { self.items.pop() }
+        self.items.truncate(kept)
     }
 
     /// Returns the parts of a list such as `gzip, chunked`, in small letters. The list can be spread over
@@ -76,31 +81,55 @@ pub struct Headers {
         return words
     }
 
+    /// Whether `words` has this word, which is in small letters.
     fn has_word(&self, name: &str, word: &str) -> bool {
-        for x in self.words(name) {
-            if x == word { return true }
+        for item in &self.items {
+            if !is_same_name(&item.name, name) { continue }
+            let mut rest: &str = &item.value
+            while true {
+                let end = rest.find(",") else rest.len()
+                if is_same_name(word, trim_spaces(rest[0..end])) { return true }
+                if end == rest.len() { break }
+                rest = rest[end + 1..rest.len()]
+            }
         }
         return false
     }
 }
 
+/// Whether `name` is the same as `small`, which has no capital letters. Capital letters make no difference.
+fn is_same_name(small: &str, name: &str) -> bool {
+    if small.len() != name.len() { return false }
+    if small == name { return true }
+    for i in 0..small.len() {
+        let mut byte = name.byte(i) else 0
+        if byte >= 0x41 && byte <= 0x5A { byte += 0x20 }
+        if byte != (small.byte(i) else 0) { return false }
+    }
+    return true
+}
+
 /// Whether this can be the name of a header or a method.
 fn is_token(text: &str) -> bool {
-    for c in text {
-        if !is_ascii_letter(c) && !is_ascii_digit(c) && !is_in(c, "!#$%&'*+-.^_`|~") {
-            return false
-        }
+    for i in 0..text.len() {
+        let byte = text.byte(i) else 0
+        // Most names have only letters and `-`.
+        if byte >= 0x61 && byte <= 0x7A || byte >= 0x41 && byte <= 0x5A || byte == 0x2D { continue }
+        let c = byte as char
+        if !is_ascii_digit(c) && !is_in(c, "!#$%&'*+.^_`|~") { return false }
     }
     return !text.is_empty()
 }
 
 /// Whether there is a line end or another control character in it. A tab is allowed.
 fn has_control(text: &str) -> bool {
+    // Without a way out of the loop, the C compiler can check many bytes at once.
+    let mut found = 0u8
     for i in 0..text.len() {
         let byte = text.byte(i) else 0
-        if byte < 0x20 && byte != 0x09 || byte == 0x7F { return true }
+        found |= byte < 0x20 && byte != 0x09 || byte == 0x7F ? 1u8 : 0u8
     }
-    return false
+    return found != 0
 }
 
 /// Drops the spaces and tabs at the start and the end. Other than `trim`, it keeps line ends.
@@ -113,6 +142,7 @@ fn trim_spaces(text: &str) -> &str {
 }
 
 fn is_space_at(text: &str, i: usize) -> bool {
-    let byte = text.byte(i) else 0
-    return byte == 0x20 || byte == 0x09
+    return is_space(text.byte(i) else 0)
 }
+
+fn is_space(byte: u8) -> bool { return byte == 0x20 || byte == 0x09 }

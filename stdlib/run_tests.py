@@ -55,6 +55,7 @@ import csv
 import ctypes
 import datetime
 import decimal
+import email.utils
 import glob
 import hashlib
 import hmac
@@ -4352,6 +4353,16 @@ def rude_visitors(program, seed):
             bad.append(f"somebody who sent {sent} and hung up got {got}")
     if server.ask(b"GET /dated HTTP/1.0\r\n\r\n") != b"HTTP/1.1 204 No Content\r\ndate: yesterday\r\nconnection: close\r\n\r\n":
         bad.append("a wrong answer from a function with its own date")
+    # The server keeps the text of the date for a second. It has to be right again after that.
+    with server.connect() as visitor:
+        for _ in range(3):
+            before = int(time.time())
+            visitor.sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
+            found = DATE.search(visitor.recv(1000))
+            date = found and email.utils.parsedate_to_datetime(found[0][6:].decode().strip()).timestamp()
+            if not found or not before <= date <= time.time():
+                bad.append(f"the date is {found and found[0]}, but the request was sent at {before}")
+            time.sleep(1.1)
     problem = server.stop()
     return problem or ("\n".join(bad)[:3000] if bad else None)
 
