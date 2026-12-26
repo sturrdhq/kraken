@@ -789,7 +789,7 @@ fn main() {
     let p = mk(&mut xs).first()
     print(p)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `p` still needs it
 
 === temp_field
 struct W {
@@ -823,7 +823,7 @@ fn main() {
     let p = &mk(&mut xs).items[0]
     print(p)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `p` still needs it
 
 === temp_return
 struct W {
