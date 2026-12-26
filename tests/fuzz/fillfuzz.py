@@ -14,6 +14,7 @@ Usage: fillfuzz.py <kraken> <out> <seed> <count> [-v] [-1], with 40 functions fo
 `-1` leaves out the large programs."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
 from ask import ask, run, QUIET
+from jobs import JOBS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The warnings that `kraken build` asks for. The C code has none, so a new one counts as a mistake too.
@@ -658,7 +659,7 @@ def one(K, D, seed, only_alone):
 def main():
     K, D, SEED, COUNT = sys.argv[1], sys.argv[2] + '/', int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
     tried = ran = kept = lines = bad = 0; why = collections.Counter()
-    with cf.ThreadPoolExecutor(3) as ex:
+    with cf.ThreadPoolExecutor(JOBS) as ex:
         for sd, t, n, a, b, bads, w in ex.map(lambda s: one(K, D, s, '-1' in sys.argv), range(SEED, SEED + COUNT)):
             tried += t; ran += n; kept += a; lines += b; bad += bool(bads); why += w
             for x in bads: print(sd, x, flush=True)

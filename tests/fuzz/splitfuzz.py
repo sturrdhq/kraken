@@ -17,6 +17,7 @@ For each project:
 Usage: splitfuzz.py <kraken> <out> <seed> <count>, with one project for each of `count`."""
 import collections, concurrent.futures as cf, importlib, os, random, re, shutil, subprocess, sys
 from storefuzz import build_and_run, build_as_users_do, errors, write
+from jobs import JOBS
 
 NAMES = r'^(?:pub )?(?:struct|enum|fn|const) (\w+)'
 
@@ -122,7 +123,7 @@ def one(K, D, seed):
 
 if __name__ == '__main__':
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
-    with cf.ThreadPoolExecutor(3) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
     n = sum((x for x, _ in results), collections.Counter()); bad = [b for _, bs in results for b in bs]
     for b in bad: print(b)
     print(f'{n["accepted"]} programs accepted and {n["refused"]} refused in the same way in more than one file, {n["tests"]} ran in `kraken test`, {n["private"]} private names refused; {len(bad)} problems')

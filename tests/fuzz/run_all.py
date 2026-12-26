@@ -10,6 +10,8 @@ also fails if no program was accepted.
 
 Each run starts from a new random seed and prints it. Pass --seed to repeat a run.
 
+Each fuzzer works on 3 programs at the same time. KRAKEN_FUZZ_JOBS=N changes that for all of them, also when one runs alone.
+
 Usage:
     python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick]
                                     [--proof PATH] [--keep-temp]

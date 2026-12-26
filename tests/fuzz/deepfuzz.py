@@ -18,6 +18,7 @@ Each choice gives two programs:
 Usage: deepfuzz.py <kraken> <out> <seed> <count> [-v], with 40 choices for each of `count`. `-v` shows why safe programs were refused."""
 import collections, concurrent.futures as cf, os, random, re, sys
 from storefuzz import build_and_run, errors, write
+from jobs import JOBS
 
 CHOICES = 40
 SHARED = '''struct Sx[T] { v: T }
@@ -216,7 +217,7 @@ def one(K, D, seed):
 
 if __name__ == '__main__':
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
-    with cf.ThreadPoolExecutor(3) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
     n = sum((x for x, _, _ in results), collections.Counter()); bad = [b for _, bs, _ in results for b in bs]
     for b in bad: print(b)
     if '-v' in sys.argv:

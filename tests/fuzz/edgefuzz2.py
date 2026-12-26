@@ -4,6 +4,7 @@ Usage: edgefuzz.py <kraken> <out> <seed> <count> [seconds]"""
 import sys,os,re,random,subprocess,time
 from concurrent.futures import ThreadPoolExecutor
 from ask import QUIET,ends,lost
+from jobs import JOBS
 print('',end='')
 K,OUT,SEED,N=sys.argv[1],sys.argv[2],int(sys.argv[3]),int(sys.argv[4]); LIMIT=float(sys.argv[5]) if len(sys.argv)>5 else 50
 os.makedirs(OUT,exist_ok=True); T0=time.time()
@@ -250,7 +251,7 @@ def build(seed):
     if x.returncode: return seed,'panic' if 'kraken panic' in x.stderr else 'EXIT',f'{x.returncode} '+x.stderr[:80]
     if lost(x): return seed,'EXIT',lost(x)
     return seed,'ok',len(body)+done.count('\n')
-with ThreadPoolExecutor(9) as ex: rs=[x for x in ex.map(one,range(SEED,SEED+N)) if x]
+with ThreadPoolExecutor(JOBS) as ex: rs=[x for x in ex.map(one,range(SEED,SEED+N)) if x]
 from collections import Counter
 print(len(rs),'programs',dict(Counter(x[1] for x in rs)),'average lines',sum(x[2] for x in rs if x[1]=='ok')//max(1,sum(x[1]=='ok' for x in rs)))
 seen=Counter()

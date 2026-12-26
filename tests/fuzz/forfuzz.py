@@ -24,6 +24,7 @@ Usage: forfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for e
 `-s` makes each wrong program that was accepted as small as it can, and shows each form once."""
 import collections, concurrent.futures as cf, os, random, re, sys
 from storefuzz import build_and_run, build_as_users_do, errors, write
+from jobs import JOBS
 
 CHOICES = 40
 SHARED = '''import { Deque, Pool, BTreeMap, Set } from "std/collections"
@@ -421,7 +422,7 @@ def one(K, D, seed, shared, pick, programs, smaller, shrink):
 
 def main(shared, pick, programs, smaller):
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
-    with cf.ThreadPoolExecutor(3) as pool: results = list(pool.map(lambda s: one(K, D, s, shared, pick, programs, smaller, '-s' in sys.argv), range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s, shared, pick, programs, smaller, '-s' in sys.argv), range(SEED, SEED + COUNT)))
     n = sum((x for x, *_ in results), collections.Counter()); bad = [b for _, bs, _, _ in results for b in bs]
     for b in bad: print(b)
     if '-v' in sys.argv:

@@ -5,6 +5,7 @@ The compiler refuses some of the functions. The others run with memory checks an
 Usage: keepfuzz.py <kraken> <out> <seed> <count>, with 40 functions for each of `count`."""
 import concurrent.futures as cf,os,random,re,subprocess,sys
 from ask import ask,run, QUIET
+from jobs import JOBS
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=40
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 CC=['clang','-std=gnu11','-fwrapv',*QUIET,'-O1','-include','stdlib.h','-include',TRACK,'-fsanitize=address,undefined','-fno-sanitize-recover=all']
@@ -69,7 +70,7 @@ def one(seed):
     for e in('.kr','.c',''): os.remove(b+e)
     return len(fs)-stops,''
 bad=ran=0
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,(n,wrong) in zip(range(SEED,SEED+COUNT),ex.map(one,range(SEED,SEED+COUNT))):
         ran+=n; bad+=bool(wrong)
         if wrong: print(sd,wrong)

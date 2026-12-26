@@ -8,6 +8,7 @@ item is in use. The compiler has to refuse every twin.
 Usage: slicefuzz.py <kraken> <out> <seed> <count>, with 14 functions for each of `count`."""
 import concurrent.futures as cf,os,random,re,subprocess,sys
 from ask import ask,run, QUIET
+from jobs import JOBS
 K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True); N=14
 TRACK=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 CC=['clang','-std=c11','-fwrapv',*QUIET]; WAYS=[('',['-include','stdlib.h','-include',TRACK,'-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all']),('_fast',['-O3'])]
@@ -322,7 +323,7 @@ def one(seed):
     for e in('.kr','.c','','_fast','_stop.kr','_stop.c','_stop','_twins.kr'): os.path.exists(b+e) and os.remove(b+e)
     return seed,len(twins),''
 bad=refused=0
-with cf.ThreadPoolExecutor(4) as ex:
+with cf.ThreadPoolExecutor(JOBS) as ex:
     for sd,n,wrong in ex.map(one,range(SEED,SEED+COUNT)):
         bad+=bool(wrong); refused+=n
         if wrong: print(sd,wrong)

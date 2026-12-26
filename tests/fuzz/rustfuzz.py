@@ -16,6 +16,7 @@ number that is too large, for `inf` and for `nan`.
 Usage: rustfuzz.py <kraken> <out> <seed> <count>, with 25 programs for each of `count`. It needs `rustc`."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
 from storefuzz import build_and_run, build_as_users_do, errors, write
+from jobs import JOBS
 
 EACH = 25
 KRAKEN = '''fn kth(xs: [&str], k: usize) -> &str from xs { return k < xs.len() ? xs[k] : "" }
@@ -316,7 +317,7 @@ def one(K, D, seed):
 
 if __name__ == '__main__':
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
-    with cf.ThreadPoolExecutor(3) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
+    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda s: one(K, D, s), range(SEED, SEED + COUNT)))
     for _, bad in results:
         for b in bad: print(b)
     print(f'{sum(n for n, _ in results)} of {COUNT * EACH} programs print the same as in Rust; {sum(len(b) for _, b in results)} problems')
