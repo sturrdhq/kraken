@@ -1899,6 +1899,8 @@ impl Doc {
                 left.remove(i);
             }
         }
+        // A missing `from` is the next step, and it has a fix of its own.
+        left.retain(|l| !matches!(l.code, Some("missing-param-from" | "missing-result-from")));
         let is_new =
             |l: &&Lint| touches(l.span) || l.labels.iter().any(|label| touches(label.span));
         let helps = is_gone && !left.iter().any(is_new);
@@ -6048,6 +6050,11 @@ fn return_it() {}
             (
                 "fn f(xs: &[int]) { grow(xs) }\nfn g(ys: &[int]) { f(ys) }",
                 "Take `xs` as `&mut [int]`",
+            ),
+            // Next, `c` needs a `from a`.
+            (
+                "struct C { p: &int }\nfn f(c: &C, a: &int) { c.p = a }",
+                "Take `c` as `&mut C`",
             ),
             // The new parameter also matters for the call.
             (
@@ -13624,6 +13631,44 @@ fn main() {
             .find(|b| b.0 == "assert")
             .expect("a function");
         assert_eq!(built_in("assert("), assert.2);
+    }
+
+    /// What is new in a module is known here by itself, because this reads the module.
+    #[test]
+    fn files_in_pieces_and_numbers_of_any_size() {
+        let main = |line: &str| {
+            format!(
+                "import \"std/fs\"\nimport {{ Json, BigInt }} from \"std/json\"\n\nfn f(file: &mut fs.File, big: &BigInt) {{\n    {line}\n}}\n\nfn main() {{}}\n"
+            )
+        };
+        for (line, wanted) in [
+            ("fs.|", &["open", "File", "read_file"][..]),
+            ("file.|", &["read"]),
+            ("Json.|", &["Int", "BigInt", "Num", "from_digits"]),
+            ("big.|", &["digits"]),
+        ] {
+            let found = labels(&main(line));
+            let mut left = wanted
+                .iter()
+                .filter(|name| !found.contains(&name.to_string()));
+            assert_eq!(left.next(), None, "{line}: {found:?}");
+        }
+        // It closes itself, so there can only be one.
+        assert!(!labels(&main("file.|")).contains(&"copy".to_string()));
+        for (line, wanted) in [
+            (
+                "let a = fs.op|en(\"a\")",
+                "(path: &str) -> fs.File fails str",
+            ),
+            (
+                "let a = Json.from_di|gits(\"1\")",
+                "from_digits(text: &str) -> ",
+            ),
+            ("let a = Json.In|t(1)", "Int(value: int)"),
+        ] {
+            let found = hover(&main(line));
+            assert!(found.contains(wanted), "{line}: {found}");
+        }
     }
 
     /// The standard library in a program that doesn't use it yet.

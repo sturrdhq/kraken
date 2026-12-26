@@ -680,14 +680,19 @@ impl<'a> Repair<'a> {
 
     /// `xs.push(1)`, where `xs` is a `&[int]`.
     fn make_mutable(&self, at: Span) -> Option<Fix> {
-        let mut place = None;
+        let (mut place, mut is_itself) = (None, false);
         self.each_around(at, &mut |node| match node {
+            // `u.next = other` changes the field, also if it's a pointer.
+            Node::Stmt(stmt) => {
+                is_itself |=
+                    matches!(&stmt.kind, StmtKind::Assign { target, .. } if target.span == at);
+            }
             Node::Expr(expr) if expr.span.start == at.start && expr.span.end <= at.end => {
                 place = place.or(Some(expr));
             }
-            _ => {}
+            Node::Expr(_) => {}
         });
-        self.source_of(place?, false)
+        self.source_of(place?, is_itself)
     }
 
     /// Where a pointer such as `xs` comes from: that place can say `&mut` instead of `&`.
@@ -1773,7 +1778,7 @@ mod tests {
             gives(code, title, want);
         }
         // A pointer that has to point at something else needs its own `mut`. What it points at doesn't.
-        const SET: &str = "fn set(p: &mut &int from x, x: &int) { *p = x }\nfn word(s: &mut &str) { *s = \"a\" }\nstruct C { o: &mut [int], all: &mut [[int]], p: &int }\n";
+        const SET: &str = "fn set(p: &mut &int from x, x: &int) { *p = x }\nfn word(s: &mut &str) { *s = \"a\" }\nstruct C { o: &mut [int], all: &mut [[int]], p: &int, s: &str }\n";
         for (code, title, want) in [
             (
                 "fn main() { let a = 1; let mut p = &a; set(&p, &a) }",
@@ -1816,9 +1821,9 @@ mod tests {
                 "fn f(c: C, a: &int) {\nlet mut c = c\n set(&mut c.p, a) }\nfn main() {}",
             ),
             (
-                "fn f(c: &C, a: &int) { set(&c.p, a) }\nfn main() {}",
-                "Take `c` as `&mut C`, and write `&mut c.p`",
-                "fn f(c: &mut C, a: &int) { set(&mut c.p, a) }\nfn main() {}",
+                "fn f(c: &C) { word(&c.s) }\nfn main() {}",
+                "Take `c` as `&mut C`, and write `&mut c.s`",
+                "fn f(c: &mut C) { word(&mut c.s) }\nfn main() {}",
             ),
             // `c` stays the same, because `o` leads to another place.
             (

@@ -7442,6 +7442,13 @@ fn secure(certs: &[tls.TlsCert]) fails str {
     server.close()
 }
 
+fn pieces() fails str {
+    let mut file = try fs.open("a")
+    let mut part: [u8] = []
+    let count = try file.read(&mut part, 65536)
+    print(count, part.len())
+}
+
 fn store() -> int fails str {
     let db = try sqlite.Db.open(":memory:")
     let mut rows = try db.prepare("select 1")
@@ -7478,6 +7485,7 @@ fn main() {
     let first = config.get()[0].len()
     talk(0) else { return }
     secure(&[]) else { return }
+    pieces() else { return }
     let stored = store() else 0
     print(date, home, args, text, bytes, code, out, was_sent, name, next, is_done, stored, sum, first)
 }
