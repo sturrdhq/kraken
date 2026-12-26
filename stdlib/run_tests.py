@@ -2584,8 +2584,8 @@ def short_regexes():
     ]
     for pattern, text in later:
         yield regex_step(pattern, text)
-    # A search looks at 64 places at once for the first three bytes, and here there are four of each.
-    words = ["zebra", "lion", "tiger", "wolf"]
+    # A search looks at 64 places at once for the first three bytes. Here there are four of each, and they all differ.
+    words = ["zebra", "lion", "tug", "wand"]
     for before in range(131):
         for word in words:
             yield regex_step("|".join(words), "a" * before + word)
