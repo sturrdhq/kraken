@@ -3,6 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
+use crate::names::without_modules;
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
@@ -679,6 +680,11 @@ pub enum IrInst {
         msg: Option<LocalId>,
         at: Span,
     },
+    /// The panic for a C function that gave null, but whose type says that it never does.
+    NullFail {
+        function: String,
+        at: Span,
+    },
     Call {
         dst: Option<LocalId>,
         callee: IrCallee,
@@ -767,7 +773,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
     for item in &program.items {
         match item {
             Item::Struct(s) => {
-                if let Some(def) = registry.structs.get(&s.name.name) {
+                if let Some(def) = registry.structs.get(&s.name.name).filter(|_| !s.is_c) {
                     structs.push(IrStruct {
                         name: def.name.clone(),
                         fields: def
@@ -808,7 +814,11 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
                     });
                 }
             }
+            // The code of a C function isn't here.
+            Item::Fn(f) if f.is_c => continue,
             Item::Fn(_) => {}
+            // The checker gets the functions and structs in it one by one.
+            Item::Extern(_) => {}
             Item::Test(t) => {
                 let idx = test_idx;
                 test_idx += 1;
@@ -979,6 +989,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*id, name, &mut errors);
                         }
                     }
+                    IrInst::NullFail { .. } => {}
                     IrInst::AssertFail { msg, .. } => {
                         if let Some(m) = msg {
                             check_local(*m, "msg", &mut errors);
@@ -1568,6 +1579,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             op,
             ..
         } => format!("%{dst} = {op:?}(%{left}, %{right})"),
+        IrInst::NullFail { function, .. } => format!("null_fail({function})"),
         IrInst::AssertFail { msg, .. } => match msg {
             Some(m) => format!("assert_fail(%{m})"),
             None => "assert_fail()".to_string(),
@@ -5453,6 +5465,9 @@ impl<'a> FnLowerer<'a> {
 
         // User function call (shadows built-in `assert` if declared or imported)
         if let Some(sig) = self.registry.functions.get(fname).cloned() {
+            if self.registry.c_functions.contains(fname) {
+                return self.lower_c_call(&sig, args, callee.span);
+            }
             return self.lower_user_call(&sig, None, args);
         }
 
@@ -5538,7 +5553,6 @@ impl<'a> FnLowerer<'a> {
             },
             None => sig.return_type.clone(),
         };
-
         let dst = if ret_ty == Type::Void {
             None
         } else {
@@ -5556,6 +5570,47 @@ impl<'a> FnLowerer<'a> {
             self.terminate(IrTerm::Unreachable);
         }
         dst
+    }
+
+    /// Lowers a call to a C function. If its type says that it never gives null, that is checked.
+    fn lower_c_call(&mut self, sig: &FnSig, args: &[CallArg], at: Span) -> Option<LocalId> {
+        // A `&T` for a `*T` stays a `&T` here, and becomes a C pointer in the call.
+        let known = self.registry.expr_types.get(&self.key);
+        let given = |arg: &CallArg| known.and_then(|types| types.get(&arg.value.span)).filter(|ty| matches!(ty, Type::Ref { .. }));
+        let types: Vec<&Type> = args.iter().zip(&sig.params).map(|(arg, (_, ty, _))| given(arg).unwrap_or(ty)).collect();
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, ty) in args.iter().zip(types) {
+            let value = self.lower_expr(&arg.value, Some(ty))?;
+            values.push(self.coerce_if_needed(value, ty));
+        }
+        let args = values;
+        let callee = IrCallee::Function(sig.name.clone());
+        let pointer = match &sig.return_type {
+            Type::Void => {
+                self.emit(IrInst::Call { dst: None, callee, args });
+                return None;
+            }
+            pointer @ Type::CPtr { .. } => pointer.clone(),
+            ty => {
+                let dst = self.new_local("_c", ty.clone());
+                self.emit(IrInst::Call { dst: Some(dst), callee, args });
+                return Some(dst);
+            }
+        };
+        let opt_ty = Type::Optional(Box::new(pointer.clone()));
+        let given = self.new_local("_c", opt_ty.clone());
+        self.emit(IrInst::Call { dst: Some(given), callee, args });
+        let cond = self.new_local("_c_some", Type::Bool);
+        self.emit(IrInst::IsSome { dst: cond, opt: given, opt_ty: opt_ty.clone() });
+        let (some_bb, none_bb) = (self.new_block(), self.new_block());
+        self.terminate(IrTerm::Branch { cond, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(none_bb);
+        self.emit(IrInst::NullFail { function: without_modules(&sig.name), at });
+        self.terminate(IrTerm::Unreachable);
+        self.switch_to(some_bb);
+        let dst = self.new_local("_c_ptr", pointer);
+        self.emit(IrInst::UnwrapSome { dst, opt: given, opt_ty });
+        Some(dst)
     }
 
     /// Lowers the name of a function where a value goes.
@@ -7770,6 +7825,9 @@ fn unwrap_ref_type(ty: &Type) -> (Type, bool) {
 
 /// True for a `&mut T` where a `&T` is wanted, and for a `&[T; N]` where a `&[T]` is.
 fn goes_as(actual: &Type, wanted: &Type) -> bool {
+    if let (Type::CPtr { inner: actual, mutable: true }, Type::CPtr { inner: wanted, mutable: false }) = (actual, wanted) {
+        return actual == wanted;
+    }
     let (Type::Ref { inner: actual, mutable }, Type::Ref { inner: wanted, mutable: false }) = (actual, wanted) else {
         return false;
     };
@@ -9095,6 +9153,10 @@ fn resolve_type_for_ir(
                     inner: Box::new(r),
                 }
             }
+        }
+        TypeKind::CPtr { mutable, inner } => {
+            let inner = Box::new(resolve_type_for_ir(registry, inner, _diags));
+            Type::CPtr { mutable: *mutable, inner }
         }
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))

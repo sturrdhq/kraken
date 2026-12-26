@@ -400,7 +400,7 @@ fn public_name(item: &Item) -> Option<&str> {
         Item::Enum(e) => (&e.name, e.is_pub),
         Item::Fn(f) => (&f.name, f.is_pub),
         Item::Const(c) => (&c.name, c.is_pub),
-        Item::Test(_) => return None,
+        Item::Test(_) | Item::Extern(_) => return None,
     };
     is_pub.then_some(&name.name[..])
 }
@@ -1122,14 +1122,14 @@ fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Decla
             Item::Enum(e) => (&e.name, 10),
             Item::Fn(f) => (&f.name, 12),
             Item::Const(c) => (&c.name, 14),
-            Item::Test(_) => return Vec::new(),
+            Item::Test(_) | Item::Extern(_) => return Vec::new(),
         };
         let mut all = vec![(name, kind, None)];
         let parent = Some(name.name.as_str());
         match item {
             Item::Struct(s) => all.extend(s.fields.iter().map(|f| (&f.name, 8, parent))),
             Item::Enum(e) => all.extend(e.variants.iter().map(|v| (&v.name, 22, parent))),
-            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return all,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => return all,
         }
         all.extend(item.functions().iter().map(|f| (&f.name, 6, parent)));
         all
@@ -2107,7 +2107,7 @@ impl Doc {
                     Item::Enum(e) => (&e.name, e.is_pub),
                     Item::Fn(f) => (&f.name, f.is_pub && !is_type),
                     Item::Const(c) => (&c.name, c.is_pub && !is_type),
-                    Item::Test(_) => return false,
+                    Item::Test(_) | Item::Extern(_) => return false,
                 };
                 is_pub && item.name == name
             })
@@ -5212,6 +5212,10 @@ impl Around<'_> {
                     }
                     continue;
                 }
+                Item::Extern(block) => {
+                    self.declared(block.span);
+                    continue;
+                }
             };
             if !self.declared(span) {
                 continue;
@@ -5232,7 +5236,7 @@ impl Around<'_> {
                         }
                     }
                 }
-                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) => {}
             }
             methods.iter().for_each(|f| self.function(f));
         }
@@ -10581,11 +10585,12 @@ fn main() {
             let copy = library.copy_of(&Path::new(IN_PROGRAM).join(file));
             assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
         }
-        // Only the library itself can have a function with the name of a built-in one.
-        let allowed = "cannot redefine built-in function";
+        // Only the library itself can have a function with the name of a built-in one, or a public
+        // function that takes a pointer of C.
+        let allowed = ["cannot redefine built-in function", "is `pub`, but it has a C pointer in it"];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();
-            p.get("severity").as_usize() == Some(1) && !message.starts_with(allowed)
+            p.get("severity").as_usize() == Some(1) && !allowed.iter().any(|text| message.contains(text))
         };
         let files = Mutex::new(library_files());
         let (warnings, shown) = (Mutex::new(0), Mutex::new(0));

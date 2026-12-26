@@ -1,0 +1,92 @@
+import "std/c"
+
+extern "C" from "store.h" {
+    struct store
+    struct entry
+
+    fn store_open(name: *u8, out: *mut (*mut store?)) -> i32
+    fn store_close(s: *mut store)
+    fn store_name(s: *store) -> *u8
+    fn store_add(s: *mut store, items: *i64, n: usize)
+    fn store_total(s: *store) -> i64
+    fn store_copy(s: *store, out: *mut i64, room: usize) -> usize
+    fn store_bytes(s: *mut store, len: *mut u32) -> *u8
+    fn store_entry(s: *mut store, number: i32) -> *mut entry
+    fn entry_number(e: *entry) -> i32
+    fn store_find(s: *mut store, name: *u8) -> *u8?
+    fn next_color(c: i32) -> i32
+    fn turn(w: i32) -> i32
+    fn sum_long(items: *i64, n: u32) -> i64
+    fn half(x: f64) -> f64
+    fn halff(x: f32) -> f32
+    fn is_even(n: i32) -> bool
+    fn low_byte(n: u32) -> u8
+    fn fill(out: *mut u8, c: i32, n: usize) -> i32
+    fn make_text(out: *mut (*mut u8?)) -> i32
+    fn free_text(p: *mut u8)
+    fn TWICE(x: i32) -> i32
+    fn in_header(x: i32) -> i32
+}
+
+extern "C" from "string.h" {
+    fn strlen(s: *u8) -> usize
+}
+
+pub struct Store {
+    handle: *mut store
+
+    auto fn close(self) { store_close(self.handle) }
+
+    pub fn name(&self) -> str { return c.read_text(store_name(self.handle)) else str("?") }
+
+    pub fn add(&mut self, items: &[int]) { store_add(self.handle, items, items.len()) }
+
+    pub fn total(&self) -> int { return store_total(self.handle) }
+
+    pub fn items(&self) -> [int] {
+        let mut out = [0; 8]
+        let n = store_copy(self.handle, &mut out, 8)
+        return out[..n].copy()
+    }
+}
+
+pub fn open(name: &str) -> Store fails str {
+    let text = c.text(name) else { fail str("the name has a zero byte in it") }
+    let mut handle: *mut store? = none
+    let code = store_open(&text, &mut handle)
+    let handle = handle else { fail f"no store, code {code}" }
+    return Store(handle: handle)
+}
+
+fn main() {
+    let failed = open("") else error { print(error); use_all(); return }
+}
+
+fn use_all() {
+    let mut s = open("first") else error { print(error); return }
+    s.add(&[1, 2, 3])
+    s.add(&[])
+    s.add(&[40])
+    print(s.name(), s.total(), s.items())
+    let mut len = 0u32
+    let bytes = store_bytes(s.handle, &mut len)
+    print(c.read_bytes(bytes, 3), len)
+    print(entry_number(store_entry(s.handle, 7)))
+    let first = c.text("first") else { return }
+    let other = c.text("other") else { return }
+    print(store_find(s.handle, &first) == none, store_find(s.handle, &other) == none)
+    print(next_color(0), next_color(2), turn(1), sum_long(&[1, 2, 3], 3))
+    print(half(3.0), halff(5.0), is_even(3), is_even(4), low_byte(511))
+    let mut room = [0u8; 4]
+    print(fill(&mut room, 7, 3), room)
+    let mut made: *mut u8? = none
+    print(make_text(&mut made))
+    print_and_free(made)
+    print(TWICE(21), in_header(65), strlen(&first))
+}
+
+fn print_and_free(text: *mut u8?) {
+    let text = text else { return }
+    print(c.read_text(text) else str("not UTF-8"))
+    free_text(text)
+}

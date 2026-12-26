@@ -1331,6 +1331,8 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
         (Type::List(_), Type::List(a)) if **a == Type::Unknown => true,
         (Type::Map(_, _), Type::Map(k, v)) if **k == Type::Unknown && **v == Type::Unknown => true,
         (Type::Optional(_), Type::Optional(a)) if **a == Type::Unknown => true,
+        (Type::CPtr { mutable: false, inner }, Type::CPtr { inner: actual, .. }) => inner == actual,
+        (Type::Optional(inner), Type::CPtr { .. }) => is_assignable(registry, inner, actual),
         (Type::Optional(inner), act) if **inner == *act => true,
         (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) => match (&**inner, &**actual) {
             // All of a fixed array, as a `&[T]`.
