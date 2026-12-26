@@ -1778,6 +1778,8 @@ struct FnLowerer<'a> {
     blocks: Vec<IrBlock>,
     cur_bb: BlockId,
     terminated: bool,
+    /// How many instructions there are so far.
+    emitted: usize,
     scopes: Vec<LowerScope>,
     loops: Vec<LoopTargets>,
     /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
@@ -1820,6 +1822,7 @@ impl<'a> FnLowerer<'a> {
             blocks: Vec::new(),
             cur_bb: 0,
             terminated: false,
+            emitted: 0,
             scopes: Vec::new(),
             loops: Vec::new(),
             temp_flags: HashMap::new(),
@@ -1914,6 +1917,7 @@ impl<'a> FnLowerer<'a> {
 
     fn emit(&mut self, inst: IrInst) {
         if !self.terminated {
+            self.emitted += 1;
             self.blocks[self.cur_bb].insts.push(inst);
         }
     }
@@ -3915,26 +3919,27 @@ impl<'a> FnLowerer<'a> {
             Some(_) => None,
         };
         let expected = expected.or(of_branches);
+        let before = self.emitted;
         let out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
-        // The checker accepted this program, so a plain value must always lower to something.
-        // Without this, a gap here would silently leave code out of the compiled program.
-        if out.is_none()
-            && !self.terminated
-            && matches!(
-                expr.kind,
-                ExprKind::Literal(_)
-                    | ExprKind::Ident(_)
-                    | ExprKind::List(_)
-                    | ExprKind::ArrayRepeat { .. }
-                    | ExprKind::Map(_)
-                    | ExprKind::Unary { .. }
-                    | ExprKind::Binary { .. }
-                    | ExprKind::Cast { .. }
-                    | ExprKind::Field { .. }
-                    | ExprKind::Index { .. }
-            )
-        {
-            panic!("compiler bug: no code was made for the expression at byte {}", expr.span.start);
+        // The checker accepted this program, so a plain value must always lower to something, and a
+        // call that gives nothing must at least do something. Without this, a gap here would silently
+        // leave code out of the compiled program.
+        let lacks_code = match expr.kind {
+            ExprKind::Literal(_)
+            | ExprKind::Ident(_)
+            | ExprKind::List(_)
+            | ExprKind::ArrayRepeat { .. }
+            | ExprKind::Map(_)
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Cast { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. } => out.is_none(),
+            ExprKind::Call { .. } => out.is_none() && self.emitted == before,
+            _ => false,
+        };
+        if lacks_code && !self.terminated {
+            no_code(expr.span);
         }
         out
     }
@@ -5533,9 +5538,10 @@ impl<'a> FnLowerer<'a> {
         if fname == "print" {
             let mut pargs = Vec::with_capacity(args.len());
             for a in args {
-                if let Some(v) = self.lower_expr(&a.value, None) {
-                    let ty = self.locals[v].ty.clone();
-                    pargs.push((v, ty));
+                match self.lower_expr(&a.value, None) {
+                    Some(v) => pargs.push((v, self.locals[v].ty.clone())),
+                    None if self.terminated => {}
+                    None => no_code(a.value.span),
                 }
             }
             self.emit(IrInst::Print { args: pargs });
@@ -5822,7 +5828,7 @@ impl<'a> FnLowerer<'a> {
             let text = self.lower_text(op, place, ty);
             return self.lower_text_op(op, Some(text), args);
         }
-        if !is_place_expr(object) && self.may_be_a_call(&method.name) {
+        if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
             if let Some(op) = TextOp::method(&method.name)
@@ -5838,6 +5844,18 @@ impl<'a> FnLowerer<'a> {
             return self.lower_builtin_method(object, Some(value), method, args);
         }
         self.lower_builtin_method(object, None, method, args)
+    }
+
+    /// True for something with a dot that isn't in memory: `Light.Red`, a variant without fields, and `int.max`.
+    fn is_value_of_type(&self, expr: &Expr) -> bool {
+        let ExprKind::Field { object, field } = &expr.kind else { return false };
+        let ExprKind::Ident(name) = &object.kind else { return false };
+        if self.lookup_var(name).is_some() {
+            return false;
+        }
+        let is_number = IntType::from_name(name).is_some() || FloatType::from_name(name).is_some();
+        let def = self.registry.enums.get(name);
+        is_number || def.is_some_and(|def| def.variants.iter().any(|variant| variant.name == field.name))
     }
 
     /// True if a method with this name can be a call of a function, declared or for text.
@@ -5950,7 +5968,7 @@ impl<'a> FnLowerer<'a> {
         let self_ty = sig.params[0].1.clone();
         let Type::Ref { mutable, .. } = self_ty else {
             return match place {
-                IrPlace::Local(id) if !is_place_expr(object) => Some(id),
+                IrPlace::Local(id) if !is_place_expr(object) || self.is_value_of_type(object) => Some(id),
                 _ => self.lower_expr_move(object, Some(&self_ty)),
             };
         };
@@ -6374,7 +6392,23 @@ impl<'a> FnLowerer<'a> {
         dst
     }
 
+    /// Every built-in method that only reads its value gives something.
     fn lower_method_call_on_recv(
+        &mut self,
+        recv: LocalId,
+        recv_ty: Type,
+        method: &Ident,
+        args: &[CallArg],
+        copied: Option<Span>,
+    ) -> Option<LocalId> {
+        let out = self.lower_method_of_type(recv, recv_ty, method, args, copied);
+        if out.is_none() && !self.terminated {
+            no_code(method.span);
+        }
+        out
+    }
+
+    fn lower_method_of_type(
         &mut self,
         recv: LocalId,
         recv_ty: Type,
@@ -8072,6 +8106,11 @@ fn is_const_scalar_elem_ty(ty: &Type) -> bool {
         ty,
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::StrView
     )
+}
+
+/// Ends the compiler where it would otherwise leave out a part of the program.
+fn no_code(at: Span) -> ! {
+    panic!("compiler bug: no code was made for the expression at byte {}", at.start)
 }
 
 /// True when `expr` designates an addressable memory place (variable, deref, field, or index).

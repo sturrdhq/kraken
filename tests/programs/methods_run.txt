@@ -1546,6 +1546,101 @@ fn main() {
 //> 3 2 in between in between, 2
 //> 3 3
 
+=== on_a_variant_without_fields
+enum Light {
+    Red
+    Green
+    Off(why: str)
+
+    fn after(&self) -> int {
+        return when self {
+            Red { 1 }
+            Green { 2 }
+            Off(why) { why.len() as int }
+        }
+    }
+
+    fn add(&self, n: int) -> int { return self.after() + n }
+
+    fn done(self) -> int { return self.after() + 10 }
+
+    fn turn(&mut self) -> int {
+        *self = Light.Off(why: str("long enough for the heap"))
+        return self.after()
+    }
+
+    fn next(&self) -> Light { return self.after() == 1 ? Light.Green : Light.Red }
+
+    fn name(&self) -> str { return f"the name of {self.after()}, on the heap" }
+
+    fn say(&self) { print("say", self.after()) }
+
+    fn check(&self) -> int fails str {
+        if self.after() == 2 { fail str("green") }
+        return 5
+    }
+}
+
+enum Maybe[T] {
+    Nothing
+    Just(T)
+
+    fn has(&self) -> bool {
+        return when self {
+            Nothing { false }
+            Just(_) { true }
+        }
+    }
+}
+
+fn twice(n: int) -> int { return n * 2 }
+
+fn last() -> int { return Light.Green.after() }
+
+fn main() {
+    print(Light.Red.after(), Light.Green.done(), Light.Red.turn(), Light.Red.name())
+    let n = Light.Green.after()
+    let name: str = Light.Green.name()
+    if Light.Red.after() == 1 { print(n, name, twice(Light.Green.add(n))) }
+    print(f"{Light.Green.after()} {Light.Red.name()}", Light.Red.next().next().name(), last())
+    Light.Green.say()
+    print(
+        Light.Red.check() else -1,
+        Light.Green.check() else -1,
+        (Light.Green).after(),
+        Light.Red.name().len(),
+    )
+    let mut sum = 0
+    for _ in 0..3 { sum += Light.Red.turn() + Light.Green.after() }
+    print(
+        sum,
+        [Light.Red.after(), Light.Green.after()],
+        Maybe[int].Nothing.has(),
+        Maybe.Just(1).has(),
+    )
+}
+//> 1 12 24 the name of 1, on the heap
+//> 2 the name of 2, on the heap 8
+//> 2 the name of 1, on the heap the name of 1, on the heap 2
+//> say 2
+//> 5 -1 2 26
+//> 78 [1, 2] false true
+
+=== on_a_constant_of_a_type
+fn main() {
+    print(
+        int.max.abs(),
+        int.min.max(5),
+        u8.max.min(7),
+        int.max.checked_add(1),
+        i32.min.wrapping_sub(1),
+    )
+    let n = u8.max.saturating_add(9)
+    print(f"{int.max.min(3)}", n, float.inf.is_nan(), float.nan.is_nan())
+}
+//> 9223372036854775807 5 7 none 2147483647
+//> 3 255 false true
+
 === method__with_another_field_of_the_same_value
 struct Part {
     words: [str]
