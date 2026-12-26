@@ -31,6 +31,7 @@ struct At {
     t: &str
 
     fn show(&self, n: int) { print("<", self.t) }
+    fn plus(&self, n: int) -> &str from self.t { return self.t }
 }
 struct Sx[T] { v: T }
 struct Two[T] { v: T, w: int }

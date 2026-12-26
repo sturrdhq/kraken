@@ -15,7 +15,8 @@ The same program is written in Rust, and Rust decides whether it is right and wh
   not compared: a new value in a branch or in an operand of `||` closes right there in Rust, and at the end of the statement in Kraken.
 - Rust refuses it and Kraken accepts it: reported.
 - Rust accepts it and Kraken refuses it: counted by the text of the error, and shown with `-v`.
-A jump in the condition of a `while` is always wrong. Such programs are written on their own, one in twelve.
+A jump in the condition of a `while` is always wrong. Such programs are written on their own, one in twelve. In one in eight, a
+value moves in a loop just before a jump, so it is gone in the next round or after the loop. If it gets a new value first, it is there.
 
 Usage: jumpfuzz.py <kraken> <out> <seed> <count> [-v], with 60 programs for each of `count`. It needs `rustc`."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
@@ -232,9 +233,31 @@ class Program:
         else: a, b = [[step, f'!!{step}', f'{step} && ({c} || !{c})', f'!(!{step} || {c})'][o - 2] for c in (k, s)]; self.line(f'while {a} {{', f'while {b} {{')
         self.block('', '', True); self.line('}', '}')
 
+    def moved_before_jump(self):
+        r = self.r; two = lambda k, s=None: self.line(k, k + ';' if s is None else s); loop = r.randrange(4); n = self.name('i')
+        if r.random() < .3: self.statement()
+        if loop < 2: head = f'for {n} in 0..3 {{'; two(head, head)
+        elif loop == 2: self.line(f'let mut {n} = 0', f'let mut {n} = 0;'); two(f'while {n} < 3 {{', f'while {n} < 3 {{')
+        else: two(f'let xs{n} = [1, 2, 3]', f'let xs{n} = vec![1, 2, 3];'); two(f'for {n} in xs{n} {{', f'for {n} in xs{n} {{')
+        self.depth += 1
+        if loop == 2: two(f'{n} += 1')
+        look = lambda text: ('print("%s", a0.n)' % text, 'println!("%s {}", a0.n);' % text)
+        if r.random() < .3: self.line(*look('before'))
+        ks, ss = r.choice([('eat(a0)', 'eat(a0);'), ('let b = a0; print(b.n)', 'let b = a0; println!("{}", b.n);'), ('print(a0.into(1))', 'println!("{}", a0.into(1));'), ('print(sum(&[a0], 2))', 'println!("{}", sum(&vec![a0], 2));')])
+        if r.random() < .2: ks += '; a0 = note(30)'; ss += ' a0 = note(30);'
+        jump = r.choice(['continue'] * 5 + ['break', 'return']); ks += '; ' + jump; ss += ' return Ok(())' if jump == 'return' and self.fails else ' ' + jump; way = r.randrange(4)
+        if way < 2: self.line(f'if yes({n}) {{ {ks} }}', f'if yes({n}) {{ {ss} }}')
+        elif way == 2: self.line(f'let q = may({n}) else {{ {ks} }}', f'let Some(q) = may({n}) else {{ {ss} }};'); self.line('print(q)', 'println!("{}", q);')
+        else: self.line(f'when {n} {{ 1 {{ {ks} }} _ {{ print("another") }} }}', f'match {n} {{ 1 => {{ {ss} }} _ => {{ println!("another") }} }}')
+        if r.random() < .2: self.line(*look('later'))
+        self.depth -= 1; self.line('}', '}'); after = r.randrange(3)
+        if after < 2: self.line(*[look('after'), ('eat(a0)', 'eat(a0);')][after])
+
     def write(self, i):
         self.line('let mut m = 4', 'let mut m: i64 = 4;'); self.ints.append('m'); self.line('let mut a0 = note(20)', 'let mut a0 = note(20);'); self.notes.append('a0')
-        if self.r.random() < 1 / 12: self.while_(2, True)
+        way = self.r.randrange(24)
+        if way < 2: self.while_(2, True)
+        elif way < 5: self.moved_before_jump()
         else:
             while self.left > 0 or not self.jumps: self.statement()
         self.line('print("end", m)', 'println!("end {}", m);'); k, s = '\n'.join(self.k), '\n'.join(self.s)
@@ -262,7 +285,7 @@ def one(K, D, seed):
         if not found: return n, [f'{seed} RUST refuses {f} without a place'], why
         for i, e in found.items():
             wrong_in_rust[i] = e[0]; left.pop(i)
-            if not re.search(r'E0(382|384|499|50[0-9]|59[0-9]|71[0-9]|267|268|381)', e[0]): bad.append(f'{seed} RUST has another error in {i} of {f}: {e[0]}')
+            if not re.search(r'E0(382|384|499|50[0-9]|59[04-7]|71[0-9]|267|268|381)', e[0]): bad.append(f'{seed} RUST has another error in {i} of {f}: {e[0]}')
     right = {}
     if left:
         b = f'{D}/{seed}_rust'; x = subprocess.run(['rustc', '--edition', '2024', '-o', b, f], capture_output=True, text=True, errors='replace')

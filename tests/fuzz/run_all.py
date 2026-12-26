@@ -218,17 +218,23 @@ def check_crashes(out):
     return problems
 
 
-def check_stored(out, least=0.5):
-    """For storefuzz.py, forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
+def check_stored(out, least=0.8):
+    """For forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
     m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
     if not m:
         return ["missing summary line"]
     accepted, safe, refused, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    # About three in four safe programs are accepted, and more than half of the wrong ones have a safe twin that is accepted.
+    # More than nine in ten safe programs are accepted, and a lot fewer mean that the compiler has become stricter by accident. More than
+    # half of the wrong ones have a safe twin that is accepted.
     if accepted < safe * least or refused * 10 < safe:
         problems.append(f"only {accepted} of {safe} safe programs were accepted, and only {refused} wrong ones say something")
     return problems
+
+
+def check_stores(out):
+    """For storefuzz.py, where about three in four safe programs are accepted."""
+    return check_stored(out, least=0.5)
 
 
 def check_rust(out):
@@ -521,7 +527,7 @@ def main():
         (
             "storefuzz",
             [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
-            check_stored,
+            check_stores,
         ),
         (
             "deepfuzz",

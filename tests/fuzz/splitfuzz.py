@@ -12,7 +12,9 @@ For each project:
 - The compiler has to refuse the same programs, with the same text in the first error.
 - What is left of right programs has to print the same as the one file, with the address checker or as a release build.
 - `kraken test` has to run a `test` block for each program, and count one that fails on purpose.
-- Without one of the `pub`, a program that uses that name has to be refused.
+- Without one of the `pub`, a program that uses that name has to be refused: once for a type, a function and a constant each.
+
+The shared code also gets a few constants, and every program uses one.
 
 Usage: splitfuzz.py <kraken> <out> <seed> <count>, with one project for each of `count`."""
 import collections, concurrent.futures as cf, importlib, os, random, re, shutil, subprocess, sys
@@ -20,6 +22,9 @@ from storefuzz import build_and_run, build_as_users_do, errors, write
 from jobs import JOBS
 
 NAMES = r'^(?:pub )?(?:struct|enum|fn|const) (\w+)'
+
+CONSTANTS = 'const ROUNDS: int = 3\nconst HELLO: &str = "hello"\nconst SMALL: usize = 2\n'
+USES = ['print(ROUNDS)', 'print(HELLO, HELLO.len())', 'for i9 in 0..ROUNDS { print(HELLO, i9) }', 'let c9 = [ROUNDS, 7]; print(c9[0] + ROUNDS)', 'if HELLO.len() > SMALL { print(HELLO) }', 'print([5, 6, 7][SMALL])', 'print(f"{HELLO} {ROUNDS}")']
 
 
 def public(text):
@@ -42,6 +47,9 @@ def programs_of(r):
     else:
         shared = g.SHARED
         for i in range(12): wrong, safe, _ = g.programs(g.pick(r)); out[2 * i] = wrong(2 * i); out[2 * i + 1] = safe[0][1](2 * i + 1)
+    # A constant in each program, right after its first line.
+    for i, t in out.items(): out[i] = re.sub(rf'(?m)^(fn go_{i}\(.*\{{)\n', lambda m: f'{m[1]}\n    {r.choice(USES)}\n', t, count=1); assert out[i] != t, t
+    shared += CONSTANTS
     imports = ''.join(re.findall(r'^import .*\n', shared, re.M)); return name, imports, re.sub(r'^import .*\n', '', shared, flags=re.M), out
 
 
@@ -59,8 +67,8 @@ def project(D, r, imports, shared, programs, qualified):
         q = qualified[file]; out = imports + ('import "shared"\n' if q else f'import {{ {", ".join(names)} }} from "shared"\n')
         for i in mine:
             t = re.sub(r'^fn go_', 'pub fn go_', programs[i], flags=re.M)
-            # Not in a text that starts and ends in the same line, and not after a point or as the name of an argument.
-            if q: t = re.sub(rf'(?<![\w.])({"|".join(names)})\b(?!: |_)', r'shared.\1', t)
+            # Not in a text that starts and ends in the same line, and not after a point (but after `..`) or as the name of an argument.
+            if q: t = re.sub(rf'(?<!\w)(?<!(?<!\.)\.)({"|".join(names)})\b(?!: |_)', r'shared.\1', t)
             starts[i] = file, out.count('\n') + 1; out += t
         write(f'{D}/work/{file}.kr', out)
     calls = ', '.join(f'go_{i}' for i in programs)
@@ -112,12 +120,14 @@ def one(K, D, seed):
             if x.returncode == 0 or not re.search(rf'\b{len(both)} passed', said) or not re.search(r'\b1 failed', said): bad.append(f'{seed} TEST: {len(both)} have to pass and 1 to fail in {g}: {said[-200:]!r}')
             else: n['tests'] += len(both)
             write(g, t)
-        # Without the `pub` of one name that a program uses.
-        used = [m for m in re.findall(NAMES, shared, re.M) if any(re.search(rf'(?<![\w."]){m}\b', p) for p in both.values())]
-        if used:
-            m = r.choice(used); s = f'{D}/shared.kr'; t = open(s).read(); write(s, re.sub(rf'^pub (struct|enum|fn|const) {m}\b', rf'\1 {m}', t, flags=re.M)); x = subprocess.run([K, 'check', g], capture_output=True, text=True, errors='replace')
-            if x.returncode != 1 or m not in x.stderr or 'panicked' in x.stderr: bad.append(f'{seed} ACCEPTED a use of {m}, which is not `pub`, in {g}')
-            else: n['private'] += 1; write(s, t)
+        # Without the `pub` of a name that a program uses: a type, a function and a constant.
+        used = [m for m in re.findall(NAMES.replace('?:pub )?(?:', '?:pub )?('), shared, re.M) if any(re.search(rf'(?<![\w."]){m[1]}\b', p) for p in both.values())]; s = f'{D}/shared.kr'; t = open(s).read()
+        for kind in ('struct', 'enum'), ('fn',), ('const',):
+            names = [m for k, m in used if k in kind]
+            if not names: continue
+            m = r.choice(names); write(s, re.sub(rf'^pub (struct|enum|fn|const) {m}\b', rf'\1 {m}', t, flags=re.M)); x = subprocess.run([K, 'check', g], capture_output=True, text=True, errors='replace')
+            if x.returncode != 1 or m not in x.stderr or 'panicked' in x.stderr: bad.append(f'{seed} ACCEPTED a use of {m}, which is not `pub`, in {g}'); break
+            n['private'] += 1; write(s, t)
     return n, bad
 
 

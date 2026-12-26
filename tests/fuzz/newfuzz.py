@@ -54,6 +54,7 @@ struct At {
 
     fn text(&self) -> &str from self.t { return self.t }
     fn show(&self, n: int) { print("<", self.t) }
+    fn plus(&self, n: int) -> &str from self.t { return self.t }
 }
 struct Edit {
     t: &mut str
@@ -127,7 +128,7 @@ FAULTS = ['own text', 'new text', 'changed', 'from']
 # How the text K that was read leaves in the end. All but the first need a function that can fail.
 LAST = ['print("<", K)', 'fail f"< {(K)}"', 'return f"< {(K)}"', 'fail keep(f"< {(K)}", 1)']
 # The change after the value was made, in the same expression. C is the change, and I the change as an `int`.
-LATE = ['keep(E, I)', 'Sx(v: E).with(I)', 'Two(v: E, w: I).v', 'same({ let q = E; C; q })', '(when Ex.Has(E) { Has(q) { C; q } Nil { return } })', 'keep(x: E, n: I)',
+LATE = ['keep(E, I)', 'Sx(v: E).with(I)', 'Two(v: E, w: I).v', 'same({ let q = E; C; q })', '(when Ex.Has(E) { Has(q) { C; q } Nil { return } })', 'keep(x: E, n: I)', 'Two(v: Sx(v: E), w: 1).v.with(I)',
         'same({ let q = E; if yes() { C }; q })', 'same({ let q = E; for _ in 0..2 { C }; q })', 'keep(E, { let y = 1; C; y })']
 CHANGES = ['L = str("a new text that goes to the heap")', 'L = str("")', 'O.push_str(more())', 'let q9 = M; q9.push_str(more())', 'if true { let _c = Shut(text: M) }',
            'if true { let _old = replace(M, str("a new text that goes to the heap")) }', 'let _ = change(M)', 'let _ = change(M)']
@@ -163,7 +164,9 @@ READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 
          'print("<", K.split(keep("zz", I))[0])', 'let k = K.trim(); C; print("<", k)', 'let k = K.split("zz"); C; print("<", k[0])', 'let k = K.lines(); C; for y in k { print("<", y) }',
          'let k = K.slice(0, 36) else ""; C; print("<", k)', 'print("<", keep(K.trim(), I))', 'for y in K.split("zz") { C; print("<", y) }', 'if K.starts_with(keep("the", I)) { print("<", "' + TEXT + '") }',
          'if K.ends_with(f"{(I)}"[..].slice(1, 1) else "") { print("<", "' + TEXT + '") }', 'when keep(K, I) { "' + TEXT + '" { print("<", "' + TEXT + '") } _ { print("<", "another") } }',
-         'when K[..] { "" { } _ { let k = K; C; print("<", k) } }', 'print("<", (K == keep("' + TEXT + '", I) ? "' + TEXT + '" : "another"))']
+         'when K[..] { "" { } _ { let k = K; C; print("<", k) } }', 'print("<", (K == keep("' + TEXT + '", I) ? "' + TEXT + '" : "another"))'] + 3 * [
+         # A method of something in a new value, with the change in its argument.
+         'Two(v: At(t: K), w: 1).v.show(I)', 'same(Two(v: Sx(v: At(t: K)), w: 1)).v.v.show(I)', '[At(t: K)][0].show(I)', '[1: At(t: K)][1].show(I)', 'print("<", Two(v: At(t: K), w: 1).v.plus(I))', '(&Sx(v: At(t: K)).v).show(I)']
 
 # A branch in which the value E gets the name X, and B is what leaves it. The first two need an enum. `$` is what the other branch gives.
 BRANCHES = ['(when E { Has(X) { B } Nil { $ } })', '(when E { Nil { return } Has(X) { let b = B; b } })', '(when Ex.Has(E) { Has(X) { B } Nil { $ } })', '(when Ex.Has(E) { Nil { $ } Has(X) { let b = B; b } })',
