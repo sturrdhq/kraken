@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 
 /* ---- Asking the program to stop ----
@@ -725,33 +726,90 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     }
 }
 
-/* Writes everything. The limit is for all of it. After an error, part of it may have
- * been sent, so the connection is of no more use. */
-KR_UNUSED static int kr_net_write(int fd, KrStrView data, int64_t timeout_ms) {
+/* How long a write may take. The time starts again whenever the bytes that were sent pass the next
+ * multiple of `part`. */
+typedef struct KrNetPace {
+    int64_t timeout_ms;
+    int64_t limit;
+    size_t part;
+    size_t since; /* bytes since the last multiple */
+} KrNetPace;
+
+KR_UNUSED static KrNetPace kr_net_pace(size_t part, int64_t timeout_ms) {
+    return (KrNetPace){timeout_ms, kr_time_limit(timeout_ms), part, 0};
+}
+
+KR_UNUSED static void kr_net_pace_sent(KrNetPace* pace, size_t len) {
+    pace->since += len;
+    if (pace->since < pace->part) return;
+    pace->since %= pace->part;
+    pace->limit = kr_time_limit(pace->timeout_ms);
+}
+
+/* What is left of two texts after their first `done` bytes, the part in `first` and the part in
+ * `rest`. Together they are at most `most` bytes. */
+KR_UNUSED static void kr_net_left(KrStrView* first, KrStrView* rest, size_t done, size_t most) {
+    size_t a = done < first->len ? done : first->len;
+    size_t b = done - a;
+    if (a > 0) *first = (KrStrView){first->ptr + a, first->len - a}; /* an empty text can be NULL */
+    if (b > 0) *rest = (KrStrView){rest->ptr + b, rest->len - b};
+    if (first->len > most) first->len = most;
+    if (rest->len > most - first->len) rest->len = most - first->len;
+}
+
+/* Sends as much of both texts as there is room for, like `send`. One of them can be empty. */
+KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
 #if defined(__linux__)
     const int flags = MSG_NOSIGNAL;
 #else
     const int flags = 0;
 #endif
-    int64_t limit = kr_time_limit(timeout_ms);
+    /* For a single text, the system has less to do with `send`. */
+    if (rest.len == 0) return send(fd, first.ptr, first.len, flags);
+    if (first.len == 0) return send(fd, rest.ptr, rest.len, flags);
+    struct iovec both[2] = {{(void*)(uintptr_t)first.ptr, first.len}, {(void*)(uintptr_t)rest.ptr, rest.len}};
+    struct msghdr message = {.msg_iov = both, .msg_iovlen = 2};
+    return sendmsg(fd, &message, flags);
+}
+
+/* Writes `first` and then `rest`, in as few system calls as possible. The time starts again after
+ * every `part` bytes. So somebody who reads slowly has enough time for a large text, but has to
+ * take at least `part` bytes within the limit. After an error, some of it may have been sent, so
+ * the connection is of no more use. */
+KR_UNUSED static int kr_net_write_parts(int fd, KrStrView first, KrStrView rest, size_t part, int64_t timeout_ms) {
+    if (part == 0) return EINVAL;
+    KrNetPace pace = kr_net_pace(part, timeout_ms);
+    const size_t all = first.len + rest.len;
     size_t done = 0;
-    while (done < data.len) {
-        size_t rest = data.len - done;
+    while (done < all) {
+        KrStrView a = first;
+        KrStrView b = rest;
+        kr_net_left(&a, &b, done, KR_SYS_MOST);
         KrNetSeen seen = kr_net_seen(fd, false);
-        ssize_t n = send(fd, data.ptr + done, rest < KR_SYS_MOST ? rest : KR_SYS_MOST, flags);
-        if (n >= 0) {
+        ssize_t n = kr_net_send(fd, a, b);
+        int failed = n < 0 ? errno : 0;
+        if (failed != 0 && failed != EAGAIN && failed != EWOULDBLOCK && failed != EINTR) return failed;
+        if (n > 0) {
             done += (size_t)n;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            int err = kr_net_again(fd, POLLOUT, limit, false, seen);
-            if (err != 0) return err;
-        } else if (errno != EINTR) {
-            return errno;
+            kr_net_pace_sent(&pace, (size_t)n);
         }
+        if (done == all) break;
         /* Look at the clock after every step, so somebody who reads a little at a time
          * cannot get past the limit. */
-        if (done < data.len && kr_time_left(limit) == 0) return ETIMEDOUT;
+        if (kr_time_left(pace.limit) == 0) return ETIMEDOUT;
+        /* If the system took less than it got, there is no more room. */
+        if (failed == EINTR || (n >= 0 && (size_t)n == a.len + b.len)) continue;
+        int err = kr_net_again(fd, POLLOUT, pace.limit, false, seen);
+        /* Linux only reports room when a third of all is free. That can take longer than the limit,
+         * although the other side has taken enough. So this tries once more at the end. */
+        if (err != 0 && err != ETIMEDOUT) return err;
     }
     return 0;
+}
+
+/* The same for one text, and the limit is for all of it. */
+KR_UNUSED static int kr_net_write(int fd, KrStrView data, int64_t timeout_ms) {
+    return kr_net_write_parts(fd, data, (KrStrView){NULL, 0}, SIZE_MAX, timeout_ms);
 }
 
 /* Tells the other side that nothing more will come. Reading still works. */

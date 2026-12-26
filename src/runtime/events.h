@@ -8,7 +8,10 @@
  * the tasks. "All tasks" in tasks.h says which one.
  *
  * - The first time a task has to wait for a connection, it asks the system to report
- *   every change from then on. So later waits need no system call.
+ *   every change from then on. So later waits need no system call. For room to write, that
+ *   is only so on Linux, which reports it only after a write has found none. macOS would
+ *   report it each time the other side has read something. So there it reports once, and the
+ *   next one who waits asks again.
  * - The system reports a change only once. Another task may be the one that hears about
  *   it, or nobody waits at that moment. So each file counts its changes. A task looks at
  *   the number before it tries to read or write, and only waits if it is still the same.
@@ -58,7 +61,7 @@ typedef struct KrPollWait {
 typedef struct KrPollFile {
     pthread_mutex_t lock;
     KrPollWait* first;
-    unsigned asked;      /* what the system reports, until the file is closed */
+    unsigned asked;      /* what the system reports, until the file is closed. See also above */
     unsigned version;    /* another one after each opening and closing of this number */
     atomic_ullong state; /* see below */
     atomic_bool local;   /* a Unix socket */
@@ -237,8 +240,9 @@ KR_UNUSED static int kr_poll_ask(KrPollFile* f, int fd, unsigned what) {
 #else
     struct kevent e[2];
     int n = 0;
-    if (what & KR_POLL_IN) EV_SET(&e[n++], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (what & KR_POLL_OUT) EV_SET(&e[n++], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    unsigned more = what & ~f->asked;
+    if (more & KR_POLL_IN) EV_SET(&e[n++], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (more & KR_POLL_OUT) EV_SET(&e[n++], fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
     int err = kr_poll_tell(all, e, n);
     if (err != 0) return err;
 #endif
@@ -271,6 +275,11 @@ KR_UNUSED static void kr_poll_event(int fd, unsigned what, unsigned long long le
     do now = (old | KR_POLL_LEFT) + 1u + (left > (old & KR_POLL_LEFT) ? left : old & KR_POLL_LEFT);
     while (!atomic_compare_exchange_weak(&f->state, &old, now));
     KrPollWait* won = kr_poll_list_win(f, what, KR_POLL_LOOK);
+#if !defined(__linux__)
+    /* That was the only report. If it is an old one, of a connection that had this number before,
+     * the next one who waits only asks once more than necessary. */
+    if (what & KR_POLL_OUT) f->asked &= ~KR_POLL_OUT;
+#endif
     kr_sys_unlock(&f->lock);
     kr_poll_wake_all(won, ready);
 }

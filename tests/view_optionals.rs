@@ -496,6 +496,37 @@ fn main() {
     runs_in_each_way("loops", src, want);
 }
 
+/// An optional of its own type is a pointer to memory of its own, and an optional view next to it isn't.
+#[test]
+fn views_in_a_type_that_contains_itself() {
+    let src = r#"struct Node { v: &[int], o: (&[int])?, next: Node? }
+
+fn look(node: &Node) -> &[int] {
+    let next = node.next else { return node.v }
+    let inside = next.o else { return next.v }
+    return inside
+}
+
+fn main() {
+    let a = [1, 2]
+    let b = [3, 4, 5]
+    let last = Node(v: &b, o: &a, next: none)
+    let mut first = Node(v: &a, o: none, next: last)
+    let same = first.copy()
+    print(first, first == same, look(&first))
+    let next = &mut first.next else { return }
+    next.o = b[1..]
+    print(look(&first), first == same)
+    let place = &mut first.next else { return }
+    place.o = none
+    print(look(&first), same.next)
+}
+"#;
+    let want = "Node(v: [1, 2], o: none, next: Node(v: [3, 4, 5], o: [1, 2], next: none)) true [1, 2]\n\
+        [4, 5] false\n[3, 4, 5] Node(v: [3, 4, 5], o: [1, 2], next: none)\n";
+    runs_in_each_way("node", src, want);
+}
+
 #[test]
 fn tests_of_a_program_see_the_same() {
     let dir = TempDir::new("test");
