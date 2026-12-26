@@ -153,7 +153,12 @@ fn many_senders_and_receivers() {
     let done = sync.channel[bool](1)
     let total = sync.mutex(0)
     for i in 0..3 {
-        sync.spawn3(add_up, numbers.receiver.clone_handle(), total.clone_handle(), done.sender.clone_handle())
+        sync.spawn3(
+            add_up,
+            numbers.receiver.clone_handle(),
+            total.clone_handle(),
+            done.sender.clone_handle(),
+        )
         sync.spawn_os2(count_up, numbers.sender.clone_handle(), i * 1000)
     }
     numbers.receiver.close()
@@ -164,12 +169,20 @@ fn many_senders_and_receivers() {
 
 fn nothing_yet_or_nothing_any_more() {
     let numbers = sync.channel[int](1)
-    print(show(numbers.receiver.try_recv()), show(numbers.receiver.recv_timeout(5)), numbers.receiver.has_ended())
+    print(
+        show(numbers.receiver.try_recv()),
+        show(numbers.receiver.recv_timeout(5)),
+        numbers.receiver.has_ended(),
+    )
     let _ = numbers.sender.send(6)
     numbers.sender.close()
     assert(!numbers.receiver.has_ended())
     print(show(numbers.receiver.try_recv()), numbers.receiver.has_ended())
-    print(show(numbers.receiver.try_recv()), show(numbers.receiver.recv()), show(numbers.receiver.recv_timeout(-1)))
+    print(
+        show(numbers.receiver.try_recv()),
+        show(numbers.receiver.recv()),
+        show(numbers.receiver.recv_timeout(-1)),
+    )
 }
 
 fn sends_some(out: Sender[str]) {

@@ -19,21 +19,37 @@ fn both_ends_do_the_same_as_in_rust() {
     fs::create_dir_all(&dir).unwrap();
 
     let rust = dir.join("rust");
-    let built = Command::new("rustc").args(["-O", "--edition", "2024", "-o"]).arg(&rust).arg(programs.join("ends.rs")).output();
+    let built = Command::new("rustc")
+        .args(["-O", "--edition", "2024", "-o"])
+        .arg(&rust)
+        .arg(programs.join("ends.rs"))
+        .output();
     let built = built.expect("rustc is needed for this test");
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let want = output(&mut Command::new(rust));
     assert!(want.lines().count() > 40, "{want}");
 
     for release in [false, true] {
         let app = dir.join(format!("kraken_{release}"));
         let mut build = Command::new(env!("CARGO_BIN_EXE_kraken"));
-        build.arg("build").arg(programs.join("ends.kr")).arg("-o").arg(&app);
+        build
+            .arg("build")
+            .arg(programs.join("ends.kr"))
+            .arg("-o")
+            .arg(&app);
         if release {
             build.arg("--release");
         }
         let built = build.output().unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         assert_eq!(output(&mut Command::new(app)), want, "release: {release}");
     }
     let _ = fs::remove_dir_all(&dir);
