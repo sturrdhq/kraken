@@ -302,6 +302,7 @@ fn every_error_has_a_code() {
         ("wrong.kr", "import \"nowhere\"\nfn main() {}\n"),
         ("typo.kr", "fn main() { print(nme) }\n"),
         ("bad/kraken.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nentri = \"b.kr\"\n"),
+        ("version/kraken.toml", "[package]\nname = \"a\"\nversion = \"v1.0.0\"\n"),
         ("none/kraken.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
         ("empty/notes.txt", ""),
     ]);
@@ -313,6 +314,7 @@ fn every_error_has_a_code() {
         ("", &["build", "app.kr", "-o", "no/bin"], "output-path"),
         ("empty", &["check"], "no-project"),
         ("bad", &["check"], "unknown-key"),
+        ("version", &["check"], "invalid-version"),
         ("none", &["build"], "entry-file"),
     ] {
         let args = [args, &["--error-format=json"]].concat();
