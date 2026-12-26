@@ -731,9 +731,9 @@ pub enum Len {
 
 impl Len {
     fn new(len: &ArrayLen) -> Len {
-        match len.get() {
-            Some(number) => Len::Number(number),
-            None => Len::Written(len.to_string()),
+        match len {
+            ArrayLen::Number(number) => Len::Number(*number),
+            ArrayLen::Constant(len) => Len::Written(fmt_len(&len.expr)),
         }
     }
 }
@@ -6677,7 +6677,34 @@ pub(crate) mod tests {
     /// names of its own, so then the texts can be different.
     fn is_same(ours: &str, real: &str) -> bool {
         let read = |types: &str| read(&format!("fn({types})"));
-        ours == real || (real.contains("fn(") && read(ours) == read(real))
+        ours == real || (real.contains("fn(") && read(ours) == read(real)) || is_same_but_lengths(ours, real)
+    }
+
+    /// The same for arrays, where the compiler works out `SIZE * 2`, and the editor shows it.
+    fn is_same_but_lengths(ours: &str, real: &str) -> bool {
+        let split = |types: &str| {
+            let (mut rest, mut lengths, mut open) = (String::new(), Vec::new(), None);
+            for c in types.chars() {
+                match (&mut open, c) {
+                    (Some(0), ']') => open = None,
+                    (Some(depth), '[') => *depth += 1,
+                    (Some(depth), ']') => *depth -= 1,
+                    _ => {}
+                }
+                match open {
+                    Some(_) => lengths.last_mut().map_or((), |len: &mut String| len.push(c)),
+                    None => rest.push(c),
+                }
+                if open.is_none() && c == ';' {
+                    open = Some(0);
+                    lengths.push(String::new());
+                }
+            }
+            (rest, lengths)
+        };
+        let (ours, real) = (split(ours), split(real));
+        let fits = |(ours, real): (&String, &String)| ours == real || ours.trim().parse::<usize>().is_err();
+        ours.0 == real.0 && ours.1.len() == real.1.len() && ours.1.iter().zip(&real.1).all(fits)
     }
 
     fn parsed(src: &str) -> Program {

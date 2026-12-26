@@ -9,7 +9,7 @@ pub struct Program {
     /// Only in effect for the file they are written in.
     pub imports: Vec<Import>,
     pub items: Vec<Item>,
-    /// Every length in the items that is made of constants. Only there after `names::join`.
+    /// Every length in the items that is made of constants, for the checker.
     pub lengths: Vec<Arc<ConstLen>>,
 }
 
@@ -310,10 +310,6 @@ pub fn array_too_long(len: u128, span: Span) -> Diagnostic {
 }
 
 impl ArrayLen {
-    pub fn constant(expr: Expr) -> Self {
-        Self::Constant(Arc::new(ConstLen { expr, value: OnceLock::new() }))
-    }
-
     /// None if it has a mistake, or if the checker didn't work it out yet.
     pub fn get(&self) -> Option<usize> {
         match self {
@@ -329,6 +325,15 @@ impl ArrayLen {
 }
 
 impl ConstLen {
+    pub fn new(expr: Expr) -> Self {
+        Self { expr, value: OnceLock::new() }
+    }
+
+    /// Forgets what it is in another program, where the constants can be different.
+    pub fn reset(&mut self) {
+        self.value = OnceLock::new();
+    }
+
     /// None if the checker didn't work it out yet.
     pub fn value(&self) -> Option<Option<usize>> {
         self.value.get().copied()
@@ -351,7 +356,7 @@ impl fmt::Display for ArrayLen {
 }
 
 /// `SIZE * 2`, with `...` for what is rare in a length.
-fn fmt_len(expr: &Expr) -> String {
+pub fn fmt_len(expr: &Expr) -> String {
     let strength = |op: BinaryOp| match op {
         BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 2,
         BinaryOp::Add | BinaryOp::Sub => 1,

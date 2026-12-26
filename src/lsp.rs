@@ -6026,6 +6026,13 @@ fn return_it() {}
         let defined = ask(&used.replace("a|)", "a)").replace("(SIZE", "(SI|ZE"), "definition", Vec::new());
         assert_eq!(defined.get("result").get("range").get("start").get("line").as_usize(), Some(0));
 
+        // Also in a file that isn't saved yet, where nothing joins it with others.
+        let (_, _, sent) = open("const N: int = 1 + 1\nfn main() { let a: [int; N] = [0; 3]; print(a) }|");
+        let problems = sent[0].get("params").get("diagnostics").as_arr();
+        assert_eq!(problems.len(), 1);
+        let message = problems[0].get("message").as_str().unwrap_or_default();
+        assert!(message.contains("[i64; 2]") && message.contains("[i64; 3]"), "{message}");
+
         // A click on the hint must not write a constant that this file may not have.
         let hint = |src: &str| {
             let hints = read(src.to_string()).type_hints(&Json::Null, true);
@@ -12112,7 +12119,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                         .unresolved_args
                                         .iter()
                                         .any(|u| u.1.span.start == pos);
-                            if !is_built_in(old) && !is_open && old != "auto" {
+                            if !is_built_in(old) && !is_open && !["auto", "const"].contains(&old.as_str()) {
                                 unknown
                                     .lock()
                                     .unwrap()

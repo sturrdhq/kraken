@@ -786,7 +786,9 @@ impl Names<'_> {
             return;
         };
         let before = self.errors.len();
-        let expr = &mut Arc::make_mut(len).expr;
+        let own = Arc::make_mut(len);
+        own.reset();
+        let expr = &mut own.expr;
         let outer = std::mem::replace(&mut self.in_length, true);
         self.expr(expr);
         self.in_length = outer;

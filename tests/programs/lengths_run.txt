@@ -2,9 +2,13 @@
 
 === value_and_type
 const SIZE: int = 3
+
 fn first(a: &[int; SIZE]) -> int { return a[0] }
+
 fn made() -> [int; SIZE] { return [7; SIZE] }
+
 struct Table { items: [int; SIZE], twice: [bool; SIZE * 2] }
+
 fn main() {
     let t = Table(items: made(), twice: [true; SIZE * 2])
     let same: [int; 3] = t.items
@@ -14,6 +18,7 @@ fn main() {
 
 === later_and_through_others
 fn main() { print([0; LAST].len(), TABLE[1], ROWS.len(), ROWS[0].len()) }
+
 const LAST: usize = TABLE[1] as usize - 1
 const TABLE: [int; COUNT] = [4, 6]
 const COUNT: usize = 10 / 4
@@ -23,6 +28,7 @@ const ROWS: [[u8; LAST]; COUNT] = [[1; LAST]; COUNT]
 === zero_and_nested
 const NONE: int = 0
 const N: u8 = 2
+
 fn main() {
     let empty: [int; NONE] = []
     let grid = [[1; N + 1]; N]
@@ -34,8 +40,11 @@ fn main() {
 
 === in_generics_and_enums
 const N: int = 2
+
 enum Shape { Line(ends: [int; N]), Empty }
+
 fn twice[T](a: [T; N]) -> [T] { return [a[0], a[1], a[1]] }
+
 fn main() {
     let lists: [int: [u8; N]] = [1: [5, 6]]
     let maybe: [int; N]? = [3, 4]
@@ -52,8 +61,8 @@ fn main() {
 const N: int = 2
 
 struct Ring[T] {
-    items: [T?; N * 2],
-    next: usize,
+    items: [T?; N * 2]
+    next: usize
 
     fn new() -> Ring[T] { return Ring(items: [none; N * 2], next: 0) }
 

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
@@ -85,6 +86,8 @@ struct Parser<'a> {
     left_over: HashSet<usize>,
     /// What can be used of the statement that has a mistake: the variable of an `if let`.
     unfinished: Option<Stmt>,
+    /// The lengths of arrays that are made of constants.
+    lengths: Vec<Arc<ConstLen>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -101,6 +104,7 @@ impl<'a> Parser<'a> {
             unclosed_at: None,
             left_over: HashSet::new(),
             unfinished: None,
+            lengths: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -466,7 +470,7 @@ impl<'a> Parser<'a> {
         Program {
             imports,
             items,
-            lengths: Vec::new(),
+            lengths: std::mem::take(&mut self.lengths),
         }
     }
 
@@ -1616,7 +1620,11 @@ impl<'a> Parser<'a> {
         let expr = self.parse_expr()?;
         let value = match expr.kind {
             ExprKind::Literal(Literal::Int { value, suffix: None }) if !has_brackets => value,
-            _ => return Ok(ArrayLen::constant(expr)),
+            _ => {
+                let len = Arc::new(ConstLen::new(expr));
+                self.lengths.push(len.clone());
+                return Ok(ArrayLen::Constant(len));
+            }
         };
         Ok(ArrayLen::Number(match usize::try_from(value) {
             Ok(len) if len <= MAX_ARRAY_LEN => len,
