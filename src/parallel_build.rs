@@ -755,7 +755,6 @@ fn compile_sharded(
     }
 
     // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, AWS-LC, and `std_main.o`!
-    let uses_tls = uses_tls(&sharded.shared_header);
     let sqlite_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let tls_library: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let rt_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
@@ -765,7 +764,7 @@ fn compile_sharded(
     let need_phase1 = want_pch
         || rt_src_path.is_some()
         || sharded.uses_sqlite
-        || uses_tls
+        || sharded.uses_tls
         || std_main_job.is_some();
 
     if need_phase1 {
@@ -806,7 +805,7 @@ fn compile_sharded(
                     *slot.lock().unwrap() = Some(res);
                 });
             }
-            if uses_tls {
+            if sharded.uses_tls {
                 let slot = &tls_library;
                 let cache_ref = &cache_root;
                 s.spawn(move || {
@@ -1818,7 +1817,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The compiler does not have a module for TLS yet, so this writes the calls in C.
+    /// This calls AWS-LC from C. `tests/tls_bindings.rs` has programs with `std/tls`.
     #[test]
     fn programs_with_tls_are_linked_with_aws_lc() {
         use crate::runtime;
@@ -1826,7 +1825,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("kraken_tls_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let header = "#define KR_STD_TLS\n#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
+        let header = "#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
                       extern const void* TLS_method(void);\n";
         let call = "__attribute__((constructor)) static void use_tls(void) {\n    \
                     printf(\"%s %d\\n\", OpenSSL_version(0), TLS_method() != NULL);\n    fflush(stdout);\n}\n";
@@ -1874,6 +1873,7 @@ mod tests {
         for release in [false, true] {
             let mut sharded = emit_c_sharded(&module, &reg, false, false, 2, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             sharded.shared_header.insert_str(0, header);
+            sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
             compile_sharded(&sharded, &large, release, true, &root).unwrap();

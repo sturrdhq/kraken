@@ -22,7 +22,7 @@ use crate::ir::{
 use crate::parallel_build;
 use crate::runtime::{
     KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
-    KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H,
+    KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::types::{is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
 
@@ -65,6 +65,7 @@ pub(crate) struct ShardedC {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uses_net: bool,
     pub uses_sqlite: bool,
+    pub uses_tls: bool,
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
@@ -92,6 +93,7 @@ pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
         || name.starts_with("std/net::")
         || name.starts_with("std/sqlite::")
         || name.starts_with("std/sync::")
+        || name.starts_with("std/tls::")
 }
 
 fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
@@ -500,6 +502,10 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sqlite::")
     }
 
+    fn uses_std_tls(&self) -> bool {
+        self.uses_std_module("std/tls::")
+    }
+
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::")
     }
@@ -532,7 +538,8 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_net = self.uses_std_net();
+        let uses_tls = self.uses_std_tls();
+        let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
@@ -589,6 +596,9 @@ impl<'a> CGenerator<'a> {
             }
             if uses_net {
                 self.out.push_str(KRAKEN_NET_H);
+            }
+            if uses_tls {
+                self.out.push_str(KRAKEN_TLS_H);
             }
             if uses_sqlite {
                 self.out.push_str(KRAKEN_SQLITE_H);
@@ -679,6 +689,7 @@ impl<'a> CGenerator<'a> {
             uses_tasks: uses_sync,
             uses_net,
             uses_sqlite,
+            uses_tls,
         }
     }
 
@@ -689,7 +700,8 @@ impl<'a> CGenerator<'a> {
         let uses_clock_mod = self.uses_std_clock();
         let uses_fs = self.uses_std_fs();
         let uses_exec = self.uses_std_exec();
-        let uses_net = self.uses_std_net();
+        let uses_tls = self.uses_std_tls();
+        let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
@@ -733,6 +745,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_net {
             self.out.push_str(KRAKEN_NET_H);
+        }
+        if uses_tls {
+            self.out.push_str(KRAKEN_TLS_H);
         }
         if uses_sqlite {
             self.out.push_str(KRAKEN_SQLITE_H);
@@ -7957,7 +7972,7 @@ impl<'a> CGenerator<'a> {
 
     /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`. Before it comes the
     /// function that starts the new task, which gives everything to the handler.
-    fn emit_park(&mut self, f: &IrFunction) {
+    fn emit_park(&mut self, f: &IrFunction, tls: bool) {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let cname = c_fn_name(&f.name);
         let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
@@ -7981,6 +7996,14 @@ impl<'a> CGenerator<'a> {
                 drops = format!("{drops};\n        {drop}");
             }
         }
+        let (closed, start, keep) = if tls {
+            // The handle in the arguments is still an owner, also when somebody has closed the connection.
+            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
+        } else {
+            let keep = "    /* Its number can already belong to something else, so the stream must not close it again. */\n    \
+                        if (_reason.tag == 3) _a.stream.f_fd = -1;\n";
+            (format!("v{stream}.f_fd < 0"), format!("kr_net_park((int)v{stream}.f_fd"), keep)
+        };
         writeln!(
             self.out,
             "\
@@ -7994,14 +8017,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     memcpy(&_a, _raw, sizeof(_a));
     {reason_ct} _reason;
     _reason.tag = _a.why == 0 ? 0 : _a.why == ETIMEDOUT ? 1 : _a.why == KR_ERR_STOPPED ? 2 : 3;
-    /* Its number can already belong to something else, so the stream must not close it again. */
-    if (_reason.tag == 3) _a.stream.f_fd = -1;
-    _a.handler(_a.stream, {arg}_reason);
+{keep}    _a.handler(_a.stream, {arg}_reason);
 }}
 {sig} {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
-    int _err = v{stream}.f_fd < 0 ? EBADF
-                                  : kr_net_park((int)v{stream}.f_fd, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
+    int _err = {closed} ? EBADF : {start}, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
     if (_err != 0) {{
         {drops};
     }}
@@ -8091,8 +8111,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 | "std/net::TcpStream.park_with"
                 | "std/net::UnixStream.park"
                 | "std/net::UnixStream.park_with"
+                | "std/tls::TlsStream.park"
+                | "std/tls::TlsStream.park_with"
         ) {
-            self.emit_park(f);
+            self.emit_park(f, template.starts_with("std/tls::"));
             return true;
         }
 
@@ -8874,6 +8896,16 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             ),
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
 
+            // ---- std/tls ----
+            name if name.starts_with("std/tls::") => {
+                let body = std_tls_body(&name["std/tls::".len()..], &ret_ct, &p);
+                let Some(body) = body else {
+                    return false;
+                };
+                // It has more errors than the other modules.
+                body.replace("kr_err_text(", "kr_tls_err_text(")
+            }
+
             // ---- std/sqlite ----
             "std/sqlite::Db.open" | "std/sqlite::Db.open_readonly" => {
                 let open_fn = if f.name == "std/sqlite::Db.open" {
@@ -9638,6 +9670,189 @@ fn escape(name: &str) -> String {
 /// item of another module, such as `net/http::Client`.
 fn needs_escape(name: &str) -> bool {
     name.contains(['[', ':'])
+}
+
+/// The body of a function of `std/tls`. `p` gives the number of a parameter in C.
+fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
+    let handle = |call: &str| {
+        format!(
+            "\
+    {ret_ct} _res;
+    {call}
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok.f_raw = (size_t)(uintptr_t)_h;
+    else _res.u.err = kr_err_text(_err);
+    return _res;"
+        )
+    };
+    if name == "Trust.system" {
+        // The only one without parameters.
+        return Some(handle("KrTlsTrust* _h = NULL;\n    int _err = kr_tls_trust_system(&_h);"));
+    }
+    // The handles are numbers in Kraken. 0 is one that `close_now` has closed.
+    let own = |kind: &str| format!("({kind}*)(uintptr_t)v{}->f_raw", p(0));
+    let closed = format!("v{}->f_raw == 0", p(0));
+    // For the functions that return a connection. `call` writes it to `_t`.
+    let connection = |before: &str, call: &str, peer: &str| {
+        format!(
+            "\
+    {ret_ct} _res;
+    KrTls* _t = NULL;
+{before}    int _err = {call};
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+{peer}
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_raw = (size_t)(uintptr_t)_t;"
+        )
+    };
+    let connect = |protocol: &str, trust: &str, timeout: usize| {
+        let call = format!("kr_tls_connect(v{}, v{}, {protocol}, {trust}, v{timeout}, &_t)", p(0), p(1));
+        connection("", &call, "")
+            + "
+    struct sockaddr_storage _ss;
+    socklen_t _len = sizeof(_ss);
+    memset(&_ss, 0, sizeof(_ss));
+    if (getpeername(_t->fd, (struct sockaddr*)&_ss, &_len) != 0) memset(&_ss, 0, sizeof(_ss));
+    KrNetAddress _peer = kr_net_address(&_ss);
+    _res.u.ok.f_peer_ip = kr_net_ip_text(_peer);
+    _res.u.ok.f_peer_port = _peer.port;
+    return _res;"
+    };
+    // For the functions that take a `TcpStream`. Its socket now belongs to TLS, or is closed after an error.
+    let over = |stream: usize, call: &str| {
+        connection(
+            &format!("    int _fd = (int)v{stream}.f_fd;\n"),
+            &format!("_fd < 0 ? EBADF : {call}"),
+            &format!("        if (_fd >= 0) kr_net_close(&_fd);\n        kr_str_drop(&v{stream}.f_peer_ip);"),
+        ) + &format!(
+            "
+    _res.u.ok.f_peer_ip = v{stream}.f_peer_ip;
+    _res.u.ok.f_peer_port = v{stream}.f_peer_port;
+    return _res;"
+        )
+    };
+    let with_certs = |certs: usize, rest: &str| {
+        format!(
+            "\
+    size_t _count = v{certs}.len;
+    KrTlsCert* _certs = (KrTlsCert*)kr_xmalloc((_count + 1u) * sizeof(KrTlsCert));
+    for (size_t _i = 0; _i < _count; _i++) {{
+        _certs[_i].chain = kr_str_as_view(&v{certs}.data[_i].f_chain);
+        _certs[_i].key = kr_str_as_view(&v{certs}.data[_i].f_key);
+    }}
+{rest}"
+        )
+    };
+    let free_certs = "    kr_free(_certs, (_count + 1u) * sizeof(KrTlsCert));\n";
+    let another = |kind: &str, share: &str| {
+        format!(
+            "\
+    {kind}* _h = {};
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    if (_h != NULL) _out.f_raw = (size_t)(uintptr_t){share}(_h);
+",
+            own(kind)
+        )
+    };
+    let write = |data: &str| {
+        fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_write({}, {data}, v{})", own("KrTls"), p(2)))
+    };
+
+    Some(match name {
+        "Trust.from_pem" => handle(&format!("KrTlsTrust* _h = NULL;\n    int _err = kr_tls_trust(v{}, &_h);", p(0))),
+        "Trust.clone_handle" => another("KrTlsTrust", "kr_tls_trust_share") + "    return _out;",
+        "Trust.close" => format!(
+            "    KrTlsTrust* _h = (KrTlsTrust*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_trust_drop(&_h);",
+            p(0)
+        ),
+        "TlsServer.new" => with_certs(
+            p(0),
+            &handle(&format!(
+                "KrTlsServer* _h = NULL;\n    int _err = kr_tls_server(_certs, _count, v{}, &_h);\n{free_certs}",
+                p(1)
+            )),
+        ),
+        "TlsServer.set_certs" => with_certs(
+            p(1),
+            &format!(
+                "    int _changed = {closed} ? EBADF : kr_tls_server_change({}, _certs, _count);\n{free_certs}{}",
+                own("KrTlsServer"),
+                fallible_unit(ret_ct, "_changed")
+            ),
+        ),
+        "TlsServer.accept" => over(
+            p(1),
+            &format!("{closed} ? EBADF : kr_tls_accept({}, &_fd, v{}, &_t)", own("KrTlsServer"), p(2)),
+        ),
+        "TlsServer.clone_handle" => another("KrTlsServer", "kr_tls_server_share") + "    return _out;",
+        "TlsServer.close" => format!(
+            "    KrTlsServer* _h = (KrTlsServer*)(uintptr_t)v{}.f_raw;\n    if (_h != NULL) kr_tls_server_drop(&_h);",
+            p(0)
+        ),
+        "TlsStream.connect" => connect("(KrStrView){ NULL, 0 }", "NULL", p(2)),
+        "TlsStream.connect_with" => {
+            connect(&format!("v{}", p(2)), &format!("(KrTlsTrust*)(uintptr_t)v{}->f_raw", p(3)), p(4))
+        }
+        "TlsStream.upgrade" => over(
+            p(0),
+            &format!(
+                "kr_tls_client(&_fd, v{}, v{}, (KrTlsTrust*)(uintptr_t)v{}->f_raw, v{}, &_t)",
+                p(1),
+                p(2),
+                p(3),
+                p(4)
+            ),
+        ),
+        "TlsStream.protocol" => {
+            format!("    return {closed} ? (KrStr){{ NULL, 0, 0 }} : kr_tls_alpn({});", own("KrTls"))
+        }
+        "TlsStream.read" => format!(
+            "\
+    {ret_ct} _res;
+    KrStr _tmp = {{ v{1}->data, v{1}->len, v{1}->cap }};
+    size_t _got = 0;
+    int _err = {closed} ? EBADF : kr_tls_read({0}, &_tmp, v{2}, v{3}, &_got);
+    v{1}->data = _tmp.ptr;
+    v{1}->len = _tmp.len;
+    v{1}->cap = _tmp.cap;
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok = _got;
+    else _res.u.err = kr_err_text(_err);
+    return _res;",
+            own("KrTls"),
+            p(1),
+            p(2),
+            p(3)
+        ),
+        "TlsStream.write_all" => write(&format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))),
+        "TlsStream.write_str" => write(&format!("v{}", p(1))),
+        "TlsStream.shutdown_write" => {
+            fallible_unit(ret_ct, &format!("{closed} ? EBADF : kr_tls_end_writing({}, v{})", own("KrTls"), p(1)))
+        }
+        "TlsStream.clone_handle" => {
+            another("KrTls", "kr_tls_share")
+                + &format!(
+                    "    _out.f_peer_ip = kr_str_clone(v{0}->f_peer_ip);\n    _out.f_peer_port = v{0}->f_peer_port;\n    return _out;",
+                    p(0)
+                )
+        }
+        "TlsStream.close_now" => format!(
+            "    KrTls* _t = {};\n    v{}->f_raw = 0;\n    if (_t != NULL) kr_tls_finish(&_t, v{});",
+            own("KrTls"),
+            p(0),
+            p(1)
+        ),
+        "TlsStream.close" => format!(
+            "    KrTls* _t = (KrTls*)(uintptr_t)v{0}.f_raw;\n    if (_t != NULL) kr_tls_finish(&_t, 0);\n    kr_str_drop(&v{0}.f_peer_ip);",
+            p(0)
+        ),
+        _ => return None,
+    })
 }
 
 /// The body of a runtime function that `fails str` and returns nothing. `call` is a C function that returns an
