@@ -1,8 +1,7 @@
 # Playground sandbox
 
-This tests whether Pier can safely run code that strangers write. It is only the
-sandbox and its tests. The playground server comes later and will be written in
-Kraken.
+This lets Pier safely run code that strangers write. It is only the sandbox and its
+tests. The playground is in `server/`, and uses it if `KRAKEN_SANDBOX` is set.
 
 **Nothing here is deployed. Deploying needs Jeremiah's approval first.**
 
@@ -18,9 +17,19 @@ settings that Pier gives an app.
 The server puts the code in a folder of its own and runs two stages:
 
 ```
-sandbox compile /jobs/17 20017    # /jobs/17/main.kr -> /jobs/17/main
-sandbox run     /jobs/17 20017
+sandbox compile /tmp/kraken-a1b2c3 20017    # main.kr -> main, in that folder
+sandbox run     /tmp/kraken-a1b2c3 20017
 ```
+
+The compile stage gives a new folder to the job's user. As this is root, it first makes
+sure that it is the folder of a job:
+
+- It is directly inside `TMPDIR`, or `/tmp` if that is not set. `fs.make_temp_dir` uses
+  the same place.
+- No part of the path is a symbolic link.
+- It belongs to root, has mode 700, and has only `main.kr`, which is not a link.
+
+If any of this is not true, nothing changes and nothing runs.
 
 | | Compile stage | Run stage |
 | :--- | :--- | :--- |
@@ -51,7 +60,11 @@ resource limits. If one of them is missing, the sandbox does not run the job.
   production should not use the same numbers.
 - Keep the numbers 30000 to 39999 unused. The sandbox uses the job's number plus
   10000 to clean up.
-- Make the folder with mode 700, owned by that user, and delete it afterwards.
+- Make the folder with `fs.make_temp_dir`, write only `main.kr` into it, and delete it
+  afterwards. `main.kr` stays with root, so others have to be able to read it, which is
+  normal. The folder keeps them out.
+- If `TMPDIR` is set, use a folder of root that others cannot change, or one with the
+  sticky bit, like `/tmp`.
 - Watch the free disk space. A compile job can write files of up to 32 MB each,
   and nothing limits how many. Stop taking jobs when space is low.
 - Let the sandbox end by itself, which it does soon after its time limit. If the
