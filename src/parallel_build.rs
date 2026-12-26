@@ -21,7 +21,7 @@ use crate::codegen_c::{
 };
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc};
 use crate::types::TypeRegistry;
 
 /// Minimum non-runtime function count before engaging sharded parallel compilation.
@@ -181,8 +181,67 @@ fn build_native_with_stats_in(
     compile_sharded(&sharded, out_bin, release, werror, cache_root)
 }
 
-fn cache_root_dir() -> PathBuf {
+pub(crate) fn cache_root_dir() -> PathBuf {
     env::temp_dir().join("kraken-cache")
+}
+
+/// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
+pub(crate) fn uses_tls(c: &str) -> bool {
+    c.contains("#define KR_STD_TLS\n")
+}
+
+/// AWS-LC for this system and this `clang`, for programs that use TLS. It has about 410 files, so it is compiled
+/// once and then kept in the cache.
+pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
+    let platform = awslc::this_platform();
+    let mut key = Sha256::new();
+    for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform)] {
+        key.update(part.as_bytes());
+        key.update(b"\0");
+    }
+    // A gzip file ends with a checksum of what is in it. That is much faster than reading all 5 MB for each build.
+    key.update(&awslc::SOURCE[awslc::SOURCE.len() - 8..]);
+    let library = cache_root.join(format!("libawslc-{}.a", bytes_to_hex(&key.finalize())));
+    make_tls_library_once(cache_root, &library, |dir, out| awslc::build(&platform, dir, &[], out))?;
+    Ok(library)
+}
+
+/// Calls `make` with a new folder and the file to write, if there is no `library` yet. Of several builds at the same
+/// time, only one makes it, and the others wait for it.
+fn make_tls_library_once(
+    cache_root: &Path,
+    library: &Path,
+    make: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if library.is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(cache_root).map_err(|e| not_created(cache_root, &e))?;
+    eprintln!("building the TLS library (cached for later builds; this can take a minute)");
+
+    // The system unlocks it when the file is closed, also if this program is stopped.
+    let lock = fs::File::create(cache_root.join("libawslc.lock")).and_then(|f| f.lock().map(|()| f));
+    if library.is_file() {
+        return Ok(());
+    }
+    // With the lock, a folder that is still there is from a build that was stopped. Some disks have no locks.
+    let dir = cache_root.join(match &lock {
+        Ok(_) => "libawslc-build".to_string(),
+        Err(_) => format!("libawslc-build-{}", std::process::id()),
+    });
+    let _ = fs::remove_dir_all(&dir);
+    let made = dir.join("libawslc.a");
+    let result = fs::create_dir_all(&dir)
+        .map_err(|e| not_created(&dir, &e))
+        .and_then(|()| make(&dir, &made))
+        .and_then(|()| fs::rename(&made, library).map_err(|e| not_written(library, &e)));
+    let _ = fs::remove_dir_all(&dir);
+    result.map_err(|reason| {
+        if reason.starts_with("TLS ") {
+            return reason;
+        }
+        format!("could not build the TLS library: {reason}")
+    })
 }
 
 /// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
@@ -693,8 +752,10 @@ fn compile_sharded(
         }
     }
 
-    // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, and `std_main.o`!
+    // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, AWS-LC, and `std_main.o`!
+    let uses_tls = uses_tls(&sharded.shared_header);
     let sqlite_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+    let tls_library: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
     let rt_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
     let std_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
     let pch_res: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
@@ -702,6 +763,7 @@ fn compile_sharded(
     let need_phase1 = want_pch
         || rt_src_path.is_some()
         || sharded.uses_sqlite
+        || uses_tls
         || std_main_job.is_some();
 
     if need_phase1 {
@@ -742,6 +804,14 @@ fn compile_sharded(
                     *slot.lock().unwrap() = Some(res);
                 });
             }
+            if uses_tls {
+                let slot = &tls_library;
+                let cache_ref = &cache_root;
+                s.spawn(move || {
+                    let res = cached_tls_library(cache_ref);
+                    *slot.lock().unwrap() = Some(res);
+                });
+            }
             if let Some(job) = std_main_job.as_ref() {
                 let slot = &std_res;
                 s.spawn(move || {
@@ -771,6 +841,7 @@ fn compile_sharded(
         Some(Err(e)) => return Err(e),
         None => None,
     };
+    let tls_path = tls_library.into_inner().unwrap().transpose()?;
     let pch_path = match pch_res.into_inner().unwrap() {
         Some(Ok(p)) => Some(p),
         Some(Err(e)) => return Err(e),
@@ -839,6 +910,10 @@ fn compile_sharded(
     }
     for obj in &shard_obj_paths {
         link.arg(obj);
+    }
+    if let Some(tls) = &tls_path {
+        // After the files that use it, because the linker only takes what is missing at that moment.
+        link.arg(tls).args(awslc::LINK);
     }
     link.arg("-lm");
     #[cfg(target_os = "linux")]
@@ -1668,8 +1743,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Builds a program with a cache of its own and every warning as an error, and returns what it prints.
-    fn build_and_run(src: &str, out_bin: &Path, release: bool, cache: &Path) -> (BuildStats, String) {
+    fn lowered(src: &str) -> (IrModule, TypeRegistry) {
         use crate::{checker, ir, lexer, parser};
 
         let tokens = lexer::lex(src).unwrap();
@@ -1677,11 +1751,104 @@ mod tests {
         let reg = checker::check(&prog).unwrap();
         let module = ir::lower(&prog, &reg);
         ir::verify(&module).unwrap();
+        (module, reg)
+    }
+
+    /// Builds a program with a cache of its own and every warning as an error, and returns what it prints.
+    fn build_and_run(src: &str, out_bin: &Path, release: bool, cache: &Path) -> (BuildStats, String) {
+        let (module, reg) = lowered(src);
         let stats =
             build_native_with_stats_in(&module, &reg, out_bin, release, true, false, true, Some(cache)).unwrap();
         let out = Command::new(out_bin).output().unwrap();
         assert!(out.status.success());
         (stats, String::from_utf8(out.stdout).unwrap())
+    }
+
+    #[test]
+    fn the_tls_library_is_only_made_once() {
+        let dir = env::temp_dir().join(format!("kraken_tls_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        let library = cache.join("libawslc-1.a");
+        let in_cache = || {
+            let mut names: Vec<String> = fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Nothing stays behind if it fails, and the next build tries again.
+        let failed = |reason: &str| {
+            make_tls_library_once(&cache, &library, |dir, out| {
+                fs::write(dir.join("half.o"), "half").unwrap();
+                fs::write(out, "half").unwrap();
+                Err(reason.to_string())
+            })
+        };
+        let no_space = "could not build the TLS library: cannot pack AWS-LC: no space";
+        assert_eq!(failed("cannot pack AWS-LC: no space"), Err(no_space.to_string()));
+        let not_here = "TLS is not available for plan9-x86_64";
+        assert_eq!(failed(not_here), Err(not_here.to_string()));
+        assert_eq!(in_cache(), ["libawslc.lock"]);
+
+        // Files of a build that was stopped are gone before the next one starts. Of several at once, one makes it.
+        fs::create_dir_all(cache.join("libawslc-build/crypto")).unwrap();
+        let made = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    make_tls_library_once(&cache, &library, |dir, out| {
+                        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+                        made.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        assert!(!library.exists());
+                        fs::write(out, "library").map_err(|e| e.to_string())
+                    })
+                    .unwrap();
+                    assert_eq!(fs::read_to_string(&library).unwrap(), "library");
+                });
+            }
+        });
+        assert_eq!(made.into_inner(), 1);
+        assert_eq!(in_cache(), ["libawslc-1.a", "libawslc.lock"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The compiler does not have a module for TLS yet, so this puts calls to AWS-LC into the C code.
+    #[test]
+    fn programs_with_tls_are_linked_with_aws_lc() {
+        let dir = env::temp_dir().join(format!("kraken_tls_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let header = "#define KR_STD_TLS\n#include <stdio.h>\nextern const char* OpenSSL_version(int);\n\
+                      extern const void* TLS_method(void);\n";
+        let call = "__attribute__((constructor)) static void use_tls(void) {\n    \
+                    printf(\"%s %d\\n\", OpenSSL_version(0), TLS_method() != NULL);\n    fflush(stdout);\n}\n";
+        let run = |bin: &Path| {
+            let out = Command::new(bin).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let small = dir.join("small");
+        codegen_c::compile_c(&format!("{header}{call}int main(void) {{ return 0; }}\n"), &small, false, true).unwrap();
+        assert_eq!(run(&small), "AWS-LC 5.19.0 1\n");
+
+        let mut src: String = (0..70).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+        src += "fn main() { print(f0(1) + f69(2)) }\n";
+        let (module, reg) = lowered(&src);
+        for release in [false, true] {
+            let mut sharded = emit_c_sharded(&module, &reg, false, false, 2, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            sharded.shared_header.insert_str(0, header);
+            sharded.helpers_shard.push_str(call);
+            let large = dir.join(format!("large_{release}"));
+            // Not a cache of its own, so that AWS-LC is only compiled in the first run of this test.
+            compile_sharded(&sharded, &large, release, true, &cache_root_dir()).unwrap();
+            assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
