@@ -15,6 +15,12 @@ use crate::parser;
 use crate::span::{Diagnostic, Label, LabelStyle, Span};
 use crate::token::{Token, TokenKind};
 
+mod recheck;
+mod repair;
+
+pub use recheck::Checked;
+use repair::Repair;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     /// Breaks a rule of the language.
@@ -39,6 +45,8 @@ pub struct Lint {
     /// What to do about it.
     pub help: Option<String>,
     pub fix: Option<Fix>,
+    /// Other ways to put it right, for an editor to offer.
+    pub more: Vec<Fix>,
     /// Editors fade code that isn't used.
     pub unused: bool,
 }
@@ -56,6 +64,7 @@ impl Lint {
             notes: error.notes,
             help: error.help,
             fix: None,
+            more: Vec::new(),
             unused: false,
         }
     }
@@ -78,6 +87,16 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
 
 /// The same for the opened file of a project, which has to be free of syntax errors.
 pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
+    check_again(project, analysis, None).0
+}
+
+/// The same, with what an earlier check of this file found. Returns what the next one can use, unless
+/// something in the program can't be read.
+pub fn check_again(
+    project: &Project,
+    analysis: &Analysis,
+    earlier: Option<&Checked>,
+) -> (Vec<Lint>, Option<Checked>) {
     let file = &project.files[0];
     let src = &file.source.src;
     // With a file that can't be read completely, everything that uses it would look wrong.
@@ -89,11 +108,12 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
             lints = with_errors(src, &file.program, analysis, Vec::new(), false);
         }
         lints.insert(0, blocked_by(project, first));
-        return lints;
+        return (lints, None);
     }
     // Only the mistakes in this file. The other files start after this one ends.
     let is_here = |span: Span| span.start <= src.len();
-    let errors = project.check().2.into_iter();
+    let checked = recheck::errors(project, earlier);
+    let errors = checked.errors().iter().cloned();
     let (here, elsewhere): (Vec<_>, Vec<_>) = errors.partition(|error| is_here(error.span));
     let items = || project.files.iter().flat_map(|f| &f.program.items);
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
@@ -104,6 +124,13 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
         let Some(origin) = error.origin.take().filter(|origin| is_here(*origin)) else {
             continue;
         };
+        // One call can need hundreds of lines that are all wrong in the same way.
+        if lints
+            .iter()
+            .any(|lint| lint.span == origin && lint.message == error.message)
+        {
+            continue;
+        }
         let place = project.place(error.span.start);
         let types = error
             .notes
@@ -133,7 +160,12 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
     let twice: Vec<Lint> = twice.filter(is_new).collect();
     lints.extend(twice);
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    lints
+    (lints, Some(checked))
+}
+
+fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
+    tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
+    tokens
 }
 
 /// True if a module is the one of the opened file, or needs it.
@@ -256,13 +288,25 @@ fn with_errors(
         .partition(|l| l.severity == Severity::Error);
     remove_early_mut_advice(program, &errors, is_known, &mut lints);
     remove_allowed(src, &mut lints);
-    let mut tokens = lexer::lex_with_recovery(src).0;
+    let lines = lexer::lex_with_recovery(src).0;
+    let comments = comments(src, &lines);
+    let tokens = without_lines(lines.clone());
+    let repair = Repair {
+        src,
+        program,
+        analysis,
+        tokens: &tokens,
+    };
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
+        // A `let mut` only helps if the compiler asks for it. It doesn't if a `&` is in the way, and both
+        // can have the same code.
+        let needs_mut = diag.message.ends_with("is not mutable");
+        let fits = |l: &Lint| l.rule != "not-mutable" || l.fix.is_none() || needs_mut;
         let closest = advice
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.span.start == start || l.span.end == end)
+            .filter(|(_, l)| (l.span.start == start || l.span.end == end) && fits(l))
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
         // What the checker says about a `from` is exact, so other advice for the same place is about
@@ -270,43 +314,39 @@ fn with_errors(
         let from_fix = fix_from(program, &diag);
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
+        let repairs = repair.for_error(&diag);
         let mut lint = Lint::error("error", diag);
         if let Some(found) = found {
             lint.rule = found.rule;
             lint.help = found.help.or(lint.help);
             lint.fix = found.fix;
         }
+        if let ("missing-arm", Some(fix)) = (lint.rule, &mut lint.fix) {
+            repair.fill_arms(lint.span, fix);
+        }
         let ref_fix = fix_extra_ref(&tokens, &lint);
         lint.fix = lint.fix.or(from_fix).or(ref_fix);
+        lint.more = repairs;
+        if lint.fix.is_none() && !lint.more.is_empty() {
+            lint.fix = Some(lint.more.remove(0));
+        }
         // Both can know the same answer.
         lint.notes.retain(|note| lint.help.as_ref() != Some(note));
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    let comments = comments(src, &tokens);
     let removal = |l: &Lint| {
         let item = unused_item(program, l)?;
         Some(remove_item(src, item, l.span, &comments))
     };
     let removals: Vec<Option<Fix>> = lints.iter().map(removal).collect();
     for lint in lints.iter_mut().filter(|l| l.rule == "split-character") {
-        finish_slice(src, &tokens, lint);
+        finish_slice(src, &lines, lint);
     }
-    tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
     for lint in &mut lints {
-        let Some(mut fix) = lint.fix.take() else {
-            continue;
-        };
-        let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
-        let is_long = fix.edits.iter().any(has_lines);
-        let edits = fix.edits.into_iter();
-        let edits = edits.flat_map(|(span, text)| aim(src, &tokens, span, text));
-        fix.edits = edits.collect();
-        // A comment stays where it is, and what is left of these lines may not work with it there.
-        let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
-        if !is_long || parses(&apply(src, fix.edits.clone())) {
-            lint.fix = Some(fix);
-        }
+        lint.fix = lint.fix.take().and_then(|fix| aimed(src, &tokens, fix));
+        let more = std::mem::take(&mut lint.more).into_iter();
+        lint.more = more.filter_map(|fix| aimed(src, &tokens, fix)).collect();
     }
     for (lint, fix) in lints.iter_mut().zip(removals) {
         lint.fix = lint.fix.take().or(fix);
@@ -456,6 +496,18 @@ fn before_a_value(gone: &str, after: &str) -> bool {
     gone.ends_with(['&', '*', '-', '!', '(']) && !after.starts_with(char::is_whitespace)
 }
 
+/// The fix with edits that leave the comments and the parentheses alone, if that works.
+fn aimed(src: &str, tokens: &[Token], mut fix: Fix) -> Option<Fix> {
+    let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
+    let is_long = fix.edits.iter().any(has_lines);
+    let edits = fix.edits.into_iter();
+    let edits = edits.flat_map(|(span, text)| aim(src, tokens, span, text));
+    fix.edits = edits.collect();
+    // A comment stays where it is, and what is left of these lines may not work with it there.
+    let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
+    (!is_long || parses(&apply(src, fix.edits.clone()))).then_some(fix)
+}
+
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
 /// can be a comment between any two words. Both have to stay.
 fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, String)> {
@@ -540,6 +592,10 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
         let after = &src[span.end..];
         let before = &src[..span.start];
+        if src[span.start..span.end].starts_with(',') && !after.is_empty() {
+            // The space in front of the `}` in `{ a, b }` stays.
+            continue;
+        }
         if after.starts_with(spaces) {
             span.end += after.len() - after.trim_start_matches(spaces).len();
         } else if !before_a_value(&src[span.start..span.end], after) {
@@ -1210,6 +1266,21 @@ fn all() -> int fails str {
         }
     }
 
+    /// `sort` compares two items on hundreds of lines.
+    #[test]
+    fn one_wrong_call_is_one_error() {
+        let sort = "import \"std/collections\"\n\nstruct A { n: int }\n\nfn main() {\n    let mut xs = [A(n: 1)]\n    collections.sort(&mut xs)\n    collections.sort(&mut xs)\n}\n";
+        let (_, lints) = lints_in_first(&[("main.kr", sort)]);
+        let errors: Vec<&str> = lints.iter().map(|l| &l.message[..]).collect();
+        // The compiler checks each type once, and points at the first call.
+        assert_eq!(errors, ["cannot compare `A` and `A` with `<`"]);
+        let place = &sort[lints[0].span.start..];
+        assert!(
+            place.starts_with("collections.sort(&mut xs)\n    coll"),
+            "{place}"
+        );
+    }
+
     /// Nothing has to call an `auto fn close`, because it runs by itself.
     #[test]
     fn a_function_that_runs_by_itself_is_used() {
@@ -1314,6 +1385,18 @@ fn all() -> int fails str {
                 "a second list",
             ),
             (
+                "let mut v = str(\"a\")\n    for x in v.bytes() { if x == 97 { v.push('b') } }",
+                "a second text",
+            ),
+            (
+                "let mut v = str(\"a\")\n    for x in v.bytes()[..1] { if x == 97 { v.push('b') } }",
+                "a second text",
+            ),
+            (
+                "let mut v = str(\"a\")\n    for x in v[..1].bytes() { if x == 97 { v.push('b') } }",
+                "a second text",
+            ),
+            (
                 "let mut v = str(\"a\")\n    for x in v[..1] { v.push(x) }",
                 "a second text",
             ),
@@ -1341,6 +1424,11 @@ fn all() -> int fails str {
             let found = second.into_iter().find(|part| help.contains(part));
             assert_eq!(found.unwrap_or_default(), want, "{line}: {:?}", errors[0]);
         }
+        // This `bytes` makes a new list, so the loop doesn't read `v`. Here `p` is in the way.
+        let own = "struct Raw {\n    n: u8\n\n    fn bytes(&self) -> [u8] { return [self.n] }\n}\n\nfn main() {\n    let mut v = Raw(n: 1)\n    let p = &v\n    for x in v.bytes() { v = Raw(n: x) }\n    print(p.n)\n}\n";
+        let found = lints(own);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].rule != "changed-in-loop", "{found:?}");
     }
 
     /// Text can be compared with a view of text, and a loop without an end never gets further.
@@ -2327,6 +2415,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
+            include_str!("../tests/programs/bytes_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
@@ -2511,6 +2600,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -2693,6 +2783,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
@@ -2815,7 +2906,6 @@ fn use_all(l: L) {
             "fn f(us: &mut [U], u: &mut U) { for x in us { x = &mut *u; x.age = 1 } }\nfn main() {}",
             "fn main() { let mut us = [1]; let mut n = 1; for x in &mut us { x = &mut n; *x = 2 } }",
             "fn main() { let mut m = [1: 2]; let mut n = 1; for _, v in &mut m { v = &mut n; *v = 2 } }",
-            "fn main() { let u = U(age: 1, tags: []); let p = &u; p.age = 2 }",
             "fn main() { let mut o: int? = 1; let t = &mut o; let tt = &t; print(tt.take() else 0) }",
             "struct W {\n    n: int\n    fn eat(self) { self.n = 2 }\n}\nfn main() { W(n: 1).eat() }",
             "fn f(us: [&mut U]) { let p = &us[0].age; us[0].age = 2; print(*p) }\nfn main() { f([]) }",
@@ -2871,7 +2961,15 @@ fn use_all(l: L) {
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.slice(i, i + 1) else \"\"; print(c, t[i..i + 2]) }",
             "for i in 1..t.len() { if (t.byte(i - 1) else 0) == 58 { print(t[i..i + 1]) } }",
+            "for i in 0..t.len() { if t.bytes()[i] == 58 { print(t[i..i + 2]) } }",
+            "for i in 1..t.len() { if t.bytes()[i - 1] == 58 { print(t[i..i + 1]) } }",
+            "let b = t.bytes(); for i in 0..b.len() { if b[i] == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { print(t.bytes()[i..i + 1].len(), t[i..i + 2]) }",
+            "for i in 1..t.len() { let c = t.bytes().get(i - 1) else { return }; print(c, t[i..i + 1]) }",
             // These say nothing about the characters.
+            "let o = str(\"a\"); for i in 0..o.len() { print(o.bytes()[i], t[i..i + 1]) }",
+            "let b = [1, 2]; for i in 0..2 { print(b[i], t[i..i + 1]) }",
+            "for i in 0..t.len() { if !t.bytes().is_empty() { print(t[i..i + 1]) } }",
             "let o = str(\"a\"); for i in 0..t.len() { print(o.byte(i) else 0, t[i..i + 1]) }",
             "for i in 0..t.len() { print(i, t); if !t.is_empty() { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { print(t[i..i + 1]); print(t.byte(i) else 0) }",
@@ -2904,6 +3002,15 @@ fn use_all(l: L) {
             // Something looked at the character first.
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if (t.byte(i + 1) else 0) == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { if t.bytes()[i] < 128 { print(t[i..i + 1]) } }",
+            "for i in 0..t.len() { if t.bytes()[i + 1] == 58 { print(t[i..i + 2]) } }",
+            "for i in 0..t.len() { let c = t.bytes().get(i) else { return }; print(c, t[i..i + 1]) }",
+            "for i in 0..t.len() { let c = t.bytes().slice(i, i + 2) else { return }; print(c, t[i..i + 2]) }",
+            "for i in 0..t.len() { print(t.bytes()[i..i + 2].len(), t[i..i + 2]) }",
+            "for i in 0..t.len() { print(t.bytes()[i..].len(), t[i..i + 2]) }",
+            "let b = t.bytes(); for i in 0..b.len() { if b[i] == 58 { print(t[i..i + 1]) } }",
+            "let b = t.bytes(); for i in 0..b.len() { let c = b.get(i) else { return }; print(c, t[i..i + 1]) }",
+            "step: if self.text.bytes()[self.pos] == 58 { print(self.text[self.pos..self.pos + 1]) }; self.pos += 1",
             "for i in 0..t.len() { let c = t.slice(i, i + 2) else \"\"; print(c, t[i..i + 2]) }",
             "for i in 1..t.len() { let c = t.slice(i - 1, i + 2) else \"\"; print(c, t[i - 1..i - 1 + 3]) }",
             "for i in 2..t.len() { print(t.byte(i - 2) else 0, t[i - 2..i - 2 + \":\".len()]) }",
@@ -3213,6 +3320,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
+            include_str!("../tests/programs/bytes_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/values_refused.txt"),
