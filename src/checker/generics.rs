@@ -2520,7 +2520,7 @@ impl<'a> FnChecker<'a> {
         let by_trait = match self.by_trait(owner, member) {
             Ok(found) => found,
             Err(problem) => {
-                problem.into_iter().for_each(|found| self.report(found));
+                problem.into_iter().for_each(|found| self.report(*found));
                 return Some(ExprInfo::error());
             }
         };

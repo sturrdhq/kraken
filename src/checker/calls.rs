@@ -108,7 +108,7 @@ impl<'a> FnChecker<'a> {
                     }
                     Ok(None) => {}
                     Err(problem) => {
-                        problem.into_iter().for_each(|found| self.report(found));
+                        problem.into_iter().for_each(|found| self.report(*found));
                         self.check_args(args);
                         return ExprInfo::error();
                     }
@@ -599,7 +599,7 @@ impl<'a> FnChecker<'a> {
         let by_trait = match self.by_trait(name, member) {
             Ok(found) => found,
             Err(problem) => {
-                problem.into_iter().for_each(|found| self.report(found));
+                problem.into_iter().for_each(|found| self.report(*found));
                 self.check_args(args);
                 return ExprInfo::error();
             }
@@ -1964,7 +1964,7 @@ impl<'a> FnChecker<'a> {
         let by_trait = match self.method_by_trait(&recv.ty, method) {
             Ok(found) => found,
             Err(problem) => {
-                problem.into_iter().for_each(|found| self.report(found));
+                problem.into_iter().for_each(|found| self.report(*found));
                 self.check_args(args);
                 return ExprInfo::error();
             }
