@@ -719,3 +719,31 @@ fn main() {
     print(last)
 }
 //> cannot reassign `s` while it is borrowed
+
+=== a_change_before_a_break_with_a_pointer_into_a_new_list
+fn parts(t: &str) -> [&str] { return [t[..1], t[1..]] }
+
+fn main() {
+    let mut s = str("abc")
+    for p in &parts(&s) {
+        s = str("x")
+        print(p)
+        break
+    }
+}
+//> cannot reassign `s` while it is borrowed
+
+=== a_change_before_a_break_with_a_part_of_a_new_list
+fn parts(t: &str) -> [&str] { return [t[..1], t[1..]] }
+
+fn main() {
+    let mut s = str("abc")
+    let mut kept: [&str] = []
+    for p in parts(&s)[0..1] {
+        kept.push(p)
+        s = str("x")
+        break
+    }
+    print(kept)
+}
+//> cannot reassign `s` while it is borrowed
