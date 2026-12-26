@@ -66,9 +66,19 @@ static bool same(KrStrView a, KrStrView b) {
         kr_str_drop(&why);                                                               \
     } while (0)
 
+/* On a very busy computer with a slow disk, waiting for a minute was too short. */
+#define OPEN_MS 300000
+
 static KrDb open_db(const char* path) {
     KrDb db;
-    OK(kr_db_open(view(path), 60000, &db, &why));
+    KrStr why;
+    int64_t start = kr_time_timer_ns();
+    int err = kr_db_open(view(path), OPEN_MS, &db, &why);
+    if (err != 0) {
+        fprintf(stderr, "FAILED: open %s after %lld ms: %d %.*s\n", path,
+                (long long)((kr_time_timer_ns() - start) / 1000000), err, (int)why.len, (const char*)why.ptr);
+        exit(1);
+    }
     return db;
 }
 
@@ -115,7 +125,7 @@ static void opening(void) {
     CHECK(number(db, "PRAGMA synchronous") == 1, "synchronous");
     CHECK(number(db, "PRAGMA foreign_keys") == 1, "foreign keys");
     CHECK(number(db, "PRAGMA trusted_schema") == 0, "trusted schema");
-    CHECK(number(db, "PRAGMA busy_timeout") == 60000, "waiting time");
+    CHECK(number(db, "PRAGMA busy_timeout") == OPEN_MS, "waiting time");
     OK(kr_db_exec(db, S("CREATE TABLE t(a); INSERT INTO t VALUES (7)"), &why));
     kr_db_drop(&db);
     CHECK(db.open == NULL && !exists("a.db-wal"), "a dropped connection");
