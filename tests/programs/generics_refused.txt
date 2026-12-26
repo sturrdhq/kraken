@@ -684,3 +684,9 @@ fn main() {
     print(x)
 }
 //> ambiguous `else` on `i64? fails str`
+
+=== unknown_type_in_a_generic_type
+struct Big[T] { xs: [T] }
+fn f[T](x: int) -> int { return x }
+fn main() { print(f[Big[xs]](1)) }
+//> cannot find type `xs`

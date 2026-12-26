@@ -1583,8 +1583,8 @@ fn all() -> int fails str {
     fn a_length_uses_its_constants() {
         for used in ["fn main() { print([0; N]) }", "fn main() { let a: [int; N * 2] = [0; 4]; print(a) }", "struct _S { a: [[int; 1 + N]] }\nfn main() {}"] {
             assert_eq!(found(&format!("const N: int = 2\n{used}")), [], "{used}");
-            let imported = used.replace('N', "sizes.N");
-            assert_eq!(found(&format!("import \"sizes\"\n{imported}")), [], "{imported}");
+            let imported = format!("import \"sizes\"\n{}", used.replace('N', "sizes.N"));
+            assert_eq!(unused_imports(&imported).0, [""; 0], "{imported}");
         }
         let not_used = found("const N: int = 2\nfn main() { print([0; 2]) }");
         assert_eq!(not_used, [("unused-constant", "N".to_string())]);

@@ -64,8 +64,11 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 }
 
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
-/// too, and says more. Never leaves the list empty.
+/// too, and says more. Also leaves out the same mistake at the same place, because some types are worked
+/// out twice. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
+    let mut seen = HashSet::new();
+    diagnostics.retain(|d| seen.insert((d.span, d.message.clone())));
     let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);

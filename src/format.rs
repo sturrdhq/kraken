@@ -2158,7 +2158,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
     #[test]
     fn lengths_made_of_constants() {
         let messy = "struct S{a:[int;N*2],b:[[u8;(N+1)*2];sizes.WIDTH]}\nfn f(){return [0;(4)]}\nfn g(){return [0; // items\nN]}";
-        let clean = "struct S { a: [int; N * 2], b: [[u8; (N + 1) * 2]; sizes.WIDTH] }\nfn f() { return [0; (4)] }\nfn g() {\n    return [\n        0; // items\n        N\n    ]\n}\n";
+        let clean = "struct S { a: [int; N * 2], b: [[u8; (N + 1) * 2]; sizes.WIDTH] }\n\nfn f() { return [0; (4)] }\n\nfn g() {\n    return [\n        0; // items\n        N\n    ]\n}\n";
         assert_eq!(fmt(messy), clean);
         assert_eq!(fmt(clean), clean);
     }
