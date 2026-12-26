@@ -1,0 +1,83 @@
+import { Set } from "std/collections"
+
+/// Has nothing in it, but says when it goes away.
+struct Bell {
+    auto fn close(self) { print("ring") }
+}
+
+struct Empty {}
+
+fn show(name: &str, n: usize) { print(name, n) }
+
+fn new_one(bell: &mut Bell) { *bell = Bell() }
+
+fn bells() {
+    let mut m: [int: Bell] = [:]
+    for i in 0..3 { m[i] = Bell() }
+    show("three", m.len())
+    m[1] = Bell()
+    show("replaced", m.len())
+    new_one(&mut m[1])
+    show("through a reference", m.len())
+    let was_there = m.remove(2).is_some()
+    print("removed", was_there)
+    let taken = m.remove(0) else { return }
+    show("taken", m.len())
+    let kept = taken
+    print("missing", m.remove(7).is_some())
+}
+
+fn texts() {
+    let mut m: [str: Bell] = [:]
+    for i in 0..20 { m[f"a key on the heap, number {i}"] = Bell() }
+    show("twenty", m.len())
+    m = [:]
+    show("cleared", m.len())
+}
+
+fn empties() {
+    let mut m: [str: Empty] = [:]
+    m[str("one")] = Empty()
+    m[str("two")] = Empty()
+    let other = m.copy()
+    print(m == other, m.len(), m.contains("one"), m.get("three").is_none(), m.get("two").is_some())
+    m[str("three")] = Empty()
+    print(m == other)
+    let mut n = 0
+    for key, value in m { n += key.len() as int }
+    print(n)
+    if m.remove("one").is_some() { print("gone", m.len()) }
+}
+
+fn sets() {
+    let mut s: Set[str] = Set.new()
+    for i in 0..1000 { s.insert(f"text {i % 300}") }
+    print(
+        s.len(),
+        s.insert(str("text 5")),
+        s.insert(str("new")),
+        s.contains("new"),
+        s.remove("new"),
+        s.remove("new"),
+    )
+    let big = Set.of(&[1, 2, 3, 3])
+    let small = Set.of(&[3, 4])
+    print(
+        big.len(),
+        big.union(&small).len(),
+        big.intersection(&small).len(),
+        big.difference(&small).len(),
+    )
+    print(big == Set.of(&[3, 2, 1]), Set.of(&[1, 2]).is_subset(&big))
+}
+
+fn main() {
+    print("bells")
+    bells()
+    print("texts")
+    texts()
+    print("empties")
+    empties()
+    print("sets")
+    sets()
+}
