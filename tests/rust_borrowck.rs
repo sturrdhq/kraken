@@ -11,14 +11,18 @@ const FILES: [(&str, &str, [usize; 3]); 4] = [
     (
         "borrowck",
         include_str!("rust_borrowck/borrowck.txt"),
-        [197, 280, 292],
+        [201, 287, 301],
     ),
     (
         "moves",
         include_str!("rust_borrowck/moves.txt"),
-        [38, 52, 52],
+        [38, 52, 54],
     ),
-    ("nll", include_str!("rust_borrowck/nll.txt"), [98, 110, 125]),
+    (
+        "nll",
+        include_str!("rust_borrowck/nll.txt"),
+        [104, 114, 130],
+    ),
     (
         "regions",
         include_str!("rust_borrowck/regions.txt"),

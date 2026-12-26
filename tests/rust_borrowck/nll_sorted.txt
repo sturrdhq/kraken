@@ -1,7 +1,7 @@
 All 375 programs of tests/ui/nll in rust-lang/rust, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, sorted by
 reading them. A program with several functions counts as possible if a function that shows its subject can be written.
 
-== 100: written in Kraken, in nll.txt
+== 106: written in Kraken, in nll.txt
 borrow-use-issue-46875
 borrowed-local-error
 borrowed-match-issue-45045
@@ -26,6 +26,7 @@ issue-16223
 issue-21232-partial-init-and-erroneous-use
 issue-21232-partial-init-and-use
 issue-22323-temp-destruction
+issue-27868
 issue-30104
 issue-30438-a
 issue-30438-b
@@ -37,6 +38,7 @@ issue-45696-scribble-on-boxed-borrow
 issue-46589
 issue-47388
 issue-47470
+issue-48070
 issue-48803
 issue-50461-used-mut-from-moves
 issue-51191
@@ -50,6 +52,10 @@ issue-52669
 issue-52742
 issue-53773
 issue-53807
+issue-54382-use-span-of-tail-of-block
+issue-54556-stephaneyfx
+issue-54556-temps-in-tail-diagnostic
+issue-54556-used-vs-unused-tails
 issue-54556-wrap-it-up
 issue-55344
 issue-57989
@@ -355,16 +361,6 @@ match-guards-partially-borrow
 polonius/nll-problem-case-3-issue-68934
 user-annotations/issue-54570-bootstrapping
 
-== 8: a block, a loop or an assignment as a value
-assign-while-to-immutable
-issue-27868
-issue-48070
-issue-54382-use-span-of-tail-of-block
-issue-54556-niconii
-issue-54556-stephaneyfx
-issue-54556-temps-in-tail-diagnostic
-issue-54556-used-vs-unused-tails
-
 == 7: raw pointers, unsafe, union
 drop-may-dangle
 issue-45157
@@ -393,6 +389,10 @@ issue-75777
 issue-45696-no-variant-box-recur
 polonius/array-literal-index-oob-2024
 promoted-liveness
+
+== 2: a loop or an `if let` as a value
+assign-while-to-immutable
+issue-54556-niconii
 
 == 1: macros, no_core
 decl-macro-illegal-copy

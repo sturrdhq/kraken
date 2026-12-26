@@ -680,17 +680,49 @@ fn f05() {
     touch(&x)                           //= E0382 `x` was already moved
 }
 
+fn f10() {
+    let x = str("hi")
+    let _y = Foo(f: x.copy())
+    touch(&x)
+}
+
+fn f20() {
+    let x = str("hi")
+    let _y = Foo(f: (x).copy())
+    touch(&x)
+}
+
+fn f30() {
+    let x = str("hi")
+    let _y = Foo(f: ((x)).copy())
+    touch(&x)
+}
+
+fn f40() {
+    let x = str("hi")
+    let _y = Foo(f: (((((((x)).copy()))))))
+    touch(&x)
+}
+
 fn main() {
     f00()
     f05()
+    f10()
+    f20()
+    f30()
+    f40()
 }
+//> hi
+//> hi
+//> hi
+//> hi
 //> hi
 //> hi
 
 === moves-based-on-type-exprs.rs
-# Without tuples and guards. An `if` or a `match` as a value is `? :` here, so `f30` and `f40` have both texts in the
-# original, and one each here.
+# Without tuples and guards, and with an enum in `f40`, because `when` needs one.
 struct Foo { f: str }
+enum Cond { True, False }
 
 fn touch(a: &str) {
     print(a)
@@ -717,19 +749,23 @@ fn f21() {
 fn f30(cond: bool) {
     let x = str("hi")
     let y = str("ho")
-    let _z = cond ? x : y                   //-
-    let _z = cond ? x.copy() : y.copy()     //+
-    touch(&x)                               //= E0382 `x` may have already been moved
-    touch(&y)                               //+
+    let _z = if cond { x } else { y }                   //-
+    let _z = if cond { x.copy() } else { y.copy() }     //+
+    touch(&x)                                           //= E0382 `x` may have already been moved
+    touch(&y)                                           //= E0382 `y` may have already been moved
 }
 
-fn f40(cond: bool) {
+fn f40(cond: Cond) {
     let x = str("hi")
     let y = str("ho")
-    let _z = cond ? x : y                   //-
-    let _z = cond ? x.copy() : y.copy()     //+
-    touch(&x)                               //+
-    touch(&y)                               //= E0382 `y` may have already been moved
+    let _z = when cond {
+        True { x }                  //-
+        False { y }                 //-
+        True { x.copy() }           //+
+        False { y.copy() }          //+
+    }
+    touch(&x)                       //= E0382 `x` may have already been moved
+    touch(&y)                       //= E0382 `y` may have already been moved
 }
 
 fn f70() {
@@ -771,7 +807,7 @@ fn main() {
     f10()
     f21()
     f30(true)
-    f40(false)
+    f40(Cond.False)
     f70()
     f80()
     f100()

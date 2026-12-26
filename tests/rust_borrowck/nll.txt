@@ -25,7 +25,6 @@ fn main() {
 //> 7
 
 === borrowed-local-error.rs
-# A block has no value in Kraken, so `x` has another pointer first.
 struct One { n: int }
 
 fn gimme(x: &One) -> &int {
@@ -33,13 +32,11 @@ fn gimme(x: &One) -> &int {
 }
 
 fn main() {
-    let first = One(n: 1)
-    let mut x = gimme(&first)
     let v = One(n: 22)          //+
-    {
+    let x = gimme({             //= E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
         let v = One(n: 22)      //-
-        x = gimme(&v)           //= E0597 cannot assign a shorter-lived borrow into `x`
-    }
+        &v
+    })
     print(*x)
 }
 //> 22
@@ -84,7 +81,6 @@ fn main() {
 //> 1
 
 === borrowed-temporary-error.rs
-# A block has no value in Kraken, so `x` has another pointer first.
 struct One { n: int }
 
 fn gimme(x: &One) -> &int {
@@ -92,15 +88,13 @@ fn gimme(x: &One) -> &int {
 }
 
 fn main() {
-    let first = One(n: 1)
-    let mut x = gimme(&first)
     let one = One(n: 22)        //+
-    {
+    let x = gimme({             //= E0716 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
         let v = 22
-        x = gimme(&One(n: v))   //! E0716 cannot assign a shorter-lived borrow into `x`
-        x = gimme(&one)         //+
-        print(v)
-    }
+        &One(n: v)              //-
+        print(v)                //+
+        &one                    //+
+    })
     print(*x)
 }
 //> 22
@@ -143,26 +137,37 @@ fn main() {
 //> 1
 
 === cannot-move-block-spans.rs
-# In the original each mistake is also in a block, in an `unsafe` block and in a loop with a value: 9 in all. Those have
-# no value in Kraken, so 2 are left.
+# Without the `unsafe` blocks and the loops with a value.
 fn deref(r: &str) {
-    let x: str = *r     //! E0507 cannot move `str` through a pointer
-    let x = r.copy()    //+
+    let x = { *r }              //! E0507 cannot move `str` through a pointer
+    let x = { r.copy() }        //+
     print(x)
 }
 
 fn index(arr: [str; 2]) {
-    let x = arr[0]          //! E0508 cannot move `str` out of a container
-    let x = arr[0].copy()   //+
+    let x = { arr[0] }          //! E0508 cannot move `str` out of a container
+    let x = { arr[0].copy() }   //+
+    print(x)
+}
+
+fn additional_statement_cases(r: &str) {
+    let x = {
+        let mut u = 0
+        u += 1
+        *r                      //! E0507 cannot move `str` through a pointer
+        r.copy()                //+
+    }
     print(x)
 }
 
 fn main() {
     deref(&str("a"))
     index([str("b"), str("c")])
+    additional_statement_cases(&str("d"))
 }
 //> a
 //> b
+//> d
 
 === capture-ref-in-struct.rs
 # Rust names the line with `&y`, and Kraken the next one, which stores it.
@@ -384,8 +389,8 @@ fn main() {
 //> 3
 
 === get_default.rs
-# Safe at `//?`: the program comes to that line only if nothing uses the pointer any more. Polonius, the newer checker of
-# Rust, accepts it.
+# Safe at `//?`: the program comes to that line only if nothing uses the pointer any more. Polonius, the newer checker
+# of Rust, accepts it.
 struct Map {
     s: str?
 
@@ -725,7 +730,7 @@ fn main() {
 //> [T(s: Borrowed([S(name: Borrowed("Test1")), S(name: Borrowed("Test2"))])), T(s: Borrowed([S(name: Borrowed("Test3")), S(name: Borrowed("Test4"))]))]
 
 === issue-45696-long-live-borrows-in-boxes.rs
-# A box around a pointer or a tuple is a struct here.
+# A box around a pointer or a tuple is a struct here. Without the function with two boxes around one pointer.
 struct One { a: &mut int }
 struct Two { a: &mut int, b: &mut int }
 struct Three { t: Two, c: &mut int }
@@ -965,6 +970,7 @@ fn main() {
 //> 413
 
 === issue-51191.rs
+# Kraken has no `mut self`, so `mtbl` moves it into a variable.
 struct Struct {
     n: int
 
@@ -984,9 +990,18 @@ struct Struct {
         print(me.n)                 //+
     }
 
+    fn mtbl(self) {
+        let mut me = self
+        (&mut me).bar()
+        print(me.n)
+    }
+
     fn immref(&self) {              //-
     fn immref(&mut self) {          //+
-        self.bar()                  //= E0596 cannot call `.bar()` through a read-only `&` borrow
+        let me = &mut self          //! E0596 cannot borrow `self` as `&mut` because it is not mutable
+        let mut this = &mut *self   //+
+        let me = &mut this          //+
+        me.bar()                    //= E0596 cannot call `.bar()` through a read-only `&` borrow
     }
 
     fn mtblref(&mut self) {
@@ -1002,9 +1017,11 @@ fn main() {
     s.immref()
     s.mtblref()
     print(s.n)
+    s.copy().mtbl()
     s.imm()
 }
 //> 7
+//> 8
 //> 8
 
 === issue-51345-2.rs
@@ -1059,6 +1076,18 @@ fn call_2(text: &mut str) {
     finish_2(&mut s).push_str("c")      //+
 }
 
+fn finish_3(s: S) -> &mut str {         //-
+fn finish_3(s: &mut S) -> &mut str {    //+
+    let p: &mut str = s.url             //! E0713 cannot move a field out of `S` because it has `auto fn close(self)`
+    let p: &mut str = &mut *s.url       //+
+    return p
+}
+fn call_3(text: &mut str) {
+    let mut s = S(url: text)
+    finish_3(s).push_str("d")           //-
+    finish_3(&mut s).push_str("d")      //+
+}
+
 fn finish_4(s: S) -> &mut str {         //-
 fn finish_4(s: &mut S) -> &mut str {    //+
     let p = s.url                       //! E0509 cannot move a field out of `S` because it has `auto fn close(self)`
@@ -1067,18 +1096,19 @@ fn finish_4(s: &mut S) -> &mut str {    //+
 }
 fn call_4(text: &mut str) {
     let mut s = S(url: text)
-    finish_4(s).push_str("d")           //-
-    finish_4(&mut s).push_str("d")      //+
+    finish_4(s).push_str("e")           //-
+    finish_4(&mut s).push_str("e")      //+
 }
 
 fn main() {
     let mut text = str("a")
     call_1(&mut text)
     call_2(&mut text)
+    call_3(&mut text)
     call_4(&mut text)
     print(text)
 }
-//> abcd
+//> abcde
 
 === issue-52086.rs
 # The original has the mistake twice, for Rc and for Arc. Kraken has only `Shared`.
@@ -1116,6 +1146,14 @@ fn foo(x: &int) -> &int {
     return x            //+
 }
 
+fn baz(x: &(&int)) -> &(&int) {
+    let y = 22
+    let p = &y
+    return &p           //! E0515 cannot return a borrow of local variable `p`
+    print(*p)           //+
+    return x            //+
+}
+
 fn foobazbar(x: int, y: &int) -> &int {
     let z = 22
     return &z           //! E0515 cannot return a borrow of local variable `z`
@@ -1150,6 +1188,8 @@ fn main() {
     let c = 3
     let t = Test(n: 4)
     print(*t.bar(&a), *foo(&a), *foobazbar(1, &a), *foobar(&a), *foobaz(&a, &b), *foobarbaz(&a, &b, &c))
+    let p = &a
+    print(**baz(&p))
 }
 //> 23
 //> 22
@@ -1158,6 +1198,8 @@ fn main() {
 //> 24
 //> 25
 //> 4 1 1 1 1 3
+//> 22
+//> 1
 
 === issue-52534-2.rs
 # `y` has a value from the start.
@@ -1316,8 +1358,8 @@ fn main() {
 //> 1
 
 === issue-62007-assign-const-index.rs
-# Rust names both lines with `at[0]`, and Kraken the third too. A pointer can't be moved out of an array, so the repaired
-# program gets only one list.
+# Rust names both lines with `at[0]`, and Kraken the third too. A pointer can't be moved out of an array, so the
+# repaired program gets only one list.
 struct List[T] { value: T, next: List[T]? }
 
 fn to_refs[T](list: [&mut List[T]; 2]) -> [&mut T] {        //-
@@ -1811,6 +1853,7 @@ fn main() {
 //> [1]
 
 === assignment-kills-loans.rs
+# Kraken has no Box, so the two functions with one would be the same as the first and the second.
 struct List[T] { value: T, next: List[T]? }
 struct One[T] { a: &mut List[T] }
 struct Two[T] { one: One[T] }
@@ -2012,6 +2055,265 @@ fn main() {
     print(thing.n)
 }
 //> 3
+
+=== issue-27868.rs
+# Kraken has no `+=` of one's own, so a method does it.
+struct MyVec {
+    items: [int]
+
+    auto fn close(self) {
+        print("Being dropped.")
+    }
+
+    fn add(&mut self, elem: int) {
+        self.items.push(elem)
+    }
+}
+
+fn main() {
+    let mut vecvec = [MyVec(items: [0])]
+    let mut one = MyVec(items: [1])         //+
+    one.add({ vecvec = []; 0 })             //+
+    vecvec[0].add({ vecvec = []; 0 })       //! E0506 cannot reassign `vecvec` while it is borrowed
+    print("end")
+}
+//> Being dropped.
+//> end
+//> Being dropped.
+
+=== issue-48070.rs
+enum Which { First, Second, Third }
+
+struct Foo {
+    x: int
+
+    fn twiddle(&mut self) -> &mut Foo {
+        return self
+    }
+
+    fn twaddle(&mut self) -> &mut Foo {
+        return self
+    }
+
+    fn emit(&mut self) {
+        self.x += 1
+    }
+}
+
+fn main() {
+    let mut foo = Foo(x: 0)
+    for which in [Which.First, Which.Second, Which.Third] {
+        (when which {
+            First { &mut foo }
+            Second { foo.twiddle() }
+            Third { foo.twaddle() }
+        }).emit()
+    }
+    print(foo.x)
+}
+//> 3
+
+=== issue-54382-use-span-of-tail-of-block.rs
+# Safe at `//?`: nobody uses the value, and Kraken closes it at the end of its line, before the variables of both
+# blocks. Rust gives it to the outer block first.
+struct D {
+    name: str
+
+    auto fn close(self) {
+        print("dropping", self.name)
+    }
+
+    fn next(&self, other: &D) -> Next from other {
+        return Next(d: other)
+    }
+}
+
+struct Next {
+    d: &D
+
+    auto fn close(self) {
+        print("dropping the one of", self.d.name)
+    }
+}
+
+fn side_effects() { }
+
+fn main() {
+    {
+        let thing1 = D(name: str("thing1"))
+        {
+            let _thing2 = D(name: str("thing2"))
+            side_effects()
+            D(name: str("other")).next(&thing1)     //? E0597
+        }
+    }
+    print("end")
+}
+//> dropping the one of thing1
+//> dropping other
+//> dropping thing2
+//> dropping thing1
+//> end
+
+=== issue-54556-stephaneyfx.rs
+# With a struct of its own for the closure in `map`. Safe at `//?`: `map(rows)` is closed at the end of its statement,
+# before `stmt`. That is so in Rust from edition 2024 on, which accepts this line too.
+struct Statement {
+    names: [str]
+
+    auto fn close(self) {
+        print("closed Statement")
+    }
+}
+
+struct Rows {
+    stmt: &Statement
+
+    auto fn close(self) {
+        print("closed Rows of", self.stmt.names)
+    }
+}
+
+struct Map {
+    rows: Rows
+
+    fn next(&self) -> str? {
+        return self.rows.stmt.names[0].copy()
+    }
+}
+
+fn map(rows: Rows) -> Map {
+    return Map(rows: rows)
+}
+
+fn get_names() -> str? {
+    let stmt = Statement(names: [str("a")])
+    let rows = Rows(stmt: &stmt)
+    return map(rows).next()     //? E0597
+}
+
+fn main() {
+    print(get_names())
+}
+//> closed Rows of ["a"]
+//> closed Statement
+//> "a"
+
+=== issue-54556-temps-in-tail-diagnostic.rs
+# Safe at `//?`: `D(..)` is closed at the end of its statement, before the variables of the block. That is so in Rust
+# from edition 2024 on, which accepts these lines too. In edition 2021 it is closed after them.
+struct Thing {
+    name: str
+
+    auto fn close(self) {
+        print("dropping", self.name)
+    }
+}
+
+struct D {
+    t: &Thing
+
+    auto fn close(self) {
+        print("dropping D of", self.t.name)
+    }
+
+    fn end(&self) { }
+}
+
+fn main() {
+    {
+        let thing1 = Thing(name: str("thing1"))
+        D(t: &thing1).end()     //? E0597
+    }
+}
+//> dropping D of thing1
+//> dropping thing1
+
+=== issue-54556-used-vs-unused-tails.rs
+# Safe at `//?`: `D(..)` is closed at the end of its statement, before the variables of the block. That is so in Rust
+# from edition 2024 on, which accepts these lines too. In edition 2021 it is closed after them. Without two lines that
+# differ only in a `;`.
+struct Thing {
+    name: str
+
+    auto fn close(self) {
+        print("dropping", self.name)
+    }
+}
+
+struct D {
+    t: &Thing
+
+    auto fn close(self) {
+        print("dropping D of", self.t.name)
+    }
+
+    fn end(&self) -> str {
+        return f"End({self.t.name})"
+    }
+
+    fn unit(&self) { }
+}
+
+fn thing(name: &str) -> Thing {
+    return Thing(name: str(name))
+}
+
+fn main() {
+    { let t1 = thing("1"); D(t: &t1).end() }                      //? E0597
+
+    { { let t1 = thing("2"); D(t: &t1).end() } }                  //? E0597
+
+    let _ = { let t1 = thing("3"); D(t: &t1).end() }              //? E0597
+
+    let x = { let t1 = thing("4"); D(t: &t1).end() }              //? E0597
+
+    let x2 = { let t1 = thing("5"); let x = D(t: &t1).end(); x }
+
+    let mut y = str("")
+    y = { let t1 = thing("6"); D(t: &t1).end() }                  //? E0597
+
+    y = { let t1 = thing("7"); let x = D(t: &t1).end(); x }
+
+    f_param_ref(thing("8"))
+    f_local_ref()
+    print(x, x2, y, f())
+}
+
+fn f_param_ref(t1: Thing) {
+    D(t: &t1).unit()
+}
+
+fn f_local_ref() {
+    let t1 = thing("9")
+    D(t: &t1).unit()                                              //? E0597
+}
+
+fn f() -> str {
+    let t1 = thing("10")
+    return D(t: &t1).end()                                        //? E0597
+}
+//> dropping D of 1
+//> dropping 1
+//> dropping D of 2
+//> dropping 2
+//> dropping D of 3
+//> dropping 3
+//> dropping D of 4
+//> dropping 4
+//> dropping D of 5
+//> dropping 5
+//> dropping D of 6
+//> dropping 6
+//> dropping D of 7
+//> dropping 7
+//> dropping D of 8
+//> dropping 8
+//> dropping D of 9
+//> dropping 9
+//> dropping D of 10
+//> dropping 10
+//> End(4) End(5) End(7) End(10)
 
 === iterating-updating-cursor-issue-108704.rs
 # Safe at `//?`: the program comes to that line only if nothing uses the pointer any more. The original calls it a known
@@ -2243,8 +2545,8 @@ fn main() {
 //> 1 4
 
 === nll-problem-case-2-issue-92038.rs
-# Safe at `//?`: the program comes to that line only if nothing uses the pointer any more. Polonius, the newer checker of
-# Rust, accepts it.
+# Safe at `//?`: the program comes to that line only if nothing uses the pointer any more. Polonius, the newer checker
+# of Rust, accepts it.
 fn reborrow(a: &mut int) -> &mut int {
     let b = &mut *a
     if *b > 0 { return b }
@@ -2651,13 +2953,19 @@ fn implied_bounds_subset(x: &(&mut int)) -> &int {
     return &**x
 }
 
+fn transitively_valid_subset(_x: &(&int), y: &int) -> &int from _x, y {
+    return y
+}
+
 fn main() {
     let mut n = 3
-    print(*missing_subset(&1, &2), *valid_subset(&1, &2))
-    let p = &mut n
-    print(*implied_bounds_subset(&p))
+    let one = 1
+    let p = &one
+    print(*missing_subset(&1, &2), *valid_subset(&1, &2), *transitively_valid_subset(&p, &2))
+    let q = &mut n
+    print(*implied_bounds_subset(&q))
 }
-//> 2 2
+//> 2 2 2
 //> 3
 
 === process_or_insert_default.rs
@@ -2687,7 +2995,6 @@ fn main() {
 //> true 3
 
 === promoted-bounds.rs
-# A block has no value in Kraken, so `ptr` has another pointer first.
 fn shorten_lifetime(a: &int, b: &int) -> &int from a, b {
     if *a < *b { return a }
     return b
@@ -2697,16 +3004,16 @@ fn main() {
     let promoted_fn_item_ref = shorten_lifetime
     let five = 5
     let a = &five
-    let mut ptr = a
     let l = 3                               //+
-    {
+    let ptr = {                             //= E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
         let l = 3                           //-
         let b = &l
-        ptr = promoted_fn_item_ref(a, b)    //= E0597 cannot assign a shorter-lived borrow into `ptr`
+        let c = promoted_fn_item_ref(a, b)
+        c
     }
-    print(*ptr)
+    print("ptr =", *ptr)
 }
-//> 3
+//> ptr = 3
 
 === rc-loop.rs
 # Rust makes the new handle first, and then `n` isn't needed any more. In Kraken this needs a line of its own.

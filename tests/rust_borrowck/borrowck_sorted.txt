@@ -1,7 +1,7 @@
 All 509 programs of tests/ui/borrowck in rust-lang/rust, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, sorted by
 reading them. A program with several functions counts as possible if a function that shows its subject can be written.
 
-== 204: written in Kraken, in borrowck.txt
+== 208: written in Kraken, in borrowck.txt
 access-mode-in-closures
 already-borrowed-as-mutable-if-let-133941
 array-disjoint-borrows-issue-135671
@@ -93,6 +93,7 @@ borrowck-pat-enum
 borrowck-pat-reassign-binding
 borrowck-pat-reassign-no-binding
 borrowck-reborrow-from-mut
+borrowck-reborrow-from-shorter-lived-andmut
 borrowck-ref-mut-of-imm
 borrowck-reinit
 borrowck-report-with-custom-diagnostic
@@ -125,6 +126,7 @@ clone-span-on-try-operator
 copy-suggestion-region-vid
 drop-in-loop
 enum-variants-share-field-name
+format-args-temporary-scopes
 immut-function-arguments
 immutable-arg
 immutable-borrow-prevents-mut-method
@@ -159,6 +161,7 @@ issue-85581
 issue-85765
 issue-91206
 issue-92015
+let_underscore_temporary
 move-error-in-promoted-2
 move-in-pattern-mut-in-loop
 move-in-pattern-mut
@@ -180,6 +183,7 @@ return-ref-to-temporary
 rvalue-borrow-scope-error
 rvalue-lifetime-match-equivalence-7660
 self-field-consume-with-drop-type
+slice-index-bounds-check-invalidation
 string-borrowing-pattern-matching-11869
 string-literal-match-patterns-11869
 struct-field-move-with-drop-borrow
@@ -508,8 +512,7 @@ move-error-snippets
 multiple-mutable-borrows-error-65131
 span-semicolon-issue-139049
 
-== 6: lifetimes that `from` can't say
-borrowck-reborrow-from-shorter-lived-andmut
+== 5: lifetimes that `from` can't say
 fn-ptr-lifetime-mismatch-with-impl-trait-arg
 ice-on-non-ref-sig-ty
 mut-borrow-in-loop
@@ -533,11 +536,6 @@ refcell-borrow-comparison-12033
 borrowck-struct-update-with-dtor
 fsu-moves-and-copies
 ownership-struct-update-moved-error
-
-== 3: a block, a loop or an assignment as a value
-format-args-temporary-scopes
-let_underscore_temporary
-slice-index-bounds-check-invalidation
 
 == 1: `super let`
 super-let-lifetime-and-drop

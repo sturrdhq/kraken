@@ -23,9 +23,9 @@ accept the repaired one.
 | `//+` | only in the repaired program | |
 | `//? E0499` | in both | Rust refuses this line, and Kraken accepts it: the lines with `#` say why it is safe |
 
-The code is the one that `rustc` 1.93.0 gives, and the text is the error of Kraken. `OK` instead of a code means that
-Rust accepts the line, and `-` that Rust refuses it with an error that has no code ("lifetime may not live long
-enough"). If Kraken has two errors in one line, ` | ` stands between them.
+The code is the one that `rustc` 1.93.0 gives with edition 2021, and the text is the error of Kraken. `OK` instead of a
+code means that Rust accepts the line, and `-` that Rust refuses it with an error that has no code ("lifetime may not
+live long enough"). If Kraken has two errors in one line, ` | ` stands between them.
 
 Marks belong together if there is no empty line between them. If there are several mistakes without an empty line
 between them, the marks have a number, such as `//!2`. One mistake can have errors in several lines, mostly in a loop:
@@ -39,13 +39,15 @@ for a `Vec`. The programs with two parts of one item in `borrowck.txt` compare w
 
 Rust refuses, and Kraken accepts (`//?`). All of these programs ran with AddressSanitizer without an error.
 
-- Almost all in `nll.txt`: a function borrows something, returns the pointer on one way, and uses the thing itself on
-  the other. Rust counts it as borrowed on both ways. The tests of Rust call that a known bug, and Polonius, its newer
+- Most in `nll.txt`: a function borrows something, returns the pointer on one way, and uses the thing itself on the
+  other. Rust counts it as borrowed on both ways. The tests of Rust call that a known bug, and Polonius, its newer
   checker, accepts most of these programs.
 - `v[v.len() - 1] = 1`: Kraken reads the index before the list changes. Rust accepts that for an array and refuses it
   for a `Vec`.
 - A `&mut` given to a generic function, or to a `for`: Kraken borrows it only for the call or the loop, and Rust moves
   it.
+- A new value in the last line of a block or a function, such as `{ let t = thing(); look(&t).end() }`: Kraken closes it
+  before the variables of the block. Rust does the same from edition 2024 on, and closes it after them in edition 2021.
 
 Rust accepts, and Kraken refuses (`OK`). These programs are safe, and the repaired program shows the way that Kraken
 accepts.
@@ -57,7 +59,6 @@ accepts.
 - Two parts of one item in an array or a slice, borrowed at the same time.
 - A pointer to a value in a block is stored in a variable outside, and nobody reads that variable after the block.
   Kraken wants the value to live as long as the variable.
-- A method with `&mut self` on a value without a name, such as `new(1).inc()`.
 
 `OK` also stands at a line that Kraken names in addition to the one that Rust names.
 

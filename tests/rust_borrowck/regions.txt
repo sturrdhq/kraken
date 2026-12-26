@@ -3,7 +3,8 @@ From github.com/rust-lang/rust, folder tests/ui/regions, commit 4fe83d837d4fb63f
 Copyright (c) The Rust Project Contributors. MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE.
 
 === init-res-into-things.rs
-# Kraken has no Cell: the counter is changed through a `&mut`.
+# Kraken has no Cell: the counter is changed through a `&mut`. It has no Box either, so
+# `test_unique_rec` would be the same as `test_rec`. The tuple is a struct.
 struct R {
     i: &mut int
 
@@ -13,6 +14,7 @@ struct R {
 }
 
 struct BoxR { x: R }
+struct Tuple { r: R, n: int }
 enum T { T0(R), Nothing }
 
 fn test_rec() {
@@ -27,6 +29,12 @@ fn test_tag() {
     print(i)
 }
 
+fn test_tup() {
+    let mut i = 0
+    { let _a = Tuple(r: R(i: &mut i), n: 0) }
+    print(i)
+}
+
 fn test_unique() {
     let mut i = 0
     { let _a = R(i: &mut i) }
@@ -36,16 +44,18 @@ fn test_unique() {
 fn main() {
     test_rec()
     test_tag()
+    test_tup()
     test_unique()
 }
+//> 1
 //> 1
 //> 1
 //> 1
 
 === issue-12470.rs
 === regions-trait-variance.rs
-# Without the trait: `A` has a pointer to a `B`. The function gets a second `B`, because a pointer without a source can't
-# be named in Kraken.
+# Without the trait: `A` has a pointer to a `B`. The function gets a second `B`, because a pointer without a source
+# can't be named in Kraken.
 struct B {
     i: int
 
