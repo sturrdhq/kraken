@@ -6,6 +6,7 @@
     { "open": "[", "close": "]" },
     { "open": "(", "close": ")" },
     { "open": "\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "\"\"\"", "close": "\"\"\"", "notIn": ["string", "comment"] },
     { "open": "'", "close": "'", "notIn": ["string", "comment"] },
     { "open": "/*", "close": " */", "notIn": ["string"] }
   ],
@@ -15,6 +16,7 @@
     "decreaseIndentPattern": "^\\s*[})\\]]"
   },
   "onEnterRules": [
+    { "beforeText": "\\S.*\"\"\"\\s*$|f\"\"\"\\s*$", "action": { "indent": "indent" } },
     { "beforeText": "^\\s*///.*\\S", "afterText": "\\S", "action": { "indent": "none", "appendText": "/// " } },
     { "beforeText": "^\\s*//.*\\S", "afterText": "\\S", "action": { "indent": "none", "appendText": "// " } }
   ]

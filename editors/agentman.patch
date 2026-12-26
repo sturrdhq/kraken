@@ -25,10 +25,10 @@ index a7b79fa9..6bf6cfb8 100644
        return 'c'
 diff --git a/desktop/editor-web/src/grammars/kraken.ts b/desktop/editor-web/src/grammars/kraken.ts
 new file mode 100644
-index 00000000..ee5b3611
+index 00000000..bec16685
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,333 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -125,6 +125,9 @@ index 00000000..ee5b3611
 +          "include": "#braces"
 +        },
 +        {
++          "include": "#line-strings"
++        },
++        {
 +          "include": "$self"
 +        }
 +      ]
@@ -142,6 +145,40 @@ index 00000000..ee5b3611
 +      ]
 +    },
 +    "strings": {
++      "patterns": [
++        {
++          "name": "string.quoted.triple.formatted.kraken",
++          "begin": "\\bf\"\"\"",
++          "end": "\"\"\"",
++          "patterns": [
++            {
++              "include": "#escape"
++            },
++            {
++              "name": "constant.character.escape.kraken",
++              "match": "\\{\\{|\\}\\}"
++            },
++            {
++              "include": "#formatted-value"
++            }
++          ]
++        },
++        {
++          "name": "string.quoted.triple.kraken",
++          "begin": "\"\"\"",
++          "end": "\"\"\"",
++          "patterns": [
++            {
++              "include": "#escape"
++            }
++          ]
++        },
++        {
++          "include": "#line-strings"
++        }
++      ]
++    },
++    "line-strings": {
 +      "patterns": [
 +        {
 +          "name": "string.quoted.double.formatted.kraken",

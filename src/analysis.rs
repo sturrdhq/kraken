@@ -1738,6 +1738,8 @@ struct FnContext {
     result: Ty,
     error: Ty,
     body: Span,
+    /// The calls to `os.exit` that were found so far.
+    ends: Vec<Span>,
     /// True in `auto fn close(self)`, where `self` is closing already.
     is_auto: bool,
 }
@@ -2506,6 +2508,15 @@ impl Walker {
         }
     }
 
+    /// True for `os.exit`, which ends the program.
+    fn is_exit(&self, value: &Expr) -> bool {
+        self.item_named(value).is_some_and(|id| {
+            let item = &self.symbols[id];
+            let module = self.paths.get(item.module);
+            item.name == "exit" && module.is_some_and(|path| path == "std/os")
+        })
+    }
+
     fn declare_type_params(&mut self, params: &[Ident], full: Span, parent: SymbolId) {
         self.symbols[parent].type_params = names(params);
         for param in params {
@@ -2728,6 +2739,7 @@ impl Walker {
             result: Ty::Void,
             error: Ty::Unknown,
             body: t.body.span,
+            ends: Vec::new(),
             is_auto: false,
         };
         let _ = self.block(&t.body, false);
@@ -2782,6 +2794,7 @@ impl Walker {
             result: result.clone(),
             error: (f.error_type.as_ref()).map_or(Ty::Unknown, |ty| self.ty(ty)),
             body: f.body.span,
+            ends: Vec::new(),
             is_auto: f.is_auto,
         };
         let last = self.block(&f.body, false);
@@ -2795,7 +2808,7 @@ impl Walker {
             self.slices.extend(slices);
         }
         if self.function.returns_value
-            && !block_exits(&f.body)
+            && !block_exits(&f.body, &self.function.ends)
             && (last == Ty::Void || !ends_with_value(&f.body))
         {
             self.error(
@@ -2983,7 +2996,7 @@ impl Walker {
             }
             let is_last = i + 1 == block.stmts.len();
             last = self.stmt(stmt, is_value && is_last);
-            exited |= stmt_exits(stmt) && i + 1 < block.stmts.len();
+            exited |= stmt_exits(stmt, &self.function.ends) && i + 1 < block.stmts.len();
         }
         self.block_ends.pop();
         self.scopes.pop();
@@ -3504,7 +3517,7 @@ impl Walker {
                     ..
                 },
             ] => self.is_ascii(value),
-            _ => block_exits(block),
+            _ => block_exits(block, &self.function.ends),
         }
     }
 
@@ -3609,7 +3622,7 @@ impl Walker {
 
     fn check_else_exits(&mut self, value: &Expr) {
         if let ExprKind::ElseBlock { block, .. } = &value.kind
-            && !block_exits(block)
+            && !block_exits(block, &self.function.ends)
         {
             self.error(
                 "else-must-exit",
@@ -3761,6 +3774,9 @@ impl Walker {
             ExprKind::Call { callee, args } => {
                 let ty = self.call(expr, callee, args);
                 self.remember_call(callee, args, &ty);
+                if self.is_exit(callee) {
+                    self.function.ends.push(expr.span);
+                }
                 ty
             }
             ExprKind::Field { object, field } => self.field(object, field),
@@ -5144,7 +5160,8 @@ impl Walker {
             if !is_open {
                 return None;
             }
-            arms.iter().find_map(|arm| match &arm.pattern {
+            let mut patterns = arms.iter().flat_map(WhenArm::patterns);
+            patterns.find_map(|pattern| match pattern {
                 Pattern::Variant {
                     module,
                     qualifier: Some(q),
@@ -5166,33 +5183,42 @@ impl Walker {
         let mut wildcard = false;
         let mut result = Ty::Void;
         for arm in arms {
-            let label = pattern_label(&arm.pattern);
-            if wildcard || covered.contains(&label) {
+            // The compiler refuses a value that is there twice, and one message is enough.
+            let known = covered.len();
+            covered.extend(arm.patterns().map(pattern_label));
+            let is_repeated = |i: usize| covered[..i].contains(&covered[i]);
+            let is_refused = |(i, p)| !is_wildcard(p) && is_repeated(known + i);
+            if wildcard && !arm.patterns().enumerate().any(is_refused) {
+                let last = arm.others.last().unwrap_or(&arm.pattern);
                 self.warn(
                     "duplicate-arm",
                     "an earlier arm already covers this one, so it never runs",
-                    pattern_span(&arm.pattern),
+                    arm.pattern.span().merge(last.span()),
                 );
-                if let Some(lint) = self.lints.last_mut() {
-                    lint.unused = true;
-                }
+                self.mark_unused();
             }
-            wildcard |= matches!(arm.pattern, Pattern::Wildcard(_));
-            covered.push(label);
-
             self.scopes.push(HashMap::new());
             self.block_ends.push(arm.body.span.end);
-            self.pattern(&arm.pattern, parent, &ty, arm.body.span);
-            if parent.is_none()
-                && is_open
-                && let Pattern::Variant {
-                    module: None,
-                    qualifier: None,
-                    name,
-                    ..
-                } = &arm.pattern
-            {
-                self.unresolved.push(name.clone());
+            for (i, pattern) in arm.patterns().enumerate() {
+                if is_refused((i, pattern)) {
+                    // The compiler says which value it is.
+                    let message = "an earlier arm already covers this value";
+                    self.error("duplicate-arm", message, pattern.span());
+                    self.help("remove one of the two");
+                }
+                wildcard |= is_wildcard(pattern);
+                self.pattern(pattern, parent, &ty, arm.body.span);
+                if parent.is_none()
+                    && is_open
+                    && let Pattern::Variant {
+                        module: None,
+                        qualifier: None,
+                        name,
+                        ..
+                    } = pattern
+                {
+                    self.unresolved.push(name.clone());
+                }
             }
             let found = self.block(&arm.body, is_value);
             // The earlier arms say what type this one has to have.
@@ -5208,12 +5234,14 @@ impl Walker {
             return result;
         }
         // Written like the arms that are there: `Ok`, `Status.Ok` or `http.Status.Ok`.
-        let owner = arms.iter().rev().find_map(|arm| match &arm.pattern {
+        let patterns = || arms.iter().flat_map(WhenArm::patterns);
+        let owners = patterns().filter_map(|pattern| match pattern {
             Pattern::Variant {
                 module, qualifier, ..
             } => Some(module.iter().chain(qualifier)),
             _ => None,
         });
+        let owner = owners.last();
         let owner: String = (owner.into_iter().flatten())
             .map(|name| format!("{}.", name.name))
             .collect();
@@ -5231,9 +5259,9 @@ impl Walker {
                 .map(|v| (v.to_string(), v.to_string()))
                 .collect()
         } else if !is_open
-            || arms.iter().any(|a| {
+            || patterns().any(|pattern| {
                 matches!(
-                    &a.pattern,
+                    pattern,
                     Pattern::Literal {
                         lit: Literal::Int { .. } | Literal::Str(_) | Literal::Char(_),
                         ..
@@ -5345,6 +5373,13 @@ impl Walker {
                 Ty::Ref { mutable: false, .. } => field.borrowed(false),
                 _ => field,
             };
+            // In `A(n) | B(n)`, both are the same variable.
+            let scope = self.scopes.last();
+            let known = scope.and_then(|scope| scope.get(&binding.name).copied());
+            if let Some(id) = known {
+                self.symbols[id].uses.push(binding.span);
+                continue;
+            }
             let id = self.declare_local(binding, Kind::Binding, binding.span, field);
             self.symbols[id].visible = body;
             self.needed.insert(id);
@@ -5733,32 +5768,40 @@ fn either(a: Ty, b: Ty) -> Ty {
     }
 }
 
+fn is_mut_reference(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Unary {
+            op: UnaryOp::RefMut,
+            ..
+        }
+    )
+}
+
 /// The type left after `else` has dealt with an error or a `none`.
 fn unwrap(expr: &Expr, ty: Ty) -> Ty {
-    match ty {
-        Ty::Fails(ok, _) => *ok,
-        // A value inside something else stays there, so this borrows it: `n.next else { return }`.
-        Ty::Opt(inner) if is_part(expr) => match *inner {
-            Ty::Ref {
-                mutable: true,
-                inner,
-            } => Ty::Ref {
-                mutable: false,
-                inner,
-            },
-            inner => inner.borrowed(false),
+    // A value inside something else stays there, so this borrows it: `n.next else { return }`.
+    let in_place = |inside: &Ty| match inside {
+        Ty::Ref { inner, .. } => Ty::Ref {
+            mutable: false,
+            inner: inner.clone(),
         },
-        Ty::Opt(inner) => *inner,
-        Ty::Ref { mutable, inner } => match *inner {
-            Ty::Opt(inside) => match *inside {
-                Ty::Ref {
-                    mutable: true,
-                    inner,
-                } => Ty::Ref { mutable, inner },
-                other => Ty::reference(mutable, other),
+        other => other.clone().borrowed(false),
+    };
+    match &ty {
+        Ty::Fails(ok, _) => (**ok).clone(),
+        Ty::Opt(inner) if !is_part(expr) => (**inner).clone(),
+        Ty::Ref { inner, .. } => match (&**inner, ty.target()) {
+            // `&mut o else { return }` gives a pointer to what is in `o`.
+            (Ty::Opt(inside), _) if is_mut_reference(expr) => match &**inside {
+                Ty::Ref { mutable: true, .. } => (**inside).clone(),
+                other => Ty::reference(true, other.clone()),
             },
+            // A pointer to an optional works like the optional that it points at.
+            (_, Ty::Opt(inside)) => in_place(inside),
             _ => Ty::Unknown,
         },
+        Ty::Opt(inner) => in_place(inner),
         _ => Ty::Unknown,
     }
 }
@@ -5907,39 +5950,45 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-/// True when running this block always leaves it early.
-pub fn block_exits(block: &Block) -> bool {
-    block.stmts.iter().any(stmt_exits)
+/// True when running this block always leaves it early. `ends` are the calls to `os.exit` in it.
+fn block_exits(block: &Block, ends: &[Span]) -> bool {
+    block.stmts.iter().any(|stmt| stmt_exits(stmt, ends))
 }
 
-fn stmt_exits(stmt: &Stmt) -> bool {
+fn stmt_exits(stmt: &Stmt, ends: &[Span]) -> bool {
     match &stmt.kind {
         StmtKind::Return(_) | StmtKind::Fail(_) | StmtKind::Break | StmtKind::Continue => true,
         StmtKind::While { cond, body } => {
             matches!(cond.kind, ExprKind::Literal(Literal::Bool(true))) && !has_break(body)
         }
-        StmtKind::Expr { expr, .. } => expr_exits(expr),
+        StmtKind::Expr { expr, .. } => expr_exits(expr, ends),
+        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => expr_exits(value, ends),
         _ => false,
     }
 }
 
-fn expr_exits(expr: &Expr) -> bool {
+fn expr_exits(expr: &Expr, ends: &[Span]) -> bool {
+    let exits = |block: &Block| block_exits(block, ends);
     match &expr.kind {
-        ExprKind::Block(block) => block_exits(block),
+        ExprKind::Call { .. } => ends.contains(&expr.span),
+        ExprKind::Block(block) => exits(block),
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => expr_exits(then_expr, ends) && expr_exits(else_expr, ends),
         ExprKind::If {
             then_branch,
             else_branch: Some(other),
             ..
         } => {
-            block_exits(then_branch)
+            exits(then_branch)
                 && match &**other {
-                    ElseBranch::If(nested) => expr_exits(nested),
-                    ElseBranch::Block(block) => block_exits(block),
+                    ElseBranch::If(nested) => expr_exits(nested, ends),
+                    ElseBranch::Block(block) => exits(block),
                 }
         }
-        ExprKind::When { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|arm| block_exits(&arm.body))
-        }
+        ExprKind::When { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| exits(&arm.body)),
         _ => false,
     }
 }
@@ -5981,12 +6030,8 @@ fn ends_with_value(block: &Block) -> bool {
     )
 }
 
-fn pattern_span(pattern: &Pattern) -> Span {
-    match pattern {
-        Pattern::Wildcard(span) | Pattern::Literal { span, .. } | Pattern::Variant { span, .. } => {
-            *span
-        }
-    }
+fn is_wildcard(pattern: &Pattern) -> bool {
+    matches!(pattern, Pattern::Wildcard(_))
 }
 
 fn pattern_label(pattern: &Pattern) -> String {
@@ -5994,7 +6039,12 @@ fn pattern_label(pattern: &Pattern) -> String {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Variant { name, .. } => name.name.clone(),
         Pattern::Literal { neg, lit, .. } => {
-            let sign = if *neg { "-" } else { "" };
+            let is_zero = match lit {
+                Literal::Int { value, .. } => *value == 0,
+                Literal::Float { value, .. } => *value == 0.0,
+                _ => false,
+            };
+            let sign = if *neg && !is_zero { "-" } else { "" };
             match lit {
                 Literal::Int { value, .. } => format!("{sign}{value}"),
                 Literal::Float { value, .. } => format!("{sign}{value:?}"),
@@ -6391,6 +6441,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -6529,7 +6581,7 @@ pub(crate) mod tests {
                 .find(|f| f.name.name == "f")
                 .expect("f");
             *(if real { &mut never } else { &mut ends }) += 1;
-            if block_exits(&f.body) != real {
+            if block_exits(&f.body, &[]) != real {
                 wrong.push(format!("{real}:\n{body}"));
             }
         }
@@ -6541,6 +6593,66 @@ pub(crate) mod tests {
             wrong[0]
         );
         assert!(ends > 500 && never > 500, "{ends} and {never}");
+    }
+
+    /// `os.exit` ends the program, so it counts like a `return`.
+    #[test]
+    fn code_after_exit_never_runs() {
+        let main = Path::new("/nowhere/main.kr");
+        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\nfn exit(n: int) { print(n) }\n\n";
+        for (body, never_runs) in [
+            ("os.exit(1)", ""),
+            ("stop(1)", ""),
+            ("os.exit(1)\nprint(2)", "print(2)"),
+            ("stop(1)\nprint(2)\nprint(3)", "print(2)\nprint(3)"),
+            (
+                "if c { os.exit(1) } else { return 1 }\nprint(2)",
+                "print(2)",
+            ),
+            (
+                "when n { 1 { os.exit(1) } _ { return 2 } }\nprint(2)",
+                "print(2)",
+            ),
+            ("while true { os.exit(1) }\nprint(2)", "print(2)"),
+            ("let _a = os.exit(1)\nprint(2)", "print(2)"),
+            ("let _a = { return 1 }\nprint(2)", "print(2)"),
+            ("m = os.exit(1)\nprint(2)", "print(2)"),
+            ("c ? os.exit(1) : (os.exit(2))\nprint(2)", "print(2)"),
+            ("return c ? n : os.exit(1)", ""),
+            // The rest can still run.
+            ("if c { os.exit(1) }\nprint(2)", ""),
+            ("while c { os.exit(1) }\nprint(2)", ""),
+            ("c ? os.exit(1) : print(3)\nprint(2)", ""),
+            ("let a = o else { os.exit(1) }\nprint(a)", ""),
+            ("let a = o else os.exit(1)\nprint(a)", ""),
+            ("let a = c ? 5 : os.exit(1)\nprint(a)", ""),
+            ("let stop = 2\nprint(stop)", ""),
+            ("os.eprint(\"a\")\nprint(2)", ""),
+            // Another function with the same name.
+            ("exit(1)\nprint(2)", ""),
+        ] {
+            let src = format!(
+                "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
+            );
+            let mut unsaved = modules::Unsaved::new();
+            unsaved.insert(main.to_path_buf(), src.clone());
+            let project = modules::load(main, &unsaved).expect("loads");
+            let errors = project.check().2;
+            let only = |d: &crate::span::Diagnostic| d.code == Some("missing-return");
+            assert!(errors.iter().all(only), "{body}: {errors:?}");
+            let analysis = Analysis::of_project(&project, &project.files[0].program, |_| true);
+            let find = |rule: &str| {
+                let lint = analysis.lints.iter().find(|l| l.rule == rule);
+                lint.map_or("", |l| &src[l.span.start..l.span.end])
+            };
+            assert_eq!(find("unreachable-code"), never_runs, "{body}");
+            assert_eq!(
+                find("missing-return").is_empty(),
+                errors.is_empty(),
+                "{body}"
+            );
+            assert_eq!(find("else-must-exit"), "", "{body}");
+        }
     }
 
     /// Many programs without a mistake, with their names.
@@ -6556,6 +6668,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -7093,6 +7207,8 @@ fn main() {
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/order_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -7473,6 +7589,8 @@ fn main() {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -7515,6 +7633,25 @@ fn main() {
             let vars = compare(&src).unwrap_or_else(|| panic!("{src} has to compile"));
             let (_, ours, real) = vars.iter().find(|v| v.0 == "q").expect("the variable");
             assert_eq!((in_compiler(ours).as_str(), real.as_str()), (want, want));
+        }
+        // What is behind another pointer can't change here.
+        for (ty, want) in [
+            ("&(int?)", "i64"),
+            ("&(str?)", "&str"),
+            ("&mut (int?)", "i64"),
+            ("&mut (str?)", "&str"),
+            ("&(&str?)", "&str"),
+            ("&mut ([int]?)", "&[i64]"),
+        ] {
+            for value in ["p", "&p", "&mut p"] {
+                let src = format!(
+                    "fn f(o: {ty}) {{\n    let mut p = o\n    let q = {value} else {{ return }}\n    print(q)\n}}\nfn main() {{}}\n"
+                );
+                let vars = compare(&src).unwrap_or_else(|| panic!("{src} has to compile"));
+                let (_, ours, real) = vars.iter().find(|v| v.0 == "q").expect("the variable");
+                assert_eq!(&in_compiler(ours), real, "{value} of {ty}");
+                assert_eq!(real, want, "{value} of {ty}");
+            }
         }
     }
 

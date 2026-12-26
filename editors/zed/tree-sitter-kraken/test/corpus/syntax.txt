@@ -785,3 +785,124 @@ fn main() {
                       (identifier)
                       (number))))
                 (format_option)))))))))
+
+================================================================================
+Text over several lines
+================================================================================
+
+fn main() {
+    let a = """
+        a "b" ""c {d} // \"""
+        /* \n
+        """
+    print(f"""
+        {a}: {{b}} "{a ? "x" : ""}"
+        """, """
+        """.len(), "")
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (string
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (format_string
+              (string_content)
+              (format_value
+                (identifier))
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (escape_sequence)
+              (string_content)
+              (format_value
+                (ternary_expression
+                  (identifier)
+                  (string
+                    (string_content))
+                  (string)))
+              (string_content))
+            (call
+              (member
+                (string
+                  (string_content))
+                (identifier))
+              (arguments))
+            (string)))))))
+
+================================================================================
+Several patterns in an arm
+================================================================================
+
+fn main() {
+    when x {
+        1 | -2 | 3 {}
+        A(n) | E.B(n) |
+            m.E.C(n) { print(n) }
+        """
+        a
+        """
+            | "b" {}
+        _ {}
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (when
+          (identifier)
+          (arm
+            (number)
+            (negative_number
+              (number))
+            (number)
+            (block))
+          (arm
+            (variant_pattern
+              (identifier)
+              (identifier))
+            (variant_pattern
+              (identifier)
+              (identifier)
+              (identifier))
+            (variant_pattern
+              (identifier)
+              (identifier)
+              (identifier)
+              (identifier))
+            (block
+              (expression_statement
+                (call
+                  (identifier)
+                  (arguments
+                    (identifier))))))
+          (arm
+            (string
+              (string_content))
+            (string
+              (string_content))
+            (block))
+          (arm
+            (variant_pattern
+              (identifier))
+            (block)))))))

@@ -10,6 +10,9 @@ enum Token {
     STRING_CONTENT,
     // The same for `f"..."`, where a brace ends it too.
     FORMAT_CONTENT,
+    // The same between two `"""`, where only another `"""` ends it.
+    LONG_CONTENT,
+    LONG_FORMAT_CONTENT,
 };
 
 void *tree_sitter_kraken_external_scanner_create(void) { return NULL; }
@@ -78,9 +81,32 @@ static bool goes_on(TSLexer *lexer) {
     return false;
 }
 
+// Reads text over several lines, up to an escape, a value or the `"""` at its end.
+static bool read_long_text(TSLexer *lexer, bool is_format) {
+    bool has_content = false;
+    while (lexer->lookahead != '\\' && !lexer->eof(lexer) &&
+           !(is_format && (lexer->lookahead == '{' || lexer->lookahead == '}'))) {
+        lexer->mark_end(lexer);
+        unsigned quotes = 0;
+        while (lexer->lookahead == '"' && quotes < 3) {
+            advance(lexer);
+            quotes++;
+        }
+        if (quotes == 3) return has_content;
+        if (quotes == 0) advance(lexer);
+        has_content = true;
+    }
+    lexer->mark_end(lexer);
+    return has_content;
+}
+
 bool tree_sitter_kraken_external_scanner_scan(void *scanner, TSLexer *lexer, const bool *valid) {
     (void)scanner;
     // After a mistake everything is valid, and then this can't tell if it is inside a string.
+    if ((valid[LONG_CONTENT] || valid[LONG_FORMAT_CONTENT]) && !valid[NEWLINE]) {
+        lexer->result_symbol = valid[LONG_CONTENT] ? LONG_CONTENT : LONG_FORMAT_CONTENT;
+        return read_long_text(lexer, !valid[LONG_CONTENT]);
+    }
     if ((valid[STRING_CONTENT] || valid[FORMAT_CONTENT]) && !valid[NEWLINE]) {
         bool is_format = valid[FORMAT_CONTENT];
         bool has_content = false;
