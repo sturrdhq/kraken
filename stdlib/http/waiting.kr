@@ -5,8 +5,8 @@ import { Mutex } from "std/sync"
 /// How long a visitor has shown no progress before the server may drop what waits for them. Before that, somebody who
 /// reads or sends could look the same.
 const SILENT_MS: int = 2000
-/// So much always has room, because a connection needs about as much anyway. Otherwise a normal request that arrives
-/// in two parts could be refused.
+/// So much stays with its connection and doesn't count. The connection needs about as much anyway, and a normal request
+/// that arrives in two parts must never be refused.
 const SMALL_BYTES: usize = 4096
 
 /// What a connection keeps in memory while it waits without a task.
@@ -21,8 +21,15 @@ struct Load {
     }
 }
 
-/// The loads of all connections that wait for the rest of a request, or until there is room for the rest of an answer.
-/// They are in one place, so that the server can drop some of them when they need too much memory together. A
+/// Where the load of a connection is while it waits.
+enum Storage {
+    Here(load: Load)
+    // It is large, so it is in `Waiting`.
+    There(ticket: Ticket)
+}
+
+/// The large loads of all connections that wait for the rest of a request, or until there is room for the rest of an
+/// answer. They are in one place, so that the server can drop some of them when they need too much memory together. A
 /// connection that waits can't be closed by another task. It finds out that its load is gone when it wakes up.
 ///
 /// The system reports only in steps of up to 1 to 2 MB what somebody has read. So a visitor with 50 KB/s can look
@@ -39,11 +46,11 @@ struct Waiting {
         return Waiting(most: most, bytes: 0, next: 0, loads: BTreeMap.new())
     }
 
-    /// Drops silent ones until there is room for so many bytes. Returns whether they can come in.
+    /// Drops silent ones until there is room for so many bytes. Returns whether there is.
     fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> bool {
         // One that is larger than everything can still come in alone.
         while self.bytes > 0 && self.bytes + size > self.most {
-            let oldest = self.most_silent(now) else { return size <= SMALL_BYTES }
+            let oldest = self.most_silent(now) else { return false }
             let mut kept = self.loads.remove(&oldest) else { return false }
             self.bytes -= kept.size
             dropped.push(kept.load.take() else { return false })
@@ -101,6 +108,33 @@ struct Ticket {
         let entered = self.waiting.with_lock_with(back, put_in)
         self.number = entered.number else { return false }
         return true
+    }
+}
+
+/// Keeps a load until its connection wakes up. `ticket` is the one that it had before, if any. `moved` says whether there
+/// was progress. If there is no room for it, this returns `none`, and the load is gone.
+fn keep(waiting: &Mutex[Waiting], load: Load, ticket: Ticket?, moved: bool, now: int) -> Storage? {
+    let size = load.size()
+    if size <= SMALL_BYTES { return Storage.Here(load) }
+    let mut ticket = ticket else reserve(waiting, size) else { return none }
+    if !ticket.put_back(load, moved, now) { return none }
+    return Storage.There(ticket)
+}
+
+/// A load that is being used again, and its ticket if it has one.
+struct Taken {
+    load: Load
+    ticket: Ticket?
+}
+
+/// Takes a load back, or returns `none` if it has been dropped.
+fn take_back(place: Storage) -> Taken? {
+    when place {
+        Here(load) { return Taken(load: load, ticket: none) }
+        There(ticket) {
+            let load = ticket.take() else { return none }
+            return Taken(load: load, ticket: ticket)
+        }
     }
 }
 
