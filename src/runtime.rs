@@ -1898,6 +1898,17 @@ mod tests {
     const SIGSEGV: Option<i32> = Some(11);
     const STACK_MESSAGE: &str = "kraken panic: stack overflow\n";
 
+    /// The largest stack in KB, up to `wanted`, that this system lets a program ask for.
+    fn largest_stack(wanted: u32) -> u32 {
+        let out = Command::new("/bin/sh").args(["-c", "ulimit -H -s"]).output().unwrap();
+        // It is a number or `unlimited`.
+        let most = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(wanted);
+        if most < wanted {
+            eprintln!("used a stack of {most} KB and not {wanted}, because this system allows no more");
+        }
+        most.min(wanted)
+    }
+
     /// Runs a program that crashes, with a stack of this many KB. Returns the
     /// signal that ended it and its error output.
     fn run_crash(bin: &PathBuf, args: &[&str], stack_kb: u32) -> (Option<i32>, String) {
@@ -1938,6 +1949,7 @@ mod tests {
             eprintln!("skipped `sent`, because this system loses signals");
         }
 
+        let large = largest_stack(32768);
         std::thread::scope(|s| {
             for (name, flags) in [("stack_fast", &["-O3"][..]), ("stack_debug", &["-O0", "-g"])] {
                 let dir = &dir;
@@ -1949,7 +1961,7 @@ mod tests {
                     }
                     // Long arguments take up part of the stack.
                     let long = "x".repeat(100_000);
-                    for stack_kb in [1024, 3000, 32768] {
+                    for stack_kb in [1024, 3000, large] {
                         let got = run_crash(bin, &["recurse", &long], stack_kb);
                         assert_eq!(got, overflow, "{name} with a stack of {stack_kb} KB");
                         let got = run_crash(bin, &["bounds", &long], stack_kb);
