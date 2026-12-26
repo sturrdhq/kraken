@@ -29,7 +29,7 @@ pub struct ServerConfig {
         return ServerConfig(
             limits: Limits.standard(),
             read_timeout_ms: 60000,
-            write_timeout_ms: 15000,
+            write_timeout_ms: 60000,
             shutdown_timeout_ms: 5000,
             max_requests_per_conn: 0,
             handle_signals: true,
