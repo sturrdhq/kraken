@@ -6,7 +6,34 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::thread;
 
-const BORROWCK: &str = include_str!("rust_borrowck/borrowck.txt");
+/// The files with the programs, and how many programs, mistakes and lines with an error each of them has.
+const FILES: [(&str, &str, [usize; 3]); 5] = [
+    (
+        "borrowck",
+        include_str!("rust_borrowck/borrowck.txt"),
+        [201, 287, 301],
+    ),
+    (
+        "moves",
+        include_str!("rust_borrowck/moves.txt"),
+        [38, 52, 54],
+    ),
+    (
+        "nll",
+        include_str!("rust_borrowck/nll.txt"),
+        [104, 114, 130],
+    ),
+    (
+        "regions",
+        include_str!("rust_borrowck/regions.txt"),
+        [58, 32, 32],
+    ),
+    (
+        "changed",
+        include_str!("rust_borrowck/changed.txt"),
+        [34, 101, 103],
+    ),
+];
 
 struct Folder(PathBuf);
 
@@ -45,6 +72,8 @@ struct Line<'a> {
 
 struct Test<'a> {
     name: &'a str,
+    /// Has it a line with `#`, which says what is special about it?
+    has_note: bool,
     lines: Vec<Line<'a>>,
     output: Vec<&'a str>,
 }
@@ -80,6 +109,7 @@ fn tests(file: &str) -> Vec<Test<'_>> {
             if tests.last().is_none_or(|test| !test.lines.is_empty()) {
                 tests.push(Test {
                     name,
+                    has_note: false,
                     lines: Vec::new(),
                     output: Vec::new(),
                 });
@@ -89,7 +119,9 @@ fn tests(file: &str) -> Vec<Test<'_>> {
         let test = tests.last_mut().unwrap();
         if let Some(output) = text.strip_prefix("//> ") {
             test.output.push(output);
-        } else if !(text.starts_with("# ") || text.is_empty() && test.lines.is_empty()) {
+        } else if text.starts_with("# ") {
+            test.has_note = true;
+        } else if !(text.is_empty() && test.lines.is_empty()) {
             part += usize::from(text.is_empty());
             test.lines.push(line(part, text));
         }
@@ -98,14 +130,21 @@ fn tests(file: &str) -> Vec<Test<'_>> {
 }
 
 impl Test<'_> {
-    fn mistakes(&self) -> Vec<&Line<'_>> {
-        let marked = |line: &&Line| matches!(line.mark, Some(('!' | '=', _)));
-        self.lines.iter().filter(marked).collect()
+    /// The lines that have an error in one of the wrong programs.
+    fn errors(&self) -> impl Iterator<Item = (Mistake<'_>, &Line<'_>)> {
+        self.lines.iter().filter_map(|line| match line.mark {
+            Some(('!' | '=', mistake)) => Some((mistake, line)),
+            _ => None,
+        })
     }
 
-    /// The program with only this mistake, or with none, and the number of the line that is wrong.
-    fn program(&self, wrong: Option<Mistake>) -> (String, usize) {
-        let (mut text, mut at) = (String::new(), 0);
+    fn mistakes(&self) -> BTreeSet<Mistake<'_>> {
+        self.errors().map(|(mistake, _)| mistake).collect()
+    }
+
+    /// The program with only this mistake, or with none, and the errors it should have, with the numbers of their lines.
+    fn program(&self, wrong: Option<Mistake>) -> (String, Vec<(usize, &str)>) {
+        let (mut text, mut errors) = (String::new(), Vec::new());
         let mut count = 0;
         for line in &self.lines {
             let (sign, here) = line
@@ -116,44 +155,34 @@ impl Test<'_> {
             }
             count += 1;
             if here && matches!(sign, '!' | '=') {
-                at = count;
+                errors.extend(line.error.split(" | ").map(|error| (count, error)));
             }
             text += line.code;
             text += "\n";
         }
-        (text, at)
+        errors.sort_unstable();
+        (text, errors)
     }
 
     /// What is not as the file says.
     fn check(&self, folder: &Folder, number: usize) -> Vec<String> {
         let mut bad = Vec::new();
-        let file = format!("{number}.kr");
+        let (name, file) = (self.name, format!("{number}.kr"));
         let (text, _) = self.program(None);
         let out = folder.kraken("check", &file, &text);
         if !out.status.success() {
             let errors = String::from_utf8_lossy(&out.stderr);
             bad.push(format!(
-                "{}: refused without a mistake\n{errors}\n{text}",
-                self.name
+                "{name}: refused without a mistake\n{errors}\n{text}"
             ));
         }
-        for line in self.mistakes() {
-            let (text, at) = self.program(line.mark.map(|(_, mistake)| mistake));
+        for mistake in self.mistakes() {
+            let (text, expected) = self.program(Some(mistake));
             let out = folder.kraken("check", &file, &text);
             let errors = String::from_utf8_lossy(&out.stderr);
-            let named: Vec<&str> = errors
-                .lines()
-                .filter(|line| line.starts_with("error: "))
-                .collect();
-            let place = errors.lines().nth(1).unwrap_or_default();
-            let fits = !out.status.success()
-                && named == [format!("error: {}", line.error)]
-                && place.contains(&format!("--> {file}:{at}:"));
-            if !fits {
-                let name = self.name;
+            if out.status.success() || errors_in(&errors, &file) != expected {
                 bad.push(format!(
-                    "{name}: line {at} should be `{}`\n{errors}\n{text}",
-                    line.error
+                    "{name}: the errors should be {expected:?}\n{errors}\n{text}"
                 ));
             }
         }
@@ -161,10 +190,27 @@ impl Test<'_> {
     }
 }
 
+/// The errors that `kraken check` names, with the numbers of their lines. An error without a line gets the number 0.
+fn errors_in<'a>(text: &'a str, file: &str) -> Vec<(usize, &'a str)> {
+    let mut errors = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(error) = line.strip_prefix("error: ") {
+            let place = lines
+                .peek()
+                .and_then(|next| next.split_once(&format!("--> {file}:")));
+            let at = place.and_then(|(_, at)| at.split(':').next()?.parse().ok());
+            errors.push((at.unwrap_or(0), error));
+        }
+    }
+    errors.sort_unstable();
+    errors
+}
+
 /// Does the work for each test in a few threads, and names everything that is wrong at the end.
 fn for_each_test(name: &str, work: impl Fn(&Test, &Folder, usize) -> Vec<String> + Sync) {
     let folder = Folder::new(name);
-    let tests = tests(BORROWCK);
+    let tests: Vec<Test> = FILES.iter().flat_map(|(_, text, _)| tests(text)).collect();
     let threads = thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(3);
@@ -214,44 +260,36 @@ fn the_repaired_programs_print_what_they_should() {
 
 /// A mark with a typing mistake would leave something out without a word.
 #[test]
-fn the_file_is_well_formed() {
-    let tests = tests(BORROWCK);
-    let (mut names, mut mistakes) = (BTreeSet::new(), 0);
-    for test in &tests {
-        assert!(names.insert(test.name), "{} is there twice", test.name);
-        let wrong: Vec<Mistake> = test.mistakes().iter().map(|l| l.mark.unwrap().1).collect();
-        mistakes += wrong.len();
-        assert_eq!(
-            wrong.iter().collect::<BTreeSet<_>>().len(),
-            wrong.len(),
-            "{}: two errors for one mistake",
-            test.name
-        );
-        for line in &test.lines {
+fn the_files_are_well_formed() {
+    for (file, text, counts) in FILES {
+        let tests = tests(text);
+        let mut names = BTreeSet::new();
+        for test in &tests {
+            assert!(names.insert(test.name), "{} is there twice", test.name);
+            test.is_well_formed();
+        }
+        let mistakes = tests.iter().map(|test| test.mistakes().len()).sum();
+        let errors = tests.iter().map(|test| test.errors().count()).sum();
+        assert_eq!([tests.len(), mistakes, errors], counts, "{file}");
+    }
+}
+
+impl Test<'_> {
+    fn is_well_formed(&self) {
+        let (name, wrong) = (self.name, self.mistakes());
+        for line in &self.lines {
+            let code = line.code;
             let Some((sign, mistake)) = line.mark else {
-                assert!(
-                    !line.code.contains("//"),
-                    "{}: unknown mark in `{}`",
-                    test.name,
-                    line.code
-                );
+                assert!(!code.contains("//"), "{name}: unknown mark in `{code}`");
                 continue;
             };
-            assert!(
-                !matches!(sign, '!' | '=') || !line.error.is_empty(),
-                "{}: no error for `{}`",
-                test.name,
-                line.code
-            );
-            assert!(
-                sign != '-' || wrong.contains(&mistake),
-                "{}: `{}` is in no program",
-                test.name,
-                line.code
-            );
-            let known = sign != '+' || wrong.iter().any(|other| other.0 == mistake.0);
-            assert!(known, "{}: `{}` repairs nothing", test.name, line.code);
+            let fits = match sign {
+                '!' | '=' => !line.error.is_empty(),
+                '-' => wrong.contains(&mistake),
+                '+' => wrong.iter().any(|other| other.0 == mistake.0),
+                _ => self.has_note,
+            };
+            assert!(fits, "{name}: `{code}` has a mark that belongs to nothing");
         }
     }
-    assert_eq!((tests.len(), mistakes), (50, 105));
 }

@@ -940,12 +940,13 @@ impl<'a> FnChecker<'a> {
                 // The item is copied out, with the pointers that it has inside.
                 match &iter.place {
                     _ if is_pointer => {
-                        let (borrows, depth, write_depth) = self.collect_content_borrows(&locks, None, false);
+                        let (borrows, depth, write_depth) = self.collect_content_borrows(&locks, None, iter.value_depth, false);
                         let is_free = borrows.is_empty() && locks.is_empty();
-                        (if is_free { iter.value_depth } else { depth }, write_depth, borrows)
+                        let free_depth = iter.beyond_depth.unwrap_or(iter.value_depth);
+                        (if is_free { free_depth } else { depth }, write_depth, borrows)
                     }
                     Some(p) if p.through_ref => {
-                        let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(p), false);
+                        let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(p), p.place_depth, false);
                         (depth, usize::MAX, borrows)
                     }
                     // The items of a temporary list (`text.lines()`) can live longer than the list.
@@ -959,7 +960,7 @@ impl<'a> FnChecker<'a> {
                 };
                 match &iter.place {
                     _ if is_pointer => (iter.value_depth, iter.write_depth, locks.iter().map(point).collect()),
-                    Some(p) => {
+                    Some(p) if !p.is_temporary() => {
                         let mut depth = p.place_depth;
                         if holds_borrows {
                             depth = depth.max(self.place_content_depth(p, iter));
@@ -967,7 +968,9 @@ impl<'a> FnChecker<'a> {
                         (depth, usize::MAX, locks.iter().map(point).collect())
                     }
                     // A temporary goes away after the loop, so a pointer to its items can't leave it.
-                    None => (iter.value_depth.max(loop_depth), usize::MAX, iter.borrowed_vars.clone()),
+                    _ => {
+                        (iter.value_depth.max(loop_depth), usize::MAX, self.to_new_value(iter, mutable, span))
+                    }
                 }
             };
             let ty = match is_copy {
@@ -1032,6 +1035,8 @@ impl<'a> FnChecker<'a> {
                             through: false,
                             several: false,
                             came_in: None,
+                            in_new: 0,
+                            new_value: None,
                             mutable: true,
                             span,
                         },
