@@ -18,7 +18,7 @@ from ask import ask, run
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The warnings that `kraken build` asks for. The C code has none, so a new one counts as a mistake too.
 # Only `x == x` in the program itself can lead to one.
-FLAGS = ['-std=c11', '-fwrapv', '-Wall', '-Wextra', '-Werror', '-Wno-tautological-compare']
+FLAGS = ['-std=c11', '-fwrapv', '-fexceptions', '-Wall', '-Wextra', '-Werror', '-Wno-tautological-compare']
 MODULES = [
     ('std/collections', ['BTreeMap', 'BTreeIter', 'Deque', 'DequeIter', 'Entry', 'Handle', 'Pool', 'PoolIter', 'Set', 'binary_search', 'is_sorted', 'sort', 'sort_by']),
     ('std/sync', ['Channel', 'Mutex', 'Shared']),
@@ -604,7 +604,7 @@ def together(K, D, seed, cases, how, printed=None):
     else:
         q, wrong = ask(K, 'emit-c', f)
         if wrong or q.returncode: return wrong or f'EMIT FAIL {q.stderr[:300]}', None
-        x = clang(['-std=c11', '-fwrapv', '-w', '-O1', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', write(b + '.c', q.stdout), '-o', b, '-lm'])
+        x = clang(['-std=c11', '-fwrapv', '-fexceptions', '-w', '-O1', '-include', os.path.join(HERE, 'tools', 'track.h'), '-fsanitize=address,undefined', '-fno-sanitize-recover=all', write(b + '.c', q.stdout), '-o', b, '-lm'])
         if x.returncode: return f'C ERROR {" ".join(re.findall(r"error: .*", x.stderr))[:300]}', None
     x, wrong = run(b, 120)
     if wrong: return wrong, None
