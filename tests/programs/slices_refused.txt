@@ -132,7 +132,7 @@ fn main() {
     let p = made()[1..]
     print(p)
 }
-//> cannot borrow a temporary value
+//> this value is gone after this statement, but `p` still needs it
 
 === moved
 fn main() {
