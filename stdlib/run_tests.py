@@ -56,6 +56,7 @@ import ctypes
 import datetime
 import decimal
 import email.utils
+import fcntl
 import functools
 import glob
 import hashlib
@@ -77,6 +78,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import tomllib
 import unicodedata
@@ -4269,6 +4271,21 @@ class RunningServer:
         return self.end()
 
 
+def wait_for_arrival(visitors):
+    """Waits until all that these visitors have sent is at the server. On a Mac, it can still be on its way when
+    `sendall` returns, also within one computer."""
+    end = time.monotonic() + 100
+    for visitor in visitors:
+        while visitor.getsockopt(socket.SOL_SOCKET, 0x1024) if MAC else waiting_bytes(visitor):
+            if time.monotonic() > end:
+                raise RuntimeError("the server's system doesn't take a request")
+            time.sleep(0.001)
+
+
+def waiting_bytes(visitor):
+    return struct.unpack("i", fcntl.ioctl(visitor, termios.TIOCOUTQ, bytes(4)))[0]
+
+
 def receive_all(visitor):
     got = b""
     while True:
@@ -4745,6 +4762,7 @@ def stopping_server(program, quick):
     server.process.send_signal(signal.SIGSTOP)
     for visitor in visitors:
         visitor.sendall(ask)
+    wait_for_arrival(visitors)
     server.process.send_signal(signal.SIGTERM)
     server.process.send_signal(signal.SIGCONT)
     # It can also answer before it gets the signal.
