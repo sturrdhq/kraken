@@ -921,3 +921,67 @@ fn main() { for i in 0..3 { print(nested(i), twice(i)) } }
 //> close inner
 //> close outer
 //> 1 1
+
+=== new_value__right_uses
+struct View { text: &str }
+
+enum Shape {
+    Of(&View)
+    Text(&str)
+    None
+}
+
+fn views(s: &str) -> [View] { return [View(text: s), View(text: s)] }
+
+fn main() {
+    let mut s = str("first")
+    let other = str("other")
+    let mut kept: &str = "none"
+
+    // The text of another variable, or one that never goes away.
+    when &Shape.Text(&other) {
+        Text(t) { kept = t }
+        _ {}
+    }
+    s = str("second")
+    print(kept, s)
+    when &Shape.Text("always there") {
+        Text(t) { kept = t }
+        _ {}
+    }
+    print(kept)
+
+    // What was kept is read before the text changes.
+    for view in views(&s) { kept = view.text }
+    print(kept)
+    s = str("third")
+
+    // Only the text is kept, and not the variable on the way to it.
+    let mut view = View(text: &other)
+    let mut text: &str = "none"
+    when &Shape.Of(&view) {
+        Of(v) { text = v.text }
+        _ {}
+    }
+    view = View(text: &s)
+    print(text, view.text)
+
+    // A pointer to a pointer to a new value, only used while they are there.
+    when &Shape.Of(&View(text: &s)) {
+        Of(v) {
+            let same = v
+            text = same.text
+        }
+        _ {}
+    }
+    print(text)
+    let count = views(&s).len()
+    s = str("fourth")
+    print(count, s)
+}
+//> other second
+//> always there
+//> second
+//> other third
+//> third
+//> 2 fourth
