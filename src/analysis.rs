@@ -3188,16 +3188,21 @@ impl Walker {
             _ => (self.own_item(inside, iter), Ty::Unknown),
         };
         // While the loop reads a list, the list has to stay the same.
-        let source = match &iter.kind {
-            ExprKind::Unary {
-                op: UnaryOp::Ref | UnaryOp::RefMut,
-                expr,
-            } => expr,
-            ExprKind::Index { object, index } if matches!(index.kind, ExprKind::Range { .. }) => {
-                object
-            }
-            _ => iter,
-        };
+        let mut source = iter;
+        loop {
+            source = match &source.kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Ref | UnaryOp::RefMut,
+                    expr,
+                } => expr,
+                ExprKind::Index { object, index }
+                    if matches!(index.kind, ExprKind::Range { .. }) =>
+                {
+                    object
+                }
+                _ => break,
+            };
+        }
         let is_built_in =
             !matches!(inside, Ty::Named(name) | Ty::Generic(name, _) if name != "str");
         let looped = match &source.kind {
@@ -4130,9 +4135,13 @@ impl Walker {
             }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-            let mut types = [&a, &b].into_iter().filter_map(compared);
-            let equals = types.find_map(|ty| self.method_of(ty, "equals"));
-            self.called.extend(equals.map(|id| (id, whole.span)));
+            // `a == none` only looks at whether there is a value.
+            let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
+            if !is_none(left) && !is_none(right) {
+                let mut types = [&a, &b].into_iter().filter_map(compared);
+                let equals = types.find_map(|ty| self.method_of(ty, "equals"));
+                self.called.extend(equals.map(|id| (id, whole.span)));
+            }
             for (lit, other) in [(right, left), (left, right)] {
                 if let ExprKind::Literal(Literal::Bool(value)) = lit.kind {
                     let keep = value == (op == BinaryOp::Eq);
@@ -7021,6 +7030,14 @@ fn up() -> Up { return Up(n: 1) }
             (
                 "let xs = [[up1]]\nprint(xs.contains(&xs[0]), xs[0].contains(up2), [&up1].contains(&up2))",
                 "contains -> equals, contains -> equals",
+            ),
+            (
+                "let a: Up? = up1\nlet b: [Up]? = none\nprint(a == none, none != a, b == none, (none) == b)",
+                "",
+            ),
+            (
+                "let a: Up? = up1\nlet b: [Up]? = none\nprint(a == a, b != b)",
+                "a == a -> equals, b != b -> equals",
             ),
             (
                 "let xs = [&up1]\nlet a = [1]\nprint(xs == xs, a[..] == a[1..])",

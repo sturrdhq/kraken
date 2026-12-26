@@ -245,6 +245,7 @@ fn with_errors(
         .cloned()
         .partition(|l| l.severity == Severity::Error);
     remove_allowed(src, &mut lints);
+    let mut tokens = lexer::lex_with_recovery(src).0;
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
@@ -264,14 +265,13 @@ fn with_errors(
             lint.help = found.help.or(lint.help);
             lint.fix = found.fix;
         }
-        let ref_fix = fix_extra_ref(src, &lint);
+        let ref_fix = fix_extra_ref(&tokens, &lint);
         lint.fix = lint.fix.or(from_fix).or(ref_fix);
         // Both can know the same answer.
         lint.notes.retain(|note| lint.help.as_ref() != Some(note));
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    let mut tokens = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &tokens);
     let removal = |l: &Lint| {
         let item = unused_item(program, l)?;
@@ -547,15 +547,18 @@ impl Clause<'_> {
 }
 
 /// `&xs[1..]`, where `xs[1..]` is a pointer already.
-fn fix_extra_ref(src: &str, lint: &Lint) -> Option<Fix> {
-    let is_extra = lint.code == Some("extra-ref") && src[lint.span.start..].starts_with('&');
-    is_extra.then(|| Fix {
+fn fix_extra_ref(tokens: &[Token], lint: &Lint) -> Option<Fix> {
+    if lint.code != Some("extra-ref") {
+        return None;
+    }
+    // In `(&xs[1..])`, the place of the mistake starts at the parenthesis.
+    let from = tokens.partition_point(|t| t.span.start < lint.span.start);
+    let is_open = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::Newline);
+    let first = tokens[from..].iter().find(|t| !is_open(t))?;
+    (first.kind == TokenKind::Amp).then(|| Fix {
         title: "Remove the `&`".to_string(),
         safe: true,
-        edits: vec![(
-            Span::new(lint.span.start, lint.span.start + 1),
-            String::new(),
-        )],
+        edits: vec![(first.span, String::new())],
     })
 }
 
@@ -1179,6 +1182,14 @@ fn all() -> int fails str {
                 "a second text",
             ),
             (
+                "let mut v = [1]\n    for x in v[..2][..1] { v.push(x) }",
+                "a second list",
+            ),
+            (
+                "let mut v = [1]\n    for x in (&v)[..1] { v.push(x) }",
+                "a second list",
+            ),
+            (
                 "let mut v = Down(n: 1)\n    for x in &mut v { v = Down(n: x) }",
                 "",
             ),
@@ -1739,6 +1750,27 @@ fn all() -> int fails str {
         let src = "fn main() {\n  let xs = [1, 2]\n  let part = &xs[1..]\n  print( &part[..1], part)\n}\n";
         let fixed = src.replace('&', "");
         assert_eq!(fix_all(src).expect("parses"), (fixed, 2));
+        // With parentheses around it.
+        for value in [
+            "(&xs[1..])",
+            "((&xs[1..]))",
+            "( /* a */ (& /* b */ xs[1..]))",
+            "(\n        &xs[1..]\n    )",
+            "(&s[1..])",
+            "(&xs[1..]).len()",
+            "id((&xs[1..]))",
+            "id(\n        // the end\n        (&xs[1..]),\n    )",
+        ] {
+            let src = format!(
+                "fn id[T](x: T) -> T {{ return x }}\n\nfn part(xs: &[int]) -> &[int] {{\n    return(&xs[1..])\n}}\n\nfn main() {{\n  let xs = [1, 2]\n  let s = \"ab\"\n  let p = {value}\n  print(p, xs, s, part(&xs))\n}}\n"
+            );
+            let fixed = src
+                .replace("(&xs[1", "(xs[1")
+                .replace("(&s[", "(s[")
+                .replace(" &xs[1", " xs[1")
+                .replace("(& /*", "(/*");
+            assert_eq!(fix_all(&src).expect("parses"), (fixed, 2), "{value}");
+        }
         // Nothing can change through a part, so there is no easy fix for this one.
         let src = "fn main() {\n    let mut xs = [1, 2]\n    let part = &mut xs[..1]\n    print(part.len())\n}\n";
         assert!(lints(src).iter().all(|lint| lint.fix.is_none()));

@@ -3465,8 +3465,10 @@ impl Doc {
             let probed = format!("{}{rest}{}", &self.text.src[..start], &self.text.src[end..]);
             return self.type_at_probe(&probed).unwrap_or_default();
         }
+        // The last word before `start` is the dot itself, except in front of a range.
+        let dot = if self.is_before_range(start) { "." } else { "" };
         let value = self.value_before(start);
-        let found = value.and_then(|value| self.probe_alone(value, start, ""));
+        let found = value.and_then(|value| self.probe_alone(value, start, dot));
         found.unwrap_or_default()
     }
 
@@ -3592,10 +3594,11 @@ impl Doc {
 
     /// Where the value before a dot begins: `users[0].name` in `print(users[0].name.`.
     fn value_before(&self, after_dot: usize) -> Option<usize> {
-        if self.is_before_range(after_dot) {
-            return None;
-        }
-        let is_dot = |t: &Token| t.kind == TokenKind::Dot && t.span.end <= after_dot;
+        let is_range = self.is_before_range(after_dot);
+        let is_dot = |t: &Token| match is_range {
+            true => t.kind == TokenKind::DotDot && t.span.start + 1 == after_dot,
+            false => t.kind == TokenKind::Dot && t.span.end <= after_dot,
+        };
         let dot = self.tokens.iter().rposition(is_dot)?;
         self.value_start(self.word_before(dot)?)
     }
@@ -7164,6 +7167,14 @@ fn return_it() {}
             "xs[..us[0].|]",
             "xs[1..us[0].|",
             "xs[..us[0].|",
+            // The line isn't finished yet.
+            "xs[us[0].|..",
+            "let p = xs[us[0].|..",
+            "if xs[us[0].|..n",
+            "for i in us[0].|..",
+            "print(f\"{xs[us[0].|..",
+            "print(us[0].tags, xs[us[n].|..",
+            "xs[(us[0]).|.. // the start",
         ] {
             assert_eq!(labels(&main(line)), ["name", "tags", "copy"], "{line}");
         }
@@ -10755,6 +10766,13 @@ fn main() {
         };
         assert_eq!(after("http."), ["Box", "Page", "Status", "get"]);
         assert_eq!(after("print(http."), ["Box", "Page", "Status", "get"]);
+        // In front of a range, also if the line isn't finished yet.
+        for rest in ["..]", "..", "..2"] {
+            let start = "let part = page.body[http.";
+            let mut server = main(&format!("{start}{rest}"));
+            let found = labels_in(&mut server, "main.kr", (start, ""));
+            assert!(found.contains(&"get".to_string()), "{rest}: {found:?}");
+        }
         assert_eq!(after("http.Status."), ["Bad", "Ok"]);
         assert_eq!(after("page."), ["body", "size", "status"]);
         assert_eq!(
