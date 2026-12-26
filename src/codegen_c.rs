@@ -7798,12 +7798,15 @@ impl<'a> CGenerator<'a> {
             }
             BinaryOp::Shl | BinaryOp::Shr => {
                 let ct = self.c_type(lty);
-                let mask = match lty {
-                    Type::Int(IntType::I8 | IntType::U8) => 7u32,
-                    Type::Int(IntType::I16 | IntType::U16) => 15u32,
-                    Type::Int(IntType::I32 | IntType::U32) => 31u32,
-                    Type::Int(IntType::I128 | IntType::U128) => 127u32,
-                    _ => 63u32,
+                let Type::Int(it) = lty else { unreachable!("the checker only allows integers") };
+                let last = it.bits() - 1;
+                let known = self.const_ints.get(&right).or_else(|| self.fn_const_ints.get(&right));
+                let bits = if !self.check_overflow || known.is_some_and(|&amount| is_shift_in_range(*it, amount)) {
+                    format!("((unsigned){r} & {last}u)")
+                } else if last > 63 {
+                    format!("kr_shift_wide((kr_u128){r}, {})", self.at(at))
+                } else {
+                    format!("kr_shift((uint64_t){r}, {last}u, {})", self.at(at))
                 };
                 if op == BinaryOp::Shl {
                     let uct = match lty {
@@ -7813,9 +7816,9 @@ impl<'a> CGenerator<'a> {
                         Type::Int(IntType::I128 | IntType::U128) => "kr_u128",
                         _ => "uint64_t",
                     };
-                    format!("({ct})(({uct}){l} << ((unsigned){r} & {mask}u))")
+                    format!("({ct})(({uct}){l} << {bits})")
                 } else {
-                    format!("({ct})({l} >> ((unsigned){r} & {mask}u))")
+                    format!("({ct})({l} >> {bits})")
                 }
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
@@ -10568,6 +10571,16 @@ KR_DEFINE_SIGNED_NEG_OVF(i64, int64_t)
 KR_DEFINE_SIGNED_NEG_OVF(isize, ptrdiff_t)
 KR_DEFINE_SIGNED_NEG_OVF(i128, kr_i128)
 
+/* A negative number of bits becomes a very large one here. */
+KR_UNUSED static inline unsigned kr_shift(uint64_t bits, unsigned last, const KrAt* at) {
+    if (KR_UNLIKELY(bits > last)) kr_panic_at(\"shift by too many bits, or by a negative number\", at);
+    return (unsigned)bits;
+}
+KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
+    if (KR_UNLIKELY(bits > 127u)) kr_panic_at(\"shift by too many bits, or by a negative number\", at);
+    return (unsigned)bits;
+}
+
 #undef KR_DEFINE_INT_OVF_ADD_SUB
 #undef KR_DEFINE_INT_OVF
 #undef KR_DEFINE_SIGNED_NEG_OVF
@@ -11216,6 +11229,11 @@ fn is_safe_const_divisor(it: IntType, mag: u128, neg: bool) -> bool {
         return false;
     }
     true
+}
+
+/// Whether an integer of this type can be shifted by this amount, which isn't true for 8 bits of a `u8`.
+fn is_shift_in_range(it: IntType, (bits, is_negative, _): (u128, bool, IntType)) -> bool {
+    !is_negative && bits < u128::from(it.bits())
 }
 
 fn hoist_shape_of_type(ty: &Type, allow_owned: bool) -> Option<(Type, bool, bool, bool)> {
@@ -12467,7 +12485,9 @@ fn analyze_loop_elem_promo(
                     (Type::Int(_), BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
                         !check_overflow
                     }
-                    (Type::Int(_), BinaryOp::Shl | BinaryOp::Shr) => !check_overflow,
+                    (Type::Int(it), BinaryOp::Shl | BinaryOp::Shr) => {
+                        !check_overflow || const_ints.get(right).is_some_and(|&amount| is_shift_in_range(*it, amount))
+                    }
                     (Type::Int(_), _) => true,
                     _ => false,
                 },
@@ -15480,6 +15500,15 @@ fn main() {
             ("u128_add", "fn main() { let a: u128 = u128.max; print(a + 1u128) }"),
             ("u128_sub", "fn main() { let a: u128 = 0; print(a - 1u128) }"),
             ("u128_mul", "fn main() { let a: u128 = u128.max; print(a * 2u128) }"),
+            ("u8_shift", "fn main() { let a: u8 = 200; let n: u8 = 8; print(a << n) }"),
+            ("u8_shift_assign", "fn main() { let mut a: u8 = 200; a >>= 8; print(a) }"),
+            ("i8_shift_negative", "fn main() { let a: i8 = 1; let n: i8 = -1; print(a << n) }"),
+            ("i32_shift_assign", "fn f(n: i32) -> i32 { let mut a: i32 = 1; a <<= n; return a } fn main() { print(f(32)) }"),
+            ("usize_shift", "fn f(n: usize) -> usize { return n >> n } fn main() { print(f(64)) }"),
+            ("i64_shift_smallest", "fn f(n: int) -> int { return 1 >> n } fn main() { print(f(i64.min)) }"),
+            ("u128_shift", "fn f(n: u128) -> u128 { return 1 << n } fn main() { print(f(128)) }"),
+            ("u128_shift_wide", "fn f(n: u128) -> u128 { return 1 << n } fn main() { print(f(1u128 << 64)) }"),
+            ("i128_shift_negative", "fn f(n: i128) -> i128 { return 1 >> n } fn main() { print(f(-1)) }"),
         ];
         std::thread::scope(|s| {
             for chunk in panic_cases.chunks(panic_cases.len().div_ceil(4)) {
@@ -15487,9 +15516,10 @@ fn main() {
                     for (label, src) in chunk {
                         let out = build_and_run_opts(src, false, true);
                         let stderr = String::from_utf8_lossy(&out.stderr);
+                        let want = if label.contains("shift") { "shift by too many bits" } else { "integer overflow" };
                         assert!(
-                            !out.status.success() && stderr.contains("integer overflow"),
-                            "{label} (debug checked): expected integer overflow panic, got status={:?} stderr={stderr}",
+                            !out.status.success() && stderr.contains(want),
+                            "{label} (debug checked): expected `{want}`, got status={:?} stderr={stderr}",
                             out.status
                         );
                     }

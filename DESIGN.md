@@ -630,7 +630,7 @@ kraken panic: list index out of bounds: index 5, len 2
   --> src/main.kr:14:9
 ```
 
-- **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-` or `*` whose result is too large panics too. With `--release` it wraps.
+- **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-`, `*` or `-x` whose result doesn't fit panics too, and so does a shift by a negative number or by as many bits as the type has. With `--release` the result wraps, and `x << 8` is `x << 0` for a `u8`.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.

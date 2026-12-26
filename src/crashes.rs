@@ -169,7 +169,9 @@ impl<'a> Crashes<'a> {
             IrInst::Unary { op, val, .. } => self.check_overflow && *op == UnaryOp::Neg && matches!(ty(val), Type::Int(_)),
             IrInst::Binary { op, left, .. } => match op {
                 BinaryOp::Div | BinaryOp::Rem => matches!(ty(left), Type::Int(_)),
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => self.check_overflow && matches!(ty(left), Type::Int(_)),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl | BinaryOp::Shr => {
+                    self.check_overflow && matches!(ty(left), Type::Int(_))
+                }
                 BinaryOp::Eq | BinaryOp::NotEq => own_equals(ty(left)),
                 _ => false,
             },
