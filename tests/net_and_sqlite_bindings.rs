@@ -477,6 +477,74 @@ fn main() {
 
 /// Uses only this computer's own addresses, and a Unix socket in the folder of the test.
 #[test]
+fn std_net_sends_two_texts_in_parts() {
+    let dir = temp_dir("net_parts");
+    let src = r#"import { TcpListener, TcpStream } from "std/net"
+import "std/sync"
+import { Channel } from "std/sync"
+
+fn send(stream: TcpStream, said: Channel[str]) {
+    let mut stream = stream
+    let error = sent(&mut stream) else err { str(err) }
+    let _ = said.send(error)
+}
+
+fn sent(stream: &mut TcpStream) -> str fails str {
+    let mut large: [u8] = []
+    for i in 0..300000 { large.push((i % 251) as u8) }
+    try stream.write_parts("head ".bytes(), &large, 1000, 10000)
+    try stream.write_parts(&[], "|only the rest".bytes(), 1000, 10000)
+    try stream.write_parts("|only the first".bytes(), &[], 1, 10000)
+    try stream.write_parts(&[], &[], 1000, 10000)
+    stream.write_parts("never".bytes(), &[], 0, 10000) else err { return f"part 0: {err}" }
+    return str("part 0 was allowed")
+}
+
+fn read_all(stream: &mut TcpStream) -> [u8] fails str {
+    let mut all: [u8] = []
+    while (try stream.read(&mut all, 65536, 10000)) > 0 {}
+    return all
+}
+
+fn work() fails str {
+    let listener = try TcpListener.bind("127.0.0.1", 0)
+    let said = sync.channel[str](1)
+    let visitor = try TcpStream.connect("127.0.0.1", listener.port(), 5000)
+    let mut stream = try listener.accept(5000)
+    sync.spawn2(send, visitor, said.clone_handle())
+    let all = try read_all(&mut stream)
+    print(all.len(), str.from_utf8(&all[..5]), str.from_utf8(&all[300005..]))
+    let mut right = true
+    for i in 0..300000 { right = right && all[i + 5] == (i % 251) as u8 }
+    print(right, said.recv_timeout(10000) else str("nothing"))
+
+    // Nobody reads this, so at some point there is no more room.
+    let mut late = try TcpStream.connect("127.0.0.1", listener.port(), 5000)
+    let silent = try listener.accept(5000)
+    let mut much: [u8] = []
+    for _ in 0..30000000 { much.push(1) }
+    late.write_parts("head".bytes(), &much, 1000000000, 300) else err { print("late:", err) }
+    silent.close()
+}
+
+fn main() {
+    work() else err { print("failed:", err) }
+}
+"#;
+    let program = build_program(&dir, "net_parts", src);
+    let out = Command::new(&program).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let shown = String::from_utf8_lossy(&out.stdout);
+    let (start, late) = shown.split_once("late: ").expect("nobody read, so it should be late");
+    assert_eq!(
+        start,
+        "300034 \"head \" \"|only the rest|only the first\"\ntrue part 0: Invalid argument\n"
+    );
+    assert!(late.contains("timed out"), "{late}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn std_net_parking_unix_sockets_udp_and_stop() {
     let dir = temp_dir("net_more");
     let src = r#"

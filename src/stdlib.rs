@@ -406,6 +406,9 @@ pub struct TcpStream {
     /// Writes all bytes of `text` within `timeout_ms`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
 
+    /// Sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow visitor has enough time.
+    pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
+
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
 
@@ -1189,6 +1192,10 @@ pub struct TlsStream {
     /// Encrypts and writes all bytes of `text` within `timeout_ms` (negative for no limit).
     /// Shares the same concurrency and error behavior as `write_all`.
     pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
+
+    /// Encrypts and sends `first` and then `rest`. The time starts again after every `part` bytes, so a slow visitor has
+    /// enough time. Shares the same concurrency and error behavior as `write_all`.
+    pub fn write_parts(&mut self, first: &[u8], rest: &[u8], part: usize, timeout_ms: int) fails str {}
 
     /// Sends a TLS `close_notify` alert within `timeout_ms` so the peer knows no more data will be sent.
     /// Reading from the connection still works afterward.
