@@ -2169,12 +2169,9 @@ fn main() {
 
         // The keys that `hash_test vectors` sets.
         const MUL: u128 = 0x9e3779b97f4a7c15_f39cc0605cedc835;
-        const ADD: u128 = 0x8000000000000000_ffffffffffffffff;
         let int_hash = |x: u64| {
-            let mut h = (MUL.wrapping_mul(x.into()).wrapping_add(ADD) >> 64) as u64;
-            h = (h ^ (h >> 33)).wrapping_mul(0xff51afd7ed558ccd);
-            h = (h ^ (h >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53);
-            format!("{:016x}\n", h ^ (h >> 33))
+            let h = ((MUL.wrapping_mul(x.into()) >> 64) as u64).wrapping_add(0x8000000000000001);
+            format!("{:016x}\n", (h ^ (h >> 32)).wrapping_mul(0xd1342543de82ef95))
         };
         // `DefaultHasher::new()` is SipHash-1-3 with an all-zero key.
         let sip = |bytes: &[u8]| {
@@ -2184,9 +2181,11 @@ fn main() {
         };
         let data: Vec<u8> = (0..64u32).map(|i| (i * 37 + 200) as u8).collect();
         let mut expected: String = (0..=64).map(|len| sip(&data[..len])).collect();
-        expected += &int_hash(0);
-        expected += &int_hash(0x0123456789abcdef);
-        expected += &int_hash(-1_i64 as u64);
+        for slots in [0, 4096] {
+            for x in [0, 0x0123456789abcdef, u64::MAX] {
+                expected += &int_hash(x ^ slots);
+            }
+        }
         expected += &sip(&0x0123456789abcdef_fedcba9876543210_u128.to_le_bytes());
 
         for bin in [&fast, &checked] {
