@@ -10585,11 +10585,12 @@ fn main() {
             let copy = library.copy_of(&Path::new(IN_PROGRAM).join(file));
             assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
         }
-        // Only the library itself can have a function with the name of a built-in one.
-        let allowed = "cannot redefine built-in function";
+        // Only the library itself can have a function with the name of a built-in one, or a public
+        // function that takes a pointer of C.
+        let allowed = ["cannot redefine built-in function", "is `pub`, but it has a C pointer in it"];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();
-            p.get("severity").as_usize() == Some(1) && !message.starts_with(allowed)
+            p.get("severity").as_usize() == Some(1) && !allowed.iter().any(|text| message.contains(text))
         };
         let files = Mutex::new(library_files());
         let (warnings, shown) = (Mutex::new(0), Mutex::new(0));
