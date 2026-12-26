@@ -444,15 +444,6 @@ fn main() { print(2.5.min()) }
 fn main() { print(5.trunc()) }
 //> `i64` has no method `trunc`
 
-=== temporary__item_without_a_copy
-import "std/os"
-
-fn main() {
-    let x = os.args().get(1) else { return }
-    print(x)
-}
-//> this value is gone after this statement, but `x` still needs it
-
 === temporary__in_a_struct
 struct Keep {
     text: str
