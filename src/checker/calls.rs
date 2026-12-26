@@ -1070,10 +1070,13 @@ impl<'a> FnChecker<'a> {
                 let mut fits = leaves.iter().filter(|leaf| self.fits(**leaf, types));
                 let is_mut = borrow.is_pointer_mut() && fits.clone().any(|leaf| !leaf.is_shared);
                 let is_view = !is_mut || fits.any(|leaf| leaf.is_shared);
-                let kept_by = (is_new && is_mut).then_some(b.target);
-                if kept_by.is_some() {
-                    // Two variables can't keep the same `&mut`, so these are two pointers.
+                let kept_by = is_new.then_some(b.target);
+                let is_mut = is_new && is_mut;
+                if is_new {
+                    // Two variables can't keep the same `&mut`, and no `&` to the same data next to one.
+                    // So these are two pointers.
                     let others = out.iter_mut().filter(|r| r.kept_by.is_some_and(|id| id != b.target));
+                    let others = others.filter(|r| r.is_mut || is_mut);
                     others.for_each(|r| mark_two_pointers(&mut r.borrow, &mut borrow));
                 }
                 match known {
@@ -1081,12 +1084,13 @@ impl<'a> FnChecker<'a> {
                         let seen = &mut out[known];
                         seen.borrow.add_pointers(&borrow);
                         seen.kept_by = seen.kept_by.or(kept_by);
+                        seen.is_mut |= is_mut;
                         seen.is_view |= is_view;
                         seen.is_new |= is_new;
                     }
                     None => {
                         waiting.push(borrow.clone());
-                        out.push(Reached { borrow, kept_by, is_view, depth, is_new });
+                        out.push(Reached { borrow, kept_by, is_mut, is_view, depth, is_new });
                     }
                 }
             }
@@ -1260,7 +1264,7 @@ impl<'a> FnChecker<'a> {
             for behind in movable.iter_mut().filter(|r| r.kept_by.is_some()) {
                 mark_two_pointers(&mut behind.borrow, &mut borrow);
             }
-            movable.push(Reached { borrow, kept_by: None, is_view: true, depth, is_new: true });
+            movable.push(Reached { borrow, kept_by: None, is_mut: false, is_view: true, depth, is_new: true });
         }
         let is_direct = |b: &BorrowEntry| direct.iter().any(|own| same_borrow_entry(own, b));
         let are_direct: Vec<bool> = movable.iter().map(|r| is_direct(&r.borrow)).collect();
@@ -1270,6 +1274,7 @@ impl<'a> FnChecker<'a> {
             p.kind == PlaceKind::DirectVar && p.root.is_some_and(|r| r < self.stand_ins.start)
         });
         let told_apart = passed_on || self.registry.pointer_fields(param_ty) <= 1;
+        let has_several = self.registry.keeps_several_pointers(param_ty);
         for to in targets {
             let holders = self.types_at_borrow(to);
             let limit = self.write_limit(to.target);
@@ -1306,8 +1311,14 @@ impl<'a> FnChecker<'a> {
                 // A value that closes by itself has no call to point at.
                 let span = if self.closing_now.is_some() { b.span } else { span };
                 if b.target == to.target {
-                    // Two separate parts of one variable look unrelated in the function itself.
-                    let several = b.several || to.several || b.mutable != to.mutable;
+                    // Two separate parts of one variable look unrelated in the function itself. A pointer
+                    // into an item and one that goes through the item have the same path here.
+                    let two_ways = || {
+                        has_several
+                            && borrow.is_way_to_other_data() != to.is_way_to_other_data()
+                            && holders.iter().any(|holder| self.registry.can_store_own(param_ty, holder))
+                    };
+                    let several = b.several || to.several || b.mutable != to.mutable || two_ways();
                     if self.stand_in_param(b.target).is_none() {
                         let led = is_new && to_is_led;
                         if !paths_overlap(&b.fields, &to.fields) || led && (several || b.fields != to.fields) {

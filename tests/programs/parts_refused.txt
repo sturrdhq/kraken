@@ -1694,3 +1694,365 @@ fn main() {
     if out.len() > 0 { print(out[0]) }
 }
 //> cannot store a borrow of `p` into `p` itself
+
+=== closes_into_an_item_of_a_list
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs[0]) }
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== closes_a_view_into_an_item_of_a_list
+struct Both {
+    list: &mut [&[int]]
+    item: &[int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &*h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs[0]) }
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== closes_into_an_item_of_an_array
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs: [H; 1] = [H(list: [], item: &mut l)]
+    both(&mut hs[0])
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== closes_into_a_map
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = ["a": H(list: [], item: &mut l)]
+    if true { let x = both(&mut hs["a"]) }
+    *hs["a"].item = [4, 5, 6, 7, 8, 9]
+    print(hs["a"].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== closes_into_a_list_in_a_field
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+struct V { hs: [H] }
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut v = V(hs: [H(list: [], item: &mut l)])
+    if true { let x = both(&mut v.hs[0]) }
+    *v.hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(v.hs[0].list[0])
+}
+//> cannot store a borrow of `v` into `v` itself
+
+=== closes_into_an_item_when_replaced
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    let mut other = [1]
+    let mut far: [&[int]] = []
+    if true {
+        let mut x = both(&mut hs[0])
+        x = Both(list: &mut far, item: &mut other)
+    }
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== closes_into_an_item_after_a_move
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn eat(x: Both) {}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    eat(both(&mut hs[0]))
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== a_list_that_closes_into_an_item
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let xs = [both(&mut hs[0])] }
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== an_optional_that_closes_into_an_item
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    auto fn close(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    if true { let x: Both? = both(&mut hs[0]) }
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== method_stores_into_an_item
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+
+    fn shut(self) { self.list.push(&*self.item) }
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+
+    fn both(&mut self) -> Both from self.item, self.list {
+        return Both(list: &mut self.list, item: &mut *self.item)
+    }
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    hs[0].both().shut()
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== function_stores_into_an_item
+struct Both {
+    list: &mut [&[int]]
+    item: &mut [int]
+}
+
+struct H {
+    list: [&[int]]
+    item: &mut [int]
+}
+
+fn mix(x: Both) { x.list.push(&*x.item) }
+
+fn both(h: &mut H) -> Both from h.item, h.list {
+    return Both(list: &mut h.list, item: &mut *h.item)
+}
+
+fn main() {
+    let mut l = [1, 2, 3]
+    let mut hs = [H(list: [], item: &mut l)]
+    mix(both(&mut hs[0]))
+    *hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== item_one_pointer_further_in
+struct Both {
+    list: &mut [&[int]]
+    item: &[int]
+}
+
+struct H {
+    list: [&[int]]
+    item: [int]
+}
+
+struct Item { item: &[int] }
+
+struct Far {
+    list: &mut [&[int]]
+    at: &mut Item
+}
+
+fn mix(f: Far) { f.list.push(&*f.at.item) }
+
+fn both(h: &mut H) -> Both from h.item, h.list { return Both(list: &mut h.list, item: &h.item) }
+
+fn main() {
+    let mut hs = [H(list: [], item: [1, 2, 3])]
+    let x = both(&mut hs[0])
+    let mut at = Item(item: x.item)
+    mix(Far(list: x.list, at: &mut at))
+    hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself
+
+=== list_and_item_one_pointer_further_in
+struct Both {
+    list: &mut [&[int]]
+    item: &[int]
+}
+
+struct H {
+    list: [&[int]]
+    item: [int]
+}
+
+struct Item { item: &[int] }
+
+struct List { list: &mut [&[int]] }
+
+struct Far {
+    at: &mut Item
+    to: &mut List
+}
+
+fn mix(f: Far) { f.to.list.push(&*f.at.item) }
+
+fn both(h: &mut H) -> Both from h.item, h.list { return Both(list: &mut h.list, item: &h.item) }
+
+fn main() {
+    let mut hs = [H(list: [], item: [1, 2, 3])]
+    let x = both(&mut hs[0])
+    let mut at = Item(item: x.item)
+    let mut to = List(list: x.list)
+    mix(Far(at: &mut at, to: &mut to))
+    hs[0].item = [4, 5, 6, 7, 8, 9]
+    print(hs[0].list[0])
+}
+//> cannot store a borrow of `hs` into `hs` itself

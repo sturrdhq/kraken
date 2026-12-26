@@ -2077,6 +2077,16 @@ impl TypeRegistry {
         Some(parts)
     }
 
+    /// True if a function that gets a `param` can store one of its pointers, or a pointer to something
+    /// behind them, in data of type `data` that it can change through another one.
+    pub fn can_store_own(&self, param: &Type, data: &Type) -> bool {
+        let Some(parts) = self.parts_reached(param, data, true) else {
+            return true;
+        };
+        let pointees = self.direct_pointees(param);
+        parts.iter().any(|part| pointees.iter().any(|(_, behind)| self.leads_into(part, behind)))
+    }
+
     /// What the pointers kept in a value of type `ty` point at, and whether each is a `&mut`.
     pub fn direct_pointees(&self, ty: &Type) -> Vec<(bool, Type)> {
         let mut out = Vec::new();

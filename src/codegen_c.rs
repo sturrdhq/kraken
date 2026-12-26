@@ -13374,7 +13374,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     /// Pointers into separate parts of one value can be used together if nothing is stored in itself.
     #[test]
     fn pointers_to_parts_of_one_value_run() {
-        run_programs(include_str!("../tests/programs/parts_run.txt"), 33);
+        run_programs(include_str!("../tests/programs/parts_run.txt"), 37);
     }
 
     #[test]
