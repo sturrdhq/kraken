@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/resource.h>
@@ -283,8 +284,7 @@ KR_UNUSED static int kr_sys_pipe(int ends[2]) {
 KR_UNUSED static int kr_sys_read_all(int fd, size_t size, size_t max, KrStr* out) {
     KrStr got = {NULL, 0, 0};
     int err = 0;
-    size_t guess = size < ((size_t)64 << 20) ? size : (size_t)64 << 20;
-    if (guess > max) guess = max;
+    size_t guess = size < max ? size : max;
     /* The one byte more finds the end without making the block larger. */
     kr_text_reserve(&got, guess + 1u);
     for (;;) {
@@ -304,6 +304,110 @@ KR_UNUSED static int kr_sys_read_all(int fd, size_t size, size_t max, KrStr* out
     if (err != 0 || got.len == 0) kr_str_drop(&got);
     *out = got;
     return err;
+}
+
+/* ---- What this program may use ---- */
+
+#if defined(__linux__)
+/* Reads a small file of the system as text. Returns false if there is none, or if it is too
+ * large. */
+KR_UNUSED static bool kr_sys_small_file(const char* name, char* out, size_t room) {
+    int fd;
+    do fd = open(name, O_RDONLY | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    size_t len = 0;
+    ssize_t n;
+    do {
+        n = kr_sys_read(fd, out + len, room - len);
+        if (n > 0) len += (size_t)n;
+    } while (n > 0 && len < room);
+    close(fd);
+    if (len == room) len = 0;
+    out[len] = 0;
+    return n == 0;
+}
+
+/* What one group allows, or INT64_MAX. `old` is for cgroup v1. */
+typedef int64_t (*KrSysGroupLimit)(const char* group, bool old);
+
+/* A container or a service can have less than the computer has. Each group is a folder in
+ * `root`, and all groups around ours count too. `mine` is a file that says which one is ours,
+ * with lines like "4:cpu,cpuacct:/a/b" (v1) and "0::/a/b" (v2). `kind` is "cpu" or "memory".
+ * This only looks in the usual place for the groups. */
+KR_UNUSED static int64_t kr_sys_group_limit(const char* root, const char* mine, const char* kind,
+                                            KrSysGroupLimit limit_of) {
+    char text[8192];
+    char group[PATH_MAX];
+    const char* path = NULL;
+    bool old = false;
+    size_t size = strlen(kind);
+    if (!kr_sys_small_file(mine, text, sizeof(text))) return INT64_MAX;
+    for (char *next, *line = text; line != NULL; line = next) {
+        next = strchr(line, '\n');
+        if (next != NULL) *next++ = 0;
+        char* names = strchr(line, ':');
+        char* folder = names == NULL ? NULL : strchr(names + 1, ':');
+        if (folder == NULL || folder[1] == 0) continue;
+        *names = ','; /* so that every name starts with one */
+        *folder = 0;
+        bool found = false;
+        for (char* name = names; name != NULL; name = strchr(name + 1, ',')) {
+            if (strncmp(name + 1, kind, size) == 0 && (name[size + 1] == 0 || name[size + 1] == ',')) {
+                found = true;
+            }
+        }
+        /* If there are both, v1 has it. */
+        if (found || (names[1] == 0 && !old)) {
+            path = folder + 1;
+            old = found;
+        }
+    }
+    if (path == NULL) return INT64_MAX;
+    int top = snprintf(group, sizeof(group), "%s%s%s", root, old ? "/" : "", old ? kind : "");
+    if (old && access(group, F_OK) != 0) { /* the folder can have the names of two */
+        top = snprintf(group, sizeof(group), "%s/%s,%sacct", root, kind, kind);
+    }
+    int len = top + snprintf(group + top, sizeof(group) - (size_t)top, "%s", path);
+    if (len >= (int)sizeof(group)) return INT64_MAX;
+    int64_t least = INT64_MAX;
+    for (;;) {
+        int64_t limit = limit_of(group, old);
+        if (limit < least) least = limit;
+        if (len <= top) return least;
+        /* The group around it. In a container, some of these folders are not there. */
+        do len--;
+        while (len > top && group[len] != '/');
+        group[len] = 0;
+    }
+}
+
+KR_UNUSED static int64_t kr_sys_memory_limit_of(const char* group, bool old) {
+    char name[PATH_MAX + 32];
+    char text[64];
+    char* end;
+    snprintf(name, sizeof(name), "%s/%s", group, old ? "memory.limit_in_bytes" : "memory.max");
+    if (!kr_sys_small_file(name, text, sizeof(text))) return INT64_MAX;
+    long long most = strtoll(text, &end, 10); /* "max" if there is no limit */
+    return end == text || most <= 0 ? INT64_MAX : most;
+}
+
+KR_UNUSED static int64_t kr_sys_memory_limit(const char* root, const char* mine) {
+    return kr_sys_group_limit(root, mine, "memory", kr_sys_memory_limit_of);
+}
+#endif
+
+/* How many bytes of memory this program could use at most: what the computer has, or the
+ * limit of the container. To find out takes a moment. */
+KR_UNUSED static size_t kr_sys_memory(void) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long size = sysconf(_SC_PAGESIZE);
+    size_t most = pages > 0 && size > 0 ? (size_t)pages * (size_t)size : SIZE_MAX / 4u;
+#if defined(__linux__)
+    int64_t limit = kr_sys_memory_limit("/sys/fs/cgroup", "/proc/self/cgroup");
+    if (limit < (int64_t)most) most = (size_t)limit;
+#endif
+    return most;
 }
 
 #endif
