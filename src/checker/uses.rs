@@ -151,6 +151,7 @@ impl<'a> Uses<'a> {
             ExprKind::Ternary { cond, then_expr, else_expr } => {
                 [cond, then_expr, else_expr].into_iter().for_each(|e| self.add_expr(e, number));
             }
+            ExprKind::Let { value, .. } => self.add_expr(value, number),
             ExprKind::If { cond, then_branch, else_branch } => {
                 self.add_expr(cond, number);
                 self.add_block(then_branch, Some(number));
@@ -332,8 +333,9 @@ impl<'s> Search<'s> {
             !self.skip.contains(&block.span) && matches!(self.next_use(&block.stmts), NextUse::Gone(_))
         };
         match &expr.kind {
-            ExprKind::If { then_branch, else_branch, .. } => {
-                gone(then_branch)
+            ExprKind::If { cond, then_branch, else_branch } => {
+                !names(cond, self.name)
+                    && gone(then_branch)
                     && match else_branch.as_deref() {
                         None => false,
                         Some(ElseBranch::Block(block)) => gone(block),
@@ -394,8 +396,14 @@ impl<'s> Search<'s> {
             ExprKind::Ternary { cond, then_expr, else_expr } => {
                 read(cond).or_else(|| read(then_expr)).or_else(|| read(else_expr))
             }
+            ExprKind::Let { value, .. } => read(value),
             ExprKind::If { cond, then_branch, else_branch } => {
-                read(cond).or_else(|| block_reads(then_branch)).or_else(|| match else_branch.as_deref()? {
+                let in_then = || {
+                    let until = self.until.filter(|until| !names(cond, until));
+                    let found = Search { until, ..*self }.in_block(then_branch);
+                    found.filter(|_| !names(cond, name))
+                };
+                read(cond).or_else(in_then).or_else(|| match else_branch.as_deref()? {
                     ElseBranch::Block(b) => block_reads(b),
                     ElseBranch::If(e) => read(e),
                 })
@@ -421,6 +429,11 @@ impl<'s> Search<'s> {
 /// The first `let` in the statements that makes another variable with this name.
 fn hides(stmts: &[Stmt], name: &str) -> Option<usize> {
     stmts.iter().position(|stmt| matches!(&stmt.kind, StmtKind::Let { name: binding, .. } if binding.name == name))
+}
+
+/// True if this is the condition of an `if let x = value { .. }` that makes a variable with this name.
+fn names(cond: &Expr, name: &str) -> bool {
+    matches!(&cond.kind, ExprKind::Let { name: binding, .. } if binding.name == name)
 }
 
 /// True if a pattern of the arm makes a variable with this name.
