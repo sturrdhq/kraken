@@ -11,7 +11,7 @@ const FILES: [(&str, &str, [usize; 3]); 4] = [
     (
         "borrowck",
         include_str!("rust_borrowck/borrowck.txt"),
-        [50, 105, 105],
+        [197, 280, 292],
     ),
     (
         "moves",

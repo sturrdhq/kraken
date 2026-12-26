@@ -1,7 +1,7 @@
 All 509 programs of tests/ui/borrowck in rust-lang/rust, commit 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25, sorted by
 reading them. A program with several functions counts as possible if a function that shows its subject can be written.
 
-== 52: written in Kraken, in borrowck.txt
+== 204: written in Kraken, in borrowck.txt
 access-mode-in-closures
 already-borrowed-as-mutable-if-let-133941
 array-disjoint-borrows-issue-135671
@@ -54,10 +54,8 @@ borrowck-imm-ref-to-mut-rec-field-issue-3162-c
 borrowck-issue-14498
 borrowck-issue-2657-1
 borrowck-issue-2657-2
-
-== 155: can be written in Kraken, not done yet
 borrowck-issue-48962
-borrowck-lend-args (Rust accepts it)
+borrowck-lend-args
 borrowck-lend-flow-if
 borrowck-lend-flow-loop
 borrowck-lend-flow-match
@@ -68,7 +66,7 @@ borrowck-loan-of-static-data-issue-27616
 borrowck-loan-rcvr
 borrowck-local-borrow-outlives-fn
 borrowck-local-borrow-with-panic-outlives-fn
-borrowck-local-borrow (Rust accepts it)
+borrowck-local-borrow
 borrowck-match-already-borrowed
 borrowck-match-binding-is-assignment
 borrowck-move-error-with-note
@@ -80,34 +78,34 @@ borrowck-move-out-of-overloaded-deref
 borrowck-move-out-of-struct-with-dtor
 borrowck-move-out-of-tuple-struct-with-dtor
 borrowck-move-subcomponent
-borrowck-multiple-borrows-interior-boxes (Rust accepts it)
+borrowck-multiple-borrows-interior-boxes
 borrowck-mut-addr-of-imm-var
 borrowck-mut-borrow-linear-errors
 borrowck-mut-borrow-of-mut-base-ptr
 borrowck-mut-slice-of-imm-vec
-borrowck-mut-uniq (Rust accepts it)
-borrowck-mut-vec-as-imm-slice (Rust accepts it)
+borrowck-mut-uniq
+borrowck-mut-vec-as-imm-slice
 borrowck-no-cycle-in-exchange-heap
 borrowck-partial-reinit-1
 borrowck-partial-reinit-2
 borrowck-partial-reinit-3
-borrowck-pat-enum (Rust accepts it)
+borrowck-pat-enum
 borrowck-pat-reassign-binding
-borrowck-pat-reassign-no-binding (Rust accepts it)
+borrowck-pat-reassign-no-binding
 borrowck-reborrow-from-mut
 borrowck-ref-mut-of-imm
 borrowck-reinit
 borrowck-report-with-custom-diagnostic
 borrowck-return-variable-on-stack-via-clone
-borrowck-rvalues-mutable (Rust accepts it)
-borrowck-scope-of-deref-issue-4666 (Rust accepts it)
+borrowck-rvalues-mutable
+borrowck-scope-of-deref-issue-4666
 borrowck-swap-mut-base-ptr
 borrowck-unary-move
 borrowck-uninit-field-access
 borrowck-uniq-via-lend
-borrowck-uniq-via-ref (Rust accepts it)
-borrowck-unused-mut-locals (Rust accepts it)
-borrowck-use-mut-borrow-rpass (Rust accepts it)
+borrowck-uniq-via-ref
+borrowck-unused-mut-locals
+borrowck-use-mut-borrow-rpass
 borrowck-use-mut-borrow
 borrowck-vec-pattern-element-loan
 borrowck-vec-pattern-loan-from-mut
@@ -117,31 +115,30 @@ borrowck-vec-pattern-tail-element-loan
 borrowck_for_loop_pattern_assignment
 borrowed-mut-pointer-assign-overflow-off
 borrowed-mut-pointer-assign-overflow-on
-borrowed-pointer-in-struct-5884 (Rust accepts it)
+borrowed-pointer-in-struct-5884
 buffer-reuse-pattern-issue-147694
-call-and-ref-option-mutate (Rust accepts it)
+call-and-ref-option-mutate
 cannot-assign-borrowed-ref-in-slice
 cannot-borrow-index-of-hashmap-in-for
 clone-on-ref
 clone-span-on-try-operator
 copy-suggestion-region-vid
 drop-in-loop
-enum-variants-share-field-name (Rust accepts it)
-format-args-temporary-scopes
+enum-variants-share-field-name
 immut-function-arguments
 immutable-arg
 immutable-borrow-prevents-mut-method
-incorrect-loan-error-on-local-update-5550 (Rust accepts it)
-index-self-with-arithmetic-on-self-item (Rust accepts it)
-issue-10876 (Rust accepts it)
+incorrect-loan-error-on-local-update-5550
+index-self-with-arithmetic-on-self-item
+issue-10876
 issue-11493
-issue-17263 (Rust accepts it)
+issue-17263
 issue-25793
-issue-29166 (Rust accepts it)
+issue-29166
 issue-33819
 issue-41962
 issue-45199
-issue-46095 (Rust accepts it)
+issue-46095
 issue-46471
 issue-47646
 issue-51117
@@ -149,10 +146,10 @@ issue-52713-bug
 issue-54499-field-mutation-of-moved-out-with-mut
 issue-54499-field-mutation-of-moved-out
 issue-54597-reject-move-out-of-borrow-via-pat
-issue-62007-assign-box (Rust accepts it)
-issue-62007-assign-field (Rust accepts it)
+issue-62007-assign-box
+issue-62007-assign-field
 issue-69789-iterator-mut-suggestion
-issue-70919-drop-in-loop (Rust accepts it)
+issue-70919-drop-in-loop
 issue-82032
 issue-82462
 issue-83309-ice-immut-in-for-loop
@@ -162,7 +159,6 @@ issue-85581
 issue-85765
 issue-91206
 issue-92015
-let_underscore_temporary
 move-error-in-promoted-2
 move-in-pattern-mut-in-loop
 move-in-pattern-mut
@@ -175,19 +171,18 @@ mut-borrow-outside-loop
 mutability-errors
 mutate-vec-while-iterating
 promote-ref-mut-in-let-issue-46557
-push-on-nested-vec (Rust accepts it)
-reborrow-in-loop-match-recursive-enum (Rust accepts it)
-reborrow-in-match-ref-mut-option (Rust accepts it)
-ref-mut-rebind-does-not-affect-outer (Rust accepts it)
+push-on-nested-vec
+reborrow-in-loop-match-recursive-enum
+reborrow-in-match-ref-mut-option
+ref-mut-rebind-does-not-affect-outer
 return-local-binding-from-desugaring
 return-ref-to-temporary
 rvalue-borrow-scope-error
-rvalue-lifetime-match-equivalence-7660 (Rust accepts it)
-self-field-consume-with-drop-type (Rust accepts it)
-slice-index-bounds-check-invalidation
-string-borrowing-pattern-matching-11869 (Rust accepts it)
-string-literal-match-patterns-11869 (Rust accepts it)
-struct-field-move-with-drop-borrow (Rust accepts it)
+rvalue-lifetime-match-equivalence-7660
+self-field-consume-with-drop-type
+string-borrowing-pattern-matching-11869
+string-literal-match-patterns-11869
+struct-field-move-with-drop-borrow
 suggest-local-var-double-mut
 suggest-local-var-imm-and-mut
 suggest-mut-iterator
@@ -195,16 +190,16 @@ suggest-ref-mut-issue-118596
 suggest-storing-local-var-for-vector
 suggestions/overloaded-index-not-mut-but-should-be-mut
 tainted-promoteds
-tuple-field-move-with-drop-borrow (Rust accepts it)
+tuple-field-move-with-drop-borrow
 two-phase-across-loop
 two-phase-activation-sharing-interference
 two-phase-allow-access-during-reservation
-two-phase-baseline (Rust accepts it)
+two-phase-baseline
 two-phase-cannot-nest-mut-self-calls
-two-phase-control-flow-split-before-activation (Rust accepts it)
-two-phase-method-receivers (Rust accepts it)
+two-phase-control-flow-split-before-activation
+two-phase-method-receivers
 two-phase-multi-mut
-two-phase-multiple-activations (Rust accepts it)
+two-phase-multiple-activations
 two-phase-nonrecv-autoref
 two-phase-reservation-sharing-interference-2
 two-phase-reservation-sharing-interference
@@ -538,6 +533,11 @@ refcell-borrow-comparison-12033
 borrowck-struct-update-with-dtor
 fsu-moves-and-copies
 ownership-struct-update-moved-error
+
+== 3: a block, a loop or an assignment as a value
+format-args-temporary-scopes
+let_underscore_temporary
+slice-index-bounds-check-invalidation
 
 == 1: `super let`
 super-let-lifetime-and-drop

@@ -33,18 +33,33 @@ then each of these lines has a mark.
 
 `[T; n]` stands for an array and `[T]` for a `Vec`. This matters for `OK`: Rust knows more about the items of an array
 or a slice than about those of a `Vec`. It accepts `&mut v[0].a` next to `&mut v[0].b` for the first two and refuses it
-for a `Vec`. The one program with `OK` in `borrowck.txt` compares with an array.
+for a `Vec`. The programs with two parts of one item in `borrowck.txt` compare with an array or a slice.
 
 ## Where Rust and Kraken differ
 
-- `//?` in `nll.txt`: almost always, a function borrows something, returns the pointer on one way, and uses the thing
-  itself on the other. Rust counts it as borrowed on both ways. The tests of Rust call that a known bug, and Polonius,
-  its newer checker, accepts most of these programs. All of them ran with AddressSanitizer without an error.
-- `OK` in `nll.txt`: safe programs that Kraken refuses. Most are a loop that goes from one linked item to the next and
-  keeps a pointer into each. The repaired program shows the way that Kraken accepts: a new variable for each item.
+Rust refuses, and Kraken accepts (`//?`). All of these programs ran with AddressSanitizer without an error.
 
-- `OK` in `regions.txt`: a pointer to a value in a block is stored in a variable outside, and nobody reads that variable
-  after the block. Rust accepts it, and Kraken wants the value to live as long as the variable.
+- Almost all in `nll.txt`: a function borrows something, returns the pointer on one way, and uses the thing itself on
+  the other. Rust counts it as borrowed on both ways. The tests of Rust call that a known bug, and Polonius, its newer
+  checker, accepts most of these programs.
+- `v[v.len() - 1] = 1`: Kraken reads the index before the list changes. Rust accepts that for an array and refuses it
+  for a `Vec`.
+- A `&mut` given to a generic function, or to a `for`: Kraken borrows it only for the call or the loop, and Rust moves
+  it.
+
+Rust accepts, and Kraken refuses (`OK`). These programs are safe, and the repaired program shows the way that Kraken
+accepts.
+
+- A loop that goes from one linked item to the next and keeps a pointer into each. It needs a new variable for each
+  item.
+- The value that is stored needs the old one for the last time: `x = next(p)`, `v.push(p.len())` or `foo(x, *x)`, where
+  `p` points into `x` or `v`. The new value needs a line of its own.
+- Two parts of one item in an array or a slice, borrowed at the same time.
+- A pointer to a value in a block is stored in a variable outside, and nobody reads that variable after the block.
+  Kraken wants the value to live as long as the variable.
+- A method with `&mut self` on a value without a name, such as `new(1).inc()`.
+
+`OK` also stands at a line that Kraken names in addition to the one that Rust names.
 
 ## What is left out
 
