@@ -7,9 +7,12 @@ use super::lex_with_recovery;
 use crate::lint;
 use crate::parser;
 use crate::span::{Diagnostic, Span};
+use crate::token::{Token, TokenKind};
 
-/// The code of the error about them.
-pub const INVISIBLE: &str = "invisible-character";
+/// The codes of the errors about them. Only a direction mark is a mistake in a comment or a text too.
+const IN_CODE: &str = "invisible-character";
+const IN_COMMENT: &str = "direction-mark-in-comment";
+const IN_TEXT: &str = "direction-mark-in-text";
 
 /// What belongs there instead.
 #[derive(Clone, Copy, PartialEq)]
@@ -89,11 +92,55 @@ pub fn diagnose(src: &str, start: usize, c: char) -> Option<Diagnostic> {
         (Instead::Space, false) => (format!("{what}, not normal spaces"), "replace them with normal spaces"),
         (Instead::LineBreak, true) => (format!("{what}, not a normal line break"), "start a new line instead"),
         (Instead::LineBreak, false) => (format!("{what}, not normal line breaks"), "start new lines instead"),
+        (Instead::Nothing, true) if turns_text(c) => (format!("{what}, {TURNS}"), "delete it"),
+        (Instead::Nothing, false) if turns_text(c) => (format!("{what}, {TURNS}"), "delete them"),
         (Instead::Nothing, true) => (format!("{what}, which is invisible"), "delete it"),
         (Instead::Nothing, false) => (format!("{what}, which are invisible"), "delete them"),
     };
     let error = Diagnostic::error(message, Span::new(start, end));
-    Some(error.with_code(INVISIBLE).with_help(help))
+    Some(error.with_code(IN_CODE).with_help(help))
+}
+
+/// True for the marks that turn the direction of the text after them. With one of them in a comment, a line of
+/// code can look like a comment, or the other way round. Rust refuses the same ones.
+fn turns_text(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Adds an error for each mark in a comment or a text that turns the direction of the text after it. The ones
+/// in code are in `errors` already.
+pub fn find_direction_marks(src: &str, tokens: &[Token], errors: &mut Vec<Diagnostic>) {
+    // All of them start with this byte, and most files have none.
+    if !src.as_bytes().contains(&0xE2) {
+        return;
+    }
+    let in_code: Vec<Span> = errors.iter().filter(|e| is_invisible(e)).map(|e| e.span).collect();
+    let is_known = |at: usize| {
+        let next = in_code.partition_point(|span| span.start <= at);
+        next > 0 && at < in_code[next - 1].end
+    };
+    let before = errors.len();
+    for (at, c) in src.char_indices().filter(|(at, c)| turns_text(*c) && !is_known(*at)) {
+        let next = tokens.partition_point(|token| token.span.start <= at);
+        let around = next.checked_sub(1).map(|i| &tokens[i]).filter(|token| at < token.span.end);
+        let is_text = |kind: &TokenKind| matches!(kind, TokenKind::Str(_) | TokenKind::FText(_) | TokenKind::Char(_));
+        let (code, help) = match around {
+            Some(token) if is_text(&token.kind) => (IN_TEXT, format!("write `{}` instead, or delete it", escape(c))),
+            _ => (IN_COMMENT, "delete it".to_string()),
+        };
+        let message = format!("this is a text direction mark (U+{:04X}), {TURNS}", u32::from(c));
+        errors.push(Diagnostic::error(message, Span::new(at, at + c.len_utf8())).with_code(code).with_help(help));
+    }
+    if errors.len() > before {
+        errors.sort_by_key(|error| error.span.start);
+    }
+}
+
+const TURNS: &str = "which can make code look different from what it does";
+
+/// How a character is written in a text, so that everybody can see it.
+fn escape(c: char) -> String {
+    format!("\\u{{{:X}}}", u32::from(c))
 }
 
 fn without_article(name: &str) -> &str {
@@ -103,7 +150,11 @@ fn without_article(name: &str) -> &str {
 /// The changes that put right what `error` is about, with a title for them.
 pub fn made_visible(src: &str, error: &Diagnostic) -> Option<(String, Vec<(Span, String)>)> {
     let text = src.get(error.span.start..error.span.end)?;
-    let first = text.chars().next().filter(|_| error.code == Some(INVISIBLE))?;
+    let first = text.chars().next().filter(|_| is_invisible(error))?;
+    if error.code == Some(IN_TEXT) {
+        let new = escape(first);
+        return Some((format!("Write the text direction mark as `{new}`"), vec![(error.span, new)]));
+    }
     let (name, instead) = known(first)?;
     let new = match instead {
         Instead::Space => " ",
@@ -137,13 +188,13 @@ pub fn put_right(src: &str, errors: &[Diagnostic]) -> Option<(String, usize)> {
 }
 
 fn is_invisible(error: &Diagnostic) -> bool {
-    error.code == Some(INVISIBLE)
+    matches!(error.code, Some(IN_CODE | IN_COMMENT | IN_TEXT))
 }
 
 /// Leaves out what the parser found right behind an invisible character. `us|er` with one at the `|` is two
 /// names for the parser, but only one mistake.
 pub fn without_cuts(errors: &[Diagnostic], wrong: &mut Vec<Diagnostic>) {
-    let cuts: HashSet<usize> = errors.iter().filter(|e| is_invisible(e)).map(|e| e.span.end).collect();
+    let cuts: HashSet<usize> = errors.iter().filter(|e| e.code == Some(IN_CODE)).map(|e| e.span.end).collect();
     wrong.retain(|error| !cuts.contains(&error.span.start));
 }
 
@@ -195,7 +246,7 @@ mod tests {
             ("\u{2028}", "this is a line separator (U+2028), not a normal line break", "start a new line instead"),
             ("\u{200B}", "this is a zero-width space (U+200B), which is invisible", "delete it"),
             ("\u{FEFF}", "this is a byte order mark (U+FEFF), which is invisible", "delete it"),
-            ("\u{202E}", "this is a text direction mark (U+202E), which is invisible", "delete it"),
+            ("\u{200F}", "this is a text direction mark (U+200F), which is invisible", "delete it"),
             ("\0", "this is a control character (U+0000), which is invisible", "delete it"),
             ("\u{E0041}", "this is a tag character (U+E0041), which is invisible", "delete it"),
         ] {
@@ -232,6 +283,33 @@ mod tests {
         assert_eq!(first[0].help.as_deref(), Some("`kraken lint --fix` puts them all right"));
         let only = lex("const\u{A0}X: int = 1").expect_err("one mistake");
         assert_eq!((only[0].notes.len(), only[0].help.as_deref()), (0, Some("replace it with a normal space")));
+    }
+
+    /// They could show a program as something else than it is, so they are a mistake everywhere.
+    #[test]
+    fn direction_marks() {
+        let what = "this is a text direction mark (U+202E), which can make code look different from what it does";
+        let (delete, write) = ("delete it", "write `\\u{202E}` instead, or delete it");
+        for (src, help) in [
+            ("const X: int = 1 // a\u{202E}b\n", delete),
+            ("/* /* \u{202E} */ */\nconst X: int = 1\n", delete),
+            ("const X:\u{202E} int = 1\n", delete),
+            ("const X: &str = \"a\u{202E}b\"\n", write),
+            ("const X: &str = \"\"\"\n    a\u{202E}b\n    \"\"\"\n", write),
+            ("const X: char = '\u{202E}'\n", write),
+            ("fn f() -> str { return f\"a\u{202E}{1}\" }\n", write),
+            ("fn f() -> str { return f\"a{1 /* \u{202E} */}\" }\n", delete),
+        ] {
+            assert_eq!(errors(src), [("\u{202E}", what.to_string(), help.to_string())], "{src}");
+            let new = if help == delete { "" } else { "\\u{202E}" };
+            let fixed = put_right(src, &lex_with_recovery(src).1);
+            assert_eq!(fixed, Some((src.replace('\u{202E}', new), 1)));
+        }
+        // The ones that belong between Arabic or Hebrew words turn nothing.
+        assert_eq!(errors("// a\u{200E}b\u{200F}c\u{61C}\nconst X: &str = \"\\u{202E}\u{200F}\"\n"), []);
+        let many = "// \u{202A}\nlet\u{A0}x = \"\u{2066}\u{2069}\"\u{202C}\u{202C}\n";
+        let places: Vec<&str> = errors(many).iter().map(|(place, ..)| *place).collect();
+        assert_eq!(places, ["\u{202A}", "\u{A0}", "\u{2066}", "\u{2069}", "\u{202C}\u{202C}"]);
     }
 
     /// If a quote is missing or too much, a part of a text looks like code. It has to stay as it is.

@@ -21,6 +21,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 pub fn lex_with_recovery(src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut lexer = Lexer::new(src);
     lexer.run();
+    invisible::find_direction_marks(src, &lexer.tokens, &mut lexer.diagnostics);
     (lexer.tokens, lexer.diagnostics)
 }
 
