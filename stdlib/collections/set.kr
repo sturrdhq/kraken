@@ -6,8 +6,8 @@
 /// A loop gives the values in a random order that changes from run to run. `a == b` is true if both
 /// sets have the same values.
 pub struct Set[T] {
-    // The values are the keys of a map. What the map keeps for each of them is always `true`.
-    values: [T: bool]
+    // The values are the keys of a map. What the map keeps for each of them takes no memory.
+    values: [T: Nothing]
 
     pub fn new() -> Set[T] { return Set(values: [:]) }
 
@@ -25,15 +25,13 @@ pub struct Set[T] {
     pub fn contains(&self, value: &T) -> bool { return self.values.contains(*value) }
 
     /// Goes over all values: `for x in set.iter() { ... }`.
-    pub fn iter(&self) -> &[T: bool] { return &self.values }
+    pub fn iter(&self) -> &[T: Nothing] { return &self.values }
 
     /// Adds a value. Returns false if it was already there.
     pub fn insert(&mut self from value, value: T) -> bool {
-        if self.values.contains(value) {
-            return false
-        }
-        self.values[value] = true
-        return true
+        let before = self.values.len()
+        self.values[value] = Nothing()
+        return self.values.len() > before
     }
 
     /// Removes a value. Returns false if it wasn't there.
@@ -76,3 +74,6 @@ pub struct Set[T] {
         return out
     }
 }
+
+/// A value that has nothing in it. A loop over a set only gives the values of the set.
+pub struct Nothing {}
