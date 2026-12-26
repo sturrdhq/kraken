@@ -68,12 +68,23 @@ rsync -rlpc --delete --exclude=/target --exclude=/.git ./ $kept/ && rsync -rlptc
 renew="mkdir -p target && flock target/kept.lock bash -c $(printf '%q' "$renew")"
 
 # If main moves on GitHub after a machine has started, the tool can leave out files that the machine only has in an old
-# version, without a word. So both sides compare a sum of all files before anything runs.
-sum="git ls-files -co --exclude-standard -z | xargs -0 shasum -a 256 2>/dev/null | LC_ALL=C sort -u | shasum -a 256 | cut -c1-64"
+# version, without a word. So the machine gets a list of all files here, and nothing runs if one of them is different or
+# missing there, or if it still has one that is gone here. Files that a command made there don't matter.
+check='sent=target/sent; mkdir -p target; export LC_ALL=C
+printf %s "$1" | base64 -d | gzip -d > $sent.new || exit 3
+cut -c19- $sent.new | sort > $sent.names
+tr "\n" "\0" < $sent.names | xargs -0 shasum -a 256 2>/dev/null | cut -c1-16,65- | sort -u > $sent.there
+{ comm -23 $sent.new $sent.there | cut -c19-
+{ git -c core.quotepath=off ls-files; cut -c19- $sent 2>/dev/null; } | sort -u | comm -23 - $sent.names |
+while IFS= read -r name; do [ ! -e "$name" ] || printf "%s (gone here)\n" "$name"; done; } > $sent.wrong
+[ -s $sent.wrong ] || { mv $sent.new $sent; exit 0; }
+{ echo "remote-linux.sh: nothing ran, because the machine does not have the same files as this folder. Different: $(wc -l < $sent.wrong | tr -d " ")"
+head -5 $sent.wrong | sed "s/^/  /"
+echo "Either they changed here just now, or a command changed them there, or main moved after the machine started."
+echo "Run scripts/remote-linux.sh stop and try again."; } >&2; exit 3'
 # Starting takes a while, and the files should be read when they are sent.
 blacksmith testbox status --id "$(cat "$file")" --wait --wait-timeout 15m >/dev/null 2>&1 || true
-here=$(bash -c "$sum")
-same="[ \"\$($sum)\" = $here ] || { echo 'remote-linux.sh: the machine has other files than this folder, so nothing ran.' \
-'Either files changed here just now, or a command changed files there, or main moved after the machine started.' \\
-'Run scripts/remote-linux.sh stop and try again.' >&2; exit 3; }"
-exec blacksmith testbox run --id "$(cat "$file")" "$same; $renew && $(printf '%q ' "$@")"
+here=$(git ls-files -co --exclude-standard -z | xargs -0 shasum -a 256 2>/dev/null | cut -c1-16,65- | LC_ALL=C sort -u |
+    gzip -9 | base64 | tr -d '\n')
+exec blacksmith testbox run --id "$(cat "$file")" \
+    "bash -c $(printf '%q' "$check") check $here && $renew && $(printf '%q ' "$@")"
