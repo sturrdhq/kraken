@@ -132,6 +132,9 @@ pub(super) fn extra_ref(ty: &Type, mutable: bool, span: Span) -> Diagnostic {
         })
 }
 
+/// How to say what a `none` could be.
+pub(super) const NONE_NEEDS_TYPE: &str = "add a type annotation, such as `let x: int? = none`";
+
 /// Where it is written which type a value has to have.
 #[derive(Clone, Copy)]
 pub(super) enum Wanted<'n> {

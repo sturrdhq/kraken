@@ -564,7 +564,8 @@ KR_UNUSED static int kr_net_stop_reaches_all(void) {
     pthread_mutex_lock(&lock);
     if (!atomic_load(&done)) {
         int why = 0;
-        err = kr_poll_note(kr_stop_pipe[0], KR_TIME_NEVER, NULL, false, kr_net_stop_all, &why, sizeof(why));
+        err = kr_poll_note(kr_stop_pipe[0], KR_TIME_NEVER, NULL, false, KR_NOTE_LOOKS, kr_net_stop_all,
+                           &why, sizeof(why));
         atomic_store(&done, err == 0);
     }
     pthread_mutex_unlock(&lock);
@@ -782,6 +783,16 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
 
 /* ---- Quiet visitors ---- */
 
+/* For `kr_net_park` below, and for tls.h. */
+KR_UNUSED static int kr_net_park_by(int fd, int64_t limit, KrNoteLooks looks, void (*run)(void* args),
+                                    const void* args, size_t size) {
+    _Static_assert(KR_NOTE_STOPPED == KR_ERR_STOPPED, "the same number for stopping");
+    if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
+    int err = kr_net_stop_reaches_all();
+    if (err != 0) return err;
+    return kr_poll_note(fd, limit, &kr_stop_asked, true, looks, run, args, size);
+}
+
 /* For a visitor who may say nothing for a long time. Until something arrives there is no
  * task, so this one should end now. Then `run` starts in a new task, with a copy of these
  * bytes, as for `kr_spawn`. `args` has to start with an `int`, which says why it starts:
@@ -802,11 +813,7 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
  * been read. */
 KR_UNUSED static int kr_net_park(int fd, int64_t timeout_ms, void (*run)(void* args), const void* args,
                                  size_t size) {
-    _Static_assert(KR_NOTE_STOPPED == KR_ERR_STOPPED, "the same number for stopping");
-    if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
-    int err = kr_net_stop_reaches_all();
-    if (err != 0) return err;
-    return kr_poll_note(fd, kr_time_limit(timeout_ms), &kr_stop_asked, true, run, args, size);
+    return kr_net_park_by(fd, kr_time_limit(timeout_ms), KR_NOTE_LOOKS, run, args, size);
 }
 
 /* ---- Connections inside this computer ----

@@ -930,6 +930,18 @@ pub struct ConstDef {
     pub span: Span,
 }
 
+/// True if a part of `ty` is not known, like the items of `[]`.
+pub fn has_unknown_ty(ty: &Type) -> bool {
+    match ty {
+        Type::Unknown => true,
+        Type::Optional(i) | Type::List(i) | Type::Array(i, _) | Type::Ref { inner: i, .. } => {
+            has_unknown_ty(i)
+        }
+        Type::Map(k, v) => has_unknown_ty(k) || has_unknown_ty(v),
+        _ => false,
+    }
+}
+
 /// True for types permitted on top-level compile-time `const` declarations.
 pub fn is_const_type(ty: &Type) -> bool {
     match ty {

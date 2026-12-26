@@ -6,7 +6,7 @@ mod pure {
     include!(concat!(env!("OUT_DIR"), "/stdlib_files.rs"));
 }
 
-const STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, standard input, stderr, and process exit.
+const STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, working directory, machine info, standard input, stderr, random bytes, and process exit.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
@@ -19,6 +19,45 @@ pub fn env(name: &str) -> str? {
     return none
 }
 
+/// A single environment variable name and value.
+pub struct EnvVar {
+    /// The variable name.
+    pub name: str
+    /// The variable value.
+    pub value: str
+}
+
+/// Returns all environment variables sorted by name.
+/// Fails if any variable name or value is not valid UTF-8.
+pub fn env_all() -> [EnvVar] fails str {
+    return []
+}
+
+/// Returns the current working directory as an absolute path.
+pub fn cwd() -> str fails str {
+    return str("")
+}
+
+/// Changes the current working directory for the entire process.
+/// Avoid calling this while other tasks open files using relative paths.
+pub fn chdir(path: &str) fails str {}
+
+/// Returns the operating system process ID of this program.
+pub fn pid() -> int {
+    return 0
+}
+
+/// Returns the number of CPU cores available to this process (at least 1),
+/// respecting Linux CPU affinity and cgroup CPU limits (rounded down).
+pub fn cpu_count() -> int {
+    return 1
+}
+
+/// Returns the host name of this machine.
+pub fn hostname() -> str fails str {
+    return str("")
+}
+
 /// Reads one line from standard input (without its trailing newline), up to 16 MiB.
 /// Returns `none` at end of input.
 pub fn read_line() -> str? fails str {
@@ -29,6 +68,30 @@ pub fn read_line() -> str? fails str {
 /// Returns `none` at end of input.
 pub fn read_line_max(max: usize) -> str? fails str {
     return none
+}
+
+/// Reads all remaining standard input as UTF-8 text, up to 16 MiB.
+/// Fails if input exceeds 16 MiB (partial input is consumed).
+pub fn read_stdin() -> str fails str {
+    return str("")
+}
+
+/// Reads all remaining standard input as UTF-8 text, up to `max` bytes.
+/// Fails if input exceeds `max` bytes (partial input is consumed).
+pub fn read_stdin_max(max: usize) -> str fails str {
+    return str("")
+}
+
+/// Reads all remaining standard input as raw bytes, up to 16 MiB.
+/// Fails if input exceeds 16 MiB (partial input is consumed).
+pub fn read_stdin_bytes() -> [u8] fails str {
+    return []
+}
+
+/// Reads all remaining standard input as raw bytes, up to `max` bytes.
+/// Fails if input exceeds `max` bytes (partial input is consumed).
+pub fn read_stdin_bytes_max(max: usize) -> [u8] fails str {
+    return []
 }
 
 /// Writes `text` followed by a newline to standard error.
@@ -76,6 +139,32 @@ pub fn http_date(unix_ms: int) -> str {
 const STD_FS_KR: &str = r#"/// Files and directories on disk.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
+/// The kind of entry at a filesystem path.
+pub enum FileKind {
+    /// A regular file.
+    File
+    /// A directory.
+    Dir
+    /// A symbolic link (only returned when symbolic links are not followed).
+    Symlink
+    /// Another filesystem entry such as a socket, pipe, or device.
+    Other
+}
+
+/// Metadata about a file, directory, or symbolic link.
+pub struct FileInfo {
+    /// The kind of filesystem entry.
+    pub kind: FileKind
+    /// Size in bytes.
+    pub size: int
+    /// Last modification time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+    pub modified_ms: int
+    /// Unix permission bits (for example `0o644` or `0o755`).
+    pub mode: u32
+    /// True if the path itself is a symbolic link, even when links were followed.
+    pub is_symlink: bool
+}
+
 /// Reads an entire UTF-8 text file (up to 64 MiB).
 pub fn read_file(path: &str) -> str fails str {
     return str("")
@@ -98,6 +187,11 @@ pub fn append_file(path: &str, text: &str) fails str {}
 /// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
 pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
+/// Copies the regular file at `from` to `to`, replacing `to` if it exists.
+/// Preserves permissions when creating a new file and fails if both paths refer to the same file
+/// (including through symbolic links). If copying fails partway through, partial data may remain in `to`.
+pub fn copy_file(from: &str, to: &str) fails str {}
+
 /// Returns `true` if `path` exists (following symbolic links).
 pub fn exists(path: &str) -> bool {
     return false
@@ -113,10 +207,26 @@ pub fn is_dir(path: &str) -> bool {
     return false
 }
 
+/// Returns metadata for `path`, following symbolic links.
+pub fn metadata(path: &str) -> FileInfo fails str {
+    return FileInfo(kind: FileKind.Other, size: 0, modified_ms: 0, mode: 0, is_symlink: false)
+}
+
+/// Returns metadata for `path` without following a final symbolic link.
+pub fn symlink_metadata(path: &str) -> FileInfo fails str {
+    return FileInfo(kind: FileKind.Other, size: 0, modified_ms: 0, mode: 0, is_symlink: false)
+}
+
+/// Sets Unix permission bits on `path` (up to `0o7777`, such as `0o755`), following symbolic links.
+pub fn chmod(path: &str, mode: u32) fails str {}
+
 /// Returns the sorted entry names in the directory at `path` (excluding `.` and `..`).
 pub fn list_dir(path: &str) -> [str] fails str {
     return []
 }
+
+/// Creates a single new directory at `path`. Fails if it already exists or its parent is missing.
+pub fn mkdir(path: &str) fails str {}
 
 /// Creates the directory at `path` and any missing parent directories.
 pub fn mkdir_all(path: &str) fails str {}
@@ -131,8 +241,23 @@ pub fn real_path(path: &str) -> str fails str {
     return str("")
 }
 
+/// Creates a symbolic link at `path` pointing to `target` (`target` does not need to exist).
+/// Relative `target` paths are resolved relative to the link's parent directory.
+pub fn symlink(target: &str, path: &str) fails str {}
+
+/// Returns the target path stored in the symbolic link at `path`.
+pub fn read_link(path: &str) -> str fails str {
+    return str("")
+}
+
 /// Deletes the file or empty directory at `path`.
 pub fn remove(path: &str) fails str {}
+
+/// Deletes a file, symbolic link, or directory and all of its contents.
+/// Symbolic links are removed without deleting what they point to.
+/// Fails if `path` does not exist, or if `path` is `"/"` or ends in `"."` or `".."`.
+/// If deletion fails partway through, part of the directory may already be gone.
+pub fn remove_all(path: &str) fails str {}
 
 /// Moves or renames `from` to `to`.
 pub fn rename(from: &str, to: &str) fails str {}
@@ -173,7 +298,7 @@ pub fn run_with_input(
 }
 "#;
 
-const STD_NET_KR: &str = r#"/// TCP networking and graceful server shutdown signals.
+const STD_NET_KR: &str = r#"/// TCP, UDP, and Unix domain socket networking, idle connection parking, and graceful shutdown signals.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// A listening TCP socket. Closed automatically when it goes out of scope.
@@ -200,6 +325,18 @@ pub struct TcpListener {
 
     /// Closes the listening socket (also runs automatically at end of scope).
     pub auto fn close(self) {}
+}
+
+/// Why a parked connection resumed.
+pub enum WakeReason {
+    /// Data arrived, the peer closed the connection, or an error is ready to read.
+    Ready
+    /// No data arrived before `timeout_ms` elapsed.
+    TimedOut
+    /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
+    Stopped
+    /// The socket was closed before any event arrived.
+    Closed
 }
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
@@ -233,6 +370,23 @@ pub struct TcpStream {
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
 
+    /// Parks an idle connection without holding a task stack while waiting.
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
+    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) fails str {}
+
+    /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
+    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(TcpStream, A, WakeReason),
+    ) fails str {}
+
     /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
     pub fn close_now(&mut self, timeout_ms: int) {}
 
@@ -240,10 +394,155 @@ pub struct TcpStream {
     pub auto fn close(self) {}
 }
 
-/// Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept` with a stop error.
+/// A listening Unix domain socket for local inter-process connections.
+/// Closed automatically when it goes out of scope (the socket file stays on disk).
+pub struct UnixListener {
+    fd: int
+
+    /// Creates a Unix socket at `path` and starts listening.
+    /// Replaces a stale socket file if no server is listening on it.
+    /// Path length is limited to 103 bytes on macOS and 107 bytes on Linux.
+    pub fn bind(path: &str) -> UnixListener fails str {
+        return UnixListener(fd: -1)
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) for the next incoming connection.
+    /// Fails with a stop error if `stop()` or a shutdown signal is triggered.
+    pub fn accept(&self, timeout_ms: int) -> UnixStream fails str {
+        return UnixStream(fd: -1)
+    }
+
+    /// Closes the listening socket immediately (safe to call more than once).
+    pub fn close_now(&mut self) {}
+
+    /// Closes the listening socket (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A connected Unix domain stream socket. Closed automatically when it goes out of scope.
+pub struct UnixStream {
+    fd: int
+
+    /// Connects to the Unix socket at `path` within `timeout_ms` (negative for no limit).
+    pub fn connect(path: &str, timeout_ms: int) -> UnixStream fails str {
+        return UnixStream(fd: -1)
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives,
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
+
+    /// Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. Returns `0` on EOF.
+    pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
+        return 0
+    }
+
+    /// Writes all bytes of `data` within `timeout_ms`.
+    pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {}
+
+    /// Writes all bytes of `text` within `timeout_ms`.
+    pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
+
+    /// Half-closes the write side of the connection (reading still works).
+    pub fn shutdown_write(&mut self) fails str {}
+
+    /// Parks an idle connection without holding a task stack while waiting.
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
+    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) fails str {}
+
+    /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
+    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(UnixStream, A, WakeReason),
+    ) fails str {}
+
+    /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
+    pub fn close_now(&mut self, timeout_ms: int) {}
+
+    /// Closes the connection and frees its resources (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A received UDP datagram and the address of its sender.
+pub struct Datagram {
+    /// The received payload bytes.
+    pub data: [u8]
+    /// The sender IP address (for example `"127.0.0.1"` or `"::1"`).
+    pub peer_ip: str
+    /// The sender UDP port.
+    pub peer_port: u16
+    // Private address fields (such as IPv6 scope ID) used by `UdpSocket.reply`.
+    scope: u32
+}
+
+/// A UDP socket for sending and receiving datagrams.
+/// Closed automatically when it goes out of scope.
+pub struct UdpSocket {
+    fd: int
+
+    /// Binds a UDP socket to `host` and `port` (empty `host` listens on all interfaces; port `0` picks a free port).
+    pub fn bind(host: &str, port: u16) -> UdpSocket fails str {
+        return UdpSocket(fd: -1)
+    }
+
+    /// Returns the local port this socket is bound to (useful after binding port `0`).
+    pub fn port(&self) -> u16 {
+        return 0
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until a datagram is readable
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
+
+    /// Sends `data` (at most 65,507 bytes) as one UDP datagram to `host` and `port` within `timeout_ms`.
+    /// When answering a received datagram (especially from a link-local IPv6 address), use `reply` instead.
+    pub fn send_to(&self, data: &[u8], host: &str, port: u16, timeout_ms: int) fails str {}
+
+    /// Sends `text` (at most 65,507 bytes) as one UDP datagram to `host` and `port` within `timeout_ms`.
+    /// When answering a received datagram (especially from a link-local IPv6 address), use `reply_str` instead.
+    pub fn send_str_to(&self, text: &str, host: &str, port: u16, timeout_ms: int) fails str {}
+
+    /// Sends `data` (at most 65,507 bytes) back to the sender of `to` within `timeout_ms`,
+    /// preserving the network scope for link-local IPv6 addresses.
+    pub fn reply(&self, to: &Datagram, data: &[u8], timeout_ms: int) fails str {}
+
+    /// Sends `text` (at most 65,507 bytes) back to the sender of `to` within `timeout_ms`,
+    /// preserving the network scope for link-local IPv6 addresses.
+    pub fn reply_str(&self, to: &Datagram, text: &str, timeout_ms: int) fails str {}
+
+    /// Receives one UDP datagram of at most `max` bytes, waiting up to `timeout_ms`.
+    /// If a received datagram is larger than `max` bytes, it is discarded and this call fails.
+    pub fn recv_from(&self, max: usize, timeout_ms: int) -> Datagram fails str {
+        return Datagram(data: [], peer_ip: str(""), peer_port: 0, scope: 0)
+    }
+
+    /// Receives one UDP datagram of at most `max` bytes, waiting up to `timeout_ms`
+    /// or until graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    /// If a received datagram is larger than `max` bytes, it is discarded and this call fails.
+    pub fn recv_from_or_stop(&self, max: usize, timeout_ms: int) -> Datagram fails str {
+        return Datagram(data: [], peer_ip: str(""), peer_port: 0, scope: 0)
+    }
+
+    /// Closes the UDP socket immediately (safe to call more than once).
+    pub fn close_now(&mut self) {}
+
+    /// Closes the UDP socket (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`,
+/// `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event.
 pub fn stop_on_signals() fails str {}
 
-/// Signals all waiting `TcpListener.accept` calls in this process to stop.
+/// Signals all waiting `TcpListener.accept`, `UnixListener.accept`, `wait`,
+/// `UdpSocket.recv_from_or_stop`, and parked connections in this process to stop.
 pub fn stop() fails str {}
 
 /// Returns `true` if a graceful stop has been requested.

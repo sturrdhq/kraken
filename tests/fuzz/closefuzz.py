@@ -29,7 +29,6 @@ def judge(p, f, lean):
     source = Kr(p, True); open(f, 'w').write(source.text()[0]); names = list(p.close)
     if subprocess.run([KRAKEN, 'check', f], capture_output=True).returncode: return 'CRASH printing a line made the compiler refuse it', []
     s, out = run(KRAKEN, f); lines = out.split('\n'); closed = [l[7:] for l in lines if l[:7] == 'closes ']
-    if s == 'known': return s, []
     if s not in ('ran', 'panic'): return ('CRASH never ends' if s == 'endless loop' else s), closed
     made, ended = Counter(l[6:] for l in lines if l[:6] == 'makes '), Counter(closed)
     if s == 'ran' and source.sure and made != ended: return f'DIFF makes {dict(made)}, but closes {dict(ended)}', closed
@@ -46,7 +45,7 @@ def one(seed):
     f = f'{OUT}/{seed}.kr'; p = accepted(KRAKEN, f, seed, True, seed % 4 == 0)
     if isinstance(p, str): return seed, p, []
     s, closed = judge(p, f, LEAN)
-    if s in ('ran', 'panic', 'known'): os.remove(f)
+    if s in ('ran', 'panic'): os.remove(f)
     return seed, s, closed
 
 if __name__ == '__main__':
@@ -55,5 +54,5 @@ if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True); try_slices(KRAKEN, OUT)
     with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
     for seed, s, _ in rs:
-        if s not in ('ran', 'panic', 'known'): print(seed, s)
+        if s not in ('ran', 'panic'): print(seed, s)
     print(dict(Counter(s.split(' ')[0] for _, s, _ in rs)), '|', len(rs), 'programs,', sum(len(c) for _, _, c in rs), 'values closed')
