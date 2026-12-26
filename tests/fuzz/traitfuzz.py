@@ -1,0 +1,322 @@
+"""A method counts the same if it stands in an `impl` of a trait.
+
+    fn put(h: &mut H, s: &str) { h.a.push(s) }        trait Zt0 { fn put(&mut self from s, s: &str) }
+    put(&mut h, s)                                    impl Zt0 for H { fn put(&mut self from s, s: &str) { self.a.push(s) } }
+                                                      Zt0.put(&mut h, s)   or   h.put(s)
+
+This takes the programs of other tests, right and wrong ones: storefuzz, deepfuzz, forfuzz, newfuzz, libfuzz, jumpfuzz and letfuzz. Then it
+writes them again. Functions whose first parameter is a struct, an enum, a text or a number go into traits, and so do methods. One trait can
+have several functions, or several types. The traits and the `impl`s stand before or after the code that uses them.
+- All versions of a program need the same errors in the same lines.
+- What is right prints the same, closes the same values, and frees everything.
+- With one mistake in the signature of the trait, each `impl` needs an error of its own: another number of parameters, another type, another
+  kind of `self`, another error, a function too many or too few, or a second `impl` for the same type.
+
+Usage: traitfuzz.py <kraken> <out> <seed> <count> [-v] [-m]. With `-v`, it says which versions had another answer. With `-m`, the functions
+become methods of their type instead, without a trait."""
+import bisect, collections, concurrent.futures as cf, os, random, re, sys
+
+import jumpfuzz, letfuzz, shiftfuzz
+from ask import ask
+from jobs import JOBS
+from storefuzz import build_and_run
+
+VERSIONS = 3
+SOURCES = {**shiftfuzz.SOURCES, 'jump': None, 'let': None}
+WORD = re.compile(r'f"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|//.*|[A-Za-z_]\w*')
+# The language itself calls these, or decides something by them.
+SPECIAL = {'main', 'equals', 'next', 'less', 'key', 'string', 'close'}
+PLAIN = {'int', 'float', 'bool', 'str', 'char', 'byte'}
+
+
+NEXT = re.compile(r'\'(?:\\.|[^\'\\])\'|["()\[\]{}]')
+
+
+def close_of(t, i):
+    """The place of the bracket that closes the one at `i`."""
+    depth = 0
+    while m := NEXT.search(t, i):
+        i = m.end()
+        if m[0] == '"': i = after_text(t, m.start())[0]; continue
+        depth += (m[0] in '([{') - (m[0] in ')]}')
+        if depth == 0: return m.start()
+    raise ValueError('a bracket without an end')
+
+
+def after_text(t, i):
+    """The place after the text that starts with the quote at `i`, and the places of the code in it: `f"{one} {f(two)}"`."""
+    codes = []; has_code = re.search(r'\bf$', t[max(0, i - 2):i]); i += 1
+    while t[i] != '"':
+        if has_code and t[i] == '{' and t[i + 1] != '{': b = close_of(t, i); codes.append((i + 1, b)); i = b + 1
+        else: i += 2 if t[i] == '\\' or has_code and t[i] == '{' else 1
+    return i + 1, codes
+
+
+def split(t, a, b):
+    """The places of the parts between the commas of t[a:b], without spaces around them."""
+    out = []; i = start = a
+    while i < b:
+        if t[i] in '([{': i = close_of(t, i)
+        elif t[i] == '"': i = after_text(t, i)[0] - 1
+        elif t[i] == "'": i = re.compile(r"'(?:\\.|[^'\\])'|.").match(t, i).end() - 1
+        elif t[i] == ',': out.append((start, i)); start = i + 1
+        i += 1
+    out.append((start, b)); return [(x + len(t[x:y]) - len(t[x:y].lstrip()), y - len(t[x:y]) + len(t[x:y].rstrip())) for x, y in out if t[x:y].strip()]
+
+
+class Fn:
+    """A function that can go into a trait: its place in the text, and its signature with `self`."""
+    def __init__(self, t, m, owner=None, owner_params=()):
+        self.start, self.name = m.start(), m['name']; own = [x.strip() for x in (m['tps'] or '')[1:-1].split(',') if x.strip()]; a = m.end() - 1; b = close_of(t, a)
+        self.open = t.index('{', b) if '{' in t[b:t.index('\n', b)] else None; self.ok = False
+        if self.open is None: return
+        self.end = close_of(t, self.open) + 1; self.params = split(t, a + 1, b); self.after = t[b + 1:self.open].strip(); self.owner = owner; self.me = None
+        if not self.params: return
+        first = t[slice(*self.params[0])]; rest = [t[slice(*p)] for p in self.params[1:]]
+        if owner:
+            if not re.match(r'(?:&mut |&)?self\b', first) or own: return
+            self.self_, self.type, args, params = first, owner, [], owner_params
+        else:
+            p = re.fullmatch(r'(\w+): (&mut |&)?\s*(\()?(\w+)(\[[\w, ]+\])?(?(3)\))((?: from .*)?)', first)
+            if not p or not p[4][0].isupper() and p[4] not in PLAIN: return
+            args = [x.strip() for x in (p[5] or '')[1:-1].split(',') if x.strip()]; self.me = p[1]; params = own
+            if sorted(args) != sorted(own) or len(set(args)) < len(args): return
+            self.self_, self.type = (p[2] or '') + 'self' + p[6], p[4]
+            body = t[self.open:self.end]
+            if re.search(rf'\b(?:let|for)(?: mut)? (?:\w+, )?{self.me}\b|\b{self.me}: |\w\((?:[\w, ]*, )?{self.me}\b[\w, ]*\) \{{', body): return
+            as_self = lambda s: re.sub(rf'( from .*)', lambda m: re.sub(rf'\b{self.me}\b', 'self', m[1]), s)
+            self.self_ = as_self(self.self_); rest = [as_self(x) for x in rest]; self.after = as_self(self.after)
+        self.of_field = re.search(r' from [^{]*\bself\.', ' '.join([self.self_, *rest, self.after]))   # a trait knows no fields
+        self.target = self.type + (f'[{", ".join(args or params)}]' if args or params else ''); self.rest = rest
+        self.ok = not any(re.search(rf'\b{x}\b', ' '.join([*rest, self.after])) for x in params)
+
+    def signature(self, name): return f'fn {name}({", ".join([self.self_, *self.rest])})' + (f' {self.after}' if self.after else '')
+
+
+def functions(t):
+    """All functions that can move, and the types with the names of what is in them."""
+    out = []; types = collections.defaultdict(set); ends = {}
+    for m in re.finditer(r'^(?:struct|enum) (\w+)(\[[^\]]*\])? \{', t, re.M):
+        a = m.end() - 1; b = close_of(t, a); ends[m[1]] = b + 1; types[m[1]] |= set(re.findall(r'\bfn (\w+)|^ +(\w+):', t[a:b], re.M) and [x or y for x, y in re.findall(r'\bfn (\w+)|(\w+):', t[a:b])])
+        params = [x.strip() for x in (m[2] or '')[1:-1].split(',') if x.strip()]
+        out += [Fn(t, x, m[1], params) for x in re.compile(r'^    fn (?P<name>\w+)(?P<tps>\[[^\]]*\])?\(', re.M).finditer(t, a, b)]
+    out += [Fn(t, x) for x in re.finditer(r'^fn (?P<name>\w+)(?P<tps>\[[^\]]*\])?\(', t, re.M)]
+    out = [f for f in out if f.ok]; names = collections.Counter(re.findall(r'\bfn (\w+)', t)); code = re.sub(r'"(?:\\.|[^"\\])*"', '""', t); callable_ = set(shiftfuzz.can_shift(code))
+    free = lambda f: f.name in callable_ and f.name not in types[f.type] and (f.type in PLAIN or f.type in ends)
+    return [f for f in out if f.name not in SPECIAL and names[f.name] == 1 and (f.owner or free(f))], ends
+
+
+class Version:
+    """The text with some functions in traits. `at` finds the place in the first text for a place in this one. With `shared`, each trait and
+    `impl` stands next to its function or type, and only functions before that place come together in a trait. splitfuzz.py uses that."""
+    def __init__(self, t, r, methods=False, share=1.0, wrong=False, shared=None):
+        self.t, self.r, self.methods, self.out, self.src, self.exact, self.size = t, r, methods, [], [], [], 0; self.starts = []
+        fs, self.ends = functions(t); fs = [f for f in fs if r.random() < share and not (methods and (f.owner or f.type in PLAIN)) and (methods or not f.of_field)]
+        self.moved = {f.name: (f, f'Zt{i}', f.name) for i, f in enumerate(fs)}; self.groups = {f'Zt{i}': [f] for i, f in enumerate(fs)}; self.wrong = []; self.many = 0
+        if not methods and not wrong: self.group([f for f in fs if shared is None or f.end <= shared])
+        cut = sorted((f.start, f.end, f) for f in fs); blocks = collections.defaultdict(list); self.names = {f.name for f in fs} | {n for _, _, n in self.moved.values()}
+        first = max([m.end() + 1 for m in re.finditer(r'^import .*$', t, re.M)], default=0)
+        for zt, group in self.groups.items():
+            here = [f.start if f.owner is None else self.ends[f.type] for f in group]; places = [first, len(t), min(here), max(here)]
+            if shared is not None: places = [t.index('\n', p) + 1 if p in self.ends.values() else p for p in places[2:]]
+            if methods: blocks[self.ends[group[0].type] - 1].append(('method', zt, group)); continue
+            blocks[r.choice(places)].append(('trait', zt, group)); by_type = collections.defaultdict(list)
+            for f in group: by_type[f.type].append(f)
+            for x in by_type.values(): blocks[r.choice(places)].append(('impl', zt, x))
+        i = 0
+        for p in sorted({*blocks, *(a for a, *_ in cut), len(t)}):
+            if p < i: raise ValueError('a block inside of a function')
+            self.code(i, p, None); i = p
+            for kind, zt, group in blocks.get(p, []): getattr(self, kind)(zt, group, wrong)
+            for a, b, f in cut:
+                if a == p: i = b
+        self.text = ''.join(self.out); line = lambda p: t.count('\n', 0, p) + 1; self.me = {l: f.me for f in fs if f.me for l in range(line(f.start), line(f.end) + 1)}
+
+    def group(self, fs):
+        """Several functions of one type in one trait, or one function for several types."""
+        r = self.r; same = collections.defaultdict(list)
+        for f in fs: same[f.type, f.target].append(f)
+        for x in same.values():
+            while len(x) > 1 and r.random() < .5: a, b = x.pop(), x.pop(); self.join(a, b); self.many += 1
+        alike = collections.defaultdict(list)
+        for f in fs:
+            if len(self.groups.get(self.moved[f.name][1], ())) == 1: alike[f.signature('f')].append(f)
+        for k, x in enumerate(alike.values()):
+            seen = {}; x = [seen.setdefault(f.type, f) for f in x if f.type not in seen]
+            if len(x) > 1 and r.random() < .8:
+                self.many += 1
+                for f in x[1:]: self.join(x[0], f)
+                for f in x: self.moved[f.name] = (f, self.moved[f.name][1], f'zm_{k}')
+
+    def join(self, a, b):
+        zt = self.moved[a.name][1]; self.groups[zt].append(b); del self.groups[self.moved[b.name][1]]; self.moved[b.name] = (b, zt, b.name)
+
+    def put(self, text, src, exact=False):
+        if text: self.starts.append(self.size); self.out.append(text); self.src.append(src); self.exact.append(exact); self.size += len(text)
+
+    def at(self, line, column):
+        """The line in the first text for an error in this one."""
+        p = [0, *(m.end() for m in re.finditer('\n', self.text))][line - 1] + column - 1; k = bisect.bisect_right(self.starts, p) - 1; src = self.src[k] + (p - self.starts[k] if self.exact[k] else 0)
+        return self.t.count('\n', 0, src) + 1
+
+    def code(self, a, b, me):
+        """Copies this part of the text. The parameter `me` is `self` now, and calls go to the trait."""
+        t = self.t; i = a
+        for m in WORD.finditer(t, a, b):
+            if m.start() < i: continue
+            w = m[0]; before = t[max(a, m.start() - 1):m.start()]
+            if w[0] == 'f' and w[1:2] == '"' and (me or self.moved):
+                end, codes = after_text(t, m.start() + 1)
+                for x, y in codes: self.put(t[i:x], i, True); self.code(x, y, me); i = y
+                self.put(t[i:end], i, True); i = end; continue
+            if before == '.' and w in self.moved and self.moved[w][0].owner and t[m.end():m.end() + 1] == '(': self.put(t[i:m.start()], i, True); self.put(self.moved[w][2], m.start()); i = m.end(); continue
+            if not re.match(r'\w', w) or before == '.' and not t[max(a, m.start() - 2):m.start()] == '..': continue
+            if w == me and not re.match(r': |:$', t[m.end():m.end() + 2]): self.put(t[i:m.start()], i, True); self.put('self', m.start()); i = m.end(); continue
+            called = re.compile(r'(?:\[[^\]()]*\])?\(').match(t, m.end(), b)
+            if w not in self.moved or self.moved[w][0].owner or not called: continue
+            self.put(t[i:m.start()], i, True); end = close_of(t, called.end() - 1); args = split(t, called.end(), end); _, zt, name = self.moved[w]; i = end + 1; first = args[0]
+            value = re.fullmatch(r'(?:&mut |&)?(.*)', t[slice(*first)], re.S)[1]; path = re.fullmatch(r'[a-z_][\w.]*|\(\*\w+\)', value)
+            # Kraken refuses `x.a.f(x.b)` if both fields are a `&mut` into the same variable, and accepts `f(x.a, x.b)`. Rust accepts both.
+            two = path and '.' in value and any(re.search(rf'\b{value.split(".")[0]}\.', t[slice(*x)]) for x in args[1:])
+            if self.methods or path and not two and self.r.random() < .5:
+                # `(&mut x).f()` would lock all of `x`, and nobody writes that.
+                if path: self.code(first[1] - len(value), first[1], me)
+                else: self.put('(', first[0]); self.code(first[1] - len(value), first[1], me); self.put(')', first[1] - 1)
+                self.put(f'.{name}(', m.start()); args = args[1:]
+            else: self.put(f'{zt}.{name}(', m.start())
+            for k, x in enumerate(args): self.put(', ' if k else '', x[0]); self.code(*x, me)
+            self.put(')', end)
+        self.put(t[i:b], i, True)
+
+    def body(self, f, indent='    '):
+        self.put(f'{indent}{f.signature(self.moved[f.name][2])} ', f.start + (4 if f.owner else 0)); self.code(f.open, f.end, f.me); self.put('\n', f.end - 1)
+
+    def method(self, zt, group, wrong):
+        for f in group: self.put('\n', f.start); self.body(f)
+
+    def trait(self, zt, group, wrong):
+        f = group[0]; self.put(f'trait {zt} {{ ', f.start); names = []
+        for g in group:
+            name = self.moved[g.name][2]
+            if name in names: continue
+            names.append(name); s = self.mistake(g, name) if wrong else g.signature(name); self.put(s + ('' if g is group[-1] else '; '), g.start)
+        self.put(' }\n', f.start)
+
+    def impl(self, zt, group, wrong):
+        f = group[0]; twice = wrong and self.r.random() < .1
+        for _ in range(2 if twice else 1):
+            self.put(f'impl {zt} for {f.target} {{\n', f.start)
+            for g in group: self.body(g)
+            self.put('}\n', f.start)
+
+    def mistake(self, f, name):
+        """The signature for the trait, with something that doesn't fit the `impl`."""
+        r = self.r; kind = f.self_.split(' from ')[0]; kinds = ['self', '&self', '&mut self']; self.wrong.append(f); ret = re.match(r'-> (.*?)(?= from | fails |$)', f.after); s = f.signature(name); w = r.randrange(7)
+        end = f' {f.after}' if f.after else ''; ps = ', '.join([f.self_, *f.rest])
+        if w == 0: how, s = 'self', f'fn {name}({", ".join([r.choice([k for k in kinds if k != kind]), *(re.sub(" from .*", "", x) for x in f.rest)])})' + re.sub(r' from (?:(?! fails ).)*', '', end)
+        elif w == 1: how, s = 'one more', f'fn {name}({ps}, zq: int){end}'
+        elif w == 2 and f.rest: how, s = 'one less', f'fn {name}({", ".join(re.sub(" from .*", "", x) for x in [f.self_, *f.rest[:-1]])})' + re.sub(r' from (?:(?! fails ).)*', '', end)
+        elif w == 3: how, s = 'other result', f'fn {name}({ps}) -> [char]' if not ret or ret[1] != '[char]' else f'fn {name}({ps})'
+        elif w == 4: how, s = 'other error', f'fn {name}({ps})' + (re.sub(r' fails .*', '', end) if ' fails ' in end else f'{end} fails [char]')
+        elif w == 5: how, s = 'too many', f'{s}; fn zq_{name}(&self)'
+        else: how, s = 'too few', f'fn zq_{name}(&self)'
+        f.how = how; return s
+
+
+def answer(K, f, text, names):
+    """The errors with their places, and what is wrong with the answer. Names of functions and traits count as the same one."""
+    open(f, 'w').write(text); q, wrong = ask(K, 'check', f)
+    if wrong: return None, wrong
+    out = []
+    for e in re.split(r'^(?=error: )', q.stderr, flags=re.M)[1:]:
+        m = re.search(rf'^ *(?:-->|:::) (?:.*/)?{re.escape(os.path.basename(f))}:(\d+):(\d+)', e, re.M)
+        if not m: return None, f'CAN NOT PLACE an error of {f}: {e[:200]}'
+        out.append((int(m[1]), int(m[2]), e.split('\n')[0][7:]))
+    return (out, '') if bool(out) == bool(q.returncode) else (None, f'NO ERROR to read for {f}: {q.stderr[:200]}')
+
+
+def plain(message, names):
+    """Without the names of functions, traits and `self`, which are others in each version, and without the kind of use: a `&mut` in front of
+    the point isn't written."""
+    message = re.sub(r'^cannot (?:use|move|mutate|borrow|mutably borrow) (`.*?`) while it is (?:mutably )?borrowed$', r'cannot use \1 while it is borrowed', message)
+    return re.sub(r'`(?:Zt\d+\.)?(\w+)(\(\))?`', lambda m: '`_`' if m[1] in names else m[0], re.sub(r'\bself\b', '_', message))
+
+
+def base(source, r, ids=None, programs=None):
+    """The first text of all versions, and its programs."""
+    if programs is None:
+        if source in ('jump', 'let'): make = jumpfuzz.Program if source == 'jump' else letfuzz.Program; programs = {i: make(r).write(i)[0] for i in range(40)}
+        else: programs = {}; [programs.update({i: a, i + 1: b}) for i in range(0, 60, 2) for a, b in [SOURCES[source][1](r, i)]]
+    shared = jumpfuzz.KRAKEN if source == 'jump' else letfuzz.KRAKEN if source == 'let' else SOURCES[source][0]; ids = [i for i in programs if ids is None or i in ids]
+    call = (lambda i: jumpfuzz.call(i)) if source in ('jump', 'let') and hasattr(jumpfuzz, 'call') else lambda i: f'go_{i}()'
+    return shared + ''.join(programs[i] if programs[i].endswith('\n') else programs[i] + '\n' for i in ids) + 'fn main() {\n' + ''.join(f'    print("@{i}")\n    {call(i)}\n' for i in ids) + '    print("@end")\n}\n', programs
+
+
+def owners(t):
+    """The function or the type that each line belongs to."""
+    of = {}; now = None
+    for i, l in enumerate(t.split('\n'), 1):
+        if m := re.match(r'(?:fn|struct|enum) (\w+)', l): now = m[1]
+        of[i] = now
+    return of
+
+
+def same_some_time(K, g, h, want, got):
+    """Maps and sets have another order in each run. So a loop over one that leaves out the second item can print another item each time.
+    True if every part of the program printed the same lines in one run of `g` and one of `h`, of up to eight runs."""
+    seen = [{}, {}]
+    for k in range(8):
+        if k: (want, wrong), (got, wrong2) = build_and_run(K, g), build_and_run(K, h)
+        if k and (wrong or wrong2) or want.count('@') != got.count('@'): return False
+        for of, out in zip(seen, (want, got)):
+            for i, x in enumerate(out.split('@')): of.setdefault(i, set()).add(tuple(sorted(x.split('\n'))))
+        differ = [i for i in seen[0] if not seen[0][i] & seen[1][i]]
+        if not differ: return True
+        if k == 3 and any(len(seen[0][i]) == len(seen[1][i]) == 1 for i in differ): return False   # it has no order that changes
+    return False
+
+
+def one(K, D, seed, source, methods):
+    r = random.Random(f'{seed} {source}'); n = collections.Counter(); bad = []; seen = []; t, programs = base(source, r); f = f'{D}/{seed}_{source}'; of = owners(t)
+    first, wrong = answer(K, f + '.kr', t, ()); n['functions'] = len(programs)
+    if wrong: return n, [f'{seed} {wrong}'], seen
+    refused = {int(m[1]) for l, _, _ in first if (m := re.search(r'_(\d+)$', of[l] or ''))}; n['refused'] = len(refused)
+    def compare(v, g, want):
+        got, wrong = answer(K, g, v.text, v.names)
+        if wrong: bad.append(f'{seed} {wrong}'); return
+        a = {(l, plain(re.sub(rf'\b{v.me[l]}\b', 'self', m) if l in v.me else m, v.names)) for l, _, m in want}; b = {(v.at(l, c), plain(m, v.names)): l for l, c, m in got}; n['versions'] += 1; n['moved'] += len(v.moved); n['together'] += v.many
+        if a == set(b): os.remove(g); return
+        l, m = min(a ^ set(b)); seen.append((source, m)); bad.append(f'{seed} ANOTHER ANSWER for {of[l]}, line {l} of {f}.kr' + (f' and line {b[l, m]}' if (l, m) in b else '') + f' of {g}: only the {"second" if (l, m) in b else "first"} has "{m}"')
+    for k in range(VERSIONS): compare(Version(t, r, methods, [1, .5, .8][k % 3]), f'{f}_{k}.kr', first)
+    good = [i for i in programs if i not in refused]
+    while good:   # one error can hide another
+        t2, _ = base(source, r, good, programs); again, wrong = answer(K, f + '_run.kr', t2, ())
+        if wrong: return n, bad + [f'{seed} {wrong}'], seen
+        if not again: break
+        less = [i for i in good if i not in {int(m[1]) for l, _, _ in again if (m := re.search(r'_(\d+)$', owners(t2)[l] or ''))}]; good = less if len(less) < len(good) else []
+    if good:
+        v = Version(t2, r, methods); g = f'{f}_run.kr'; open(g, 'w').write(t2); want, wrong = build_and_run(K, g); h = f'{f}_run_trait.kr'; open(h, 'w').write(v.text); got, wrong2 = build_and_run(K, h)
+        if wrong: bad.append(f'{seed} {wrong} in {g}')
+        elif wrong2 or got != want and (source != 'for' or not same_some_time(K, g, h, want, got)):
+            a, b = want.split('\n'), got.split('\n'); k = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))); bad.append(f'{seed} ANOTHER OUTPUT of {h}: {wrong2 or repr(b[k:k + 2])}, but {g} prints {a[k:k + 2]!r} in line {k + 1}')
+        else: n['ran'] += len(good); os.remove(g); os.remove(h)
+    if not methods:
+        v = Version(t2 if good else t, r, wrong=True); g = f'{f}_wrong.kr'; got, wrong = answer(K, g, v.text, v.names)
+        if wrong: return n, bad + [f'{seed} {wrong}'], seen
+        places = {v.at(l, c) for l, c, _ in got}
+        for x in v.wrong:
+            a = v.t.count('\n', 0, x.start) + 1
+            if a in places or a + 1 in places and x.owner: n['wrong'] += 1
+            else: bad.append(f'{seed} ACCEPTED an `impl` that doesn\'t fit ({x.how}): `{x.name}` in {g}')
+    if not bad: os.remove(f + '.kr')
+    return n, bad, seen
+
+
+if __name__ == '__main__':
+    K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
+    with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda x: one(K, D, *x, '-m' in sys.argv), [(s, k) for s in range(SEED, SEED + COUNT) for k in SOURCES]))
+    n = sum((x for x, _, _ in results), collections.Counter()); bad = [b for _, bs, _ in results for b in bs]
+    for b in bad: print(b)
+    if '-v' in sys.argv:
+        for w, k in collections.Counter(w for _, _, ws in results for w in ws).most_common(): print(k, *w)
+    print(f'{n["ran"]} of {n["functions"]} programs run the same with traits, {n["refused"]} have the same errors; {n["moved"]} functions in traits, {n["together"]} times several together, {n["wrong"]} wrong `impl`s refused; {len(bad)} problems')
