@@ -251,11 +251,12 @@ impl<'p> ProgramChecker<'p> {
         }
         let wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
         functions.extend(wrong.iter().map(|name| (name.clone(), name.clone())));
-        let mut limits = Vec::new();
-        for (param, written) in &i.type_limits {
-            let of_param = self.trait_named(written, "after `:`", LIMIT_HELP);
-            limits.extend(of_param.map(|t| (*param, t.name.name.clone())));
-        }
+        // `collect_limits` reports the ones that aren't a trait.
+        let limit = |(param, written): &(usize, TypeExpr)| {
+            let t = self.traits.decls.get(written.item_name()?)?;
+            Some((*param, t.name.name.clone()))
+        };
+        let limits = i.type_limits.iter().filter_map(limit).collect();
         let def = ImplDef { of_trait: of_trait.clone(), span: i.head(), functions, wrong, limits };
         self.registry.impls.entry(owner).or_default().push(def);
         self.traits.impls.push(i);
@@ -734,18 +735,17 @@ impl<'a> FnChecker<'a> {
                     Type::StrView => &Type::Str,
                     ty => ty,
                 };
-                let lacks = match registry.has_trait(value, of_trait, self.limits) {
-                    HasTrait::Yes => None,
-                    HasTrait::No { .. } => lacks_trait(registry, value, of_trait, self.limits, first.span),
-                    HasTrait::Open => {
-                        self.check_args(args);
-                        return ExprInfo::error();
+                if registry.has_trait(value, of_trait, self.limits) != HasTrait::Yes {
+                    // Without a limit, only the actual type tells, and then there is nothing to report.
+                    if let Some(found) = lacks_trait(registry, value, of_trait, self.limits, first.span) {
+                        self.report(found.with_label(def.span, "the trait is defined here"));
                     }
-                };
+                    self.check_args(args);
+                    return ExprInfo::error();
+                }
                 let owner = TypeRegistry::owner_name(&ty).map(str::to_string);
                 let stored = owner.as_ref().and_then(|owner| registry.function_of_trait(owner, of_trait, name));
                 match (owner, stored) {
-                    _ if let Some(found) = lacks => found.with_label(def.span, "the trait is defined here"),
                     (Some(owner), Some(_)) if registry.is_wrong_impl(&owner, of_trait, name) => {
                         self.check_args(args);
                         return ExprInfo::error();
