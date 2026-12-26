@@ -8,6 +8,7 @@
 
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::codegen_c::{
     self, PRINT_QUOTED_HELPERS, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
 };
+use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
 use crate::types::TypeRegistry;
@@ -70,7 +72,7 @@ pub fn build_native(
     check_overflow: bool,
     test_mode: bool,
     werror: bool,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     build_native_with_stats(
         module,
         registry,
@@ -81,6 +83,34 @@ pub fn build_native(
         werror,
     )
     .map(|_| ())
+    .map_err(explain)
+}
+
+/// The error for a build that failed with `message`. Without `clang`, only that is worth saying.
+fn explain(message: String) -> Failure {
+    let Err(err) = Command::new("clang").arg("--version").output() else {
+        return Failure::new("build-failed", message);
+    };
+    let help = match err.kind() {
+        io::ErrorKind::NotFound => "run `kraken doctor` for instructions on installing `clang`",
+        _ => "run `kraken doctor` to check your setup",
+    };
+    Failure::new("no-clang", clang_not_run(&err)).with_help(help)
+}
+
+fn clang_not_run(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => "could not run `clang`: command not found".to_string(),
+        _ => format!("could not run `clang`: {}", why(err)),
+    }
+}
+
+fn not_written(path: &Path, err: &io::Error) -> String {
+    format!("could not write `{}`: {}", path.display(), why(err))
+}
+
+fn not_created(path: &Path, err: &io::Error) -> String {
+    format!("could not create `{}`: {}", path.display(), why(err))
 }
 
 /// Same as `build_native`, returning build statistics for diagnostics and tests.
@@ -248,21 +278,18 @@ fn compile_c_to_cached_obj(
 
     let out = cmd.output().map_err(|e| {
         let _ = fs::remove_file(&tmp_obj);
-        format!("failed to invoke `clang` for {label}: {e}")
+        clang_not_run(&e)
     })?;
     if !out.status.success() {
         let _ = fs::remove_file(&tmp_obj);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` failed compiling {label}:\n{stderr}"));
+        return Err(format!("`clang` failed:\n{stderr}"));
     }
 
     if let Err(err) = fs::rename(&tmp_obj, final_obj) {
         let _ = fs::remove_file(&tmp_obj);
         if !final_obj.is_file() {
-            return Err(format!(
-                "failed to cache object `{}`: {err}",
-                final_obj.display()
-            ));
+            return Err(not_written(final_obj, &err));
         }
     }
     Ok(())
@@ -291,7 +318,7 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
     fs::write(&tmp, contents)
-        .map_err(|e| format!("failed to write temporary `{}`: {e}", tmp.display()))?;
+        .map_err(|e| not_written(&tmp, &e))?;
     match fs::hard_link(&tmp, dest) {
         Ok(()) => {
             let _ = fs::remove_file(&tmp);
@@ -307,10 +334,11 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
                 let _ = fs::remove_file(&tmp);
                 return Ok(());
             }
-            let res = fs::rename(&tmp, dest);
-            if res.is_err() && !dest.is_file() {
+            if let Err(err) = fs::rename(&tmp, dest)
+                && !dest.is_file()
+            {
                 let _ = fs::remove_file(&tmp);
-                return Err(format!("failed to publish `{}`", dest.display()));
+                return Err(not_written(dest, &err));
             }
             Ok(())
         }
@@ -324,12 +352,7 @@ fn ensure_cached_pch(
     shard_flags: &[&str],
 ) -> Result<PathBuf, String> {
     static PCH_SEQ: AtomicUsize = AtomicUsize::new(0);
-    fs::create_dir_all(pch_dir).map_err(|e| {
-        format!(
-            "failed to create PCH cache directory `{}`: {e}",
-            pch_dir.display()
-        )
-    })?;
+    fs::create_dir_all(pch_dir).map_err(|e| not_created(pch_dir, &e))?;
 
     let cached_h = pch_dir.join(format!("shared-{header_hash_hex}.h"));
     let cached_pch = pch_dir.join(format!("shared-{header_hash_hex}.pch"));
@@ -355,12 +378,12 @@ fn ensure_cached_pch(
         .arg(&tmp_pch);
     let out = cmd.output().map_err(|e| {
         let _ = fs::remove_file(&tmp_pch);
-        format!("failed to invoke `clang` for PCH: {e}")
+        clang_not_run(&e)
     })?;
     if !out.status.success() {
         let _ = fs::remove_file(&tmp_pch);
         return Err(format!(
-            "`clang` failed building PCH:\n{}",
+            "`clang` failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
@@ -368,10 +391,7 @@ fn ensure_cached_pch(
     if let Err(err) = fs::rename(&tmp_pch, &cached_pch) {
         let _ = fs::remove_file(&tmp_pch);
         if !cached_pch.is_file() {
-            return Err(format!(
-                "failed to cache PCH `{}`: {err}",
-                cached_pch.display()
-            ));
+            return Err(not_written(&cached_pch, &err));
         }
     }
     Ok(cached_pch)
@@ -390,12 +410,7 @@ fn compile_sharded(
     let cache_root = cache_root.to_path_buf();
     let shards_cache_dir = cache_root.join("shards");
     let pch_cache_dir = cache_root.join("pch");
-    fs::create_dir_all(&shards_cache_dir).map_err(|e| {
-        format!(
-            "failed to create shard cache directory `{}`: {e}",
-            shards_cache_dir.display()
-        )
-    })?;
+    fs::create_dir_all(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
 
     let shard_flags = common_compile_flags(release, werror);
     let rt_flags = runtime_compile_flags(release, werror);
@@ -456,12 +471,7 @@ fn compile_sharded(
         let pid = std::process::id();
         let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = env::temp_dir().join(format!("kraken_par_{pid}_{seq}"));
-        fs::create_dir_all(&dir).map_err(|e| {
-            format!(
-                "failed to create temporary build directory `{}`: {e}",
-                dir.display()
-            )
-        })?;
+        fs::create_dir_all(&dir).map_err(|e| not_created(&dir, &e))?;
         Some(dir)
     } else {
         None
@@ -496,22 +506,20 @@ fn compile_sharded(
     if let Some(dir) = &build_dir {
         if !uncached_shards.is_empty() && (!want_pch || sharded.std_main_shard.is_some()) {
             let header_path = dir.join("kr_shared.h");
-            fs::write(&header_path, &sharded.shared_header).map_err(|e| {
-                format!("failed to write `{}`: {e}", header_path.display())
-            })?;
+            fs::write(&header_path, &sharded.shared_header).map_err(|e| not_written(&header_path, &e))?;
         }
 
         if !runtime_cached {
             let p = dir.join("runtime.c");
             fs::write(&p, &runtime_c)
-                .map_err(|e| format!("failed to write `{}`: {e}", p.display()))?;
+                .map_err(|e| not_written(&p, &e))?;
             rt_src_path = Some(p);
         }
 
         for (_idx, label, src, obj_path) in uncached_shards {
             let src_path = dir.join(format!("{label}.c"));
             fs::write(&src_path, src)
-                .map_err(|e| format!("failed to write `{}`: {e}", src_path.display()))?;
+                .map_err(|e| not_written(&src_path, &e))?;
             let job = CompileJob {
                 src_path,
                 obj_path,
@@ -688,10 +696,10 @@ fn compile_sharded(
 
     let out = link
         .output()
-        .map_err(|e| format!("failed to invoke `clang` linker: {e}"))?;
+        .map_err(|e| clang_not_run(&e))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`clang` link failed:\n{stderr}"));
+        return Err(format!("`clang` failed:\n{stderr}"));
     }
 
     Ok(BuildStats {

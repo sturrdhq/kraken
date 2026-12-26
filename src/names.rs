@@ -201,6 +201,16 @@ enum Imported {
     Wrong,
 }
 
+impl Imported {
+    fn is_same(&self, other: &Imported) -> bool {
+        match (self, other) {
+            (Imported::Module(a), Imported::Module(b)) => a == b,
+            (Imported::Item(a, _), Imported::Item(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// Where a name is written.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
@@ -275,13 +285,15 @@ impl Names<'_> {
         let text = &name.name;
         let is_std_read_file = text == "read_file"
             && matches!(&found, Imported::Item(full, _) if full == "std/fs::read_file");
+        let mut is_same = false;
         let problem = if !is_std_read_file && (is_builtin_type(text) || is_builtin_function(text)) {
             let message = format!("`{text}` is built in, so an import cannot use that name");
             Some(Diagnostic::error(message, name.span))
         } else if let Some(item) = self.items[self.module].get(text) {
             let message = format!("this module already has a {} called `{text}`", item.kind.name());
             Some(Diagnostic::error(message, name.span).with_label(item.span, "already defined here"))
-        } else if let Some((_, first)) = self.imports.get(text) {
+        } else if let Some((earlier, first)) = self.imports.get(text) {
+            is_same = earlier.is_same(&found);
             let message = format!("`{text}` is already imported in this file");
             Some(Diagnostic::error(message, name.span).with_label(*first, "first imported here"))
         } else {
@@ -293,7 +305,10 @@ impl Names<'_> {
             }
             // This import is reported already, and another name wouldn't help.
             (Some(_), Imported::Wrong) => {}
-            (Some(problem), _) => self.errors.push(problem.with_help("give the import another name with `as`")),
+            (Some(problem), _) => self.errors.push(problem.with_help(match is_same {
+                true => "remove the duplicate import",
+                false => "give the import another name with `as`",
+            })),
         }
     }
 
@@ -1161,6 +1176,37 @@ main.kr:6:8 \"b\" has nothing called `missing`
 main.kr:8:6 type parameter `x` has the same name as an import
   main.kr:1:8 imported here"
         );
+    }
+
+    #[test]
+    fn the_same_import_twice_is_removed() {
+        let program = "--- main.kr
+import \"a\"
+import \"a\"
+import { x, x } from \"a\"
+import x from \"a\"
+import x as y from \"a\"
+import z as y from \"a\"
+import \"b\" as a
+fn main() {}
+--- a.kr
+pub fn x() {}
+pub fn z() {}
+--- b.kr
+pub fn x() {}
+";
+        let twice = |place: &str, name: &str, first: &str, help: &str| {
+            format!("main.kr:{place} `{name}` is already imported in this file\n  main.kr:{first} first imported here\n  help: {help}")
+        };
+        let (same, other) = ("remove the duplicate import", "give the import another name with `as`");
+        let expected = [
+            twice("2:8", "a", "1:8", same),
+            twice("3:13", "x", "3:10", same),
+            twice("4:8", "x", "3:10", same),
+            twice("6:13", "y", "5:13", other),
+            twice("7:15", "a", "1:8", other),
+        ];
+        assert_eq!(labels_and_help(program), expected.join("\n"));
     }
 
     #[test]
