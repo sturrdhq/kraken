@@ -1761,6 +1761,13 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        // `Shape.area`
+        if let ExprKind::Ident(name) = &object.kind
+            && self.registry.traits.contains_key(name)
+            && self.lookup_var(name).is_none()
+        {
+            return self.check_trait_value((object, name), field, expected);
+        }
         // `int.area`, from an `impl` for a built-in type
         if let Some(owner) = self.built_in_named(object).filter(|owner| !self.is_of_language(owner, field))
             && let Some(function) = self.check_member_value(&owner, field, None, expected)

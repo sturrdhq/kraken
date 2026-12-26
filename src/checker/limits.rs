@@ -16,6 +16,20 @@ use crate::types::{HasTrait, ImplDef, Limit};
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it.
 const NOT_ABOUT_LIMITS: &[&str] = &["cannot-format", "map-key-type", "type-size"];
 
+/// The mistakes that are certain if every type parameter of a function has a limit. Without one, `T` could be a type
+/// that can be copied, a pointer, or one with another function of that name.
+const CERTAIN_WITH_LIMITS: &[&str] = &[
+    "always-none",
+    "no-value",
+    "not-callable",
+    "optional-has-no-error",
+    "optional-value",
+    "receiver-not-mutable",
+    "self-by-value",
+    "takes-no-self",
+    "takes-self",
+];
+
 impl<'p> ProgramChecker<'p> {
     /// Notes the limits of all type parameters. All traits are known by now.
     pub(super) fn collect_limits(&mut self, program: &'p Program) {
@@ -111,12 +125,14 @@ impl<'p> ProgramChecker<'p> {
             return Vec::new();
         }
         let open = &self.registry.stand_ins - &self.registry.limited;
+        let t = &self.templates.functions[template];
+        let all_limited =
+            t.owner_params.iter().chain(&t.decl.type_params).all(|p| self.registry.limited.contains(&p.name));
+        let is_one_of = |d: &Diagnostic, codes: &[&str]| d.code.is_some_and(|code| codes.contains(&code));
         let mut found = Vec::new();
         for d in &self.diagnostics[before..] {
-            if d.code.is_some_and(|code| NOT_ABOUT_LIMITS.contains(&code))
-                || !is_certain(d, &open)
-                || is_certain(d, &self.registry.stand_ins)
-            {
+            let by_limits = is_certain(d, &open) || all_limited && is_one_of(d, CERTAIN_WITH_LIMITS);
+            if !by_limits || is_one_of(d, NOT_ABOUT_LIMITS) || is_certain(d, &self.registry.stand_ins) {
                 continue;
             }
             let mut d = d.clone();

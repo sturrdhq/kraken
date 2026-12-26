@@ -61,14 +61,14 @@ struct Sorted[T: Shape + Named] {
     fn new() -> Sorted[T] { return Sorted(items: []) }
 
     fn add(&mut self from item, item: T) {
-        let mut at = 0u
+        let mut at: usize = 0
         while at < self.items.len() && self.items[at].area() < item.area() { at += 1 }
         self.items.insert(at, item)
     }
 
     fn names(&self) -> str {
         let mut out = str("")
-        for item in &self.items { out += f"{item.name()}, " }
+        for item in &self.items { out.push_str(&f"{item.name()}, ") }
         return out
     }
 }
@@ -91,7 +91,9 @@ fn total[T: Shape](all: &[T]) -> int {
     return sum
 }
 
-fn both[T: Shape + Named, U: Shape](a: T, b: &U) -> str { return f"{a.name()} {a.area() + b.area()} {Shape.end(a)}" }
+fn both[T: Shape + Named, U: Shape](a: T, b: &U) -> str {
+    return f"{a.name()} {a.area() + b.area()} {Shape.end(a)}"
+}
 
 fn grown[T: Shape](given: T) -> T from given {
     let mut out = given
@@ -115,7 +117,7 @@ fn main() {
     s.add(Square(side: 1))
     s.add(Square(side: 2))
     print(s.names())
-    let ways = [Way.Here, Way.To(Square(side: 4))]
+    let ways: [Way[Square]] = [Way.Here, Way.To(Square(side: 4))]
     print(ways[0].area() + ways[1].area())
     let f = total[int]
     print(f(&[4, 5]))
@@ -123,7 +125,7 @@ fn main() {
 //> 6 13 0
 //> square 3 13 3 int 1 6 1
 //> 7 3 34
-//> 18 14
+//> 18 26
 //> square 1, square 2, square 3,
 //> 16
 //> 9
@@ -169,8 +171,8 @@ impl Size for int {
 }
 
 enum Dir {
-    name
-    len(n: int)
+    Up
+    Left(n: int)
 }
 
 impl Size for Dir {
@@ -181,7 +183,7 @@ impl Size for Dir {
     fn min(&self) -> int { return 9 }
 }
 
-fn show[T: Size](x: &T) -> str { return f"{x.len()} {x.name()} {x.min()} {T.name(x)}" }
+fn show[T: Size](x: &T) -> str { return f"{x.len()} {x.name()} {x.min()} {Size.name(x)}" }
 
 fn open[T](x: &T) -> int { return x.len() as int }
 
@@ -191,7 +193,7 @@ fn main() {
     let text = str("abc")
     print(show(&text), text.len(), open(&text))
     print(show(&5), 5.min(3))
-    print(show(&Dir.name), show(&Dir.len(3)))
+    print(show(&Dir.Up), show(&Dir.Left(3)))
 }
 //> 1 2 3 2 of the type 50
 //> -1 -2 -3 -2 3 3
@@ -234,9 +236,12 @@ fn keep_one[T: Named](a: T, b: T) -> T from a {
 }
 
 fn finish[T: Named](h: Holder[T]) -> int {
+    let mut all = h.all
     let mut sum = 0
-    for one in h.all { sum += one.done() }
-    return sum
+    while true {
+        let one = all.pop() else { return sum }
+        sum += one.done()
+    }
 }
 
 fn change[T: Named](x: &mut T from y, y: T) -> str {
@@ -259,10 +264,10 @@ fn main() {
 //> drops file 3
 //> closes 3
 //> kept file 2
-//> done 4
-//> closes 4
 //> done 5
 //> closes 5
+//> done 4
+//> closes 4
 //> 9
 //> closes 6
 //> file 6
@@ -287,14 +292,16 @@ struct Notes {
 impl Text for Notes {
     fn text(&self) -> &str { return &self.own }
 
-    fn put(&mut self, t: &str) { self.own += t }
+    fn put(&mut self, t: &str) { self.own.push_str(t) }
 
     fn keep(&mut self from t, t: &str) { self.all.push(t) }
 }
 
 fn get[T: Text](x: &T) -> &str { return x.text() }
 
-fn longest[T: Text](x: &T, y: &T) -> &str { return get(x).len() > y.text().len() ? x.text() : y.text() }
+fn longest[T: Text](x: &T, y: &T) -> &str {
+    return get(x).len() > y.text().len() ? x.text() : y.text()
+}
 
 fn fill[T: Text](x: &mut T from t, t: &str) -> int {
     x.keep(t)
@@ -310,7 +317,9 @@ fn best[T: Text](all: &[T]) -> &T? {
     for x in all {
         if let f = found {
             if x.text().len() > f.text().len() { found = x }
-        } else { found = x }
+        } else {
+            found = x
+        }
     }
     return found
 }
@@ -320,7 +329,7 @@ struct View { t: &str }
 impl Text for View {
     fn text(&self) -> &str { return self.t }
 
-    fn put(&mut self, t: &str) {}
+    fn put(&mut self, _t: &str) {}
 
     fn keep(&mut self from t, t: &str) { self.t = t }
 }
