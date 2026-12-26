@@ -15,11 +15,18 @@ The results to read are at the end:
   there is no `MutexGuard[T]` in it, because that has a `&`.
 * `cells_have_no_pointers`: what is in a mutex that several tasks can reach never has a pointer in it.
 * `channels_have_no_pointers`: the same for what is in a channel.
-* `channels_keep_order`: what tasks took out of a channel, and then what is still in it, is what was put in, in the same
-  order. So no value gets lost in it, comes out twice, or comes before an older one. `channels_have_room` says that a
-  channel never has more values in it than it has room for.
+* `channels_keep_order`: what tasks took out of a channel, then what is still in it, and then what was left when the last
+  receiver went away, is what was put in, in the same order. So every value ends up in one of these places, and only once.
+  No value comes out before an older one. `nothing_left`: only a channel without receivers has something left over.
+  `channels_have_room` says that a channel never has more values in it than it has room for.
 * `send_waits`, `recv_waits` and `waitAll_waits`: a task waits while a channel is full or empty, or while other tasks
-  still run. `shut_drops` and `shut_ends`: nobody waits for a closed channel, and nothing can be put in.
+  still run.
+* `last_sender` and `last_receiver`: the next turn sees that no task has such an end any more. A task that is over has
+  none (`over_has_nothing`), whether it has finished or crashed. This stays so (`gone_stays`).
+* `send_back`, `full_back` and `late_back`: a value that can't be sent comes back to its task. So `tasks_never_leak` and
+  `tasks_never_fault` are about it again: the task has to close it, exactly once.
+* `recv_ends`: without a sender, nobody waits for an empty channel. `recv_gives`: but first, everything that is still in
+  it comes out.
 * `lock_waits` and `locked_until_unlock`: a task that asks for a locked mutex waits, and the mutex stays locked until a
   task unlocks it. So the value in it is only ever with one task.
 -/
@@ -86,8 +93,8 @@ structure World.Ok (fns : List Fn) (W : World) : Prop where
   cells : ∀ t v, some v ∈ W.cells t → v.wt false t.open ∧ t.open.noRef = true
   chans : ∀ t c, c ∈ W.chans t → ∀ v, v ∈ c.queue → v.wt false t.open ∧ t.open.noRef = true
 
-theorem World.Ok.answer {fns : List Fn} {W : World} (h : W.Ok fns) {i : Nat} {a : Val} {e : Event} {go : Val → Out St}
-    (hi : W.tasks[i]? = some (.ask e go)) (ha : a.wt false e.ans) : (W.answer i a go).Ok fns :=
+theorem World.Ok.answer {fns : List Fn} {W : World} (h : W.Ok fns) {i : Nat} {a : Val} {e : Event} {s : St} {go : Val → Out St}
+    (hi : W.tasks[i]? = some (.ask e s go)) (ha : a.wt false e.ans) : (W.answer i a go).Ok fns :=
   ⟨fun r hr => (List.mem_or_eq_of_mem_set hr).elim (h.tasks r) fun hr => hr ▸ (h.tasks _ (List.mem_of_getElem? hi)).2 a ha, h.cells, h.chans⟩
 
 theorem World.Ok.put {fns : List Fn} {W : World} (h : W.Ok fns) {t : Ty} {l : List (Option Val)}
@@ -110,55 +117,85 @@ theorem World.Ok.setChan {fns : List Fn} {W : World} (h : W.Ok fns) {t : Ty} {k 
     (hc : ∀ v, v ∈ c.queue → v.wt false t.open ∧ t.open.noRef = true) : (W.setChan t k c).Ok fns :=
   h.putChans fun d hd => (List.mem_or_eq_of_mem_set hd).elim (h.chans t d) fun e => e ▸ hc
 
+theorem World.Ok.know {fns : List Fn} {W : World} (h : W.Ok fns) (t : Ty) : (W.know t).Ok fns := ⟨h.tasks, h.cells, h.chans⟩
+
+omit [Defs] in
+/-- What is true of the start, and stays true with every item, is true at the end. -/
+theorem foldl_keeps {α β} {P : α → Prop} {f : α → β → α} (h : ∀ a b, P a → P (f a b)) (l : List β) : ∀ a, P a → P (l.foldl f a) := by
+  induction l with
+  | nil => exact fun _ h => h
+  | cons b l ih => exact fun a ha => ih _ (h a b ha)
+
+theorem World.Ok.sweepChan {fns : List Fn} {W : World} (h : W.Ok fns) (t : Ty) (k : Nat) : (W.sweepChan t k).Ok fns := by
+  unfold World.sweepChan
+  split
+  · rename_i c hc
+    refine h.setChan fun v hv => ?_
+    simp only [Chan.sweep] at hv
+    split at hv
+    · exact h.chans t c (List.mem_of_getElem? hc) v hv
+    · cases hv
+  · exact h
+
+theorem World.Ok.sweepCell {fns : List Fn} {W : World} (h : W.Ok fns) (t : Ty) (k : Nat) : (W.sweepCell t k).Ok fns := by
+  unfold World.sweepCell
+  split
+  · exact h
+  · exact ⟨h.tasks, h.cells, h.chans⟩
+
+theorem World.Ok.sweep {fns : List Fn} {W : World} (h : W.Ok fns) : W.sweep.Ok fns :=
+  foldl_keeps (P := fun W : World => W.Ok fns) (fun _ t h => foldl_keeps (P := fun W : World => W.Ok fns) (fun _ k h => h.sweepCell t k) _ _
+    (foldl_keeps (P := fun W : World => W.Ok fns) (fun _ k h => h.sweepChan t k) _ _ h)) _ _ h
+
 theorem World.Ok.step {fns : List Fn} (hF : Checked fns) {fuel : Nat} {W : World} (h : W.Ok fns)
     (i : Nat) : (W.step (fns.map (·.body)) fuel i).Ok fns := by
   unfold World.step
   split
-  · rename_i t v go hi
+  · rename_i t v s go hi
     have hg := (h.tasks _ (List.mem_of_getElem? hi)).1
-    refine (h.put fun w hw => ?_).answer hi rfl
+    refine ((h.know t).put fun w hw => ?_).answer hi rfl
     rcases List.mem_append.mp hw with hw | hw
     · exact h.cells t w hw
     · cases List.mem_singleton.mp hw; exact hg
-  · rename_i t k go hi
+  · rename_i t k s go hi
     split
     · rename_i v hv
       refine (h.put fun w hw => ?_).answer hi (h.cells t v (List.mem_of_getElem? hv)).1
       exact (List.mem_or_eq_of_mem_set hw).elim (h.cells t w) fun hw => by cases hw
     · exact h
-  · rename_i t k v go hi
+  · rename_i t k v s go hi
     have hg := (h.tasks _ (List.mem_of_getElem? hi)).1
     refine (h.put fun w hw => ?_).answer hi trivial
     exact (List.mem_or_eq_of_mem_set hw).elim (h.cells t w) fun hw => by cases hw; exact hg
-  · rename_i f vs go hi
+  · rename_i f vs s go hi
     have hg := (h.tasks _ (List.mem_of_getElem? hi)).1
     have h1 := h.answer hi (a := .int 0) trivial
     refine ⟨fun r hr => ?_, h1.cells, h1.chans⟩
     rcases List.mem_append.mp hr with hr | hr
     · exact h1.tasks r hr
     · rw [List.mem_singleton.mp hr]; exact startTask_safe hF fuel hg
-  · rename_i t cap go hi
-    refine (h.putChans fun c hc => ?_).answer hi rfl
+  · rename_i t cap s go hi
+    refine ((h.know t).putChans fun c hc => ?_).answer hi ⟨⟨rfl, rfl⟩, ⟨rfl, rfl⟩⟩
     rcases List.mem_append.mp hc with hc | hc
     · exact h.chans t c hc
     · cases List.mem_singleton.mp hc; exact fun _ h => by cases h
-  · rename_i t k v w go hi
-    have hg := (h.tasks _ (List.mem_of_getElem? hi)).1
+  · rename_i t k v u w s go hi
+    have ⟨hw, hr, hg⟩ : v.wt false t.open ∧ t.open.noRef = true ∧ t.open = u := (h.tasks _ (List.mem_of_getElem? hi)).1
     split
     · rename_i c hc
       have hq := h.chans t c (List.mem_of_getElem? hc)
       split
-      · exact h.answer hi trivial
+      · exact h.answer hi ⟨rfl, hg ▸ hw⟩
       · split
-        · refine (h.setChan fun u hu => ?_).answer hi trivial
-          rcases List.mem_append.mp hu with hu | hu
-          · exact hq u hu
-          · cases List.mem_singleton.mp hu; exact hg
+        · refine (h.setChan fun x hx => ?_).answer hi ⟨rfl, trivial⟩
+          rcases List.mem_append.mp hx with hx | hx
+          · exact hq x hx
+          · cases List.mem_singleton.mp hx; exact ⟨hw, hr⟩
         · split
-          · exact h.answer hi trivial
+          · exact h.answer hi ⟨rfl, hg ▸ hw⟩
           · exact h
     · exact h
-  · rename_i t k u w go hi
+  · rename_i t k u w s go hi
     have hg : t.open = u := (h.tasks _ (List.mem_of_getElem? hi)).1
     split
     · rename_i c hc
@@ -172,12 +209,11 @@ theorem World.Ok.step {fns : List Fn} (hF : Checked fns) {fuel : Nat} {W : World
         · exact h.answer hi ⟨rfl, trivial⟩
         · exact h
     · exact h
-  · rename_i t k go hi
+  · rename_i t k s go hi
     split
-    · rename_i c hc
-      exact (h.setChan (c := { c with shut := true }) (h.chans t c (List.mem_of_getElem? hc))).answer hi (a := .int 0) trivial
+    · exact h.answer hi trivial
     · exact h
-  · rename_i w go hi
+  · rename_i w s go hi
     split
     · exact ⟨fun r hr => (List.mem_or_eq_of_mem_set hr).elim (h.tasks r) fun e => e ▸ trivial, h.cells, h.chans⟩
     · split
@@ -190,7 +226,9 @@ theorem World.Ok.step {fns : List Fn} (hF : Checked fns) {fuel : Nat} {W : World
 theorem World.Ok.late {fns : List Fn} {W : World} (h : W.Ok fns) (i : Nat) : (W.late i).Ok fns := by
   unfold World.late
   split
-  · rename_i hi; exact h.answer hi trivial
+  · rename_i hi
+    have ⟨hw, _, hg⟩ := (h.tasks _ (List.mem_of_getElem? hi)).1
+    exact h.answer hi ⟨rfl, hg ▸ hw⟩
   · rename_i hi; split
     · exact h
     · exact h.answer hi trivial
@@ -199,7 +237,7 @@ theorem World.Ok.late {fns : List Fn} {W : World} (h : W.Ok fns) (i : Nat) : (W.
 
 theorem World.Ok.turn {fns : List Fn} (hF : Checked fns) {fuel : Nat} {W : World} (h : W.Ok fns) :
     ∀ a, (W.turn (fns.map (·.body)) fuel a).Ok fns
-  | .run i => h.step hF i
+  | .run i => h.sweep.step hF i
   | .late i => h.late i
 
 /-- Everything in this file follows from this: whatever order the tasks run in, all of them stay safe. -/
@@ -240,8 +278,8 @@ theorem ArgsOk.noPtr {vs : List Val} : ∀ {ps : List Info}, ArgsOk vs ps → �
 
 /-- When a task asks for a new one, the arguments have no pointers in them. -/
 theorem sent_without_pointers {fns : List Fn} {p : Stmt} (h : accepts fns p = true) {fuel : Nat} {order : List Turn}
-    {f : Nat} {vs : List Val} {go : Val → Out St}
-    (ha : .ask (.spawn f vs) go ∈ ((World.start (fns.map (·.body)) fuel p).steps (fns.map (·.body)) fuel order).tasks) :
+    {f : Nat} {vs : List Val} {s : St} {go : Val → Out St}
+    (ha : .ask (.spawn f vs) s go ∈ ((World.start (fns.map (·.body)) fuel p).steps (fns.map (·.body)) fuel order).tasks) :
     ∀ v, v ∈ vs → ∀ q, ¬ v.hasP q :=
   have ⟨_, _, _, h1⟩ := ((accepted_world h fuel order).tasks _ ha).1
   h1.noPtr
@@ -264,23 +302,23 @@ theorem channels_have_no_pointers {fns : List Fn} {p : Stmt} (h : accepts fns p 
 omit [Defs]
 
 /-- A task that asks for the value in a locked mutex waits: nothing happens when it is its turn. -/
-theorem lock_waits {fns : List Stmt} {fuel : Nat} {W : World} {i k : Nat} {t : Ty} {go : Val → Out St}
-    (hi : W.tasks[i]? = some (.ask (.lock t k) go)) (hk : (W.cells t)[k]? = some none) : W.step fns fuel i = W := by
+theorem lock_waits {fns : List Stmt} {fuel : Nat} {W : World} {i k : Nat} {t : Ty} {s : St} {go : Val → Out St}
+    (hi : W.tasks[i]? = some (.ask (.lock t k) s go)) (hk : (W.cells t)[k]? = some none) : W.step fns fuel i = W := by
   simp only [World.step, hi, hk]
 
 /-- A locked mutex stays locked until a task unlocks it. -/
 theorem locked_until_unlock {fns : List Stmt} {fuel : Nat} {W : World} {i k : Nat} {t : Ty}
     (hk : (W.cells t)[k]? = some none) : ((W.step fns fuel i).cells t)[k]? = some none ∨
-      ∃ v go, W.tasks[i]? = some (.ask (.unlock t k v) go) := by
+      ∃ v s go, W.tasks[i]? = some (.ask (.unlock t k v) s go) := by
   have hlt : k < (W.cells t).length := (List.getElem?_eq_some_iff.mp hk).1
   unfold World.step
   split
-  · rename_i u v go _
-    simp only [World.answer, World.put]
+  · rename_i u v s go _
+    simp only [World.answer, World.put, World.know]
     split
     · rename_i h; subst h; rw [List.getElem?_append_left hlt]; exact .inl hk
     · exact .inl hk
-  · rename_i u j go _
+  · rename_i u j s go _
     split
     · simp only [World.answer, World.put]
       split
@@ -289,19 +327,25 @@ theorem locked_until_unlock {fns : List Stmt} {fuel : Nat} {W : World} {i k : Na
         · exact .inl hk
       · exact .inl hk
     · exact .inl hk
-  · rename_i u j v go hi
+  · rename_i u j v s go hi
     simp only [World.answer, World.put]
     split
     · rename_i h; subst h; rw [List.getElem?_set]; split
-      · rename_i h; subst h; exact .inr ⟨v, go, hi⟩
+      · rename_i h; subst h; exact .inr ⟨v, s, go, hi⟩
       · exact .inl hk
     · exact .inl hk
   all_goals (repeat' split) <;> exact .inl hk
 
 /-! ### Channels -/
 
-/-- What was taken out, and then what is still in it, is what was put in. There is never more in it than it has room for. -/
-def Chan.Fair (c : Chan) : Prop := c.got ++ c.queue = c.sent ∧ c.queue.length ≤ c.cap
+/-- What was taken out, then what is still in it, and then what was left at the end, is what was put in. There is never more
+in it than it has room for. Something is only left over after the last receiver, and then nothing is in it. -/
+def Chan.Fair (c : Chan) : Prop :=
+  c.got ++ c.queue ++ c.lost = c.sent ∧ c.queue.length ≤ c.cap ∧ if c.receivers then c.lost = [] else c.queue = []
+
+theorem Chan.Fair.sweep {c : Chan} (h : c.Fair) (s r : Bool) : (c.sweep s r).Fair := by
+  obtain ⟨h1, h2, h3⟩ := h
+  cases hc : c.receivers <;> cases r <;> simp_all [Chan.Fair, Chan.sweep]
 
 def World.Fair (W : World) : Prop := ∀ t c, c ∈ W.chans t → c.Fair
 
@@ -312,44 +356,53 @@ theorem World.Fair.setChan {W : World} (h : W.Fair) {t : Ty} {k : Nat} {c : Chan
   · rename_i hu; subst hu; exact (List.mem_or_eq_of_mem_set hd).elim (h u d) fun e => e ▸ hc
   · exact h u d hd
 
+theorem World.Fair.sweep {W : World} (h : W.Fair) : W.sweep.Fair := by
+  refine foldl_keeps (P := World.Fair) (fun W t h => foldl_keeps (P := World.Fair) (fun W k h => ?_) _ _
+    (foldl_keeps (P := World.Fair) (fun W k h => ?_) _ _ h)) _ _ h
+  · unfold World.sweepCell; split <;> exact h
+  · unfold World.sweepChan; split
+    · rename_i c hc; exact h.setChan ((h t c (List.mem_of_getElem? hc)).sweep _ _)
+    · exact h
+
 theorem World.Fair.step {fns : List Stmt} {fuel : Nat} {W : World} (h : W.Fair) (i : Nat) : (W.step fns fuel i).Fair := by
   unfold World.step
   split
-  case h_5 t cap go hi =>
+  case h_5 t cap s go hi =>
     intro u d hd
-    simp only [World.answer, World.putChans] at hd
+    simp only [World.answer, World.putChans, World.know] at hd
     split at hd
     · rename_i hu; subst hu
       rcases List.mem_append.mp hd with hd | hd
       · exact h u d hd
-      · cases List.mem_singleton.mp hd; exact ⟨rfl, Nat.zero_le _⟩
+      · cases List.mem_singleton.mp hd; exact ⟨rfl, Nat.zero_le _, rfl⟩
     · exact h u d hd
-  case h_6 t k v w go hi =>
+  case h_6 t k v u w s go hi =>
     split
     · rename_i c hc
-      have hf := h t c (List.mem_of_getElem? hc)
+      obtain ⟨h1, h2, h3⟩ := h t c (List.mem_of_getElem? hc)
       split
       · exact h
-      · split
+      · rename_i hr
+        have hr : c.receivers = true := by simpa using hr
+        rw [hr] at h3
+        have h3 : c.lost = [] := h3
+        split
         · rename_i hl
-          exact h.setChan ⟨by simp only [Chan.put]; rw [← List.append_assoc, hf.1], by simp only [Chan.put, List.length_append, List.length_singleton]; omega⟩
+          refine h.setChan ⟨?_, by simp only [Chan.put, List.length_append, List.length_singleton]; omega, by simp [Chan.put, hr, h3]⟩
+          simp only [Chan.put, h3, List.append_nil] at h1 ⊢; rw [← List.append_assoc, h1]
         · split <;> exact h
     · exact h
-  case h_7 t k u w go hi =>
+  case h_7 t k u w s go hi =>
     split
     · rename_i c hc
-      have hf := h t c (List.mem_of_getElem? hc)
+      obtain ⟨h1, h2, h3⟩ := h t c (List.mem_of_getElem? hc)
       split
       · rename_i v q e
-        have h1 := hf.1; have h2 := hf.2
-        rw [e] at h1 h2
-        exact h.setChan ⟨by simpa using h1, by simp only [List.length_cons] at h2 ⊢; omega⟩
+        rw [e] at h1 h2 h3
+        have hr : c.receivers = true := by cases hr : c.receivers <;> simp_all
+        rw [hr] at h3
+        exact h.setChan ⟨by simpa using h1, by simp only [List.length_cons] at h2 ⊢; omega, by simpa [hr] using h3⟩
       · split <;> exact h
-    · exact h
-  case h_8 t k go hi =>
-    split
-    · rename_i c hc
-      exact h.setChan (c := { c with shut := true }) (h t c (List.mem_of_getElem? hc))
     · exact h
   all_goals (repeat' split) <;> exact h
 
@@ -367,44 +420,161 @@ theorem world_fair (fns : List Stmt) (fuel : Nat) (p : Stmt) (order : List Turn)
   | cons a order ih =>
     refine ih _ ?_
     cases a with
-    | run i => exact hs.step i
+    | run i => exact hs.sweep.step i
     | late i => exact hs.late i
 
-/-- **In order.** What tasks took out of a channel, and then what is still in it, is what was put in, in the same order. -/
+/-- **In order, and nothing gets lost.** What tasks took out of a channel, then what is still in it, and then what was left
+when the last receiver went away, is what was put in, in the same order. So each value is in one of these places, once. -/
 theorem channels_keep_order {fns : List Stmt} {fuel : Nat} {p : Stmt} {order : List Turn} {t : Ty} {c : Chan}
-    (hc : c ∈ ((World.start fns fuel p).steps fns fuel order).chans t) : c.got ++ c.queue = c.sent :=
+    (hc : c ∈ ((World.start fns fuel p).steps fns fuel order).chans t) : c.got ++ c.queue ++ c.lost = c.sent :=
   (world_fair fns fuel p order t c hc).1
+
+/-- While there is a receiver, nothing is left over: what was put in was taken out, or it is still there. -/
+theorem nothing_left {fns : List Stmt} {fuel : Nat} {p : Stmt} {order : List Turn} {t : Ty} {c : Chan}
+    (hc : c ∈ ((World.start fns fuel p).steps fns fuel order).chans t) (hr : c.receivers = true) : c.got ++ c.queue = c.sent := by
+  obtain ⟨h1, _, h3⟩ := world_fair fns fuel p order t c hc
+  rw [hr] at h3
+  have h3 : c.lost = [] := h3
+  simpa [h3] using h1
 
 /-- A channel never has more values in it than it has room for. -/
 theorem channels_have_room {fns : List Stmt} {fuel : Nat} {p : Stmt} {order : List Turn} {t : Ty} {c : Chan}
     (hc : c ∈ ((World.start fns fuel p).steps fns fuel order).chans t) : c.queue.length ≤ c.cap :=
-  (world_fair fns fuel p order t c hc).2
+  (world_fair fns fuel p order t c hc).2.1
 
-variable {fns : List Stmt} {fuel : Nat} {W : World} {i k : Nat} {t : Ty} {c : Chan} {go : Val → Out St}
+variable {fns : List Stmt} {fuel : Nat} {W : World} {i k : Nat} {t : Ty} {c : Chan} {s : St} {go : Val → Out St}
 
 /-- A task that puts something in a full channel waits, also if it has a time limit that isn't over yet. -/
-theorem send_waits {v : Val} {w : Wait} (hi : W.tasks[i]? = some (.ask (.send t k v w) go)) (hc : (W.chans t)[k]? = some c)
-    (hs : c.shut = false) (hl : c.cap ≤ c.queue.length) (hw : w ≠ .no) : W.step fns fuel i = W := by
-  simp only [World.step, hi, hc, hs, Bool.false_eq_true, ite_false, hw]
+theorem send_waits {v : Val} {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.send t k v u w) s go)) (hc : (W.chans t)[k]? = some c)
+    (hs : c.receivers = true) (hl : c.cap ≤ c.queue.length) (hw : w ≠ .no) : W.step fns fuel i = W := by
+  simp only [World.step, hi, hc, hs, Bool.not_true, Bool.false_eq_true, ite_false, hw]
   rw [ite_eq_right (by omega)]
 
 /-- A task that takes something out of an empty channel waits. -/
-theorem recv_waits {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.recv t k u w) go)) (hc : (W.chans t)[k]? = some c)
-    (hs : c.shut = false) (hq : c.queue = []) (hw : w ≠ .no) : W.step fns fuel i = W := by
-  simp only [World.step, hi, hc, hs, hq, Bool.false_eq_true, false_or, hw, ite_false]
+theorem recv_waits {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.recv t k u w) s go)) (hc : (W.chans t)[k]? = some c)
+    (hs : c.senders = true) (hq : c.queue = []) (hw : w ≠ .no) : W.step fns fuel i = W := by
+  simp only [World.step, hi, hc, hs, hq, Bool.not_true, Bool.false_eq_true, false_or, hw, ite_false]
 
-/-- Nothing can be put in a closed channel. The task goes on at once, with 0. -/
-theorem shut_drops {v : Val} {w : Wait} (hi : W.tasks[i]? = some (.ask (.send t k v w) go)) (hc : (W.chans t)[k]? = some c)
-    (hs : c.shut = true) : W.step fns fuel i = W.answer i (.int 0) go := by
-  simp only [World.step, hi, hc, hs, ite_true]
+/-- **It comes back.** Without a receiver, nothing can be sent. The task goes on at once, and has the value again. -/
+theorem send_back {v : Val} {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.send t k v u w) s go))
+    (hc : (W.chans t)[k]? = some c) (hs : c.receivers = false) : W.step fns fuel i = W.answer i (.inr .int v) go := by
+  simp only [World.step, hi, hc, hs, Bool.not_false, ite_true]
 
-/-- Nobody waits for a closed channel that is empty: the task gets `none`. -/
-theorem shut_ends {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.recv t k u w) go)) (hc : (W.chans t)[k]? = some c)
-    (hs : c.shut = true) (hq : c.queue = []) : W.step fns fuel i = W.answer i (.inl u (.int 0)) go := by
-  simp only [World.step, hi, hc, hs, hq, true_or, ite_true]
+/-- `try_send` doesn't wait for room, and the value comes back too. -/
+theorem full_back {v : Val} {u : Ty} (hi : W.tasks[i]? = some (.ask (.send t k v u .no) s go))
+    (hc : (W.chans t)[k]? = some c) (hl : c.cap ≤ c.queue.length) : W.step fns fuel i = W.answer i (.inr .int v) go := by
+  have : ¬ c.queue.length < c.cap := by omega
+  simp only [World.step, hi, hc, this, ite_false, ite_true, ite_self]
+
+/-- The same when the time of `send_timeout` is over. -/
+theorem late_back {v : Val} {u : Ty} (hi : W.tasks[i]? = some (.ask (.send t k v u .limit) s go)) :
+    W.late i = W.answer i (.inr .int v) go := by
+  simp only [World.late, hi]
+
+/-- Without a sender, nobody waits for an empty channel: the task gets `none`. -/
+theorem recv_ends {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.recv t k u w) s go)) (hc : (W.chans t)[k]? = some c)
+    (hs : c.senders = false) (hq : c.queue = []) : W.step fns fuel i = W.answer i (.inl u (.int 0)) go := by
+  simp only [World.step, hi, hc, hs, hq, Bool.not_false, true_or, ite_true]
+
+/-- A task that is over has no end of a channel any more, and nothing else. That is so after a crash too. -/
+theorem over_has_nothing {r : Out St} (h : r.over = true) (p : Val → Bool) : r.has p = false := by
+  cases r <;> first | rfl | cases h
+
+theorem getElem?_set_self' {α} {l : List α} {k : Nat} {a b : α} (h : l[k]? = some a) : (l.set k b)[k]? = some b := by
+  rw [List.getElem?_set, ite_eq_left rfl, ite_eq_left (List.getElem?_eq_some_iff.mp h).1]
+
+theorem chans_setChan {c d : Chan} (hc : (W.chans t)[k]? = some c) : ((W.setChan t k d).chans t)[k]? = some d := by
+  simp only [World.setChan, World.putChans, ite_true]; exact getElem?_set_self' hc
+
+/-- When no task has a sender of channel `k` any more, and none is in a mutex or on its way in a channel, the next look at the
+channel sees that. What is in it stays there. -/
+theorem last_sender (hc : (W.chans t)[k]? = some c) (h : W.has (isEnd .sender t k) = false) :
+    ∃ d, ((W.sweepChan t k).chans t)[k]? = some d ∧ d.senders = false ∧ (W.has (isEnd .receiver t k) = true → c.receivers = true → d.queue = c.queue) := by
+  simp only [World.sweepChan, hc]
+  exact ⟨_, chans_setChan hc, by simp [Chan.sweep, h], fun h1 h2 => by simp [Chan.sweep, h1, h2]⟩
+
+/-- The same for the receivers. Then nothing stays in the channel: what is left goes away, once. -/
+theorem last_receiver (hc : (W.chans t)[k]? = some c) (h : W.has (isEnd .receiver t k) = false) :
+    ∃ d, ((W.sweepChan t k).chans t)[k]? = some d ∧ d.receivers = false ∧ d.queue = [] ∧ d.lost = c.lost ++ c.queue := by
+  simp only [World.sweepChan, hc]
+  exact ⟨_, chans_setChan hc, by simp [Chan.sweep, h], by simp [Chan.sweep, h], by simp [Chan.sweep, h]⟩
+
+/-- Every channel of `W` is still there in `V`, and a side that was gone is gone there too. -/
+def World.Before (W V : World) : Prop := ∀ (t : Ty) (k : Nat) (c : Chan), (W.chans t)[k]? = some c →
+  ∃ d, (V.chans t)[k]? = some d ∧ (c.senders = false → d.senders = false) ∧ (c.receivers = false → d.receivers = false)
+
+theorem World.Before.refl (W : World) : W.Before W := fun _ _ c h => ⟨c, h, id, id⟩
+
+theorem World.Before.trans {W V U : World} (h : W.Before V) (h' : V.Before U) : W.Before U := fun t k c hc => by
+  obtain ⟨d, hd, h1, h2⟩ := h t k c hc
+  obtain ⟨e, he, h3, h4⟩ := h' t k d hd
+  exact ⟨e, he, h3 ∘ h1, h4 ∘ h2⟩
+
+theorem World.Before.setChan {d : Chan} (hc : (W.chans t)[k]? = some c)
+    (h1 : c.senders = false → d.senders = false) (h2 : c.receivers = false → d.receivers = false) : W.Before (W.setChan t k d) := by
+  intro u j e he
+  simp only [World.setChan, World.putChans]
+  split
+  · rename_i hu; subst hu
+    by_cases hj : k = j
+    · subst hj
+      cases hc.symm.trans he
+      exact ⟨d, getElem?_set_self' hc, h1, h2⟩
+    · exact ⟨e, by rw [List.getElem?_set, ite_eq_right hj]; exact he, id, id⟩
+  · exact ⟨e, he, id, id⟩
+
+theorem World.Before.sweep (W : World) : W.Before W.sweep := by
+  refine foldl_keeps (P := W.Before) (fun V t h => foldl_keeps (P := W.Before) (fun V k h => h.trans ?_) _ _
+    (foldl_keeps (P := W.Before) (fun V k h => h.trans ?_) _ _ h)) _ _ (.refl W)
+  · unfold World.sweepCell; split <;> exact .refl _
+  · unfold World.sweepChan; split
+    · rename_i c hc; exact .setChan hc (fun h => by simp [Chan.sweep, h]) fun h => by simp [Chan.sweep, h]
+    · exact .refl _
+
+theorem World.Before.step (W : World) : W.Before (W.step fns fuel i) := by
+  unfold World.step
+  split
+  case h_5 t cap s go hi =>
+    intro u j e he
+    simp only [World.answer, World.putChans, World.know]
+    split
+    · rename_i hu; subst hu
+      exact ⟨e, by rw [List.getElem?_append_left (List.getElem?_eq_some_iff.mp he).1]; exact he, id, id⟩
+    · exact ⟨e, he, id, id⟩
+  case h_6 t k v u w s go hi =>
+    split
+    · rename_i c hc
+      split
+      · exact .refl W
+      · split
+        · exact World.Before.setChan hc id id
+        · split <;> exact .refl W
+    · exact .refl W
+  case h_7 t k u w s go hi =>
+    split
+    · rename_i c hc
+      split
+      · exact World.Before.setChan hc id id
+      · split <;> exact .refl W
+    · exact .refl W
+  all_goals (repeat' split) <;> exact .refl W
+
+/-- **For good.** Once a channel has no sender, it never has one again, and the same goes for its receivers. -/
+theorem gone_stays (order : List Turn) : W.Before (W.steps fns fuel order) := by
+  unfold World.steps
+  induction order generalizing W with
+  | nil => exact .refl W
+  | cons a order ih =>
+    refine .trans ?_ ih
+    cases a with
+    | run i => exact (World.Before.sweep W).trans (.step _)
+    | late i =>
+      show W.Before (W.late i)
+      unfold World.late
+      (repeat' split) <;> exact fun _ _ c h => ⟨c, h, id, id⟩
 
 /-- `wait_all` waits while another task still runs. -/
-theorem waitAll_waits {j : Nat} {r : Out St} {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) go)) (hj : W.tasks[j]? = some r)
+theorem waitAll_waits {j : Nat} {r : Out St} {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) s go)) (hj : W.tasks[j]? = some r)
     (hr : r.over = false) (hij : j ≠ 0) (hw : w ≠ .no) : W.step fns fuel 0 = W := by
   have : W.alone 0 = false := by
     refine List.all_eq_false.mpr ⟨j, List.mem_range.mpr (List.getElem?_eq_some_iff.mp hj).1, ?_⟩
@@ -412,7 +582,7 @@ theorem waitAll_waits {j : Nat} {r : Out St} {w : Wait} (hi : W.tasks[0]? = some
   simp only [World.step, hi, this, Bool.false_eq_true, ite_false, hw, ne_eq, not_true_eq_false]
 
 /-- It goes on when all other tasks are over. -/
-theorem waitAll_ends {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) go))
+theorem waitAll_ends {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) s go))
     (ho : ∀ (j : Nat) (r : Out St), W.tasks[j]? = some r → j ≠ 0 → r.over = true) : W.step fns fuel 0 = W.answer 0 (.int 1) go := by
   have : W.alone 0 = true := by
     refine List.all_eq_true.mpr fun j hj => ?_
@@ -423,12 +593,12 @@ theorem waitAll_ends {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) go))
   simp only [World.step, hi, this, ite_true, ne_eq, not_true_eq_false, ite_false]
 
 /-- Only the main program can wait for all tasks. Another task that tries it stops. -/
-theorem waitAll_stops {w : Wait} (hi : W.tasks[i]? = some (.ask (.waitAll w) go)) (h : i ≠ 0) :
+theorem waitAll_stops {w : Wait} (hi : W.tasks[i]? = some (.ask (.waitAll w) s go)) (h : i ≠ 0) :
     W.step fns fuel i = { W with tasks := W.tasks.set i .stop } := by
   simp only [World.step, hi, ne_eq, h, not_false_eq_true, ite_true]
 
-/-- What is still in a channel can be taken out, also after it was closed. -/
-theorem recv_gives {u : Ty} {w : Wait} {v : Val} {q : List Val} (hi : W.tasks[i]? = some (.ask (.recv t k u w) go))
+/-- What is still in a channel can be taken out, also after the last sender is gone. -/
+theorem recv_gives {u : Ty} {w : Wait} {v : Val} {q : List Val} (hi : W.tasks[i]? = some (.ask (.recv t k u w) s go))
     (hc : (W.chans t)[k]? = some c) (hq : c.queue = v :: q) :
     W.step fns fuel i = (W.setChan t k { c with queue := q, got := c.got ++ [v] }).answer i (.inr .int v) go := by
   simp only [World.step, hi, hc, hq]

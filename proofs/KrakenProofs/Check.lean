@@ -389,27 +389,27 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
   | .share pl => do
     let (Γ, t, _) ← usePlace G Γ false pl
     match t with
-    | .shared u | .cell u | .chan u => if u.noRef then give G Γ t [] else none
+    | .shared u | .cell u | .chan _ u => if u.noRef then give G Γ t [] else none
     | _ => none
   | .chan t y => do
     let Γ ← checkInt G Γ y
-    if t.noRef && t.quiet then give G Γ (.chan t) [] else none
+    if t.noRef then give G Γ (.pair (.chan .sender t) (.chan .receiver t)) [] else none
   -- The channel is only read, as with a mutex.
-  | .send _ pl y => do
+  | .send _ u' pl y => do
     let (Γ, u) ← giveAway G Γ y
     let (Γ, t, _) ← usePlace G Γ false pl
     match t with
-    | .chan t => if t.open = u && t.noRef && t.quiet then give G Γ .int [] else none
+    | .chan .sender t => if t.open = u && u' = u && t.noRef then give G Γ (.sum .int u) [] else none
     | _ => none
   | .recv _ u pl => do
     let (Γ, t, _) ← usePlace G Γ false pl
     match t with
-    | .chan t => if t.open = u && t.noRef then give G Γ (.sum .int u) [] else none
+    | .chan .receiver t => if t.open = u && t.noRef then give G Γ (.sum .int u) [] else none
     | _ => none
-  | .shut pl => do
+  | .ended pl => do
     let (Γ, t, _) ← usePlace G Γ false pl
     match t with
-    | .chan _ => give G Γ .int []
+    | .chan .receiver _ => give G Γ .int []
     | _ => none
   | .waitAll _ => give G Γ .int []
   | .due f => give G Γ (.due f) []
