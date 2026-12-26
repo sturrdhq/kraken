@@ -228,7 +228,9 @@ pub(crate) fn cached_sqlite_object(
 
 /// The first flags for the C code of every program, also for its parts and the runtime.
 pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
-    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
+    // `-ffp-contract=off`: by default, clang makes one instruction out of `a * b + c` on ARM and rounds only
+    // once. That gives another number than on x86-64, and than in Rust.
+    let mut flags = vec!["-std=c11", "-fwrapv", "-ffp-contract=off", "-Wall", "-Wextra"];
     flags.extend_from_slice(if werror {
         &["-Werror"]
     } else {
@@ -285,12 +287,7 @@ pub fn compile_c(
     if release {
         // `-fno-math-errno`: Kraken never inspects C `errno` after libm calls, so Clang can emit
         // single hardware instructions (`fsqrt`, `frint*`).
-        // `-ffp-contract=on`: standard C11 expression-level FMA contraction (`fmadd`/`fnmsub`/`fmla`),
-        // matching C/C++ Clang defaults now that single-use scalar expressions are folded before C
-        // emission, while preserving full IEEE-754 NaN/Inf/signed-zero semantics.
-        cmd.arg("-O3")
-            .arg("-fno-math-errno")
-            .arg("-ffp-contract=on");
+        cmd.arg("-O3").arg("-fno-math-errno");
     } else {
         cmd.arg("-O0").arg("-g");
     }
@@ -7452,10 +7449,10 @@ impl<'a> CGenerator<'a> {
                 ty,
             } => {
                 let func = match (op, ty) {
-                    (FloatMathBinary::Min, FloatType::F32) => "fminf",
-                    (FloatMathBinary::Min, FloatType::F64) => "fmin",
-                    (FloatMathBinary::Max, FloatType::F32) => "fmaxf",
-                    (FloatMathBinary::Max, FloatType::F64) => "fmax",
+                    (FloatMathBinary::Min, FloatType::F32) => "kr_min_f32",
+                    (FloatMathBinary::Min, FloatType::F64) => "kr_min_f64",
+                    (FloatMathBinary::Max, FloatType::F32) => "kr_max_f32",
+                    (FloatMathBinary::Max, FloatType::F64) => "kr_max_f64",
                 };
                 writeln!(self.out, "    v{dst} = {func}(v{left}, v{right});").unwrap();
             }
@@ -13198,8 +13195,7 @@ fn consumer_supports_fold(f: &IrFunction, bb: &IrBlock, use_idx: usize, target: 
 
 /// Identifies single-use pure scalar instructions within each basic block (plus immutable
 /// function-wide scalar `Const` locals) that can be safely folded into their consumer C
-/// expressions (enabling standard `-ffp-contract=on` FMA contraction and much smaller C output
-/// without reordering any observable side effects).
+/// expressions (much smaller C output, without reordering any observable side effects).
 fn analyze_fn_folding(
     f: &IrFunction,
     targeted_bbs: &HashSet<BlockId>,

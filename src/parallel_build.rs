@@ -286,7 +286,7 @@ pub(crate) const CLEANS_UP_LINK: &str = "-static-libgcc";
 fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = c_flags(werror);
     if release {
-        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
+        flags.extend(["-O3", "-fno-math-errno"]);
         flags.extend(APART);
     } else {
         flags.push("-O0");
@@ -303,7 +303,7 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
 fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
     let mut flags = c_flags(werror);
     if release {
-        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
+        flags.extend(["-O3", "-fno-math-errno"]);
         flags.extend(APART);
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
