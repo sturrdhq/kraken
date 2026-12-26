@@ -1,0 +1,102 @@
+// A server that `run_tests.py` visits. It gets the times for its configuration, prints its port, and ends when it is
+// asked to stop.
+import { Method, Request, Response, ServerConfig, ServerWith, Status } from "http"
+import "std/net"
+import "std/os"
+import "std/sync"
+import { Mutex } from "std/sync"
+
+struct App {
+    visits: Mutex[int]
+}
+
+fn add_one(visits: &mut int) -> int {
+    *visits += 1
+    return *visits
+}
+
+/// Shows everything that came with the request.
+fn echo(app: &App, request: &Request) -> Response {
+    let _ = app.visits.with_lock(add_one)
+    let name = request.param("name") else "?"
+    let method = request.method.to_text()
+    let mut response = Response.text(
+        Status.Ok,
+        &f"{method} {name} {request.raw_query} {request.peer_ip} {request.body.len()}\n",
+    )
+    for byte in &request.body { response.body.push(byte) }
+    return response
+}
+
+fn count(app: &App, _request: &Request) -> Response {
+    return Response.text(Status.Ok, &f"{app.visits.with_lock(add_one)}\n")
+}
+
+/// Sends as many bytes as the address says.
+fn large(app: &App, request: &Request) -> Response {
+    let size = number(request)
+    let mut response = Response.new(Status.Ok)
+    for i in 0..size { response.body.push((i % 251) as u8) }
+    let _ = app.visits.with_lock(add_one)
+    return response
+}
+
+/// Waits as many milliseconds as the address says.
+fn slow(app: &App, request: &Request) -> Response {
+    let _ = app.visits.with_lock(add_one)
+    sync.sleep_ms(number(request))
+    return Response.text(Status.Ok, "finished\n")
+}
+
+/// Has its own date, so the server must not add another one.
+fn dated(_app: &App, _request: &Request) -> Response {
+    let mut response = Response.new(Status.NoContent)
+    response.headers.set("date", "yesterday") else _ {
+        return Response.error(Status.InternalServerError)
+    }
+    // This status never has a body, so the server has to leave it out.
+    response.body = [104u8, 105u8]
+    return response
+}
+
+fn stop(_app: &App, _request: &Request) -> Response {
+    net.stop() else _ { return Response.error(Status.InternalServerError) }
+    return Response.text(Status.Ok, "stopping\n")
+}
+
+fn number(request: &Request) -> int {
+    let text = request.param("number") else { return 0 }
+    return text.parse_int() else 0
+}
+
+fn run() fails str {
+    let args = os.args()
+    let mut config = ServerConfig.standard()
+    config.read_timeout_ms = args[1].parse_int() else 0
+    config.write_timeout_ms = args[2].parse_int() else 0
+    config.shutdown_timeout_ms = args[3].parse_int() else 0
+    config.max_requests_per_conn = args[4].parse_int() else 0
+    let mut server = ServerWith.with_config(App(visits: sync.mutex(0)), config)
+    try server.get("/echo/:name", echo)
+    try server.post("/echo/:name", echo)
+    try server.put("/echo/:name", echo)
+    try server.patch("/echo/:name", echo)
+    try server.delete("/echo/:name", echo)
+    try server.route(Method.Options, "/options/:name", echo)
+    try server.get("/count", count)
+    try server.get("/large/:number", large)
+    try server.get("/slow/:number", slow)
+    try server.get("/dated", dated)
+    try server.post("/stop", stop)
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    print(listener.port())
+    try server.listen_on(listener)
+}
+
+fn main() {
+    run() else err {
+        os.eprint(&err)
+        os.exit(1)
+        return
+    }
+}
