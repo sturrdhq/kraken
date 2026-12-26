@@ -4321,13 +4321,15 @@ class RunningServer:
             raise RuntimeError(f"the server didn't start: {first + self.process.stderr.read()}")
         self.port = int(first)
 
-    def connect(self):
+    def connect(self, room=65536):
+        """`room` is how many bytes the system should keep for this visitor, or None for what is normal."""
         visitor = socket.socket()
         # A computer that is busy with other things can take very long, and that is no mistake of the server.
         visitor.settimeout(100)
         # All connections of the computer share the memory of the system. If it is full, those who read get nothing for 10
-        # seconds or more, from any server. macOS keeps up to 3.3 MB for somebody who doesn't read, and 0.7 MB with this.
-        visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        # seconds or more, from any server. macOS keeps up to 3.3 MB for somebody who doesn't read, and 0.7 MB with 65536.
+        if room:
+            visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, room)
         visitor.connect(("127.0.0.1", self.port))
         return visitor
 
@@ -4709,7 +4711,8 @@ def shared_content(program):
     """Many visitors who get the same large content, and take it only later. They must not each need a copy."""
     server = RunningServer(program)
     before, memory = server.count(), resident_bytes(server.process.pid)
-    visitors = [server.connect() for _ in range(40)]
+    # Real visitors have the normal size, so some here do too.
+    visitors = [server.connect(None if i < 4 else 65536) for i in range(40)]
     for visitor in visitors:
         visitor.sendall(b"GET /shared HTTP/1.0\r\n\r\n")
     # Each `count` counts too.
