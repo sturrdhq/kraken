@@ -6772,3 +6772,308 @@ fn f(b: &mut B, c: &mut B, o: int?) {
 
 fn main() {}
 //> cannot borrow `r` more than once in the same call when one borrow is `&mut`
+
+=== leaves__goes_on_after_the_branch
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    if n == 1 { text.push(2) }
+    print(part.len())
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__only_in_some_branches
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    if n == 1 {
+        text.push(2)
+        if n == 2 { return }
+    }
+    print(part.len())
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__used_after_the_loop
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    while n > 0 {
+        text.push(2)
+        break
+    }
+    print(part.len())
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__used_in_the_next_round
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    for i in 0..3 {
+        if i == 1 {
+            text.push(2)
+            continue
+        }
+        print(part.len())
+    }
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__an_inner_branch_goes_on
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    for i in 0..3 {
+        print(part.len())
+        if i == 1 {
+            text.push(2)
+            if i == n { continue }
+        }
+        return
+    }
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__a_break_before_the_new_pointer
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    for i in 0..3 {
+        text.push(2)
+        if i == n { break }
+        part = &other
+    }
+    print(part.len())
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__one_branch_keeps_the_pointer
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    text.push(2)
+    if n == 1 {
+        part = &other
+    } else if n == 2 {
+        other.push(3)
+    } else {
+        return
+    }
+    print(part.len())
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__an_inner_loop_is_left
+fn f(n: int) {
+    let mut text = [1]
+    let mut other = [1, 2]
+    let mut part = &text
+    for i in 0..3 {
+        for j in 0..3 {
+            text.push(2)
+            break
+        }
+        print(part.len())
+    }
+}
+
+fn main() { f(1) }
+//> cannot push into `text` while it is borrowed
+
+=== leaves__a_value_that_closes_reads_it
+struct Log {
+    part: &[int]
+
+    auto fn close(self) { print(self.part.len()) }
+}
+
+fn f(stop: bool) {
+    let mut text = [1]
+    let log = Log(part: &text)
+    if stop {
+        text.push(2)
+        return
+    }
+}
+
+fn main() { f(true) }
+//> cannot push into `text` while it is borrowed
+
+=== own_field__pointer_moved_on_the_right
+struct Counter { last: int, n: int }
+
+fn next(c: &mut Counter) -> int {
+    c.n += 1
+    return c.n
+}
+
+fn main() {
+    let mut c = Counter(last: 0, n: 0)
+    let p = &mut c
+    p.last = {
+        let q = p
+        next(q)
+    }
+}
+//> `p` was already moved
+
+=== own_field__through_another_pointer
+struct Counter { last: int, n: int }
+
+fn next(c: &mut Counter) -> int {
+    c.n += 1
+    return c.n
+}
+
+fn step(c: &mut Counter) {
+    let p = &mut *c
+    p.last = next(c)
+}
+
+fn main() {
+    let mut c = Counter(last: 0, n: 0)
+    step(&mut c)
+}
+//> cannot use `c` while it is mutably borrowed
+
+=== own_field__view_of_the_same_struct
+struct Named { view: &str, name: str }
+
+fn name(n: &mut Named) -> &str { return &n.name }
+
+fn step(n: &mut Named) { n.view = name(n) }
+
+fn main() {
+    let mut n = Named(view: "", name: str("a"))
+    step(&mut n)
+}
+//> cannot store a borrow of `n` into `n` itself
+
+=== same_name_inside__continue
+fn main() {
+    let mut text = str("a text that is long enough for the heap")
+    let other = str("other")
+    let mut p = &text
+    let mut i = 0
+    while i < 3 {
+        i += 1
+        print(p)
+        if i > 0 {
+            let mut p = 1
+            text = str("another text that is long enough for the heap")
+            p = 2
+            if i < 2 { continue }
+            print(p)
+        }
+        p = &other
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== same_name_inside__break
+fn main() {
+    let mut text = str("a text that is long enough for the heap")
+    let other = str("other")
+    let mut p = &text
+    while true {
+        if other.len() > 0 {
+            let mut p = 1
+            text = str("another text that is long enough for the heap")
+            p = 2
+            if other.len() > 1 { break }
+            print(p)
+        }
+        p = &other
+        print(p)
+        return
+    }
+    print(p)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== same_name_inside__block_after_its_let
+fn go(n: int) -> int? { return n > 1 ? none : n }
+
+fn main() {
+    let mut text = str("a text that is long enough for the heap")
+    let other = str("other")
+    let mut p: &str = &text
+    for i in 0..3 {
+        print(p)
+        p = {
+            let mut p: &str = &other
+            text = f"another text that is long enough for the heap {i}"
+            if i < 2 {
+                p = &other
+                continue
+            }
+            p
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== same_name_inside__else_after_its_let
+fn go(n: int) -> int? { return n > 1 ? none : n }
+
+fn main() {
+    let mut text = str("a text that is long enough for the heap")
+    let other = str("other")
+    let mut p: &str = &text
+    for i in 0..3 {
+        print(p)
+        p = {
+            let mut p: &str = &other
+            text = f"another text that is long enough for the heap {i}"
+            let n = go(i) else {
+                p = &other
+                continue
+            }
+            print(n)
+            p
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== same_name_inside__new_value_before_the_if
+fn go(n: int) -> int? { return n > 1 ? none : n }
+
+fn main() {
+    let mut text = str("a text that is long enough for the heap")
+    let other = str("other")
+    let mut p: &str = &text
+    for i in 0..3 {
+        print(p)
+        p = {
+            let mut p: &str = &other
+            text = f"another text that is long enough for the heap {i}"
+            p = &other
+            if i < 2 { continue }
+            p
+        }
+    }
+}
+//> cannot reassign `text` while it is borrowed
