@@ -4825,6 +4825,68 @@ def stuck_visitors(program):
     return server.stop() or problem
 
 
+def unread_replies(program):
+    """Visitors who don't read their answer must not keep the others out, and the server closes their connections after
+    about the limit. Others who only read late get everything, also if the server has to stop."""
+    # A busy Mac sometimes takes up to 1 MB more after 5 seconds, although nobody reads, and then the time starts again.
+    limit, size, want = 6, 8_000_000, some_bytes(8_000_000)
+    longest = limit + (8 if sys.platform == "darwin" else 2)
+    server = RunningServer(program, write=limit * 1000, tasks=5)
+    large, normal = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode(), b"GET /echo/b HTTP/1.0\r\n\r\n"
+    start = time.monotonic()
+    silent, late = ([server.connect() for _ in range(count)] for count in (30, 8))
+    for visitor in silent + late:
+        visitor.sendall(large)
+    problem = None
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        time.sleep(0.5)
+        try:
+            server.ask(normal)
+        except OSError as err:
+            problem = f"no answer while others don't read theirs: {err}"
+        if time.monotonic() - start > limit:
+            problem = "no answer while others don't read theirs"
+        time.sleep(max(0, start + 2 - time.monotonic()))
+        begin = time.monotonic()
+        got = list(pool.map(receive_all, late))
+        # Otherwise this program was too slow itself.
+        if begin - start < limit / 2 and any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
+            problem = problem or f"somebody who reads late got only {min(map(len, got))} bytes"
+        # A connection that is closed by now gives only what the system has kept.
+        time.sleep(max(0, start + longest - time.monotonic()))
+        held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if held:
+            problem = problem or f"after {longest} seconds, {held} of 30 connections were still open, although nobody read"
+        # Now the server has to stop while some still have to read.
+        for visitor in silent + late:
+            visitor.close()
+        last = [server.connect() for _ in range(8)]
+        for visitor in last:
+            visitor.sendall(large)
+        firsts = [visitor.recv(1000) for visitor in last]
+        time.sleep(0.2)
+        server.process.send_signal(signal.SIGTERM)
+        time.sleep(0.5)
+        begin = time.monotonic()
+        got = [first + rest for first, rest in zip(firsts, pool.map(receive_until_closed, last))]
+        if any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
+            problem = problem or f"at a stop, somebody got only {min(map(len, got))} bytes"
+    for visitor in last:
+        visitor.close()
+    return server.end() or problem
+
+
+def receive_until_closed(visitor):
+    """What arrives until the end, also if the other side has thrown the rest away."""
+    got = bytearray()
+    try:
+        while part := visitor.recv(1_000_000):
+            got += part
+    except OSError:
+        pass
+    return bytes(got)
+
+
 def stop_after_empty_lines(program):
     """Somebody who has only sent an empty line has no request, so the server doesn't wait for one when it stops."""
     server = RunningServer(program, shutdown=20_000)
@@ -5274,6 +5336,7 @@ def main():
             jobs[f"slow visitors ({kind})"] = pool.submit(slow_visitors, program)
             jobs[f"steady visitor ({kind})"] = pool.submit(steady_visitor, program)
             jobs[f"stuck visitors ({kind})"] = pool.submit(stuck_visitors, program)
+            jobs[f"unread replies ({kind})"] = pool.submit(unread_replies, program)
             jobs[f"stop after empty lines ({kind})"] = pool.submit(stop_after_empty_lines, program)
             jobs[f"last answers at a stop ({kind})"] = pool.submit(last_answers_at_stop, program)
             jobs[f"crashing pages ({kind})"] = pool.submit(crashing_pages, program)
