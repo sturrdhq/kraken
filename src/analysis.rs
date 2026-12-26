@@ -4227,7 +4227,13 @@ impl Walker {
 
     /// Works out a generic call again, now that the type expected of its result is known. Returns the
     /// type of the result if that says more than before.
-    fn expect_result(&mut self, callee: &Expr, args: &[CallArg], ty: &Ty, before_else: bool) -> Option<Ty> {
+    fn expect_result(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        ty: &Ty,
+        before_else: bool,
+    ) -> Option<Ty> {
         let name = match &callee.kind {
             ExprKind::Field { field, .. } => field.span,
             _ => callee.span,
