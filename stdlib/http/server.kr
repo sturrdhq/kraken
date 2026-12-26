@@ -413,6 +413,10 @@ const LAST_MS: int = 1000
 /// How long the server waits at the end in any case. The task that took new visitors and the connections without
 /// a request need a moment too.
 const ENDING_MS: int = 100
+// How much is read at once. If all of this was there, the next piece can be twice as large, so that a large body needs
+// fewer calls to the system.
+const READ_BYTES: usize = 16384
+const MOST_READ_BYTES: usize = 262144
 // After how many bytes the time for sending starts again. This isn't how much a visitor has to read in this time,
 // because the system reports it in much larger steps. See `write_timeout_ms`.
 const PART_BYTES: usize = 65536
@@ -610,7 +614,7 @@ fn leave(stream: net.TcpStream, ends_at: int, reason: WakeReason) {
         let left_ms = ms_until(ends_at, now)
         let wait_ms = left_ms < BUSY_MS || net.stopping() ? left_ms : BUSY_MS
         ignored.clear()
-        let size = stream.read(&mut ignored, 16384, wait_ms) else _ {
+        let size = stream.read(&mut ignored, READ_BYTES, wait_ms) else _ {
             let then = clock.monotonic_ns()
             if then - now < wait_ms * 1000000 || then >= ends_at { return }
             stream.park_with(ms_until(ends_at, then), ends_at, leave) else _ { return }
@@ -674,7 +678,7 @@ fn answer_all[A](
             let wait_ms = config.read_timeout_ms < BUSY_MS ? config.read_timeout_ms : BUSY_MS
             // Waiting first and then reading would need one more call to the system for each request. If the server
             // has to stop, this finds out only after the wait, and that is soon enough.
-            let size = stream.read(&mut half.reader.input, 16384, wait_ms) else _ {
+            let size = stream.read(&mut half.reader.input, READ_BYTES, wait_ms) else _ {
                 return Next.Request(wait_ms)
             }
             if size == 0 { return Next.Nothing }
@@ -761,6 +765,7 @@ fn read_request(
     config: &ServerConfig,
 ) -> Found fails RequestError {
     let mut is_ready = is_ready
+    let mut most = READ_BYTES
     while true {
         let next = try reader.read()
         if next.is_some() { return Found.Whole(next else { return Found.Left }) }
@@ -780,7 +785,7 @@ fn read_request(
         let most_ms = is_ready ? BUSY_MS : is_last ? left_ms : 0
         let wait_ms = left_ms < most_ms ? left_ms : most_ms
         is_ready = false
-        let size = stream.read(&mut reader.input, 16384, wait_ms) else _ {
+        let size = stream.read(&mut reader.input, most, wait_ms) else _ {
             let then = clock.monotonic_ns()
             // The connection is broken. If it didn't wait, that shows the next time, because then something is there.
             if then - now < wait_ms * 1000000 { return Found.Left }
@@ -789,5 +794,6 @@ fn read_request(
             fail refused(Status.RequestTimeout, "the request took too long to arrive")
         }
         if size == 0 { return Found.Left }
+        if size == most && most < MOST_READ_BYTES { most *= 2 }
     }
 }
