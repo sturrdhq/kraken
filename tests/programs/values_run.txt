@@ -635,6 +635,42 @@ fn main() {
 //> 5 7
 //> 50 101
 
+=== the_rest_of_decimal_numbers
+const TURN = -450.5 % 360.0
+
+struct Clock { hours: f64 }
+
+fn rest(a: f64, b: f64) -> f64 { return a % b }
+
+fn main() {
+    // The sign is the one of the left side, as for whole numbers.
+    print(7.5 % 2.0, -7.5 % 2.0, 7.5 % -2.0, -7 % 3, -7.0 % 3.0, 6.0 % 3.0, -6.0 % 3.0)
+    print(rest(7.5, 2.0), rest(-7.5, 2.0), rest(7.5, -2.0), rest(-6.0, 3.0), TURN)
+    // The exact rest, and not `a - (a / b).trunc() * b`.
+    print(rest(1.0, 0.1), rest(1e300, 3.0), rest(5e-324, 1.0), rest(9007199254740993.0, 2.0))
+    print(
+        rest(1.0, 0.0),
+        rest(f64.inf, 2.0),
+        rest(2.0, f64.inf),
+        rest(f64.nan, 2.0),
+        rest(-0.0, 1.0),
+    )
+    let x = 5.5f32
+    let p = &x
+    print(x % 1.1, *p % 2.0, 16777216.0f32 % 0.3)
+    let mut clock = Clock(hours: 30.25)
+    clock.hours %= 24.0
+    let mut all = [10.5, 3.0]
+    all[0] %= all[1]
+    print(clock.hours, all, 2.0 + 7.5 % 4.0 * 2.0)
+}
+//> 1.5 -1.5 1.5 -1 -1 0 -0
+//> 1.5 -1.5 1.5 -0 -90.5
+//> 0.09999999999999995 0 5e-324 0
+//> nan nan 2 nan -0
+//> 1.0999999 1.5 0.03333336
+//> 6.25 [1.5, 3] 9
+
 === copy_of_an_optional_pointer
 struct Node { name: str, next: Node? }
 
