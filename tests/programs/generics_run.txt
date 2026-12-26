@@ -1351,3 +1351,118 @@ fn main() {
     print(a else 9, b else 9, c else 9)
 }
 //> 1 1 9
+
+// The type on the left side also counts for a call before `try` or `else`.
+=== types_through_try_and_else
+struct Box[T] {
+    items: [T]
+}
+
+struct Node {
+    value: int
+    next: Node?
+}
+
+struct Holder {
+    names: Box[str]
+}
+
+fn make[T](n: int) -> Box[T] fails str {
+    if n < 0 { fail str("below 0") }
+    return Box(items: [])
+}
+
+fn find[T](n: int) -> Box[T]? {
+    if n < 0 { return none }
+    return Box(items: [])
+}
+
+fn plain[T](text: &str) -> T? fails str {
+    if text == "" { fail str("empty") }
+    return none
+}
+
+fn keep[T](x: T) -> T fails str { return x }
+
+fn keep_if[T](x: T, yes: bool) -> T? { return yes ? x : none }
+
+fn wrap[T](x: T?) -> Box[T?]? { return Box(items: [x]) }
+
+fn box[T](x: T?) -> Box[T]? {
+    let x = x else { return none }
+    return Box(items: [x])
+}
+
+fn whole[T](x: T, y: T) -> [T] fails str { return [x, y] }
+
+fn after_return(n: int) -> Box[int] fails str { return try make(n) }
+
+fn after_else(n: int) -> Box[int] { return make(n) else Box(items: [7]) }
+
+fn show(b: Box[u8]) -> usize { return b.items.len() }
+
+fn run() fails str {
+    let mut a: Box[str] = make(1) else { return }
+    a.items.push(str("x"))
+    let b: Box[int] = find(1) else { return }
+    let c: Box[int] = find(-1) else Box(items: [1, 2])
+    let d: Box[u8] = try make(1)
+    print(
+        a.items,
+        b.items.len(),
+        c.items,
+        d.items.len(),
+        after_else(-1).items,
+        (try after_return(1)).items.len(),
+    )
+    print(show(try make(1)), show(find(-1) else Box(items: [1, 2, 3])))
+    let h = Holder(names: make(1) else { return })
+    print(h.names.items.len())
+    let e: [Box[f32]] = [try make(1), make(-1) else Box(items: [0.5])]
+    print(e[1].items)
+    let mut g: Box[u8] = Box(items: [])
+    g = make(-1) else Box(items: [9])
+    print(g.items)
+    let i: int? = keep(5) else 0
+    let j: int? = try keep(none)
+    let k: u8 = try keep(200)
+    let l: u8 = keep_if(200, false) else 3
+    let m: int? = keep_if(5, true) else { return }
+    let n: int = (try plain("x")) else 4
+    let o: str? = try plain("x")
+    print(i, j, k, l, m, n, o)
+    let p: [f32] = whole(0.1, 0.2) else { return }
+    let q: [u8] = try whole(1, 2)
+    print(p, q, p[0] as float)
+    let node: Node? = Node(value: 1, next: none)
+    let r: Box[Node?] = box(node) else { return }
+    print(r.items)
+    let s: Box[int?] = wrap(3) else { return }
+    print(s.items)
+    let t: Box[int] = make(-1) else find(1) else Box(items: [1])
+    print(t.items.len())
+    let u: Box[str] = make(-1) else err {
+        print("no box:", err)
+        fail str("stop")
+    }
+    print(u.items.len())
+}
+
+fn main() {
+    run() else err {
+        print("end:", err)
+        return
+    }
+}
+//> ["x"] 0 [1, 2] 0 [7] 0
+//> 0 3
+//> 0
+//> [0.5]
+//> [9]
+//> 5 none 200 3 5 4 none
+//> [0.1, 0.2] [1, 2] 0.10000000149011612
+//> [Node(value: 1, next: none)]
+//> [3]
+//> 0
+//> no box: below 0
+//> end: stop

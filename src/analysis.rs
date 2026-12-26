@@ -1948,7 +1948,7 @@ impl GenericCall {
         }
         if let Some(ty) = expected {
             let filled = self.inside_optional(ty);
-            self.result.fit(filled, &self.params, &mut found);
+            self.value().fit(filled, &self.params, &mut found);
             if !ty.is_known() {
                 // The expected type could decide the rest, so a literal would only be a guess.
                 return (found, false);
@@ -1967,10 +1967,18 @@ impl GenericCall {
         (found, guessed)
     }
 
+    /// The type of the result if nothing goes wrong. `try` and `else` take the error away.
+    fn value(&self) -> &Ty {
+        match &self.result {
+            Ty::Fails(ok, _) => ok,
+            other => other,
+        }
+    }
+
     /// The part of the expected type that the result fills: the `Box[u8]` in `Box[u8]?` tells what
     /// the `T` in `Box[T]` is. A plain `T` can be the whole type. The checker has the same function.
     fn inside_optional<'t>(&self, mut expected: &'t Ty) -> &'t Ty {
-        if !matches!(self.result, Ty::Named(_) | Ty::Opt(_)) {
+        if !matches!(self.value(), Ty::Named(_) | Ty::Opt(_)) {
             while let Ty::Opt(inner) = expected {
                 expected = inner;
             }
@@ -1980,25 +1988,35 @@ impl GenericCall {
 
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
     /// the expected type. This follows `solve_for_result` in the checker.
-    fn types(&self, expected: Option<&Ty>) -> (Types, bool) {
-        let first = self.solve(&self.known, expected);
+    fn types(&self, expected: Option<&Ty>, before_else: bool) -> (Types, bool) {
+        let with_expected = || self.solve(&self.known, expected);
         let Some(expected) = expected.filter(|ty| ty.is_known()) else {
-            return first;
+            return with_expected();
         };
-        let fits = |types: &Types| expected.accepts(&self.fill(&self.result, types));
+        let is_complete = |types: &Types| self.params.iter().all(|p| types.contains_key(p));
+        let fits = |types: &Types| match self.fill(self.value(), types) {
+            Ty::Opt(inner) if before_else => expected.accepts(&inner),
+            ty => expected.accepts(&ty),
+        };
+        if before_else {
+            let alone = self.solve(&self.known, None);
+            if is_complete(&alone.0) && fits(&alone.0) {
+                return alone;
+            }
+        }
+        let first = with_expected();
         if fits(&first.0) {
             return first;
         }
         let mut other = self.known.clone();
         let filled = self.inside_optional(expected);
-        self.result.fit(filled, &self.params, &mut other);
+        self.value().fit(filled, &self.params, &mut other);
         let other = self.solve(&other, None);
         let args_fit = self
             .args
             .iter()
             .all(|a| a.literal || self.fill(&a.written, &other.0).accepts(&a.actual));
-        let is_complete = self.params.iter().all(|p| other.0.contains_key(p));
-        if args_fit && is_complete && fits(&other.0) {
+        if args_fit && is_complete(&other.0) && fits(&other.0) {
             other
         } else {
             first
@@ -4127,6 +4145,21 @@ impl Walker {
                 arms.iter().for_each(|arm| self.expect_last(&arm.body, ty));
             }
             ExprKind::Block(block) => self.expect_last(block, ty),
+            ExprKind::Try(_) => {
+                self.expect_call(expr, ty, true);
+            }
+            ExprKind::ElseValue { expr: call, .. } | ExprKind::ElseBlock { expr: call, .. } => {
+                let Some(result) = self.expect_call(call, ty, true) else {
+                    return;
+                };
+                let value = unwrap(call, result);
+                self.remember(expr.span, &value);
+                if let ExprKind::ElseValue { fallback, .. } = &expr.kind
+                    && value.decides()
+                {
+                    self.expect(fallback, &value);
+                }
+            }
             ExprKind::List(items) => {
                 if let Some(item) = ty.item() {
                     items.iter().for_each(|i| self.expect(i, &item));
@@ -4152,17 +4185,32 @@ impl Walker {
                     self.expect(v, value);
                 }
             }
-            ExprKind::Call { callee, args } => {
-                let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
-                if let Some(result) = self.expect_result(callee, args, ty) {
-                    self.remember(expr.span, &result);
-                }
+            ExprKind::Call { .. } => {
+                self.expect_call(expr, ty, false);
             }
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
-                self.expect_result(expr, &[], ty);
+                self.expect_result(expr, &[], ty, false);
             }
             _ => {}
         }
+    }
+
+    /// Like `expect`, for a call that can have a `try` before it. Returns the type of the result if that says
+    /// more than before. For a call `before_else`, or before `try`, the type is what is expected after them.
+    fn expect_call(&mut self, expr: &Expr, ty: &Ty, before_else: bool) -> Option<Ty> {
+        let result = match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
+                self.expect_result(callee, args, ty, before_else)?
+            }
+            ExprKind::Try(inner) => match self.expect_call(inner, ty, true)? {
+                Ty::Fails(ok, _) => *ok,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.remember(expr.span, &result);
+        Some(result)
     }
 
     /// The last value of a block is the value of the block.
@@ -4179,7 +4227,13 @@ impl Walker {
 
     /// Works out a generic call again, now that the type expected of its result is known. Returns the
     /// type of the result if that says more than before.
-    fn expect_result(&mut self, callee: &Expr, args: &[CallArg], ty: &Ty) -> Option<Ty> {
+    fn expect_result(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        ty: &Ty,
+        before_else: bool,
+    ) -> Option<Ty> {
         let name = match &callee.kind {
             ExprKind::Field { field, .. } => field.span,
             _ => callee.span,
@@ -4187,7 +4241,7 @@ impl Walker {
         let call = self.calls.get(&name.start).cloned()?;
         // `none` only says that there can be a value, not what type it has.
         let wanted = Some(ty).filter(|ty| **ty != Ty::None);
-        let types = call.all(&call.types(wanted).0);
+        let types = call.all(&call.types(wanted, before_else).0);
         if self.filled.get(&name.start) == Some(&types) {
             return None;
         }
@@ -4442,7 +4496,7 @@ impl Walker {
                 .filter(|s| s.kind == Kind::Fn && !s.type_params.is_empty())
                 .map(|s| (s.type_params.clone(), s.value.clone()));
         }
-        let (types, guessed) = call.types(None);
+        let (types, guessed) = call.types(None, false);
         self.guessed |= guessed;
         let types = call.all(&types);
         self.expect_args(values, &call.args, &types);
@@ -4491,11 +4545,7 @@ impl Walker {
             params,
             known,
             args: arguments(written, values, actual),
-            // What `fails` adds isn't part of the value.
-            result: match &symbol.ty {
-                Ty::Fails(ok, _) => (**ok).clone(),
-                ty => ty.clone(),
-            },
+            result: symbol.ty.clone(),
         };
         let types = self.solve(name, call, values);
         symbol.ty.fill(&types)
@@ -8243,6 +8293,14 @@ fn risky(n: int) -> u16 fails i8 {
 
 fn risky_id[T](x: T) -> T fails &str { return x }
 
+fn risky_all[T](x: T) -> [T] fails &str { return [x] }
+
+fn maybe_all[T](x: T) -> [T]? { return [x] }
+
+fn risky_new[T]() -> Box[T] fails &str { return Box.new() }
+
+fn maybe_new[T]() -> Box[T]? fails &str { return Box.new() }
+
 fn takes(a: u8, b: Box[i16], c: [f32]) -> usize { return c.len() + (a as usize) }
 
 fn named(first: i8, second: u16) -> int { return (first as int) + (second as int) }
@@ -8257,6 +8315,15 @@ fn listed[T](x: T, ns: &[int]) -> [T] {
 fn passed() -> int fails &str {
     let a = risky_id(small()) else id(2)
     let b: int = try risky_id(3)
+    let c: [u8] = risky_all(3) else { return b }
+    let d: [f32] = try risky_all(0.5)
+    let e: [i16] = maybe_all(4) else [id(1)]
+    let f: int? = risky_id(5) else { return 1 }
+    let g: Box[str] = risky_new() else err { fail err }
+    let h: Box[i8] = (try maybe_new()) else wrap(1)
+    let i: Box[u16]? = try risky_new()
+    let j = [small(), try risky_id(1), risky_id(2) else 3]
+    print(c, d, e, f, g.val, h.val, i.is_none(), j)
     return (a as int) + b
 }
 
