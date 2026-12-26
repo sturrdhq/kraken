@@ -2,11 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
-use crate::token::{IntSuffix, Token, TokenKind};
+use crate::token::{Token, TokenKind};
 
 const MAX_DEPTH: usize = 128;
 const MAX_EXPR_DEPTH: usize = 3_500;
-const MAX_ARRAY_LEN: usize = 16_777_216;
 
 /// Parses a slice of tokens produced by the lexer into a Kraken `Program`.
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
@@ -461,7 +460,11 @@ impl<'a> Parser<'a> {
             self.skip_separators();
         }
 
-        Program { imports, items }
+        Program {
+            imports,
+            items,
+            lengths: Vec::new(),
+        }
     }
 
     /// Parses one `import`. `from` is only special after the names.
@@ -1604,42 +1607,19 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_array_len(&mut self) -> Result<usize, ()> {
-        let tok = self.peek().clone();
-        match tok.kind {
-            TokenKind::Int { value, suffix } => {
-                self.bump();
-                if let Some(suf) = suffix
-                    && suf != IntSuffix::Usize
-                {
-                    self.error(
-                        "array length must be an unsuffixed or `usize` integer literal",
-                        tok.span,
-                    );
-                    return Ok(0);
-                }
-                if value > MAX_ARRAY_LEN as u128 {
-                    self.error(
-                        format!(
-                            "array length `{value}` exceeds the maximum size of {MAX_ARRAY_LEN}"
-                        ),
-                        tok.span,
-                    );
-                    return Ok(0);
-                }
-                Ok(value as usize)
+    /// Parses a number, or an expression made of constants. The checker works that out.
+    fn parse_array_len(&mut self) -> Result<ArrayLen, ()> {
+        let expr = self.parse_expr()?;
+        let ExprKind::Literal(Literal::Int { value, suffix: None }) = expr.kind else {
+            return Ok(ArrayLen::constant(expr));
+        };
+        Ok(ArrayLen::Number(match usize::try_from(value) {
+            Ok(len) if len <= MAX_ARRAY_LEN => len,
+            _ => {
+                self.diagnostics.push(array_too_long(value, expr.span));
+                0
             }
-            other => {
-                self.error(
-                    format!(
-                        "expected non-negative integer literal for array length, found {}",
-                        other.describe()
-                    ),
-                    tok.span,
-                );
-                Err(())
-            }
-        }
+        }))
     }
 
     // -------------------------------------------------------------------------
@@ -2591,7 +2571,7 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::Semicolon) {
             let len = self.parse_array_len()?;
             let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
-            let h = max_h + 1;
+            let h = max_h.max(self.expr_height) + 1;
             self.check_expr_height(h)?;
             self.expr_height = h;
             return Ok(Expr {

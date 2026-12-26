@@ -9,59 +9,106 @@ use super::decls::{ProgramChecker, check_array_size_limits};
 use super::wording::{count, how_to_fit, in_module_of, or_similar};
 use super::{is_builtin_function, is_builtin_type};
 
-impl<'p> ProgramChecker<'p> {
-    /// Validates and evaluates all top-level `const` declarations in `program`.
-    pub(super) fn resolve_consts(&mut self, program: &'p Program) {
-        let mut decls: HashMap<String, &'p ConstDecl> = HashMap::new();
-        let mut order: Vec<String> = Vec::new();
+/// The constants of the program.
+#[derive(Default)]
+pub(super) struct Consts<'p> {
+    items: &'p [Item],
+    decls: HashMap<&'p str, &'p ConstDecl>,
+    order: Vec<&'p ConstDecl>,
+    /// The ones that are being worked out now. Each needs the one after it.
+    resolving: Vec<&'p str>,
+    done: HashSet<&'p str>,
+}
 
+impl Consts<'_> {
+    /// Functions aren't in the registry yet when the length of an array is worked out.
+    fn is_function(&self, name: &str) -> bool {
+        self.items.iter().any(|item| matches!(item, Item::Fn(f) if f.name.name == name))
+    }
+}
+
+impl<'p> ProgramChecker<'p> {
+    /// Finds all constants, so that each can be worked out as soon as something needs it.
+    pub(super) fn collect_consts(&mut self, program: &'p Program) {
+        self.consts.items = &program.items;
         for item in &program.items {
             let Item::Const(c) = item else {
                 continue;
             };
-            let name = &c.name.name;
+            let name = c.name.name.as_str();
             if is_builtin_type(name) || is_builtin_function(name) {
                 let what = if is_builtin_type(name) { "type" } else { "function" };
                 self.error(format!("cannot redefine built-in {what} `{name}`"), c.name.span);
                 continue;
             }
-            if decls.contains_key(name) {
+            if let Some(first) = self.consts.decls.get(name) {
                 let found = Diagnostic::error(format!("duplicate constant `{name}`"), c.name.span)
-                    .with_label(decls[name].name.span, "first defined here");
+                    .with_label(first.name.span, "first defined here");
                 self.report(found);
                 continue;
             }
+            self.consts.decls.insert(name, c);
+            self.consts.order.push(c);
+        }
+    }
+
+    /// Works out the constants that no length needed, and compares all names with those of types and functions.
+    pub(super) fn resolve_consts(&mut self) {
+        let order = std::mem::take(&mut self.consts.order);
+        for c in &order {
+            let name = c.name.name.as_str();
             let function = self.registry.functions.get(name).map(|sig| sig.places.name);
             let function = function.or_else(|| self.templates.functions.get(name).map(|t| t.decl.name.span));
             let ty = self.registry.type_places.get(name).copied();
             if let Some((what, place)) = ty.map(|at| ("type", at)).or(function.map(|at| ("function", at))) {
                 let message = format!("constant `{name}` conflicts with existing {what} `{name}`");
                 self.report(Diagnostic::error(message, c.name.span).with_label(place, "defined here"));
-                continue;
+                self.consts.decls.remove(name);
+                self.registry.consts.remove(name);
             }
-            decls.insert(name.clone(), c);
-            order.push(name.clone());
         }
-
-        let mut resolving: Vec<String> = Vec::new();
-        let mut done: HashSet<String> = HashSet::new();
-        for name in &order {
-            let _ = self.resolve_one_const(name, &decls, &mut resolving, &mut done);
+        for c in &order {
+            self.resolve_one_const(&c.name.name);
         }
     }
 
-    fn resolve_one_const(
-        &mut self,
-        name: &str,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
-    ) -> Option<ConstDef> {
-        if done.contains(name) {
+    /// Works out the length of an array, if that wasn't done yet.
+    pub(super) fn work_out_length(&mut self, len: &ConstLen) {
+        if len.value().is_none() {
+            let found = self.eval_length(&len.expr);
+            len.set(found);
+        }
+    }
+
+    fn eval_length(&mut self, expr: &Expr) -> Option<usize> {
+        let (ty, value) = self.eval_const_expr(expr, None)?;
+        let place = match &expr.kind {
+            ExprKind::Ident(name) => self.consts.decls.get(name.as_str()).map(|c| c.name.span),
+            _ => None,
+        };
+        let found = match value {
+            ConstVal::Int(len, false, _) if len <= MAX_ARRAY_LEN as u128 => return Some(len as usize),
+            ConstVal::Int(len, false, _) => array_too_long(len, expr.span),
+            ConstVal::Int(len, true, _) => {
+                Diagnostic::error(format!("the length of an array can't be negative, but this is `-{len}`"), expr.span)
+            }
+            _ => Diagnostic::error(format!("the length of an array must be an integer, but this is `{ty}`"), expr.span),
+        };
+        let found = found.with_code("array-length");
+        self.report(match place {
+            Some(place) => found.with_label(place, "defined here"),
+            None => found,
+        });
+        None
+    }
+
+    fn resolve_one_const(&mut self, name: &str) -> Option<ConstDef> {
+        let decl = *self.consts.decls.get(name)?;
+        let name = decl.name.name.as_str();
+        if self.consts.done.contains(name) {
             return self.registry.consts.get(name).cloned();
         }
-        let decl = *decls.get(name)?;
-        resolving.push(name.to_string());
+        self.consts.resolving.push(name);
 
         let mut expected: Option<Type> = None;
         let mut declared_invalid = false;
@@ -81,11 +128,11 @@ impl<'p> ProgramChecker<'p> {
         let evaluated = if declared_invalid {
             None
         } else {
-            self.eval_const_expr(&decl.value, expected.as_ref(), decls, resolving, done)
+            self.eval_const_expr(&decl.value, expected.as_ref())
         };
 
-        resolving.pop();
-        done.insert(name.to_string());
+        self.consts.resolving.pop();
+        self.consts.done.insert(name);
 
         let (val_ty, val) = evaluated?;
         let final_ty = if let Some(exp) = expected {
@@ -131,11 +178,8 @@ impl<'p> ProgramChecker<'p> {
 
     fn eval_const_expr(
         &mut self,
-        expr: &'p Expr,
+        expr: &Expr,
         expected: Option<&Type>,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
     ) -> Option<(Type, ConstVal)> {
         match &expr.kind {
             ExprKind::Literal(lit) => self.eval_const_literal(lit, false, expected, expr.span),
@@ -144,27 +188,27 @@ impl<'p> ProgramChecker<'p> {
                 if name == REPORTED {
                     return None;
                 }
-                if let Some(pos) = resolving.iter().position(|n| n == name) {
-                    if resolving.len() - pos == 1 {
+                if let Some(pos) = self.consts.resolving.iter().position(|n| n == name) {
+                    if self.consts.resolving.len() - pos == 1 {
                         self.error(format!("constant `{name}` depends on itself"), expr.span);
                     } else {
-                        let mut chain: Vec<&str> = resolving[pos..].iter().map(String::as_str).collect();
+                        let mut chain = self.consts.resolving[pos..].to_vec();
                         chain.push(name.as_str());
                         self.error(format!("constant cycle: {}", chain.join(" -> ")), expr.span);
                     }
                     return None;
                 }
-                if decls.contains_key(name) {
-                    let def = self.resolve_one_const(name, decls, resolving, done)?;
+                if self.consts.decls.contains_key(name.as_str()) {
+                    let def = self.resolve_one_const(name)?;
                     return Some((def.ty, def.value));
                 }
-                if self.registry.functions.contains_key(name)
-                    || self.templates.functions.contains_key(name)
-                {
+                if self.consts.is_function(name) {
                     self.error("constant value must be known at compile time", expr.span);
+                } else if self.registry.type_places.contains_key(name) || is_builtin_type(name) {
+                    self.error(format!("`{name}` is a type, not a constant"), expr.span);
                 } else {
                     let found = Diagnostic::error(format!("cannot find constant `{name}`"), expr.span);
-                    let known = decls.iter().map(|(name, decl)| (name.as_str(), decl.name.span));
+                    let known = self.consts.decls.iter().map(|(name, decl)| (*name, decl.name.span));
                     self.report(or_similar(found, name, in_module_of(name, known), "defined here"));
                 }
                 None
@@ -225,17 +269,17 @@ impl<'p> ProgramChecker<'p> {
             }
 
             ExprKind::Unary { op, expr: inner } => {
-                self.eval_const_unary(*op, inner, expected, expr.span, decls, resolving, done)
+                self.eval_const_unary(*op, inner, expected, expr.span)
             }
 
             ExprKind::Binary { left, op, right } => {
-                self.eval_const_binary(left, *op, right, expected, expr.span, decls, resolving, done)
+                self.eval_const_binary(left, *op, right, expected, expr.span)
             }
 
             ExprKind::Cast { expr: inner, ty } => {
                 let dst_ty = self.resolve_value_type(ty);
                 let wanted = inner.cast_expects(&dst_ty);
-                let (src_ty, src_val) = self.eval_const_expr(inner, wanted, decls, resolving, done)?;
+                let (src_ty, src_val) = self.eval_const_expr(inner, wanted)?;
                 if dst_ty.is_error() {
                     return None;
                 }
@@ -250,7 +294,7 @@ impl<'p> ProgramChecker<'p> {
             ExprKind::List(elems) => {
                 let Some(Type::Array(elem_ty, exp_len)) = expected else {
                     let elem_hint = if let Some(first) = elems.first()
-                        && let Some((t, _)) = self.eval_const_expr(first, None, decls, resolving, done)
+                        && let Some((t, _)) = self.eval_const_expr(first, None)
                     {
                         format!("{t}")
                     } else {
@@ -281,7 +325,7 @@ impl<'p> ProgramChecker<'p> {
                 let mut vals = Vec::with_capacity(elems.len());
                 let mut ok = true;
                 for elem in elems {
-                    match self.eval_const_expr(elem, Some(elem_ty), decls, resolving, done) {
+                    match self.eval_const_expr(elem, Some(elem_ty)) {
                         Some((et, ev)) => {
                             if et != **elem_ty {
                                 self.error(
@@ -309,9 +353,13 @@ impl<'p> ProgramChecker<'p> {
             }
 
             ExprKind::ArrayRepeat { value, len } => {
+                if let ArrayLen::Constant(len) = len {
+                    self.work_out_length(len);
+                }
+                let len = len.get()?;
                 let elem_expected = match expected {
                     Some(Type::Array(elem_ty, exp_len)) => {
-                        if *len != *exp_len {
+                        if len != *exp_len {
                             self.error(
                                 format!("array length mismatch: expected {}, found {len}", count(*exp_len, "element")),
                                 expr.span,
@@ -323,7 +371,7 @@ impl<'p> ProgramChecker<'p> {
                     _ => None,
                 };
                 let (elem_ty, elem_val) =
-                    self.eval_const_expr(value, elem_expected, decls, resolving, done)?;
+                    self.eval_const_expr(value, elem_expected)?;
                 if let Some(exp) = elem_expected
                     && elem_ty != *exp
                 {
@@ -338,28 +386,24 @@ impl<'p> ProgramChecker<'p> {
                     return None;
                 }
                 Some((
-                    Type::Array(Box::new(elem_ty.clone()), *len),
+                    Type::Array(Box::new(elem_ty.clone()), len),
                     ConstVal::ArrayRepeat {
                         elem_ty,
                         elem: Box::new(elem_val),
-                        len: *len,
+                        len,
                     },
                 ))
             }
 
             ExprKind::Index { object, index } => {
-                let (obj_ty, obj_val) = self.eval_const_expr(object, None, decls, resolving, done)?;
+                let (obj_ty, obj_val) = self.eval_const_expr(object, None)?;
                 let Type::Array(elem_ty, len) = obj_ty else {
                     self.error("constant value must be known at compile time", expr.span);
                     return None;
                 };
                 let (idx_ty, idx_val) = self.eval_const_expr(
                     index,
-                    Some(&Type::Int(IntType::Usize)),
-                    decls,
-                    resolving,
-                    done,
-                )?;
+                    Some(&Type::Int(IntType::Usize)))?;
                 if !idx_ty.is_int() {
                     self.error(
                         format!("array index must be an integer, found `{idx_ty}`"),
@@ -397,7 +441,7 @@ impl<'p> ProgramChecker<'p> {
                 then_expr,
                 else_expr,
             } => {
-                let (cty, cval) = self.eval_const_expr(cond, Some(&Type::Bool), decls, resolving, done)?;
+                let (cty, cval) = self.eval_const_expr(cond, Some(&Type::Bool))?;
                 if cty != Type::Bool {
                     self.error(
                         format!("ternary condition must be `bool`, found `{cty}`"),
@@ -405,9 +449,9 @@ impl<'p> ProgramChecker<'p> {
                     );
                     return None;
                 }
-                let (tty, tval) = self.eval_const_expr(then_expr, expected, decls, resolving, done)?;
+                let (tty, tval) = self.eval_const_expr(then_expr, expected)?;
                 let else_exp = expected.or(Some(&tty));
-                let (ety, eval) = self.eval_const_expr(else_expr, else_exp, decls, resolving, done)?;
+                let (ety, eval) = self.eval_const_expr(else_expr, else_exp)?;
                 if tty != ety {
                     self.error(
                         format!("ternary branches have incompatible types `{tty}` and `{ety}`"),
@@ -501,19 +545,16 @@ impl<'p> ProgramChecker<'p> {
     fn eval_const_unary(
         &mut self,
         op: UnaryOp,
-        inner: &'p Expr,
+        inner: &Expr,
         expected: Option<&Type>,
         span: Span,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
     ) -> Option<(Type, ConstVal)> {
         match op {
             UnaryOp::Neg => {
                 if let ExprKind::Literal(lit @ (Literal::Int { .. } | Literal::Float { .. })) = &inner.kind {
                     return self.eval_const_literal(lit, true, expected, span);
                 }
-                let (ty, val) = self.eval_const_expr(inner, expected, decls, resolving, done)?;
+                let (ty, val) = self.eval_const_expr(inner, expected)?;
                 match val {
                     ConstVal::Int(mag, neg, it) => {
                         if !it.is_signed() {
@@ -538,7 +579,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
             UnaryOp::Not => {
-                let (ty, val) = self.eval_const_expr(inner, Some(&Type::Bool), decls, resolving, done)?;
+                let (ty, val) = self.eval_const_expr(inner, Some(&Type::Bool))?;
                 match val {
                     ConstVal::Bool(b) => Some((Type::Bool, ConstVal::Bool(!b))),
                     _ => {
@@ -548,7 +589,7 @@ impl<'p> ProgramChecker<'p> {
                 }
             }
             UnaryOp::BitNot => {
-                let (ty, val) = self.eval_const_expr(inner, expected, decls, resolving, done)?;
+                let (ty, val) = self.eval_const_expr(inner, expected)?;
                 match val {
                     ConstVal::Int(mag, neg, it) => {
                         let raw = !int_to_bits(mag, neg, it);
@@ -571,14 +612,11 @@ impl<'p> ProgramChecker<'p> {
     #[allow(clippy::too_many_arguments)]
     fn eval_const_binary(
         &mut self,
-        left: &'p Expr,
+        left: &Expr,
         op: BinaryOp,
-        right: &'p Expr,
+        right: &Expr,
         expected: Option<&Type>,
         span: Span,
-        decls: &HashMap<String, &'p ConstDecl>,
-        resolving: &mut Vec<String>,
-        done: &mut HashSet<String>,
     ) -> Option<(Type, ConstVal)> {
         let is_arith_or_bit = matches!(
             op,
@@ -605,17 +643,17 @@ impl<'p> ProgramChecker<'p> {
             && is_untyped_numeric(left)
             && !is_untyped_numeric(right)
         {
-            let (rty, rval) = self.eval_const_expr(right, None, decls, resolving, done)?;
+            let (rty, rval) = self.eval_const_expr(right, None)?;
             let l_exp = rty.is_numeric().then_some(&rty);
-            let (lty, lval) = self.eval_const_expr(left, l_exp, decls, resolving, done)?;
+            let (lty, lval) = self.eval_const_expr(left, l_exp)?;
             ((lty, lval), (rty, rval))
         } else {
-            let (lty, lval) = self.eval_const_expr(left, left_expected, decls, resolving, done)?;
+            let (lty, lval) = self.eval_const_expr(left, left_expected)?;
             let right_expected = match op {
                 BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
                 _ => Some(&lty),
             };
-            let (rty, rval) = self.eval_const_expr(right, right_expected, decls, resolving, done)?;
+            let (rty, rval) = self.eval_const_expr(right, right_expected)?;
             ((lty, lval), (rty, rval))
         };
 

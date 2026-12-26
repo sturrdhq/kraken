@@ -1,6 +1,7 @@
 use std::fmt::{self, Write};
+use std::sync::{Arc, OnceLock};
 
-use crate::span::Span;
+use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -8,6 +9,8 @@ pub struct Program {
     /// Only in effect for the file they are written in.
     pub imports: Vec<Import>,
     pub items: Vec<Item>,
+    /// Every length in the items that is made of constants. Only there after `names::join`.
+    pub lengths: Vec<Arc<ConstLen>>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or
@@ -267,7 +270,7 @@ pub enum TypeKind {
     List(Box<TypeExpr>),
     Array {
         elem: Box<TypeExpr>,
-        len: usize,
+        len: ArrayLen,
     },
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Ref {
@@ -281,6 +284,69 @@ pub enum TypeKind {
     },
     Optional(Box<TypeExpr>),
     Fn(Box<FnTypeExpr>),
+}
+
+/// The length of an array, in a type or in `[0; 16]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrayLen {
+    Number(usize),
+    /// All copies of generic code share it, so it is worked out once, and a mistake in it is reported once.
+    Constant(Arc<ConstLen>),
+}
+
+/// A length made of constants, as in `[0; SIZE * 2]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstLen {
+    pub expr: Expr,
+    /// Written by the checker. None inside if it has a mistake.
+    value: OnceLock<Option<usize>>,
+}
+
+/// The most items that an array can have.
+pub const MAX_ARRAY_LEN: usize = 16_777_216;
+
+pub fn array_too_long(len: u128, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("array length `{len}` exceeds the maximum size of {MAX_ARRAY_LEN}"), span)
+}
+
+impl ArrayLen {
+    pub fn constant(expr: Expr) -> Self {
+        Self::Constant(Arc::new(ConstLen { expr, value: OnceLock::new() }))
+    }
+
+    /// None if it has a mistake, or if the checker didn't work it out yet.
+    pub fn get(&self) -> Option<usize> {
+        match self {
+            Self::Number(len) => Some(*len),
+            Self::Constant(len) => len.value()?,
+        }
+    }
+
+    /// The length in a program without mistakes.
+    pub fn checked(&self) -> usize {
+        self.get().expect("the checker works out every length")
+    }
+}
+
+impl ConstLen {
+    /// None if the checker didn't work it out yet.
+    pub fn value(&self) -> Option<Option<usize>> {
+        self.value.get().copied()
+    }
+
+    pub fn set(&self, len: Option<usize>) {
+        // Already there if the length needs itself, and that was reported.
+        let _ = self.value.set(len);
+    }
+}
+
+impl fmt::Display for ArrayLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.get() {
+            Some(len) => write!(f, "{len}"),
+            None => write!(f, "..."),
+        }
+    }
 }
 
 /// `fn(names: &[str], key: &str) -> &str from names`. What follows the `)` always belongs to the
@@ -480,7 +546,7 @@ pub enum ExprKind {
     List(Vec<Expr>),
     ArrayRepeat {
         value: Box<Expr>,
-        len: usize,
+        len: ArrayLen,
     },
     Map(Vec<(Expr, Expr)>),
     Unary {

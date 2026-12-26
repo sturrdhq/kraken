@@ -13678,7 +13678,8 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     fn modules_run() {
         let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
-        assert!(all.len() > 8);
+        all.extend(checker::tests::programs(include_str!("../tests/programs/lengths_run.txt")));
+        assert!(all.len() > 14);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);
             let mistakes: Vec<_> = project.errors().collect();

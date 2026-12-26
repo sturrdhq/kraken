@@ -11,6 +11,7 @@
 //! accident. The checker reports it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
@@ -28,6 +29,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
     let mut program = Program {
         imports: Vec::new(),
         items: Vec::new(),
+        lengths: Vec::new(),
     };
     let mut errors = Vec::new();
     let c_items = c_items_of(project);
@@ -41,6 +43,8 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             imports: HashMap::new(),
             type_params: Vec::new(),
             scopes: Vec::new(),
+            in_length: false,
+            lengths: Vec::new(),
             errors: Vec::new(),
         };
         for (import, module) in file.program.imports.iter().zip(&file.imports) {
@@ -64,6 +68,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             }
         }
         errors.append(&mut names.errors);
+        program.lengths.append(&mut names.lengths);
     }
     (program, errors)
 }
@@ -279,6 +284,9 @@ struct Names<'a> {
     type_params: Vec<String>,
     /// The local variables in each block around this place.
     scopes: Vec<HashSet<String>>,
+    /// Whether this is inside the length of an array, where only constants count.
+    in_length: bool,
+    lengths: Vec<Arc<ConstLen>>,
     errors: Vec<Diagnostic>,
 }
 
@@ -756,8 +764,11 @@ impl Names<'_> {
                     _ => TypeKind::Named(full),
                 };
             }
+            TypeKind::Array { elem, len } => {
+                self.type_expr(elem);
+                self.length(len);
+            }
             TypeKind::List(inner)
-            | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => self.type_expr(inner),
@@ -767,6 +778,41 @@ impl Names<'_> {
             }
             TypeKind::Fn(f) => f.types_mut().for_each(|t| self.type_expr(t)),
         }
+    }
+
+    /// Goes through the length of an array. The checker works it out later, without any function around it.
+    fn length(&mut self, len: &mut ArrayLen) {
+        let ArrayLen::Constant(len) = len else {
+            return;
+        };
+        let before = self.errors.len();
+        let expr = &mut Arc::make_mut(len).expr;
+        let outer = std::mem::replace(&mut self.in_length, true);
+        self.expr(expr);
+        self.in_length = outer;
+        if self.errors.len() > before {
+            expr.kind = ExprKind::Ident(REPORTED.to_string());
+        }
+        self.lengths.push(len.clone());
+    }
+
+    /// Reports a name in the length of an array that isn't a constant.
+    fn not_a_length(&mut self, name: &str, span: Span) -> bool {
+        let found = if !self.in_length {
+            return false;
+        } else if self.is_local(name) {
+            Diagnostic::error(format!("the length of an array must be a constant, but `{name}` is a variable"), span)
+                .with_code("array-length")
+                .with_help(format!("use a list such as `[int]`, or make `{name}` a `const` outside the function"))
+        } else if self.type_params.iter().any(|p| p == name) {
+            Diagnostic::error(format!("the length of an array can't be the type parameter `{name}`"), span)
+                .with_code("array-length")
+                .with_help("use a list, or a slice such as `&[int]`, for any number of items")
+        } else {
+            return false;
+        };
+        self.errors.push(found);
+        true
     }
 
     // --- function bodies ---
@@ -827,7 +873,7 @@ impl Names<'_> {
                 }
             }
             ExprKind::Ident(name) => {
-                if !self.is_local(name) {
+                if !self.not_a_length(name, span) && !self.is_local(name) {
                     *name = self.name(name, span, Place::Value);
                 }
             }
@@ -857,9 +903,11 @@ impl Names<'_> {
                 args.iter_mut().for_each(|a| self.expr(&mut a.value));
             }
             ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr(e)),
-            ExprKind::ArrayRepeat { value: e, .. } | ExprKind::Unary { expr: e, .. } | ExprKind::Try(e) => {
-                self.expr(e)
+            ExprKind::ArrayRepeat { value, len } => {
+                self.expr(value);
+                self.length(len);
             }
+            ExprKind::Unary { expr: e, .. } | ExprKind::Try(e) => self.expr(e),
             ExprKind::Map(entries) => {
                 for (k, v) in entries {
                     self.expr(k);
@@ -1030,7 +1078,11 @@ impl Names<'_> {
                 }
             }
             ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr_as_type(e, or_index)),
-            ExprKind::ArrayRepeat { value: e, .. } | ExprKind::Unary { expr: e, .. } => self.expr_as_type(e, or_index),
+            ExprKind::ArrayRepeat { value, len } => {
+                self.expr_as_type(value, or_index);
+                self.length(len);
+            }
+            ExprKind::Unary { expr: e, .. } => self.expr_as_type(e, or_index),
             ExprKind::Map(entries) => {
                 for (k, v) in entries {
                     self.expr_as_type(k, or_index);
@@ -1097,8 +1149,9 @@ mod tests {
 
     #[test]
     fn wrong_programs_in_several_files() {
-        let all = programs(include_str!("../tests/programs/modules_refused.txt"));
-        assert!(all.len() > 12);
+        let mut all = programs(include_str!("../tests/programs/modules_refused.txt"));
+        all.extend(programs(include_str!("../tests/programs/lengths_refused.txt")));
+        assert!(all.len() > 33);
         for (name, src, want) in all {
             let project = project_in(&src);
             let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();

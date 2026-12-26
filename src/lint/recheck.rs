@@ -685,6 +685,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     .enumerate()
                     .filter_map(item)
                     .collect(),
+                lengths: Vec::new(),
             },
             imports: file.imports.clone(),
             errors: Vec::new(),

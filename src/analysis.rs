@@ -796,7 +796,7 @@ impl Ty {
                 other => other,
             },
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
-            TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
+            TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), len.get().unwrap_or(0)),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
@@ -2561,7 +2561,7 @@ impl Walker {
             ExprKind::ArrayRepeat { value, len } => {
                 let elem = self.const_expr_ty(value).settled();
                 if elem.is_known() {
-                    Ty::Array(Box::new(elem), *len)
+                    Ty::Array(Box::new(elem), len.get().unwrap_or(0))
                 } else {
                     Ty::Unknown
                 }
@@ -3926,7 +3926,7 @@ impl Walker {
                 let ty = types.into_iter().next().unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
-            ExprKind::ArrayRepeat { value, len } => Ty::Array(Box::new(self.expr(value)), *len),
+            ExprKind::ArrayRepeat { value, len } => Ty::Array(Box::new(self.expr(value)), len.get().unwrap_or(0)),
             ExprKind::Map(entries) => {
                 let mut first = None;
                 for (key, value) in entries {

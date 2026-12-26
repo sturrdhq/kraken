@@ -1,0 +1,113 @@
+// Arrays whose length is made of constants, in one or more files, each with what it prints after `//>`.
+
+=== value_and_type
+--- main.kr
+const SIZE: int = 3
+fn first(a: &[int; SIZE]) -> int { return a[0] }
+fn made() -> [int; SIZE] { return [7; SIZE] }
+struct Table { items: [int; SIZE], twice: [bool; SIZE * 2] }
+fn main() {
+    let t = Table(items: made(), twice: [true; SIZE * 2])
+    let same: [int; 3] = t.items
+    print(first(&t.items), t.twice.len(), same)
+}
+//> 7 6 [7, 7, 7]
+
+=== later_and_through_others
+--- main.kr
+fn main() { print([0; LAST].len(), TABLE[1], ROWS.len(), ROWS[0].len()) }
+const LAST: usize = TABLE[1] as usize - 1
+const TABLE: [int; COUNT] = [4, 6]
+const COUNT: usize = 10 / 4
+const ROWS: [[u8; LAST]; COUNT] = [[1; LAST]; COUNT]
+//> 5 6 2 5
+
+=== zero_and_nested
+--- main.kr
+const NONE: int = 0
+const N: u8 = 2
+fn main() {
+    let empty: [int; NONE] = []
+    let grid = [[1; N + 1]; N]
+    let mut sum = 0
+    for row in grid { for x in row { sum += x } }
+    print(empty.len(), sum, grid)
+}
+//> 0 6 [[1, 1, 1], [1, 1, 1]]
+
+=== in_generics_and_enums
+--- main.kr
+const N: int = 2
+enum Shape { Line(ends: [int; N]), Empty }
+fn twice[T](a: [T; N]) -> [T] { return [a[0], a[1], a[1]] }
+fn main() {
+    let lists: [int: [u8; N]] = [1: [5, 6]]
+    let maybe: [int; N]? = [3, 4]
+    when Shape.Line([8, 9]) {
+        Line(ends) { print(ends[1]) }
+        Empty {}
+    }
+    print(twice([1, 2]), lists[1], maybe)
+}
+//> 9
+//> [1, 2, 2] [5, 6] [3, 4]
+
+=== the_same_type
+--- main.kr
+import "sizes"
+import { SIZE as S } from "sizes"
+
+const OWN: int = 3
+
+struct Row[T] { items: [T; OWN] }
+
+fn sum(xs: [int; 3]) -> int { return xs[0] + xs[1] + xs[2] }
+
+fn main() {
+    let a: [int; sizes.SIZE] = [1, 2, 3]
+    let b: [int; OWN] = a
+    let c: [int; S] = b
+    let mut row: Row[int] = Row(items: [0; 3])
+    row = Row(items: c)
+    let rows: [[int; 2 + 1]] = [a, sizes.made(), row.items]
+    print(sum(row.items), sizes.sum(&a), a == sizes.made(), rows)
+}
+--- sizes.kr
+pub const SIZE: usize = HALF + 1
+const HALF: usize = 2
+
+pub fn made() -> [int; SIZE] { return [4; HALF + 1] }
+
+pub fn sum(xs: &[int; HALF + 1]) -> int { return xs[0] + xs[1] + xs[2] }
+//> 6 6 false [[1, 2, 3], [4, 4, 4], [1, 2, 3]]
+
+=== in_generic_code
+--- main.kr
+const N: int = 2
+
+struct Ring[T] {
+    items: [T?; N * 2],
+    next: usize,
+
+    fn new() -> Ring[T] { return Ring(items: [none; N * 2], next: 0) }
+
+    fn add(&mut self from item, item: T) {
+        self.items[self.next % self.items.len()] = item
+        self.next += 1
+    }
+}
+
+fn counts[T](xs: &[T]) -> [int; N] {
+    let mut found: [int; N] = [0; N]
+    for x in xs { found[0] += 1 }
+    return found
+}
+
+fn main() {
+    let mut ring = Ring[int].new()
+    let mut names = Ring[bool].new()
+    for i in 0..5 { ring.add(i) }
+    names.add(true)
+    print(ring.items, names.items, counts(&[1, 2, 3]), counts(&["x"]))
+}
+//> [4, 1, 2, 3] [true, none, none, none] [3, 0] [1, 0]
