@@ -1514,9 +1514,18 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn check_struct_ctor(&mut self, name: &str, args: &'a [CallArg], span: Span) -> ExprInfo {
         if self.registry.stand_ins.contains(name) {
-            // `T(x: 0)`: only the actual type says which fields there are.
             self.check_args(args);
-            return ExprInfo::primitive(Type::Struct(name.to_string()));
+            let ty = Type::Struct(name.to_string());
+            if self.is_open(&ty) {
+                // `T(x: 0)`: only the actual type says which fields there are.
+                return ExprInfo::primitive(ty);
+            }
+            let message = format!("a `{}` can't be made here", short(name));
+            let found = Diagnostic::error(message, span)
+                .with_code("cannot-construct")
+                .with_note("its limits don't say which fields it has");
+            self.report(found);
+            return ExprInfo::error();
         }
         let def = self.registry.structs.get(name).cloned().unwrap();
         let user = &self.fn_name;

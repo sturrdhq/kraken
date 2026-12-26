@@ -52,9 +52,9 @@ pub(super) struct Template<'p> {
 /// The place in ordinary code that needs a version of something generic.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Origin {
-    span: Span,
+    pub(super) span: Span,
     /// What is written next to it.
-    label: &'static str,
+    pub(super) label: &'static str,
 }
 
 impl Origin {
@@ -139,6 +139,8 @@ pub(super) struct Findings {
     pub(super) expr_types: HashMap<Span, Type>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
+    /// The trait that each call of a function means because of a limit, by where its name is written.
+    pub(super) by_limit: HashMap<Span, String>,
 }
 
 // =============================================================================
@@ -906,6 +908,7 @@ impl<'p> ProgramChecker<'p> {
                     .map(|a| resolve_type_with_registry(&self.registry, a, false, &mut ignored))
                     .collect();
                 if args.iter().all(is_known) {
+                    self.check_limits_of_type(&name.name, &args, ty.span);
                     self.write_out_type(&name.name, args, ty.span);
                 }
             }
@@ -990,6 +993,7 @@ impl<'p> ProgramChecker<'p> {
             .insert(name.clone(), (template.to_string(), args));
         let mut r = Substitute(&env);
         let before = self.in_versions.len();
+        let around = std::mem::replace(&mut self.current, template.to_string());
         let written = match item {
             Item::Struct(s) => {
                 let mut fields = s.fields.clone();
@@ -1040,6 +1044,7 @@ impl<'p> ProgramChecker<'p> {
             }
             Item::Fn(_) | Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) | Item::Impl(_) => return,
         };
+        self.current = around;
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
         self.new_types.push((written, env, origin));
@@ -1092,6 +1097,7 @@ impl<'p> ProgramChecker<'p> {
 
         let origin = self.origin.unwrap_or(origin);
         let before = self.in_versions.len();
+        let around = std::mem::replace(&mut self.current, template.to_string());
         self.as_version(&env, &key, origin, |me| {
             me.record_signature(&decl);
             me.impossible = impossible;
@@ -1102,6 +1108,7 @@ impl<'p> ProgramChecker<'p> {
             me.impossible = Impossible::Refuse;
             me.check_fn_array_sizes(&decl);
         });
+        self.current = around;
         let version = Version {
             decl,
             env,
@@ -1199,9 +1206,12 @@ impl<'p> ProgramChecker<'p> {
         if let Some(decl) = &mut decl {
             let mut written = WrittenTypes::default();
             walk_block(&mut decl.body, &mut written);
+            let template = self.registry.written_from.get(&f.key()).cloned().unwrap_or_default();
+            let around = std::mem::replace(&mut self.current, template);
             for ty in &written.0 {
                 self.write_out_types_in(ty);
             }
+            self.current = around;
             self.settle_new_types();
         }
         loop {
@@ -1275,6 +1285,7 @@ impl<'p> ProgramChecker<'p> {
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
+            self.registry.by_limit.extend(findings.by_limit);
             return;
         }
         self.registry.pointer_sites.extend(findings.open_sites);
@@ -1419,16 +1430,18 @@ impl<'p> ProgramChecker<'p> {
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
         self.registry.taken_out = with_borrow.registry.taken_out;
         // Calls have to know which `impl`s for generic types have a mistake.
-        self.registry.impls = with_borrow.registry.impls;
+        let is_actual = |name: &String| !with_borrow.registry.stand_ins.contains(name);
+        self.registry.impls = with_borrow.registry.impls.into_iter().filter(|(name, _)| is_actual(name)).collect();
         let mut plain = self.check_alone(false);
         if self.stopped_with(&mut plain) {
             return;
         }
+        self.registry.by_limit = std::mem::take(&mut plain.registry.by_limit);
         let stand_ins = &plain.registry.stand_ins;
         self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        for d in missing_from.chain(certain) {
+        for d in missing_from.chain(certain).chain(plain.by_limits) {
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
@@ -1453,6 +1466,7 @@ impl<'p> ProgramChecker<'p> {
             traits: self.traits.clone(),
             written: self.written,
             alone: true,
+            impls_known: true,
             ..ProgramChecker::default()
         };
         let mut types: Vec<(&String, &'p [Ident])> = self
@@ -1493,6 +1507,7 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         alone.settle_new_types();
+        alone.give_functions_to_stand_ins();
         alone.impossible = Impossible::RefuseIfCertain;
         for item in std::mem::take(&mut alone.written_out) {
             alone.check_fn_types_in(&item);
@@ -1525,7 +1540,11 @@ impl<'p> ProgramChecker<'p> {
         }
         for mut v in own {
             alone.in_versions.append(&mut v.found);
+            let before = alone.diagnostics.len();
             alone.check_function(&v.decl, &v.env);
+            let template = alone.registry.written_from.get(&v.decl.key()).cloned().unwrap_or_default();
+            let found = alone.take_certain_by_limits(&template, before);
+            alone.by_limits.extend(found);
         }
         let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();
         let found = in_types.chain(std::mem::take(&mut alone.in_versions));
@@ -1573,9 +1592,11 @@ fn lacks_from(d: &Diagnostic) -> bool {
 /// Whether an operation or a member exists often depends on the actual type. What can be moved and
 /// borrowed doesn't, because the stand-in allows more than any other type.
 const CERTAIN: &[&str] = &[
+    "ambiguous-method",
     "argument-count",
     "block-borrows-local",
     "borrow-conflict",
+    "cannot-construct",
     "closing-order",
     "duplicate",
     "endless-equals",
@@ -1587,6 +1608,7 @@ const CERTAIN: &[&str] = &[
     "from-twice",
     "from-unknown-parameter",
     "iterate-over-pointer",
+    "lacks-trait",
     "loop-item-change",
     "loop-names",
     "loop-too-complex",
@@ -1614,6 +1636,7 @@ const CERTAIN: &[&str] = &[
     "return-local-borrow",
     "self-borrow",
     "short-lived-store",
+    "trait-not-imported",
     "try-borrows-local",
     "type-argument-count",
     "unknown-function",
@@ -1650,7 +1673,7 @@ const CERTAIN_WITHOUT_TYPE_PARAMETERS: &[&str] = &[
 ];
 
 /// True for a mistake with the plain stand-in that is one for every type.
-fn is_certain(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
+pub(super) fn is_certain(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
     let Some(code) = d.code.filter(|_| !d.mentions("`<error>`")) else {
         return false;
     };
@@ -2073,6 +2096,9 @@ impl<'a> FnChecker<'a> {
         let Some(args) = self.written_types(&args) else {
             return Some(Named::NotReady);
         };
+        if !self.fits_limits(name, &args, 0, object.span) {
+            return Some(Named::NotReady);
+        }
         let Some(full) = self.type_version(name, args, object.span) else {
             return Some(Named::NotReady);
         };
@@ -2166,6 +2192,12 @@ impl<'a> FnChecker<'a> {
         let before_else = member.is_some_and(|m| self.call_before_else == Some(m.span));
         self.solve_for_result(&all, &mut found, &written, result, expected, before_else);
         let types = self.all_found(template, &params, &found, args, site)?;
+        // If the type is written somewhere, such as after `let s:`, it was checked there.
+        let is_written = matches!(expected, Some(Type::Struct(full) | Type::Enum(full)) if *full == version_name(template, &types));
+        if !is_written && !self.fits_limits(template, &types, 0, site) {
+            self.check_args(args);
+            return None;
+        }
         let full = self.type_version(template, types, site);
         match &full {
             Some(full) => {
@@ -2226,6 +2258,10 @@ impl<'a> FnChecker<'a> {
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected, before_else);
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
+        if !self.fits_limits_of_call(template, owner, &types, name.span) {
+            self.check_args(args);
+            return None;
+        }
         let sig = self.version_sig(template, owner, types, name, Origin::call(name.span));
         if sig.is_none() {
             self.check_args(args);
@@ -2255,6 +2291,9 @@ impl<'a> FnChecker<'a> {
             let found = self.solve_from_type(t.decl, &own, expected);
             self.all_found(&name.name, &own, &found, &[], name.span)?
         };
+        if !self.fits_limits_of_call(template, owner, &types, name.span) {
+            return None;
+        }
         self.version_sig(template, owner, types, name, Origin::mention(name.span))
     }
 

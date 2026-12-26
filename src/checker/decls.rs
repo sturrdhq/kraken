@@ -1,6 +1,7 @@
 use super::consts::Consts;
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
 use super::library::{Calls, InVersion};
+use super::limits::EarlyType;
 use super::traits::Traits;
 use super::*;
 use crate::types::{SigPlaces, version_name};
@@ -59,6 +60,9 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) by_limits: Vec<Diagnostic>,
     /// The generic declaration that is written out or checked now. Its limits count there.
     pub(super) current: String,
+    /// True once every `impl` is declared. Until then, `early_types` has the types whose limits have to be checked.
+    pub(super) impls_known: bool,
+    pub(super) early_types: Vec<EarlyType>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -277,6 +281,7 @@ impl<'p> ProgramChecker<'p> {
                 self.declare_impl(i, &mut seen_fns);
             }
         }
+        self.check_early_types();
     }
 
     /// Works out the types of a struct's fields.

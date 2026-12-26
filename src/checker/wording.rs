@@ -466,7 +466,7 @@ impl<'a> FnChecker<'a> {
             _ => handle.to_string(),
         };
         // The message doesn't say which types these are.
-        let is_open = self.registry.mentions_stand_in(ty);
+        let is_open = self.is_open(ty);
         let found = Diagnostic::error(message, expr.span)
             .with_code(if is_open { "unhandled-error-of-version" } else { "unhandled-error" })
             .with_help(help);

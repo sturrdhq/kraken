@@ -5,11 +5,15 @@
 //! borrowing, closing and the later stages treat it like any other method, and the call costs nothing more.
 
 use super::decls::resolve_type_with_registry;
+use super::limits::has_mistake;
 use super::generics::{Template, type_params_of, type_to_expr, wrong_count};
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, without_impls};
 use crate::types::{ImplDef, TraitDef, TraitFn, version_name};
+
+/// What a limit is, for something else after the `:`.
+pub(super) const LIMIT_HELP: &str = "a limit is a trait, such as `T: Shape`";
 
 /// The declarations behind `TypeRegistry::traits` and `TypeRegistry::impls`.
 #[derive(Default, Clone)]
@@ -171,7 +175,8 @@ impl<'p> ProgramChecker<'p> {
     /// Notes an `impl` and declares its functions. All traits, types and methods are known by now.
     pub(super) fn declare_impl(&mut self, i: &'p ImplDecl, seen_fns: &mut HashMap<String, Span>) {
         let names = i.functions.iter().map(|f| crate::names::without_impl(&f.name.name));
-        let (of_trait, owner) = (self.trait_of(i), self.owner_of(i));
+        let help = "the trait goes before `for`: `impl Shape for Circle`";
+        let (of_trait, owner) = (self.trait_named(&i.of_trait, "after `impl`", help), self.owner_of(i));
         let (Some(t), Some(owner)) = (of_trait, owner) else {
             self.traits.lost.extend(names);
             return;
@@ -246,16 +251,25 @@ impl<'p> ProgramChecker<'p> {
         }
         let wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
         functions.extend(wrong.iter().map(|name| (name.clone(), name.clone())));
-        let def = ImplDef { of_trait: of_trait.clone(), span: i.head(), functions, wrong };
+        let mut limits = Vec::new();
+        for (param, written) in &i.type_limits {
+            let of_param = self.trait_named(written, "after `:`", LIMIT_HELP);
+            limits.extend(of_param.map(|t| (*param, t.name.name.clone())));
+        }
+        let def = ImplDef { of_trait: of_trait.clone(), span: i.head(), functions, wrong, limits };
         self.registry.impls.entry(owner).or_default().push(def);
         self.traits.impls.push(i);
     }
 
-    /// The trait after `impl`. Reports anything else that is written there.
-    fn trait_of(&mut self, i: &ImplDecl) -> Option<&'p TraitDecl> {
-        let at = i.of_trait.span;
-        let Some(name) = i.trait_name() else {
-            self.report(Diagnostic::error("expected the name of a trait after `impl`", at));
+    pub(super) fn trait_decl(&self, of_trait: &str) -> &'p TraitDecl {
+        self.traits.decls[of_trait]
+    }
+
+    /// The trait that is written `place`, such as after `impl`. Reports anything else that is written there.
+    pub(super) fn trait_named(&mut self, written: &TypeExpr, place: &str, help: &str) -> Option<&'p TraitDecl> {
+        let at = written.span;
+        let Some(name) = written.item_name() else {
+            self.report(Diagnostic::error(format!("expected the name of a trait {place}"), at));
             return None;
         };
         let Some(t) = self.traits.decls.get(name).copied() else {
@@ -263,7 +277,7 @@ impl<'p> ProgramChecker<'p> {
             let found = if is_type || is_builtin_type(name) {
                 Diagnostic::error(format!("`{name}` is a type, not a trait"), at)
                     .with_code("unknown-trait")
-                    .with_help("the trait goes before `for`: `impl Shape for Circle`")
+                    .with_help(help)
             } else {
                 let found = Diagnostic::error(format!("cannot find trait `{name}`"), at).with_code("unknown-trait");
                 let known = self.registry.traits.iter().map(|(name, def)| (name.as_str(), def.span));
@@ -272,7 +286,7 @@ impl<'p> ProgramChecker<'p> {
             self.report(found);
             return None;
         };
-        if !matches!(i.of_trait.kind, TypeKind::Named(_)) {
+        if matches!(written.behind_module().kind, TypeKind::Generic { .. }) {
             let found = Diagnostic::error(format!("the trait `{name}` has no type parameters"), at)
                 .with_code("type-argument-count");
             self.report(found);
@@ -432,23 +446,11 @@ impl<'p> ProgramChecker<'p> {
             owner = version_name(&owner, &types);
         }
         let sig = self.registry.functions.get(&format!("{owner}.{stored}"))?.clone();
-        let mut wanted = f.clone();
-        if f.has_self {
-            let span = f.params[0].ty.span;
-            let ty = type_to_expr(&self.type_named(&owner), span);
-            match &mut wanted.params[0].ty.kind {
-                TypeKind::Ref { inner, .. } => **inner = ty,
-                kind => *kind = ty.kind,
-            }
-        }
+        let wanted = f.with_self_type(&type_to_expr(&self.type_named(&owner), Span::default()).kind);
         let mut wanted = self.signature_of(&wanted, format!("{of_trait}.{}", f.name.name));
         let outer = std::mem::replace(&mut self.impossible, Impossible::LeaveOut);
         self.resolve_from_in(f, &mut wanted);
         self.impossible = outer;
-        let has_mistake = |sig: &FnSig| {
-            let types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]).chain(&sig.error_type);
-            types.into_iter().any(Type::is_error)
-        };
         if has_mistake(&sig) || has_mistake(&wanted) {
             return None;
         }

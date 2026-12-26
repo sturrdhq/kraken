@@ -7,7 +7,8 @@
 //! That check also finds out which trait each call in the function means. The versions for the actual types use the
 //! same one, so another function `area` of a type never takes its place.
 
-use super::generics::{Template, is_certain, type_params_of};
+use super::generics::{Origin, Template, is_certain};
+use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::IN_MODULE;
 use crate::types::{HasTrait, ImplDef, Limit};
@@ -44,7 +45,7 @@ impl<'p> ProgramChecker<'p> {
 
     fn limits_of(&mut self, params: &[Ident], limits: &'p [(usize, TypeExpr)], before: usize) -> Vec<Limit> {
         let one = |(param, written): &'p (usize, TypeExpr)| {
-            let of_trait = self.trait_named(written, "after `:`", "a limit is a trait, such as `T: Shape`");
+            let of_trait = self.trait_named(written, "after `:`", LIMIT_HELP);
             let name = params.get(*param)?.name.clone();
             Some(Limit { param: before + param, name, of_trait: of_trait.map(|t| t.name.name.clone()), at: written.span })
         };
@@ -123,6 +124,14 @@ impl<'p> ProgramChecker<'p> {
 
     /// Reports a type such as `Sorted[int]`, if `int` doesn't have a trait that `Sorted` needs.
     pub(super) fn check_limits_of_type(&mut self, template: &str, args: &[Type], at: Span) {
+        if !self.registry.limits.contains_key(template) {
+            return;
+        }
+        if !self.impls_known {
+            let (template, args) = (template.to_string(), args.to_vec());
+            self.early_types.push(EarlyType { template, args, at, origin: self.origin });
+            return;
+        }
         let here = self.registry.limits_in(&self.current);
         if let Some(found) = unmet_limit(&self.registry, template, args, 0, here, at)
             && !self.diagnostics.contains(&found)
@@ -130,9 +139,35 @@ impl<'p> ProgramChecker<'p> {
             self.report(found);
         }
     }
+
+    /// Does the same for the types that were written out before all `impl`s were known. None of them is in generic
+    /// code that is checked by itself, so there are no limits around them.
+    pub(super) fn check_early_types(&mut self) {
+        self.impls_known = true;
+        for EarlyType { template, args, at, origin } in std::mem::take(&mut self.early_types) {
+            let Some(mut found) = unmet_limit(&self.registry, &template, &args, 0, &[], at) else { continue };
+            if let Some(origin) = origin {
+                found = found.with_label(origin.span, origin.label).with_origin(origin.span);
+            }
+            if !self.diagnostics.contains(&found) {
+                self.report(found);
+            }
+        }
+    }
 }
 
-fn has_mistake(sig: &FnSig) -> bool {
+/// A type such as `Sorted[int]` in a signature or a field.
+#[derive(Clone)]
+pub(super) struct EarlyType {
+    template: String,
+    args: Vec<Type>,
+    at: Span,
+    /// The place that needs the generic code around it, if there is any.
+    origin: Option<Origin>,
+}
+
+/// True if one of the types in it couldn't be resolved.
+pub(super) fn has_mistake(sig: &FnSig) -> bool {
     let types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]).chain(&sig.error_type);
     types.into_iter().any(Type::is_error)
 }

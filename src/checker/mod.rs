@@ -21,6 +21,7 @@ mod decls;
 mod exprs;
 mod generics;
 mod library;
+mod limits;
 mod lists;
 mod stmts;
 mod temporary;
@@ -806,6 +807,7 @@ impl<'a> FnChecker<'a> {
             templates,
             env,
             kind,
+            limits: registry.written_from.get(&decl.key()).map_or(&[], |template| registry.limits_in(template)),
             findings: Findings::default(),
             needs: Vec::new(),
             probed: HashMap::new(),
