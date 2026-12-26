@@ -1,0 +1,793 @@
+// Official RFC and FIPS test vectors for the cryptography module.
+import {
+    Sha512,
+    argon2id,
+    chacha20_poly1305_open,
+    chacha20_poly1305_seal,
+    constant_time_eq,
+    ed25519_public_key,
+    ed25519_sign,
+    ed25519_verify,
+    hkdf_sha256,
+    hkdf_sha256_expand,
+    hkdf_sha256_extract,
+    hmac_sha256,
+    hmac_sha256_verify,
+    hmac_sha512,
+    hmac_sha512_verify,
+    pbkdf2_hmac_sha256,
+    sha512,
+    sha512_hex,
+    x25519,
+    x25519_checked,
+    x25519_public_key,
+} from "crypto"
+import { decode_hex, encode_hex } from "encoding"
+import to_bytes from "http"
+import exit from "std/os"
+
+fn fail_test(msg: &str) {
+    print(f"FAIL {msg}")
+    exit(1)
+}
+
+fn check_eq(label: &str, got: &str, want: &str) {
+    if got != want {
+        print(f"FAIL {label}")
+        print(f"  got : {got}")
+        print(f"  want: {want}")
+        exit(1)
+    }
+}
+
+fn check_true(label: &str, cond: bool) {
+    if !cond { fail_test(label) }
+}
+
+fn hex_list(text: &str) -> [u8] { return decode_hex(text) else [] }
+
+fn hex32(text: &str) -> [u8; 32] {
+    let bytes = hex_list(text)
+    let mut out = [0u8; 32]
+    for i in 0usize..32 { out[i] = bytes[i] }
+    return out
+}
+
+fn hex12(text: &str) -> [u8; 12] {
+    let bytes = hex_list(text)
+    let mut out = [0u8; 12]
+    for i in 0usize..12 { out[i] = bytes[i] }
+    return out
+}
+
+fn hex64(text: &str) -> [u8; 64] {
+    let bytes = hex_list(text)
+    let mut out = [0u8; 64]
+    for i in 0usize..64 { out[i] = bytes[i] }
+    return out
+}
+
+fn to_hex32(arr: &[u8; 32]) -> str {
+    let mut out: [u8] = []
+    for i in 0usize..32 { out.push(arr[i]) }
+    return encode_hex(&out)
+}
+
+fn to_hex64(arr: &[u8; 64]) -> str {
+    let mut out: [u8] = []
+    for i in 0usize..64 { out.push(arr[i]) }
+    return encode_hex(&out)
+}
+
+fn repeat_byte(byte: u8, count: usize) -> [u8] {
+    let mut out: [u8] = []
+    for _ in 0..count { out.push(byte) }
+    return out
+}
+
+fn hkdf_expand_fails(prk: &[u8; 32], info: &[u8], len: usize) -> bool {
+    let _ = hkdf_sha256_expand(prk, info, len) else _ { return true }
+    return false
+}
+
+fn aead_open_fails(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> bool {
+    let _ = chacha20_poly1305_open(key, nonce, aad, ct) else _ { return true }
+    return false
+}
+
+fn x25519_checked_fails(scalar: &[u8; 32], point: &[u8; 32]) -> bool {
+    let _ = x25519_checked(scalar, point) else _ { return true }
+    return false
+}
+
+fn pbkdf2_fails(pw: &[u8], salt: &[u8], iters: u32, len: usize) -> bool {
+    let _ = pbkdf2_hmac_sha256(pw, salt, iters, len) else _ { return true }
+    return false
+}
+
+fn argon2_fails(pw: &[u8], salt: &[u8], t: u32, m: u32, p: u32, len: usize) -> bool {
+    let _ = argon2id(pw, salt, t, m, p, len) else _ { return true }
+    return false
+}
+
+fn test_constant_time() {
+    let a = hex_list("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    check_true("ct_eq same", constant_time_eq(&a, &a.copy()))
+    check_true("ct_eq empty", constant_time_eq(&[], &[]))
+    check_true("ct_eq len mismatch", !constant_time_eq(&a, &[]))
+    check_true("ct_eq len 2 vs 3", !constant_time_eq(&repeat_byte(0, 2), &repeat_byte(0, 3)))
+    for i in 0..a.len() {
+        for bit in 0u8..8 {
+            let mut b = a.copy()
+            b[i] ^= 1u8 << bit
+            check_true("ct_eq bit flip", !constant_time_eq(&a, &b))
+        }
+    }
+    print("constant_time_eq: OK")
+}
+
+fn test_sha512() {
+    check_eq(
+        "sha512 empty",
+        &sha512_hex(&[]),
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+    )
+    check_eq(
+        "sha512 abc",
+        &sha512_hex(&to_bytes("abc")),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    )
+    let long896 = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    check_eq(
+        "sha512 896-bit",
+        &sha512_hex(&to_bytes(long896)),
+        "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+    )
+
+    // Streaming chunk sizes across block boundaries and non-mutating finish().
+    let msg = repeat_byte(0x61u8, 517)
+    let full = sha512(&msg)
+    for chunk in [1usize, 7, 111, 112, 113, 127, 128, 129, 255] {
+        let mut h = Sha512.new()
+        let mut pos = 0usize
+        while pos < msg.len() {
+            let mut piece: [u8] = []
+            let end = pos + chunk < msg.len() ? pos + chunk : msg.len()
+            for i in pos..end { piece.push(msg[i]) }
+            h.update(&piece)
+            pos = end
+        }
+        check_true("sha512 chunked", h.finish() == full)
+    }
+
+    let mut inc = Sha512.new()
+    check_true("sha512 inc empty", inc.finish() == sha512(&[]))
+    inc.update(&to_bytes("ab"))
+    let d1 = inc.finish()
+    let d2 = inc.finish()
+    check_true("sha512 finish idempotent", d1 == d2 && d1 == sha512(&to_bytes("ab")))
+    inc.update(&to_bytes("c"))
+    check_true("sha512 finish non-mutating", inc.finish() == sha512(&to_bytes("abc")))
+    print("sha512: OK")
+}
+
+fn test_hmac() {
+    let mut counted: [u8] = []
+    for i in 1u8..26 { counted.push(i) }
+    let tc7_a = "This is a test using a larger than block-size key and a larger than block-size data. "
+    let tc7_b = "The key needs to be hashed before being used by the HMAC algorithm."
+    let tc7_msg = to_bytes(&f"{tc7_a}{tc7_b}")
+
+    // RFC 4231 HMAC-SHA256 test cases 1-7
+    check_eq(
+        "hmac256 tc1",
+        &to_hex32(&hmac_sha256(&repeat_byte(0x0bu8, 20), &to_bytes("Hi There"))),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+    )
+    check_eq(
+        "hmac256 tc2",
+        &to_hex32(&hmac_sha256(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"))),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    )
+    check_eq(
+        "hmac256 tc3",
+        &to_hex32(&hmac_sha256(&repeat_byte(0xaau8, 20), &repeat_byte(0xddu8, 50))),
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+    )
+    check_eq(
+        "hmac256 tc4",
+        &to_hex32(&hmac_sha256(&counted, &repeat_byte(0xcdu8, 50))),
+        "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+    )
+    check_eq(
+        "hmac256 tc5",
+        &to_hex32(&hmac_sha256(&repeat_byte(0x0cu8, 20), &to_bytes("Test With Truncation"))),
+        "a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5",
+    )
+    check_eq(
+        "hmac256 tc6",
+        &to_hex32(
+            &hmac_sha256(
+                &repeat_byte(0xaau8, 131),
+                &to_bytes("Test Using Larger Than Block-Size Key - Hash Key First"),
+            ),
+        ),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+    )
+    check_eq(
+        "hmac256 tc7",
+        &to_hex32(&hmac_sha256(&repeat_byte(0xaau8, 131), &tc7_msg)),
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+    )
+
+    // RFC 4231 HMAC-SHA512 test cases 1-7
+    check_eq(
+        "hmac512 tc1",
+        &to_hex64(&hmac_sha512(&repeat_byte(0x0bu8, 20), &to_bytes("Hi There"))),
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+    )
+    check_eq(
+        "hmac512 tc2",
+        &to_hex64(&hmac_sha512(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"))),
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    )
+    check_eq(
+        "hmac512 tc3",
+        &to_hex64(&hmac_sha512(&repeat_byte(0xaau8, 20), &repeat_byte(0xddu8, 50))),
+        "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb",
+    )
+    check_eq(
+        "hmac512 tc4",
+        &to_hex64(&hmac_sha512(&counted, &repeat_byte(0xcdu8, 50))),
+        "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd",
+    )
+    check_eq(
+        "hmac512 tc5",
+        &to_hex64(&hmac_sha512(&repeat_byte(0x0cu8, 20), &to_bytes("Test With Truncation"))),
+        "415fad6271580a531d4179bc891d87a650188707922a4fbb36663a1eb16da008711c5b50ddd0fc235084eb9d3364a1454fb2ef67cd1d29fe6773068ea266e96b",
+    )
+    check_eq(
+        "hmac512 tc6",
+        &to_hex64(
+            &hmac_sha512(
+                &repeat_byte(0xaau8, 131),
+                &to_bytes("Test Using Larger Than Block-Size Key - Hash Key First"),
+            ),
+        ),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598",
+    )
+    check_eq(
+        "hmac512 tc7",
+        &to_hex64(&hmac_sha512(&repeat_byte(0xaau8, 131), &tc7_msg)),
+        "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58",
+    )
+
+    // Verify helpers
+    let t256 = hex_list("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    check_true(
+        "hmac256 verify ok",
+        hmac_sha256_verify(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"), &t256),
+    )
+    let mut bad256 = t256.copy()
+    bad256[31] ^= 1u8
+    check_true(
+        "hmac256 verify bad",
+        !hmac_sha256_verify(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"), &bad256),
+    )
+    check_true(
+        "hmac256 verify short",
+        !hmac_sha256_verify(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"), &[]),
+    )
+
+    let t512 = hex_list(
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    )
+    check_true(
+        "hmac512 verify ok",
+        hmac_sha512_verify(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"), &t512),
+    )
+    let mut bad512 = t512.copy()
+    bad512[0] ^= 0x80u8
+    check_true(
+        "hmac512 verify bad",
+        !hmac_sha512_verify(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"), &bad512),
+    )
+    print("hmac: OK")
+}
+
+fn test_hkdf() {
+    // RFC 5869 Test Case 1
+    let ikm1 = repeat_byte(0x0bu8, 22)
+    let salt1 = hex_list("000102030405060708090a0b0c")
+    let info1 = hex_list("f0f1f2f3f4f5f6f7f8f9")
+    let prk1 = hkdf_sha256_extract(&salt1, &ikm1)
+    check_eq(
+        "hkdf tc1 prk",
+        &to_hex32(&prk1),
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+    )
+    let okm1 = hkdf_sha256(&salt1, &ikm1, &info1, 42) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "hkdf tc1 okm",
+        &encode_hex(&okm1),
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+    )
+
+    // RFC 5869 Test Case 2
+    let mut ikm2: [u8] = []
+    for i in 0u8..0x50 { ikm2.push(i) }
+    let mut salt2: [u8] = []
+    for i in 0x60u8..0xb0 { salt2.push(i) }
+    let mut info2: [u8] = []
+    for i in 0xb0u16..0x100 { info2.push(i as u8) }
+    let prk2 = hkdf_sha256_extract(&salt2, &ikm2)
+    check_eq(
+        "hkdf tc2 prk",
+        &to_hex32(&prk2),
+        "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+    )
+    let okm2 = hkdf_sha256(&salt2, &ikm2, &info2, 82) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "hkdf tc2 okm",
+        &encode_hex(&okm2),
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+    )
+
+    // RFC 5869 Test Case 3 (empty salt and info)
+    let prk3 = hkdf_sha256_extract(&[], &ikm1)
+    check_eq(
+        "hkdf tc3 prk",
+        &to_hex32(&prk3),
+        "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+    )
+    let okm3 = hkdf_sha256(&[], &ikm1, &[], 42) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "hkdf tc3 okm",
+        &encode_hex(&okm3),
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+    )
+
+    // Edge cases: len = 0, len = 255 * 32 = 8160, len = 8161 fails.
+    let zero_okm = hkdf_sha256_expand(&prk1, &[], 0) else err {
+        fail_test(&err)
+        return
+    }
+    check_true("hkdf len 0", zero_okm.is_empty())
+    let max_okm = hkdf_sha256_expand(&prk1, &info1, 8160) else err {
+        fail_test(&err)
+        return
+    }
+    check_true("hkdf len 8160", max_okm.len() == 8160)
+    check_true("hkdf len 8161 rejected", hkdf_expand_fails(&prk1, &info1, 8161))
+    print("hkdf: OK")
+}
+
+fn test_chacha20_poly1305() {
+    // RFC 8439 Section 2.8.2 official AEAD test vector
+    let key = hex32("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    let nonce = hex12("070000004041424344454647")
+    let aad = hex_list("50515253c0c1c2c3c4c5c6c7")
+    let pt = to_bytes(
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.",
+    )
+    let expected_ct = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+    let expected_tag = "1ae10b594f09e26a7e902ecbd0600691"
+
+    let sealed = chacha20_poly1305_seal(&key, &nonce, &aad, &pt)
+    check_eq("aead rfc8439 seal", &encode_hex(&sealed), &f"{expected_ct}{expected_tag}")
+    let opened = chacha20_poly1305_open(&key, &nonce, &aad, &sealed) else err {
+        fail_test(&err)
+        return
+    }
+    check_true("aead rfc8439 open", opened == pt)
+
+    // Empty plaintext and empty AAD
+    let empty_sealed = chacha20_poly1305_seal(&key, &nonce, &[], &[])
+    check_true("aead empty len", empty_sealed.len() == 16)
+    let empty_opened = chacha20_poly1305_open(&key, &nonce, &[], &empty_sealed) else err {
+        fail_test(&err)
+        return
+    }
+    check_true("aead empty open", empty_opened.is_empty())
+
+    // Boundary-length plaintext and AAD round-trips across 16-byte and 64-byte boundaries
+    for pt_len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 300] {
+        let msg = repeat_byte(0x42u8, pt_len)
+        for aad_len in [0usize, 1, 15, 16, 17] {
+            let a = repeat_byte(0x21u8, aad_len)
+            let s = chacha20_poly1305_seal(&key, &nonce, &a, &msg)
+            check_true("aead boundary len", s.len() == pt_len + 16)
+            let o = chacha20_poly1305_open(&key, &nonce, &a, &s) else err {
+                fail_test(&err)
+                return
+            }
+            check_true("aead boundary round-trip", o == msg)
+        }
+    }
+
+    // Tampered ciphertext, tag, AAD, nonce, and short inputs rejected
+    let mut bad_ct = sealed.copy()
+    bad_ct[10] ^= 0x01u8
+    check_true("aead bad ct", aead_open_fails(&key, &nonce, &aad, &bad_ct))
+
+    let mut bad_tag = sealed.copy()
+    bad_tag[bad_tag.len() - 1] ^= 0x80u8
+    check_true("aead bad tag", aead_open_fails(&key, &nonce, &aad, &bad_tag))
+
+    let mut bad_aad = aad.copy()
+    bad_aad[0] ^= 0x01u8
+    check_true("aead bad aad", aead_open_fails(&key, &nonce, &bad_aad, &sealed))
+
+    let mut bad_nonce = nonce
+    bad_nonce[0] ^= 0x01u8
+    check_true("aead bad nonce", aead_open_fails(&key, &bad_nonce, &aad, &sealed))
+
+    for short_len in [0usize, 1, 15] {
+        check_true(
+            "aead short input",
+            aead_open_fails(&key, &nonce, &aad, &repeat_byte(0, short_len)),
+        )
+    }
+    print("chacha20_poly1305: OK")
+}
+
+fn test_x25519() {
+    // RFC 7748 Section 5.2 Test Vector 1
+    let s1 = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let u1 = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    check_eq(
+        "x25519 vec1",
+        &to_hex32(&x25519(&s1, &u1)),
+        "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+    )
+
+    // RFC 7748 Section 5.2 Test Vector 2
+    let s2 = hex32("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    let u2 = hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    check_eq(
+        "x25519 vec2",
+        &to_hex32(&x25519(&s2, &u2)),
+        "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+    )
+
+    // RFC 7748 Section 5.2 1-iteration and 1000-iteration vectors
+    let mut k = [0u8; 32]
+    k[0] = 9u8
+    let mut u = k
+    for iter in 0usize..1000 {
+        let next = x25519(&k, &u)
+        u = k
+        k = next
+        if iter == 0 {
+            check_eq(
+                "x25519 iter 1",
+                &to_hex32(&k),
+                "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+            )
+        }
+    }
+    check_eq(
+        "x25519 iter 1000",
+        &to_hex32(&k),
+        "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51",
+    )
+
+    // RFC 7748 Section 6.1 Alice / Bob Diffie-Hellman
+    let alice_sk = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let alice_pk = x25519_public_key(&alice_sk)
+    check_eq(
+        "x25519 alice pk",
+        &to_hex32(&alice_pk),
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    )
+    let bob_sk = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let bob_pk = x25519_public_key(&bob_sk)
+    check_eq(
+        "x25519 bob pk",
+        &to_hex32(&bob_pk),
+        "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    )
+    let shared_a = x25519_checked(&alice_sk, &bob_pk) else err {
+        fail_test(&err)
+        return
+    }
+    let shared_b = x25519_checked(&bob_sk, &alice_pk) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "x25519 dh shared",
+        &to_hex32(&shared_a),
+        "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+    )
+    check_true("x25519 dh symmetric", shared_a == shared_b)
+
+    // Bit 255 of u-coordinate must be masked per RFC 7748 Section 5
+    let mut bob_pk_hi = bob_pk
+    bob_pk_hi[31] |= 0x80u8
+    check_true("x25519 bit255 masked", x25519(&alice_sk, &bob_pk_hi) == shared_a)
+
+    // Low-order point rejection (u = 0 and u = 1)
+    let zero_pt = [0u8; 32]
+    check_true("x25519_checked zero low-order rejected", x25519_checked_fails(&alice_sk, &zero_pt))
+    let mut one_pt = [0u8; 32]
+    one_pt[0] = 1u8
+    check_true(
+        "x25519_checked order-4 low-order rejected",
+        x25519_checked_fails(&alice_sk, &one_pt),
+    )
+    print("x25519: OK")
+}
+
+fn test_ed25519() {
+    // RFC 8032 Section 7.1 TEST 1 (empty message)
+    let seed1 = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let pk1 = ed25519_public_key(&seed1)
+    check_eq(
+        "ed25519 t1 pk",
+        &to_hex32(&pk1),
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    )
+    let sig1 = ed25519_sign(&seed1, &[])
+    check_eq(
+        "ed25519 t1 sig",
+        &to_hex64(&sig1),
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    )
+    check_true("ed25519 t1 verify", ed25519_verify(&pk1, &[], &sig1))
+
+    // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+    let seed2 = hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pk2 = ed25519_public_key(&seed2)
+    check_eq(
+        "ed25519 t2 pk",
+        &to_hex32(&pk2),
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    )
+    let msg2 = hex_list("72")
+    let sig2 = ed25519_sign(&seed2, &msg2)
+    check_eq(
+        "ed25519 t2 sig",
+        &to_hex64(&sig2),
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    )
+    check_true("ed25519 t2 verify", ed25519_verify(&pk2, &msg2, &sig2))
+
+    // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82)
+    let seed3 = hex32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let pk3 = ed25519_public_key(&seed3)
+    check_eq(
+        "ed25519 t3 pk",
+        &to_hex32(&pk3),
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    )
+    let msg3 = hex_list("af82")
+    let sig3 = ed25519_sign(&seed3, &msg3)
+    check_eq(
+        "ed25519 t3 sig",
+        &to_hex64(&sig3),
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    )
+    check_true("ed25519 t3 verify", ed25519_verify(&pk3, &msg3, &sig3))
+
+    // RFC 8032 Section 7.1 TEST SHA(abc)
+    let seed4 = hex32("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+    let pk4 = ed25519_public_key(&seed4)
+    check_eq(
+        "ed25519 sha(abc) pk",
+        &to_hex32(&pk4),
+        "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+    )
+    let msg4_arr = sha512(&to_bytes("abc"))
+    let mut msg4: [u8] = []
+    for i in 0usize..64 { msg4.push(msg4_arr[i]) }
+    let sig4 = ed25519_sign(&seed4, &msg4)
+    check_eq(
+        "ed25519 sha(abc) sig",
+        &to_hex64(&sig4),
+        "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704",
+    )
+    check_true("ed25519 sha(abc) verify", ed25519_verify(&pk4, &msg4, &sig4))
+
+    // Reject tampered message, signature, and public key
+    check_true("ed25519 wrong msg", !ed25519_verify(&pk1, &to_bytes("x"), &sig1))
+    check_true("ed25519 wrong pk", !ed25519_verify(&pk2, &[], &sig1))
+    let mut bad_r = sig1
+    bad_r[0] ^= 1u8
+    check_true("ed25519 tampered R", !ed25519_verify(&pk1, &[], &bad_r))
+    let mut bad_s = sig1
+    bad_s[32] ^= 1u8
+    check_true("ed25519 tampered S", !ed25519_verify(&pk1, &[], &bad_s))
+
+    // Reject non-canonical S >= L (S + L would satisfy [S]B == [S+L]B if unchecked!)
+    let l_bytes = hex32("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+    let mut malleated = sig2
+    let mut carry = 0u16
+    for i in 0usize..32 {
+        let sum = (malleated[32 + i] as u16) + (l_bytes[i] as u16) + carry
+        malleated[32 + i] = sum as u8
+        carry = sum >> 8
+    }
+    check_true("ed25519 non-canonical S+L", !ed25519_verify(&pk2, &msg2, &malleated))
+    let mut eq_l = sig1
+    for i in 0usize..32 { eq_l[32 + i] = l_bytes[i] }
+    check_true("ed25519 S == L", !ed25519_verify(&pk1, &[], &eq_l))
+
+    // Reject non-canonical public key y >= p (y = 2^255 - 19 and y = 2^255 - 1)
+    let noncanon_p = hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    let noncanon_max = hex32("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    check_true("ed25519 pk y == p", !ed25519_verify(&noncanon_p, &[], &sig1))
+    check_true("ed25519 pk y == 2^255-1", !ed25519_verify(&noncanon_max, &[], &sig1))
+
+    // Reject non-canonical x == 0 with sign bit == 1 (y = 1, sign = 1)
+    let mut bad_zero_x = [0u8; 32]
+    bad_zero_x[0] = 1u8
+    bad_zero_x[31] = 0x80u8
+    check_true("ed25519 pk x=0 sign=1", !ed25519_verify(&bad_zero_x, &[], &sig1))
+
+    // Reject off-curve point (y = 2 has no square root for x^2)
+    let mut off_curve = [0u8; 32]
+    off_curve[0] = 2u8
+    check_true("ed25519 pk off-curve", !ed25519_verify(&off_curve, &[], &sig1))
+
+    // Multi-block message sign + verify round-trip
+    let long_msg = repeat_byte(0x5au8, 300)
+    let long_sig = ed25519_sign(&seed1, &long_msg)
+    check_true("ed25519 long msg verify", ed25519_verify(&pk1, &long_msg, &long_sig))
+
+    let parsed_sig1 = hex64(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    )
+    check_true("ed25519 parsed sig1", ed25519_verify(&pk1, &[], &parsed_sig1))
+    print("ed25519: OK")
+}
+
+fn test_pbkdf2() {
+    let dk1 = pbkdf2_hmac_sha256(&to_bytes("password"), &to_bytes("salt"), 1, 32) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "pbkdf2 c=1",
+        &encode_hex(&dk1),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+    )
+
+    let dk2 = pbkdf2_hmac_sha256(&to_bytes("password"), &to_bytes("salt"), 2, 32) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "pbkdf2 c=2",
+        &encode_hex(&dk2),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+    )
+
+    let dk3 = pbkdf2_hmac_sha256(&to_bytes("password"), &to_bytes("salt"), 4096, 32) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "pbkdf2 c=4096 dk=32",
+        &encode_hex(&dk3),
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+    )
+
+    let dk4 = pbkdf2_hmac_sha256(
+        &to_bytes("passwordPASSWORDpassword"),
+        &to_bytes("saltSALTsaltSALTsaltSALTsaltSALTsalt"),
+        4096,
+        40,
+    ) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "pbkdf2 c=4096 dk=40",
+        &encode_hex(&dk4),
+        "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9",
+    )
+
+    let dk5 = pbkdf2_hmac_sha256(&to_bytes("pass\0word"), &to_bytes("sa\0lt"), 4096, 16) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq("pbkdf2 embedded nul", &encode_hex(&dk5), "89b69d0516f829893c696226650a8687")
+
+    // Invalid parameters
+    check_true("pbkdf2 iter=0 fails", pbkdf2_fails(&to_bytes("password"), &to_bytes("salt"), 0, 32))
+    check_true(
+        "pbkdf2 out_len=0 fails",
+        pbkdf2_fails(&to_bytes("password"), &to_bytes("salt"), 1, 0),
+    )
+    print("pbkdf2: OK")
+}
+
+fn test_argon2id() {
+    // RFC 9106 Section 5.3 parameters (p=4, T=32, m=32 KiB, t=3, v=19, password=32x0x01, salt=16x0x02, no secret/ad)
+    let pw = repeat_byte(0x01u8, 32)
+    let salt = repeat_byte(0x02u8, 16)
+    let tag1 = argon2id(&pw, &salt, 3, 32, 4, 32) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "argon2id rfc9106 5.3",
+        &encode_hex(&tag1),
+        "03aab965c12001c9d7d0d2de33192c0494b684bb148196d73c1df1acaf6d0c2e",
+    )
+
+    // Single-lane vector (p=1, m=64 KiB, t=2)
+    let tag2 = argon2id(&to_bytes("password"), &to_bytes("somesalt"), 2, 64, 1, 32) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "argon2id p=1 m=64 t=2",
+        &encode_hex(&tag2),
+        "16a1a498734609dd01456da406de9f3d9da93e6c86c300a12fc1465214ce4922",
+    )
+
+    // Multi-block H' output (out_len = 80 > 64)
+    let tag3 = argon2id(&to_bytes("password"), &to_bytes("somesalt"), 2, 64, 1, 80) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "argon2id out_len=80",
+        &encode_hex(&tag3),
+        "0ec3a545a479a0928df9390e3ef494925fafdb7aefb1ecf8e1a2de9a452a3b93b64254f3fae7b07446c732903eb1072c2d145046f578e23bbaae839e35694f9d2a677cba2129c41ef2625a82c444d481",
+    )
+
+    // Multi-address-block segment (m=1024 KiB, p=1, t=2 -> seg_len=256 > 128)
+    let tag4 = argon2id(&to_bytes("password"), &to_bytes("somesalt1234"), 2, 1024, 1, 32) else err {
+        fail_test(&err)
+        return
+    }
+    check_eq(
+        "argon2id m=1024 seg_len=256",
+        &encode_hex(&tag4),
+        "b5520f67aebbc72840a09258aeb98dcf69d49233412cdb8aa40d8ae69c88c6c0",
+    )
+
+    // Parameter validation errors
+    check_true("argon2id t=0 fails", argon2_fails(&pw, &salt, 0, 32, 1, 32))
+    check_true("argon2id p=0 fails", argon2_fails(&pw, &salt, 1, 32, 0, 32))
+    check_true("argon2id m < 8*p fails", argon2_fails(&pw, &salt, 1, 31, 4, 32))
+    check_true("argon2id out_len < 4 fails", argon2_fails(&pw, &salt, 1, 32, 1, 3))
+    check_true("argon2id salt < 8 fails", argon2_fails(&pw, &to_bytes("short7!"), 1, 32, 1, 32))
+    print("argon2id: OK")
+}
+
+fn main() {
+    test_constant_time()
+    test_sha512()
+    test_hmac()
+    test_hkdf()
+    test_chacha20_poly1305()
+    test_x25519()
+    test_ed25519()
+    test_pbkdf2()
+    test_argon2id()
+    print("ALL CRYPTO TESTS PASSED")
+}
+
+//> constant_time_eq: OK
+//> sha512: OK
+//> hmac: OK
+//> hkdf: OK
+//> chacha20_poly1305: OK
+//> x25519: OK
+//> ed25519: OK
+//> pbkdf2: OK
+//> argon2id: OK
+//> ALL CRYPTO TESTS PASSED

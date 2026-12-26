@@ -118,8 +118,8 @@ class Case:
     # Lists that are written out
     def lit(g,item,n=None,steps=True):
         """A new list. All items are plain values, or some of them are worked out. With `steps`, an item can also change a variable
-        or leave the loop, before the next item is worked out."""
-        r=g.r; n=r.choice([0,1,1,2,2,3,3,4,5,8,17]) if n is None else n; plain=r.random()<.35
+        or leave the loop, before the next item is worked out. The items often use the same variable, so their order matters."""
+        r=g.r; same=r.choice(g.ints); pick=lambda: same if r.random()<.75 else r.choice(g.ints); n=r.choice([0,1,1,2,2,3,3,4,5,8,17]) if n is None else n; plain=r.random()<.35
         def one(d):
             k=r.random()
             if plain or k<.45:
@@ -131,12 +131,12 @@ class Case:
         def one_(T):
             k=r.random() if steps else 1; make={'int':g.int_,'float':g.float_,'bool':g.bool_,'u8':g.byte}[T]; t,f=make() if T=='u8' else make(1)
             if k<.25:
-                x=r.choice(g.ints); v=r.randint(1,9); step=lambda E:E.__setitem__(x,rem(num(E[x]+v),1009))
+                x=pick(); v=r.randint(1,9); step=lambda E:E.__setitem__(x,rem(num(E[x]+v),1009))
                 if T=='int' and r.random()<.5: return f'next(&mut {x}, {v})',lambda E:(step(E),E[x])[1]
                 if T=='int' and r.random()<.5: return f'{{ {x} = ({x} + {v}) % 1009; {x} }}',lambda E:(step(E),E[x])[1]
                 return f'{{ {x} = ({x} + {v}) % 1009; {t} }}',lambda E:(step(E),f(E))[1]
-            if k<.4 and T=='int': x=r.choice(g.ints); return x,lambda E:E[x]
-            if k<.45 and g.loops:
+            if k<.45 and T=='int': x=pick(); return x,lambda E:E[x]
+            if k<.5 and g.loops:
                 c,w=g.bool_(1); y,x=r.choice([('break',Break),('continue',Next),('return b',Out)])
                 def go(E):
                     if w(E): raise x

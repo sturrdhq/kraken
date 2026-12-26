@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ast::Item;
-use crate::diagnostics::ColorMode;
-use crate::{ir, lexer, modules, parallel_build, parser};
+use crate::diagnostics::{ColorMode, Failure, why};
+use crate::{ir, lexer, modules, parallel_build, parser, print_usage, unknown_option};
 
 struct Options {
     paths: Vec<String>,
@@ -30,14 +30,15 @@ pub fn run(args: &[String]) {
     let started = Instant::now();
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut unreadable = 0usize;
     let mut compile_errors = 0usize;
 
     for (path, is_explicit) in &candidates {
         let test_names = match find_test_names(path) {
             Ok(names) => names,
             Err(err) => {
-                eprintln!("error: could not read `{path}`: {err}");
-                compile_errors += 1;
+                eprint!("{}", Failure::unreadable(path, &err).render());
+                unreadable += 1;
                 continue;
             }
         };
@@ -75,8 +76,8 @@ pub fn run(args: &[String]) {
         let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("error: could not read `{path}`: {err}");
-                compile_errors += 1;
+                eprint!("{}", Failure::unreadable(path, &err).render());
+                unreadable += 1;
                 continue;
             }
         };
@@ -100,7 +101,7 @@ pub fn run(args: &[String]) {
         let module = ir::lower_tests(&program, &registry);
         if let Err(errs) = ir::verify(&module) {
             for e in errs {
-                eprintln!("internal IR error in `{path}`: {e}");
+                eprintln!("error: internal IR error in `{path}`: {e}");
             }
             compile_errors += 1;
             continue;
@@ -108,7 +109,7 @@ pub fn run(args: &[String]) {
 
         let check_overflow = !opts.release;
         let tmp_bin = temp_binary_path();
-        if let Err(err) = parallel_build::build_native(
+        if let Err(mut err) = parallel_build::build_native(
             &module,
             &registry,
             &tmp_bin,
@@ -117,7 +118,8 @@ pub fn run(args: &[String]) {
             true,
             false,
         ) {
-            eprintln!("error: failed to compile tests in `{path}`: {err}");
+            err.message = format!("could not compile tests in `{path}`: {}", err.message);
+            eprint!("{}", err.render());
             compile_errors += 1;
             continue;
         }
@@ -160,7 +162,7 @@ pub fn run(args: &[String]) {
                     failed += 1;
                     let label = color.error("FAIL");
                     println!("  {label}  {path} :: {name} ({elapsed})");
-                    println!("        failed to run test binary: {err}");
+                    println!("        could not run test program: {}", why(&err));
                 }
             }
         }
@@ -168,20 +170,23 @@ pub fn run(args: &[String]) {
     }
 
     let total_elapsed = format_duration(started.elapsed());
-    if passed + failed == 0 && compile_errors == 0 {
-        println!("0 passed, 0 failed ({total_elapsed})");
+    if passed + failed + unreadable + compile_errors == 0 {
+        match &opts.filter {
+            Some(filter) => println!("no tests matched filter `{filter}`"),
+            None => println!("no tests found"),
+        }
         return;
     }
     println!();
-    if compile_errors > 0 {
-        let noun = if compile_errors == 1 { "file" } else { "files" };
-        println!(
-            "{passed} passed, {failed} failed, {compile_errors} {noun} failed to compile ({total_elapsed})"
-        );
-    } else {
-        println!("{passed} passed, {failed} failed ({total_elapsed})");
+    let mut summary = format!("{passed} passed, {failed} failed");
+    for (files, what) in [(unreadable, "could not be read"), (compile_errors, "failed to compile")] {
+        if files > 0 {
+            let noun = if files == 1 { "file" } else { "files" };
+            summary.push_str(&format!(", {files} {noun} {what}"));
+        }
     }
-    if failed > 0 || compile_errors > 0 {
+    println!("{summary} ({total_elapsed})");
+    if failed + unreadable + compile_errors > 0 {
         process::exit(1);
     }
 }
@@ -197,7 +202,8 @@ fn parse_args(args: &[String]) -> Options {
         match args[i].as_str() {
             "--filter" | "-f" => {
                 if i + 1 >= args.len() {
-                    eprintln!("error: `{}` requires a pattern", args[i]);
+                    let message = format!("`{}` requires a pattern", args[i]);
+                    eprint!("{}", Failure::new("missing-value", message).render());
                     process::exit(1);
                 }
                 filter = Some(args[i + 1].clone());
@@ -220,13 +226,11 @@ fn parse_args(args: &[String]) -> Options {
                 i += 1;
             }
             "-h" | "--help" => {
-                eprintln!("usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]");
+                print_usage("test");
                 process::exit(0);
             }
             flag if flag.starts_with('-') => {
-                eprintln!(
-                    "error: unknown option `{flag}`\nusage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]"
-                );
+                eprint!("{}", unknown_option("test", flag).render());
                 process::exit(1);
             }
             path => {

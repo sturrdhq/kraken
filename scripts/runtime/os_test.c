@@ -12,6 +12,7 @@
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
+ *   os_test more_files   exec and threads again, after raising the limit of open files
  *   os_test random       random bytes
  *   os_test closed       run a program while files 0, 1 and 2 are closed
  *   os_test interrupts   run fs and exec again while signals keep coming in
@@ -479,6 +480,8 @@ static void fs_remove_all(void) {
         KrStrView path = lit(good[i][0]);
         CHECK(kr_fs_may_remove_all(&path) == 0 && kr_strview_eq(path, lit(good[i][1])), "a normal path");
     }
+    KrStrView zero = {(const uint8_t*)"a\0/..", 5};
+    CHECK(kr_fs_may_remove_all(&zero) == KR_ERR_ZERO_BYTE, "a zero byte in a name");
 
     make_tree("keep");
     make_tree("tree");
@@ -512,6 +515,9 @@ static void fs_remove_all(void) {
         CHECK(chmod("tree/a/b", 0700) == 0 && access("tree/a/b/file", F_OK) == 0, "chmod");
         /* Empty, so nobody has to look into it. */
         CHECK(kr_fs_make_folder(lit("tree/empty")) == 0 && chmod("tree/empty", 0) == 0, "chmod");
+        /* Or nobody may go into it. */
+        CHECK(kr_fs_make_folder(lit("tree/seen")) == 0 && chmod("tree/seen", 0400) == 0, "chmod");
+        CHECK(kr_fs_make_folder(lit("tree/a/seen")) == 0 && chmod("tree/a/seen", 0600) == 0, "chmod");
         CHECK(kr_fs_remove_all(lit("tree")) == 0 && access("tree", F_OK) != 0, "remove everything");
         CHECK(kr_fs_make_folder(lit("empty")) == 0 && chmod("empty", 0) == 0, "chmod");
         CHECK(kr_fs_remove_all(lit("empty")) == 0 && access("empty", F_OK) != 0, "remove everything");
@@ -745,6 +751,10 @@ static int child(const char* what, int argc, char** argv) {
         for (int fd = 0; fd < 1024; fd++) {
             if (fcntl(fd, F_GETFD) != -1) put_number(fd);
         }
+    } else if (strcmp(what, "limit") == 0) {
+        struct rlimit r;
+        CHECK(getrlimit(RLIMIT_NOFILE, &r) == 0, "getrlimit");
+        printf("%llu %llu", (unsigned long long)r.rlim_cur, (unsigned long long)r.rlim_max);
     } else if (strcmp(what, "signals") == 0) {
         sigset_t blocked;
         sigprocmask(SIG_BLOCK, NULL, &blocked);
@@ -1163,6 +1173,48 @@ static void threads(void) {
     CHECK(open_files() == before, "a file was left open");
 }
 
+/* ---- more_files ---- */
+
+/* On macOS, ThreadSanitizer itself can get stuck if one thread calls `fork` while others run,
+ * also in a program that has nothing to do with this one. */
+#define FORK_CAN_HANG false
+#if defined(__APPLE__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#undef FORK_CAN_HANG
+#define FORK_CAN_HANG true
+#endif
+#endif
+
+static void check_limit(const struct rlimit* wanted) {
+    char text[64];
+    snprintf(text, sizeof(text), "%llu %llu", (unsigned long long)wanted->rlim_cur,
+             (unsigned long long)wanted->rlim_max);
+    KrExecDone d = run("limit", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && is(d.out, text), "the limit of the other program");
+    kr_exec_done_drop(&d);
+}
+
+/* This program can open more files, but the ones it starts get the limit from before. They
+ * then start in another way, so everything else has to work again. */
+static void more_files(void) {
+    struct rlimit few;
+    struct rlimit now;
+    CHECK(getrlimit(RLIMIT_NOFILE, &few) == 0, "getrlimit");
+    few.rlim_cur = 200;
+    CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0, "setrlimit");
+    check_limit(&few);
+    kr_sys_more_files();
+    CHECK(getrlimit(RLIMIT_NOFILE, &now) == 0, "getrlimit");
+    CHECK(now.rlim_cur >= 10240 && now.rlim_max == few.rlim_max, "more files");
+    if (now.rlim_max >= KR_SYS_FILES_MOST) CHECK(now.rlim_cur > 65536, "as many as possible");
+    check_limit(&few);
+    exec_all();
+    if (!FORK_CAN_HANG) threads();
+    check_limit(&few);
+    struct rlimit after;
+    CHECK(getrlimit(RLIMIT_NOFILE, &after) == 0 && after.rlim_cur == now.rlim_cur, "it did not change");
+}
+
 /* ---- Random bytes ---- */
 
 #define IDS 4096
@@ -1282,6 +1334,75 @@ static void hostname(void) {
     kr_str_drop(&name);
 }
 
+#if defined(__linux__)
+static void small_file(const char* name, const char* text) {
+    char folder[200];
+    snprintf(folder, sizeof(folder), "%s", name);
+    for (char* c = strchr(folder, '/'); c != NULL; c = strchr(c + 1, '/')) {
+        *c = 0;
+        CHECK(mkdir(folder, 0700) == 0 || errno == EEXIST, "folder");
+        *c = '/';
+    }
+    FILE* f = fopen(name, "w");
+    CHECK(f != NULL && fputs(text, f) >= 0 && fclose(f) == 0, "file");
+}
+
+static int64_t limit_of(const char* mine) {
+    small_file("mine", mine);
+    return kr_os_cpu_limit("groups", "mine");
+}
+
+/* The limits of a container, in the two ways that Linux has for it. */
+static void cpu_limits(void) {
+    const int64_t none = INT64_MAX;
+    int next = dup(0);
+    CHECK(next > 0 && close(next) == 0, "the next number of a file");
+    CHECK(kr_os_cpu_limit("groups", "nothing") == none, "a system without groups");
+    CHECK(limit_of("") == none && limit_of("0::") == none && limit_of("\n\n0:\n:") == none, "no group");
+    CHECK(limit_of("0::/a/b\n") == none, "no files");
+    /* v2 */
+    small_file("groups/a/b/cpu.max", "max 100000\n");
+    CHECK(limit_of("0::/a/b\n") == none, "no limit");
+    small_file("groups/a/cpu.max", "350000 100000\n");
+    CHECK(limit_of("0::/a/b\n") == 3, "the group around it, rounded down");
+    CHECK(limit_of("0::/a/gone/too\n") == 3, "a group that is not there");
+    CHECK(limit_of("0::/other\n") == none, "another group");
+    small_file("groups/a/b/cpu.max", "50000 100000\n");
+    CHECK(limit_of("0::/a/b\n") == 0 && limit_of("0::/a\n") == 3, "less than one");
+    small_file("groups/a/b/cpu.max", "800000 100000");
+    CHECK(limit_of("0::/a/b") == 3, "the least of them, without the end of the line");
+    small_file("groups/cpu.max", "200000 100000\n");
+    CHECK(limit_of("0::/a/b\n") == 2 && limit_of("0::/\n") == 2, "the first group");
+    const char* const bad[] = {"", "\n", "100000", "100000 0", "0 100000", "-5 100000", "100000 -1", "x y"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        small_file("groups/bad/cpu.max", bad[i]);
+        CHECK(limit_of("0::/bad\n") == 2, "a file that says nothing");
+    }
+    /* v1 */
+    const char* both = "7:cpuset:/a\n4:cpu,cpuacct:/c/d\n0::/a/b\n";
+    small_file("groups/cpu,cpuacct/c/d/cpu.cfs_quota_us", "-1\n");
+    small_file("groups/cpu,cpuacct/c/d/cpu.cfs_period_us", "100000\n");
+    CHECK(limit_of(both) == none, "v1 has the processors, and no limit");
+    small_file("groups/cpu,cpuacct/c/cpu.cfs_quota_us", "590000\n");
+    CHECK(limit_of(both) == none, "only one of the files");
+    small_file("groups/cpu,cpuacct/c/cpu.cfs_period_us", "100000\n");
+    CHECK(limit_of(both) == 5, "v1, the group around it");
+    CHECK(limit_of("0::/a/b\n4:cpuacct,cpu:/c/d\n") == 5, "in another order");
+    CHECK(limit_of("4:cpuset,cpuacct:/c/d\n0::/a/b\n") == 2, "names that only start in the same way");
+    small_file("groups/cpu/c/cpu.cfs_quota_us", "400000\n");
+    small_file("groups/cpu/c/cpu.cfs_period_us", "100000\n");
+    CHECK(limit_of(both) == 4, "the usual name comes first");
+    /* A name that is too long must not become another one. */
+    char name[5000];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    memcpy(name, "0::/", 4);
+    CHECK(limit_of(name) == none, "a very long name");
+    int fd = dup(0);
+    CHECK(fd == next && close(fd) == 0, "no file was left open");
+}
+#endif
+
 static void here(void) {
     environment();
     hostname();
@@ -1338,6 +1459,7 @@ static void here(void) {
     CPU_ZERO(&set);
     CPU_SET(one, &set);
     CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && kr_os_cpu_count() == 1, "only one");
+    cpu_limits();
 #endif
 }
 
@@ -1349,6 +1471,7 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "fs") == 0) fs();
     else if (strcmp(mode, "clock") == 0) clocks();
     else if (strcmp(mode, "exec") == 0) exec_all();
+    else if (strcmp(mode, "more_files") == 0) more_files();
     else if (strcmp(mode, "random") == 0) random_all();
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();

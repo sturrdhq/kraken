@@ -1,0 +1,583 @@
+/// Derives `out_len` bytes using RFC 9106 Argon2id (version 0x13).
+///
+/// Validates all parameters before allocating memory:
+/// - `time_cost >= 1`
+/// - `parallelism >= 1` (and at most 16777215)
+/// - `memory_kib >= 8 * parallelism`
+/// - `out_len >= 4`
+/// - `salt.len() >= 8`
+///
+/// Recommended OWASP baseline for password hashing: `time_cost = 2`, `memory_kib = 19456` (19 MiB),
+/// `parallelism = 1`, `out_len = 32`.
+pub fn argon2id(
+    password: &[u8],
+    salt: &[u8],
+    time_cost: u32,
+    memory_kib: u32,
+    parallelism: u32,
+    out_len: usize,
+) -> [u8] fails str {
+    if time_cost < 1 { fail str("argon2id: time_cost must be at least 1") }
+    if parallelism < 1 || parallelism > 0x00ff_ffffu32 {
+        fail str("argon2id: parallelism must be between 1 and 16777215")
+    }
+    if (memory_kib as u64) < (8u64 * parallelism as u64) {
+        fail str("argon2id: memory_kib must be at least 8 * parallelism")
+    }
+    if out_len < 4 || out_len > 0xffff_ffffusize {
+        fail str("argon2id: out_len must be between 4 and 4294967295")
+    }
+    if salt.len() < 8 || salt.len() > 0xffff_ffffusize {
+        fail str("argon2id: salt length must be at least 8 bytes")
+    }
+    if password.len() > 0xffff_ffffusize { fail str("argon2id: password is too long") }
+
+    let lanes = parallelism as usize
+    let sync_blocks = 4 * lanes
+    let m_prime = (memory_kib as usize / sync_blocks) * sync_blocks
+    let lane_len = m_prime / lanes
+    let seg_len = lane_len / 4
+
+    // Compute initial 64-byte hash H_0 (RFC 9106 Section 3.2).
+    let mut h0_hasher = Blake2b.new(64)
+    h0_hasher.update_le32(parallelism)
+    h0_hasher.update_le32(out_len as u32)
+    h0_hasher.update_le32(memory_kib)
+    h0_hasher.update_le32(time_cost)
+    h0_hasher.update_le32(0x13u32)
+    h0_hasher.update_le32(2u32)
+    h0_hasher.update_le32(password.len() as u32)
+    h0_hasher.update(password)
+    h0_hasher.update_le32(salt.len() as u32)
+    h0_hasher.update(salt)
+    h0_hasher.update_le32(0u32)
+    h0_hasher.update_le32(0u32)
+    let h0 = h0_hasher.finish()
+
+    // Allocate the entire memory matrix once as m_prime blocks of 128 u64s (1 KiB each).
+    let mut mem: [[u64; 128]] = []
+    for _ in 0..m_prime { mem.push([0u64; 128]) }
+
+    // Initialize the first two blocks of every lane via H'(1024, H_0 || LE32(0/1) || LE32(lane)).
+    let mut seed72 = [0u8; 72]
+    for i in 0usize..64 { seed72[i] = h0[i] }
+    for lane in 0..lanes {
+        let base = lane * lane_len
+        store_le32_72(&mut seed72, 68, lane as u32)
+
+        store_le32_72(&mut seed72, 64, 0u32)
+        argon2_h_prime_1024(&seed72, &mut mem[base])
+
+        store_le32_72(&mut seed72, 64, 1u32)
+        argon2_h_prime_1024(&seed72, &mut mem[base + 1])
+    }
+
+    // Fill passes and slices in RFC 9106 order.
+    let mut r_blk = [0u64; 128]
+    let mut z_blk = [0u64; 128]
+    let mut addr_blk = [0u64; 128]
+    let mut input_blk = [0u64; 128]
+
+    for pass in 0..time_cost as usize {
+        for slice in 0usize..4 {
+            let data_independent = pass == 0 && slice < 2
+            let start_idx = (pass == 0 && slice == 0) ? 2usize : 0usize
+            let start_pos = (pass == 0 || slice == 3) ? 0usize : (slice + 1) * seg_len
+
+            for lane in 0..lanes {
+                if data_independent {
+                    for k in 0usize..128 { input_blk[k] = 0u64 }
+                    input_blk[0] = pass as u64
+                    input_blk[1] = lane as u64
+                    input_blk[2] = slice as u64
+                    input_blk[3] = m_prime as u64
+                    input_blk[4] = time_cost as u64
+                    input_blk[5] = 2u64
+                    input_blk[6] = 0u64
+                    if pass == 0 && slice == 0 {
+                        argon2_next_addresses(&mut addr_blk, &mut input_blk)
+                    }
+                }
+
+                let lane_base = lane * lane_len
+                let mut cur_col = slice * seg_len + start_idx
+                let mut prev_col = cur_col == 0 ? lane_len - 1 : cur_col - 1
+
+                for index in start_idx..seg_len {
+                    let pseudo_rand = if data_independent {
+                        if index % 128 == 0 {
+                            argon2_next_addresses(&mut addr_blk, &mut input_blk)
+                        }
+                        addr_blk[index % 128]
+                    } else {
+                        mem[lane_base + prev_col][0]
+                    }
+
+                    let j1 = (pseudo_rand & 0xffff_ffffu64) as u32
+                    let j2 = (pseudo_rand >> 32) as u32
+                    let ref_lane = (pass == 0 && slice == 0) ? lane : (j2 as usize % lanes)
+                    let same_lane = ref_lane == lane
+
+                    let ref_area_size = if pass == 0 {
+                        if slice == 0 {
+                            index - 1
+                        } else if same_lane {
+                            slice * seg_len + index - 1
+                        } else {
+                            slice * seg_len - (index == 0 ? 1usize : 0usize)
+                        }
+                    } else if same_lane {
+                        lane_len - seg_len + index - 1
+                    } else {
+                        lane_len - seg_len - (index == 0 ? 1usize : 0usize)
+                    }
+
+                    let x = (j1 as u64).wrapping_mul(j1 as u64) >> 32
+                    let y = (ref_area_size as u64).wrapping_mul(x) >> 32
+                    let rel_pos = (ref_area_size as u64 - 1 - y) as usize
+                    let ref_col = (start_pos + rel_pos) % lane_len
+
+                    let prev_idx = lane_base + prev_col
+                    let ref_idx = ref_lane * lane_len + ref_col
+                    let cur_idx = lane_base + cur_col
+
+                    argon2_xor_blocks(&mem, prev_idx, ref_idx, &mut r_blk, &mut z_blk)
+                    argon2_permute(&mut z_blk)
+
+                    let dst = &mut mem[cur_idx]
+                    if pass == 0 {
+                        for k in 0usize..128 { dst[k] = r_blk[k] ^ z_blk[k] }
+                    } else {
+                        for k in 0usize..128 { dst[k] ^= r_blk[k] ^ z_blk[k] }
+                    }
+
+                    prev_col = cur_col
+                    cur_col += 1
+                }
+            }
+        }
+    }
+
+    // Finalize: XOR the last block of every lane and apply H'(out_len, C).
+    let mut final_blk = mem[lane_len - 1]
+    for lane in 1..lanes {
+        let src = &mem[lane * lane_len + lane_len - 1]
+        for k in 0usize..128 { final_blk[k] ^= src[k] }
+    }
+
+    let mut final_bytes = [0u8; 1024]
+    for k in 0usize..128 {
+        let w = final_blk[k]
+        let off = k * 8
+        final_bytes[off] = w as u8
+        final_bytes[off + 1] = (w >> 8) as u8
+        final_bytes[off + 2] = (w >> 16) as u8
+        final_bytes[off + 3] = (w >> 24) as u8
+        final_bytes[off + 4] = (w >> 32) as u8
+        final_bytes[off + 5] = (w >> 40) as u8
+        final_bytes[off + 6] = (w >> 48) as u8
+        final_bytes[off + 7] = (w >> 56) as u8
+    }
+    return argon2_h_prime_bytes(&final_bytes, out_len)
+}
+
+fn store_le32_72(buf: &mut [u8; 72], off: usize, val: u32) {
+    buf[off] = val as u8
+    buf[off + 1] = (val >> 8) as u8
+    buf[off + 2] = (val >> 16) as u8
+    buf[off + 3] = (val >> 24) as u8
+}
+
+fn argon2_xor_blocks(
+    mem: &[[u64; 128]],
+    a: usize,
+    b: usize,
+    r_out: &mut [u64; 128],
+    z_out: &mut [u64; 128],
+) {
+    let pa = &mem[a]
+    let pb = &mem[b]
+    for i in 0usize..128 {
+        let x = pa[i] ^ pb[i]
+        r_out[i] = x
+        z_out[i] = x
+    }
+}
+
+fn argon2_next_addresses(addr: &mut [u64; 128], input: &mut [u64; 128]) {
+    input[6] = input[6].wrapping_add(1)
+    let mut tmp = *input
+    argon2_permute(&mut tmp)
+    for i in 0usize..128 { tmp[i] ^= input[i] }
+    for i in 0usize..128 { addr[i] = tmp[i] }
+    argon2_permute(addr)
+    for i in 0usize..128 { addr[i] ^= tmp[i] }
+}
+
+fn blamka_g(a: &mut u64, b: &mut u64, c: &mut u64, d: &mut u64) {
+    let mut va = *a
+    let mut vb = *b
+    let mut vc = *c
+    let mut vd = *d
+
+    let mut m = (va & 0xffff_ffffu64).wrapping_mul(vb & 0xffff_ffffu64)
+    va = va.wrapping_add(vb).wrapping_add(m.wrapping_mul(2))
+    let mut t = vd ^ va
+    vd = (t >> 32) | (t << 32)
+
+    m = (vc & 0xffff_ffffu64).wrapping_mul(vd & 0xffff_ffffu64)
+    vc = vc.wrapping_add(vd).wrapping_add(m.wrapping_mul(2))
+    t = vb ^ vc
+    vb = (t >> 24) | (t << 40)
+
+    m = (va & 0xffff_ffffu64).wrapping_mul(vb & 0xffff_ffffu64)
+    va = va.wrapping_add(vb).wrapping_add(m.wrapping_mul(2))
+    t = vd ^ va
+    vd = (t >> 16) | (t << 48)
+
+    m = (vc & 0xffff_ffffu64).wrapping_mul(vd & 0xffff_ffffu64)
+    vc = vc.wrapping_add(vd).wrapping_add(m.wrapping_mul(2))
+    t = vb ^ vc
+    vb = (t >> 63) | (t << 1)
+
+    *a = va
+    *b = vb
+    *c = vc
+    *d = vd
+}
+
+fn argon2_p_block16(v: &mut [u64; 16]) {
+    let mut v0 = v[0]
+    let mut v1 = v[1]
+    let mut v2 = v[2]
+    let mut v3 = v[3]
+    let mut v4 = v[4]
+    let mut v5 = v[5]
+    let mut v6 = v[6]
+    let mut v7 = v[7]
+    let mut v8 = v[8]
+    let mut v9 = v[9]
+    let mut v10 = v[10]
+    let mut v11 = v[11]
+    let mut v12 = v[12]
+    let mut v13 = v[13]
+    let mut v14 = v[14]
+    let mut v15 = v[15]
+
+    blamka_g(&mut v0, &mut v4, &mut v8, &mut v12)
+    blamka_g(&mut v1, &mut v5, &mut v9, &mut v13)
+    blamka_g(&mut v2, &mut v6, &mut v10, &mut v14)
+    blamka_g(&mut v3, &mut v7, &mut v11, &mut v15)
+
+    blamka_g(&mut v0, &mut v5, &mut v10, &mut v15)
+    blamka_g(&mut v1, &mut v6, &mut v11, &mut v12)
+    blamka_g(&mut v2, &mut v7, &mut v8, &mut v13)
+    blamka_g(&mut v3, &mut v4, &mut v9, &mut v14)
+
+    v[0] = v0
+    v[1] = v1
+    v[2] = v2
+    v[3] = v3
+    v[4] = v4
+    v[5] = v5
+    v[6] = v6
+    v[7] = v7
+    v[8] = v8
+    v[9] = v9
+    v[10] = v10
+    v[11] = v11
+    v[12] = v12
+    v[13] = v13
+    v[14] = v14
+    v[15] = v15
+}
+
+fn argon2_permute(z: &mut [u64; 128]) {
+    let mut tmp = [0u64; 16]
+    // Row-wise P across 8 rows of 16 u64s.
+    for row in 0usize..8 {
+        let b = row * 16
+        for i in 0usize..16 { tmp[i] = z[b + i] }
+        argon2_p_block16(&mut tmp)
+        for i in 0usize..16 { z[b + i] = tmp[i] }
+    }
+
+    // Column-wise P across 8 columns of 8 16-byte registers.
+    for col in 0usize..8 {
+        let b = col * 2
+        tmp[0] = z[b]
+        tmp[1] = z[b + 1]
+        tmp[2] = z[b + 16]
+        tmp[3] = z[b + 17]
+        tmp[4] = z[b + 32]
+        tmp[5] = z[b + 33]
+        tmp[6] = z[b + 48]
+        tmp[7] = z[b + 49]
+        tmp[8] = z[b + 64]
+        tmp[9] = z[b + 65]
+        tmp[10] = z[b + 80]
+        tmp[11] = z[b + 81]
+        tmp[12] = z[b + 96]
+        tmp[13] = z[b + 97]
+        tmp[14] = z[b + 112]
+        tmp[15] = z[b + 113]
+        argon2_p_block16(&mut tmp)
+        z[b] = tmp[0]
+        z[b + 1] = tmp[1]
+        z[b + 16] = tmp[2]
+        z[b + 17] = tmp[3]
+        z[b + 32] = tmp[4]
+        z[b + 33] = tmp[5]
+        z[b + 48] = tmp[6]
+        z[b + 49] = tmp[7]
+        z[b + 64] = tmp[8]
+        z[b + 65] = tmp[9]
+        z[b + 80] = tmp[10]
+        z[b + 81] = tmp[11]
+        z[b + 96] = tmp[12]
+        z[b + 97] = tmp[13]
+        z[b + 112] = tmp[14]
+        z[b + 113] = tmp[15]
+    }
+}
+
+/// Computes Argon2 H'(1024, seed72) directly into a 128-word block with zero heap allocations.
+fn argon2_h_prime_1024(seed72: &[u8; 72], out: &mut [u64; 128]) {
+    let mut h = Blake2b.new(64)
+    h.update_le32(1024u32)
+    h.update_fixed72(seed72)
+    let mut v = h.finish()
+
+    // r = ceil(1024 / 32) - 2 = 30 intermediate 32-byte slices, then 64 bytes from V_31.
+    for step in 0usize..30 {
+        let base = step * 4
+        out[base] = load_le64_64(&v, 0)
+        out[base + 1] = load_le64_64(&v, 8)
+        out[base + 2] = load_le64_64(&v, 16)
+        out[base + 3] = load_le64_64(&v, 24)
+        v = blake2b_fixed64(&v, 64)
+    }
+    for j in 0usize..8 { out[120 + j] = load_le64_64(&v, j * 8) }
+}
+
+/// Computes Argon2 H'(out_len, data1024) for arbitrary `out_len >= 4`.
+fn argon2_h_prime_bytes(data: &[u8; 1024], out_len: usize) -> [u8] {
+    let mut out: [u8] = []
+    if out_len <= 64 {
+        let mut h = Blake2b.new(out_len)
+        h.update_le32(out_len as u32)
+        h.update_fixed1024(data)
+        let digest = h.finish()
+        for i in 0..out_len { out.push(digest[i]) }
+        return out
+    }
+
+    let r = (out_len + 31) / 32 - 2
+    let mut h = Blake2b.new(64)
+    h.update_le32(out_len as u32)
+    h.update_fixed1024(data)
+    let mut v = h.finish()
+    for i in 0usize..32 { out.push(v[i]) }
+
+    for _ in 1..r {
+        v = blake2b_fixed64(&v, 64)
+        for i in 0usize..32 { out.push(v[i]) }
+    }
+
+    let tail_len = out_len - 32 * r
+    let last = blake2b_fixed64(&v, tail_len)
+    for i in 0..tail_len { out.push(last[i]) }
+    return out
+}
+
+fn load_le64_64(buf: &[u8; 64], off: usize) -> u64 {
+    return (buf[off] as u64) |
+        (buf[off + 1] as u64 << 8) |
+        (buf[off + 2] as u64 << 16) |
+        (buf[off + 3] as u64 << 24) |
+        (buf[off + 4] as u64 << 32) |
+        (buf[off + 5] as u64 << 40) |
+        (buf[off + 6] as u64 << 48) |
+        (buf[off + 7] as u64 << 56)
+}
+
+fn blake2b_fixed64(data: &[u8; 64], out_len: usize) -> [u8; 64] {
+    let mut h = Blake2b.new(out_len)
+    for i in 0usize..64 { h.buf[i] = data[i] }
+    h.buf_len = 64
+    return h.finish()
+}
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+]
+
+const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+]
+
+struct Blake2b {
+    h: [u64; 8]
+    buf: [u8; 128]
+    buf_len: usize
+    t_lo: u64
+    t_hi: u64
+
+    fn new(out_len: usize) -> Blake2b {
+        let mut h = BLAKE2B_IV
+        h[0] ^= 0x0101_0000u64 ^ (out_len as u64)
+        return Blake2b(h: h, buf: [0u8; 128], buf_len: 0, t_lo: 0, t_hi: 0)
+    }
+
+    fn add_counter(&mut self, inc: u64) {
+        let next = self.t_lo.wrapping_add(inc)
+        if next < self.t_lo { self.t_hi = self.t_hi.wrapping_add(1) }
+        self.t_lo = next
+    }
+
+    fn update_byte(&mut self, byte: u8) {
+        if self.buf_len == 128 {
+            self.add_counter(128)
+            blake2b_compress_block(&mut self.h, &self.buf, self.t_lo, self.t_hi, false)
+            self.buf_len = 0
+        }
+        self.buf[self.buf_len] = byte
+        self.buf_len += 1
+    }
+
+    fn update_le32(&mut self, val: u32) {
+        self.update_byte(val as u8)
+        self.update_byte((val >> 8) as u8)
+        self.update_byte((val >> 16) as u8)
+        self.update_byte((val >> 24) as u8)
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let n = data.len()
+        let mut pos = 0usize
+        while pos < n {
+            if self.buf_len == 128 {
+                self.add_counter(128)
+                blake2b_compress_block(&mut self.h, &self.buf, self.t_lo, self.t_hi, false)
+                self.buf_len = 0
+            }
+            let space = 128 - self.buf_len
+            let rem = n - pos
+            let take = rem < space ? rem : space
+            for i in 0..take { self.buf[self.buf_len + i] = data[pos + i] }
+            self.buf_len += take
+            pos += take
+        }
+    }
+
+    fn update_fixed72(&mut self, data: &[u8; 72]) {
+        for i in 0usize..72 { self.update_byte(data[i]) }
+    }
+
+    fn update_fixed1024(&mut self, data: &[u8; 1024]) {
+        for i in 0usize..1024 { self.update_byte(data[i]) }
+    }
+
+    fn finish(&mut self) -> [u8; 64] {
+        self.add_counter(self.buf_len as u64)
+        for i in self.buf_len..128 { self.buf[i] = 0u8 }
+        blake2b_compress_block(&mut self.h, &self.buf, self.t_lo, self.t_hi, true)
+
+        let mut out = [0u8; 64]
+        for i in 0usize..8 {
+            let w = self.h[i]
+            let off = i * 8
+            out[off] = w as u8
+            out[off + 1] = (w >> 8) as u8
+            out[off + 2] = (w >> 16) as u8
+            out[off + 3] = (w >> 24) as u8
+            out[off + 4] = (w >> 32) as u8
+            out[off + 5] = (w >> 40) as u8
+            out[off + 6] = (w >> 48) as u8
+            out[off + 7] = (w >> 56) as u8
+        }
+        return out
+    }
+}
+
+fn blake2b_g(a: &mut u64, b: &mut u64, c: &mut u64, d: &mut u64, x: u64, y: u64) {
+    let mut va = (*a).wrapping_add(*b).wrapping_add(x)
+    let mut t = *d ^ va
+    let mut vd = (t >> 32) | (t << 32)
+    let mut vc = (*c).wrapping_add(vd)
+    t = *b ^ vc
+    let mut vb = (t >> 24) | (t << 40)
+    va = va.wrapping_add(vb).wrapping_add(y)
+    t = vd ^ va
+    vd = (t >> 16) | (t << 48)
+    vc = vc.wrapping_add(vd)
+    t = vb ^ vc
+    vb = (t >> 63) | (t << 1)
+    *a = va
+    *b = vb
+    *c = vc
+    *d = vd
+}
+
+fn blake2b_compress_block(h: &mut [u64; 8], block: &[u8; 128], t_lo: u64, t_hi: u64, last: bool) {
+    let mut m = [0u64; 16]
+    for i in 0usize..16 {
+        let j = i * 8
+        m[i] = (block[j] as u64) |
+            (block[j + 1] as u64 << 8) |
+            (block[j + 2] as u64 << 16) |
+            (block[j + 3] as u64 << 24) |
+            (block[j + 4] as u64 << 32) |
+            (block[j + 5] as u64 << 40) |
+            (block[j + 6] as u64 << 48) |
+            (block[j + 7] as u64 << 56)
+    }
+
+    let mut v0 = h[0]
+    let mut v1 = h[1]
+    let mut v2 = h[2]
+    let mut v3 = h[3]
+    let mut v4 = h[4]
+    let mut v5 = h[5]
+    let mut v6 = h[6]
+    let mut v7 = h[7]
+    let mut v8 = BLAKE2B_IV[0]
+    let mut v9 = BLAKE2B_IV[1]
+    let mut v10 = BLAKE2B_IV[2]
+    let mut v11 = BLAKE2B_IV[3]
+    let mut v12 = BLAKE2B_IV[4] ^ t_lo
+    let mut v13 = BLAKE2B_IV[5] ^ t_hi
+    let mut v14 = last ? ~BLAKE2B_IV[6] : BLAKE2B_IV[6]
+    let mut v15 = BLAKE2B_IV[7]
+
+    for round in 0usize..12 {
+        let s = &BLAKE2B_SIGMA[round % 10]
+        blake2b_g(&mut v0, &mut v4, &mut v8, &mut v12, m[s[0]], m[s[1]])
+        blake2b_g(&mut v1, &mut v5, &mut v9, &mut v13, m[s[2]], m[s[3]])
+        blake2b_g(&mut v2, &mut v6, &mut v10, &mut v14, m[s[4]], m[s[5]])
+        blake2b_g(&mut v3, &mut v7, &mut v11, &mut v15, m[s[6]], m[s[7]])
+        blake2b_g(&mut v0, &mut v5, &mut v10, &mut v15, m[s[8]], m[s[9]])
+        blake2b_g(&mut v1, &mut v6, &mut v11, &mut v12, m[s[10]], m[s[11]])
+        blake2b_g(&mut v2, &mut v7, &mut v8, &mut v13, m[s[12]], m[s[13]])
+        blake2b_g(&mut v3, &mut v4, &mut v9, &mut v14, m[s[14]], m[s[15]])
+    }
+
+    h[0] ^= v0 ^ v8
+    h[1] ^= v1 ^ v9
+    h[2] ^= v2 ^ v10
+    h[3] ^= v3 ^ v11
+    h[4] ^= v4 ^ v12
+    h[5] ^= v5 ^ v13
+    h[6] ^= v6 ^ v14
+    h[7] ^= v7 ^ v15
+}

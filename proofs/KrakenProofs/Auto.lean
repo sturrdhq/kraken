@@ -96,6 +96,21 @@ def Auto.leave (A : Auto) (Γ : List Ty) (k : Nat) (rest : Stmt) : Stmt :=
 def Auto.block (A : Auto) (k : Nat) (r : Stmt × List Ty) : Stmt :=
   if ((r.2.drop k).all Ty.quiet) then r.1 else .seq r.1 (A.leave r.2 k .skip)
 
+/-- The end of this statement is never reached. -/
+def Stmt.leaves : Stmt → Bool
+  | .exit _ | .stop => true
+  | .seq a b => a.leaves || b.leaves
+  | .block b => b.leaves
+  | .ite _ a b | .when _ a b | .peek _ _ _ _ a b | .first _ a b => a.leaves && b.leaves
+  | _ => false
+
+/-- The types of the variables in `Γ` after one of two branches. `a` and `b` are the branches and the types at their ends. A
+branch that moves a field changes the type of its variable. The types are the same at both ends, except for a variable that
+is gone at one of them: then the other one counts. -/
+def Auto.meet (Γ : List Ty) (a b : Stmt × List Ty) : List Ty :=
+  if a.1.leaves then b.2.take Γ.length else if b.1.leaves then a.2.take Γ.length else
+    Γ.mapIdx fun x t => if tyAt a.2 x = t then tyAt b.2 x else tyAt a.2 x
+
 /-- `S` has the number of variables at the start of each `scope` around this statement. Also gives the types of the
 variables after the statement. -/
 def Auto.stmt (A : Auto) : (S : List Nat) → (Γ : List Ty) → Stmt → Stmt × List Ty
@@ -108,29 +123,39 @@ def Auto.stmt (A : Auto) : (S : List Nat) → (Γ : List Ty) → Stmt → Stmt �
   -- The old value closes first.
   | _, Γ, .assign x y =>
     let t := tyAt Γ x
-    (if t.quiet then .assign x y else .seq (A.glue t x Γ.length) (.assign x y), Γ)
+    (if t.quiet then .assign x y else .seq (A.glue t x Γ.length) (.assign x y), Γ.set x (tyAt Γ y))
   | _, Γ, .store pl y =>
     let t := pl.ty Γ
     (if t.quiet then .store pl y else .block (.seq (.swap pl y) (A.glue t Γ.length (Γ.length + 1))), Γ)
-  | _, Γ, .swap pl y => (.swap pl y, Γ ++ [pl.ty Γ])
-  | S, Γ, .block b => (.block (A.block Γ.length (A.stmt S Γ b)), Γ)
-  | S, Γ, .ite c a b => (.ite c (A.block Γ.length (A.stmt S Γ a)) (A.block Γ.length (A.stmt S Γ b)), Γ)
+  -- The new value may have another type, if the place is a field of a variable.
+  | _, Γ, .swap pl y => (.swap pl y, (if fieldPath pl.f then Γ.modify pl.x (·.put pl.f (tyAt Γ y)) else Γ) ++ [pl.ty Γ])
+  | S, Γ, .block b => let b := A.stmt S Γ b; (.block (A.block Γ.length b), b.2.take Γ.length)
+  | S, Γ, .ite c a b =>
+    let a := A.stmt S Γ a
+    let b := A.stmt S Γ b
+    (.ite c (A.block Γ.length a) (A.block Γ.length b), Auto.meet Γ a b)
   | S, Γ, .while c b => (.while c (A.block Γ.length (A.stmt S Γ b)), Γ)
   | _, Γ, .split y => (.split y, Γ ++ match tyAt Γ y with | .pair a b => [a, b] | _ => [])
   | S, Γ, .when y a b =>
     let (ta, tb) := match tyAt Γ y with | .sum ta tb => (ta, tb) | _ => (.int, .int)
-    (.when y (A.block Γ.length (A.stmt S (Γ ++ [ta]) a)) (A.block Γ.length (A.stmt S (Γ ++ [tb]) b)), Γ)
+    let a := A.stmt S (Γ ++ [ta]) a
+    let b := A.stmt S (Γ ++ [tb]) b
+    (.when y (A.block Γ.length a) (A.block Γ.length b), Auto.meet Γ a b)
   | S, Γ, .peek m ta tb pl a b =>
-    (.peek m ta tb pl (A.block Γ.length (A.stmt S (Γ ++ [.ref m ta]) a)) (A.block Γ.length (A.stmt S (Γ ++ [.ref m tb]) b)), Γ)
-  | S, Γ, .scope b => (.scope (A.block Γ.length (A.stmt (Γ.length :: S) Γ b)), Γ)
+    let a := A.stmt S (Γ ++ [.ref m ta]) a
+    let b := A.stmt S (Γ ++ [.ref m tb]) b
+    (.peek m ta tb pl (A.block Γ.length a) (A.block Γ.length b), Auto.meet Γ a b)
+  | S, Γ, .scope b => let b := A.stmt (Γ.length :: S) Γ b; (.scope (A.block Γ.length b), b.2.take Γ.length)
   -- Everything in the blocks that are left closes.
   | S, Γ, .exit j => (A.leave Γ (S[j]?.getD 0) (.exit j), Γ)
   | _, Γ, .call f ys => (.call f ys, Γ ++ [A.rets[f]?.getD .int])
   | _, Γ, .callv y ys => (.callv y ys, Γ ++ [match tyAt Γ y with | .fn n => A.rets[n]?.getD .int | _ => .int])
   | _, Γ, .close d y => (.close d y, Γ ++ [match tyAt Γ d with | .due f => A.rets[f]?.getD .int | _ => .int])
-  | S, Γ, .given x b => (.given x (A.block Γ.length (A.stmt S Γ b)), Γ)
+  | S, Γ, .given x b => let b := A.stmt S Γ b; (.given x (A.block Γ.length b), b.2.take Γ.length)
   | S, Γ, .first y a b =>
-    (.first y (A.block Γ.length (A.stmt S (Γ ++ [(tyAt Γ y).item]) a)) (A.block Γ.length (A.stmt S Γ b)), Γ)
+    let a := A.stmt S (Γ ++ [(tyAt Γ y).item]) a
+    let b := A.stmt S Γ b
+    (.first y (A.block Γ.length a) (A.block Γ.length b), Auto.meet Γ a b)
   | _, Γ, s => (s, Γ)
 
 /-- The parameters close at the end of a function. Variable 0 has the result, which goes to the caller. -/

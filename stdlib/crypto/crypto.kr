@@ -1,0 +1,36 @@
+/// Pure-Kraken cryptography primitives: SHA-512, HMAC, HKDF, PBKDF2, ChaCha20-Poly1305, X25519,
+/// Ed25519, and Argon2id.
+
+/// Compares two byte slices in constant time with respect to their contents.
+///
+/// Returns `false` immediately if the slices have different lengths. When the lengths match, every
+/// byte is inspected without early exit so timing does not reveal the position of the first
+/// differing byte.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let mut diff = 0u8
+    for i in 0..n { diff |= a[i] ^ b[i] }
+    return diff == 0
+}
+
+fn ct_eq_fixed32(a: &[u8; 32], b: &[u8]) -> bool {
+    if b.len() != 32 { return false }
+    let mut diff = 0u8
+    for i in 0usize..32 { diff |= a[i] ^ b[i] }
+    return diff == 0
+}
+
+fn ct_eq_fixed64(a: &[u8; 64], b: &[u8]) -> bool {
+    if b.len() != 64 { return false }
+    let mut diff = 0u8
+    for i in 0usize..64 { diff |= a[i] ^ b[i] }
+    return diff == 0
+}
+
+fn ct_eq_fixed16_at(a: &[u8; 16], b: &[u8], offset: usize) -> bool {
+    if b.len() < offset + 16 { return false }
+    let mut diff = 0u8
+    for i in 0usize..16 { diff |= a[i] ^ b[offset + i] }
+    return diff == 0
+}

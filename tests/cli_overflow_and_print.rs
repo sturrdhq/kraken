@@ -26,10 +26,10 @@ fn cli_help_documents_overflow_flag() {
         .output()
         .expect("failed to launch kraken");
     assert!(out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stderr.contains("--overflow=auto|check|wrap"),
-        "expected --overflow flag in usage text, got:\n{stderr}"
+        stdout.contains("--overflow=auto|check|wrap"),
+        "expected --overflow flag in usage text, got:\n{stdout}"
     );
 }
 

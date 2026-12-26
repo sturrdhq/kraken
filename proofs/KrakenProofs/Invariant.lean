@@ -431,10 +431,10 @@ theorem Ent.keep {g : Nat} {Γ Δ : Env} {b b' : List Spot} {thr : Bool} {x : Na
     intro e' he; rw [List.mem_singleton.mp he]; exact ⟨a, g1, g2⟩
   · subst h3; exact .inr ⟨h2 ▸ g1, g2.imp id (Or.imp id fun g => g.mono h4.pre h9)⟩
 
-/-- `Δ` allows everything `Γ` does. If a value is gone in `Γ`, `Δ` can say anything about its pointers. -/
+/-- `Δ` allows everything `Γ` does. If a value is gone in `Γ`, `Δ` can say anything about its type and its pointers. -/
 structure EnvLe (g : Nat) (Γ Δ : Env) : Prop where
   len : Γ.length = Δ.length
-  get : ∀ {x : Nat} {j : Info}, Δ[x]? = some j → ∃ i : Info, Γ[x]? = some i ∧ i.ty = j.ty ∧ (∀ l, l ∈ i.lent → l ∈ j.lent) ∧
+  get : ∀ {x : Nat} {j : Info}, Δ[x]? = some j → ∃ i : Info, Γ[x]? = some i ∧ (i.ty = j.ty ∨ i.gone = true) ∧ (∀ l, l ∈ i.lent → l ∈ j.lent) ∧
     (j.good = true → (g ≤ x ∧ i.gone = true ∧ j.ok = false) ∨
       (i.good = true ∧ (j.ok = true → i.ok = true) ∧ Keeps g Γ Δ i.tgt j.tgt))
   gone : ∀ {x : Nat} {j : Info}, Δ[x]? = some j → j.gone = true → ∃ i : Info, Γ[x]? = some i ∧ i.gone = true
@@ -462,13 +462,16 @@ theorem EnvLe.lent {Γ Δ : Env} (h : EnvLe g0 Γ Δ) {x : Nat} {P : List Step} 
   exact ⟨j, h1, l, h4 l g2, g3⟩
 
 theorem EnvLe.refl (Γ : Env) : EnvLe g0 Γ Γ :=
-  ⟨rfl, fun {_ j} h => ⟨j, h, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩, fun {_ j} h hg => ⟨j, h, hg⟩⟩
+  ⟨rfl, fun {_ j} h => ⟨j, h, .inl rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩, fun {_ j} h hg => ⟨j, h, hg⟩⟩
 
 theorem EnvLe.trans {Γ Δ Θ : Env} (h : EnvLe g0 Γ Δ) (h' : EnvLe g0 Δ Θ) : EnvLe g0 Γ Θ := by
   refine ⟨h.len.trans h'.len, fun {x k} hx => ?_, fun hx hg => let ⟨_, h1, h2⟩ := h'.gone hx hg; h.gone h1 h2⟩
   obtain ⟨j, h1, h2, l2, h3⟩ := h'.get hx
   obtain ⟨i, g1, g2, l1, g3⟩ := h.get h1
-  refine ⟨i, g1, g2.trans h2, fun l hl => l2 l (l1 l hl), fun hk => ?_⟩
+  have hty : i.ty = k.ty ∨ i.gone = true := g2.elim (fun g2 => h2.imp g2.trans fun h2 => by
+    obtain ⟨_, d1, d2⟩ := h.gone h1 h2
+    rw [g1] at d1; cases d1; exact d2) .inr
+  refine ⟨i, g1, hty, fun l hl => l2 l (l1 l hl), fun hk => ?_⟩
   rcases h3 hk with ⟨c0, c1, c2⟩ | ⟨a1, a2, a4⟩
   · obtain ⟨i', d1, d2⟩ := h.gone h1 c1
     rw [g1] at d1; cases d1
@@ -523,7 +526,7 @@ theorem Inv.weaken {k : Nat} {Γ Δ : Env} {s : St} (h : Inv k Γ s) (hle : EnvL
     · rw [hj] at h2; cases h2.2.2
     · exact h.here h1 (h2.2.1 hj)
   · obtain ⟨i, h1, h2, _⟩ := hle.get hx
-    exact h2 ▸ h.typed h1 hm
+    exact h2.resolve_right (fun g => hm (h.gone h1 g)) ▸ h.typed h1 hm
   · have hq' := live hq
     refine ⟨b, ρ, ⟨rfl, rfl⟩, hq', h.target hq', fun hd => ?_, fun x P hx hm hd => ?_⟩
     · exact (hle.dep hq.1 (here hq.here) hd).resolve_right (by simp)
@@ -540,8 +543,8 @@ theorem map_dead_le (Γ : Env) (f : Nat → Info → Info) (hf : ∀ x i, f x i 
     simp only [List.getElem?_mapIdx, Option.map_eq_some_iff] at hx <;> obtain ⟨i, hi, rfl⟩ := hx
   case refine_2 => exact ⟨i, hi, by rcases hf x i with h | h <;> rw [h] at hg <;> exact hg⟩
   rcases hf x i with h | h <;> rw [h]
-  · exact ⟨i, hi, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
-  · exact ⟨i, hi, rfl, fun _ h => h, fun hg => by cases hg⟩
+  · exact ⟨i, hi, .inl rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
+  · exact ⟨i, hi, .inl rfl, fun _ h => h, fun hg => by cases hg⟩
 
 theorem settle_iter (k : Nat) (Γ : Env) :
     let Δ := iter (fun Γ : Env => Γ.map fun i => if i.tgt.all fun e => e.thru || goodAt Γ e.x then i else i.dead) k Γ
@@ -557,8 +560,8 @@ theorem settle_iter (k : Nat) (Γ : Env) :
         simp only [List.getElem?_map, Option.map_eq_some_iff] at hx <;> obtain ⟨i, hi, rfl⟩ := hx
       case refine_2 => exact ⟨i, hi, by split at hg <;> exact hg⟩
       split
-      · exact ⟨i, hi, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
-      · exact ⟨i, hi, rfl, fun _ h => h, fun hg => by cases hg⟩
+      · exact ⟨i, hi, .inl rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
+      · exact ⟨i, hi, .inl rfl, fun _ h => h, fun hg => by cases hg⟩
     · have := h2 x j hx hj
       simp only [List.getElem?_map, Option.map_eq_some_iff] at this
       obtain ⟨i, hi, rfl⟩ := this
@@ -579,7 +582,7 @@ theorem trim_le (Γ : Env) : EnvLe g0 Γ (Γ.map (·.trim Γ)) := by
   refine ⟨by simp, fun {x j} hx => ?_, fun {x j} hx hg => ?_⟩ <;>
     simp only [List.getElem?_map, Option.map_eq_some_iff] at hx <;> obtain ⟨i, hi, rfl⟩ := hx
   case refine_2 => exact ⟨i, hi, hg⟩
-  refine ⟨i, hi, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, fun e he => ?_⟩⟩
+  refine ⟨i, hi, .inl rfl, fun _ h => h, fun hg => .inr ⟨hg, id, fun e he => ?_⟩⟩
   rw [trim_good]
   by_cases h : (!e.thru || goodAt Γ e.x) = true
   · exact .inl ⟨e, List.mem_filter.mpr ⟨he, h⟩, e.covers_self⟩
