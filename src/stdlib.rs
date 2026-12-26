@@ -298,7 +298,7 @@ pub fn run_with_input(
 }
 "#;
 
-const STD_NET_KR: &str = r#"/// TCP networking and graceful server shutdown signals.
+const STD_NET_KR: &str = r#"/// TCP, UDP, and Unix domain socket networking, idle connection parking, and graceful shutdown signals.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// A listening TCP socket. Closed automatically when it goes out of scope.
@@ -325,6 +325,18 @@ pub struct TcpListener {
 
     /// Closes the listening socket (also runs automatically at end of scope).
     pub auto fn close(self) {}
+}
+
+/// Why a parked connection resumed.
+pub enum WakeReason {
+    /// Data arrived, the peer closed the connection, or an error is ready to read.
+    Ready
+    /// No data arrived before `timeout_ms` elapsed.
+    TimedOut
+    /// Graceful shutdown was requested via `stop()` or `stop_on_signals()`.
+    Stopped
+    /// The socket was closed before any event arrived.
+    Closed
 }
 
 /// A connected TCP stream. Closed automatically when it goes out of scope.
@@ -358,6 +370,23 @@ pub struct TcpStream {
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
 
+    /// Parks an idle connection without holding a task stack while waiting.
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
+    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(TcpStream, WakeReason)) fails str {}
+
+    /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
+    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(TcpStream, A, WakeReason),
+    ) fails str {}
+
     /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
     pub fn close_now(&mut self, timeout_ms: int) {}
 
@@ -365,10 +394,155 @@ pub struct TcpStream {
     pub auto fn close(self) {}
 }
 
-/// Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept` with a stop error.
+/// A listening Unix domain socket for local inter-process connections.
+/// Closed automatically when it goes out of scope (the socket file stays on disk).
+pub struct UnixListener {
+    fd: int
+
+    /// Creates a Unix socket at `path` and starts listening.
+    /// Replaces a stale socket file if no server is listening on it.
+    /// Path length is limited to 103 bytes on macOS and 107 bytes on Linux.
+    pub fn bind(path: &str) -> UnixListener fails str {
+        return UnixListener(fd: -1)
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) for the next incoming connection.
+    /// Fails with a stop error if `stop()` or a shutdown signal is triggered.
+    pub fn accept(&self, timeout_ms: int) -> UnixStream fails str {
+        return UnixStream(fd: -1)
+    }
+
+    /// Closes the listening socket immediately (safe to call more than once).
+    pub fn close_now(&mut self) {}
+
+    /// Closes the listening socket (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A connected Unix domain stream socket. Closed automatically when it goes out of scope.
+pub struct UnixStream {
+    fd: int
+
+    /// Connects to the Unix socket at `path` within `timeout_ms` (negative for no limit).
+    pub fn connect(path: &str, timeout_ms: int) -> UnixStream fails str {
+        return UnixStream(fd: -1)
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives,
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
+
+    /// Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. Returns `0` on EOF.
+    pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
+        return 0
+    }
+
+    /// Writes all bytes of `data` within `timeout_ms`.
+    pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {}
+
+    /// Writes all bytes of `text` within `timeout_ms`.
+    pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
+
+    /// Half-closes the write side of the connection (reading still works).
+    pub fn shutdown_write(&mut self) fails str {}
+
+    /// Parks an idle connection without holding a task stack while waiting.
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` into the runtime; if `park` succeeds, `handler(stream, reason)` runs exactly once
+    /// in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park(self, timeout_ms: int, handler: fn(UnixStream, WakeReason)) fails str {}
+
+    /// Parks an idle connection with one extra owned value `state` (which cannot contain borrows).
+    /// Process any data already read before calling this; the runtime only watches for unread data.
+    /// Moves `self` and `state` into the runtime; if `park_with` succeeds, `handler(stream, state, reason)`
+    /// runs exactly once in a new task (and `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    pub fn park_with[A](
+        self,
+        timeout_ms: int,
+        state: A,
+        handler: fn(UnixStream, A, WakeReason),
+    ) fails str {}
+
+    /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
+    pub fn close_now(&mut self, timeout_ms: int) {}
+
+    /// Closes the connection and frees its resources (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A received UDP datagram and the address of its sender.
+pub struct Datagram {
+    /// The received payload bytes.
+    pub data: [u8]
+    /// The sender IP address (for example `"127.0.0.1"` or `"::1"`).
+    pub peer_ip: str
+    /// The sender UDP port.
+    pub peer_port: u16
+    // Private address fields (such as IPv6 scope ID) used by `UdpSocket.reply`.
+    scope: u32
+}
+
+/// A UDP socket for sending and receiving datagrams.
+/// Closed automatically when it goes out of scope.
+pub struct UdpSocket {
+    fd: int
+
+    /// Binds a UDP socket to `host` and `port` (empty `host` listens on all interfaces; port `0` picks a free port).
+    pub fn bind(host: &str, port: u16) -> UdpSocket fails str {
+        return UdpSocket(fd: -1)
+    }
+
+    /// Returns the local port this socket is bound to (useful after binding port `0`).
+    pub fn port(&self) -> u16 {
+        return 0
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until a datagram is readable
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
+
+    /// Sends `data` (at most 65,507 bytes) as one UDP datagram to `host` and `port` within `timeout_ms`.
+    /// When answering a received datagram (especially from a link-local IPv6 address), use `reply` instead.
+    pub fn send_to(&self, data: &[u8], host: &str, port: u16, timeout_ms: int) fails str {}
+
+    /// Sends `text` (at most 65,507 bytes) as one UDP datagram to `host` and `port` within `timeout_ms`.
+    /// When answering a received datagram (especially from a link-local IPv6 address), use `reply_str` instead.
+    pub fn send_str_to(&self, text: &str, host: &str, port: u16, timeout_ms: int) fails str {}
+
+    /// Sends `data` (at most 65,507 bytes) back to the sender of `to` within `timeout_ms`,
+    /// preserving the network scope for link-local IPv6 addresses.
+    pub fn reply(&self, to: &Datagram, data: &[u8], timeout_ms: int) fails str {}
+
+    /// Sends `text` (at most 65,507 bytes) back to the sender of `to` within `timeout_ms`,
+    /// preserving the network scope for link-local IPv6 addresses.
+    pub fn reply_str(&self, to: &Datagram, text: &str, timeout_ms: int) fails str {}
+
+    /// Receives one UDP datagram of at most `max` bytes, waiting up to `timeout_ms`.
+    /// If a received datagram is larger than `max` bytes, it is discarded and this call fails.
+    pub fn recv_from(&self, max: usize, timeout_ms: int) -> Datagram fails str {
+        return Datagram(data: [], peer_ip: str(""), peer_port: 0, scope: 0)
+    }
+
+    /// Receives one UDP datagram of at most `max` bytes, waiting up to `timeout_ms`
+    /// or until graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    /// If a received datagram is larger than `max` bytes, it is discarded and this call fails.
+    pub fn recv_from_or_stop(&self, max: usize, timeout_ms: int) -> Datagram fails str {
+        return Datagram(data: [], peer_ip: str(""), peer_port: 0, scope: 0)
+    }
+
+    /// Closes the UDP socket immediately (safe to call more than once).
+    pub fn close_now(&mut self) {}
+
+    /// Closes the UDP socket (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept`, `UnixListener.accept`,
+/// `wait`, `UdpSocket.recv_from_or_stop`, and parked connections with a stop event.
 pub fn stop_on_signals() fails str {}
 
-/// Signals all waiting `TcpListener.accept` calls in this process to stop.
+/// Signals all waiting `TcpListener.accept`, `UnixListener.accept`, `wait`,
+/// `UdpSocket.recv_from_or_stop`, and parked connections in this process to stop.
 pub fn stop() fails str {}
 
 /// Returns `true` if a graceful stop has been requested.

@@ -7952,6 +7952,69 @@ impl<'a> CGenerator<'a> {
             .and_then(|(_, args)| args.first().cloned())
     }
 
+    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`. Before it comes the
+    /// function that starts the new task, which gives everything to the handler.
+    fn emit_park(&mut self, f: &IrFunction) {
+        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let cname = c_fn_name(&f.name);
+        let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
+            unreachable!("`park` has a stream and a handler");
+        };
+        let timeout = f.params[1].0;
+        let state = (f.params.len() == 4).then(|| &f.params[2]);
+        let Type::Fn(handler_fn) = handler_ty else {
+            unreachable!("the handler of `park` is a function");
+        };
+        let reason_ct = self.c_type(handler_fn.params.last().expect("the handler of `park` gets a reason"));
+
+        let (mut field, mut arg, mut value) = (String::new(), "", String::new());
+        // Nothing will start, so the connection and the value still belong to this function.
+        let mut drops = self.emit_drop_call(stream_ty, &format!("&v{stream}")).unwrap_or_default();
+        if let Some((state, _, ty)) = state {
+            field = format!("    {} state;\n", self.c_type(ty));
+            arg = "_a.state, ";
+            value = format!(", v{state}");
+            if let Some(drop) = self.emit_drop_call(ty, &format!("&v{state}")) {
+                drops = format!("{drops};\n        {drop}");
+            }
+        }
+        writeln!(
+            self.out,
+            "\
+typedef struct _KrParkArgs_{cname} {{
+    int why; /* `kr_net_park` wants this first */
+    {handler_ct} handler;
+    {stream_ct} stream;
+{field}}} _KrParkArgs_{cname};
+KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
+    _KrParkArgs_{cname} _a;
+    memcpy(&_a, _raw, sizeof(_a));
+    {reason_ct} _reason;
+    _reason.tag = _a.why == 0 ? 0 : _a.why == ETIMEDOUT ? 1 : _a.why == KR_ERR_STOPPED ? 2 : 3;
+    /* Its number can already belong to something else, so the stream must not close it again. */
+    if (_reason.tag == 3) _a.stream.f_fd = -1;
+    _a.handler(_a.stream, {arg}_reason);
+}}
+{sig} {{
+    _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
+    int _err = v{stream}.f_fd < 0 ? EBADF
+                                  : kr_net_park((int)v{stream}.f_fd, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
+    if (_err != 0) {{
+        {drops};
+    }}
+    {ret_ct} _res;
+    _res.is_ok = _err == 0;
+    _res.err = _err == 0 ? (KrStr){{ NULL, 0, 0 }} : kr_err_text(_err);
+    return _res;
+}}
+",
+            handler_ct = self.c_type(handler_ty),
+            stream_ct = self.c_type(stream_ty),
+            sig = self.fn_sig_string(f),
+        )
+        .unwrap();
+    }
+
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
     /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
@@ -8016,6 +8079,17 @@ impl<'a> CGenerator<'a> {
                 init_vals.join(", ")
             )
             .unwrap();
+            return true;
+        }
+
+        if matches!(
+            template,
+            "std/net::TcpStream.park"
+                | "std/net::TcpStream.park_with"
+                | "std/net::UnixStream.park"
+                | "std/net::UnixStream.park_with"
+        ) {
+            self.emit_park(f);
             return true;
         }
 
@@ -8489,7 +8563,7 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
-            "std/net::TcpListener.port" => format!(
+            "std/net::TcpListener.port" | "std/net::UdpSocket.port" => format!(
                 "\
     if (v{0}->f_fd < 0) return 0u;
     KrNetAddress _addr;
@@ -8521,7 +8595,9 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
-            "std/net::TcpListener.close_now" => format!(
+            "std/net::TcpListener.close_now"
+            | "std/net::UnixListener.close_now"
+            | "std/net::UdpSocket.close_now" => format!(
                 "\
     if (v{0}->f_fd >= 0) {{
         int _fd = (int)v{0}->f_fd;
@@ -8530,7 +8606,10 @@ impl<'a> CGenerator<'a> {
     }}",
                 p(0)
             ),
-            "std/net::TcpListener.close" => format!(
+            "std/net::TcpListener.close"
+            | "std/net::UnixListener.close"
+            | "std/net::UnixStream.close"
+            | "std/net::UdpSocket.close" => format!(
                 "\
     if (v{0}.f_fd >= 0) {{
         int _fd = (int)v{0}.f_fd;
@@ -8565,7 +8644,7 @@ impl<'a> CGenerator<'a> {
                 p(1),
                 p(2)
             ),
-            "std/net::TcpStream.wait" => format!(
+            "std/net::TcpStream.wait" | "std/net::UnixStream.wait" | "std/net::UdpSocket.wait" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8585,7 +8664,7 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
-            "std/net::TcpStream.read" => format!(
+            "std/net::TcpStream.read" | "std/net::UnixStream.read" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8612,7 +8691,7 @@ impl<'a> CGenerator<'a> {
                 p(2),
                 p(3)
             ),
-            "std/net::TcpStream.write_all" => format!(
+            "std/net::TcpStream.write_all" | "std/net::UnixStream.write_all" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8634,7 +8713,7 @@ impl<'a> CGenerator<'a> {
                 p(1),
                 p(2)
             ),
-            "std/net::TcpStream.write_str" => format!(
+            "std/net::TcpStream.write_str" | "std/net::UnixStream.write_str" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8655,7 +8734,7 @@ impl<'a> CGenerator<'a> {
                 p(1),
                 p(2)
             ),
-            "std/net::TcpStream.shutdown_write" => format!(
+            "std/net::TcpStream.shutdown_write" | "std/net::UnixStream.shutdown_write" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8674,7 +8753,7 @@ impl<'a> CGenerator<'a> {
     return _res;",
                 p(0)
             ),
-            "std/net::TcpStream.close_now" => format!(
+            "std/net::TcpStream.close_now" | "std/net::UnixStream.close_now" => format!(
                 "\
     if (v{0}->f_fd >= 0) {{
         int _fd = (int)v{0}->f_fd;
@@ -8692,6 +8771,77 @@ impl<'a> CGenerator<'a> {
     }}
     kr_str_drop(&v{0}.f_peer_ip);",
                 p(0)
+            ),
+            "std/net::UnixListener.bind" => fallible_fd(&ret_ct, &format!("kr_net_unix_listen(v{}, &_fd)", p(0))),
+            "std/net::UnixListener.accept" => {
+                let call = format!("kr_net_unix_accept((int)v{}->f_fd, v{}, &_fd)", p(0), p(1));
+                fallible_fd(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
+            "std/net::UnixStream.connect" => {
+                fallible_fd(&ret_ct, &format!("kr_net_unix_connect(v{}, v{}, &_fd)", p(0), p(1)))
+            }
+            "std/net::UdpSocket.bind" => {
+                fallible_fd(&ret_ct, &format!("kr_net_udp_bind(v{}, v{}, &_fd)", p(0), p(1)))
+            }
+            "std/net::UdpSocket.send_to" | "std/net::UdpSocket.send_str_to" => {
+                let data = if template.ends_with("send_to") {
+                    format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))
+                } else {
+                    format!("v{}", p(1))
+                };
+                let call = format!("kr_net_udp_send_to((int)v{0}->f_fd, {data}, v{1}, v{2}, v{3})", p(0), p(2), p(3), p(4));
+                fallible_unit(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
+            "std/net::UdpSocket.reply" | "std/net::UdpSocket.reply_str" => {
+                let data = if template.ends_with("reply") {
+                    format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(2))
+                } else {
+                    format!("v{}", p(2))
+                };
+                format!(
+                    "\
+    KrNetAddress _to;
+    memset(&_to, 0, sizeof(_to));
+    KrStr _ip;
+    int _bad = kr_sys_name(kr_str_as_view(&v{1}->f_peer_ip), &_ip);
+    if (_bad == 0) {{
+        _to.v6 = inet_pton(AF_INET, (const char*)_ip.ptr, _to.ip) != 1;
+        if (_to.v6 && inet_pton(AF_INET6, (const char*)_ip.ptr, _to.ip) != 1) _bad = KR_ERR_NO_ADDRESS;
+        kr_str_drop(&_ip);
+    }}
+    _to.port = v{1}->f_peer_port;
+    _to.scope = v{1}->f_scope;
+    if (v{0}->f_fd < 0) _bad = EBADF;
+{2}",
+                    p(0),
+                    p(1),
+                    fallible_unit(
+                        &ret_ct,
+                        &format!("_bad != 0 ? _bad : kr_net_udp_send((int)v{}->f_fd, {data}, &_to, v{})", p(0), p(3))
+                    )
+                )
+            }
+            "std/net::UdpSocket.recv_from" | "std/net::UdpSocket.recv_from_or_stop" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _data = {{ NULL, 0, 0 }};
+    KrNetAddress _from;
+    int _err = v{0}->f_fd < 0 ? EBADF : kr_net_udp_recv_from((int)v{0}->f_fd, v{1}, v{2}, {3}, &_data, &_from);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_data = (KrList_u8){{ _data.ptr, _data.len, _data.cap }};
+    _res.u.ok.f_peer_ip = kr_net_ip_text(_from);
+    _res.u.ok.f_peer_port = _from.port;
+    _res.u.ok.f_scope = _from.scope;
+    return _res;",
+                p(0),
+                p(1),
+                p(2),
+                template.ends_with("or_stop")
             ),
             "std/net::stop_on_signals" => format!(
                 "\
@@ -9508,6 +9658,20 @@ fn fallible_text(ret_ct: &str, call: &str) -> String {
 /// The same for one that returns a `[u8]`.
 fn fallible_bytes(ret_ct: &str, call: &str) -> String {
     fallible_out(ret_ct, call, "(KrList_u8){ _out.ptr, _out.len, _out.cap }")
+}
+
+/// The same for one that returns a struct with only a socket, which `call` writes to `_fd`.
+fn fallible_fd(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    int _fd = -1;
+    int _err = {call};
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok.f_fd = _fd;
+    else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
 }
 
 fn fallible_out(ret_ct: &str, call: &str, ok: &str) -> String {
