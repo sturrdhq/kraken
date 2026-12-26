@@ -160,14 +160,14 @@ def finish (fns : List Stmt) : Nat → World → World
   | n + 1, W => if W.tasks.all (·.over) then W else
     finish fns n (W.steps fns 2000 ((List.range W.tasks.length).map (if n % 8 = 0 then .late else .run)))
 
-/-- What happens in the main program, and what closed there. A fault counts in any task. -/
+/-- What happens in the main program, and what closed there. A fault or a leak counts in any task. -/
 def result (fns : List Fn) (p : Stmt) : String :=
   let fns := fns.map (·.body)
   let ends := (finish fns 300 (World.start fns 2000 p)).tasks
   if ends.any fun | .fault => true | _ => false then "fault" else
+  if ends.any fun | .ok s => (List.range s.next).any s.mem | _ => false then "leak" else
   match ends.headD .stop with
-  | .ok s => (if (List.range s.next).all fun c => !s.mem c then "clean " else "leak ") ++
-      ",".intercalate (s.log.reverse.map toString)
+  | .ok s => "clean " ++ ",".intercalate (s.log.reverse.map toString)
   | .left _ _ => "left"
   | .stop => "stop"
   | .fault => "fault"

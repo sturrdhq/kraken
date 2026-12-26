@@ -94,14 +94,18 @@ def World.step (fns : List Stmt) (fuel : Nat) (W : World) (i : Nat) : World :=
     match (W.chans t)[k]? with
     | some c => (W.setChan t k { c with shut := true }).answer i (.int 0) go
     | none => W
+  -- Only the main program can wait for all tasks. Another task that tries it stops.
   | some (.ask (.waitAll w) go) =>
+    if i ≠ 0 then { W with tasks := W.tasks.set i .stop } else
     if W.alone i then W.answer i (.int 1) go else if w = .no then W.answer i (.int 0) go else W
   | _ => W
 
 /-- If task `i` waits with a time limit, the limit is over now, and the task goes on. -/
 def World.late (W : World) (i : Nat) : World :=
   match W.tasks[i]? with
-  | some (.ask (.send _ _ _ .limit) go) | some (.ask (.waitAll .limit) go) => W.answer i (.int 0) go
+  | some (.ask (.send _ _ _ .limit) go) => W.answer i (.int 0) go
+  -- Another task doesn't get an answer here either. It stops with its next step.
+  | some (.ask (.waitAll .limit) go) => if i ≠ 0 then W else W.answer i (.int 0) go
   | some (.ask (.recv _ _ u .limit) go) => W.answer i (.inl u (.int 0)) go
   | _ => W
 

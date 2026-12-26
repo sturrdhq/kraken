@@ -179,17 +179,21 @@ theorem World.Ok.step {fns : List Fn} (hF : Checked fns) {fuel : Nat} {W : World
     · exact h
   · rename_i w go hi
     split
-    · exact h.answer hi trivial
+    · exact ⟨fun r hr => (List.mem_or_eq_of_mem_set hr).elim (h.tasks r) fun e => e ▸ trivial, h.cells, h.chans⟩
     · split
       · exact h.answer hi trivial
-      · exact h
+      · split
+        · exact h.answer hi trivial
+        · exact h
   · exact h
 
 theorem World.Ok.late {fns : List Fn} {W : World} (h : W.Ok fns) (i : Nat) : (W.late i).Ok fns := by
   unfold World.late
   split
   · rename_i hi; exact h.answer hi trivial
-  · rename_i hi; exact h.answer hi trivial
+  · rename_i hi; split
+    · exact h
+    · exact h.answer hi trivial
   · rename_i hi; exact h.answer hi ⟨rfl, trivial⟩
   · exact h
 
@@ -350,7 +354,7 @@ theorem World.Fair.step {fns : List Stmt} {fuel : Nat} {W : World} (h : W.Fair) 
   all_goals (repeat' split) <;> exact h
 
 theorem World.Fair.late {W : World} (h : W.Fair) (i : Nat) : (W.late i).Fair := by
-  unfold World.late; split <;> exact h
+  unfold World.late; split <;> first | exact h | (split <;> exact h)
 
 /-- This is true of every program, also of one that the checker refuses. -/
 theorem world_fair (fns : List Stmt) (fuel : Nat) (p : Stmt) (order : List Turn) :
@@ -400,11 +404,33 @@ theorem shut_ends {u : Ty} {w : Wait} (hi : W.tasks[i]? = some (.ask (.recv t k 
   simp only [World.step, hi, hc, hs, hq, true_or, ite_true]
 
 /-- `wait_all` waits while another task still runs. -/
-theorem waitAll_waits {j : Nat} {r : Out St} {w : Wait} (hi : W.tasks[i]? = some (.ask (.waitAll w) go)) (hj : W.tasks[j]? = some r)
-    (hr : r.over = false) (hij : j ≠ i) (hw : w ≠ .no) : W.step fns fuel i = W := by
-  have : W.alone i = false := by
+theorem waitAll_waits {j : Nat} {r : Out St} {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) go)) (hj : W.tasks[j]? = some r)
+    (hr : r.over = false) (hij : j ≠ 0) (hw : w ≠ .no) : W.step fns fuel 0 = W := by
+  have : W.alone 0 = false := by
     refine List.all_eq_false.mpr ⟨j, List.mem_range.mpr (List.getElem?_eq_some_iff.mp hj).1, ?_⟩
     simp [hj, hr, hij]
-  simp only [World.step, hi, this, Bool.false_eq_true, ite_false, hw]
+  simp only [World.step, hi, this, Bool.false_eq_true, ite_false, hw, ne_eq, not_true_eq_false]
+
+/-- It goes on when all other tasks are over. -/
+theorem waitAll_ends {w : Wait} (hi : W.tasks[0]? = some (.ask (.waitAll w) go))
+    (ho : ∀ (j : Nat) (r : Out St), W.tasks[j]? = some r → j ≠ 0 → r.over = true) : W.step fns fuel 0 = W.answer 0 (.int 1) go := by
+  have : W.alone 0 = true := by
+    refine List.all_eq_true.mpr fun j hj => ?_
+    have hj := List.mem_range.mp hj
+    by_cases h : j = 0
+    · simp [h]
+    · simp [List.getElem?_eq_getElem hj, ho j _ (List.getElem?_eq_getElem hj) h]
+  simp only [World.step, hi, this, ite_true, ne_eq, not_true_eq_false, ite_false]
+
+/-- Only the main program can wait for all tasks. Another task that tries it stops. -/
+theorem waitAll_stops {w : Wait} (hi : W.tasks[i]? = some (.ask (.waitAll w) go)) (h : i ≠ 0) :
+    W.step fns fuel i = { W with tasks := W.tasks.set i .stop } := by
+  simp only [World.step, hi, ne_eq, h, not_false_eq_true, ite_true]
+
+/-- What is still in a channel can be taken out, also after it was closed. -/
+theorem recv_gives {u : Ty} {w : Wait} {v : Val} {q : List Val} (hi : W.tasks[i]? = some (.ask (.recv t k u w) go))
+    (hc : (W.chans t)[k]? = some c) (hq : c.queue = v :: q) :
+    W.step fns fuel i = (W.setChan t k { c with queue := q, got := c.got ++ [v] }).answer i (.inr .int v) go := by
+  simp only [World.step, hi, hc, hq]
 
 end Kraken

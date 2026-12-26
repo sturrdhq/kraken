@@ -130,6 +130,12 @@ def waitBoth : List Stmt := cu ++ [letv (share (var 1 [])), letv (share (var 1 [
 -- A task that crashes is over too: fn crash() { stop }
 def crash : Fn := { ghosts := [], ret := nothing, params := [], body := stop }
 #guard orders.all fun o => (after [crash] [spawn 0 [], letv (waitAll .long)] o).tasks.map ending == [.clean, .stop]
+-- Only the main program can use it. In another task it ends that task, and then the main program doesn't wait for it any more.
+def waiter (w : Wait) : Fn := { ghosts := [], ret := nothing, params := [], body := letv (waitAll w) }
+#guard [.no, .limit, .long].all fun w => orders.all fun o =>
+  (after [waiter w] [spawn 0 [], letv (waitAll .long)] o).tasks.map ending == [.clean, .stop]
+-- The end of a time limit makes no difference
+#guard orders.all fun o => (after [waiter .limit] [spawn 0 [], letv (waitAll .long)] (o.flatMap fun t => [t, .late 1])).tasks.map ending == [.clean, .stop]
 -- fn wait(c: Channel[[int]]) { c.recv() }: nobody sends anything, so `wait_all` with a time limit goes on when that is over
 def wait1 : Fn := { produce with params := [.new strCh []], body := letv (recv .long str (var 1 [])) }
 #guard orders.all fun o => ((after [wait1] (ch 1 ++ [spawn 0 [1], letv (waitAll .limit)]) o).tasks.map ending == [.waits, .waits]) &&

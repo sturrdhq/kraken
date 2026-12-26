@@ -90,7 +90,8 @@ inductive Rhs
   | recv (w : Wait) (t : Ty) (pl : Place)
   /-- `pl.close_channel()`: nothing can be put in any more. What is in it can still be taken out. -/
   | shut (pl : Place)
-  /-- `sync.wait_all(..)`: wait until all other tasks have finished. Gives 0 if that took too long. -/
+  /-- `sync.wait_all(..)`: wait until all other tasks have finished. Gives 0 if that took too long. Only the main program
+  can do it. Another task stops. -/
   | waitAll (w : Wait)
   /-- The part of a new struct that says that it still has to close, with function `f`. -/
   | due (f : Nat)
@@ -247,7 +248,7 @@ inductive Event
   | recv (t : Ty) (k : Nat) (u : Ty) (w : Wait)
   /-- Close channel `k`. -/
   | shut (t : Ty) (k : Nat)
-  /-- Have all other tasks finished? There is no answer until they have. -/
+  /-- Have all other tasks finished? There is no answer until they have. Only the main program gets one. -/
   | waitAll (w : Wait)
 
 inductive Out (α : Type)

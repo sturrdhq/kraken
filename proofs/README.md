@@ -257,10 +257,13 @@ What a channel does, for every program, also one that the checker rejects:
   nothing gets lost in it or comes out twice.
 - It never has more values in it than it has room for (`channels_have_room`).
 - `send` waits while it is full, and `recv` while it is empty (`send_waits`, `recv_waits`). After `close_channel()` nobody
-  waits: `recv` still gives what is in it, and then `none` (`shut_drops`, `shut_ends`).
+  waits: nothing can be put in any more (`shut_drops`), and `recv` still gives what is in it (`recv_gives`), and then
+  `none` (`shut_ends`).
 - `try_send` and `try_recv` never wait. `send_timeout` and `recv_timeout` may also stop waiting at any moment, because the
   proof has no clock.
-- `sync.wait_all(ms)` goes on when all other tasks are over, or when its time is (`waitAll_waits`).
+- `sync.wait_all(ms)` waits while another task still runs (`waitAll_waits`), and goes on when all of them are over
+  (`waitAll_ends`), or when its time is. Only the main program can wait like that. Another task that tries it stops at once
+  (`waitAll_stops`).
 
 Two tasks that wait for each other wait forever. That is a bug, but not a memory error, so it is accepted.
 
