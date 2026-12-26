@@ -39,6 +39,11 @@ def hooked(c):
         if 'if (' in l[:CALL.search(l).start()]: j = i
         elif before.endswith('{') and 'if (' in before: j = i - 1
         elif m := re.match(r'(bb\d+):;', before): labels.append((i, m.group(1))); continue
+        elif 'kr_panic_room(' in l:   # what `reserve` does if the system doesn't have so much memory: `if (kr_can_have(size)) return room;`
+            j = next((k for k in range(i - 1, max(i - 9, -1), -1) if 'if (kr_can_have(' in lines[k]), None)
+            if j is None: missed.append(l.strip())
+            else: lines[j] = lines[j].replace('if (', 'if (!kr_trip() && ', 1)
+            continue
         else: missed.append(l.strip()); continue
         k = lines[j].rindex('if (', 0, CALL.search(l).start() if j == i else None) + 4; lines[j] = lines[j][:k] + 'kr_trip() || ' + lines[j][k:]
     for i, name in labels:   # `if (!ok) goto bb2;` somewhere before it in the same function

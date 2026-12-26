@@ -30,8 +30,10 @@ abbrev itemT := Ty.pair (.own .int) (opt (.shared (.name 4)))
 abbrev nest := Ty.pair (.pair (.due 0) (.own .int)) (opt (.box (.name 5)))
 /-- `struct Tree2 { text: &[int], kids: [Tree2] }` -/
 abbrev kids := Ty.pair (.ref false (.own .int)) (.own (.name 6))
+/-- `struct Loop { again: Sender[Loop]? }`: it can be sent into its own channel. -/
+abbrev loopT := opt (.chan .sender (.name 7))
 /-- Only for the examples. A theorem outside of them has to say `[Defs]`, so that it holds for the types of any program. -/
-scoped instance instDefs : Defs := .of [node, link, chain, tree, itemT, nest, kids]
+scoped instance instDefs : Defs := .of [node, link, chain, tree, itemT, nest, kids, loopT]
 
 #guard (Ty.name 0).noRef && (Ty.name 0).plain && (Ty.name 1).plain && !(Ty.name 1).noRef && !(Ty.name 2).plain
 #guard (Ty.name 0).quiet && !(Ty.name 5).quiet
@@ -51,7 +53,7 @@ def ending : Out St → Result
   | .stop => .stop
   | .fault | .left _ _ => .fault
   | .timeout => .timeout
-  | .ask _ _ => .waits
+  | .ask _ _ _ => .waits
 
 def run (fns : List Fn) (p : Stmt) : Result := ending (Kraken.run (fns.map (·.body)) 400 p)
 

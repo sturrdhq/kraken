@@ -1,6 +1,7 @@
 use std::fmt::{self, Write};
+use std::sync::{Arc, OnceLock};
 
-use crate::span::Span;
+use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -8,6 +9,8 @@ pub struct Program {
     /// Only in effect for the file they are written in.
     pub imports: Vec<Import>,
     pub items: Vec<Item>,
+    /// Every length in the items that is made of constants, for the checker.
+    pub lengths: Vec<Arc<ConstLen>>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or
@@ -313,7 +316,7 @@ pub enum TypeKind {
     List(Box<TypeExpr>),
     Array {
         elem: Box<TypeExpr>,
-        len: usize,
+        len: ArrayLen,
     },
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Ref {
@@ -327,6 +330,100 @@ pub enum TypeKind {
     },
     Optional(Box<TypeExpr>),
     Fn(Box<FnTypeExpr>),
+}
+
+/// The length of an array, in a type or in `[0; 16]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrayLen {
+    Number(usize),
+    /// All copies of generic code share it, so it is worked out once, and a mistake in it is reported once.
+    Constant(Arc<ConstLen>),
+}
+
+/// A length made of constants, as in `[0; SIZE * 2]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstLen {
+    pub expr: Expr,
+    /// Written by the checker. None inside if it has a mistake.
+    value: OnceLock<Option<usize>>,
+}
+
+/// The most items that an array can have.
+pub const MAX_ARRAY_LEN: usize = 16_777_216;
+
+pub fn array_too_long(len: u128, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("array length `{len}` exceeds the maximum size of {MAX_ARRAY_LEN}"), span)
+}
+
+impl ArrayLen {
+    /// None if it has a mistake, or if the checker didn't work it out yet.
+    pub fn get(&self) -> Option<usize> {
+        match self {
+            Self::Number(len) => Some(*len),
+            Self::Constant(len) => len.value()?,
+        }
+    }
+
+    /// The length in a program without mistakes.
+    pub fn checked(&self) -> usize {
+        self.get().expect("the checker works out every length")
+    }
+}
+
+impl ConstLen {
+    pub fn new(expr: Expr) -> Self {
+        Self { expr, value: OnceLock::new() }
+    }
+
+    /// Forgets what it is in another program, where the constants can be different.
+    pub fn reset(&mut self) {
+        self.value = OnceLock::new();
+    }
+
+    /// None if the checker didn't work it out yet.
+    pub fn value(&self) -> Option<Option<usize>> {
+        self.value.get().copied()
+    }
+
+    pub fn set(&self, len: Option<usize>) {
+        // Already there if the length needs itself, and that was reported.
+        let _ = self.value.set(len);
+    }
+}
+
+impl fmt::Display for ArrayLen {
+    /// The number, or the constants if the checker didn't work it out.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self, self.get()) {
+            (Self::Constant(len), None) => write!(f, "{}", fmt_len(&len.expr)),
+            (_, len) => write!(f, "{}", len.unwrap_or(0)),
+        }
+    }
+}
+
+/// `SIZE * 2`, with `...` for what is rare in a length.
+pub fn fmt_len(expr: &Expr) -> String {
+    let strength = |op: BinaryOp| match op {
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 2,
+        BinaryOp::Add | BinaryOp::Sub => 1,
+        _ => 0,
+    };
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int { value, .. }) => value.to_string(),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Field { object, field } => format!("{}.{}", fmt_len(object), field.name),
+        ExprKind::Index { object, index } => format!("{}[{}]", fmt_len(object), fmt_len(index)),
+        ExprKind::Binary { op, left, right } => {
+            // With brackets around a part, unless it is clear that it comes first.
+            let part = |part: &Expr, least: i32| match part.kind {
+                ExprKind::Binary { op, .. } if strength(op) < least.max(1) => format!("({})", fmt_len(part)),
+                _ => fmt_len(part),
+            };
+            let own = strength(*op);
+            format!("{} {} {}", part(left, own), op.as_str(), part(right, own + 1))
+        }
+        _ => "...".to_string(),
+    }
 }
 
 /// `fn(names: &[str], key: &str) -> &str from names`. What follows the `)` always belongs to the
@@ -555,7 +652,7 @@ pub enum ExprKind {
     List(Vec<Expr>),
     ArrayRepeat {
         value: Box<Expr>,
-        len: usize,
+        len: ArrayLen,
     },
     Map(Vec<(Expr, Expr)>),
     Unary {

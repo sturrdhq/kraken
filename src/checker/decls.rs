@@ -1,3 +1,4 @@
+use super::consts::Consts;
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
 use super::library::{Calls, InVersion};
 use super::*;
@@ -21,6 +22,7 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) registry: TypeRegistry,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) templates: Templates<'p>,
+    pub(super) consts: Consts<'p>,
     /// Mistakes in versions of generic code. A mistake that every version has is reported once.
     pub(super) in_versions: Vec<InVersion>,
     /// The same for versions of types. They only matter if the program uses the type.
@@ -69,8 +71,11 @@ impl<'p> ProgramChecker<'p> {
 
     pub(super) fn check_program(&mut self, program: &'p Program) {
         self.collect_type_names(program);
+        // The types below can have a constant as the length of an array.
+        self.collect_consts(program);
+        program.lengths.iter().for_each(|len| self.work_out_length(len));
         self.resolve_declarations(program);
-        self.resolve_consts(program);
+        self.resolve_consts();
         for f in program.items.iter().flat_map(Item::functions) {
             if f.is_c {
                 self.check_c_signature(f);
@@ -1145,10 +1150,11 @@ pub(super) fn resolve_type_with_registry(
             false,
             diagnostics,
         ))),
-        TypeKind::Array { elem, len } => Type::Array(
-            Box::new(resolve_type_with_registry(registry, elem, false, diagnostics)),
-            *len,
-        ),
+        TypeKind::Array { elem, len } => {
+            let elem = resolve_type_with_registry(registry, elem, false, diagnostics);
+            // A length with a mistake was reported.
+            len.get().map_or(Type::Error, |len| Type::Array(Box::new(elem), len))
+        }
         TypeKind::Map(k, v) => {
             let kt = resolve_type_with_registry(registry, k, false, diagnostics);
             if !kt.is_valid_map_key() {

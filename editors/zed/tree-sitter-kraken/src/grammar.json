@@ -1361,7 +1361,7 @@
         },
         {
           "type": "SYMBOL",
-          "name": "number"
+          "name": "_value"
         },
         {
           "type": "STRING",
@@ -2236,7 +2236,7 @@
         },
         {
           "type": "SYMBOL",
-          "name": "number"
+          "name": "_value"
         },
         {
           "type": "STRING",

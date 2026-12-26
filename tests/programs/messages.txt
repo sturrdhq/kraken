@@ -841,6 +841,14 @@ fn main() {}
 //> 2 | struct A { y: int }
 //>   |        ^
 //>
+//> error: duplicate constant `N`
+//>  --> main.kr:6:7
+//>   |
+//> 5 | const N: int = 1
+//>   |       - first defined here
+//> 6 | const N: int = 2
+//>   |       ^
+//>
 //> error: duplicate field `x` in `A`
 //>  --> main.kr:1:20
 //>   |
@@ -864,14 +872,6 @@ fn main() {}
 //>   |    - first defined here
 //> 4 | fn f() {}
 //>   |    ^
-//>
-//> error: duplicate constant `N`
-//>  --> main.kr:6:7
-//>   |
-//> 5 | const N: int = 1
-//>   |       - first defined here
-//> 6 | const N: int = 2
-//>   |       ^
 
 === generic code
 fn less[T](a: &T, b: &T) -> bool { return *a < *b }
