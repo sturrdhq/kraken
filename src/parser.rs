@@ -1002,11 +1002,15 @@ impl<'a> Parser<'a> {
         }
         let owner = ty.item_name().unwrap_or_default().to_string();
         let mut functions = Vec::new();
+        let start = self.pos;
         let end = self.parse_only_functions("an `impl`", &mut functions, |parser| {
             parser.parse_fn(Some((&owner, &type_params)), None, None)
         })?;
         let span = word.merge(end);
-        let mut found = ImplDecl { of_trait, ty, type_params, type_limits, functions, module: String::new(), span };
+        let is_self = |token: &Token| matches!(&token.kind, TokenKind::Ident(name) if name == SELF);
+        let has_self_type = self.tokens[start..self.pos].iter().any(is_self);
+        let module = String::new();
+        let mut found = ImplDecl { of_trait, ty, type_params, type_limits, functions, has_self_type, module, span };
         found.set_self_type();
         Ok(found)
     }

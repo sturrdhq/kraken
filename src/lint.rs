@@ -728,7 +728,7 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     let f = program
         .items
         .iter()
-        .flat_map(Item::functions)
+        .flat_map(Item::written_functions)
         .find(inside)?;
     let results = [
         ("->", &f.return_type, &f.return_from),

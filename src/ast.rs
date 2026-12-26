@@ -107,6 +107,8 @@ pub struct ImplDecl {
     /// The `Shape` in `Pair[T: Shape]`.
     pub type_limits: TypeLimits,
     pub functions: Vec<FnDecl>,
+    /// Whether there is a `Self` in them.
+    pub has_self_type: bool,
     /// The path of the module that it is written in. Empty for the one of the opened file.
     pub module: String,
     pub span: Span,
@@ -134,7 +136,9 @@ impl ImplDecl {
 
     /// Writes this type in place of every `Self`.
     pub fn replace_self(&mut self) {
-        crate::checker::replace_self(&mut self.functions, &self.ty);
+        if std::mem::take(&mut self.has_self_type) {
+            crate::checker::replace_self(&mut self.functions, &self.ty);
+        }
     }
 }
 
@@ -300,6 +304,15 @@ impl FnDecl {
 }
 
 impl Item {
+    /// Every function that is written in this item, also the ones in a trait. Those don't all have a body, and no type
+    /// has them under their name.
+    pub fn written_functions(&self) -> &[FnDecl] {
+        match self {
+            Item::Trait(t) => &t.functions,
+            _ => self.functions(),
+        }
+    }
+
     /// Every function with code in this item: the function itself, or the methods of a type or an `impl`.
     pub fn functions(&self) -> &[FnDecl] {
         match self {

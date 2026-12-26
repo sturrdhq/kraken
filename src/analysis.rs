@@ -1465,6 +1465,25 @@ pub struct Analysis {
     modules: Vec<HashMap<String, SymbolId>>,
 }
 
+/// `Self` as a type parameter of a trait. It leads to the name of the trait.
+fn self_param(t: &TraitDecl) -> Ident {
+    Ident::new(SELF, t.name.span)
+}
+
+/// The program with the type of each `impl` in place of its `Self`, if there is any.
+fn without_self(program: &Program) -> Option<Program> {
+    let has_it = |item: &Item| matches!(item, Item::Impl(i) if i.has_self_type);
+    program.items.iter().any(has_it).then(|| {
+        let mut program = program.clone();
+        for item in &mut program.items {
+            if let Item::Impl(i) = item {
+                i.replace_self();
+            }
+        }
+        program
+    })
+}
+
 /// The functions that an `impl` gives to a type like `int`, by the name of that type.
 type BuiltIn = HashMap<String, Vec<SymbolId>>;
 
@@ -1483,6 +1502,13 @@ impl Analysis {
     /// Reads the files of a program. `paths` are the modules, as they are written in an import. Lints
     /// are only about the first file.
     fn of(files: &[File], paths: &[&str]) -> Analysis {
+        let without_self: Vec<Option<Program>> = files.iter().map(|f| without_self(f.program)).collect();
+        let programs = files.iter().zip(&without_self);
+        let files = programs.map(|(file, new)| File {
+            program: new.as_ref().unwrap_or(file.program),
+            ..*file
+        });
+        let files = &files.collect::<Vec<_>>()[..];
         let mut walker = Walker {
             paths: paths.iter().map(|path| path.to_string()).collect(),
             ..Walker::default()
@@ -2632,6 +2658,12 @@ impl Walker {
             return;
         }
         if let Item::Trait(t) = item {
+            let of_self = self.add(&self_param(t), Kind::TypeParam, t.name.span, Ty::named(SELF));
+            self.symbols[of_self].parent = Some(id);
+            self.symbols[of_self].visible = t.span;
+            self.symbols[of_self].limits = vec![id];
+            // Nobody has to use it.
+            self.symbols[of_self].reads = 1;
             for f in &t.functions {
                 let function = self.declare_function(f, id, &t.name.name);
                 self.symbols[function].is_pub = true;
@@ -3210,17 +3242,9 @@ impl Walker {
             Item::Test(t) => return self.test_body(t),
             Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
             Item::Trait(t) => {
-                for f in &t.functions {
-                    self.with_type_params(f.span, &f.type_params, |walker| {
-                        walker.scopes.push(HashMap::new());
-                        walker.signature(f);
-                        // Its code is somewhere else.
-                        let params = walker.scopes.pop().unwrap_or_default();
-                        params
-                            .values()
-                            .for_each(|&id| walker.symbols[id].reads += 1);
-                    });
-                }
+                self.with_type_params(t.span, &[self_param(t)], |walker| {
+                    t.functions.iter().for_each(|f| walker.function_of_trait(f));
+                });
                 return;
             }
             Item::Impl(i) => {
@@ -3280,6 +3304,22 @@ impl Walker {
     fn function(&mut self, f: &FnDecl) {
         self.use_limits(&f.type_limits);
         self.with_type_params(f.span, &f.type_params, |walker| walker.body(f));
+    }
+
+    fn function_of_trait(&mut self, f: &FnDecl) {
+        if f.has_body() {
+            return self.function(f);
+        }
+        self.use_limits(&f.type_limits);
+        self.with_type_params(f.span, &f.type_params, |walker| {
+            walker.scopes.push(HashMap::new());
+            walker.signature(f);
+            // Its code is somewhere else.
+            let params = walker.scopes.pop().unwrap_or_default();
+            params
+                .values()
+                .for_each(|&id| walker.symbols[id].reads += 1);
+        });
     }
 
     /// The names and types in the first line of a function. Its parameters go into the scope around.

@@ -320,36 +320,73 @@ impl Rewrite for Substitute<'_> {
 /// Writes the type of an `impl` in place of each `Self` in it.
 struct ReplaceSelf<'a>(&'a TypeExpr);
 
+impl ReplaceSelf<'_> {
+    /// `Circle`, `geo.Circle` or `Pair[T]`, as if it was written at `at`.
+    fn written_at(&self, at: Span) -> TypeExpr {
+        let simple = |ty: &TypeExpr| match &ty.kind {
+            TypeKind::Generic { name, args } => {
+                let args = args.iter().map(|arg| TypeExpr { kind: arg.kind.clone(), span: at }).collect();
+                TypeKind::Generic { name: Ident::new(name.name.clone(), at), args }
+            }
+            kind => kind.clone(),
+        };
+        let kind = match &self.0.kind {
+            TypeKind::Qualified { module, item } => TypeKind::Qualified {
+                module: Ident::new(module.name.clone(), at),
+                item: Box::new(TypeExpr { kind: simple(item), span: at }),
+            },
+            _ => simple(self.0),
+        };
+        TypeExpr { kind, span: at }
+    }
+}
+
 impl Rewrite for ReplaceSelf<'_> {
     fn type_expr(&mut self, ty: &mut TypeExpr) {
         if matches!(&ty.kind, TypeKind::Named(name) if name == SELF) {
-            ty.kind = self.0.kind.clone();
+            *ty = self.written_at(ty.span);
         }
     }
 
     fn expr(&mut self, expr: &mut Expr) {
         match &mut expr.kind {
-            ExprKind::Ident(name) if name == SELF => {
-                expr.kind = match &self.0.kind {
-                    TypeKind::Generic { name, args } => ExprKind::TypeArgs {
-                        object: Box::new(Expr { kind: ExprKind::Ident(name.name.clone()), span: expr.span }),
-                        args: args.clone(),
-                    },
-                    _ => ExprKind::Ident(self.0.item_name().unwrap_or(REPORTED).to_string()),
-                };
-            }
+            ExprKind::Ident(name) if name == SELF => *expr = type_as_expr(&self.written_at(expr.span)),
             ExprKind::When { arms, .. } => {
                 for pattern in arms.iter_mut().flat_map(|arm| std::iter::once(&mut arm.pattern).chain(&mut arm.others)) {
-                    if let Pattern::Variant { qualifier: Some(name), .. } = pattern
+                    if let Pattern::Variant { qualifier: Some(name), module, .. } = pattern
                         && name.name == SELF
                     {
                         name.name = self.0.item_name().unwrap_or(REPORTED).to_string();
+                        if let TypeKind::Qualified { module: of_type, .. } = &self.0.kind {
+                            *module = Some(Ident::new(of_type.name.clone(), name.span));
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
+}
+
+/// How the type of an `impl` is written where a value could stand, such as in `Pair[int](a: 1, b: 2)`.
+fn type_as_expr(ty: &TypeExpr) -> Expr {
+    let boxed = |kind: ExprKind| Box::new(Expr { kind, span: ty.span });
+    let kind = match &ty.kind {
+        TypeKind::Named(name) => ExprKind::Ident(name.clone()),
+        TypeKind::Generic { name, args } => {
+            ExprKind::TypeArgs { object: boxed(ExprKind::Ident(name.name.clone())), args: args.clone() }
+        }
+        TypeKind::Qualified { module, item } => {
+            let field = Ident::new(item.item_name().unwrap_or(REPORTED), item.span);
+            let of_module = ExprKind::Field { object: boxed(ExprKind::Ident(module.name.clone())), field };
+            match &item.kind {
+                TypeKind::Generic { args, .. } => ExprKind::TypeArgs { object: boxed(of_module), args: args.clone() },
+                _ => of_module,
+            }
+        }
+        _ => ExprKind::Ident(REPORTED.to_string()),
+    };
+    Expr { kind, span: ty.span }
 }
 
 /// Gives the type parameters of a function other names, and makes it one without any.

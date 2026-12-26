@@ -77,7 +77,7 @@ impl<'a> Repair<'a> {
     }
 
     fn function_at(&self, at: Span) -> Option<&'a FnDecl> {
-        let mut functions = self.program.items.iter().flat_map(Item::functions);
+        let mut functions = self.program.items.iter().flat_map(Item::written_functions);
         functions.find(|f| has(f.span, at))
     }
 
@@ -2229,7 +2229,7 @@ mod tests {
 
     fn in_program<'a>(program: &'a Program, look: &mut dyn FnMut(Node<'a>)) {
         for item in &program.items {
-            item.functions()
+            item.written_functions()
                 .iter()
                 .for_each(|f| in_block(&f.body, look));
             if let Item::Test(t) = item {
