@@ -1613,6 +1613,14 @@ fn main() {
     let m = sync.mutex(File(s: open()))
 }
 //> error: cannot send `File` across tasks
+//>   --> main.kr:13:13
+//>    |
+//> 13 |     let m = sync.mutex(File(s: open()))
+//>    |             ^^^^^^^^^^
+//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
+//>    = help: make the value in the task that uses it
+//>
+//> error: cannot send `File` across tasks
 //>   --> main.kr:10:5
 //>    |
 //> 10 |     sync.spawn1(work, File(s: open()))
@@ -1626,14 +1634,6 @@ fn main() {
 //> 11 |     sync.spawn1(other, open())
 //>    |     ^^^^^^^^^^^
 //>    = note: `*mut S` contains a C pointer, and many C libraries don't work with several tasks at once
-//>    = help: make the value in the task that uses it
-//>
-//> error: cannot send `File` across tasks
-//>   --> main.kr:13:13
-//>    |
-//> 13 |     let m = sync.mutex(File(s: open()))
-//>    |             ^^^^^^^^^^
-//>    = note: `File` contains a C pointer, and many C libraries don't work with several tasks at once
 //>    = help: make the value in the task that uses it
 //>
 //> error: cannot send `File` across tasks
