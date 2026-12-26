@@ -414,23 +414,39 @@ impl<'a> FnChecker<'a> {
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
         let uses = self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default());
-        let search = Search { uses, name, skip: &self.skip_spans };
+        let search = Search::new(uses, name, &self.skip_spans);
 
-        for scope in self.remaining_scopes.iter().rev() {
+        // Where the value goes if it can't get to the end of a block. The rest of the loop is left out then.
+        let mut jump = None;
+        let mut in_loop = self.remaining_scopes.len();
+        for (i, scope) in self.remaining_scopes.iter().enumerate().rev() {
             if scope.block_depth < decl_depth {
                 break;
+            }
+            if jump.is_some() && scope.loop_depth.is_none() {
+                continue;
             }
             // An inner variable can have the same name. These statements then mean that one.
             if self.lookup_var_at(name, scope.block_depth) == Some(id) {
                 match search.next_use(scope.remaining) {
                     NextUse::Read(span) => return Some(NextRead { span, next_round: false }),
-                    NextUse::Overwritten => return None,
+                    NextUse::Gone(at) => {
+                        let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|scope| scope.remaining);
+                        let passed = inner.chain([&scope.remaining[..=at]]);
+                        jump = passed.map(|stmts| search.jump(stmts)).max();
+                        if jump == Some(Jump::Return) {
+                            return None;
+                        }
+                        continue;
+                    }
                     NextUse::None => {}
                 }
             }
-            if let Some(loop_d) = scope.loop_depth
-                && decl_depth < loop_d
-            {
+            let Some(loop_d) = scope.loop_depth else {
+                continue;
+            };
+            in_loop = i;
+            if jump.take() != Some(Jump::Break) && decl_depth < loop_d {
                 // In the next round, nothing is over.
                 let search = Search { skip: &[], ..search };
                 let in_cond = scope.loop_cond.and_then(|cond| search.in_expr(cond));

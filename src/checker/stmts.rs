@@ -464,7 +464,13 @@ impl<'a> FnChecker<'a> {
         let field_of = place.root.filter(|root| is_field && there(self, root));
         let field_of = field_of.filter(|root| self.check_place_is_there(*root, &place.fields, target.span));
         let lock_start = self.held();
-        if place.kind != PlaceKind::DirectVar && !is_field {
+        // The same goes for a field behind a `&mut` variable, as in `self.last = self.next()`, as long as
+        // the variable keeps its pointer.
+        let behind = place.root.filter(|_| op == AssignOp::Assign && place.is_field_behind_mut());
+        let behind = behind.filter(|root| there(self, root));
+        if let Some(root) = behind {
+            self.pinned.push(root);
+        } else if place.kind != PlaceKind::DirectVar && !is_field {
             self.push_two_phase_read_locks(&place, span);
         }
 
@@ -481,6 +487,9 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
             self.check_still_free(&place, &[&val_info.borrowed_vars], is_mut_ref_reassign, value.span);
+            if let Some(root) = behind {
+                self.check_var_available(root, target.span);
+            }
             self.close_replaced(&target_info, &target_info.ty);
             if let Some(root) = field_of
                 && self.check_place_is_there(root, &place.fields, target.span)

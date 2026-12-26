@@ -33,7 +33,7 @@ pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use uses::{NextUse, Search, Uses};
+use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
     listed, or_similar, short, takes_no_self, takes_self,
@@ -331,6 +331,14 @@ struct PlaceInfo {
     /// A struct with its own `close` that this place is a part of, if there is one. Nothing can be
     /// moved out of it, because `close` gets all of it.
     closer: Option<String>,
+}
+
+impl PlaceInfo {
+    /// True for `p.a`, where `p` is a `&mut` variable. It is always at the same place behind `p`.
+    fn is_field_behind_mut(&self) -> bool {
+        let only_fields = !self.deep && self.passed.is_empty() && self.key_borrows.is_empty();
+        self.deref_of_mut_var && !self.through_immutable_ref && only_fields
+    }
 }
 
 #[derive(Debug, Clone)]

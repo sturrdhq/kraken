@@ -10,6 +10,8 @@ pub(super) struct Uses<'a> {
     numbers: HashMap<usize, usize>,
     /// The numbers of the innermost statements around each use of a name, in order.
     names: HashMap<&'a str, Vec<usize>>,
+    /// Which statement of a block never gets to the next one, by the number of the block.
+    ends: HashMap<usize, usize>,
 }
 
 struct StmtAt {
@@ -50,8 +52,21 @@ impl<'a> Uses<'a> {
         (found < stmts.len()).then_some(found)
     }
 
+    /// The first of `stmts` that never gets to the next one, like a `return`.
+    fn end(&self, stmts: &[Stmt]) -> Option<usize> {
+        let Some(&first) = self.numbers.get(&address(stmts.first()?)) else {
+            return end_of(stmts);
+        };
+        let StmtAt { block, index, .. } = self.stmts[first];
+        let end = self.ends.get(&block)?.checked_sub(index)?;
+        (end < stmts.len()).then_some(end)
+    }
+
     fn add_block(&mut self, block: &'a Block, around: Option<usize>) {
         let first = self.stmts.len();
+        if let Some(end) = end_of(&block.stmts) {
+            self.ends.insert(first, end);
+        }
         for (index, stmt) in block.stmts.iter().enumerate() {
             let number = self.stmts.len();
             self.stmts.push(StmtAt { block: first, index, around });
@@ -67,7 +82,8 @@ impl<'a> Uses<'a> {
                 }
                 StmtKind::Return(None) => {}
                 StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => self.add_expr(e, number),
-                StmtKind::Break | StmtKind::Continue => self.add_name(JUMP, number),
+                StmtKind::Break => self.add_name(BREAK, number),
+                StmtKind::Continue => self.add_name(CONTINUE, number),
                 StmtKind::While { cond: e, body } | StmtKind::For { iter: e, body, .. } => {
                     self.add_expr(e, number);
                     self.add_block(body, Some(number));
@@ -140,33 +156,85 @@ fn address(stmt: &Stmt) -> usize {
     std::ptr::from_ref(stmt) as usize
 }
 
+/// `Uses::end`, for any statements.
+fn end_of(stmts: &[Stmt]) -> Option<usize> {
+    stmts.iter().position(|stmt| match &stmt.kind {
+        StmtKind::Return(_) | StmtKind::Fail(_) | StmtKind::Break | StmtKind::Continue => true,
+        StmtKind::Expr { expr, .. } => has_no_end(expr),
+        _ => false,
+    })
+}
+
+/// True if every branch of `expr` leaves the block around it.
+fn has_no_end(expr: &Expr) -> bool {
+    let leaves = |block: &Block| end_of(&block.stmts).is_some();
+    match &expr.kind {
+        ExprKind::If { then_branch, else_branch, .. } => {
+            leaves(then_branch)
+                && match else_branch.as_deref() {
+                    None => false,
+                    Some(ElseBranch::Block(block)) => leaves(block),
+                    Some(ElseBranch::If(expr)) => has_no_end(expr),
+                }
+        }
+        ExprKind::When { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| leaves(&arm.body)),
+        ExprKind::Block(block) => leaves(block),
+        _ => false,
+    }
+}
+
 /// What happens next to a variable's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NextUse {
     /// Something reads it here.
     Read(Span),
-    /// The variable gets a new value first, so nothing can read the old one.
-    Overwritten,
+    /// The value never gets past this statement: the variable gets a new one, or the block is left.
+    Gone(usize),
     None,
 }
 
-/// Looked up as a name, this finds any `break` or `continue` that leaves the statements.
-const JUMP: &str = "break";
+/// Where a value can still go that never gets to the end of a block. What can run after one of these can
+/// also run after the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Jump {
+    /// Nowhere.
+    Return,
+    Break,
+    Continue,
+}
+
+/// Looked up as names, these find any `break` or `continue` that leaves the statements.
+const BREAK: &str = "break";
+const CONTINUE: &str = "continue";
 
 /// Looks for the next use of the variable `name`.
+#[derive(Clone, Copy)]
 pub(super) struct Search<'s> {
     pub(super) uses: &'s Uses<'s>,
     pub(super) name: &'s str,
     /// The parts that are over already, or on another branch.
     pub(super) skip: &'s [Span],
+    /// Leaves out what comes after the value of this variable is gone.
+    pub(super) until: Option<&'s str>,
 }
 
-impl Search<'_> {
+impl<'s> Search<'s> {
+    pub(super) fn new(uses: &'s Uses<'s>, name: &'s str, skip: &'s [Span]) -> Self {
+        Search { uses, name, skip, until: None }
+    }
+
     /// What the statements do first with the value that the variable has now.
     pub(super) fn next_use(&self, stmts: &[Stmt]) -> NextUse {
         let name = self.name;
+        let gone = self.until.map(|until| Search::new(self.uses, until, self.skip).next_use(stmts));
+        let stmts = match gone {
+            Some(NextUse::Gone(at)) => &stmts[..=at],
+            _ => stmts,
+        };
+        let end = self.uses.end(stmts);
+        let can_run = end.map_or(stmts, |end| &stmts[..=end]);
         let mut next = 0;
-        while let Some(i) = self.uses.next(stmts, next, name) {
+        while let Some(i) = self.uses.next(can_run, next, name) {
             let stmt = &stmts[i];
             next = i + 1;
             let found = match &stmt.kind {
@@ -180,39 +248,73 @@ impl Search<'_> {
                 StmtKind::Assign { op, target, value } => {
                     let whole = matches!(&target.kind, ExprKind::Ident(n) if n == name);
                     if whole && *op == AssignOp::Assign && self.in_expr(value).is_none() {
-                        // A `break` on the way there would skip the new value.
-                        let jump = Search { uses: self.uses, name: JUMP, skip: &[] };
-                        if jump.in_stmts(&stmts[..=i]).is_none() {
-                            return NextUse::Overwritten;
-                        }
-                        None
-                    } else {
-                        self.in_expr(target).or_else(|| self.in_expr(value))
+                        return NextUse::Gone(i);
                     }
+                    self.in_expr(target).or_else(|| self.in_expr(value))
                 }
-                StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => self.in_expr(e),
+                StmtKind::Expr { expr, .. } => match self.in_expr(expr) {
+                    None if self.is_gone_after(expr) => return NextUse::Gone(i),
+                    found => found,
+                },
+                StmtKind::Return(Some(e)) | StmtKind::Fail(e) => self.in_expr(e),
                 StmtKind::Return(None) => None,
-                StmtKind::Break | StmtKind::Continue => (name == JUMP).then_some(stmt.span),
+                StmtKind::Break => (name == BREAK).then_some(stmt.span),
+                StmtKind::Continue => (name == CONTINUE).then_some(stmt.span),
                 // A `break` inside a loop only leaves that loop.
                 StmtKind::While { cond, body } => {
-                    self.in_expr(cond).or_else(|| self.in_block(body).filter(|_| name != JUMP))
+                    self.in_expr(cond).or_else(|| self.in_block(body).filter(|_| !self.is_for_jump()))
                 }
                 StmtKind::For { binding, value, iter, body } => {
                     let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
-                    self.in_expr(iter).or_else(|| self.in_block(body).filter(|_| name != JUMP && !hidden))
+                    let hidden = hidden || self.is_for_jump();
+                    self.in_expr(iter).or_else(|| self.in_block(body).filter(|_| !hidden))
                 }
             };
             if let Some(span) = found {
                 return NextUse::Read(span);
             }
         }
-        NextUse::None
+        end.map_or(NextUse::None, NextUse::Gone)
+    }
+
+    /// Where a `break` or a `continue` in the statements can take the value.
+    pub(super) fn jump(&self, stmts: &[Stmt]) -> Jump {
+        let has = |name| Search { name, until: Some(self.name), ..*self }.in_stmts(stmts).is_some();
+        match () {
+            () if has(CONTINUE) => Jump::Continue,
+            () if has(BREAK) => Jump::Break,
+            () => Jump::Return,
+        }
+    }
+
+    fn is_for_jump(&self) -> bool {
+        [BREAK, CONTINUE].contains(&self.name)
+    }
+
+    /// True if no branch of `expr` lets the value get to what comes after it. None of them reads it.
+    fn is_gone_after(&self, expr: &Expr) -> bool {
+        let gone = |block: &Block| {
+            !self.skip.contains(&block.span) && matches!(self.next_use(&block.stmts), NextUse::Gone(_))
+        };
+        match &expr.kind {
+            ExprKind::If { then_branch, else_branch, .. } => {
+                gone(then_branch)
+                    && match else_branch.as_deref() {
+                        None => false,
+                        Some(ElseBranch::Block(block)) => gone(block),
+                        Some(ElseBranch::If(expr)) => self.is_gone_after(expr),
+                    }
+            }
+            ExprKind::When { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| !binds(arm, self.name) && gone(&arm.body)),
+            ExprKind::Block(block) => gone(block),
+            _ => false,
+        }
     }
 
     pub(super) fn in_stmts(&self, stmts: &[Stmt]) -> Option<Span> {
         match self.next_use(stmts) {
             NextUse::Read(span) => Some(span),
-            NextUse::Overwritten | NextUse::None => None,
+            NextUse::Gone(_) | NextUse::None => None,
         }
     }
 
@@ -265,9 +367,9 @@ impl Search<'_> {
             }
             ExprKind::When { scrutinee, arms } => read(scrutinee).or_else(|| {
                 arms.iter().find_map(|arm| {
-                    let names = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == name));
-                    let shadowed = arm.patterns().any(names);
-                    block_reads(&arm.body).filter(|_| !shadowed)
+                    let until = self.until.filter(|until| !binds(arm, until));
+                    let found = Search { until, ..*self }.in_block(&arm.body);
+                    found.filter(|_| !binds(arm, name))
                 })
             }),
             ExprKind::Call { callee, args } => read(callee).or_else(|| args.iter().find_map(|a| read(&a.value))),
@@ -278,6 +380,12 @@ impl Search<'_> {
             ExprKind::Block(b) => block_reads(b),
         }
     }
+}
+
+/// True if a pattern of the arm makes a variable with this name.
+fn binds(arm: &WhenArm, name: &str) -> bool {
+    let named = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == name));
+    arm.patterns().any(named)
 }
 
 #[cfg(test)]
@@ -313,7 +421,7 @@ mod tests {
             include_str!("../../tests/programs/loops_run.txt"),
             include_str!("../../tests/programs/methods_run.txt"),
         ];
-        let (mut read, mut overwritten) = (0, 0);
+        let (mut read, mut gone) = (0, 0);
         for (name, src, _) in files.into_iter().flat_map(programs) {
             let Ok(program) = parser::parse(&lexer::lex(&src).expect("tokens")) else {
                 continue;
@@ -327,23 +435,23 @@ mod tests {
             for f in functions {
                 let uses = Uses::of(&f.body);
                 let mut names: Vec<&str> = uses.names.keys().copied().collect();
-                names.extend([JUMP, "nothing"]);
+                names.extend([BREAK, CONTINUE, "nothing"]);
                 let mut blocks = vec![&f.body];
                 while let Some(block) = blocks.pop() {
                     blocks.extend(block.stmts.iter().flat_map(inside));
                     let skip: Vec<Span> = blocks.last().map(|block| block.span).into_iter().collect();
                     for from in 0..=block.stmts.len() {
                         for name_used in &names {
-                            let look = |uses| Search { uses, name: name_used, skip: &skip }.next_use(&block.stmts[from..]);
+                            let look = |uses| Search::new(uses, name_used, &skip).next_use(&block.stmts[from..]);
                             let found = look(&uses);
                             assert_eq!(found, look(&Uses::default()), "{name}: `{name_used}` in `{}`", f.key());
                             read += usize::from(matches!(found, NextUse::Read(_)));
-                            overwritten += usize::from(found == NextUse::Overwritten);
+                            gone += usize::from(matches!(found, NextUse::Gone(_)));
                         }
                     }
                 }
             }
         }
-        assert!(read > 10_000 && overwritten > 200, "{read} {overwritten}");
+        assert!(read > 10_000 && gone > 1_000, "{read} {gone}");
     }
 }
