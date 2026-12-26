@@ -602,7 +602,7 @@ impl<'a> FnChecker<'a> {
                         mutable: true,
                         inner: a_in,
                     },
-                ) if p_in == a_in && info.place.is_some() => Some(*p_mut),
+                ) if info.place.is_some() && (p_in == a_in || !p_mut && is_view(pty)) => Some(*p_mut),
                 (
                     Type::StrView,
                     Type::Ref {
@@ -1693,6 +1693,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// `fixed[1..9]` of a `[T; 3]` can never work.
+    pub(super) fn check_const_range_end(&mut self, end: &Expr, len: usize) {
+        if let ExprKind::Literal(Literal::Int { value, .. }) = end.kind
+            && value > len as u128
+        {
+            self.error(format!("{value} is past the end of a fixed array of length {len}"), end.span);
+        }
+    }
+
     pub(super) fn check_const_array_index(&mut self, index: &Expr, len: usize) {
         match &index.kind {
             ExprKind::Literal(Literal::Int { value, .. }) if *value >= len as u128 => {
@@ -2297,6 +2306,7 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::void()
                 }
+                "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.get(index)` expects 1 positional argument", span);
@@ -2377,6 +2387,7 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::void()
                 }
+                "slice" => self.check_slice(&recv, &deref_place, *elem_ty, args, object.span, span),
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.get(index)` expects 1 positional argument", span);

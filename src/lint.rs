@@ -245,6 +245,7 @@ fn with_errors(
         .cloned()
         .partition(|l| l.severity == Severity::Error);
     remove_allowed(src, &mut lints);
+    let mut tokens = lexer::lex_with_recovery(src).0;
     for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
@@ -264,13 +265,13 @@ fn with_errors(
             lint.help = found.help.or(lint.help);
             lint.fix = found.fix;
         }
-        lint.fix = lint.fix.or(from_fix);
+        let ref_fix = fix_extra_ref(&tokens, &lint);
+        lint.fix = lint.fix.or(from_fix).or(ref_fix);
         // Both can know the same answer.
         lint.notes.retain(|note| lint.help.as_ref() != Some(note));
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    let mut tokens = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &tokens);
     let removal = |l: &Lint| {
         let item = unused_item(program, l)?;
@@ -402,6 +403,11 @@ fn finish_slice(src: &str, tokens: &[Token], lint: &mut Lint) {
     }
 }
 
+/// The `&` in `= &xs[1..]`: the space in front of it belongs to what comes after it.
+fn before_a_value(gone: &str, after: &str) -> bool {
+    gone.ends_with(['&', '*', '-', '!', '(']) && !after.starts_with(char::is_whitespace)
+}
+
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
 /// can be a comment between any two words. Both have to stay.
 fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, String)> {
@@ -488,7 +494,7 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         let before = &src[..span.start];
         if after.starts_with(spaces) {
             span.end += after.len() - after.trim_start_matches(spaces).len();
-        } else {
+        } else if !before_a_value(&src[span.start..span.end], after) {
             span.start = before.trim_end_matches(spaces).len();
         }
     }
@@ -538,6 +544,22 @@ impl Clause<'_> {
             edits: vec![(Span::new(self.after, end), text)],
         }
     }
+}
+
+/// `&xs[1..]`, where `xs[1..]` is a pointer already.
+fn fix_extra_ref(tokens: &[Token], lint: &Lint) -> Option<Fix> {
+    if lint.code != Some("extra-ref") {
+        return None;
+    }
+    // In `(&xs[1..])`, the place of the mistake starts at the parenthesis.
+    let from = tokens.partition_point(|t| t.span.start < lint.span.start);
+    let is_open = |t: &&Token| t.kind == TokenKind::LParen;
+    let first = tokens[from..].iter().find(|t| !is_open(t))?;
+    (first.kind == TokenKind::Amp).then(|| Fix {
+        title: "Remove the `&`".to_string(),
+        safe: true,
+        edits: vec![(first.span, String::new())],
+    })
 }
 
 /// The checker's messages about `from` say exactly what to write, so this turns them into an edit.
@@ -1155,6 +1177,22 @@ fn all() -> int fails str {
                 "a second list",
             ),
             (
+                "let mut v = [1]\n    for x in v[..1] { v.push(x) }",
+                "a second list",
+            ),
+            (
+                "let mut v = str(\"a\")\n    for x in v[..1] { v.push(x) }",
+                "a second text",
+            ),
+            (
+                "let mut v = [1]\n    for x in v[..2][..1] { v.push(x) }",
+                "a second list",
+            ),
+            (
+                "let mut v = [1]\n    for x in (&v)[..1] { v.push(x) }",
+                "a second list",
+            ),
+            (
                 "let mut v = Down(n: 1)\n    for x in &mut v { v = Down(n: x) }",
                 "",
             ),
@@ -1687,6 +1725,58 @@ fn all() -> int fails str {
             ],
         );
         expect("if true { print(1) }", &[("constant-condition", "true")]);
+        expect(
+            "let a = [1, 2]\nlet i = 1\nprint(a[i..] == a[i..], a[..i] == a[..i], a[..] == a[..])",
+            &[
+                ("self-compare", "a[i..] == a[i..]"),
+                ("self-compare", "a[..i] == a[..i]"),
+                ("self-compare", "a[..] == a[..]"),
+            ],
+        );
+        let other = "let a = [1, 2]\nlet i = 1\nprint(a[i..] == a[..i], a[1..] == a[..], a[..1] == a[..2], a[0..1] == a[0..])";
+        expect(other, &[]);
+    }
+
+    /// `xs[1..]` is a pointer already.
+    #[test]
+    fn extra_reference_to_a_part() {
+        let src = "fn f(xs: &[int], s: &str) {\n    print(xs.len(), s)\n}\n\nfn main() {\n    let xs = [1, 2]\n    let s = \"ab\"\n    f(&xs[1..], &s[1..])\n    let part = &xs[..]\n    let text = &s[..1]\n    print(&s[1..])\n    f(part, text)\n}\n";
+        let (out, n) = fix_all(src).expect("parses");
+        assert_eq!(n, 4);
+        let want = src
+            .replace("&xs[", "xs[")
+            .replace("&s[1..])\n    let", "s[1..])\n    let")
+            .replace("= &s[", "= s[");
+        assert_eq!(out, want);
+        assert_eq!(found(&out), []);
+        // The formatter doesn't tidy up after a fix in a file that wasn't formatted before.
+        let src = "fn main() {\n  let xs = [1, 2]\n  let part = &xs[1..]\n  print( &part[..1], part)\n}\n";
+        let fixed = src.replace('&', "");
+        assert_eq!(fix_all(src).expect("parses"), (fixed, 2));
+        // With parentheses around it.
+        for value in [
+            "(&xs[1..])",
+            "((&xs[1..]))",
+            "( /* a */ (& /* b */ xs[1..]))",
+            "(\n        &xs[1..]\n    )",
+            "(&s[1..])",
+            "(&xs[1..]).len()",
+            "id((&xs[1..]))",
+            "id(\n        // the end\n        (&xs[1..]),\n    )",
+        ] {
+            let src = format!(
+                "fn id[T](x: T) -> T {{ return x }}\n\nfn part(xs: &[int]) -> &[int] {{\n    return(&xs[1..])\n}}\n\nfn main() {{\n  let xs = [1, 2]\n  let s = \"ab\"\n  let p = {value}\n  print(p, xs, s, part(&xs))\n}}\n"
+            );
+            let fixed = src
+                .replace("(&xs[1", "(xs[1")
+                .replace("(&s[", "(s[")
+                .replace(" &xs[1", " xs[1")
+                .replace("(& /*", "(/*");
+            assert_eq!(fix_all(&src).expect("parses"), (fixed, 2), "{value}");
+        }
+        // Nothing can change through a part, so there is no easy fix for this one.
+        let src = "fn main() {\n    let mut xs = [1, 2]\n    let part = &mut xs[..1]\n    print(part.len())\n}\n";
+        assert!(lints(src).iter().all(|lint| lint.fix.is_none()));
     }
 
     #[test]
@@ -2232,6 +2322,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
@@ -2413,6 +2504,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
