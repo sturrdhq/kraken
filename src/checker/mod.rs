@@ -124,14 +124,24 @@ struct BorrowEntry {
     /// The type of the value in which a call gave or stored these pointers, if that is known. It says
     /// what they can change: a `V` that points at `h` might only have a `&mut int` to it.
     came_in: Option<Rc<Type>>,
+    /// How many values without a name lie on the way to this data. In `&V(text: &t)` it is one: the
+    /// pointer leads to the new `V`, and only what is in there leads to `t`.
+    in_new: u8,
     mutable: bool,
     span: Span,
 }
 
 impl BorrowEntry {
+    /// The same borrow, for a pointer to the new value that has it.
+    fn in_new(&self, mutable: bool, span: Span) -> Self {
+        let in_new = self.in_new.saturating_add(1);
+        Self { deep: true, in_new, mutable: self.mutable && mutable, span, ..self.clone() }
+    }
+
     /// Lets this stand for the pointers of `other` too, which has the same place.
     fn add_pointers(&mut self, other: &Self) {
         self.several |= other.several;
+        self.in_new = self.in_new.max(other.in_new);
         if self.came_in != other.came_in {
             self.came_in = None;
         }
@@ -195,6 +205,7 @@ impl BorrowEntry {
             through: self.through,
             several: self.several,
             came_in: self.came_in.clone(),
+            in_new: self.in_new,
             mutable: self.mutable && mutable,
             span,
         }
@@ -757,6 +768,7 @@ impl<'a> FnChecker<'a> {
                     through: false,
                     several: !is_pointer && registry.keeps_several_pointers(&ty),
                     came_in: None,
+                    in_new: 0,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });

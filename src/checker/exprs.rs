@@ -797,15 +797,7 @@ impl<'a> FnChecker<'a> {
                     if !place.through_ref && place.root.is_none() {
                         // Temporary struct/list field or element (`&Pair(a: [&text], b: 0).a`):
                         for b in &info.borrowed_vars {
-                            push_borrow_unique(
-                                &mut bs,
-                                BorrowEntry {
-                                    mutable: b.mutable && mutable,
-                                    deep: true,
-                                    span,
-                                    ..b.clone()
-                                },
-                            );
+                            push_borrow_unique(&mut bs, b.in_new(mutable, span));
                         }
                     }
 
@@ -820,16 +812,7 @@ impl<'a> FnChecker<'a> {
                     if mutable {
                         self.error("cannot take `&mut` of a temporary value", span);
                     }
-                    let bs = info
-                        .borrowed_vars
-                        .iter()
-                        .map(|b| BorrowEntry {
-                            mutable: b.mutable && mutable,
-                            deep: true,
-                            span,
-                            ..b.clone()
-                        })
-                        .collect();
+                    let bs = info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).collect();
                     (self.block_depth + 1, usize::MAX, bs)
                 };
 
@@ -1367,12 +1350,13 @@ impl<'a> FnChecker<'a> {
                                                             .collect_content_borrows(
                                                                 &scr_info.borrowed_vars,
                                                                 None,
+                                                                scr_info.value_depth,
                                                                 false,
                                                             );
                                                         let d = if cb.is_empty()
                                                             && scr_info.borrowed_vars.is_empty()
                                                         {
-                                                            scr_info.value_depth
+                                                            scr_info.beyond_depth.unwrap_or(scr_info.value_depth)
                                                         } else {
                                                             cd
                                                         };
@@ -1405,6 +1389,7 @@ impl<'a> FnChecker<'a> {
                                                                         through: false,
                                                                         several: false,
                                                                         came_in: None,
+                                                                        in_new: 0,
                                                                         mutable: true,
                                                                         span: b.span,
                                                                     },

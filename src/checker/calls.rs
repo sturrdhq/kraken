@@ -351,7 +351,7 @@ impl<'a> FnChecker<'a> {
         if !is_known {
             return self.result_borrows(sig, Gives::Result, infos, span);
         }
-        let (borrows, depth, write_depth) = self.collect_content_borrows(&info.borrowed_vars, None, false);
+        let (borrows, depth, write_depth) = self.collect_content_borrows(&info.borrowed_vars, None, info.value_depth, false);
         ResultBorrows { depth, write_depth, borrows }
     }
 
@@ -374,6 +374,7 @@ impl<'a> FnChecker<'a> {
                     through: false,
                     several: false,
                     came_in: None,
+                    in_new: 0,
                     mutable: false,
                     span,
                 });
@@ -679,6 +680,7 @@ impl<'a> FnChecker<'a> {
                             through: true,
                             several: false,
                             came_in: None,
+                            in_new: 0,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -816,14 +818,7 @@ impl<'a> FnChecker<'a> {
             _ => true,
         };
         let inside_temp = |recv: &ExprInfo| -> Vec<BorrowEntry> {
-            let held = recv.borrowed_vars.iter();
-            held.map(|b| BorrowEntry {
-                mutable: b.mutable && mutable,
-                deep: true,
-                span,
-                ..b.clone()
-            })
-            .collect()
+            recv.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).collect()
         };
         // A new value goes away after the statement, so a built-in method without a result does nothing for it.
         // What a method stores in it isn't followed, so it must not be able to hold a borrow.
@@ -973,7 +968,10 @@ impl<'a> FnChecker<'a> {
                 }
             }
         } else {
-            borrows.extend(own.iter().filter_map(|b| self.borrow_or_lock(holder, b)));
+            // A pointer to a new value, or to a part of one, leads to everything that value points at.
+            let leads_to_more = points_at_own && self.registry.direct_pointees(holder).iter().any(|(_, t)| self.registry.contains_borrow(t));
+            let keeps = |b: &BorrowEntry| b.in_new > 0 && leads_to_more;
+            borrows.extend(own.iter().filter_map(|b| if keeps(b) { Some(b.clone()) } else { self.borrow_or_lock(holder, b) }));
             if matches!(param_ty, Type::Ref { .. }) && !points_at_own {
                 depth = info.beyond_depth.unwrap_or(depth);
             }
@@ -1018,7 +1016,9 @@ impl<'a> FnChecker<'a> {
     /// True if `info` is a pointer to stored data, so its borrows say exactly where it points. For a
     /// pointer to a temporary value they say what is inside that value.
     pub(super) fn is_known_pointer(&self, param_ty: &Type, info: &ExprInfo) -> bool {
-        matches!(param_ty, Type::Ref { .. } | Type::StrView) && info.value_depth <= self.block_depth
+        matches!(param_ty, Type::Ref { .. } | Type::StrView)
+            && info.value_depth <= self.block_depth
+            && !info.borrowed_vars.iter().any(|b| b.in_new > 0)
     }
 
     /// The data an argument gives access to directly: what a pointer points at (or the field `path`
@@ -1135,7 +1135,7 @@ impl<'a> FnChecker<'a> {
             let through = Source::new(self.registry, sig, what, source, info);
             let found = self.borrows_through(ty, &through, &types, span);
             if let Some((depth, borrows)) = found {
-                let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, true);
+                let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, info.value_depth, true);
                 out.depth = out.depth.max(depth);
                 out.write_depth = out.write_depth.min(info.write_depth).min(behind);
                 combine_borrows(&mut out.borrows, borrows);
@@ -1645,7 +1645,7 @@ impl<'a> FnChecker<'a> {
                     (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
                 } else {
                     let (mut cb, cd, cw) =
-                        self.collect_content_borrows(&prev.ref_targets, Some(prev), true);
+                        self.collect_content_borrows(&prev.ref_targets, Some(prev), prev.place_depth, true);
                     let wd = if prev.ref_targets.is_empty() {
                         prev.write_depth
                     } else {
@@ -1747,11 +1747,7 @@ impl<'a> FnChecker<'a> {
             let mut borrows = self.derive_place_borrows(p, false, result_flat, true, span);
             if !p.through_ref && p.root.is_none() {
                 for b in &recv.borrowed_vars {
-                    let mut e = b.clone();
-                    e.deep = true;
-                    e.mutable = false;
-                    e.span = span;
-                    push_borrow_unique(&mut borrows, e);
+                    push_borrow_unique(&mut borrows, b.in_new(false, span));
                 }
             }
             let depth = if result_flat {
@@ -1762,7 +1758,7 @@ impl<'a> FnChecker<'a> {
             (depth, borrows)
         } else {
             // Temporary owned `str` / `[T]` / `[T; N]` / `[K: V]`:
-            (self.block_depth + 1, recv.borrowed_vars.clone())
+            (self.block_depth + 1, recv.borrowed_vars.iter().map(|b| b.in_new(true, b.span)).collect())
         }
     }
 
@@ -2644,7 +2640,7 @@ impl<'a> FnChecker<'a> {
             found = (from.beyond_depth.unwrap_or(from.value_depth), from.borrowed_vars.clone());
             let (_, target) = self.auto_deref_place(from, at);
             if let Some(p) = target.filter(|p| p.place_depth <= self.block_depth) {
-                let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(&p), false);
+                let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(&p), p.place_depth, false);
                 if !borrows.is_empty() || !p.ref_targets.is_empty() {
                     found.0 = depth;
                 }

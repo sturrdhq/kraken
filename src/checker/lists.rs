@@ -152,7 +152,7 @@ impl<'a> FnChecker<'a> {
         let (value_depth, write_depth, borrowed_vars) = if !self.registry.contains_borrow(&ty) {
             (0, usize::MAX, Vec::new())
         } else if let Some(p) = place.filter(|p| p.through_ref) {
-            let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), false);
+            let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), p.place_depth, false);
             (depth, if p.ref_targets.is_empty() { p.write_depth } else { limit }, borrows)
         } else {
             (object.value_depth, object.write_depth, object.borrowed_vars)

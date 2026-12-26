@@ -719,6 +719,7 @@ impl<'a> FnChecker<'a> {
                         through: false,
                         several: false,
                         came_in: None,
+                        in_new: 0,
                         mutable,
                         span,
                     },
@@ -737,6 +738,7 @@ impl<'a> FnChecker<'a> {
                         through: false,
                         several: false,
                         came_in: None,
+                        in_new: 0,
                         mutable,
                         span,
                     },
@@ -762,6 +764,7 @@ impl<'a> FnChecker<'a> {
                         through: true,
                         several: false,
                         came_in: None,
+                        in_new: 0,
                         mutable,
                         span,
                     },
@@ -783,23 +786,36 @@ impl<'a> FnChecker<'a> {
 
     /// Collects borrows stored INSIDE the data referenced by `targets` (`Place.content` in Lean).
     /// `inside` is the place read through those pointers, so a parameter's data keeps its path.
+    /// `pointer_depth` says how long the data lives that the pointers lead to.
     /// Returns `(content_borrows, max_value_depth, min_write_depth)`.
     pub(super) fn collect_content_borrows(
         &self,
         targets: &[BorrowEntry],
         inside: Option<&PlaceInfo>,
+        pointer_depth: usize,
         mark_deep: bool,
     ) -> (Vec<BorrowEntry>, usize, usize) {
         let mut out = Vec::new();
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         for b in targets {
-            if b.from_mut_reborrow || b.flat {
-                continue;
-            }
             let Some(j) = self.vars.get(b.target) else {
                 continue;
             };
+            if b.in_new > 0 {
+                // What is read is in a new value, and it leads to `b` itself.
+                let depth = match b.points_at_target() {
+                    _ if b.in_new > 1 => pointer_depth,
+                    true => j.declared_depth,
+                    false => j.value_depth,
+                };
+                max_depth = max_depth.max(depth);
+                min_write_depth = min_write_depth.min(j.declared_depth);
+                push_borrow_unique(&mut out, BorrowEntry { in_new: b.in_new - 1, ..b.clone() });
+            }
+            if b.from_mut_reborrow || b.flat {
+                continue;
+            }
             max_depth = max_depth.max(j.value_depth);
             min_write_depth = min_write_depth.min(j.write_depth);
             let content = match inside {
@@ -864,7 +880,7 @@ impl<'a> FnChecker<'a> {
             info.value_depth
         } else {
             let (_, d, _) =
-                self.collect_content_borrows(&place.ref_targets, Some(place), false);
+                self.collect_content_borrows(&place.ref_targets, Some(place), place.place_depth, false);
             d
         }
     }
@@ -888,7 +904,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let (content, depth, wdepth) =
-            self.collect_content_borrows(&place.ref_targets, Some(place), false);
+            self.collect_content_borrows(&place.ref_targets, Some(place), place.place_depth, false);
         info.borrowed_vars = content;
         info.value_depth = depth;
         info.write_depth = if place.ref_targets.is_empty() {
@@ -1131,6 +1147,7 @@ impl<'a> FnChecker<'a> {
                 through: false,
                 several: false,
                 came_in: None,
+                in_new: 0,
                 mutable: true,
                 span: Span::default(),
             });
