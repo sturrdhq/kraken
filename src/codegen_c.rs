@@ -16447,7 +16447,7 @@ fn main() {
         let project = crate::modules::tests::project_in(
             r#"--- main.kr
 import "std/sync"
-import { Channel, Mutex, Shared } from "std/sync"
+import { Channel, Mutex, Sender, Shared } from "std/sync"
 
 struct Config {
     tag: str
@@ -16475,7 +16475,7 @@ fn list_len(xs: &mut [str]) -> usize {
     return xs.len()
 }
 
-fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
+fn fiber_worker(id: int, ch: Sender[str], m: Mutex[int]) {
     if id % 2 == 0 {
         sync.yield_now()
     }
@@ -16483,16 +16483,22 @@ fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
     let _ = ch.send(f"fiber-{id}-heap-payload-0123456789")
 }
 
-fn os_worker(ch: Channel[str], logs: Mutex[[str]], cfg: Shared[Config]) {
+fn os_worker(ch: Sender[str], logs: Mutex[[str]], cfg: Shared[Config]) {
     let c = cfg.get()
     logs.update_with(f"os:{c.tag}:{c.factor}", push_msg)
     let _ = ch.send(f"os-done-{c.tag}-heap-payload")
 }
 
-fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Channel[int]) {
+fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Sender[int]) {
     let c = cfg.get()
     let t = text.get()
     let _ = out.send(c.factor + (t.len() as int))
+}
+
+/// How long the text is that comes back, or 0 if it was sent.
+fn len_of_returned(out: &Sender[str], text: str) -> usize {
+    out.try_send(text) else back { return back.value().len() }
+    return 0
 }
 
 fn main() {
@@ -16504,16 +16510,16 @@ fn main() {
     let logs = Mutex[[str]].new([])
 
     for i in 0..32 {
-        sync.spawn3(fiber_worker, i, ch.clone_handle(), counter.clone_handle())
+        sync.spawn3(fiber_worker, i, ch.sender.clone_handle(), counter.clone_handle())
     }
-    sync.spawn_os3(os_worker, ch.clone_handle(), logs.clone_handle(), cfg.clone_handle())
+    sync.spawn_os3(os_worker, ch.sender, logs.clone_handle(), cfg.clone_handle())
     for _ in 0..8 {
-        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.clone_handle())
+        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.sender.clone_handle())
     }
 
     let mut received = 0
     while received < 33 {
-        let msg = ch.recv() else { break }
+        let msg = ch.receiver.recv() else { break }
         if msg.len() > 0 {
             received += 1
         }
@@ -16521,29 +16527,31 @@ fn main() {
 
     let mut sum = 0
     for _ in 0..8 {
-        let v = nums.recv() else { break }
+        let v = nums.receiver.recv() else { break }
         sum += v
     }
 
     let all_done = sync.wait_all(10000)
 
-    // Exercise closed-channel failed send drop + unread queued item drop + recursive boxed optional channel.
+    // A text that is dropped because nobody receives any more, one that comes back, two that are still inside, and
+    // a type that contains itself.
     let drop_ch = Channel[str].new(4)
-    let _ = drop_ch.try_send(str("unread-heap-string-one-0123456789"))
-    let _ = drop_ch.try_send(str("unread-heap-string-two-0123456789"))
-    drop_ch.close_channel()
-    let failed_send = drop_ch.send(str("rejected-on-closed-0123456789"))
+    drop_ch.sender.try_send(str("unread-heap-string-one-0123456789")) else { return }
+    drop_ch.sender.try_send(str("unread-heap-string-two-0123456789")) else { return }
+    drop_ch.receiver.close()
+    let failed_send = drop_ch.sender.send(str("rejected-on-closed-0123456789"))
+    let returned = len_of_returned(&drop_ch.sender, str("returned-on-closed-0123456789"))
 
     let node_ch = Channel[Node].new(2)
-    let _ = node_ch.try_send(Node(val: 10, next: Node(val: 20, next: none)))
-    let popped = node_ch.try_recv() else { return }
+    node_ch.sender.try_send(Node(val: 10, next: Node(val: 20, next: none))) else { return }
+    let popped = node_ch.receiver.try_recv() else { return }
     let inner_val = popped.next else { return }
 
     let prev = counter.swap(100)
     counter.set(prev)
     let final_count = counter.with_lock(read_int)
     let final_logs = logs.with_lock(list_len)
-    print(all_done, received, sum, final_count, final_logs, failed_send, popped.val, inner_val.val)
+    print(all_done, received, sum, final_count, final_logs, failed_send, returned, popped.val, inner_val.val)
 }
 "#,
         );
@@ -16555,7 +16563,7 @@ fn main() {
         ir::verify(&module).expect("ir verify failed");
         let c_src = emit_c(&module, &reg);
 
-        let expected = "true 33 288 32 1 false 10 20\n";
+        let expected = "true 33 288 32 1 false 29 10 20\n";
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let c_path = std::env::temp_dir().join(format!("kraken_sync_{}_{id}.c", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();
