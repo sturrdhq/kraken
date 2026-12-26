@@ -1,0 +1,95 @@
+/// Two arrays or two objects with as many values, and how many of these have been compared.
+struct Pair {
+    left: &Json
+    right: &Json
+    done: usize
+}
+
+/// Compares two values. It keeps a list of the arrays and objects it is in, so it can't run out of stack,
+/// however deep the values are.
+fn are_equal(left: &Json, right: &Json) -> bool {
+    let mut open: [Pair] = []
+    if !compare(&mut open, left, right) { return false }
+    while !open.is_empty() {
+        let last = open.len() - 1
+        let i = open[last].done
+        let left = open[last].left
+        let right = open[last].right
+        open[last].done += 1
+        when left {
+            Array(items) {
+                let others = right.as_array() else { return false }
+                if i == items.len() {
+                    open.pop()
+                } else if !compare(&mut open, &items[i], &others[i]) {
+                    return false
+                }
+            }
+            Object(members) {
+                let others = right.as_object() else { return false }
+                if i == members.len() {
+                    open.pop()
+                } else {
+                    if members[i].name != others[i].name { return false }
+                    if !compare(&mut open, &members[i].value, &others[i].value) { return false }
+                }
+            }
+            _ {}
+        }
+    }
+    return true
+}
+
+/// Compares two simple values. Of two arrays or objects, it only compares the kind and the length, and adds
+/// them to the list.
+fn compare(open: &mut [Pair] from left, right, left: &Json, right: &Json) -> bool {
+    when left {
+        Null { return right.is_null() }
+        Bool(value) {
+            let other = right.as_bool() else { return false }
+            return value == other
+        }
+        Int(value) {
+            when right {
+                Int(other) { return value == other }
+                Num(other) { return is_same_number(value, other) }
+                _ { return false }
+            }
+        }
+        BigInt(value) {
+            when right {
+                BigInt(other) { return value.digits == other.digits }
+                _ { return false }
+            }
+        }
+        Num(value) {
+            when right {
+                Int(other) { return is_same_number(other, value) }
+                Num(other) { return value == other }
+                _ { return false }
+            }
+        }
+        Str(text) {
+            let other = right.as_str() else { return false }
+            return text == other
+        }
+        Array(items) {
+            let others = right.as_array() else { return false }
+            if items.len() != others.len() { return false }
+        }
+        Object(members) {
+            let others = right.as_object() else { return false }
+            if members.len() != others.len() { return false }
+        }
+    }
+    open.push(Pair(left: left, right: right, done: 0))
+    return true
+}
+
+/// Compares exactly. Changing the whole number to a float could round it.
+fn is_same_number(whole: int, value: float) -> bool {
+    // These are the first float below all of `int` that is in it, and the first one above it.
+    if !(value >= -9223372036854775808.0 && value < 9223372036854775808.0) { return false }
+    let nearest = value as int
+    return nearest == whole && nearest as float == value
+}

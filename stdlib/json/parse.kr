@@ -15,7 +15,7 @@ pub struct ParseError {
 ///
 /// These are refused as well, because a `Json` can't hold them or to protect the program:
 /// - more than 128 arrays and objects inside each other
-/// - a number that is too large for a float, such as `1e999`
+/// - a number with a `.` or an `e` that is too large for a float, such as `1e999`
 /// - an escape such as `\ud800` that is only half of a character
 pub fn parse(text: &str) -> Json fails ParseError {
     let mut parser = Parser(text: text, at: 0, err_at: 0, err_code: 0u8)
@@ -26,6 +26,20 @@ pub fn parse(text: &str) -> Json fails ParseError {
         fail parser.make_error()
     }
     return value
+}
+
+/// Reads a whole number, or returns `none` if the text is anything else.
+fn whole_number(text: &str) -> Json? {
+    let first = text.byte(0) else { return none }
+    // Without this, it would also take spaces at the start.
+    if first != 45u8 && (first < 48u8 || first > 57u8) { return none }
+    let mut parser = Parser(text: text, at: 0, err_at: 0, err_code: 0u8)
+    let number = parser.value(0) else { return none }
+    if parser.at < text.len() { return none }
+    when &number {
+        Num(_) { return text == "-0" ? Json.Int(0) : none }
+        _ { return number }
+    }
 }
 
 struct Parser {
@@ -69,8 +83,7 @@ struct Parser {
                     self.record_error(self.at, 2u8)
                     return none
                 }
-                let n = self.number(b) else { return none }
-                return Json.Num(n)
+                return self.number(b)
             }
         }
     }
@@ -197,7 +210,7 @@ struct Parser {
         return false
     }
 
-    fn number(&mut self, first_byte: u8) -> float? {
+    fn number(&mut self, first_byte: u8) -> Json? {
         let text = self.text
         let start = self.at
         let mut i = start
@@ -211,8 +224,9 @@ struct Parser {
         } else {
             first_byte
         }
+        // This wraps around after 19 digits, so it only counts for numbers with up to 19.
         let mut acc = 0u64
-        let mut digits: usize = 0
+        let digits_at = i
         if first == 48u8 {
             i += 1
             let next = text.byte(i) else 0u8
@@ -222,31 +236,29 @@ struct Parser {
             }
         } else if first >= 49u8 && first <= 57u8 {
             acc = (first - 48u8) as u64
-            digits = 1
             i += 1
             while true {
                 let b = text.byte(i) else { break }
                 if b < 48u8 || b > 57u8 { break }
-                if digits < 18 { acc = acc * 10u64 + (b - 48u8) as u64 }
-                digits += 1
+                acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8) as u64)
                 i += 1
             }
         } else {
             self.record_error(i, 12u8)
             return none
         }
+        let mut digits = i - digits_at
         let b = text.byte(i) else 0u8
         if b != 46u8 && b != 101u8 && b != 69u8 {
             self.at = i
-            if digits <= 18 {
-                let v = acc as float
-                return neg ? -v : v
+            if digits <= 19 && acc <= 9223372036854775807u64 {
+                let whole = acc as int
+                if !neg { return Json.Int(whole) }
+                // An `int` has no `-0`.
+                return whole == 0 ? Json.Num(-0.0) : Json.Int(-whole)
             }
-            let v = text[start..i].parse_float() else {
-                self.record_error(start, 13u8)
-                return none
-            }
-            return v
+            if neg && digits == 19 && acc == 9223372036854775808u64 { return Json.Int(int.min) }
+            return Json.BigInt(BigInt(digits: text[start..i].copy()))
         }
         let mut frac_digits: usize = 0
         let mut has_exp = false
@@ -257,14 +269,15 @@ struct Parser {
                 self.record_error(i, 12u8)
                 return none
             }
+            let frac_at = i
             while true {
                 let c = text.byte(i) else { break }
                 if c < 48u8 || c > 57u8 { break }
-                if digits < 18 { acc = acc * 10u64 + (c - 48u8) as u64 }
-                if digits > 0 || c != 48u8 { digits += 1 }
-                frac_digits += 1
+                acc = acc.wrapping_mul(10u64).wrapping_add((c - 48u8) as u64)
                 i += 1
             }
+            frac_digits = i - frac_at
+            digits += frac_digits
         }
         let e = text.byte(i) else 0u8
         if e == 101u8 || e == 69u8 {
@@ -285,15 +298,16 @@ struct Parser {
             }
         }
         self.at = i
-        if !has_exp && digits <= 15 && frac_digits <= 15 {
+        // A float holds both of these exactly, so the division gives the nearest float.
+        if !has_exp && digits <= 19 && acc <= 9007199254740992u64 && frac_digits <= 15 {
             let v = (acc as float) / pow10(frac_digits)
-            return neg ? -v : v
+            return Json.Num(neg ? -v : v)
         }
         let v = text[start..i].parse_float() else {
             self.record_error(start, 13u8)
             return none
         }
-        return v
+        return Json.Num(v)
     }
 
     /// Reads text in double quotes.

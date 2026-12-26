@@ -349,8 +349,12 @@ KR_UNUSED static bool kr_float_round_up(const char* digits, size_t n, int64_t po
  *
  * `strtod` only gets the first 19 digits, with no decimal point: 12.5 becomes
  * 125e-1. It reads "1.5" by the system's language settings, and on macOS 27 some
- * numbers with hundreds of digits make it stop the whole program. */
-KR_UNUSED static KrParse kr_parse_float(KrStrView s, double* out) {
+ * numbers with hundreds of digits make it stop the whole program.
+ *
+ * It always stays a function of its own, as it needs almost 2 KB of stack.
+ * Inside a parser that calls itself, such as the one of std/json, every level
+ * would need that much. Clang avoids that, but then the parser gets slower. */
+KR_UNUSED KR_NOINLINE static KrParse kr_parse_float(KrStrView s, double* out) {
     if (s.len == 0) return KR_PARSE_EMPTY;
     char text[KR_FLOAT_DIGITS + 1u];
     size_t n = 0;
