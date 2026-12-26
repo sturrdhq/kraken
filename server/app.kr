@@ -3,22 +3,24 @@ import { Store } from "db"
 import { Runner } from "runner"
 import "std/clock"
 import "std/fs"
-import { Limits, Request, RequestReader, Response, to_bytes, to_text } from "std/http"
+import {
+    Method,
+    Request,
+    Response,
+    ServerConfig,
+    ServerWith,
+    Status,
+    to_bytes,
+    to_text,
+} from "std/http"
 import { parse } from "std/json"
 import "std/net"
 import "std/os"
 import "std/path"
+import "std/sync"
 import { Formatted, Found, Hooks, Program, Ran, Snippet, Trouble, Website } from "website"
 
-const ACCEPT_POLL_MS: int = 1000
-
-const READ_TIMEOUT_MS: int = 15000
-
-const WRITE_TIMEOUT_MS: int = 15000
-
-const MAX_REQUESTS_PER_CONN: int = 100
-
-/// Shared mutable state passed to `Website` hooks.
+/// What the `Website` hooks need. Many requests use it at the same time.
 pub struct AppState {
     site_root: str
     docs_root: str
@@ -27,132 +29,79 @@ pub struct AppState {
     clock_override: int?
 }
 
-/// Live Kraken website, docs, FTS5 search, and playground server.
-pub struct Server {
-    config: Config
+/// What all requests share.
+struct App {
     website: Website[AppState]
     state: AppState
+
+    /// Answers one request. The website has its own routes, and its own pages for errors.
+    fn answer(&self, request: &Request) -> Response {
+        return self.website.handle(&self.state, request, &request.peer_ip)
+    }
+}
+
+/// Live Kraken website, docs, FTS5 search, and playground server.
+pub struct Server {
+    host: str
+    port: u16
+    app: App
     indexed_sections: int
 
     pub fn start(config: &Config) -> Server fails str {
-        let site_root = try fs.real_path(&config.site_dir)
-        let docs_root = try fs.real_path(&config.docs_dir)
-        let store = try Store.open(&config.db_path)
-        let runner = Runner.new(&config.kraken_bin, &config.sandbox_bin)
-        let mut state = AppState(
-            site_root: site_root,
-            docs_root: docs_root,
-            store: store,
-            runner: runner,
+        let state = AppState(
+            site_root: try fs.real_path(&config.site_dir),
+            docs_root: try fs.real_path(&config.docs_dir),
+            store: try Store.open(&config.db_path),
+            runner: Runner.new(&config.kraken_bin, &config.sandbox_bin),
             clock_override: none,
         )
-        let hooks = make_hooks()
-        let website = try Website[AppState].new(hooks, &mut state, &config.github)
+        let website = try Website[AppState].new(make_hooks(), &state, &config.github)
         let indexed = try state.store.index_docs(&state.docs_root, website.docs())
         return Server(
-            config: Config(
-                host: config.host.copy(),
-                port: config.port,
-                site_dir: config.site_dir.copy(),
-                docs_dir: config.docs_dir.copy(),
-                db_path: config.db_path.copy(),
-                kraken_bin: config.kraken_bin.copy(),
-                sandbox_bin: config.sandbox_bin.copy(),
-                github: config.github.copy(),
-                show_help: config.show_help,
-            ),
-            website: website,
-            state: state,
+            host: config.host.copy(),
+            port: config.port,
+            app: App(website: website, state: state),
             indexed_sections: indexed,
         )
     }
 
-    /// Handles one parsed HTTP request and adds the HTTP `Date` header.
-    pub fn handle_request(&mut self, request: &Request, visitor: &str) -> Response {
-        let mut response = self.website.handle(&mut self.state, request, visitor)
-        let now_ms = current_time_ms(&self.state)
-        let date = clock.http_date(now_ms)
-        set_header(&mut response, "date", &date)
-        return response
+    /// Answers requests until SIGINT or SIGTERM. Then it lets the visitors who are being served finish.
+    pub fn serve(self) fails str {
+        let listener = try net.TcpListener.bind(&self.host, self.port)
+        try self.serve_on(listener)
     }
 
-    /// Processes raw HTTP/1.1 bytes through `RequestReader` (supporting keep-alive pipelining and
-    /// strict framing errors) and returns the raw HTTP/1.1 response bytes.
-    pub fn handle_raw(&mut self, raw: &[u8], visitor: &str) -> [u8] {
-        let mut reader = RequestReader.new(Limits.standard())
-        for b in raw { reader.input.push(b) }
-        let mut out: [u8] = []
-        while true {
-            let next = reader.read() else err {
-                append_bytes(&mut out, &err.answer())
-                break
-            }
-            let request = next else { break }
-            let response = self.handle_request(&request, visitor)
-            append_bytes(&mut out, &response.to_bytes(&request))
-            if !response.keeps_open(&request) { break }
-        }
-        return out
-    }
-
-    /// Runs the HTTP/1.1 TCP accept loop until SIGINT/SIGTERM triggers graceful shutdown.
-    pub fn serve(&mut self) fails str {
-        try net.stop_on_signals()
-        let mut listener = try net.TcpListener.bind(&self.config.host, self.config.port)
-        let bound_port = listener.port()
-        let docs_count = self.website.docs().list().len()
+    fn serve_on(self, listener: net.TcpListener) fails str {
+        let docs_count = self.app.website.docs().list().len()
         os.eprint(
-            &f"kraken-site listening on http://{self.config.host}:{bound_port} ({docs_count} docs pages, {self.indexed_sections} FTS5 sections)",
+            &f"kraken-site listening on http://{self.host}:{listener.port()} ({docs_count} docs pages, {self.indexed_sections} FTS5 sections)",
         )
-        while !net.stopping() {
-            let mut stream = listener.accept(ACCEPT_POLL_MS) else err {
-                if net.stopping() { break }
-                if !is_timeout_error(&err) { os.eprint(&f"accept error: {err}") }
-                continue
-            }
-            self.serve_connection(&mut stream)
-            stream.close_now(1000)
-        }
-        listener.close_now()
+        let mut server = ServerWith.with_config(self.app, server_config())
+        // The server has no routes of its own, so the website gets every request.
+        server.not_found(answer_and_log)
+        try server.listen_on(listener)
         os.eprint("kraken-site stopped cleanly")
     }
+}
 
-    fn serve_connection(&mut self, stream: &mut net.TcpStream) {
-        let peer = stream.peer_ip.copy()
-        let mut reader = RequestReader.new(Limits.standard())
-        let mut handled = 0
-        while !net.stopping() && handled < MAX_REQUESTS_PER_CONN {
-            let next = reader.read() else err {
-                write_ignore(stream, &err.answer())
-                os.eprint(&f"{peer} BAD_REQUEST {err.status.code()} ({err.message})")
-                return
-            }
-            if next.is_some() {
-                let request = next else { return }
-                let started = clock.monotonic_ns()
-                let mut response = self.handle_request(&request, &peer)
-                handled += 1
-                if handled >= MAX_REQUESTS_PER_CONN { response.close = true }
-                let wire = response.to_bytes(&request)
-                let elapsed_ms = (clock.monotonic_ns() - started) / 1000000
-                os.eprint(
-                    &f"{peer} {request.method.to_text()} {request.raw_path} {response.status.code()} {elapsed_ms}ms",
-                )
-                stream.write_all(&wire, WRITE_TIMEOUT_MS) else _ { return }
-                if !response.keeps_open(&request) { return }
-                continue
-            }
+fn server_config() -> ServerConfig {
+    let mut config = ServerConfig.standard()
+    config.read_timeout_ms = 15000
+    config.max_requests_per_conn = 100
+    // Longer than the slowest answer: a program can wait for 10 s, and then the sandbox has 15 s to compile it
+    // and 10 s to run it.
+    config.shutdown_timeout_ms = 40000
+    return config
+}
 
-            let cont = reader.go_ahead()
-            if cont.is_some() {
-                let msg = cont else ""
-                stream.write_str(msg, WRITE_TIMEOUT_MS) else _ { return }
-            }
-
-            let n = stream.read(&mut reader.input, 8192, READ_TIMEOUT_MS) else _ { return }
-            if n == 0 { return }
-        }
-    }
+fn answer_and_log(app: &App, request: &Request) -> Response {
+    let started = clock.monotonic_ns()
+    let response = app.answer(request)
+    let elapsed_ms = (clock.monotonic_ns() - started) / 1000000
+    os.eprint(
+        &f"{request.peer_ip} {request.method.to_text()} {request.raw_path} {response.status.code()} {elapsed_ms}ms",
+    )
+    return response
 }
 
 fn make_hooks() -> Hooks[AppState] {
@@ -167,42 +116,36 @@ fn make_hooks() -> Hooks[AppState] {
     )
 }
 
-fn hook_read_file(state: &mut AppState, rel_path: &str) -> [u8]? {
+fn hook_read_file(state: &AppState, rel_path: &str) -> [u8]? {
     return read_safe_file(&state.site_root, &state.docs_root, rel_path)
 }
 
-fn hook_run(state: &mut AppState, program: &Program, _visitor: &str) -> Ran fails Trouble {
+fn hook_run(state: &AppState, program: &Program, _visitor: &str) -> Ran fails Trouble {
     return try state.runner.run_program(program)
 }
 
-fn hook_format(state: &mut AppState, program: &Program, _visitor: &str) -> Formatted fails Trouble {
+fn hook_format(state: &AppState, program: &Program, _visitor: &str) -> Formatted fails Trouble {
     return try state.runner.format_program(program)
 }
 
-fn hook_search(state: &mut AppState, words: &str, _visitor: &str) -> [Found] fails Trouble {
+fn hook_search(state: &AppState, words: &str, _visitor: &str) -> [Found] fails Trouble {
     return state.store.search_docs(words) else _ { fail Trouble.Broken }
 }
 
-fn hook_save(state: &mut AppState, snippet: &Snippet, _visitor: &str) -> str fails Trouble {
+fn hook_save(state: &AppState, snippet: &Snippet, _visitor: &str) -> str fails Trouble {
     let now_sec = current_time_sec(state)
     return state.store.save_share(snippet, now_sec) else _ { fail Trouble.Broken }
 }
 
-fn hook_load(state: &mut AppState, id: &str) -> Snippet? fails Trouble {
+fn hook_load(state: &AppState, id: &str) -> Snippet? fails Trouble {
     let now_sec = current_time_sec(state)
     return state.store.load_share(id, now_sec) else _ { fail Trouble.Broken }
 }
 
-fn hook_now(state: &mut AppState) -> int { return current_time_sec(state) }
+fn hook_now(state: &AppState) -> int { return current_time_sec(state) }
 
 fn current_time_sec(state: &AppState) -> int {
     return state.clock_override else (clock.now_ms() / 1000)
-}
-
-fn current_time_ms(state: &AppState) -> int {
-    let fixed = state.clock_override
-    if fixed.is_some() { return (fixed else 0) * 1000 }
-    return clock.now_ms()
 }
 
 /// Safely reads a file under `site_root` (for `site/...`) or `docs_root` (for `docs/...`),
@@ -225,23 +168,6 @@ pub fn read_safe_file(site_root: &str, docs_root: &str, rel_path: &str) -> [u8]?
     if !resolved.starts_with(&prefix) { return none }
     if !fs.is_file(&resolved) { return none }
     return fs.read_bytes(&resolved) else _ { return none }
-}
-
-fn set_header(response: &mut Response, name: &str, value: &str) {
-    response.headers.set(name, value) else _ { return }
-}
-
-fn write_ignore(stream: &mut net.TcpStream, data: &[u8]) {
-    stream.write_all(data, WRITE_TIMEOUT_MS) else _ { return }
-}
-
-fn append_bytes(dst: &mut [u8], src: &[u8]) {
-    for b in src { dst.push(b) }
-}
-
-fn is_timeout_error(err: &str) -> bool {
-    let lower = err.to_lower()
-    return lower.contains("timed out") || lower.contains("timeout")
 }
 
 // ---- Integration tests (run in-process via `kraken test server/`) ----
@@ -268,122 +194,114 @@ fn make_test_server() -> Server? {
     }
 }
 
-fn raw_get(path_and_query: &str, extra_headers: &str) -> [u8] {
-    let text = f"GET {path_and_query} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Connection: close\r\n\r\n"
-    return to_bytes(&text)
-}
-
-fn raw_post_json(target: &str, body: &str) -> [u8] {
-    let text = f"POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}"
-    return to_bytes(&text)
-}
-
-fn response_body(wire: &str) -> &str from wire {
-    let sep = wire.find("\r\n\r\n") else { return "" }
-    return wire[sep + 4..wire.len()]
-}
-
-fn response_header(wire: &str, name: &str) -> str? {
-    let sep = wire.find("\r\n\r\n") else { return none }
-    let head = wire[0..sep]
-    let needle = f"{name.to_lower()}:"
-    for line in head.split("\r\n") {
-        if line.to_lower().starts_with(&needle) {
-            return str(line[needle.len()..line.len()].trim())
-        }
+fn request_for(method: Method, address: &str) -> Request {
+    return Request.new(method, address) else err {
+        assert(false, &err)
+        return request_for(Method.Get, "/")
     }
-    return none
 }
 
-test "health endpoint, security headers, date header, and all 15 docs pages" {
-    let mut srv = make_test_server() else { return }
-
-    // 1. GET /health
-    let health_wire = to_text(&srv.handle_raw(&raw_get("/health", ""), "127.0.0.1")) else str("")
-    assert(health_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(health_wire.contains("date: "))
-    assert(health_wire.contains("x-content-type-options: nosniff"))
-    assert(health_wire.contains("content-security-policy: "))
-    assert(response_body(&health_wire).contains("\"ok\":true"))
-
-    // 2. Landing page + ETag 304 round-trip
-    let idx_wire = to_text(&srv.handle_raw(&raw_get("/", ""), "127.0.0.1")) else str("")
-    assert(idx_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    let etag = response_header(&idx_wire, "etag") else {
-        assert(false, "missing etag")
+fn add_header(request: &mut Request, name: &str, value: &str) {
+    request.headers.set(name, value) else err {
+        assert(false, &err)
         return
     }
-    let cached_wire = to_text(
-        &srv.handle_raw(&raw_get("/", &f"If-None-Match: {etag}\r\n"), "127.0.0.1"),
-    ) else str("")
-    assert(cached_wire.starts_with("HTTP/1.1 304 Not Modified\r\n"))
+}
+
+fn get(srv: &Server, address: &str) -> Response {
+    return srv.app.answer(&request_for(Method.Get, address))
+}
+
+fn post(srv: &Server, address: &str, kind: &str, body: &str) -> Response {
+    let mut request = request_for(Method.Post, address)
+    add_header(&mut request, "content-type", kind)
+    request.body = to_bytes(body)
+    return srv.app.answer(&request)
+}
+
+fn post_json(srv: &Server, address: &str, body: &str) -> Response {
+    return post(srv, address, "application/json", body)
+}
+
+fn body_of(response: &Response) -> str { return to_text(&response.body) else str("") }
+
+fn header_of(response: &Response, name: &str) -> &str from response {
+    return response.headers.get(name) else ""
+}
+
+test "health endpoint, security headers, etags, and every docs page" {
+    let srv = make_test_server() else { return }
+
+    // 1. GET /health
+    let health = get(&srv, "/health")
+    assert(health.status == Status.Ok)
+    assert(header_of(&health, "x-content-type-options") == "nosniff")
+    assert(header_of(&health, "content-security-policy").contains("default-src 'none'"))
+    assert(body_of(&health).contains("\"ok\":true"))
+
+    // 2. Landing page + ETag 304 round-trip
+    let index = get(&srv, "/")
+    assert(index.status == Status.Ok)
+    let mut again = request_for(Method.Get, "/")
+    add_header(&mut again, "if-none-match", header_of(&index, "etag"))
+    assert(srv.app.answer(&again).status == Status.NotModified)
 
     // 3. Every docs chapter from docs/SUMMARY.md serves 200 OK
-    let mut page_addresses: [str] = []
-    for p in srv.website.docs().list() { page_addresses.push(p.address.copy()) }
-    assert(page_addresses.len() == 15usize)
-    for addr in &page_addresses {
-        let doc_wire = to_text(
-            &srv.handle_raw(&raw_get(&f"/docs/{addr}", ""), "127.0.0.1"),
-        ) else str("")
-        assert(doc_wire.starts_with("HTTP/1.1 200 OK\r\n"), &f"failed docs page {addr}")
+    let pages = srv.app.website.docs().list()
+    let summary = fs.read_file("docs/SUMMARY.md") else str("")
+    assert(!pages.is_empty() && pages.len() == summary.split("](").len() - 1)
+    for page in pages {
+        let answer = get(&srv, &f"/docs/{page.address}")
+        assert(answer.status == Status.Ok, &f"failed docs page {page.address}")
     }
 }
 
 test "static files serve cleanly and path traversal is rejected" {
-    let mut srv = make_test_server() else { return }
+    let srv = make_test_server() else { return }
 
-    let css = to_text(&srv.handle_raw(&raw_get("/css/site.css", ""), "127.0.0.1")) else str("")
-    assert(css.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(css.contains("content-type: text/css"))
+    let css = get(&srv, "/css/site.css")
+    assert(css.status == Status.Ok)
+    assert(header_of(&css, "content-type").starts_with("text/css"))
 
-    // Traversal attempts must return 404 (never leak files outside site/).
-    for bad in ["/css/../../docs/SUMMARY.md", "/css/%2e%2e/%2e%2e/README.md", "/css/.hidden"] {
-        let wire = to_text(&srv.handle_raw(&raw_get(bad, ""), "127.0.0.1")) else str("")
-        assert(wire.starts_with("HTTP/1.1 404 Not Found\r\n"), bad)
+    // Traversal attempts must return 404 (never leak files outside site/). The templates and the README
+    // in site/ are not public either.
+    for bad in [
+        "/css/../../docs/SUMMARY.md", "/css/%2e%2e/%2e%2e/README.md", "/css/.hidden",
+        "/templates/docs.html", "/README.md",
+    ] {
+        assert(get(&srv, bad).status == Status.NotFound, bad)
     }
 }
 
 test "fts5 search page returns ranked docs links" {
-    let mut srv = make_test_server() else { return }
+    let srv = make_test_server() else { return }
 
-    let wire = to_text(
-        &srv.handle_raw(&raw_get("/search?q=ownership+borrowing", ""), "127.0.0.1"),
-    ) else str("")
-    assert(wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(wire.contains("docs/ownership-and-borrowing.html"))
-    assert(wire.contains("<h1>Search the docs</h1>"))
+    let answer = get(&srv, "/search?q=ownership+borrowing")
+    assert(answer.status == Status.Ok)
+    assert(body_of(&answer).contains("docs/ownership-and-borrowing.html"))
+    assert(body_of(&answer).contains("<h1>Search the docs</h1>"))
 }
 
 test "expiring share API creates, loads, enforces TTL bounds, and expires cleanly" {
     let mut srv = make_test_server() else { return }
-    srv.state.clock_override = 1700000000
+    srv.app.state.clock_override = 1700000000
 
     // TTL below 60 seconds is refused with 400.
-    let bad_ttl = to_text(
-        &srv.handle_raw(
-            &raw_post_json(
-                "/api/share",
-                "{\"file\":\"main.kr\",\"code\":\"fn main() {}\\n\",\"ttl\":10}",
-            ),
-            "127.0.0.1",
-        ),
-    ) else str("")
-    assert(bad_ttl.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    let bad_ttl = post_json(
+        &srv,
+        "/api/share",
+        "{\"file\":\"main.kr\",\"code\":\"fn main() {}\\n\",\"ttl\":10}",
+    )
+    assert(bad_ttl.status == Status.BadRequest)
 
     // Valid share saves with 201 Created.
-    let created = to_text(
-        &srv.handle_raw(
-            &raw_post_json(
-                "/api/share",
-                "{\"file\":\"demo.kr\",\"code\":\"fn main() { print(42) }\\n\",\"ttl\":120}",
-            ),
-            "127.0.0.1",
-        ),
-    ) else str("")
-    assert(created.starts_with("HTTP/1.1 201 Created\r\n"))
-    let body = response_body(&created)
-    let json = parse(body) else _ {
+    let created = post_json(
+        &srv,
+        "/api/share",
+        "{\"file\":\"demo.kr\",\"code\":\"fn main() { print(42) }\\n\",\"ttl\":120}",
+    )
+    assert(created.status == Status.Created)
+    let json = parse(&body_of(&created)) else _ {
         assert(false, "invalid JSON in share response")
         return
     }
@@ -394,121 +312,139 @@ test "expiring share API creates, loads, enforces TTL bounds, and expires cleanl
     assert(id.len() == 22usize)
 
     // Loading before expiry returns 200 with code and file.
-    srv.state.clock_override = 1700000060
-    let loaded = to_text(&srv.handle_raw(&raw_get(&f"/api/share/{id}", ""), "127.0.0.1")) else str(
-        "",
-    )
-    assert(loaded.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(loaded.contains("\"file\":\"demo.kr\""))
-    assert(loaded.contains("print(42)"))
+    srv.app.state.clock_override = 1700000060
+    let loaded = get(&srv, &f"/api/share/{id}")
+    assert(loaded.status == Status.Ok)
+    assert(body_of(&loaded).contains("\"file\":\"demo.kr\""))
+    assert(body_of(&loaded).contains("print(42)"))
 
     // Loading at/after expiry returns 404.
-    srv.state.clock_override = 1700000120
-    let gone = to_text(&srv.handle_raw(&raw_get(&f"/api/share/{id}", ""), "127.0.0.1")) else str("")
-    assert(gone.starts_with("HTTP/1.1 404 Not Found\r\n"))
+    srv.app.state.clock_override = 1700000120
+    assert(get(&srv, &f"/api/share/{id}").status == Status.NotFound)
 }
 
 test "playground run and fmt APIs execute real kraken compiler" {
-    let mut srv = make_test_server() else { return }
+    let srv = make_test_server() else { return }
 
     // 1. Successful run
-    let ok_req = "{\"file\":\"hello.kr\",\"code\":\"fn main() { print(\\\"hi-playground\\\") }\\n\"}"
-    let ok_wire = to_text(
-        &srv.handle_raw(&raw_post_json("/api/run", ok_req), "127.0.0.1"),
-    ) else str("")
-    assert(ok_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(ok_wire.contains("\"result\":\"ok\""))
-    assert(ok_wire.contains("hi-playground"))
+    let ok_run = post_json(
+        &srv,
+        "/api/run",
+        "{\"file\":\"hello.kr\",\"code\":\"fn main() { print(\\\"hi-playground\\\") }\\n\"}",
+    )
+    assert(ok_run.status == Status.Ok)
+    assert(body_of(&ok_run).contains("\"result\":\"ok\""))
+    assert(body_of(&ok_run).contains("hi-playground"))
 
     // 2. Compile error preserves filename
-    let err_req = "{\"file\":\"broken.kr\",\"code\":\"fn main() { let x: int = \\\"oops\\\" }\\n\"}"
-    let err_wire = to_text(
-        &srv.handle_raw(&raw_post_json("/api/run", err_req), "127.0.0.1"),
-    ) else str("")
-    assert(err_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(err_wire.contains("\"result\":\"compile_error\""))
-    assert(err_wire.contains("broken.kr"))
+    let wrong = post_json(
+        &srv,
+        "/api/run",
+        "{\"file\":\"broken.kr\",\"code\":\"fn main() { let x: int = \\\"oops\\\" }\\n\"}",
+    )
+    assert(wrong.status == Status.Ok)
+    assert(body_of(&wrong).contains("\"result\":\"compile_error\""))
+    assert(body_of(&wrong).contains("broken.kr"))
 
     // 3. Format valid code
-    let fmt_req = "{\"file\":\"messy.kr\",\"code\":\"fn   main( ){let x=1+2\\nprint(x)}\\n\"}"
-    let fmt_wire = to_text(
-        &srv.handle_raw(&raw_post_json("/api/fmt", fmt_req), "127.0.0.1"),
-    ) else str("")
-    assert(fmt_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(fmt_wire.contains("\"code\":"))
-    assert(fmt_wire.contains("let x = 1 + 2"))
+    let formatted = post_json(
+        &srv,
+        "/api/fmt",
+        "{\"file\":\"messy.kr\",\"code\":\"fn   main( ){let x=1+2\\nprint(x)}\\n\"}",
+    )
+    assert(formatted.status == Status.Ok)
+    assert(body_of(&formatted).contains("\"code\":"))
+    assert(body_of(&formatted).contains("let x = 1 + 2"))
 
     // 4. Runtime error (assert failure) maps to `runtime_error` with output + error
-    let rt_req = "{\"file\":\"boom.kr\",\"code\":\"fn main() { print(\\\"before\\\"); assert(false, \\\"boom\\\") }\\n\"}"
-    let rt_wire = to_text(
-        &srv.handle_raw(&raw_post_json("/api/run", rt_req), "127.0.0.1"),
-    ) else str("")
-    assert(rt_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(rt_wire.contains("\"result\":\"runtime_error\""))
-    assert(rt_wire.contains("before"))
-    assert(rt_wire.contains("boom"))
+    let boom = post_json(
+        &srv,
+        "/api/run",
+        "{\"file\":\"boom.kr\",\"code\":\"fn main() { print(\\\"before\\\"); assert(false, \\\"boom\\\") }\\n\"}",
+    )
+    assert(boom.status == Status.Ok)
+    assert(body_of(&boom).contains("\"result\":\"runtime_error\""))
+    assert(body_of(&boom).contains("before"))
+    assert(body_of(&boom).contains("boom"))
 
     // 5. Format syntax error preserves filename
-    let bad_fmt = "{\"file\":\"bad.kr\",\"code\":\"fn main( {\\n\"}"
-    let bad_fmt_wire = to_text(
-        &srv.handle_raw(&raw_post_json("/api/fmt", bad_fmt), "127.0.0.1"),
-    ) else str("")
-    assert(bad_fmt_wire.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(bad_fmt_wire.contains("\"error\":"))
-    assert(bad_fmt_wire.contains("bad.kr"))
+    let bad_fmt = post_json(&srv, "/api/fmt", "{\"file\":\"bad.kr\",\"code\":\"fn main( {\\n\"}")
+    assert(bad_fmt.status == Status.Ok)
+    assert(body_of(&bad_fmt).contains("\"error\":"))
+    assert(body_of(&bad_fmt).contains("bad.kr"))
 }
 
-test "keep-alive pipelining, HEAD, redirects, 405, 415, and hidden paths" {
-    let mut srv = make_test_server() else { return }
-
-    // Pipelined keep-alive: two requests in one connection buffer
-    let pipelined = to_bytes(
-        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /playground/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    let both = to_text(&srv.handle_raw(&pipelined, "127.0.0.1")) else str("")
-    assert(both.contains("HTTP/1.1 200 OK\r\n"))
-    assert(both.contains("connection: keep-alive\r\n"))
-    assert(both.contains("HTTP/1.1 302 Found\r\n"))
-    assert(both.contains("location: ../playground\r\n"))
-
-    // HEAD returns headers with empty body
-    let head = to_text(
-        &srv.handle_raw(
-            &to_bytes("HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-            "127.0.0.1",
-        ),
-    ) else str("")
-    assert(head.starts_with("HTTP/1.1 200 OK\r\n"))
-    assert(response_body(&head).is_empty())
+test "redirects, 405, and 415" {
+    let srv = make_test_server() else { return }
 
     // Redirects for docs shortcuts
-    let docs_redir = to_text(&srv.handle_raw(&raw_get("/docs/tour", ""), "127.0.0.1")) else str("")
-    assert(docs_redir.starts_with("HTTP/1.1 302 Found\r\n"))
-    assert(docs_redir.contains("location: tour.html\r\n"))
+    let docs_redir = get(&srv, "/docs/tour")
+    assert(docs_redir.status == Status.Found)
+    assert(header_of(&docs_redir, "location") == "tour.html")
 
-    // Method not allowed returns 405 with Allow header
-    let wrong_method = to_text(&srv.handle_raw(&raw_get("/api/run", ""), "127.0.0.1")) else str("")
-    assert(wrong_method.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"))
-    assert(wrong_method.contains("allow: POST"))
+    // Method not allowed returns 405 with Allow header, and the headers that every answer has
+    let wrong_method = get(&srv, "/api/run")
+    assert(wrong_method.status == Status.MethodNotAllowed)
+    assert(header_of(&wrong_method, "allow") == "POST")
+    assert(header_of(&wrong_method, "x-frame-options") == "DENY")
 
     // Missing JSON content-type returns 415
-    let wrong_ct = to_text(
-        &srv.handle_raw(
-            &to_bytes(
-                "POST /api/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            ),
-            "127.0.0.1",
-        ),
-    ) else str("")
-    assert(wrong_ct.starts_with("HTTP/1.1 415 Unsupported Media Type\r\n"))
+    let wrong_kind = post(&srv, "/api/run", "text/plain", "{}")
+    assert(wrong_kind.status == Status.UnsupportedMediaType)
+}
 
-    // Non-public files under site/ (templates, README) are not exposed
-    for hidden in ["/templates/docs.html", "/README.md"] {
-        let res = to_text(&srv.handle_raw(&raw_get(hidden, ""), "127.0.0.1")) else str("")
-        assert(res.starts_with("HTTP/1.1 404 Not Found\r\n"), hidden)
+/// Sends `text` over a new connection, and returns everything until the server closes it.
+fn talk(port: u16, text: &str) -> str {
+    return try_to_talk(port, text) else err {
+        assert(false, &err)
+        return str("")
     }
+}
+
+fn try_to_talk(port: u16, text: &str) -> str fails str {
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    try stream.write_str(text, 5000)
+    let mut bytes: [u8] = []
+    while (try stream.read(&mut bytes, 65536, 20000)) > 0 {}
+    return to_text(&bytes) else { fail str("the answer isn't valid UTF-8") }
+}
+
+fn visit(port: u16) {
+    // Two requests at once over one connection
+    let both = talk(
+        port,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nGET /playground/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    assert(both.starts_with("HTTP/1.1 200 OK\r\n"), &both)
+    assert(both.contains("connection: keep-alive\r\n"), &both)
+    assert(both.contains("\r\ndate: "), &both)
+    assert(both.contains("HTTP/1.1 302 Found\r\n"), &both)
+    assert(both.contains("location: ../playground\r\n"), &both)
+
+    // HEAD returns headers with empty body
+    let head = talk(port, "HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    assert(head.starts_with("HTTP/1.1 200 OK\r\n"), &head)
+    assert(head.ends_with("\r\n\r\n"), &head)
 
     // Malformed HTTP framing returns 400 Bad Request
-    let bad_http = to_text(&srv.handle_raw(&to_bytes("GARBAGE\r\n\r\n"), "127.0.0.1")) else str("")
-    assert(bad_http.starts_with("HTTP/1.1 400 Bad Request\r\n"))
+    let garbage = talk(port, "GARBAGE\r\n\r\n")
+    assert(garbage.starts_with("HTTP/1.1 400 Bad Request\r\n"), &garbage)
+
+    net.stop() else err {
+        assert(false, &err)
+        return
+    }
+}
+
+test "answers over the network, and stops cleanly" {
+    let srv = make_test_server() else { return }
+    let listener = net.TcpListener.bind("127.0.0.1", 0u16) else err {
+        assert(false, &err)
+        return
+    }
+    sync.spawn1(visit, listener.port())
+    srv.serve_on(listener) else err {
+        assert(false, &err)
+        return
+    }
 }

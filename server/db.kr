@@ -1,29 +1,28 @@
-import { sha256 } from "digest"
-import "std/clock"
 import { Docs } from "std/docs"
 import { encode_base64_url } from "std/encoding"
 import "std/fs"
-import { to_bytes } from "std/http"
 import { render } from "std/markdown"
+import "std/os"
 import "std/path"
 import "std/sqlite"
 import { Found, Program, Snippet } from "website"
 
 const MAX_SEARCH_RESULTS: int = 20
 
+/// 128 bits, which nobody can guess.
+const SHARE_ID_BYTES: usize = 16
+
 /// SQLite-backed store for FTS5 docs search and temporary expiring playground snippets.
+/// Many requests can use it at the same time, because each one prepares its own statements.
 pub struct Store {
     db: sqlite.Db
-    counter: int
-    seed: str
 
     pub fn open(db_path: &str) -> Store fails str {
         let db = try sqlite.Db.open(db_path)
         try db.exec(
             "CREATE TABLE IF NOT EXISTS shares (\n    id TEXT PRIMARY KEY,\n    file TEXT NOT NULL,\n    code TEXT NOT NULL,\n    expires_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_shares_expires ON shares(expires_at);\nDROP TABLE IF EXISTS docs_fts;\nCREATE VIRTUAL TABLE docs_fts USING fts5(\n    page UNINDEXED,\n    place UNINDEXED,\n    title,\n    body,\n    tokenize = 'porter unicode61'\n);",
         )
-        let seed = f"{clock.now_ms()}:{clock.monotonic_ns()}"
-        return Store(db: db, counter: 0, seed: seed)
+        return Store(db: db)
     }
 
     /// Indexes every docs chapter from `docs` (by intro + each `##` section) into `docs_fts`.
@@ -99,14 +98,14 @@ pub struct Store {
         return self.db.changes()
     }
 
-    /// Prunes expired rows, generates an unguessable base64url ID, stores `snippet`, and returns the ID.
-    pub fn save_share(&mut self, snippet: &Snippet, now_sec: int) -> str fails str {
+    /// Prunes expired rows, stores `snippet` under a random base64url ID, and returns the ID.
+    pub fn save_share(&self, snippet: &Snippet, now_sec: int) -> str fails str {
         let _ = try self.prune_expired(now_sec)
         let mut insert = try self.db.prepare(
             "INSERT INTO shares (id, file, code, expires_at) VALUES (?1, ?2, ?3, ?4)",
         )
         for _ in 0..4 {
-            let id = self.next_id(&snippet.program)
+            let id = encode_base64_url(&os.random_bytes(SHARE_ID_BYTES))
             insert.reset()
             try insert.bind_text(1, &id)
             try insert.bind_text(2, &snippet.program.file)
@@ -131,15 +130,6 @@ pub struct Store {
         let code = try stmt.column_text(1)
         let expires = try stmt.column_int(2)
         return Snippet(program: Program(file: file, code: code), expires: expires)
-    }
-
-    fn next_id(&mut self, program: &Program) -> str {
-        self.counter += 1
-        let material = f"{self.seed}:{clock.monotonic_ns()}:{clock.now_ms()}:{self.counter}:{program.file}:{program.code}"
-        let digest = sha256(&to_bytes(&material))
-        let mut first16: [u8] = []
-        for i in 0usize..16 { first16.push(digest[i]) }
-        return encode_base64_url(&first16)
     }
 }
 
@@ -203,7 +193,7 @@ pub fn html_to_text(html: &str) -> str {
 }
 
 test "sqlite store saves, loads, and expires playground snippets" {
-    let mut store = Store.open(":memory:") else err {
+    let store = Store.open(":memory:") else err {
         assert(false, &err)
         return
     }
