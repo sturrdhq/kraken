@@ -23,7 +23,10 @@ impl<'a> FnChecker<'a> {
             let and = if matches!(new.kind, ExprKind::Format(_)) { "&" } else { "" };
             let lines = new.text_with(None).zip(value.text_with(Some((new.span, &format!("{and}{keeper}")))));
             let own = if self.is_changed(value, new) { "let mut" } else { "let" };
-            let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\n{word} {} = {rest}", name.name));
+            let is_if = self.remaining_scopes.last().is_some_and(|scope| if_let(scope.remaining).is_some());
+            let (start, end) = if is_if { ("if ", "; ..") } else { ("", "") };
+            let last = |rest| format!("{start}{word} {} = {rest}{end}", name.name);
+            let lines = lines.map(|(new, rest)| format!(":\n{own} {keeper} = {new}\n{}", last(rest)));
             format!("keep the value in a variable first{}", lines.unwrap_or_default())
         };
         Diagnostic::error(format!("this value is gone after this statement, but `{}` still needs it", name.name), new.span)
