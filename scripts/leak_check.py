@@ -17,7 +17,7 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOBS = min(6, os.cpu_count() or 1)
-CLANG = ["clang", "-std=c11", "-fwrapv", "-w", "-O1", "-g", "-fsanitize=address,undefined"]
+CLANG = ["clang", "-std=c11", "-fwrapv", "-fexceptions", "-w", "-O1", "-g", "-fsanitize=address,undefined"]
 ENV = {**os.environ, "ASAN_OPTIONS": "detect_leaks=1"}
 PROBLEM = re.compile(r"(?:ERROR: (?:Address|Leak)Sanitizer|runtime error|LeakSanitizer has enc).*")
 LEAKY = """#include <stdlib.h>
