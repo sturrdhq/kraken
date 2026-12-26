@@ -1334,6 +1334,75 @@ static void hostname(void) {
     kr_str_drop(&name);
 }
 
+#if defined(__linux__)
+static void small_file(const char* name, const char* text) {
+    char folder[200];
+    snprintf(folder, sizeof(folder), "%s", name);
+    for (char* c = strchr(folder, '/'); c != NULL; c = strchr(c + 1, '/')) {
+        *c = 0;
+        CHECK(mkdir(folder, 0700) == 0 || errno == EEXIST, "folder");
+        *c = '/';
+    }
+    FILE* f = fopen(name, "w");
+    CHECK(f != NULL && fputs(text, f) >= 0 && fclose(f) == 0, "file");
+}
+
+static int64_t limit_of(const char* mine) {
+    small_file("mine", mine);
+    return kr_os_cpu_limit("groups", "mine");
+}
+
+/* The limits of a container, in the two ways that Linux has for it. */
+static void cpu_limits(void) {
+    const int64_t none = INT64_MAX;
+    int next = dup(0);
+    CHECK(next > 0 && close(next) == 0, "the next number of a file");
+    CHECK(kr_os_cpu_limit("groups", "nothing") == none, "a system without groups");
+    CHECK(limit_of("") == none && limit_of("0::") == none && limit_of("\n\n0:\n:") == none, "no group");
+    CHECK(limit_of("0::/a/b\n") == none, "no files");
+    /* v2 */
+    small_file("groups/a/b/cpu.max", "max 100000\n");
+    CHECK(limit_of("0::/a/b\n") == none, "no limit");
+    small_file("groups/a/cpu.max", "350000 100000\n");
+    CHECK(limit_of("0::/a/b\n") == 3, "the group around it, rounded down");
+    CHECK(limit_of("0::/a/gone/too\n") == 3, "a group that is not there");
+    CHECK(limit_of("0::/other\n") == none, "another group");
+    small_file("groups/a/b/cpu.max", "50000 100000\n");
+    CHECK(limit_of("0::/a/b\n") == 0 && limit_of("0::/a\n") == 3, "less than one");
+    small_file("groups/a/b/cpu.max", "800000 100000");
+    CHECK(limit_of("0::/a/b") == 3, "the least of them, without the end of the line");
+    small_file("groups/cpu.max", "200000 100000\n");
+    CHECK(limit_of("0::/a/b\n") == 2 && limit_of("0::/\n") == 2, "the first group");
+    const char* const bad[] = {"", "\n", "100000", "100000 0", "0 100000", "-5 100000", "100000 -1", "x y"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        small_file("groups/bad/cpu.max", bad[i]);
+        CHECK(limit_of("0::/bad\n") == 2, "a file that says nothing");
+    }
+    /* v1 */
+    const char* both = "7:cpuset:/a\n4:cpu,cpuacct:/c/d\n0::/a/b\n";
+    small_file("groups/cpu,cpuacct/c/d/cpu.cfs_quota_us", "-1\n");
+    small_file("groups/cpu,cpuacct/c/d/cpu.cfs_period_us", "100000\n");
+    CHECK(limit_of(both) == none, "v1 has the processors, and no limit");
+    small_file("groups/cpu,cpuacct/c/cpu.cfs_quota_us", "590000\n");
+    CHECK(limit_of(both) == none, "only one of the files");
+    small_file("groups/cpu,cpuacct/c/cpu.cfs_period_us", "100000\n");
+    CHECK(limit_of(both) == 5, "v1, the group around it");
+    CHECK(limit_of("0::/a/b\n4:cpuacct,cpu:/c/d\n") == 5, "in another order");
+    CHECK(limit_of("4:cpuset,cpuacct:/c/d\n0::/a/b\n") == 2, "names that only start in the same way");
+    small_file("groups/cpu/c/cpu.cfs_quota_us", "400000\n");
+    small_file("groups/cpu/c/cpu.cfs_period_us", "100000\n");
+    CHECK(limit_of(both) == 4, "the usual name comes first");
+    /* A name that is too long must not become another one. */
+    char name[5000];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    memcpy(name, "0::/", 4);
+    CHECK(limit_of(name) == none, "a very long name");
+    int fd = dup(0);
+    CHECK(fd == next && close(fd) == 0, "no file was left open");
+}
+#endif
+
 static void here(void) {
     environment();
     hostname();
@@ -1390,6 +1459,7 @@ static void here(void) {
     CPU_ZERO(&set);
     CPU_SET(one, &set);
     CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && kr_os_cpu_count() == 1, "only one");
+    cpu_limits();
 #endif
 }
 
