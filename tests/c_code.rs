@@ -212,12 +212,12 @@ extern "C" from "jobs.h" {
     fn large(seed: i32) -> i32
 }
 
-fn wait_long(done: sync.Channel[int]) {
+fn wait_long(done: sync.Sender[int]) {
     wait_ms(2000)
     done.send(1)
 }
 
-fn use_much(done: sync.Channel[int]) {
+fn use_much(done: sync.Sender[int]) {
     done.send(large(3) as int)
 }
 
@@ -225,14 +225,14 @@ fn main() {
     let slow = sync.Channel[int].new(100)
     let quick = sync.Channel[int].new(100)
     // More than most computers have processors.
-    for i in 0..32 { sync.spawn1(wait_long, slow.clone_handle()) }
-    for i in 0..64 { sync.spawn1(use_much, quick.clone_handle()) }
+    for i in 0..32 { sync.spawn1(wait_long, slow.sender.clone_handle()) }
+    for i in 0..64 { sync.spawn1(use_much, quick.sender.clone_handle()) }
     let mut sum = 0
-    for i in 0..64 { sum += quick.recv() else 0 }
-    let early = slow.try_recv() else 0
+    for i in 0..64 { sum += quick.receiver.recv() else 0 }
+    let early = slow.receiver.try_recv() else 0
     print("large", sum, early)
     let mut ended = 0
-    for i in 0..32 { ended += slow.recv() else 0 }
+    for i in 0..32 { ended += slow.receiver.recv() else 0 }
     print("slow", ended)
 }
 "#;

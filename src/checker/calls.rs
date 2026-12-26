@@ -2556,7 +2556,10 @@ impl<'a> FnChecker<'a> {
             },
 
             _ => {
-                let found = self.no_method(&recv.ty, method);
+                let mut found = self.no_method(&recv.ty, method);
+                if let Some(help) = self.end_of_channel(&recv.ty, object, method) {
+                    found = found.with_help(help);
+                }
                 self.report(found);
                 ExprInfo::error()
             }
