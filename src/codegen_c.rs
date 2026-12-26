@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
+use crate::cache;
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
@@ -143,18 +144,11 @@ pub(crate) fn cached_sqlite_object(
         fnv1a_128_update(&mut h, &[0]);
     }
 
-    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    let cache_dir = cache::folder()?;
     let obj_path = cache_dir.join(format!("sqlite3-{h:032x}.o"));
-    if obj_path.is_file() {
+    if cache::has(&obj_path) {
         return Ok(obj_path);
     }
-
-    fs::create_dir_all(&cache_dir).map_err(|e| {
-        format!(
-            "failed to create cache directory `{}`: {e}",
-            cache_dir.display()
-        )
-    })?;
 
     let pid = std::process::id();
     let seq = SQLITE_TMP_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +207,7 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
         None
     };
     let tls_library = if parallel_build::uses_tls(c_source) {
-        Some(parallel_build::cached_tls_library(&parallel_build::cache_root_dir())?)
+        Some(parallel_build::cached_tls_library(&cache::folder()?)?)
     } else {
         None
     };
@@ -7940,6 +7934,69 @@ impl<'a> CGenerator<'a> {
             .and_then(|(_, args)| args.first().cloned())
     }
 
+    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`. Before it comes the
+    /// function that starts the new task, which gives everything to the handler.
+    fn emit_park(&mut self, f: &IrFunction) {
+        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let cname = c_fn_name(&f.name);
+        let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
+            unreachable!("`park` has a stream and a handler");
+        };
+        let timeout = f.params[1].0;
+        let state = (f.params.len() == 4).then(|| &f.params[2]);
+        let Type::Fn(handler_fn) = handler_ty else {
+            unreachable!("the handler of `park` is a function");
+        };
+        let reason_ct = self.c_type(handler_fn.params.last().expect("the handler of `park` gets a reason"));
+
+        let (mut field, mut arg, mut value) = (String::new(), "", String::new());
+        // Nothing will start, so the connection and the value still belong to this function.
+        let mut drops = self.emit_drop_call(stream_ty, &format!("&v{stream}")).unwrap_or_default();
+        if let Some((state, _, ty)) = state {
+            field = format!("    {} state;\n", self.c_type(ty));
+            arg = "_a.state, ";
+            value = format!(", v{state}");
+            if let Some(drop) = self.emit_drop_call(ty, &format!("&v{state}")) {
+                drops = format!("{drops};\n        {drop}");
+            }
+        }
+        writeln!(
+            self.out,
+            "\
+typedef struct _KrParkArgs_{cname} {{
+    int why; /* `kr_net_park` wants this first */
+    {handler_ct} handler;
+    {stream_ct} stream;
+{field}}} _KrParkArgs_{cname};
+KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
+    _KrParkArgs_{cname} _a;
+    memcpy(&_a, _raw, sizeof(_a));
+    {reason_ct} _reason;
+    _reason.tag = _a.why == 0 ? 0 : _a.why == ETIMEDOUT ? 1 : _a.why == KR_ERR_STOPPED ? 2 : 3;
+    /* Its number can already belong to something else, so the stream must not close it again. */
+    if (_reason.tag == 3) _a.stream.f_fd = -1;
+    _a.handler(_a.stream, {arg}_reason);
+}}
+{sig} {{
+    _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
+    int _err = v{stream}.f_fd < 0 ? EBADF
+                                  : kr_net_park((int)v{stream}.f_fd, v{timeout}, _kr_park_tramp_{cname}, &_a, sizeof(_a));
+    if (_err != 0) {{
+        {drops};
+    }}
+    {ret_ct} _res;
+    _res.is_ok = _err == 0;
+    _res.err = _err == 0 ? (KrStr){{ NULL, 0, 0 }} : kr_err_text(_err);
+    return _res;
+}}
+",
+            handler_ct = self.c_type(handler_ty),
+            stream_ct = self.c_type(stream_ty),
+            sig = self.fn_sig_string(f),
+        )
+        .unwrap();
+    }
+
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
     /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
@@ -8007,6 +8064,17 @@ impl<'a> CGenerator<'a> {
             return true;
         }
 
+        if matches!(
+            template,
+            "std/net::TcpStream.park"
+                | "std/net::TcpStream.park_with"
+                | "std/net::UnixStream.park"
+                | "std/net::UnixStream.park_with"
+        ) {
+            self.emit_park(f);
+            return true;
+        }
+
         let body: String = match template {
             // ---- std/os ----
             "std/os::args" => "\
@@ -8027,6 +8095,51 @@ impl<'a> CGenerator<'a> {
     return ({ret_ct}){{ true, _val }};",
                 p(0)
             ),
+            "std/os::env_all" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrs _names;
+    KrStrs _values;
+    int _err = kr_os_env_all(&_names, &_values);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    size_t _len = _names.len;
+    _res.is_ok = true;
+    _res.u.ok.data = NULL;
+    _res.u.ok.len = _len;
+    _res.u.ok.cap = _len;
+    if (_len > 0) {{
+        _res.u.ok.data = kr_xmalloc(_len * sizeof(*_res.u.ok.data));
+        for (size_t _i = 0; _i < _len; _i++) {{
+            _res.u.ok.data[_i].f_name = _names.data[_i];
+            _res.u.ok.data[_i].f_value = _values.data[_i];
+        }}
+        /* The list has the texts now. */
+        kr_free(_names.data, _names.cap * sizeof(KrStr));
+        kr_free(_values.data, _values.cap * sizeof(KrStr));
+    }}
+    return _res;"
+            ),
+            "std/os::cwd" => fallible_text(&ret_ct, "kr_os_cwd(&_out)"),
+            "std/os::chdir" => fallible_unit(&ret_ct, &format!("kr_os_chdir(v{})", p(0))),
+            "std/os::pid" => "    return kr_os_pid();".to_string(),
+            "std/os::cpu_count" => "    return kr_os_cpu_count();".to_string(),
+            "std/os::hostname" => fallible_text(&ret_ct, "kr_os_hostname(&_out)"),
+            "std/os::read_stdin" => {
+                fallible_text(&ret_ct, "kr_os_read_stdin_text((size_t)16u << 20, &_out)")
+            }
+            "std/os::read_stdin_max" => {
+                fallible_text(&ret_ct, &format!("kr_os_read_stdin_text(v{}, &_out)", p(0)))
+            }
+            "std/os::read_stdin_bytes" => {
+                fallible_bytes(&ret_ct, "kr_os_read_stdin((size_t)16u << 20, &_out)")
+            }
+            "std/os::read_stdin_bytes_max" => {
+                fallible_bytes(&ret_ct, &format!("kr_os_read_stdin(v{}, &_out)", p(0)))
+            }
             "std/os::read_line" => format!(
                 "\
     {ret_ct} _res;
@@ -8213,6 +8326,40 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
+            "std/fs::copy_file" => {
+                fallible_unit(&ret_ct, &format!("kr_fs_copy_file(v{}, v{})", p(0), p(1)))
+            }
+            "std/fs::metadata" | "std/fs::symlink_metadata" => format!(
+                "\
+    {ret_ct} _res;
+    KrFsInfo _info;
+    int _err = kr_fs_info(v{}, {}, &_info);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    /* `FileKind` has the same order as `KrFsKind`. */
+    _Static_assert(KR_FS_FILE == 0 && KR_FS_FOLDER == 1 && KR_FS_LINK == 2 && KR_FS_OTHER == 3, \"FileKind\");
+    _res.is_ok = true;
+    _res.u.ok.f_kind.tag = (int32_t)_info.kind;
+    _res.u.ok.f_size = (int64_t)_info.size;
+    _res.u.ok.f_modified_ms = _info.modified_ms;
+    _res.u.ok.f_mode = _info.mode;
+    _res.u.ok.f_is_symlink = _info.is_symlink;
+    return _res;",
+                p(0),
+                f.name == "std/fs::metadata"
+            ),
+            "std/fs::chmod" => fallible_unit(&ret_ct, &format!("kr_fs_chmod(v{}, v{})", p(0), p(1))),
+            "std/fs::mkdir" => fallible_unit(&ret_ct, &format!("kr_fs_make_folder(v{})", p(0))),
+            "std/fs::symlink" => {
+                fallible_unit(&ret_ct, &format!("kr_fs_symlink(v{}, v{})", p(0), p(1)))
+            }
+            "std/fs::read_link" => {
+                fallible_text(&ret_ct, &format!("kr_fs_read_link(v{}, &_out)", p(0)))
+            }
+            "std/fs::remove_all" => fallible_unit(&ret_ct, &format!("kr_fs_remove_all(v{})", p(0))),
             "std/fs::exists" => format!(
                 "\
     KrFsInfo _info;
@@ -8398,7 +8545,7 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
-            "std/net::TcpListener.port" => format!(
+            "std/net::TcpListener.port" | "std/net::UdpSocket.port" => format!(
                 "\
     if (v{0}->f_fd < 0) return 0u;
     KrNetAddress _addr;
@@ -8430,7 +8577,9 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
-            "std/net::TcpListener.close_now" => format!(
+            "std/net::TcpListener.close_now"
+            | "std/net::UnixListener.close_now"
+            | "std/net::UdpSocket.close_now" => format!(
                 "\
     if (v{0}->f_fd >= 0) {{
         int _fd = (int)v{0}->f_fd;
@@ -8439,7 +8588,10 @@ impl<'a> CGenerator<'a> {
     }}",
                 p(0)
             ),
-            "std/net::TcpListener.close" => format!(
+            "std/net::TcpListener.close"
+            | "std/net::UnixListener.close"
+            | "std/net::UnixStream.close"
+            | "std/net::UdpSocket.close" => format!(
                 "\
     if (v{0}.f_fd >= 0) {{
         int _fd = (int)v{0}.f_fd;
@@ -8474,7 +8626,7 @@ impl<'a> CGenerator<'a> {
                 p(1),
                 p(2)
             ),
-            "std/net::TcpStream.wait" => format!(
+            "std/net::TcpStream.wait" | "std/net::UnixStream.wait" | "std/net::UdpSocket.wait" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8494,7 +8646,7 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1)
             ),
-            "std/net::TcpStream.read" => format!(
+            "std/net::TcpStream.read" | "std/net::UnixStream.read" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8521,7 +8673,7 @@ impl<'a> CGenerator<'a> {
                 p(2),
                 p(3)
             ),
-            "std/net::TcpStream.write_all" => format!(
+            "std/net::TcpStream.write_all" | "std/net::UnixStream.write_all" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8543,7 +8695,7 @@ impl<'a> CGenerator<'a> {
                 p(1),
                 p(2)
             ),
-            "std/net::TcpStream.write_str" => format!(
+            "std/net::TcpStream.write_str" | "std/net::UnixStream.write_str" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8564,7 +8716,7 @@ impl<'a> CGenerator<'a> {
                 p(1),
                 p(2)
             ),
-            "std/net::TcpStream.shutdown_write" => format!(
+            "std/net::TcpStream.shutdown_write" | "std/net::UnixStream.shutdown_write" => format!(
                 "\
     {ret_ct} _res;
     if (v{0}->f_fd < 0) {{
@@ -8583,7 +8735,7 @@ impl<'a> CGenerator<'a> {
     return _res;",
                 p(0)
             ),
-            "std/net::TcpStream.close_now" => format!(
+            "std/net::TcpStream.close_now" | "std/net::UnixStream.close_now" => format!(
                 "\
     if (v{0}->f_fd >= 0) {{
         int _fd = (int)v{0}->f_fd;
@@ -8601,6 +8753,77 @@ impl<'a> CGenerator<'a> {
     }}
     kr_str_drop(&v{0}.f_peer_ip);",
                 p(0)
+            ),
+            "std/net::UnixListener.bind" => fallible_fd(&ret_ct, &format!("kr_net_unix_listen(v{}, &_fd)", p(0))),
+            "std/net::UnixListener.accept" => {
+                let call = format!("kr_net_unix_accept((int)v{}->f_fd, v{}, &_fd)", p(0), p(1));
+                fallible_fd(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
+            "std/net::UnixStream.connect" => {
+                fallible_fd(&ret_ct, &format!("kr_net_unix_connect(v{}, v{}, &_fd)", p(0), p(1)))
+            }
+            "std/net::UdpSocket.bind" => {
+                fallible_fd(&ret_ct, &format!("kr_net_udp_bind(v{}, v{}, &_fd)", p(0), p(1)))
+            }
+            "std/net::UdpSocket.send_to" | "std/net::UdpSocket.send_str_to" => {
+                let data = if template.ends_with("send_to") {
+                    format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))
+                } else {
+                    format!("v{}", p(1))
+                };
+                let call = format!("kr_net_udp_send_to((int)v{0}->f_fd, {data}, v{1}, v{2}, v{3})", p(0), p(2), p(3), p(4));
+                fallible_unit(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
+            "std/net::UdpSocket.reply" | "std/net::UdpSocket.reply_str" => {
+                let data = if template.ends_with("reply") {
+                    format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(2))
+                } else {
+                    format!("v{}", p(2))
+                };
+                format!(
+                    "\
+    KrNetAddress _to;
+    memset(&_to, 0, sizeof(_to));
+    KrStr _ip;
+    int _bad = kr_sys_name(kr_str_as_view(&v{1}->f_peer_ip), &_ip);
+    if (_bad == 0) {{
+        _to.v6 = inet_pton(AF_INET, (const char*)_ip.ptr, _to.ip) != 1;
+        if (_to.v6 && inet_pton(AF_INET6, (const char*)_ip.ptr, _to.ip) != 1) _bad = KR_ERR_NO_ADDRESS;
+        kr_str_drop(&_ip);
+    }}
+    _to.port = v{1}->f_peer_port;
+    _to.scope = v{1}->f_scope;
+    if (v{0}->f_fd < 0) _bad = EBADF;
+{2}",
+                    p(0),
+                    p(1),
+                    fallible_unit(
+                        &ret_ct,
+                        &format!("_bad != 0 ? _bad : kr_net_udp_send((int)v{}->f_fd, {data}, &_to, v{})", p(0), p(3))
+                    )
+                )
+            }
+            "std/net::UdpSocket.recv_from" | "std/net::UdpSocket.recv_from_or_stop" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _data = {{ NULL, 0, 0 }};
+    KrNetAddress _from;
+    int _err = v{0}->f_fd < 0 ? EBADF : kr_net_udp_recv_from((int)v{0}->f_fd, v{1}, v{2}, {3}, &_data, &_from);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_data = (KrList_u8){{ _data.ptr, _data.len, _data.cap }};
+    _res.u.ok.f_peer_ip = kr_net_ip_text(_from);
+    _res.u.ok.f_peer_port = _from.port;
+    _res.u.ok.f_scope = _from.scope;
+    return _res;",
+                p(0),
+                p(1),
+                p(2),
+                template.ends_with("or_stop")
             ),
             "std/net::stop_on_signals" => format!(
                 "\
@@ -9394,6 +9617,61 @@ fn escape(name: &str) -> String {
 /// item of another module, such as `net/http::Client`.
 fn needs_escape(name: &str) -> bool {
     name.contains(['[', ':'])
+}
+
+/// The body of a runtime function that `fails str` and returns nothing. `call` is a C function that returns an
+/// error number, or 0.
+fn fallible_unit(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    int _err = {call};
+    _res.is_ok = _err == 0;
+    _res.err = _err == 0 ? (KrStr){{ NULL, 0, 0 }} : kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// The same for one that returns a `str`, which `call` writes to `_out`.
+fn fallible_text(ret_ct: &str, call: &str) -> String {
+    fallible_out(ret_ct, call, "_out")
+}
+
+/// The same for one that returns a `[u8]`.
+fn fallible_bytes(ret_ct: &str, call: &str) -> String {
+    fallible_out(ret_ct, call, "(KrList_u8){ _out.ptr, _out.len, _out.cap }")
+}
+
+/// The same for one that returns a struct with only a socket, which `call` writes to `_fd`.
+fn fallible_fd(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    int _fd = -1;
+    int _err = {call};
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok.f_fd = _fd;
+    else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+fn fallible_out(ret_ct: &str, call: &str, ok: &str) -> String {
+    format!(
+        "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = {call};
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = {ok};
+    return _res;"
+    )
 }
 
 /// The C name of a struct or enum. The extra `G` keeps escaped names apart from ordinary ones:

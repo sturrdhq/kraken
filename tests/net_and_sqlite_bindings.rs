@@ -244,10 +244,13 @@ fn main() {
         "ro-read: true 7\nro-refused: true\n"
     );
 
-    // Verify cached sqlite3-*.o exists in $TMPDIR/kraken-cache.
-    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    // Verify cached sqlite3-*.o exists in the cache of this user (see `src/cache.rs`).
+    let own = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
+    let cache_dir = own
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"))
+        .join("kraken");
     let has_cached_obj = fs::read_dir(&cache_dir)
-        .expect("kraken-cache should exist")
+        .expect("the cache should exist")
         .flatten()
         .any(|e| {
             let name = e.file_name();
@@ -470,4 +473,218 @@ fn main() {
         String::from_utf8_lossy(&out.stdout),
         "true true true true true true\n"
     );
+}
+
+/// Uses only this computer's own addresses, and a Unix socket in the folder of the test.
+#[test]
+fn std_net_parking_unix_sockets_udp_and_stop() {
+    let dir = temp_dir("net_more");
+    let src = r#"
+import "std/net"
+import { Datagram, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream, WakeReason } from "std/net"
+import "std/os"
+import "std/sync"
+import { Channel } from "std/sync"
+
+fn why(reason: &WakeReason) -> &str {
+    return when reason {
+        Ready { "ready" }
+        TimedOut { "timed out" }
+        Stopped { "stopped" }
+        Closed { "closed" }
+    }
+}
+
+struct Visitor {
+    name: str
+    said: Channel[str]
+
+    auto fn close(self) { print("visitor gone:", self.name) }
+}
+
+fn woke(stream: TcpStream, reason: WakeReason) {
+    print("woke:", why(&reason), stream.peer_ip)
+}
+
+fn answer(stream: TcpStream, visitor: Visitor, reason: WakeReason) {
+    let mut stream = stream
+    let mut buf: [u8] = []
+    let got = stream.read(&mut buf, 100, 1000) else err {
+        let _ = visitor.said.send(f"{visitor.name}: {why(&reason)}, {err}")
+        return
+    }
+    let _ = visitor.said.send(f"{visitor.name}: {why(&reason)}, {got} bytes")
+}
+
+fn answer_unix(stream: UnixStream, said: Channel[str], reason: WakeReason) {
+    let mut stream = stream
+    let mut buf: [u8] = []
+    let got = stream.read(&mut buf, 100, 1000) else _ { return }
+    stream.write_all(&buf, 1000) else _ { return }
+    let _ = said.send(f"unix: {why(&reason)}, {got} bytes")
+}
+
+fn tcp() fails str {
+    let listener = try TcpListener.bind("127.0.0.1", 0)
+    let said = sync.channel[str](4)
+
+    let mut out = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    let there = try listener.accept(1000)
+    try there.park_with(5000, Visitor(name: str("ann"), said: said.clone_handle()), answer)
+    try out.write_str("hello", 1000)
+    print(sync.wait_all(5000), said.recv() else str("nothing"))
+
+    let quiet = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    let there2 = try listener.accept(1000)
+    try there2.park(30, woke)
+    print(sync.wait_all(5000))
+
+    let mut gone = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    gone.close_now(0)
+    gone.park_with(5000, Visitor(name: str("bob"), said: said.clone_handle()), answer) else err {
+        print("not parked:", err)
+        return
+    }
+}
+
+fn unix(path: &str) fails str {
+    let listener = try UnixListener.bind(path)
+    let said = sync.channel[str](4)
+    let mut out = try UnixStream.connect(path, 1000)
+    let there = try listener.accept(1000)
+    try there.park_with(5000, said.clone_handle(), answer_unix)
+    try out.write_str("hi", 1000)
+    try out.wait(1000)
+    let mut buf: [u8] = []
+    print("unix answer:", try out.read(&mut buf, 100, 1000), buf)
+    print(said.recv() else str("nothing"))
+    let again = UnixListener.bind(path) else err {
+        print("second bind:", err)
+        return
+    }
+}
+
+fn udp() fails str {
+    let server = try UdpSocket.bind("127.0.0.1", 0)
+    let client = try UdpSocket.bind("127.0.0.1", 0)
+    try client.send_str_to("ping", "127.0.0.1", server.port(), 1000)
+    try server.wait(1000)
+    let got = try server.recv_from(100, 1000)
+    print("udp:", got.data, got.peer_ip, got.peer_port == client.port())
+    try server.reply(&got, &got.data, 1000)
+    try server.reply_str(&got, "pong", 1000)
+    print("udp back:", (try client.recv_from(100, 1000)).data, (try client.recv_from_or_stop(100, 1000)).data)
+    try client.send_to(&got.data, "127.0.0.1", server.port(), 1000)
+    let _ = server.recv_from(3, 1000) else err {
+        print("too long:", err)
+        return
+    }
+}
+
+fn stops() fails str {
+    let listener = try TcpListener.bind("127.0.0.1", 0)
+    let quiet = try TcpStream.connect("127.0.0.1", listener.port(), 1000)
+    let there = try listener.accept(1000)
+    try there.park(-1, woke)
+    let socket = try UdpSocket.bind("", 0)
+    try net.stop()
+    print(sync.wait_all(5000))
+    let _ = socket.recv_from_or_stop(100, 1000) else err {
+        print("udp stop:", err)
+        return
+    }
+}
+
+fn all(path: &str) fails str {
+    try tcp()
+    try unix(path)
+    try udp()
+    try stops()
+}
+
+fn main() {
+    let args = os.args()
+    all(&args[1]) else err {
+        print("failed:", err)
+        return
+    }
+}
+"#;
+    let expected = "\
+visitor gone: ann
+true ann: ready, 5 bytes
+woke: timed out 127.0.0.1
+true
+visitor gone: bob
+not parked: Bad file descriptor
+unix answer: 2 [104, 105]
+unix: ready, 2 bytes
+second bind: Address already in use
+udp: [112, 105, 110, 103] 127.0.0.1 true
+udp back: [112, 105, 110, 103] [112, 111, 110, 103]
+too long: Larger than allowed
+woke: stopped 127.0.0.1
+true
+udp stop: The program was asked to stop
+";
+    let c_path = dir.join("app.c");
+    fs::write(&c_path, emit_c_output(&dir, "app", src)).unwrap();
+    // A path of a Unix socket has to be short, so this one is not a full path.
+    let start = |bin: &Path, socket: &str| Command::new(bin).arg(socket).current_dir(&dir).output().unwrap();
+    std::thread::scope(|scope| {
+        for kind in ["fast", "address,undefined", "thread"] {
+            let (c_path, dir, start) = (&c_path, &dir, &start);
+            scope.spawn(move || {
+                let bin = dir.join(kind);
+                let mut clang = Command::new("clang");
+                clang.args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror"]);
+                if kind == "fast" {
+                    clang.args(["-O2", "-DKR_CHECK_ALLOC_SIZE"]);
+                } else {
+                    clang.args(["-O1", "-g", "-DKR_PLAIN_MALLOC", "-fno-sanitize-recover=all"]);
+                    clang.arg(format!("-fsanitize={kind}"));
+                }
+                let built = clang.arg("-o").arg(&bin).arg(c_path).arg("-lm").output().unwrap();
+                assert!(built.status.success(), "{kind}: {}", String::from_utf8_lossy(&built.stderr));
+                let out = start(&bin, &format!("{}.sock", &kind[..4]));
+                assert!(out.status.success(), "{kind}: {}", String::from_utf8_lossy(&out.stderr));
+                assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{kind}");
+            });
+        }
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_parked_connection_cannot_keep_a_borrow() {
+    let dir = temp_dir("net_borrow");
+    let file = dir.join("main.kr");
+    fs::write(
+        &file,
+        r#"
+import { TcpStream, UnixStream, WakeReason } from "std/net"
+
+struct Held {
+    text: &str
+}
+
+fn woke(stream: TcpStream, held: Held, reason: WakeReason) {}
+
+fn woke_unix(stream: UnixStream, held: &str, reason: WakeReason) {}
+
+fn leave(tcp: TcpStream, unix: UnixStream, name: &str) fails str {
+    try tcp.park_with(1000, Held(text: name), woke)
+    try unix.park_with(1000, name, woke_unix)
+}
+
+fn main() {}
+"#,
+    )
+    .unwrap();
+    let out = Command::new(kraken_bin()).arg("check").arg(&file).output().unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success());
+    assert!(text.contains("error: cannot send `Held` across tasks"), "{text}");
+    assert!(text.contains("error: cannot send `&str` across tasks"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
 }

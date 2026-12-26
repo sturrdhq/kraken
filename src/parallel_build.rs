@@ -16,6 +16,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::cache;
 use crate::codegen_c::{
     self, PRINT_QUOTED_HELPERS, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
 };
@@ -90,6 +91,9 @@ pub fn build_native(
 
 /// The error for a build that failed with `message`. Without `clang`, only that is worth saying.
 fn explain(message: String) -> Failure {
+    if let Some(help) = cache::help(&message) {
+        return Failure::new("build-failed", message).with_help(help);
+    }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
     };
@@ -176,13 +180,11 @@ fn build_native_with_stats_in(
         KR_TASKS_SHARD_PREAMBLE,
     );
 
-    let default_root = cache_root_dir();
-    let cache_root = cache_root_override.unwrap_or(&default_root);
-    compile_sharded(&sharded, out_bin, release, werror, cache_root)
-}
-
-pub(crate) fn cache_root_dir() -> PathBuf {
-    env::temp_dir().join("kraken-cache")
+    let cache_root = match cache_root_override {
+        Some(root) => root.to_path_buf(),
+        None => cache::folder()?,
+    };
+    compile_sharded(&sharded, out_bin, release, werror, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -213,7 +215,7 @@ fn make_tls_library_once(
     library: &Path,
     make: impl FnOnce(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    if library.is_file() {
+    if cache::has(library) {
         return Ok(());
     }
     fs::create_dir_all(cache_root).map_err(|e| not_created(cache_root, &e))?;
@@ -418,7 +420,7 @@ fn ensure_cached_pch(
 
     let cached_h = pch_dir.join(format!("shared-{header_hash_hex}.h"));
     let cached_pch = pch_dir.join(format!("shared-{header_hash_hex}.pch"));
-    if cached_h.is_file() && cached_pch.is_file() {
+    if cached_h.is_file() && cache::has(&cached_pch) {
         return Ok(cached_pch);
     }
 
@@ -625,7 +627,7 @@ fn compile_sharded(
     let runtime_c = build_runtime_c(sharded.uses_tasks);
     let rt_hash = runtime_object_key(version, &rt_flags, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
-    let runtime_cached = rt_obj_path.is_file();
+    let runtime_cached = cache::has(&rt_obj_path);
 
     // Hash `kr_shared.h` + flags + clang version once as the shared prefix for all shard keys.
     let mut header_hasher = Sha256::new();
@@ -670,7 +672,7 @@ fn compile_sharded(
         sh.update(src.as_bytes());
         let key = sh.hex_digest();
         let obj_path = shards_cache_dir.join(format!("shard-{key}.o"));
-        if !obj_path.is_file() {
+        if !cache::has(&obj_path) {
             uncached_shards.push((idx, label.clone(), *src, obj_path.clone()));
         }
         shard_obj_paths.push(obj_path);
@@ -1837,10 +1839,10 @@ mod tests {
         // The usual cache is empty in a new container, so Cargo's folder keeps the library for the next run.
         let tests = env::current_exe().unwrap();
         let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache")).unwrap();
-        let usual = cache_root_dir().join(kept.file_name().unwrap());
+        let root = cache::folder().unwrap();
+        let usual = root.join(kept.file_name().unwrap());
         if !usual.exists() {
             let new = usual.with_extension(std::process::id().to_string());
-            fs::create_dir_all(cache_root_dir()).unwrap();
             fs::copy(&kept, &new).unwrap();
             fs::rename(&new, &usual).unwrap();
         }
@@ -1874,7 +1876,7 @@ mod tests {
             sharded.shared_header.insert_str(0, header);
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &cache_root_dir()).unwrap();
+            compile_sharded(&sharded, &large, release, true, &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);

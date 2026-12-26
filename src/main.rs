@@ -1,5 +1,6 @@
 mod analysis;
 mod ast;
+mod cache;
 mod checker;
 mod codegen_c;
 mod diagnostics;
