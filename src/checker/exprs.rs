@@ -121,9 +121,9 @@ impl<'a> FnChecker<'a> {
             }
 
             ExprKind::Cast { expr: inner, ty } => {
-                let mut src = self.check_expr(inner, None);
-                self.needs_value(&mut src, inner);
                 let dst = self.resolve_value_type(ty);
+                let mut src = self.check_expr(inner, inner.cast_expects(&dst));
+                self.needs_value(&mut src, inner);
                 if !src.ty.is_error() && !dst.is_error() && !self.is_valid_cast(&src.ty, &dst) {
                     self.report(Diagnostic::error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span).with_code("cannot-cast"));
                 }
@@ -362,7 +362,7 @@ impl<'a> FnChecker<'a> {
 
                 ExprInfo::primitive(Type::Int(target_int))
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { single, suffix, .. } => {
                 let target_float = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = unwrapped_expected {
@@ -370,7 +370,7 @@ impl<'a> FnChecker<'a> {
                 } else {
                     FloatType::F64
                 };
-                if target_float == FloatType::F32 && !(*value as f32).is_finite() {
+                if target_float == FloatType::F32 && !single.is_finite() {
                     self.error("float literal is too large for `f32`", span);
                     return ExprInfo::error();
                 }
@@ -2251,6 +2251,12 @@ impl<'a> FnChecker<'a> {
         }
 
         let snap = self.snapshot_vars();
+        let of_let = self.let_else.filter(|(at, _)| *at == block.span);
+        let closed = of_let.map(|(_, first)| {
+            let open = self.open_temps.clone();
+            self.close_temps(first);
+            open
+        });
         self.push_scope();
         self.skip_spans.push(span);
         if let (Some(b), Some(em)) = (binding, err_meta) {
@@ -2280,6 +2286,9 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.pop();
         self.pop_scope();
         self.restore_vars(snap);
+        if let Some(open) = closed {
+            self.open_temps = open;
+        }
 
         if !diverges {
             self.report(Diagnostic::error(

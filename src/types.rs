@@ -152,6 +152,15 @@ impl FloatType {
         }
     }
 
+    /// The value of a literal with this type, from the two values that `Literal::Float` has.
+    pub fn of_literal(self, value: f64, single: f32, neg: bool) -> f64 {
+        let size = match self {
+            Self::F32 => f64::from(single),
+            Self::F64 => value,
+        };
+        if neg { -size } else { size }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::F32 => "f32",
@@ -304,6 +313,24 @@ impl Type {
 
     pub fn is_never(&self) -> bool {
         matches!(self, Self::Never)
+    }
+
+    /// The type of a copy made with `.copy()`. For a `&T` that is `T`, and for a `&T?` it is `T?`, because the
+    /// pointer itself never needs a `.copy()`. Any other value keeps its type, with the pointers in it.
+    pub fn copied(&self) -> Type {
+        match self {
+            Type::Optional(inner) => Type::Optional(Box::new(inner.behind_shared().unwrap_or_else(|| (**inner).clone()))),
+            _ => self.behind_shared().unwrap_or_else(|| self.clone()),
+        }
+    }
+
+    /// The `T` of a `&T`.
+    fn behind_shared(&self) -> Option<Type> {
+        match self {
+            Type::StrView => Some(Type::Str),
+            Type::Ref { mutable: false, inner } => Some((**inner).clone()),
+            _ => None,
+        }
     }
 
     /// Canonical constructor for reference types: immutable `&str` is always `Type::StrView`.

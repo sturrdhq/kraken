@@ -63,6 +63,7 @@ let ratio: f64 = 0.5
   - Every number: `x.min(other)`, `x.max(other)`, `x.clamp(low, high)`. `clamp` panics if `low` is above `high`. A `nan` stays a `nan`.
   - Floats and signed integers: `x.abs()`
   - Floats: `x.sqrt()`, `x.floor()`, `x.ceil()`, `x.round()`, `x.trunc()`
+- **The same result everywhere**: `+`, `-`, `*`, `/` and the number methods give the same result on every processor and in every build. `a * b + c` is always rounded twice, and `-0.0` is smaller than `0.0` in `min` and `max`. The functions of `std/math` that the system calculates, such as `sin`, `cos`, `exp`, `ln` and `pow`, can differ in the last digit from one system to another, and between a debug and a release build. The same is true in Rust.
 
 ### Operators
 - Arithmetic: `+`, `-`, `*`, `/`, `%`
@@ -778,7 +779,23 @@ Kraken provides compile-time memory safety without a garbage collector and witho
 - Every value has **one owner**. When the owning variable's block ends, its memory is freed immediately.
 - Small primitives (integers, floats, `char`, `bool`, `&str`, immutable `&T`, and fixed arrays/optionals of auto-copy types) copy automatically.
 - Structs, enums, `str`, lists, maps, and `&mut T` move on assignment or function call unless borrowed (`&x` / `&mut x`) or explicitly copied with `.copy()`.
-- **No moving out of containers or through borrows**: Assigning `let u = users[0]` or `let u = *ptr` for a non-primitive type is a compile error (prevents double-freeing). Borrow with `&users[0]`, copy with `users[0].copy()`, or remove with `.pop()` / `.take()` / `.remove()`.
+- **No moving out of containers or through borrows**: Assigning `let u = users[0]` or `let u = *ptr` for a non-primitive type is a compile error (prevents double-freeing). Borrow with `&users[0]`, copy with `users[0].copy()` or `users.get(0).copy()`, or remove with `.pop()` / `.take()` / `.remove()`.
+- **What `.copy()` gives**: a second value of the same type, except that a pointer gives a copy of what it points at:
+
+  | `x` | `x.copy()` | |
+  | --- | --- | --- |
+  | `&User`, `&str` | `User`, `str` | what is behind the pointer |
+  | `&User?`, `&str?`, as from `users.get(1)` or `ages.get("Ada")` | `User?`, `str?` | the same, and `none` stays `none` |
+  | `User`, `[User]`, `User?` | the same type | everything in it, and nothing is shared |
+  | `[&str]`, `[&str; 2]`, a struct with a `&str`, `(&str?)?` | the same type | the pointers in it are copied, not what they point at |
+  | `T` in generic code, also when `T` is `&str` | `T` | the same as for a list with a `T` in it |
+  | `&mut User` | an error | write `(*p).copy()` |
+  | `&mut User?` | an error | first `let user = p else { .. }`, then `user.copy()` |
+
+  A `&T` and a `&T?` copy by themselves, as in `let b = a`. So a `.copy()` on one of them can only be there to get the data. A list needs its `.copy()` to get a second list, and that has to have the same type, or `let mut b = a.copy()` could not be used in place of `a`. In each case, what still holds pointers after the copy keeps the borrows that come with them. In Rust these are `.clone()` on `&User`, `.cloned()` on `Option<&User>`, and `.clone()` on `Vec<&str>`.
+- **A new value that no variable keeps** lives until the end of its statement, so it can be used there like any other: `os.args().get(1).copy()`, `load().users.pop()`, `if [1, 2, 3].get(i) == none { .. }`. In `let x = value else { .. }` it goes away before the block runs. (With `else e { .. }` it goes away after the block, because `e` can point into it.)
+  - Methods can also change it, as long as that is good for something: `.pop()`, `.remove()` and `.take()` give what they take out. `.push()` and the others without a result are an error, because the new value is gone before anyone can look at it.
+  - A variable can't point into it: `let name = os.args().get(1) else { .. }` is an error, which says which variable is missing.
 - **Moving a field out of a struct you own**: `let name = user.name` moves the field, and the other fields of `user` can still be used. `user` itself can't: `&user`, `user.greet()` and `let other = user` are errors until the field has a new value, as in `user.name = str("Ada")`. This works for a variable, a parameter or a `self` that isn't a pointer, fields inside fields (`app.config.name`), and a new value (`load().name`).
   - What is left closes and is freed where the whole struct would have been. If a field only moved in some branches, only what is still there is freed.
   - A struct with its own `auto fn close(self)` keeps all of its fields, because its `close` gets the whole struct. Use `replace`, or make the field an optional and use `.take()`.
@@ -811,7 +828,7 @@ fn main() {
 - **Early.** `b.close()` takes the value, like any method with `self`, so `b` can't be used after it.
 - **Errors.** `close` returns nothing, but it can declare `fails`. An early `f.close()` gives the error, and it has to be handled like any other. When the value closes by itself nobody is there to handle the error, so it is dropped. Call `f.close()` yourself where the error matters.
 - **Order.** The last variable closes first. A value closes before its own fields do. Fields close in the order they are written, and list items from first to last. The order is not fixed for the entries of a map, and for values inside a type that contains itself.
-- **A value nobody keeps closes at the end of its statement.** `Timer(name: str("x"))` on a line of its own closes before the next line runs. `let _guard = Timer(...)` keeps it until the block ends, and so does `let _ = ...`: both are normal variables. A value made in the condition of an `if` or a `while` closes before the body runs.
+- **A value nobody keeps closes at the end of its statement.** `Timer(name: str("x"))` on a line of its own closes before the next line runs. `let _guard = Timer(...)` keeps it until the block ends, and so does `let _ = ...`: both are normal variables. A value made in the condition of an `if` or a `while` closes before the body runs, and one made for `let x = value else { .. }` closes before the block runs.
 - **No `.copy()`** for a type that closes itself, or that holds one, because a copy would close twice. That includes a copy through a pointer to it.
 - **Inside `close`** the fields can be used as always, and they are freed afterwards. `self` can't be moved away as a whole.
 - `auto` only goes before `fn close(self)` in a struct. A type that closes itself can't contain itself, but a type that contains itself can hold values that close. `fn close` without `auto` is a normal method. `pub auto fn close` lets other modules call it early. It runs by itself either way.

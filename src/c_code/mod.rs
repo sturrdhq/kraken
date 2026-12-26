@@ -21,7 +21,7 @@ use crate::json::Json;
 use crate::lint::{Severity, Style};
 use crate::manifest::{self, Manifest};
 use crate::modules::Project;
-use crate::parallel_build::{Sha256, clang_not_run, explain, not_written};
+use crate::parallel_build::{APART, Sha256, clang_not_run, explain, not_written};
 use crate::span::Diagnostic;
 use crate::types::TypeRegistry;
 use crate::{cache, ir};
@@ -172,7 +172,8 @@ fn flags(settings: &Settings, own_folder: Option<&Path>) -> Vec<String> {
 fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<PathBuf, Problem> {
     let mut flags = flags(settings, None);
     let level: &[&str] = if release { &["-O2"] } else { &["-O0", "-g"] };
-    flags.extend(level.iter().map(|flag| flag.to_string()));
+    let apart = if release { APART } else { &[] };
+    flags.extend(level.iter().chain(apart).map(|flag| flag.to_string()));
     let shown = source.display().to_string();
     let object = Object::new(&flags, &shown)?;
     if let Some(path) = object.find() {

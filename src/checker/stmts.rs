@@ -147,7 +147,10 @@ impl<'a> FnChecker<'a> {
                 value,
             } => {
                 let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
+                let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
+                let around = std::mem::replace(&mut self.let_else, of_let);
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                self.let_else = around;
                 self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
@@ -167,9 +170,7 @@ impl<'a> FnChecker<'a> {
                     } else if value.behind_ref().is_some_and(Expr::is_part) {
                         extra_ref(&Type::StrView, false, value.span)
                     } else {
-                        Diagnostic::error("cannot borrow a temporary value", value.span)
-                            .with_code("borrowed-temporary")
-                            .with_help("bind the value to a variable with `let` first")
+                        self.borrowed_temporary(name, *mutable, value)
                     };
                     self.report(found);
                 }

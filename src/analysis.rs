@@ -1041,11 +1041,16 @@ impl Ty {
         }
     }
 
-    /// What `.copy()` gives. Copying a `&T` gives a `T`, but copying a `&&T` gives another `&T`.
-    pub fn copied(&self) -> &Ty {
+    /// What `.copy()` gives. Copying a `&T` gives a `T`, and copying a `&T?` gives a `T?`. But copying a `&&T`
+    /// gives another `&T`.
+    pub fn copied(&self) -> Ty {
         match self {
-            Ty::Ref { inner, .. } => inner,
-            other => other,
+            Ty::Ref { inner, .. } => (**inner).clone(),
+            Ty::Opt(some) => match &**some {
+                Ty::Ref { mutable: false, inner } => Ty::opt((**inner).clone()),
+                _ => self.clone(),
+            },
+            other => other.clone(),
         }
     }
 
@@ -5273,7 +5278,7 @@ impl Walker {
             self.called.push((id, method.span));
         }
         match (method.name.as_str(), target) {
-            ("copy", _) => ty.copied().clone(),
+            ("copy", _) => ty.copied(),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap", _) => Ty::Void,
             ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
