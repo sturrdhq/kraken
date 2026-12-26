@@ -414,7 +414,8 @@ checker is stricter than the compiler. The known causes:
   the proven checker doesn't know that these two belong together, so it doesn't let the value close at the end.
 - One branch of an `if` moves a field out of a struct, and one of the two changes what the struct points at. `compare.py`
   writes the flag at the end of each branch. If the struct can't be used there any more, it tries again with the flag
-  after the last use of the struct. In a few programs neither works, because a pointer into the field is still needed there.
+  after the last use of the struct. In a few programs neither works, because a pointer into the field is still needed there, or
+  because one branch needs the first way and another branch the second.
 - A struct has a field that closes itself next to a field with a pointer that doesn't, and what the pointer leads to is
   gone or changed when the struct ends. The compiler sees that closing doesn't use that pointer. The proven checker only
   knows if a variable can be used as a whole. The random programs have this in one of 20 programs that close something.
@@ -434,6 +435,9 @@ these causes. In one, two functions need different kinds of signature. The last 
 programs from earlier runs. In one of those four, one branch of a `when` stores one pointer of a struct behind the other one. In
 the other three and in the new one, a method gets a list of structs with a `&` in them, it or a method that it calls can store a
 pointer between that list and `self`, and it then reads another field of `self`.
+
+In 1,270 random programs for a compiler with parts of lists (`8b2095b`), 10 were rejected. All of them have one of these causes, or
+two functions that need different kinds of signature. None of them comes from parts of lists.
 
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 
