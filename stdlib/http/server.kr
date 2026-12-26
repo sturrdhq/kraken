@@ -329,11 +329,77 @@ struct Half[A] {
     ends_at: int
 }
 
+/// An answer that the system hasn't taken completely.
+struct Unsent {
+    start: [u8]
+    // It comes behind `start`.
+    body: Body?
+    // How many bytes of both the system has taken.
+    sent: usize
+    // Whether the connection goes on after this answer.
+    keep_open: bool
+
+    fn size(&self) -> usize {
+        let body = &self.body else { return self.start.len() }
+        return self.start.len() + body.len()
+    }
+
+    /// The part of `start` that the system hasn't taken.
+    fn rest_of_start(&self) -> &[u8] {
+        let start = &self.start
+        let at = self.sent < start.len() ? self.sent : start.len()
+        return start[at..start.len()]
+    }
+
+    /// The part of the body that the system hasn't taken.
+    fn rest_of_body(&self) -> &[u8] {
+        let body = &self.body else { return "".bytes() }
+        let bytes = body.bytes()
+        let at = self.sent > self.start.len() ? self.sent - self.start.len() : 0usize
+        return bytes[at..bytes.len()]
+    }
+
+    /// Sends as much as there is room for, and never waits. Returns whether that was everything.
+    fn send_some(&mut self, stream: &mut net.TcpStream) -> bool fails str {
+        self.sent += try stream.write_some(self.rest_of_start(), self.rest_of_body())
+        return self.sent == self.size()
+    }
+
+    /// Sends everything. Each part of it has the whole time.
+    fn send_all(&mut self, stream: &mut net.TcpStream, write_timeout_ms: int) fails str {
+        try stream.write_parts(
+            self.rest_of_start(),
+            self.rest_of_body(),
+            PART_BYTES,
+            write_timeout_ms,
+        )
+        self.sent = self.size()
+    }
+}
+
+/// A visitor who has to read before the rest of an answer can be sent. It waits without a task too, for the same
+/// reason as `Half`.
+struct Reading[A] {
+    half: Half[A]
+    unsent: Unsent
+    // When they must have read something, in nanoseconds.
+    ends_at: int
+    // How much had gone out when that was noticed the last time.
+    from: usize
+    // In the first moment, the system takes more by itself, although nobody reads. So what goes out until the first
+    // look after this proves nothing. A busy Mac sometimes takes up to 1 MB once more after 5 seconds, and then the
+    // time starts again.
+    moves_until: int
+    is_moving: bool
+}
+
 /// What a connection waits for when its task ends.
 enum Next {
     // It has been quiet for this long already.
     Request(quiet_ms: int)
     RestOfRequest
+    // There is no room for the rest of an answer, because the visitor hasn't read enough yet.
+    RestOfAnswer(unsent: Unsent)
     // The visitor has got the last response, and still has to read it.
     End
     Nothing
@@ -350,6 +416,8 @@ const ENDING_MS: int = 100
 // After how many bytes the time for sending starts again. This isn't how much a visitor has to read in this time,
 // because the system reports it in much larger steps. See `write_timeout_ms`.
 const PART_BYTES: usize = 65536
+// How long the system can need to take more by itself, although nobody reads. See `Reading`.
+const MOVING_MS: int = 2000
 // Up to this size, copying the body behind the headers takes no longer than giving both to the system.
 const JOINED_BYTES: usize = 2048
 // The longest time that a server can wait for something: one day.
@@ -407,35 +475,41 @@ fn go_on[A](stream: net.TcpStream, visitor: Visitor[A], reason: WakeReason) {
     let config = &visitor.site.get().config
     let reader = RequestReader.new(config.limits.copy())
     let ends_at = now + config.read_timeout_ms * 1000000
-    go_on_with(stream, Half(visitor: visitor, reader: reader, ends_at: ends_at), is_busy)
+    go_on_with(stream, Half(visitor: visitor, reader: reader, ends_at: ends_at), true, is_busy)
 }
 
 /// Starts when the rest of a request arrives, or when it took too long.
 fn go_on_with_half[A](stream: net.TcpStream, half: Half[A], reason: WakeReason) {
     let mut half = half
-    // After only an empty line, the request itself starts now.
-    let has_started = half.reader.has_started()
+    let mut is_ready = false
     when reason {
-        Ready {
-            if !has_started {
-                let read_timeout_ms = half.visitor.site.get().config.read_timeout_ms
-                half.ends_at = clock.monotonic_ns() + read_timeout_ms * 1000000
-            }
-        }
+        Ready { is_ready = true }
         TimedOut {}
-        Stopped {
-            if !has_started { stream.wait(0) else _ { return } }
-        }
+        Stopped {}
         _ { return }
     }
-    go_on_with(stream, half, false)
+    if !half.reader.has_started() {
+        // There was only an empty line, so the request itself starts now, or never.
+        stream.wait(0) else _ { return }
+        is_ready = true
+        let read_timeout_ms = half.visitor.site.get().config.read_timeout_ms
+        half.ends_at = clock.monotonic_ns() + read_timeout_ms * 1000000
+    }
+    go_on_with(stream, half, is_ready, false)
 }
 
-/// Answers what is there, and then lets the connection wait without a task.
-fn go_on_with[A](stream: net.TcpStream, half: Half[A], is_busy: bool) {
+/// Answers what is there, and then lets the connection wait without a task. `is_ready` says if it is known that the
+/// connection has something to read.
+fn go_on_with[A](stream: net.TcpStream, half: Half[A], is_ready: bool, is_busy: bool) {
     let mut stream = stream
     let mut half = half
-    let next = answer_all(&mut stream, &mut half, is_busy)
+    let next = answer_all(&mut stream, &mut half, is_ready, is_busy)
+    wait_for(stream, half, next)
+}
+
+fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
+    let mut stream = stream
+    let mut half = half
     let now = clock.monotonic_ns()
     when next {
         Request(quiet_ms) {
@@ -451,11 +525,72 @@ fn go_on_with[A](stream: net.TcpStream, half: Half[A], is_busy: bool) {
                 return
             }
         }
+        RestOfAnswer(unsent) {
+            let limit_ms = half.visitor.site.get().config.write_timeout_ms
+            let moving_ms = limit_ms < 4 * MOVING_MS ? limit_ms / 4 : MOVING_MS
+            let from = unsent.sent
+            let reading = Reading(
+                half: half,
+                unsent: unsent,
+                ends_at: now + limit_ms * 1000000,
+                from: from,
+                moves_until: now + moving_ms * 1000000,
+                is_moving: true,
+            )
+            stream.park_writing_with(moving_ms, reading, go_on_with_answer[A]) else _ { return }
+        }
         End {
             stream.shutdown_write() else _ { return }
             leave(stream, now + LAST_MS * 1000000, WakeReason.Ready)
         }
         Nothing {}
+    }
+}
+
+/// Starts when there is room for more of an answer, or when nobody has read enough for too long.
+fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: WakeReason) {
+    let mut stream = stream
+    let mut reading = reading
+    let limit_ms = reading.half.visitor.site.get().config.write_timeout_ms
+    let mut is_done = false
+    when reason {
+        Ready | TimedOut { is_done = reading.unsent.send_some(&mut stream) else _ { return } }
+        Stopped {
+            // Nobody can wait without a task any more.
+            reading.unsent.send_all(&mut stream, limit_ms) else _ { return }
+            is_done = true
+        }
+        _ { return }
+    }
+    if !is_done {
+        let now = clock.monotonic_ns()
+        let sent = reading.unsent.sent
+        if reading.is_moving {
+            reading.from = sent
+            reading.is_moving = now < reading.moves_until
+        } else if sent - reading.from >= PART_BYTES {
+            reading.from = sent
+            reading.ends_at = now + limit_ms * 1000000
+        }
+        if now >= reading.ends_at { return }
+        // Linux only reports when there is much room. So this also looks at the end of both times.
+        let until = reading.is_moving ? reading.moves_until : reading.ends_at
+        stream.park_writing_with(ms_until(until, now), reading, go_on_with_answer[A]) else _ {
+            return
+        }
+        return
+    }
+    let keep_open = reading.unsent.keep_open
+    let mut half = reading.half
+    if !keep_open || net.stopping() {
+        wait_for(stream, half, Next.End)
+    } else if half.reader.has_started() {
+        // The next request has arrived together with the last one.
+        let read_timeout_ms = half.visitor.site.get().config.read_timeout_ms
+        half.ends_at = clock.monotonic_ns() + read_timeout_ms * 1000000
+        go_on_with(stream, half, false, false)
+    } else {
+        wait_for(stream, half, Next.Request(0))
     }
 }
 
@@ -490,18 +625,28 @@ fn ms_until(end: int, now: int) -> int { return end > now ? (end - now + 999999)
 
 /// Answers all requests that are there, and if the visitor is busy, also the ones that come soon. Returns what the
 /// connection waits for then.
-fn answer_all[A](stream: &mut net.TcpStream, half: &mut Half[A], is_busy: bool) -> Next {
+fn answer_all[A](
+    stream: &mut net.TcpStream,
+    half: &mut Half[A],
+    is_ready: bool,
+    is_busy: bool,
+) -> Next {
+    let mut is_ready = is_ready
     let site = half.visitor.site.get()
     let config = &site.config
     let mut date = Date(second: -1, text: str(""))
     while true {
-        let found = read_request(stream, &mut half.reader, &mut half.ends_at, config) else err {
+        let found = read_request(
+            stream,
+            &mut half.reader,
+            is_ready,
+            &mut half.ends_at,
+            config,
+        ) else err {
             let response = Response.error(err.status.copy())
             let start = response.start(false, date.text_for(&response, config))
-            send(stream, start, &response, false, config.write_timeout_ms) else _ {
-                return Next.Nothing
-            }
-            return Next.End
+            let left = send(stream, start, response, false, false) else _ { return Next.Nothing }
+            return Next.RestOfAnswer(left else { return Next.End })
         }
         let mut request = when found {
             Whole(request) { request }
@@ -516,13 +661,13 @@ fn answer_all[A](stream: &mut net.TcpStream, half: &mut Half[A], is_busy: bool) 
             Turn(site: site, request: request),
         ) else Answer(response: Response.error(Status.InternalServerError), keep_open: false)
         half.visitor.count += 1
+        let response = answer.response
         let keep_open = answer.keep_open &&
             half.visitor.count != config.max_requests_per_conn &&
             !net.stopping()
-        let start = answer.response.start(keep_open, date.text_for(&answer.response, config))
-        send(stream, start, &answer.response, is_head, config.write_timeout_ms) else _ {
-            return Next.Nothing
-        }
+        let start = response.start(keep_open, date.text_for(&response, config))
+        let left = send(stream, start, response, is_head, keep_open) else _ { return Next.Nothing }
+        if left.is_some() { return Next.RestOfAnswer(left else { return Next.Nothing }) }
         if !keep_open || net.stopping() { return Next.End }
         if !half.reader.has_started() {
             if !is_busy { return Next.Request(0) }
@@ -534,6 +679,7 @@ fn answer_all[A](stream: &mut net.TcpStream, half: &mut Half[A], is_busy: bool) 
             }
             if size == 0 { return Next.Nothing }
         }
+        is_ready = false
         half.ends_at = clock.monotonic_ns() + config.read_timeout_ms * 1000000
     }
 }
@@ -576,27 +722,24 @@ struct Date {
     }
 }
 
-/// Sends `start` and the body of the response. Each part of it has the whole time. So a large file has enough time,
-/// but somebody who takes nothing can't hold the connection for long.
+/// Sends as much of `start` and the body as there is room for. Returns what is left, or `none` if that was everything.
 fn send(
     stream: &mut net.TcpStream,
     start: [u8],
-    response: &Response,
+    response: Response,
     is_head: bool,
-    write_timeout_ms: int,
-) fails str {
-    if !response.has_body() || is_head {
-        try stream.write_all(&start, write_timeout_ms)
-        return
+    keep_open: bool,
+) -> Unsent? fails str {
+    let mut unsent = Unsent(start: start, body: none, sent: 0, keep_open: keep_open)
+    if response.has_body() && !is_head {
+        if response.body.len() <= JOINED_BYTES {
+            unsent.start.extend(response.body.bytes())
+        } else {
+            unsent.body = response.body
+        }
     }
-    let body = response.body.bytes()
-    if body.len() <= JOINED_BYTES {
-        let mut all = start
-        all.extend(body)
-        try stream.write_all(&all, write_timeout_ms)
-        return
-    }
-    try stream.write_parts(&start, body, PART_BYTES, write_timeout_ms)
+    if try unsent.send_some(stream) { return none }
+    return unsent
 }
 
 /// What `read_request` has found.
@@ -608,34 +751,38 @@ enum Found {
     Left
 }
 
-/// Returns the next request if it arrives soon. Something has to be there to read, from the connection or in the
-/// reader. The whole request has to arrive before `ends_at`.
+/// Returns the next request if all of it is there. It has to arrive before `ends_at`. `is_ready` says if it is known
+/// that the connection has something to read.
 fn read_request(
     stream: &mut net.TcpStream,
     reader: &mut RequestReader,
+    is_ready: bool,
     ends_at: &mut int,
     config: &ServerConfig,
 ) -> Found fails RequestError {
-    // Only the first time, it is known that the connection has something.
-    let mut is_ready = !reader.has_started()
+    let mut is_ready = is_ready
     while true {
         let next = try reader.read()
         if next.is_some() { return Found.Whole(next else { return Found.Left }) }
         let now = clock.monotonic_ns()
         // There was only an empty line, which some programs send before a request.
         if !is_ready && !reader.has_started() { *ends_at = now + config.read_timeout_ms * 1000000 }
-        is_ready = false
-        let go_ahead = reader.go_ahead()
-        if go_ahead.is_some() {
-            stream.write_str(go_ahead else "", config.write_timeout_ms) else _ { return Found.Left }
+        let go_ahead = (reader.go_ahead() else "").bytes()
+        if !go_ahead.is_empty() {
+            // There is always room for this, unless the visitor doesn't read the answers before.
+            let sent = stream.write_some(go_ahead, &[]) else _ { return Found.Left }
+            if sent < go_ahead.len() { return Found.Left }
         }
         let left_ms = ms_until(*ends_at, now)
-        // After this, the visitor waits without a task. That isn't possible any more when the server has to stop, and
-        // then it only waits for requests that have started.
-        let most_ms = !net.stopping() ? BUSY_MS : reader.has_started() ? left_ms : 0
+        // This never waits for the visitor. Many who send slowly could take all tasks, so they wait without one. Only
+        // when the server has to stop, that isn't possible any more.
+        let is_last = net.stopping() && reader.has_started()
+        let most_ms = is_ready ? BUSY_MS : is_last ? left_ms : 0
         let wait_ms = left_ms < most_ms ? left_ms : most_ms
+        is_ready = false
         let size = stream.read(&mut reader.input, 16384, wait_ms) else _ {
             let then = clock.monotonic_ns()
+            // The connection is broken. If it didn't wait, that shows the next time, because then something is there.
             if then - now < wait_ms * 1000000 { return Found.Left }
             if then < *ends_at { return Found.Part }
             if !reader.has_started() { return Found.Left }
