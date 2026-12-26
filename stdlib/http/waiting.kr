@@ -1,4 +1,3 @@
-import { BTreeMap } from "collections"
 import "std/clock"
 import "std/sync"
 import { Mutex } from "std/sync"
@@ -39,66 +38,82 @@ enum Storage {
 struct Waiting {
     most: usize
     bytes: usize
-    next: int
-    // The one without progress for the longest time comes first.
-    entries: BTreeMap[int, Entry]
+    // Each entry knows the one before and the one after it, so they are in a ring, in the order of their last progress.
+    // The first item is only the start of the ring: after it comes the one without progress for the longest time.
+    entries: [Entry]
+    // A place that nobody uses. Its `after` leads to the next one. 0 if there is none.
+    free: usize
 
     fn new(most: usize) -> Waiting {
-        return Waiting(most: most, bytes: 0, next: 0, entries: BTreeMap.new())
+        let start = Entry(load: none, size: 0, moved_at: 0, before: 0, after: 0)
+        return Waiting(most: most, bytes: 0, entries: [start], free: 0)
     }
 
     /// Drops silent ones until there is room for so many bytes. Returns whether there is.
     fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> bool {
+        let mut place = self.entries[0].after
         // One that is larger than everything can still come in alone.
         while self.bytes > 0 && self.bytes + size > self.most {
-            let oldest = self.drop_most_silent(now, dropped) else { return false }
-            let _entry = self.remove(oldest)
+            if place == 0 || now - self.entries[place].moved_at < SILENT_MS * 1000000 {
+                return false
+            }
+            let silent = place
+            place = self.entries[place].after
+            let load = self.load_of(silent) else { continue }
+            dropped.push(load)
+            self.take_out(silent)
         }
         return true
     }
 
-    /// Drops one load, and returns its number.
-    fn drop_most_silent(&self, now: int, dropped: &mut [Load]) -> int? {
-        for entry in self.entries.iter() {
-            if now - entry.value.moved_at < SILENT_MS * 1000000 { return none }
-            // It isn't there while a task uses it.
-            let load = entry.value.load.swap(none) else { continue }
-            dropped.push(load)
-            return *entry.key
-        }
-        return none
+    /// Takes a load out of its place. It isn't there while a task uses it.
+    fn load_of(&self, place: usize) -> Load? {
+        let load = &self.entries[place].load else { return none }
+        return load.swap(none)
     }
 
-    fn add(&mut self, entry: Entry) -> int {
-        let number = self.next
-        self.next += 1
-        self.bytes += entry.size
-        let _ = self.entries.insert(number, entry)
-        return number
+    /// The entry doesn't count any more, but its connection still has the place.
+    fn take_out(&mut self, place: usize) {
+        self.bytes -= self.entries[place].size
+        self.entries[place].size = 0
+        let before = self.entries[place].before
+        let after = self.entries[place].after
+        self.entries[before].after = after
+        self.entries[after].before = before
+        self.entries[place].before = place
+        self.entries[place].after = place
     }
 
-    fn remove(&mut self, number: int) -> Entry? {
-        let entry = self.entries.remove(&number) else { return none }
-        self.bytes -= entry.size
-        return entry
+    /// Puts an entry that isn't in the ring at its end.
+    fn put_last(&mut self, place: usize, size: usize, now: int) {
+        let last = self.entries[0].before
+        self.entries[place].before = last
+        self.entries[place].after = 0
+        self.entries[last].after = place
+        self.entries[0].before = place
+        self.entries[place].size = size
+        self.entries[place].moved_at = now
+        self.bytes += size
     }
 }
 
 struct Entry {
-    // The connection has it too. It has a place of its own, because a load is large, and the map moves its entries.
-    load: Mutex[Load?]
+    // The connection has it too. It has a place of its own, because a load is large, and the list moves its items.
+    load: Mutex[Load?]?
     size: usize
     // When there was progress the last time, in nanoseconds.
     moved_at: int
+    before: usize
+    after: usize
 }
 
 /// Stands for the place of one load in `Waiting`. When it goes away, there is room for others.
 struct Ticket {
     waiting: Mutex[Waiting]
-    number: int
+    place: usize
     load: Mutex[Load?]
 
-    auto fn close(self) { let _ = self.waiting.with_lock_with(self.number, forget) }
+    auto fn close(self) { let _ = self.waiting.with_lock_with(self.place, forget) }
 }
 
 /// Keeps a load until its connection wakes up. `ticket` is the one that it had before, if any. `moved` says whether there
@@ -106,10 +121,10 @@ struct Ticket {
 fn keep(waiting: &Mutex[Waiting], load: Load, ticket: Ticket?, moved: bool, now: int) -> Storage? {
     let size = load.size()
     if size <= SMALL_BYTES { return Storage.Here(load) }
-    let mut ticket = ticket else reserve(waiting, size) else { return none }
-    let change = Change(number: ticket.number, size: size, moved: moved, now: now)
+    let ticket = ticket else reserve(waiting, size) else { return none }
+    let change = Change(place: ticket.place, size: size, moved: moved, now: now)
     let entered = waiting.with_lock_with(change, put_back)
-    ticket.number = entered.number else { return none }
+    if entered.place == 0 { return none }
     ticket.load.set(load)
     return Storage.There(ticket)
 }
@@ -134,52 +149,70 @@ fn take_back(storage: Storage) -> Taken? {
 /// Makes room for a load of this size. If there isn't enough, it returns `none`.
 fn reserve(waiting: &Mutex[Waiting], size: usize) -> Ticket? {
     let load: Mutex[Load?] = sync.mutex(none)
-    let entry = Entry(load: load.clone_handle(), size: size, moved_at: clock.monotonic_ns())
-    let entered = waiting.with_lock_with(entry, enter)
-    let number = entered.number else { return none }
-    return Ticket(waiting: waiting.clone_handle(), number: number, load: load)
+    let new = New(load: load.clone_handle(), size: size, now: clock.monotonic_ns())
+    let entered = waiting.with_lock_with(new, enter)
+    if entered.place == 0 { return none }
+    return Ticket(waiting: waiting.clone_handle(), place: entered.place, load: load)
 }
 
 // What the functions below get and return.
+struct New {
+    load: Mutex[Load?]
+    size: usize
+    now: int
+}
+
 struct Change {
-    number: int
+    place: usize
     size: usize
     moved: bool
     now: int
 }
 
 struct Entered {
-    number: int?
+    // 0 if there is no room.
+    place: usize
     // They are only freed after the lock, so that others don't wait for that.
     dropped: [Load]
 }
 
-fn enter(waiting: &mut Waiting, entry: Entry) -> Entered {
+fn enter(waiting: &mut Waiting, new: New) -> Entered {
     let mut dropped: [Load] = []
-    if !waiting.make_room(entry.size, entry.moved_at, &mut dropped) {
-        return Entered(number: none, dropped: dropped)
+    if !waiting.make_room(new.size, new.now, &mut dropped) {
+        return Entered(place: 0, dropped: dropped)
     }
-    return Entered(number: waiting.add(entry), dropped: dropped)
+    let mut place = waiting.free
+    let entry = Entry(load: new.load, size: 0, moved_at: 0, before: 0, after: 0)
+    if place == 0 {
+        place = waiting.entries.len()
+        waiting.entries.push(entry)
+    } else {
+        waiting.free = waiting.entries[place].after
+        waiting.entries[place] = entry
+    }
+    waiting.put_last(place, new.size, new.now)
+    return Entered(place: place, dropped: dropped)
 }
 
 /// A load comes back, maybe with another size.
 fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
     let mut dropped: [Load] = []
-    let old = waiting.entries.get_mut(&change.number) else {
-        return Entered(number: none, dropped: dropped)
+    let size = waiting.entries[change.place].size
+    if !change.moved && change.size == size {
+        return Entered(place: change.place, dropped: dropped)
     }
-    if !change.moved && change.size == old.size {
-        return Entered(number: change.number, dropped: dropped)
+    waiting.take_out(change.place)
+    if change.size > size && !waiting.make_room(change.size, change.now, &mut dropped) {
+        return Entered(place: 0, dropped: dropped)
     }
-    let mut entry = waiting.remove(change.number) else {
-        return Entered(number: none, dropped: dropped)
-    }
-    if change.size > entry.size && !waiting.make_room(change.size, change.now, &mut dropped) {
-        return Entered(number: none, dropped: dropped)
-    }
-    entry.size = change.size
-    entry.moved_at = change.now
-    return Entered(number: waiting.add(entry), dropped: dropped)
+    waiting.put_last(change.place, change.size, change.now)
+    return Entered(place: change.place, dropped: dropped)
 }
 
-fn forget(waiting: &mut Waiting, number: int) -> Entry? { return waiting.remove(number) }
+/// Gives a place back. Returns the load that was there, so that it is freed after the lock.
+fn forget(waiting: &mut Waiting, place: usize) -> Mutex[Load?]? {
+    waiting.take_out(place)
+    waiting.entries[place].after = waiting.free
+    waiting.free = place
+    return waiting.entries[place].load.take()
+}
