@@ -125,17 +125,18 @@ struct FormReader {
         // The empty line before the content can also be the line end before the boundary.
         let mut end = start - 2
         while true {
-            if end >= self.body.len() { fail form_cut_off() }
+            // What we look for starts with `\r`, and has no other one in it. So no place in the same bytes can match.
+            let next = self.body[end..self.body.len()].index_of(0x0D) else { fail form_cut_off() }
+            end += next
             let same = self.same_bytes(end)
             if same == self.line.len() { break }
-            // There is only one `\r` in what we look for, so no other place in the same bytes can match.
-            end += same > 0 ? same : 1
+            end += same
         }
         self.at = end + self.line.len()
         let size = end > start ? end - start : 0
         if size > self.limits.part { fail form_too_large("a part of the form is too large") }
         let mut content: [u8] = []
-        for i in start..start + size { content.push(self.body[i]) }
+        content.extend(self.body[start..start + size])
         return content
     }
 
