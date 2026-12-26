@@ -13,7 +13,8 @@ pub struct ServerConfig {
     pub read_timeout_ms: int
     // How long it can take to send a response. A large one is sent in parts of 64 KiB, and each has this time.
     pub write_timeout_ms: int
-    // How much time the visitors who are being served still have when the server has to stop.
+    // How much time the visitors who are being served still have when the server has to stop. It is always at
+    // least 100 ms.
     pub shutdown_timeout_ms: int
     // How many requests can come over one connection. 0 is for any number.
     pub max_requests_per_conn: int
@@ -294,7 +295,7 @@ fn run[A](site: Site[A], listener: net.TcpListener) fails str {
     let ended = sync.channel[bool](1)
     sync.spawn3(accept_all[A], sync.shared(site), listener, ended.clone_handle())
     let _ = ended.recv()
-    if !sync.wait_all(last_ms) {
+    if !sync.wait_all(last_ms < ENDING_MS ? ENDING_MS : last_ms) {
         fail f"the server has stopped, but {last_ms} ms weren't enough for all visitors"
     }
 }
@@ -313,6 +314,9 @@ struct Visitor[A] {
 const BUSY_MS: int = 10
 /// How long to wait for the other side after the last response, so that it can still read it.
 const LAST_MS: int = 1000
+/// How long the server waits at the end in any case. The task that took new visitors and the connections without
+/// a request need a moment too.
+const ENDING_MS: int = 100
 // How much of a response is sent at once.
 const PART_BYTES: usize = 65536
 // The longest time that a server can wait for something: one day.

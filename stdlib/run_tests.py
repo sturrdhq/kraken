@@ -4580,6 +4580,18 @@ def stopping_server(program, quick):
     if wrong:
         bad.append(f"{len(wrong)} of {len(answers)} requests from before the end got {wrong[0]}")
     problem = problem or server.end()
+    # Without any time for the others, connections without a request are still no problem. A computer that is
+    # busy with other things can make it late, but not often.
+    ends = []
+    for _ in range(6):
+        server = RunningServer(quick, shutdown=0)
+        visitors = [server.connect() for _ in range(20)]
+        server.count()
+        ends.append(server.stop())
+        for visitor in visitors:
+            visitor.close()
+    if sum(end is not None for end in ends) > 3:
+        bad.append(f"it stopped with 20 quiet visitors and no time for others: {ends}")
     # If the time isn't enough, it says so.
     server = RunningServer(quick, shutdown=200)
     # That time only starts when somebody asks it to stop.
