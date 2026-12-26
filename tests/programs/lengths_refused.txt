@@ -41,7 +41,6 @@ fn main() { let a = [0; N] }
 const N: [int; N] = [1, 2]
 fn main() { print(N[0]) }
 //> main.kr:1:16 constant `N` depends on itself
-//> main.kr:2:19 cannot find variable `N`
 
 === two_need_each_other
 --- main.kr
@@ -49,7 +48,6 @@ const A: [int; B] = [1, 2]
 const B: int = A[0]
 fn main() { print(B) }
 //> main.kr:1:16 constant cycle: B -> A -> B
-//> main.kr:3:19 cannot find variable `B`
 
 === variable
 --- main.kr
