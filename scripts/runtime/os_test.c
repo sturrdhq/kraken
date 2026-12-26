@@ -12,6 +12,7 @@
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
+ *   os_test more_files   exec and threads again, after raising the limit of open files
  *   os_test random       random bytes
  *   os_test closed       run a program while files 0, 1 and 2 are closed
  *   os_test interrupts   run fs and exec again while signals keep coming in
@@ -750,6 +751,10 @@ static int child(const char* what, int argc, char** argv) {
         for (int fd = 0; fd < 1024; fd++) {
             if (fcntl(fd, F_GETFD) != -1) put_number(fd);
         }
+    } else if (strcmp(what, "limit") == 0) {
+        struct rlimit r;
+        CHECK(getrlimit(RLIMIT_NOFILE, &r) == 0, "getrlimit");
+        printf("%llu %llu", (unsigned long long)r.rlim_cur, (unsigned long long)r.rlim_max);
     } else if (strcmp(what, "signals") == 0) {
         sigset_t blocked;
         sigprocmask(SIG_BLOCK, NULL, &blocked);
@@ -1168,6 +1173,48 @@ static void threads(void) {
     CHECK(open_files() == before, "a file was left open");
 }
 
+/* ---- more_files ---- */
+
+/* On macOS, ThreadSanitizer itself can get stuck if one thread calls `fork` while others run,
+ * also in a program that has nothing to do with this one. */
+#define FORK_CAN_HANG false
+#if defined(__APPLE__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#undef FORK_CAN_HANG
+#define FORK_CAN_HANG true
+#endif
+#endif
+
+static void check_limit(const struct rlimit* wanted) {
+    char text[64];
+    snprintf(text, sizeof(text), "%llu %llu", (unsigned long long)wanted->rlim_cur,
+             (unsigned long long)wanted->rlim_max);
+    KrExecDone d = run("limit", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && is(d.out, text), "the limit of the other program");
+    kr_exec_done_drop(&d);
+}
+
+/* This program can open more files, but the ones it starts get the limit from before. They
+ * then start in another way, so everything else has to work again. */
+static void more_files(void) {
+    struct rlimit few;
+    struct rlimit now;
+    CHECK(getrlimit(RLIMIT_NOFILE, &few) == 0, "getrlimit");
+    few.rlim_cur = 200;
+    CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0, "setrlimit");
+    check_limit(&few);
+    kr_sys_more_files();
+    CHECK(getrlimit(RLIMIT_NOFILE, &now) == 0, "getrlimit");
+    CHECK(now.rlim_cur >= 10240 && now.rlim_max == few.rlim_max, "more files");
+    if (now.rlim_max >= KR_SYS_FILES_MOST) CHECK(now.rlim_cur > 65536, "as many as possible");
+    check_limit(&few);
+    exec_all();
+    if (!FORK_CAN_HANG) threads();
+    check_limit(&few);
+    struct rlimit after;
+    CHECK(getrlimit(RLIMIT_NOFILE, &after) == 0 && after.rlim_cur == now.rlim_cur, "it did not change");
+}
+
 /* ---- Random bytes ---- */
 
 #define IDS 4096
@@ -1354,6 +1401,7 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "fs") == 0) fs();
     else if (strcmp(mode, "clock") == 0) clocks();
     else if (strcmp(mode, "exec") == 0) exec_all();
+    else if (strcmp(mode, "more_files") == 0) more_files();
     else if (strcmp(mode, "random") == 0) random_all();
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();

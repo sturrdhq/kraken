@@ -774,6 +774,20 @@ static void idle(void) {
     }
 }
 
+/* Waits until this is the only task that is left, or until none is. */
+static void others_end(void) {
+    size_t left = kr_task_here() == NULL ? 0 : 1;
+    int64_t from = kr_time_timer_ns();
+    for (;;) {
+        kr_tasks_lock();
+        bool ended = kr_tasks.left == left;
+        kr_sys_unlock(&kr_tasks.lock);
+        if (ended) return;
+        CHECK(ms_since(from) < 60000, "every other task ends");
+        kr_task_sleep_ms(1);
+    }
+}
+
 /* ---- park ---- */
 
 typedef struct Parked {
@@ -999,6 +1013,29 @@ static void park_errors(void) {
     kr_sys_lock(&kr_tasks.lock);
     CHECK(atomic_load(&s) == 0 && kr_tasks.left == 0, "nothing was started");
     kr_sys_unlock(&kr_tasks.lock);
+}
+
+/* A server can have more visitors than the 65,536 that used to be the most. */
+static void park_high_number(void) {
+    int a;
+    int b;
+    atomic_int s;
+    struct rlimit files;
+    pair(&a, &b);
+    CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0, "limit");
+    int last = files.rlim_cur < KR_SYS_FILES_MOST ? (int)files.rlim_cur - 1 : KR_SYS_FILES_MOST - 1;
+    /* macOS can say that there is no limit, but there is one. */
+    int high = -1;
+    for (int from = last; high < 0 && from > 1000; from -= from / 8) high = fcntl(a, F_DUPFD_CLOEXEC, from);
+    CHECK(high > 1000, "a high number");
+    kr_net_close(&a);
+    park_it(high, 60000, &s);
+    waits(&s);
+    CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+    starts_with(&s, 0);
+    expect(high, "x");
+    kr_net_close(&high);
+    kr_net_close(&b);
 }
 
 /* Arguments that are too large for a stack. */
@@ -1277,6 +1314,7 @@ static void park(void) {
     park_closes();
     CHECK(kr_tasks_wait(180000), "all of them end");
     park_errors();
+    park_high_number();
     park_large();
     park_quiet();
     park_full();
@@ -1971,8 +2009,7 @@ static void udp(void) {
     CHECK(kr_net_udp_recv_from(a, 100, 20, false, &got, &from) == ETIMEDOUT, "others do not");
     CHECK(kr_net_udp_send(a, lit("last"), &a_own, 1000) == 0, "to itself");
     udp_expect(a, a_own.port, lit("last"), &from);
-    if (kr_task_here() == NULL) CHECK(kr_tasks_wait(20000), "every task ends");
-    else kr_task_sleep_ms(50);
+    others_end();
     kr_net_close(&a);
     kr_net_close(&fd);
 }
@@ -2281,8 +2318,7 @@ static void unix_sockets(void) {
     int fd;
     CHECK(kr_net_unix_accept(listener, -1, &fd) == KR_ERR_STOPPED, "stop");
     kr_net_close(&listener);
-    if (kr_task_here() == NULL) CHECK(kr_tasks_wait(20000), "every task ends");
-    else kr_task_sleep_ms(50);
+    others_end();
 }
 
 /* ---- serve ---- */

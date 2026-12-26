@@ -9,16 +9,22 @@
  *   everything in that group is stopped, so nothing it started in the background
  *   keeps running. Only a program that leaves its group on purpose (`setsid`) can
  *   get away. That needs a real sandbox, such as docker/sandbox.
- * - It gets no open files of this program, and normal signal settings.
+ * - It gets no open files of this program, normal signal settings, and the limit of open
+ *   files that this program started with.
  * ============================================================================ */
 #ifndef KR_STD_EXEC
 #define KR_STD_EXEC
 
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 typedef struct KrExec {
     const KrStrView* args; /* the program, then its arguments */
@@ -124,6 +130,107 @@ KR_UNUSED static int kr_exec_check(KrStrView dir, const char* file) {
     return err;
 }
 
+#if defined(__linux__)
+/* Closes all files with these numbers. */
+KR_UNUSED static void kr_exec_close(unsigned from, unsigned to) {
+    if (from > to) return;
+#if defined(SYS_close_range)
+    if (syscall(SYS_close_range, from, to, 0) == 0) return;
+#endif
+    /* Before Linux 5.9. All files of this program close by themselves, so this is only for
+     * those that whoever started it has left open. */
+    for (unsigned fd = from; fd <= to && fd < 65536; fd++) close((int)fd);
+}
+#endif
+
+/* What a new process needs to become the other program. */
+typedef struct KrExecChild {
+    const char* file;
+    const char* dir; /* empty for the current one */
+    const int* fds;
+    char** argv;
+    char** envp;
+    rlim_t files; /* its limit of open files */
+    const posix_spawn_file_actions_t* actions;
+    const posix_spawnattr_t* attr;
+} KrExecChild;
+
+/* The new process becomes the other program, or this returns why it could not. Other threads
+ * can have held any lock when the process was made, so there may only be system calls here. */
+KR_UNUSED KR_NOINLINE static int kr_exec_become(const KrExecChild* c, int keep) {
+    struct rlimit files;
+    for (int i = 0; i < 3; i++) {
+        if (dup2(c->fds[i], i) < 0) return errno;
+    }
+#if defined(__APPLE__)
+    (void)keep;
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return errno;
+    files.rlim_cur = c->files;
+    if (setrlimit(RLIMIT_NOFILE, &files) != 0) return errno;
+    /* With POSIX_SPAWN_SETEXEC this makes no new process, it changes this one. */
+    return posix_spawn(NULL, c->file, c->actions, c->attr, c->argv, c->envp);
+#else
+    /* The same as `posix_spawn` does. */
+    if (setpgid(0, 0) != 0) return errno;
+    if (c->dir[0] != 0 && chdir(c->dir) != 0) return errno;
+    /* `keep` closes by itself. */
+    kr_exec_close(3, (unsigned)keep - 1u);
+    kr_exec_close((unsigned)keep + 1u, UINT_MAX);
+    if (getrlimit(RLIMIT_NOFILE, &files) != 0) return errno;
+    files.rlim_cur = c->files;
+    if (setrlimit(RLIMIT_NOFILE, &files) != 0) return errno;
+    /* Until here all signals were blocked, so no handler of this program has run. */
+    struct sigaction normal;
+    memset(&normal, 0, sizeof(normal));
+    normal.sa_handler = SIG_DFL;
+    for (int i = 1; i < NSIG; i++) sigaction(i, &normal, NULL); /* some cannot be changed */
+    sigset_t none;
+    sigemptyset(&none);
+    if (sigprocmask(SIG_SETMASK, &none, NULL) != 0) return errno;
+    execve(c->file, c->argv, c->envp);
+    return errno;
+#endif
+}
+
+/* Like `posix_spawn`, which cannot give the other program another limit of open files. This
+ * program cannot lower its own for a moment either: then other tasks could open nothing. */
+KR_UNUSED static int kr_exec_fork(pid_t* pid, const KrExecChild* c) {
+    int ends[2] = {-1, -1};
+    int err = kr_sys_pipe(ends); /* it closes when the other program starts */
+    sigset_t all;
+    sigset_t before;
+    sigfillset(&all);
+    if (err == 0) {
+        pthread_sigmask(SIG_SETMASK, &all, &before);
+#if defined(__linux__)
+        *pid = vfork(); /* fast, also if this program uses a lot of memory */
+#else
+        *pid = fork();
+#endif
+        if (*pid == 0) {
+            int why = kr_exec_become(c, ends[1]);
+            ssize_t n = write(ends[1], &why, sizeof(why));
+            (void)n;
+            _exit(127);
+        }
+        if (*pid < 0) err = errno;
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
+    }
+    kr_sys_close(&ends[1]);
+    if (err == 0) {
+        int why;
+        ssize_t n;
+        do n = read(ends[0], &why, sizeof(why));
+        while (n < 0 && errno == EINTR);
+        if (n == (ssize_t)sizeof(why)) {
+            err = why;
+            while (waitpid(*pid, NULL, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    kr_sys_close(&ends[0]);
+    return err;
+}
+
 /* Tries one file. */
 KR_UNUSED static int kr_exec_try(pid_t* pid, const char* file, KrStrView dir, const int fds[3],
                                  char** argv, char** envp) {
@@ -139,8 +246,10 @@ KR_UNUSED static int kr_exec_try(pid_t* pid, const char* file, KrStrView dir, co
     err = posix_spawnattr_init(&attr);
     if (err != 0) goto no_attr;
 
+    rlim_t limit = atomic_load(&kr_sys_files_before);
     for (int i = 0; i < 3 && err == 0; i++) {
-        err = posix_spawn_file_actions_adddup2(&files, fds[i], i);
+        /* `kr_exec_become` has already moved them, so then this only keeps them open. */
+        err = posix_spawn_file_actions_adddup2(&files, limit == 0 ? fds[i] : i, i);
     }
     if (err == 0 && dir.len > 0) {
 #pragma clang diagnostic push
@@ -167,7 +276,15 @@ KR_UNUSED static int kr_exec_try(pid_t* pid, const char* file, KrStrView dir, co
     if (err == 0) err = posix_spawnattr_setpgroup(&attr, 0);
     if (err == 0) err = posix_spawnattr_setsigdefault(&attr, &all);
     if (err == 0) err = posix_spawnattr_setsigmask(&attr, &none);
-    if (err == 0) err = posix_spawn(pid, file, &files, &attr, argv, envp);
+    if (err == 0 && limit == 0) {
+        err = posix_spawn(pid, file, &files, &attr, argv, envp);
+    } else if (err == 0) {
+#if defined(__APPLE__)
+        err = posix_spawnattr_setflags(&attr, (short)(flags | POSIX_SPAWN_SETEXEC));
+#endif
+        KrExecChild child = {file, (const char*)dir_name.ptr, fds, argv, envp, limit, &files, &attr};
+        if (err == 0) err = kr_exec_fork(pid, &child);
+    }
 
     posix_spawnattr_destroy(&attr);
 no_attr:
