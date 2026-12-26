@@ -2,9 +2,9 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
-//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c`, `sqlite_test.c` and
-//! `awslc_test.c` mostly check themselves, because they need real files, programs, threads
-//! and connections.
+//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c`, `sqlite_test.c`,
+//! `awslc_test.c` and `tls_test.c` mostly check themselves, because they need real files,
+//! programs, threads and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
@@ -28,6 +28,9 @@ const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 const AWSLC_TEST: &str = include_str!("../../scripts/runtime/awslc_test.c");
+const TLS_TEST: &str = include_str!("../../scripts/runtime/tls_test.c");
+/// Both of them make their certificates with this.
+const TEST_CERTS: &str = include_str!("../../scripts/runtime/test_certs.h");
 
 /// All parts, in an order that works.
 const STD_PARTS: &[&str] = &[
@@ -41,6 +44,7 @@ const STD_PARTS: &[&str] = &[
     KRAKEN_SYNC_H,
     KRAKEN_NET_H,
     KRAKEN_SQLITE_H,
+    KRAKEN_TLS_H,
 ];
 
 /// Random numbers (SplitMix64). Set KRAKEN_TEST_SEED to repeat a failed run.
@@ -1559,6 +1563,10 @@ fn the_declarations_of_sqlite_are_right() {
     assert_eq!(result, (Some(0), String::new(), String::new()));
 }
 
+/// ThreadSanitizer does not look at this function of AWS-LC. It sets `errno`, which belongs to
+/// the thread. Tasks share a thread, but for ThreadSanitizer each of them is one.
+const AWSLC_RACES: &str = "fun:ERR_clear_system_error\n";
+
 /// Compiles AWS-LC, or returns the folder from an earlier run. It has `libawslc.a` and
 /// `include`.
 fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
@@ -1570,6 +1578,10 @@ fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
     let mut hash = DefaultHasher::new();
     let key = awslc::key(platform);
     (awslc::SOURCE, key, flags, clang.stdout).hash(&mut hash);
+    let threads = flags.contains(&"-fsanitize=thread");
+    if threads {
+        AWSLC_RACES.hash(&mut hash);
+    }
     let kept = kept_folder("awslc");
     let folder = kept.join(format!("{name}-{:016x}", hash.finish()));
     if !folder.exists() {
@@ -1578,7 +1590,14 @@ fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
         let new = kept.join(format!("{name}-{}.new", std::process::id()));
         std::fs::create_dir(&files).unwrap();
         std::fs::create_dir_all(&new).unwrap();
-        awslc::build(platform, &files, flags, &new.join("libawslc.a")).unwrap();
+        let races = dir.0.join("races");
+        std::fs::write(&races, AWSLC_RACES).unwrap();
+        let ignore = &format!("-fsanitize-ignorelist={}", races.display());
+        let mut flags = flags.to_vec();
+        if threads {
+            flags.push(ignore);
+        }
+        awslc::build(platform, &files, &flags, &new.join("libawslc.a")).unwrap();
         for (path, bytes) in awslc::unpack(awslc::SOURCE).unwrap() {
             if path.starts_with("include/") {
                 std::fs::create_dir_all(new.join(&path).parent().unwrap()).unwrap();
@@ -1594,47 +1613,120 @@ fn awslc_folder(name: &str, flags: &[&str]) -> PathBuf {
     folder
 }
 
+/// What clang needs for a program that uses AWS-LC, besides `flags`.
+fn awslc_flags(name: &str, flags: &[&str]) -> Vec<String> {
+    let folder = awslc_folder(name, flags);
+    let mut all = vec![
+        format!("-I{}", folder.join("include").display()),
+        folder.join("libawslc.a").display().to_string(),
+    ];
+    all.extend(awslc::LINK.iter().map(|flag| flag.to_string()));
+    all
+}
+
+/// Runs a test of TLS with several kinds of AWS-LC and flags.
+fn check_tls(dir: &TempDir, name: &str, source: &str, modes: &[&str]) {
+    std::fs::write(dir.0.join("test_certs.h"), TEST_CERTS).unwrap();
+    let check = |kind: &str, library: &[&str], flags: &[&str]| {
+        let library = awslc_flags(kind.split('_').next().unwrap(), library);
+        let mut all: Vec<&str> = library.iter().map(|flag| flag.as_str()).collect();
+        all.extend(["-D_GNU_SOURCE"]);
+        all.extend(flags);
+        check_modes(dir, &format!("{name}_{kind}"), source, &all, modes);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check("fast", &[], &["-O3"]));
+        s.spawn(|| check("fast_sizes", &[], &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
+        s.spawn(|| check("checked", SANITIZE, SANITIZE));
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => check("threads", flags, flags),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
 #[test]
 fn the_tls_library_works() {
     let dir = &TempDir::new("awslc");
     let all = &["answers", "handshakes", "refuses", "ends", "shared"];
-    let check = |name: &str, flags: &[&str]| {
-        let folder = awslc_folder(name, flags);
-        let include = format!("-I{}", folder.join("include").display());
-        let library = folder.join("libawslc.a").display().to_string();
-        let mut all_flags = vec!["-D_GNU_SOURCE", &include, &library];
-        all_flags.extend(flags);
-        all_flags.extend(awslc::LINK);
-        let name = &format!("awslc_{name}");
-        check_modes(dir, name, AWSLC_TEST, &all_flags, all);
+    check_tls(dir, "awslc", AWSLC_TEST, all);
+
+    // Nobody has to install a library to run the finished program.
+    let tool: &[&str] = if cfg!(target_os = "macos") {
+        &["otool", "-L"]
+    } else {
+        &["ldd"]
     };
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            check("fast", &[]);
-            // Nobody has to install a library to run the finished program.
-            let tool: &[&str] = if cfg!(target_os = "macos") {
-                &["otool", "-L"]
-            } else {
-                &["ldd"]
-            };
-            let mut command = Command::new(tool[0]);
-            command.args(&tool[1..]).arg(dir.0.join("awslc_fast"));
-            let (code, needs, _) = outcome(&mut command, b"");
-            assert_eq!(code, Some(0));
-            assert!(
-                needs.contains("libSystem") || needs.contains("libc.so"),
-                "{needs}"
-            );
-            for wrong in ["c++", "ssl", "crypto", "gcc", "unwind"] {
-                assert!(!needs.contains(wrong), "{needs}");
-            }
-        });
-        s.spawn(|| check("checked", SANITIZE));
-        s.spawn(|| match thread_sanitizer(dir) {
-            Some(flags) => check("threads", flags),
-            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
-        });
-    });
+    let mut command = Command::new(tool[0]);
+    command.args(&tool[1..]).arg(dir.0.join("awslc_fast"));
+    let (code, needs, _) = outcome(&mut command, b"");
+    assert_eq!(code, Some(0));
+    assert!(
+        needs.contains("libSystem") || needs.contains("libc.so"),
+        "{needs}"
+    );
+    for wrong in ["c++", "ssl", "crypto", "gcc", "unwind"] {
+        assert!(!needs.contains(wrong), "{needs}");
+    }
+}
+
+#[test]
+fn encrypted_connections_work() {
+    let dir = &TempDir::new("tls");
+    let mut all = vec!["talks", "refuses", "limits", "pieces", "task_pieces"];
+    all.extend(["many", "system", "texts"]);
+    if cfg!(target_os = "macos") {
+        all.extend(["system_many", "system_late"]);
+    } else {
+        all.extend(["list_file", "list_folder", "list_none", "list_bad"]);
+        all.push("list_empty");
+    }
+    check_tls(dir, "tls", TLS_TEST, &all);
+
+    // The other side sends and takes 7 bytes at a time.
+    let library = awslc_flags("fast", &[]);
+    let mut flags: Vec<&str> = library.iter().map(|flag| flag.as_str()).collect();
+    flags.extend(["-D_GNU_SOURCE"]);
+    flags.extend(STEPS);
+    check_modes(
+        dir,
+        "tls_steps",
+        TLS_TEST,
+        &flags,
+        &["refuses", "limits", "many"],
+    );
+}
+
+/// `tls.h` declares the functions of AWS-LC itself. They have to be the real ones.
+#[test]
+fn the_declarations_of_aws_lc_are_right() {
+    // `tls_test.c` includes both, and the compiler refuses a second declaration that differs
+    // from the first. This compares the numbers.
+    let end = KRAKEN_TLS_H.find("---- End of AWS-LC ----").unwrap();
+    let mut test = String::new();
+    for part in ["err", "pem", "ssl", "x509"] {
+        writeln!(test, "#include <openssl/{part}.h>").unwrap();
+    }
+    test += "#define KR_TASKS 1\n";
+    for part in ["kraken_rt", "text", "sys", "clock", "sync", "net", "tls"] {
+        writeln!(test, "#include \"{part}.h\"").unwrap();
+    }
+    let mut count = 0;
+    for line in KRAKEN_TLS_H[..end].split([',', '{', '\n']) {
+        if let Some((name, _)) = line.split_once(" = ") {
+            let name = name.trim();
+            let real = name.strip_prefix("KR_").unwrap();
+            writeln!(test, "_Static_assert({name} == {real}, \"{name}\");").unwrap();
+            count += 1;
+        }
+    }
+    assert!(count > 30, "{count}");
+    test += "int main(void) { return 0; }\n";
+    let dir = TempDir::new("tls_names");
+    let library = awslc_flags("fast", &[]);
+    let mut flags: Vec<&str> = library.iter().map(|flag| flag.as_str()).collect();
+    flags.extend(["-D_GNU_SOURCE", "-O1"]);
+    dir.build("names", &test, &flags);
 }
 
 #[test]
