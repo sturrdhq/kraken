@@ -935,13 +935,22 @@ impl Names<'_> {
                 self.expr(then_expr);
                 self.expr(else_expr);
             }
+            ExprKind::Let { ty, value, .. } => {
+                if let Some(ty) = ty {
+                    self.type_expr(ty);
+                }
+                self.expr(value);
+            }
             ExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
                 self.expr(cond);
-                self.block(then_branch);
+                match &cond.kind {
+                    ExprKind::Let { name, .. } => self.block_with(then_branch, std::slice::from_ref(name)),
+                    _ => self.block(then_branch),
+                }
                 match else_branch.as_deref_mut() {
                     Some(ElseBranch::If(e)) => self.expr(e),
                     Some(ElseBranch::Block(b)) => self.block(b),

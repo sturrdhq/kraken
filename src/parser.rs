@@ -2651,11 +2651,18 @@ impl<'a> Parser<'a> {
         self.parse_branches(start, cond)
     }
 
-    /// Parses what comes after the `if` of `if let x = f(); x < 50 { .. }`. This gives the same tree as
-    /// `{ let x = f(); if x < 50 { .. } }`, see `Block::if_let`.
+    /// Parses what comes after the `if` of `if let x = f(); x < 50 { .. }` or of `if let x = f() { .. }`. The first
+    /// gives the same tree as `{ let x = f(); if x < 50 { .. } }`, see `Block::if_let`.
     fn parse_if_let(&mut self, start: Span) -> Result<Expr, ()> {
         let first = self.parse_let_stmt()?;
         let let_h = self.expr_height;
+        if self.at_block() {
+            let StmtKind::Let { mutable, name, ty, value } = first.kind else {
+                unreachable!("`parse_let_stmt` gives a `let`");
+            };
+            let kind = ExprKind::Let { mutable, name, ty: ty.map(Box::new), value: Box::new(value) };
+            return self.parse_branches(start, Expr { kind, span: first.span });
+        }
         let Ok(expr) = self.parse_after_let(&first) else {
             // The editor still needs the variables.
             let span = start.merge(first.span).merge(Span::new(first.span.end, self.peek().span.start));
@@ -2673,37 +2680,49 @@ impl<'a> Parser<'a> {
         Ok(Expr { kind: ExprKind::Block(block), span })
     }
 
+    /// True if a block starts here, or in the next line.
+    fn at_block(&self) -> bool {
+        match self.peek_kind() {
+            TokenKind::Newline => matches!(self.peek_at(1).kind, TokenKind::LBrace),
+            kind => matches!(kind, TokenKind::LBrace),
+        }
+    }
+
     /// Parses `; x < 50 { .. }` with everything after it.
     fn parse_after_let(&mut self, first: &Stmt) -> Result<Expr, ()> {
-        let StmtKind::Let { name, .. } = &first.kind else {
+        let StmtKind::Let { name, value, .. } = &first.kind else {
             unreachable!("`parse_let_stmt` gives a `let`");
         };
-        let example = format!("`if let {name} = ...; {name} < 50 {{ ... }}`", name = name.name);
+        let name = &name.name;
+        let example = format!("`if let {name} = ...; {name} < 50 {{ ... }}`");
         let has_semi = self.eat(&TokenKind::Semicolon);
-        if has_semi || matches!(self.peek_at(1).kind, TokenKind::LBrace) {
+        if has_semi {
             self.skip_newlines();
         }
         let next = self.peek().clone();
         let cond = match next.kind {
-            TokenKind::Let if has_semi => {
+            _ if !has_semi => {
+                let message = format!("expected `{{`, or `;` and a condition, found {}", next.kind.describe());
+                let help = match handler_in(value) {
+                    Some(b) => format!("`else {b} {{ ... }}` handles an error, and the block of the `if` comes after it"),
+                    None => format!("write `if let {name} = ... {{ ... }}` for a value that can be `none`, or {example}"),
+                };
+                self.error_with_help(message, next.span, help);
+                return Err(());
+            }
+            TokenKind::Let => {
                 let help = format!("put the first `let` in a line above, because only one fits in {example}");
-                self.error_with_help("an `if` can only have one `let`", next.span, help);
+                self.error_with_help("an `if` can only have one `let` before its condition", next.span, help);
                 return self.parse_if_let(next.span);
             }
             TokenKind::LBrace => {
-                let expected = if has_semi { "a condition after this `;`" } else { "`;` and a condition after this `let`" };
-                let message = format!("expected {expected}, found `{{`");
-                self.error_with_help(message, next.span, format!("write the condition too, as in {example}"));
+                let help = format!("write one, as in {example}, or leave out the `;` to ask if there is a value");
+                self.error_with_help("expected a condition after this `;`, found `{`", next.span, help);
                 // The rest can still be read.
                 let end = first.span.end;
                 Expr { kind: ExprKind::Literal(Literal::Bool(true)), span: Span::new(end, end) }
             }
-            _ if has_semi => self.parse_cond_expr()?,
-            _ => {
-                let message = format!("expected `;` and a condition after this `let`, found {}", next.kind.describe());
-                self.error_with_help(message, next.span, format!("write it as in {example}"));
-                return Err(());
-            }
+            _ => self.parse_cond_expr()?,
         };
         self.parse_branches(cond.span, cond)
     }
@@ -3028,6 +3047,15 @@ fn item_head(item: &Item) -> Span {
         Item::Const(c) => head(c.span, &c.name),
         Item::Test(t) => head(t.span, &t.name),
         Item::Extern(e) => head(e.span, &e.header),
+    }
+}
+
+/// The name in `a else name { .. }`, also if another `else` comes after it.
+fn handler_in(value: &Expr) -> Option<&str> {
+    match &value.kind {
+        ExprKind::ElseBlock { binding: Some(name), .. } => Some(&name.name),
+        ExprKind::ElseBlock { expr, .. } | ExprKind::ElseValue { expr, .. } => handler_in(expr),
+        _ => None,
     }
 }
 
@@ -3434,8 +3462,16 @@ error: a function of C has no type parameters
             ("import http", "help: write `import \"http\"` for a module, or `import http from \"module\"` for one item"),
             ("import A from x", "help: write `\"x\"`"),
             (
-                "fn f() { if let a = 1 { g(a) } }",
-                "help: write the condition too, as in `if let a = ...; a < 50 { ... }`",
+                "fn f() { if let a = 1; { g(a) } }",
+                "help: write one, as in `if let a = ...; a < 50 { ... }`, or leave out the `;` to ask if there is a value",
+            ),
+            (
+                "fn f() { if let a = 1, a < 5 { g(a) } }",
+                "help: write `if let a = ... { ... }` for a value that can be `none`, or `if let a = ...; a < 50 { ... }`",
+            ),
+            (
+                "fn f() { if let a = g() else b { a } }",
+                "help: `else b { ... }` handles an error, and the block of the `if` comes after it",
             ),
             (
                 "fn f() { if let a = 1; let b = 2; a < b {} }",
@@ -3899,15 +3935,40 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         }
     }
 
+    /// `if let x = f() { .. }`, which is true if there is a value.
+    #[test]
+    fn if_there_is_a_value() {
+        let program = |body: &str| parse_src(&format!("fn main() {{\n{body}\n}}"));
+        let tree = |body: &str| program(body).format_tree();
+        assert_eq!(tree("if let x = f() { g(x) } else { h() }"), tree("if let x = f()\n{ g(x) }\nelse { h() }"));
+        let both = tree("if let mut x: u8 = f() else g() { g(x) } else if let y = f(); y < 3 { g(y) } else if let z = &y { g(z) }");
+        for part in ["LetMut x: u8 =", "ElseValue", "Let y =", "Let z ="] {
+            assert!(both.contains(part), "{part}: {both}");
+        }
+        // The `let` is the condition, and its place ends with the value.
+        let src = "if let x = f(1) { g(x) }";
+        let Item::Fn(main) = &program(src).items[0] else {
+            panic!("expected `main`");
+        };
+        let StmtKind::Expr { expr, .. } = &main.body.stmts[0].kind else {
+            panic!("expected an `if`");
+        };
+        let ExprKind::If { cond, .. } = &expr.kind else {
+            panic!("expected an `if`");
+        };
+        assert!(matches!(&cond.kind, ExprKind::Let { name, .. } if name.name == "x"));
+        let start = "fn main() {\n".len();
+        assert_eq!(&src[cond.span.start - start..cond.span.end - start], "let x = f(1)");
+    }
+
     #[test]
     fn if_with_a_variable_and_a_mistake() {
         for (body, want) in [
-            ("if let x = f() { g(x) }", "expected `;` and a condition after this `let`, found `{`"),
             ("if let x = f(); { g(x) }", "expected a condition after this `;`, found `{`"),
-            ("if let x = f()\n    { g(x) }", "expected `;` and a condition after this `let`, found `{`"),
-            ("if let x = f()", "expected `;` and a condition after this `let`, found end of line"),
-            ("if let x = f() x < 3 { g(x) }", "expected `;` and a condition after this `let`, found `x`"),
-            ("if let x = f(); let y = 4; x < y { g(x) }", "an `if` can only have one `let`"),
+            ("if let x = f()", "expected `{`, or `;` and a condition, found end of line"),
+            ("if let x = f() x < 3 { g(x) }", "expected `{`, or `;` and a condition, found `x`"),
+            ("if let x = f() else y { g(x) } else { h() }", "expected `{`, or `;` and a condition, found end of line"),
+            ("if let x = f(); let y = 4; x < y { g(x) }", "an `if` can only have one `let` before its condition"),
             ("while let x = f(); x < 50 { g(x) }", "a `while` can't have a `let`"),
             ("while let x = f() { g(x) }", "a `while` can't have a `let`"),
         ] {

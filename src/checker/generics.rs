@@ -252,6 +252,12 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
             walk_expr(then_expr, r);
             walk_expr(else_expr, r);
         }
+        ExprKind::Let { ty, value, .. } => {
+            if let Some(ty) = ty {
+                walk_type(ty, r);
+            }
+            walk_expr(value, r);
+        }
         ExprKind::If {
             cond,
             then_branch,
