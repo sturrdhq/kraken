@@ -97,6 +97,5 @@ fn main() {
     run() else err {
         os.eprint(&err)
         os.exit(1)
-        return
     }
 }
