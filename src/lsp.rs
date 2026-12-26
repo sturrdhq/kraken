@@ -1894,8 +1894,13 @@ impl Doc {
         let mut left = errors_in(&after, new);
         let same = |all: &[&Lint]| all.iter().filter(|l| l.message == lint.message).count();
         let is_gone = after.syntax_errors.is_empty() && same(&left) < same(&before);
+        // The same text can also be about another place. Then it's a new error.
         for error in before {
-            if let Some(i) = left.iter().position(|l| l.message == error.message) {
+            let place = moved(error.span);
+            let is_same = |l: &&Lint| {
+                l.message == error.message && place.start <= l.span.start && l.span.end <= place.end
+            };
+            if let Some(i) = left.iter().position(is_same) {
                 left.remove(i);
             }
         }
@@ -6030,6 +6035,9 @@ fn return_it() {}
             "fn f(xs: [int], out: &mut [&mut [int]]) { let p = &xs; out.push(p) }",
             "fn f(xs: [int], out: &mut [&mut [int]]) { store(out, &xs) }",
             "fn f(out: &mut [&mut [int]]) { for i in 0..3 { let xs = [i]; store(out, &xs) } }",
+            // The function already has the error that would come up, but at another place.
+            "fn f(a: bool) -> &mut [int] { let mut xs = [1]; if a { return &xs } return &mut xs }",
+            "fn f(a: bool) -> &mut [int] { let mut xs = [1]; if a { return &mut xs } return &xs }",
             // The error comes up at another place than the first one.
             "fn f(xs: [int]) -> &mut [int] { let p: &mut [int] = &xs; return p }",
             // `p` can't change what `q` points at.
