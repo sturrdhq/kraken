@@ -123,6 +123,32 @@ KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t id
     KR_PANIC_SHOW(at, "array index out of bounds: index %zu, len %zu", idx, len);
 }
 
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_room(size_t more, const char* one, const char* many, const KrAt* at) {
+    KR_PANIC_SHOW(at, "not enough memory for %zu more %s", more, more == 1u ? one : many);
+}
+
+/* False if the system refuses so much memory. It only refuses very large sizes: macOS gives a program far more than the
+ * computer has, as long as nobody writes to it. */
+KR_UNUSED KR_NOINLINE static bool kr_can_have(size_t bytes) {
+    if (bytes < (size_t)1 << 30) return true;
+    void* volatile p = malloc(bytes);
+    bool can = p != NULL;
+    free(p);
+    return can;
+}
+
+/* The new size of a list or a text with `len` of `cap` items that needs room for `more`. If it had room before, it gets at
+ * least twice as much, so that many small calls aren't slow. */
+KR_UNUSED KR_NOINLINE static size_t kr_room(size_t len, size_t cap, size_t more, size_t size, const char* one, const char* many, const KrAt* at) {
+    size_t most = SIZE_MAX / 2u / size;
+    if (len <= most && more <= most - len) {
+        size_t room = len + more;
+        if (cap <= most / 2u && room < cap * 2u) room = cap * 2u;
+        if (kr_can_have(room * size)) return room;
+    }
+    kr_panic_room(more, one, many, at);
+}
+
 KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {
     KR_PANIC_SHOW(at, "list part out of bounds: %zu..%zu, len %zu", from, to, len);
 }
@@ -871,8 +897,8 @@ typedef enum KrLargeUse {
 } KrLargeUse;
 
 /* Takes the smallest kept block that is large enough. If there is none, one that grows takes the largest, because
- * it soon needs the pages. One that keeps its size doesn't: when a map doubles its table, the smaller blocks have
- * to stay for the small tables of the next map. */
+ * it soon needs the pages. One that keeps its size only takes one that is at most a quarter too small: when a map
+ * doubles its table, the smaller blocks have to stay for the small tables of the next map. */
 KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     size_t size = kr_whole_pages(bytes);
     KrLarge* best = NULL;
@@ -881,7 +907,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     for (size_t i = 0; i < KR_KEPT; i++) {
         KrLarge* k = &kr_kept[i];
         if (k->ptr == NULL) continue;
-        if (use != KR_LARGE_GROWS && k->size < size) continue;
+        if (use != KR_LARGE_GROWS && k->size < size - size / 4u) continue;
         if (best == NULL || (best->size < size ? k->size > best->size
                                                : k->size >= size && k->size < best->size)) {
             best = k;
@@ -895,7 +921,7 @@ KR_UNUSED KR_NOINLINE static void* kr_large_new(size_t bytes, KrLargeUse use) {
     kr_unlock(&kr_kept_lock);
     if (b.ptr == NULL) return kr_map(NULL, size);
     /* New pages are all zero already. */
-    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, size);
+    if (use == KR_LARGE_ZEROS) memset(b.ptr, 0, b.size < size ? b.size : size);
     return kr_large_resize(b, size);
 }
 
@@ -1149,6 +1175,43 @@ KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
 }
 
+/* How many bytes the white space at `p` has if it isn't ASCII, or 0 if something else is there.
+ * These are the characters that Unicode calls White_Space, the same ones as in Rust and Go. */
+KR_UNUSED static inline size_t kr_wide_space(const uint8_t* p, size_t len) {
+    /* U+0085 and U+00A0, the no-break space */
+    if (p[0] == 0xC2u) return len >= 2 && (p[1] == 0x85u || p[1] == 0xA0u) ? 2 : 0;
+    if (p[0] < 0xE1u || p[0] > 0xE3u || len < 3) return 0;
+    uint32_t code = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    bool is_space = (code >= 0xE28080u && code <= 0xE2808Au) /* U+2000 to U+200A */
+        || code == 0xE280A8u || code == 0xE280A9u || code == 0xE280AFu /* U+2028, U+2029, U+202F */
+        || code == 0xE19A80u || code == 0xE2819Fu || code == 0xE38080u; /* U+1680, U+205F, U+3000 */
+    return is_space ? 3 : 0;
+}
+
+/* `trim` for a text with a character at one of its ends that isn't ASCII. */
+KR_UNUSED KR_NOINLINE static KrStrView kr_strview_trim_wide(KrStrView s) {
+    while (s.len > 0) {
+        size_t n = s.ptr[0] < 0x80u ? kr_is_ascii_space(s.ptr[0]) : kr_wide_space(s.ptr, s.len);
+        if (n == 0) break;
+        s.ptr += n;
+        s.len -= n;
+    }
+    while (s.len > 0) {
+        const uint8_t* end = s.ptr + s.len;
+        size_t n = 0;
+        if (end[-1] < 0x80u) {
+            n = kr_is_ascii_space(end[-1]);
+        } else if (s.len >= 2 && end[-2] == 0xC2u) {
+            n = kr_wide_space(end - 2, 2);
+        } else if (s.len >= 3 && end[-3] >= 0xE1u) {
+            n = kr_wide_space(end - 3, 3);
+        }
+        if (n == 0) break;
+        s.len -= n;
+    }
+    return s;
+}
+
 KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     size_t start = 0;
     size_t end = s.len;
@@ -1157,6 +1220,7 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     KrStrView out;
     out.ptr = s.ptr + start;
     out.len = end - start;
+    if (start < end && (s.ptr[start] >= 0x80u || s.ptr[end - 1] >= 0x80u)) return kr_strview_trim_wide(out);
     return out;
 }
 

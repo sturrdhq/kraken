@@ -8,7 +8,7 @@ crashhooks.py changes the C code. It also counts there how many of these structs
 - `main` has to go on, and the exit code must not be 0,
 - `catch_panic` has to say what happened,
 - everything that was made has to close, and only once,
-- tasks that wait for the one that crashed have to go on, because it closes its channels,
+- tasks that wait for the one that crashed have to go on, because its ends of the channels are gone,
 - nothing may stay allocated, and the address sanitizer must not find anything. Some of the programs run without it, but with -O3.
 
 A check that fails inside of a `close` that runs by itself, or while a `Mutex` is locked, has to end the whole program instead.
@@ -21,6 +21,7 @@ from collections import Counter
 import fillfuzz
 from ask import ask
 from crashhooks import SANITIZE, compile_whole
+from jobs import JOBS
 
 HERE = os.path.dirname(os.path.abspath(__file__)); COMPARE = os.path.join(HERE, '..', '..', 'proofs', 'compare', 'compare.py')
 src = open(COMPARE).read(); compare = {'__file__': COMPARE}; exec(src[:src.rindex('\nmain()')], compare); accepted, Kr = compare['accepted'], compare['Kr']
@@ -77,35 +78,25 @@ struct Job {
     auto fn close(self) { print("closes Job") }
 }
 struct Ends {
-    a: sync.Channel[Job]
-    b: sync.Channel[Job]
+    a: sync.Receiver[Job]
+    b: sync.Sender[Job]
     seen: sync.Mutex[[int]]
     with: sync.Shared[[int]]
-    auto fn close(self) {
-        self.a.close_channel()
-        self.b.close_channel()
-        print("closes Ends")
-    }
+    auto fn close(self) { print("closes Ends") }
 }
-struct All {
-    a: [sync.Channel[Job]]
-    b: int
-    auto fn close(self) {
-        for c in self.a { c.close_channel() }
-        print("closes All")
-    }
+struct Source {
+    b: sync.Sender[Job]
+    seen: sync.Mutex[[int]]
+    auto fn close(self) { print("closes Source") }
+}
+struct Loop {
+    a: Job
+    again: sync.Sender[Loop]?
 }
 struct Ask {
-    a: sync.Channel[Job]
+    a: sync.Sender[Job]
     b: Job
-    auto fn close(self) {
-        self.a.close_channel()
-        print("closes Ask")
-    }
-}
-struct Late {
-    a: sync.Channel[Job]
-    b: Job
+    auto fn close(self) { print("closes Ask") }
 }
 fn note(list: &mut [int], n: int) {
     let more = [n]
@@ -129,14 +120,63 @@ fn answer(q: Ask) {
     let r = look(&q.b)
     print(q.a.send(r))
 }
-fn answer_late(q: Late) {
-    let r = look(&q.b)
-    print(q.a.send(r))
+fn wait_for() -> int {
+    let n = [-1]
+    return n[0]
 }
-fn feed(e: Ends) {
+fn push(s: &sync.Sender[Job], job: Job) -> bool {
+    let mut mine = job
+    while true {
+        s.try_send(mine) else no {
+            when no {
+                Full(back) {
+                    mine = back
+                    sync.yield_now()
+                    continue
+                }
+                TimedOut(back) {
+                    print("WRONG", back.b)
+                    return false
+                }
+                NoReceiver(back) {
+                    print("not sent", back.b)
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    return false
+}
+fn give(s: &sync.Sender[Job], job: Job) -> bool {
+    let n = job.b
+    s.send_timeout(job, wait_for()) else no {
+        let back = no.value()
+        if back.b != n { print("WRONG") }
+        return false
+    }
+    return true
+}
+fn soon(s: &sync.Sender[Job], job: Job) -> bool {
+    let mut mine = job
+    while true {
+        s.send_timeout(mine, 1) else no {
+            when no {
+                TimedOut(back) {
+                    mine = back
+                    continue
+                }
+                _ { return false }
+            }
+        }
+        return true
+    }
+    return false
+}
+fn feed(e: Source) {
     for i in 1..ITEMS {
         let job = Job(a: [i], b: i)
-        if !e.b.send(job) { break }
+        if !SEND(e.b, job) { break }
     }
 }
 '''
@@ -144,30 +184,64 @@ fn feed(e: Ends) {
 STEPS = {
     'plain': '        let next = change(job)\n',
     'catch': '        let next = sync.catch_panic(change, job) else { continue }\n',
-    'ask': '        let back: sync.Channel[Job] = sync.Channel.new(1)\n        sync.SPAWN1(answer, Ask(a: back.clone_handle(), b: job))\n        let next = back.recv() else { continue }\n',
-    # Nothing closes this channel after a crash.
-    'late': '        let back: sync.Channel[Job] = sync.Channel.new(1)\n        sync.SPAWN1(answer_late, Late(a: back.clone_handle(), b: job))\n        let next = back.recv_timeout(200) else { continue }\n',
+    # The other task has the only sender. If it crashes, `recv` gives none.
+    'ask': '        let back = sync.channel[Job](1)\n        sync.SPAWN1(answer, Ask(a: back.sender, b: job))\n        let next = back.receiver.recv() else { continue }\n',
+    'ask with a clone': '        let back = sync.channel[Job](1)\n        sync.SPAWN1(answer, Ask(a: back.sender.clone_handle(), b: job))\n        back.sender.close()\n        let next = back.receiver.recv() else { continue }\n',
+    # This task has a sender too, so `recv` would wait forever after a crash.
+    'late': '        let back = sync.channel[Job](1)\n        sync.SPAWN1(answer, Ask(a: back.sender.clone_handle(), b: job))\n        let next = back.receiver.recv_timeout(200) else { continue }\n',
+    # The channel has a sender of itself in it. Some of what was sent is still there at the end.
+    'loop': '''        let ring = sync.channel[Loop](3)
+        ring.sender.send(Loop(a: change(job), again: ring.sender.clone_handle()))
+        for _ in 0..EXTRA { ring.sender.send(Loop(a: Job(a: [7], b: 7), again: ring.sender.clone_handle())) }
+        ring.sender.close()
+        let first = ring.receiver.recv() else { continue }
+        let again = first.again else { continue }
+        again.send(Loop(a: first.a, again: none))
+        for _ in 0..EXTRA {
+            let other = ring.receiver.recv() else { break }
+            print(other.a.b)
+        }
+        let last = ring.receiver.recv() else { continue }
+        if last.again.is_some() { print("WRONG") }
+        let next = last.a
+''',
 }
+# How a value is sent. All but `send` give it back if nobody can take it any more.
+SENDS = ['X.send(Y)', 'X.send(Y)', 'push(&X, Y)', 'give(&X, Y)', 'soon(&X, Y)']
+def sending(r, text): return re.sub(r'SEND\(([\w.]+), (\w+)\)', lambda m: r.choice(SENDS).replace('X', m[1]).replace('Y', m[2]), text)
 AROUND = ['', '        sync.yield_now()\n', '        sync.sleep_ms(1)\n', '        e.seen.update_with(job.b, note)\n', '        let pair = e.seen.with_lock_with(job.b, noted)\n        print(pair.len())\n',
           '        e.seen.set([job.b, job.b])\n', '        let old = e.seen.swap([job.b])\n        print(old.len() > 9)\n', '        print(e.with.get()[0])\n']
 
 def waiting(f, seed):
-    """Tasks and threads in a row. Each takes values from the one before it, and gives them to the next one. The function itself is the last one."""
+    """Tasks and threads in a row. Each takes values from the one before it, and gives them to the next one. The function itself is the last one.
+    Each has only the ends that it needs, so all of them end when the first one does, or when one of them crashes."""
     r = random.Random(seed); steps = [r.choice(list(STEPS)) for _ in range(r.randint(1, 4))]; items = r.randint(2, 5); spawn = lambda: r.choice(['spawn', 'spawn', 'spawn_os']); text = WAITING.replace('ITEMS', str(items + 1))
     for i, s in enumerate(steps):
-        text += f'fn step{i}(e: Ends) {{\n    while true {{\n        let job = e.a.{r.choice(["recv()", "recv()", "recv_timeout(-1)"])} else {{ break }}\n{r.choice(AROUND)}{STEPS[s].replace("SPAWN", spawn())}'
-        text += f'        if !e.b.{r.choice(["send(next)", "send(next)", "send_timeout(next, -1)"])} {{ break }}\n    }}\n}}\n'
-    n = len(steps) + 1; ends = lambda a, b: f'Ends(a: c{a}.clone_handle(), b: c{b}.clone_handle(), seen: seen.clone_handle(), with: conf.clone_handle())'
-    text += 'fn start() {\n    let seen: sync.Mutex[[int]] = sync.Mutex.new([])\n    let conf: sync.Shared[[int]] = sync.Shared.new([4, 5])\n' + ''.join(f'    let c{i}: sync.Channel[Job] = sync.Channel.new({r.randint(1, 3)})\n' for i in range(n))
-    text += f'    let all = All(a: [{", ".join(f"c{i}.clone_handle()" for i in range(n))}], b: 1)\n    let mut got: [int] = []\n'
-    starts = [f'    sync.{spawn()}1(feed, {ends(0, 0)})\n'] + [f'    sync.{spawn()}1(step{i}, {ends(i, i + 1)})\n' for i in range(n - 1)]; r.shuffle(starts)
+        text += f'fn step{i}(e: Ends) {{\n    while true {{\n        let job = e.a.{r.choice(["recv()", "recv()", "recv_timeout(-1)"])} else {{ break }}\n{r.choice(AROUND)}{STEPS[s].replace("SPAWN", spawn()).replace("EXTRA", str(r.randint(0, 2)))}'
+        text += '        if !SEND(e.b, next) { break }\n    }\n}\n'
+    text = sending(r, text); n = len(steps) + 1; lines = []; after = []; twice = False
+    def end(name, clone):
+        """This end of a channel, or a clone of it. Then the first one has to close, because the others wait until all are gone."""
+        if not clone: return name
+        close = r.choice([f'    {name}.close()\n', f'    if true {{ let _last = {name} }}\n'])
+        if close not in after and not any(name in a for a in after): after.append(close)
+        return f'{name}.clone_handle()'
+    lines.append(f'    sync.{spawn()}1(feed, Source(b: {end("c0.sender", r.random() < .5)}, seen: seen.clone_handle()))\n')
+    for i in range(n - 1):
+        # Two tasks can do the same step. The order of the answers is not known then.
+        tasks = r.choice([1, 1, 1, 2]); twice = twice or tasks > 1; a, b = r.random() < .5 or tasks > 1, r.random() < .5 or tasks > 1
+        for _ in range(tasks): lines.append(f'    sync.{spawn()}1(step{i}, Ends(a: {end(f"c{i}.receiver", a)}, b: {end(f"c{i + 1}.sender", b)}, seen: seen.clone_handle(), with: conf.clone_handle()))\n')
+    text += 'fn start() {\n    let seen: sync.Mutex[[int]] = sync.Mutex.new([])\n    let conf: sync.Shared[[int]] = sync.Shared.new([4, 5])\n' + ''.join(f'    let c{i}: sync.Channel[Job] = {r.choice(["sync.Channel.new", "sync.channel"])}({r.randint(1, 3)})\n' for i in range(n))
+    text += '    let mut got: [int] = []\n'
+    r.shuffle(lines); r.shuffle(after)
     want = [int(str(i) + '1' * len(steps)) for i in range(1, items + 1)]
     # The answers have to come in the right order, but those of jobs that crashed are missing.
-    text += ''.join(starts) + f'''    while true {{
-        let job = c{n - 1}.recv() else {{ break }}
+    text += ''.join(lines + after) + f'''    while true {{
+        let job = c{n - 1}.receiver.recv() else {{ break }}
         got.push(job.b)
     }}
-    print(all.b)
+    if !c{n - 1}.receiver.has_ended() {{ print("WRONG") }}
+{"    sort(&mut got)" if twice else ""}
     let want = {want}
     let mut at: usize = 0
     for v in got {{
@@ -181,7 +255,7 @@ def waiting(f, seed):
     if got.len() != want.len() {{ print("{'fewer, maybe because of the time' if 'late' in steps else 'fewer'}") }}
 }}
 '''
-    return text, ['start']
+    return ('import { sort } from "std/collections"\n' if twice else '') + text, ['start']
 
 def build(f, b, how):
     """Gives what went wrong."""
@@ -246,7 +320,7 @@ def main():
     ONLY = sys.argv[sys.argv.index('-only') + 1] if '-only' in sys.argv else ''
     open(OUT + '/bin/clang', 'w').write(f'#!/bin/sh\nexec "{sys.executable}" "{HERE}/crashhooks.py" "$@"\n'); os.chmod(OUT + '/bin/clang', 0o755)
     tried = ends = bad = 0; kinds = Counter()
-    with cf.ThreadPoolExecutor(3) as ex:
+    with cf.ThreadPoolExecutor(JOBS) as ex:
         for seed, (bads, t, e, kind) in zip(range(SEED, SEED + COUNT), ex.map(one, range(SEED, SEED + COUNT))):
             tried += t; ends += e; bad += bool(bads); kinds[kind] += bool(t)
             for x in bads: print(seed, x, flush=True)

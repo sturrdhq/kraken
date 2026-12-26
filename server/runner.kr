@@ -5,7 +5,7 @@ import "std/fs"
 import "std/os"
 import "std/path"
 import "std/sync"
-import { Channel, Mutex } from "std/sync"
+import { Channel, Mutex, Sender } from "std/sync"
 import { Formatted, Outcome, Program, Ran, Trouble } from "website"
 
 const COMPILE_TIMEOUT_MS: int = 8000
@@ -71,7 +71,7 @@ pub struct Runner {
     }
 
     fn wait_for_turn(&self) fails Trouble {
-        if !self.jobs.send_timeout(true, QUEUE_TIMEOUT_MS) { fail Trouble.Busy }
+        self.jobs.sender.send_timeout(true, QUEUE_TIMEOUT_MS) else { fail Trouble.Busy }
     }
 
     /// The user for a job in the sandbox. Call `wait_for_turn` first, so that no other job that is running can
@@ -83,9 +83,9 @@ pub struct Runner {
     /// Does a job on a thread of its own, and lets the next one start. Call `wait_for_turn` first.
     fn finish(&self, job: Job) -> Done fails Trouble {
         let answer = sync.channel[Done](1)
-        sync.spawn_os3(do_job, self.tools.copy(), job, answer.clone_handle())
-        let done = answer.recv()
-        let _ = self.jobs.recv()
+        sync.spawn_os3(do_job, self.tools.copy(), job, answer.sender)
+        let done = answer.receiver.recv()
+        let _ = self.jobs.receiver.recv()
         return done else { fail Trouble.Broken }
     }
 }
@@ -101,7 +101,7 @@ enum Done {
     Failed(trouble: Trouble)
 }
 
-fn do_job(tools: Tools, job: Job, answer: Channel[Done]) {
+fn do_job(tools: Tools, job: Job, answer: Sender[Done]) {
     let done = done_job(&tools, &job) else trouble {
         let _ = answer.send(Done.Failed(trouble))
         return

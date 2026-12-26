@@ -958,7 +958,7 @@ def write_json_texts(folder, texts):
 # ----------------------------------------------------------------------------------------------
 
 
-SIGNS = {"·": " ", "→": "\t", "␍": "\r", "␀": "\0"}
+SIGNS = {"·": " ", "→": "\t", "␍": "\r", "␀": "\0", "⍽": "\xa0"}
 MARKDOWN = [
     *["*", "**", "***", "_", "__", "`", "``", "[", "](", "](/a)", '](/a "', "](<", ")", "![", "!", "<", ">", "\\", "|", ":"],
     *["\n", "\n", "\n\n", "\n    ", "\n\t", "  \n", "\\\n", "\r\n", " ", "  ", "é", "“", "日", "😀", "\xa0", "\0", "\x01", "\x7f"],
@@ -3518,7 +3518,8 @@ ROOT = os.path.join(HERE, "..")
 GITHUB = "https://a.example/kraken?a=1&b=\"2\""
 VISITOR = "203.0.113.7"
 STATIC = ["css", "js", "fonts", "img", "examples"]
-SPACES = " \t\n\v\f\r"
+# What `trim` removes. Python's `strip()` also takes U+001C to U+001F.
+SPACES = "\t\n\v\f\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
 SAFETY = [
     (
         "content-security-policy",
@@ -3757,7 +3758,7 @@ class WebsiteInPython:
     def program(self):
         """Returns the values in the JSON of a request, or the answer that refuses it."""
         kinds = [value for name, value in self.headers if name == "content-type"]
-        if len(kinds) != 1 or kinds[0].split(b";")[0].strip(SPACES.encode()).lower() != b"application/json":
+        if len(kinds) != 1 or kinds[0].decode(errors="replace").split(";")[0].strip(SPACES).lower() != "application/json":
             return None, self.error(415, "the content type has to be application/json")
         try:
             text = self.body.decode()
@@ -3890,6 +3891,7 @@ NAMES = [
 WORDS = [
     *("<script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "' onfocus='x", "&lt;b&gt;", "{{body}}", "{{title}}", "a\0b"),
     *("nothing", "too many", "busy", "broken", " ", "", "\u2028", "é" * 200, "é" * 201, " " * 300 + "a", "\U0001f419", "{{", "</title>"),
+    *("\u3000nothing\xa0", "\x85busy\u2003", "\u205f\u202f \u1680", "\u200b", "\u3000" * 300 + "a"),
 ]
 TIMES = [*range(-1, 3), 86399, 86400, 86401, 1.5, 60.0, 1e300, True, None, "60", [], {}, -0.0, 2**63, 2**64 + 1]
 BROKEN_JSON = [
@@ -3901,7 +3903,7 @@ BROKEN_JSON = [
 JSON_KINDS = [
     *("Application/JSON", "application/json; charset=utf-8", "application/json;", " application/json ", "text/plain", "application/jsonp"),
     *("application/x-www-form-urlencoded", "multipart/form-data", "", None, "application/json, text/plain", "text/plain; application/json"),
-    "application/json\r\nContent-Type: text/plain",
+    *("application/json\r\nContent-Type: text/plain", "\xa0application/json\u3000", "\u200bapplication/json"),
 ]
 
 
@@ -3989,12 +3991,12 @@ def random_connection(rng, files, tags, count):
         headers = ["Connection: close"] if rng.random() < 0.05 else []
         if rng.random() < 0.3:
             some = [rng.choice([*tags, "*", '""', "W/" + rng.choice(tags), "x"]) for _ in range(rng.choice([1, 2, 20]))]
-            headers.append("If-None-Match: " + rng.choice([", ", ",", " ,\t"]).join(some))
+            headers.append("If-None-Match: " + rng.choice([", ", ",", " ,\t", "\xa0,\u3000"]).join(some))
         target = random_target(rng, files, count)
         if rng.random() < 0.4:
             values = {"file": rng.choice(["main.kr", "main.kr", "moved.kr", rng.choice(NAMES)])}
             words = ["wrong", "crash", "slow", "long text", *TROUBLE, "wrong id", "fn main() {}", rng.choice(WORDS)]
-            values["code"] = rng.choice(words) + rng.choice(["", "\n", "\n\n"])
+            values["code"] = rng.choice(words) + rng.choice(["", "\n", "\n\n", "\xa0\n"])
             if rng.random() < 0.5:
                 values["ttl"] = rng.choice([1, 60, 600, 86400, rng.choice(TIMES)])
             body = json.dumps(values, ensure_ascii=rng.random() < 0.5)
@@ -4321,9 +4323,17 @@ class RunningServer:
             raise RuntimeError(f"the server didn't start: {first + self.process.stderr.read()}")
         self.port = int(first)
 
-    def connect(self):
+    def connect(self, room=65536):
+        """`room` is how many bytes the system should keep for this visitor, or None for what is normal."""
+        visitor = socket.socket()
         # A computer that is busy with other things can take very long, and that is no mistake of the server.
-        return socket.create_connection(("127.0.0.1", self.port), timeout=100)
+        visitor.settimeout(100)
+        # All connections of the computer share the memory of the system. If it is full, those who read get nothing for 10
+        # seconds or more, from any server. macOS keeps up to 3.3 MB for somebody who doesn't read, and 0.7 MB with 65536.
+        if room:
+            visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, room)
+        visitor.connect(("127.0.0.1", self.port))
+        return visitor
 
     def ask(self, request):
         """Sends all of this, and returns everything that comes back until the server ends the connection."""
@@ -4703,7 +4713,8 @@ def shared_content(program):
     """Many visitors who get the same large content, and take it only later. They must not each need a copy."""
     server = RunningServer(program)
     before, memory = server.count(), resident_bytes(server.process.pid)
-    visitors = [server.connect() for _ in range(40)]
+    # Real visitors have the normal size, so some here do too.
+    visitors = [server.connect(None if i < 4 else 65536) for i in range(40)]
     for visitor in visitors:
         visitor.sendall(b"GET /shared HTTP/1.0\r\n\r\n")
     # Each `count` counts too.
@@ -4831,38 +4842,87 @@ def stuck_visitors(program):
 
 def unread_replies(program):
     """Visitors who don't read their answer must not keep the others out, and the server closes their connections after
-    about the limit. Others who only read late get everything, also if the server has to stop."""
-    # A busy Mac sometimes takes up to 1 MB more after 5 seconds, although nobody reads, and then the time starts again.
-    limit, size, want = 6, 8_000_000, some_bytes(8_000_000)
-    longest = limit + (8 if sys.platform == "darwin" else 2)
+    the limit. Others who only read late get everything, also if the server has to stop."""
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        parts = [pool.submit(part, program) for part in (nobody_reads, some_read_late)]
+        return next((part.result() for part in parts if part.result()), None)
+
+
+def nobody_reads(program):
+    limit, size, normal = 8, 8_000_000, b"GET /echo/b HTTP/1.0\r\n\r\n"
     server = RunningServer(program, write=limit * 1000, tasks=5)
-    large, normal = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode(), b"GET /echo/b HTTP/1.0\r\n\r\n"
-    start = time.monotonic()
-    silent, late = ([server.connect() for _ in range(count)] for count in (30, 8))
-    for visitor in silent + late:
+    start, problem = time.monotonic(), None
+    silent = [server.connect() for _ in range(30)]
+    for visitor in silent:
+        visitor.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+    time.sleep(0.5)
+    try:
+        server.ask(normal)
+    except OSError as err:
+        problem = f"no answer while others don't read theirs: {err}"
+    if time.monotonic() - start > limit:
+        problem = "no answer while others don't read theirs"
+    if MAC:
+        problem = problem or closed_in_time(server, silent, limit + 4)
+    else:
+        # A connection that is closed by now gives only what the system has kept.
+        time.sleep(max(0, start + limit + 2 - time.monotonic()))
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
+        if held:
+            problem = problem or f"after {limit + 2} seconds, {held} of 30 connections were still open, although nobody read"
+    for visitor in silent:
+        visitor.close()
+    server.process.send_signal(signal.SIGTERM)
+    return server.end() or problem
+
+
+def closed_in_time(server, visitors, limit):
+    """Waits until the server has closed all connections. As in the server, the time starts again for a connection if the
+    system takes 64 KB more. macOS sometimes takes 1 MB more after 6 seconds, although nobody reads."""
+    command = ["lsof", "-nP", "-a", "-p", str(server.process.pid), "-iTCP", "-Tq", "-FnT"]
+    numbers = {visitor.getsockname()[1]: visitor for visitor in visitors}
+    taken = {}
+    while True:
+        found = subprocess.run(command, capture_output=True, text=True).stdout
+        # What the system still holds for the server, for each connection by the number of the visitor.
+        sizes = re.findall(r"->\S+:(\d+)\n(?:T.*\n)*?TQS=(\d+)", found)
+        unsent = {int(port): int(size) for port, size in sizes if int(port) in numbers}
+        now = time.monotonic()
+        if not taken and len(unsent) != len(visitors):
+            return f"lsof shows {len(unsent)} of {len(visitors)} connections at the beginning: {found[:300]}"
+        # The server still listens. Otherwise lsof has failed, and that doesn't mean that all are closed.
+        if f"n127.0.0.1:{server.port}\n" not in found:
+            return f"lsof doesn't show the server any more: {found[:300]}"
+        if not unsent:
+            return None
+        for port, size in unsent.items():
+            size += struct.unpack("i", fcntl.ioctl(numbers[port], termios.FIONREAD, bytes(4)))[0]
+            before, since = taken.setdefault(port, (size, now))
+            if size - before >= 65536:
+                taken[port] = size, now
+            elif now - since > limit:
+                return f"{len(unsent)} of 30 connections were still open {limit} seconds after the last 64 KB, although nobody read"
+        time.sleep(0.2)
+
+
+def some_read_late(program):
+    limit, size, want = 30, 8_000_000, some_bytes(8_000_000)
+    large = f"GET /large/{size} HTTP/1.0\r\n\r\n".encode()
+    server = RunningServer(program, write=limit * 1000, tasks=5)
+    start, problem = time.monotonic(), None
+    late = [server.connect() for _ in range(8)]
+    for visitor in late:
         visitor.sendall(large)
-    problem = None
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        time.sleep(0.5)
-        try:
-            server.ask(normal)
-        except OSError as err:
-            problem = f"no answer while others don't read theirs: {err}"
-        if time.monotonic() - start > limit:
-            problem = "no answer while others don't read theirs"
-        time.sleep(max(0, start + 2 - time.monotonic()))
+        time.sleep(limit / 5)
         begin = time.monotonic()
-        got = list(pool.map(receive_all, late))
+        got = list(pool.map(receive_until_closed, late))
         # Otherwise this program was too slow itself.
         if begin - start < limit / 2 and any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
-            problem = problem or f"somebody who reads late got only {min(map(len, got))} bytes"
-        # A connection that is closed by now gives only what the system has kept.
-        time.sleep(max(0, start + longest - time.monotonic()))
-        held = sum(len(answer) > size for answer in pool.map(receive_until_closed, silent))
-        if held:
-            problem = problem or f"after {longest} seconds, {held} of 30 connections were still open, although nobody read"
+            problem = f"somebody who reads late got only {min(map(len, got))} bytes"
         # Now the server has to stop while some still have to read.
-        for visitor in silent + late:
+        for visitor in late:
             visitor.close()
         last = [server.connect() for _ in range(8)]
         for visitor in last:
@@ -4871,7 +4931,6 @@ def unread_replies(program):
         time.sleep(0.2)
         server.process.send_signal(signal.SIGTERM)
         time.sleep(0.5)
-        begin = time.monotonic()
         got = [first + rest for first, rest in zip(firsts, pool.map(receive_until_closed, last))]
         if any(answer.partition(b"\r\n\r\n")[2] != want for answer in got):
             problem = problem or f"at a stop, somebody got only {min(map(len, got))} bytes"
@@ -4882,9 +4941,11 @@ def unread_replies(program):
 
 def waiting_limit(program):
     """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
-    after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything."""
-    with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait)]
+    after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything, and those who need the
+    most memory together lose something first."""
+    with concurrent.futures.ThreadPoolExecutor(7) as pool:
+        tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait,
+                                                        slow_uploads_stay, slow_download_stays)]
         tasks += [pool.submit(whole_or_refused, program, *case) for case in ((0, 50_001_000), (400, 50_125_600))]
         return next((task.result() for task in tasks if task.result()), None)
 
@@ -4936,6 +4997,52 @@ def large_answers_wait(program):
     for visitor in last:
         visitor.close()
     return server.stop() or problem
+
+
+def slow_uploads_stay(program):
+    # They have waited for longer than the large answers that nobody reads, but they need much less memory.
+    server = RunningServer(program, waiting=50_000_000)
+    slow = [server.connect() for _ in range(10)]
+    for visitor in slow:
+        visitor.sendall(b"POST /echo/a HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: 40000\r\n\r\n" + b"x" * 20_000)
+    others = []
+    # 6 have room. The last 4 only get some when the server drops something.
+    for count in (6, 4):
+        for _ in range(count):
+            others.append(server.connect())
+            others[-1].sendall(b"GET /large/8000000 HTTP/1.0\r\n\r\n")
+        time.sleep(2.5)
+    arrived = 0
+    for visitor in slow:
+        try:
+            visitor.sendall(b"x" * 20_000)
+            arrived += receive_until_closed(visitor)[9:12] == b"200"
+        except OSError:
+            pass  # The server has dropped it.
+    for visitor in slow + others:
+        visitor.close()
+    return server.stop() or (None if arrived == 10 else f"only {arrived} of 10 slow uploads arrived while others read nothing")
+
+
+def slow_download_stays(program):
+    # The same the other way round: 62 smaller answers that nobody reads need more memory than this large one. With 250 of
+    # 60 KB, two of these tests at once fill the memory that macOS has for all connections.
+    server = RunningServer(program, waiting=20_000_000)
+    size, others = 8_000_000, []
+    with server.connect() as slow:
+        slow.sendall(f"GET /large/{size} HTTP/1.0\r\n\r\n".encode())
+        got = slow.recv(100_000)
+        time.sleep(0.3)
+        for count in (62, 15):
+            for _ in range(count):
+                others.append(server.connect())
+                others[-1].sendall(b"GET /large/240000 HTTP/1.1\r\nhost: a\r\n\r\n" * 38)
+            time.sleep(2.5)
+        got += receive_all(slow)
+    for visitor in others:
+        visitor.close()
+    is_whole = got.partition(b"\r\n\r\n")[2] == some_bytes(size)
+    return server.stop() or (None if is_whole else f"a slow download got only {len(got)} bytes while others read nothing")
 
 
 def whole_or_refused(program, behind, limit):

@@ -14,6 +14,7 @@ Usage: fillfuzz.py <kraken> <out> <seed> <count> [-v] [-1], with 40 functions fo
 `-1` leaves out the large programs."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
 from ask import ask, run, QUIET
+from jobs import JOBS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The warnings that `kraken build` asks for. The C code has none, so a new one counts as a mistake too.
@@ -21,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ['-std=c11', '-fwrapv', '-fexceptions', '-Wall', '-Wextra', '-Werror', '-Wno-tautological-compare']
 MODULES = [
     ('std/collections', ['BTreeMap', 'BTreeIter', 'Deque', 'DequeIter', 'Entry', 'Handle', 'Pool', 'PoolIter', 'Set', 'binary_search', 'is_sorted', 'sort', 'sort_by']),
-    ('std/sync', ['Channel', 'Mutex', 'Shared']),
+    ('std/sync', ['Channel', 'Mutex', 'NotSent', 'Receiver', 'Sender', 'Shared']),
     ('std/http', ['Match', 'Method', 'Request', 'Response', 'Router', 'ServerWith', 'Status']),
     ('std/net', ['TcpListener', 'TcpStream', 'UnixStream', 'WakeReason']),
     ('std/tls', ['TlsStream']),
@@ -31,6 +32,9 @@ HELPERS = {
     'same': 'fn same[T](a: &T, b: &T) -> bool { return *a == *b }',
     'keep': 'fn keep[T](x: T) -> T { return x }',
     'never': 'fn never[T](_a: &T, _b: &T) -> bool { return false }',
+    'tried': 'fn tried[T](s: &Sender[T], x: T) -> NotSent[T]? {\n    s.try_send(x) else no { return no }\n    return none\n}',
+    'waited': 'fn waited[T](s: &Sender[T], x: T, limit: int) -> NotSent[T]? {\n    s.send_timeout(x, limit) else no { return no }\n    return none\n}',
+    'back': 'fn back[T](s: &Sender[T], x: T) -> T? {\n    s.try_send(x) else no { return no.value() }\n    return none\n}',
     'wrong': 'fn wrong(place: int) { print("WRONG", place) }',
 }
 
@@ -54,9 +58,11 @@ FLOAT, F32 = Ty('float', lambda f, k: f'{k}.5'), Ty('f32', lambda f, k: f'{k}.5f
 BOOL, CHAR = Ty('bool', lambda f, k: 'true' if k % 2 else 'false', card=2), Ty('char', lambda f, k: f"'{chr(97 + k % 26)}'", card=26)
 STR, TEXT = Ty('str', lambda f, k: f'str("s{k:02}")'), Ty('&str', lambda f, k: f'"s{k:02}"')
 SIMPLE = {'int': [number('int')], 'number': NUMBERS, 'float': [FLOAT, F32], 'bool': [BOOL], 'char': [CHAR], 'str': [STR], '&str': [TEXT]}
-LIB = ['Deque', 'Set', 'BTreeMap', 'Pool', 'Channel', 'Mutex', 'Shared', 'Handle', 'Router', 'DequeIter', 'Match']   # the last two have pointers
+LIB = ['Deque', 'Set', 'BTreeMap', 'Pool', 'Channel', 'Sender', 'Receiver', 'NotSent', 'Mutex', 'Shared', 'Handle', 'Router', 'DequeIter', 'Match']   # the last two have pointers
 HANDLE = Ty('Handle', lambda f, k: f.handle())
 
+
+def not_sent(t, why): return Ty(f'NotSent[{t.text}]', lambda f, k: f'NotSent[{t.text}].{why}(value: {t.make(f, k)})', t)
 
 class Group:
     """Some lines of a function. If one of them is refused, all of them go, and with a `step` also everything after it."""
@@ -183,7 +189,7 @@ class Fn:
         """A struct or an enum that contains itself."""
         n = f.name('Me'); ways = {
             'opt': ('{}?', 'none'), 'list': ('[{}]', '[]'), 'map': ('[int: {}]', '[:]'), 'deque': ('Deque[{}]', 'Deque.new()'), 'pool': ('Pool[{}]', 'Pool.new()'),
-            'tree': ('BTreeMap[int, {}]', 'BTreeMap.new()'), 'channel': ('Channel[{}]', 'Channel.new(1)'), 'channel2': ('Channel[{}]?', 'none'), 'mutex': ('Mutex[{}]?', 'none'),
+            'tree': ('BTreeMap[int, {}]', 'BTreeMap.new()'), 'channel': ('Channel[{}]', 'Channel.new(1)'), 'channel2': ('Channel[{}]?', 'none'), 'sender': ('Sender[{}]?', 'none'), 'receiver': ('[Receiver[{}]]', '[]'), 'not sent': ('NotSent[{}]?', 'none'), 'mutex': ('Mutex[{}]?', 'none'),
             'shared': ('Shared[{}]?', 'none'), 'lists': ('[[{}]?]', '[none]'), 'array': ('[[{}]; 2]', '[[], []]'), 'fn': ('(fn({}) -> {})?', 'none'), 'opts': ('[{}?; 2]', '[none, none]')}
         way = way or f.r.choice(list(ways)); (ty, empty), more, by = ways[way], f.simple(), way == 'channel'; more = STR if more is TEXT else more
         # Some values have another one inside.
@@ -213,11 +219,13 @@ class Fn:
         if way == 'Set':
             t = f.key(); t = STR if owned and t is TEXT else t
             return Ty(f'Set[{t.text}]', lambda f, k: f'Set[{t.text}].of(&{f.let(f"[{t.text}]", f"[{t.make(f, k)}]")})')
-        t = f.ty(d, owned or way in ('Channel', 'Mutex', 'Shared')); full = f.r.random() < .7
+        t = f.ty(d, owned or way in ('Channel', 'Sender', 'Receiver', 'Mutex', 'Shared')); full = f.r.random() < .7
         if way == 'BTreeMap': a = f.ordered(); a = STR if owned and a is TEXT else a; return Ty(f'BTreeMap[{a.text}, {t.text}]', lambda f, k: f.filled(f'BTreeMap[{a.text}, {t.text}]', 'insert', (a, k), (t, k), full=full), t)
         if way == 'Deque': return Ty(f'Deque[{t.text}]', lambda f, k: f.filled(f'Deque[{t.text}]', 'push_back', (t, k), full=full), t)
         if way == 'Pool': return Ty(f'Pool[{t.text}]', lambda f, k: f.filled(f'Pool[{t.text}]', 'insert', (t, k), full=full), t)
-        if way == 'Channel': return Ty(f'Channel[{t.text}]', lambda f, k: f.filled(f'Channel[{t.text}]', 'send', (t, k), new='2', full=full), raw=True)
+        if way == 'Channel': return Ty(f'Channel[{t.text}]', lambda f, k: f.filled(f'Channel[{t.text}]', 'sender.send', (t, k), new='2', full=full), raw=True)
+        if way in ('Sender', 'Receiver'): return Ty(f'{way}[{t.text}]', lambda f, k: f.filled(f'Channel[{t.text}]', 'sender.send', (t, k), new='2', full=full) + '.' + way.lower(), raw=True)
+        if way == 'NotSent': return not_sent(t, f.r.choice(['Full', 'TimedOut', 'NoReceiver']))
         if way == 'DequeIter': return Ty(f'DequeIter[{t.text}]', lambda f, k: f.filled(f'Deque[{t.text}]', 'push_back', (t, k), full=full) + '.iter()', by_place=True)
         if way == 'Router': return Ty(f'Router[{t.text}]', lambda f, k: 'Router.new()', t)
         if way == 'Match': return Ty(f'Match[{t.text}]', lambda f, k: 'Match.NotFound')
@@ -338,23 +346,35 @@ def use_sort(f):
     f.is_len(xs, len(ks))
 
 def use_channel(f):
-    t = f.ty(owned=f.r.random() < .95); r = f.r; cap = r.choice([1, 2, 4]); m = []; k = 0; shut = False
+    """`m` has what is in the channel. After the last receiver, nothing can be sent. After the last sender, the receivers get what is left."""
+    t = f.ty(owned=f.r.random() < .95); r = f.r; cap = r.choice([1, 2, 4]); m = []; k = 0
     c = f.let(f'Channel[{t.text}]', r.choice(['Channel.new({})', f'Channel[{t.text}].new({{}})', f'sync.channel[{t.text}]({{}})', 'sync.channel({})']).format(cap), r.random() < .3)
-    for _ in range(r.randrange(6, 14)):
-        way = r.choice(['send'] * 4 + ['recv'] * 3 + ['close', 'clone', 'print'])
-        if way == 'send':
-            op = r.choice(['send({})', 'try_send({})', 'send_timeout({}, 0)']); fits = len(m) < cap and not shut
-            if not fits and not shut and op[0:5] == 'send(': continue
-            f.step(); e = f.val(t, k); v = f.var(); f.add(f'let {v} = {c}.{op.format(e)}'); f.look(); f.add(f'if {v} != {"true" if fits else "false"} {{ wrong({f.i}) }}')
+    ins, outs = [f'{c}.sender'], [f'{c}.receiver']
+    for ends in ins, outs:
+        if r.random() < .4: v = f.var(); f.add(f'let {v} = {ends[0]}'); ends[0] = v
+    for _ in range(r.randrange(7, 16)):
+        way = r.choice(['send'] * 4 + ['recv'] * 3 + ['ended', 'close', 'clone', 'print'])
+        if way == 'send' and ins:
+            op = r.choice(['send', 'try_send', 'send_timeout', 'tried', 'waited', 'back']); fits = len(m) < cap and bool(outs); s = r.choice(ins); limit = r.choice([0, 0, 1])
+            if not fits and (outs and op == 'send' or op in ('try_send', 'send_timeout')): continue   # it would wait forever, or it has to leave the function
+            f.step(); e = f.val(t, k)
+            if op == 'send': v = f.var(); f.add(f'let {v} = {s}.send({e})'); f.look(); f.add(f'if {v} != {"true" if fits else "false"} {{ wrong({f.i}) }}')
+            elif op in ('try_send', 'send_timeout'): f.add(f'{s}.{op}({e}{f", {limit}" * (op == "send_timeout")}) else {r.choice(["", "no "])}{{ wrong({f.i}); return }}')
+            elif op == 'back': v = f.var(); f.add(f'let {v} = back(&{s}, {e})'); f.use_opt(v, t, None if fits else k)
+            else: v = f.var(); f.add(f'let {v} = {op}(&{s}, {e}{f", {limit}" * (op == "waited")})'); f.use_opt(v, not_sent(t, 'NoReceiver' if not outs else 'Full' if op == 'tried' else 'TimedOut'), None if fits else k)
             if fits: m.append(k)
             k += 1
-        elif way == 'recv':
-            op = r.choice(['recv()', 'try_recv()', 'recv_timeout(0)'])
-            if not m and not shut and op == 'recv()': continue
-            f.step(); v = f.var(); f.add(f'let {v} = {c}.{op}'); f.use_opt(v, t, m.pop(0) if m else None)
-        elif way == 'close' and r.random() < .4: f.step(); f.add(f'{c}.close_channel()'); shut = True
-        elif way == 'clone': f.step(); v = f.var(); f.add(f'let {v} = {c}.clone_handle()'); c = r.choice([c, v])
-        elif way == 'print': f.same_whole(c, False)
+        elif way == 'recv' and outs:
+            op = r.choice(['recv()', 'try_recv()', 'recv_timeout(0)', 'recv_timeout(1)'])
+            if not m and ins and op == 'recv()': continue
+            f.step(); v = f.var(); f.add(f'let {v} = {r.choice(outs)}.{op}'); f.use_opt(v, t, m.pop(0) if m else None)
+        elif way == 'ended' and outs: f.look(); f.add(f'if {r.choice(outs)}.has_ended() != {"false" if m or ins else "true"} {{ wrong({f.i}) }}')
+        elif way in ('close', 'clone') and (ends := r.choice([x for x in (ins, outs) if x] or [None])):
+            f.step(); e = r.choice(ends)
+            if way == 'clone': v = f.var(); f.add(f'let {v} = {e}.clone_handle()'); ends.append(v); continue
+            ends.remove(e); f.add(r.choice([f'{e}.close()', f'keep({e})', f'if true {{ let _last = {e} }}', f'if true {{ let _ = keep({e}) }}']))   # `let _` keeps it until the block ends
+            if not outs: m = []
+        elif way == 'print' and ins + outs: f.same_whole(r.choice(ins + outs), False)
 
 def handler(f, t, extra, back):
     """A function for a `Mutex` with a `t` in it, which gets `extra` too and gives a `back`. Both can be None."""
@@ -383,6 +403,14 @@ def use_mutex(f):
         elif way == 'clone': f.step(); v = f.var(); f.add(f'let {v} = {m}.clone_handle()'); m = r.choice([m, v])
         else: f.same_whole(m, False)
 
+def is_map(text):
+    """The type is `[K: V]`, and not a list of maps."""
+    depth = 0
+    for c in text:
+        if c == ':' and depth == 1 and text[0] == '[': return True
+        depth += (c in '[(') - (c in ')]')
+    return False
+
 def use_shared(f):
     t = f.ty(owned=f.r.random() < .95); r = f.r
     s = f.let(f'Shared[{t.text}]', r.choice(['Shared.new({})', f'Shared[{t.text}].new({{}})', 'sync.shared({})']).format(f.val(t, 2)))
@@ -392,7 +420,7 @@ def use_shared(f):
         elif way == 'clone': f.step(); v = f.var(); f.add(f'let {v} = {s}.clone_handle()'); s = r.choice([s, v])
         elif way == 'items':
             f.look(); v = f.var(); f.add(f'let {v} = {s}.get()')
-            f.add(r.choice([f'print({v}.len())', f'for x in {v} {{ print(x) }}', f'print(&{v}[0])', f'print({v}.is_some())', f'print({v}.is_empty())', f'print({s}.get().len())', f'for x in {s}.get() {{ print(x) }}', f'print({s}.get()[0])', f'let _ = *{v}']))
+            f.add(r.choice([f'print({v}.len())', f'for x in {v} {{ print(x) }}', f'print({v}.is_some())', f'print({v}.is_empty())', f'print({s}.get().len())', f'for x in {s}.get() {{ print(x) }}', f'let _ = *{v}'] + [f'if {v}.len() > 0 {{ print({s}.get()[0]) }}', f'if {v}.len() > 0 {{ print(&{v}[0]) }}'] * (not is_map(t.text))))   # a map may have no key 0
         else: f.same_whole(s, False)
 
 def use_spawn(f):
@@ -401,10 +429,10 @@ def use_spawn(f):
         for i, t in enumerate(ts):
             if r.random() < .5 and not t.text.startswith('fn'): f.add(r.choice([f'print(a{i})', f'let _b{i} = a{i}']))
         if back: f.add('let _ = out.send(a0)')
-    f.inside(f'fn {work}(' + ', '.join([f'a{i}: {t.text}' for i, t in enumerate(ts)] + [f'out: Channel[{ts[0].text}]'] * back) + ')', body, None); f.step()
+    f.inside(f'fn {work}(' + ', '.join([f'a{i}: {t.text}' for i, t in enumerate(ts)] + [f'out: Sender[{ts[0].text}]'] * back) + ')', body, None); f.step()
     c = '' if not back else f.let(f'Channel[{ts[0].text}]', 'Channel.new(1)')
-    f.add(f'sync.spawn{os_}{n + back}({work}, ' + ', '.join([f.val(t, i) for i, t in enumerate(ts)] + [f'{c}.clone_handle()'] * back) + ')')
-    if back: v = f.var(); f.add(f'let {v} = {c}.recv()'); f.use_opt(v, ts[0], 0)
+    f.add(f'sync.spawn{os_}{n + back}({work}, ' + ', '.join([f.val(t, i) for i, t in enumerate(ts)] + [f'{c}.sender' + r.choice(['', '.clone_handle()'])] * back) + ')')
+    if back: v = f.var(); f.add(f'let {v} = {c}.receiver.recv()'); f.use_opt(v, ts[0], 0)
     f.add(f'if !sync.wait_all(20000) {{ wrong({f.i}) }}')
 
 def use_park(f):
@@ -549,12 +577,12 @@ class Case:
 
 def program(cases):
     """The whole program, and for each line of it the case and the group."""
-    parts = [(c, c.text()) for c in cases]; words = set(re.findall(r'\w+', '\n'.join(l for _, p in parts for l, _ in p))); out = []
+    parts = [(c, c.text()) for c in cases]; words = set(re.findall(r'\w+', '\n'.join(l for _, p in parts for l, _ in p))); words |= set(re.findall(r'\w+', ' '.join(h for n, h in HELPERS.items() if n in words))); out = []
     for m, names in MODULES:
         used = [n for n in names if n in words]
         if used: out.append((f'import {{ {", ".join(used)} }} from "{m}"', None, None))
         if m in ('std/sync', 'std/net') and re.search(rf'\b{m[4:]}\.', '\n'.join(l for _, p in parts for l, _ in p)): out.append((f'import "{m}"', None, None))
-    out += [(h, None, None) for n, h in HELPERS.items() if n in words]
+    out += [(l, None, None) for n, h in HELPERS.items() if n in words for l in h.split('\n')]
     for c, p in parts: out += [(l, c, g) for l, g in p]
     out.append(('fn main() {', None, None)); out += [(f'    print("@{c.i}"); go{c.i}()', None, None) for c in cases]; out.append(('}', None, None))
     return '\n'.join(l for l, _, _ in out) + '\n', out
@@ -658,7 +686,7 @@ def one(K, D, seed, only_alone):
 def main():
     K, D, SEED, COUNT = sys.argv[1], sys.argv[2] + '/', int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
     tried = ran = kept = lines = bad = 0; why = collections.Counter()
-    with cf.ThreadPoolExecutor(3) as ex:
+    with cf.ThreadPoolExecutor(JOBS) as ex:
         for sd, t, n, a, b, bads, w in ex.map(lambda s: one(K, D, s, '-1' in sys.argv), range(SEED, SEED + COUNT)):
             tried += t; ran += n; kept += a; lines += b; bad += bool(bads); why += w
             for x in bads: print(sd, x, flush=True)

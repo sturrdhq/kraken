@@ -136,6 +136,10 @@ fn test_NAME(keys: u64) {
                 assert((gone else { os.exit(6) }) == old.v)
             }
         }
+        if step > 3000 && x % 61 == 0 {
+            m.reserve(((x >> 40) % 200) as int - 20)
+            check_NAME(&m, &pairs)
+        }
         assert(m.contains(AMPk) == find_NAME(&pairs, &k).is_some())
         if step % 101 == 0 {
             check_NAME(&m, &pairs)

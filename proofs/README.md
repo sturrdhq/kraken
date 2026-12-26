@@ -16,7 +16,7 @@ themselves (`auto fn close(self)`): no value closes twice, and at the end every 
 proves the same for all of them, in whatever order they run (`tasks_never_fault`, `tasks_never_leak`). It also proves
 that no pointer ever goes from one task to another (`sent_without_pointers`, `cells_have_no_pointers`,
 `channels_have_no_pointers`), and that a channel gives every value to one task, in the order they were sent
-(`channels_keep_order`).
+(`channels_keep_order`). A value that can't be sent comes back to its task (`send_back`).
 `KrakenProofs/MovedOut.lean` proves that the checker always knows where a pointer leads: every place that a usable
 variable points at is one that the checker has listed for it (`pointers_known`).
 `KrakenProofs/FnValues.lean` is about function values. A value of a function type always has a function in it that does
@@ -166,6 +166,24 @@ written down in the right order. `compare.py` does that. This is the order in Kr
 The compiler had a bug in each of these. `Order.lean` has them as small programs: the steps in the right order, where the
 checker refuses them, and the steps as the compiler saw them, where it accepts them.
 
+### Values without a name
+
+`for x in [&xs[0]] { .. }` makes a list that has no name. In the small language, every value is in a variable. So the list is
+one more variable, in a block around the whole statement. Nothing new had to be proven for this, because the two results hold for
+every block. These rules follow from it:
+
+- **It lasts until the statement is over.** For a `for` or a `when`, that is after the body. What it borrows stays locked that long.
+  In the condition of an `if` or a `while`, it ends before the body starts.
+- **A pointer that was read out of it** leads to what the value borrowed, and not into the value. So it can be used after the
+  statement, and keeps the same things locked: `kept = out(&View(&text))` locks `text`.
+- **A name in a pattern** that takes something out, as in `when Some(str()) { Some(s) { .. } .. }`, ends with its arm. So the arm
+  can't give back a pointer to `s`. With `when &Some(str())`, `s` is a pointer into the value, and that lasts longer.
+- **A condition runs in every round of a `while`.** It is written as the first statement of the round. If it could leave the loop,
+  a value that it moved would be gone after the loop. The compiler refuses `break` and `continue` there.
+
+The rules were right in each of these cases, but the compiler had a bug in all of them. `Unnamed.lean` has them as small programs, in
+the same way as `Order.lean`.
+
 ### Structs that close themselves
 
 `auto fn close(self)` runs by itself when a value ends. The order is the one in DESIGN.md 5.1. The last variable closes
@@ -239,12 +257,16 @@ returns or keeps can point into the value.
 - **A pointer into a `Shared[T]` depends on the variable it was made from.** With `let p = &c.name`, `spawn f(c)` ends
   `p`, and `spawn f(c.clone_handle())` doesn't. A guard for a mutex in `c` depends on `c` in the same way.
 
-- **`Channel[T]` needs a `T` that can go to another task,** and can then go to another task itself. `Channel[&str]` is an
-  error. `Channel[Channel[T]]` is fine.
-- **`c.send(v)` moves `v`.** It is gone also if the channel is closed or full, or the time is over. Then `v` is freed.
-- **`c.recv()` gives a `T?`,** and the value in it belongs to the task that got it.
-- **A `&Channel[T]` is enough** to send, receive, close the channel and get another handle. Nothing can point into a
-  channel, so these don't end any pointer.
+- **`Channel[T]` is a struct with two parts,** a `Sender[T]` and a `Receiver[T]`. Each part can move out alone, as with any
+  struct. `T` has to be a type that can go to another task, and then both ends can go to another task too. `Channel[&str]` is
+  an error. A `Sender[T]` can be sent itself, also into its own channel.
+- **`s.send(v)` moves `v`,** also if it can't be sent. `s.try_send(v)` and `s.send_timeout(v, ms)` fail then, and the error has
+  the value. In the small language, all three give a `T?` with what came back. So a value that closes itself can be sent: it
+  is either in the channel, or its task has it again and has to close it.
+- **`r.recv()` gives a `T?`,** and the value in it belongs to the task that got it.
+- **A `&` to an end is enough** to send or to receive, to ask `r.has_ended()`, and to get another handle with
+  `clone_handle()`. Nothing can point into a channel, so these don't end any pointer.
+- **`s.close()` moves the end away.** It is the same as the end of its variable.
 
 Why no two tasks can change the same data at the same time: each task has its own memory in the proof, and using
 anything else is an error. Nothing that a task sends has a pointer in it, and what is in a `Shared[T]` never changes.
@@ -253,12 +275,18 @@ What is in a mutex is with one task at a time: the others wait until it is unloc
 
 What a channel does, for every program, also one that the checker rejects:
 
-- What was taken out of it, and then what is still in it, is what was put in, in the same order (`channels_keep_order`). So
-  nothing gets lost in it or comes out twice.
+- What was taken out of it, then what is still in it, and then what was left when the last receiver went away, is what was
+  put in, in the same order (`channels_keep_order`). So nothing gets lost in it or comes out twice. While there is a
+  receiver, nothing is left over (`nothing_left`).
 - It never has more values in it than it has room for (`channels_have_room`).
-- `send` waits while it is full, and `recv` while it is empty (`send_waits`, `recv_waits`). After `close_channel()` nobody
-  waits: nothing can be put in any more (`shut_drops`), and `recv` still gives what is in it (`recv_gives`), and then
-  `none` (`shut_ends`).
+- `send` waits while it is full, and `recv` while it is empty (`send_waits`, `recv_waits`).
+- When no task has a sender any more, the receivers still get what is in it (`recv_gives`), and then `none` without waiting
+  (`last_sender`, `recv_ends`). A sender that is in a mutex, or on its way in a channel, still counts.
+- When no task has a receiver any more, nobody can put anything in. `send` doesn't wait, and the value comes back
+  (`last_receiver`, `send_back`). It also comes back when the channel is full and the task doesn't want to wait, or its time
+  is over (`full_back`, `late_back`).
+- A task that has finished or crashed has no end of a channel any more (`over_has_nothing`). A side that is gone never
+  comes back (`gone_stays`).
 - `try_send` and `try_recv` never wait. `send_timeout` and `recv_timeout` may also stop waiting at any moment, because the
   proof has no clock.
 - `sync.wait_all(ms)` waits while another task still runs (`waitAll_waits`), and goes on when all of them are over
@@ -285,8 +313,9 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   put it at every place where a guard is freed.
 - **Some details of closing:**
   - Where the compiler puts the call to `close` in the C code. `closefuzz.py` compares the order with the proof.
-  - A value that closes itself can't be in a `Mutex`, a `Shared` or a `Channel` in the proof, and a new task can't return
-    one. Kraken allows all of these.
+  - A value that closes itself can't be in a `Mutex` or a `Shared` in the proof, and a new task can't return one. Kraken
+    allows all of these. It can be in a channel. `close` runs in the task that took it out, or that got it back. If nobody
+    takes it out, it closes with the channel in Kraken, and the proof doesn't say anything about that.
   - Inside `close`, `self` has a type of its own, without the number. So a `close` that passes `&self` to a function that
     takes a `&` to the struct isn't covered.
   - A `close` that fails with an error that has to close something itself. Other errors are covered: `else err` gets them
@@ -305,7 +334,12 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
 - **Two kinds of mutex.** The small language has a `mutex` for one task, which can have pointers in it, and a `cell` that
   other tasks can reach. Kraken has one `Mutex[T]`, which is a `cell` if `T` has no pointers.
 - **When a channel is freed.** The same as for a mutex: what nobody took out isn't in any task's memory. A real program frees
-  it with the last handle.
+  it with the last receiver. In the proof, it is on the list of what was left over then.
+- **How a program knows that one side is gone.** A real program counts the handles of each side. The proof looks at everything
+  that each task still has, before each turn. So it doesn't show that the counts are right. `crashfuzz.py` and `fillfuzz.py`
+  test that.
+- **Why a value came back.** In Kraken, the error says whether the channel was full, the time was over, or no receiver was
+  there. The proof only has the value.
 - **A task that crashes.** In the proof, a task that stops early ends without closing or freeing anything, and the other
   tasks go on. In Kraken it closes what it had. `crashfuzz.py` tests that.
 - **When a task gets its turn.** The proof covers every order, but it doesn't say that a task that could go on ever does.
@@ -379,11 +413,20 @@ close at the end of the statement, or leaves the function. Many of these program
 the middle of it, often in one branch only. After that, the first list changes. The compiler once forgot there that the first
 list was still in use.
 
+Five more cases have new values without a name, which hold a pointer into a list. A `for` takes such a list or looks into it, a
+`when` opens such an enum and may give back a pointer (each arm its own), a call gets a pointer to one and reads the inner pointer
+out of it, and the condition of an `if` or a `while` does that too. The list changes in the middle of all this, or after it, and
+then something may read the pointer.
+Four of the five bugs in `Unnamed.lean` can come up here. The fifth, a condition that leaves its loop, can't: `compare.py`
+doesn't write that, because the compiler refuses all such programs now.
+
 About a third of the programs have tasks. They start some with `spawn`, and use channels, mutexes and `Shared` values, also in
-structs, lists and other channels: send, receive, close, lock, swap, take another handle, and point at what is in a `Shared`.
+structs, lists and other channels: move one end out of a channel, send, receive, close, lock, swap, take another handle, and
+point at what is in a `Shared`.
 Some of these programs try to do it with types that have pointers in them, which the compiler has to refuse. In the small
 language, all tasks run, one step at a time, and the result is that of `main`. `waits` means that `main` waits for something
-that never comes, for example because it sends to a full channel. Values that close themselves aren't sent, see above.
+that never comes, for example because it sends to a full channel. What `try_send` or `send_timeout` couldn't send is often used
+again, or the function returns in the `else`. Values that close themselves are sent too, and so is a sender of the same channel.
 
 Many programs move fields out of structs: in one branch, in both, in a loop, or right before a `break` or a `return`. Then they
 use the fields that are left, and often give the field or the whole struct a new value. `compare.py` works out which
@@ -521,6 +564,10 @@ Seven rules about tasks were switched off in a copy of the compiler at `ada7a96`
 For six of them, 40 programs that try such types were enough, and 8 to 26 of them were rejected. For `with_lock`, 6 of 60
 programs with tasks were. The correct compiler had none in either.
 
+When channels got two ends, 239 random programs with tasks were compared on a compiler at `d1f1485`. 236 were accepted, and
+the other three have one of the causes above. With the rule for `Channel`, `Sender` and `Receiver` switched off, one of 30
+programs was enough to find it.
+
 The five rules for the order inside a statement were switched off in a copy of the compiler at `222d4f4`, one at a time. Each time,
 100 programs were enough to find the mistake, with at least one `fault`.
 
@@ -564,6 +611,7 @@ Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switc
 | `Closing.lean` | programs with values that close themselves, and the order in which they close |
 | `MovedFields.lean` | programs that move fields out of structs, also in only one branch or in a loop |
 | `Order.lean` | the order inside one statement: five bugs that the compiler had, as small steps |
+| `Unnamed.lean` | the same for values without a name: five more bugs that the compiler had |
 | `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `FnValues.lean` | what a function value can do, and programs that call functions through one |
 | `Tasks.lean` | the results for programs with many tasks |

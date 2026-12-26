@@ -231,11 +231,15 @@
       "required": true,
       "types": [
         {
+          "type": "_expression",
+          "named": true
+        },
+        {
           "type": "_type",
           "named": true
         },
         {
-          "type": "number",
+          "type": "optional_argument",
           "named": true
         }
       ]
@@ -1090,6 +1094,10 @@
           {
             "type": "_expression",
             "named": true
+          },
+          {
+            "type": "let",
+            "named": true
           }
         ]
       },
@@ -1117,6 +1125,16 @@
           }
         ]
       }
+    },
+    "children": {
+      "multiple": false,
+      "required": false,
+      "types": [
+        {
+          "type": "let",
+          "named": true
+        }
+      ]
     }
   },
   {

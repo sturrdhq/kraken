@@ -5,6 +5,7 @@ mistakes in how the compiler rewrites loops and builds lists, where nothing goes
 Usage: resultfuzz.py <kraken> <out> <seed> <count> [-v], with 30 functions for each of `count`."""
 import collections,concurrent.futures as cf,os,random,re,subprocess,sys
 from ask import ask,run
+from jobs import JOBS
 HEAD='''struct P { a: int, b: int, ok: bool }
 struct H { l: [int], n: int, k: int }
 fn total(l: &[int]) -> int { let mut t = 0
@@ -579,7 +580,7 @@ def one(seed):
 if __name__=='__main__':
     K,D,SEED,COUNT=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
     ran=tried=bad=0; why=collections.Counter()
-    with cf.ThreadPoolExecutor(4) as ex:
+    with cf.ThreadPoolExecutor(JOBS) as ex:
         for sd,t,n,bads,w in ex.map(one,range(SEED,SEED+COUNT)):
             tried+=t; ran+=n; bad+=bool(bads); why+=w
             for x in bads: print(sd,x)

@@ -1123,7 +1123,7 @@ impl<'a> Printer<'a> {
                 concat(vec![self.tok(), self.tok(), self.type_expr(item)])
             }
             TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
-            TypeKind::Array { elem, .. } => self.item_and_length(|p| p.type_expr(elem)),
+            TypeKind::Array { elem, len } => self.item_and_length(|p| p.type_expr(elem), len),
             TypeKind::Map(key, value) => concat(vec![
                 self.tok(),
                 self.type_expr(key),
@@ -1194,10 +1194,14 @@ impl<'a> Printer<'a> {
         concat(vec![open, doc, close])
     }
 
-    /// Prints `[int; 16]` or `[0; 16]`. The length is printed as it was written.
-    fn item_and_length(&mut self, item: impl FnOnce(&mut Self) -> Doc) -> Doc {
+    /// Prints `[int; 16]` or `[0; SIZE * 2]`. A number is printed as it was written.
+    fn item_and_length(&mut self, item: impl FnOnce(&mut Self) -> Doc, len: &ArrayLen) -> Doc {
         let open = self.tok();
-        let inside = vec![Doc::Soft, item(self), self.tok(), Doc::Line, self.tok()];
+        let mut inside = vec![Doc::Soft, item(self), self.tok(), Doc::Line];
+        inside.push(match len {
+            ArrayLen::Number(_) => self.tok(),
+            ArrayLen::Constant(len) => self.expr(&len.expr),
+        });
         group(concat(vec![
             open,
             Doc::Indent(Box::new(concat(inside))),
@@ -1285,24 +1289,7 @@ impl<'a> Printer<'a> {
         match &stmt.kind {
             StmtKind::Let {
                 mutable, ty, value, ..
-            } => {
-                let mut docs = vec![self.tok(), text(" ")];
-                if *mutable {
-                    docs.push(self.tok());
-                    docs.push(text(" "));
-                }
-                docs.push(self.tok());
-                if let Some(ty) = ty {
-                    docs.push(self.tok());
-                    docs.push(text(" "));
-                    docs.push(self.type_expr(ty));
-                }
-                docs.push(text(" "));
-                docs.push(self.tok());
-                docs.push(text(" "));
-                docs.push(self.expr(value));
-                concat(docs)
-            }
+            } => self.let_value(*mutable, ty.as_ref(), value),
             StmtKind::Assign { target, value, .. } => concat(vec![
                 self.expr(target),
                 text(" "),
@@ -1338,6 +1325,26 @@ impl<'a> Printer<'a> {
             }
             StmtKind::Expr { expr, .. } => self.expr(expr),
         }
+    }
+
+    /// Prints `let x = value`.
+    fn let_value(&mut self, mutable: bool, ty: Option<&TypeExpr>, value: &Expr) -> Doc {
+        let mut docs = vec![self.tok(), text(" ")];
+        if mutable {
+            docs.push(self.tok());
+            docs.push(text(" "));
+        }
+        docs.push(self.tok());
+        if let Some(ty) = ty {
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.type_expr(ty));
+        }
+        docs.push(text(" "));
+        docs.push(self.tok());
+        docs.push(text(" "));
+        docs.push(self.expr(value));
+        concat(docs)
     }
 
     /// Prints the expression before a `{`. A run of operators that needs several lines pushes the
@@ -1406,7 +1413,7 @@ impl<'a> Printer<'a> {
                     });
                 self.delimited(items.len(), true, literals, |p, i| p.expr(&items[i]))
             }
-            ExprKind::ArrayRepeat { value, .. } => self.item_and_length(|p| p.expr(value)),
+            ExprKind::ArrayRepeat { value, len } => self.item_and_length(|p| p.expr(value), len),
             ExprKind::Map(entries) if entries.is_empty() => self.empty_brackets(),
             ExprKind::Map(entries) => self.delimited(entries.len(), true, false, |p, i| {
                 let key = p.expr(&entries[i].0);
@@ -1452,15 +1459,10 @@ impl<'a> Printer<'a> {
                 let rest = vec![Doc::Line, then_expr, Doc::Line, else_expr];
                 group(concat(vec![cond, indent(concat(rest))]))
             }
-            ExprKind::If { .. } => {
-                let style = if self.if_on_one_line(expr) {
-                    BlockStyle::Shared
-                } else {
-                    BlockStyle::Tall
-                };
-                let doc = self.if_expr(expr, style);
-                group(doc)
-            }
+            ExprKind::If { .. } => self.whole_if(None, expr),
+            ExprKind::Let {
+                mutable, ty, value, ..
+            } => self.let_value(*mutable, ty.as_deref(), value),
             ExprKind::When { scrutinee, arms } => {
                 let word = self.tok();
                 let head = self.header(scrutinee);
@@ -1510,7 +1512,10 @@ impl<'a> Printer<'a> {
                 docs.push(self.block(block, BlockStyle::Auto));
                 concat(docs)
             }
-            ExprKind::Block(block) => self.block(block, BlockStyle::Auto),
+            ExprKind::Block(block) => match block.if_let() {
+                Some((first, expr)) => self.whole_if(Some(first), expr),
+                None => self.block(block, BlockStyle::Auto),
+            },
         }
     }
 
@@ -1604,7 +1609,18 @@ impl<'a> Printer<'a> {
         one_line && short_if(expr)
     }
 
-    fn if_expr(&mut self, expr: &Expr, style: BlockStyle) -> Doc {
+    /// Prints an `if` with everything after it. `first` is the `let` of `if let x = f(); x < 50 { .. }`.
+    fn whole_if(&mut self, first: Option<&Stmt>, expr: &Expr) -> Doc {
+        let style = if self.if_on_one_line(expr) {
+            BlockStyle::Shared
+        } else {
+            BlockStyle::Tall
+        };
+        let doc = self.if_expr(first, expr, style);
+        group(doc)
+    }
+
+    fn if_expr(&mut self, first: Option<&Stmt>, expr: &Expr, style: BlockStyle) -> Doc {
         let ExprKind::If {
             cond,
             then_branch,
@@ -1614,15 +1630,26 @@ impl<'a> Printer<'a> {
             return Doc::Nil;
         };
         let word = self.tok();
-        let cond = self.header(cond);
-        let mut docs = vec![word, text(" "), cond, self.block(then_branch, style)];
+        let head = match first {
+            // On several lines, the `{` gets one of its own, as in `header`.
+            Some(first) => {
+                let first = concat(vec![self.stmt(first), self.tok()]);
+                let cond = indent(concat(vec![Doc::Line, self.expr(cond)]));
+                group(concat(vec![first, cond, Doc::Line]))
+            }
+            None => self.header(cond),
+        };
+        let mut docs = vec![word, text(" "), head, self.block(then_branch, style)];
         if let Some(branch) = else_branch {
             docs.push(text(" "));
             docs.push(self.tok());
             docs.push(text(" "));
             docs.push(match &**branch {
-                ElseBranch::If(nested) => self.if_expr(nested, style),
-                ElseBranch::Block(block) => self.block(block, style),
+                ElseBranch::If(nested) => self.if_expr(None, nested, style),
+                ElseBranch::Block(block) => match block.if_let() {
+                    Some((first, nested)) => self.if_expr(Some(first), nested, style),
+                    None => self.block(block, style),
+                },
             });
         }
         concat(docs)
@@ -1852,7 +1879,10 @@ fn short_if(expr: &Expr) -> bool {
     then_branch.stmts.len() <= 1
         && match else_branch.as_deref() {
             Some(ElseBranch::If(nested)) => short_if(nested),
-            Some(ElseBranch::Block(block)) => block.stmts.len() <= 1,
+            Some(ElseBranch::Block(block)) => match block.if_let() {
+                Some((_, nested)) => short_if(nested),
+                None => block.stmts.len() <= 1,
+            },
             None => true,
         }
 }
@@ -2123,10 +2153,20 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
         }
+    }
+
+    #[test]
+    fn lengths_made_of_constants() {
+        let messy = "struct S{a:[int;N*2],b:[[u8;(N+1)*2];sizes.WIDTH]}\nfn f(){return [0;(4)]}\nfn g(){return [0; // items\nN]}";
+        let clean = "struct S { a: [int; N * 2], b: [[u8; (N + 1) * 2]; sizes.WIDTH] }\n\nfn f() { return [0; (4)] }\n\nfn g() {\n    return [\n        0; // items\n        N\n    ]\n}\n";
+        assert_eq!(fmt(messy), clean);
+        assert_eq!(fmt(clean), clean);
     }
 
     #[test]
@@ -2257,6 +2297,19 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             "if a {\n    x()\n} else if b {\n    y()\n} else {\n    z()\n}"
         );
         assert_eq!(body("if a { return }"), "if a { return }");
+        // An `if` that asks if there is a value.
+        let short = "if let x = f(1) { print(x) } else { print(0) }";
+        assert_eq!(body("if let   x=f( 1 )\n{print(x)}else{print(0)}"), short);
+        assert_eq!(
+            body("if let mut x : u8=f(1){\nx+=1\n}else if let y=&g{print(y)}"),
+            "if let mut x: u8 = f(1) {\n    x += 1\n} else if let y = &g {\n    print(y)\n}"
+        );
+        assert_eq!(
+            body(
+                "if let user = find_the_user_account(first_name_value, last_name_value, email_address_value, 12) { go() }"
+            ),
+            "if let user = find_the_user_account(\n    first_name_value,\n    last_name_value,\n    email_address_value,\n    12,\n) {\n    go()\n}"
+        );
     }
 
     #[test]
@@ -2304,6 +2357,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -2507,6 +2562,8 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);

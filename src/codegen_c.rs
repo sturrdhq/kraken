@@ -978,6 +978,7 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
             }
+            IrInst::Reserve { ty, .. } => self.register_type(ty),
             IrInst::ListJoin { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
                 self.register_type(&Type::Str);
@@ -1839,6 +1840,7 @@ impl<'a> CGenerator<'a> {
         for (op, elem) in &changes {
             self.emit_list_change(*op, elem);
         }
+        self.emit_reserve_helpers();
 
         let arrays = self.arrays.clone();
         for (elem, len) in &arrays {
@@ -1900,9 +1902,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_SPLIT_EXTERN);
         }
 
-        for key in self.map_key_kinds() {
-            self.emit_map_key_methods(&key);
-        }
+        self.emit_all_map_key_methods();
         let maps = self.maps.clone();
         for (k, v) in &maps {
             self.emit_map_methods(k, v);
@@ -1966,6 +1966,7 @@ impl<'a> CGenerator<'a> {
         for (op, elem) in &changes {
             self.emit_list_change(*op, elem);
         }
+        self.emit_reserve_helpers();
 
         // 1b. Monomorphized fixed-size Array methods
         let arrays = self.arrays.clone();
@@ -1994,9 +1995,7 @@ impl<'a> CGenerator<'a> {
         }
 
         // 2. Monomorphized Map methods
-        for key in self.map_key_kinds() {
-            self.emit_map_key_methods(&key);
-        }
+        self.emit_all_map_key_methods();
         let maps = self.maps.clone();
         for (k, v) in &maps {
             self.emit_map_lookups(k, v);
@@ -2538,6 +2537,41 @@ impl<'a> CGenerator<'a> {
         .unwrap();
     }
 
+    /// The lists, texts and maps that have a `.reserve(n)` in the program.
+    fn reserved_types(&self) -> Vec<Type> {
+        let mut types: Vec<Type> = Vec::new();
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+            if let IrInst::Reserve { ty, .. } = inst
+                && !types.contains(ty)
+            {
+                types.push(ty.clone());
+            }
+        }
+        types
+    }
+
+    /// `reserve` for lists and `str`. The one for maps is in `emit_map_key_methods`.
+    fn emit_reserve_helpers(&mut self) {
+        for ty in self.reserved_types() {
+            let (name, data, item, words) = match &ty {
+                Type::List(item) => (format!("kr_list_{}", self.mangle(item)), "data", self.c_type(item), r#""item", "items""#),
+                Type::Str => ("kr_str".to_string(), "ptr", "uint8_t".to_string(), r#""byte", "bytes""#),
+                _ => continue,
+            };
+            let object = self.c_type(&ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline void {name}_reserve({object}* l, size_t more, const KrAt* at) {{\n\
+                 \x20   if (more <= l->cap - l->len) return;\n\
+                 \x20   size_t cap = kr_room(l->len, l->cap, more, sizeof({item}), {words}, at);\n\
+                 \x20   l->{data} = ({item}*)kr_xrealloc(l->{data}, l->cap * sizeof({item}), cap * sizeof({item}));\n\
+                 \x20   l->cap = cap;\n\
+                 }}\n"
+            )
+            .unwrap();
+        }
+    }
+
     /// The function for one of the methods in `ListOp`. Only the ones that are used are written out.
     fn emit_list_change(&mut self, op: ListOp, elem: &Type) {
         let m = self.mangle(elem);
@@ -2685,19 +2719,28 @@ impl<'a> CGenerator<'a> {
         matches!(k, Type::Str | Type::StrView | Type::Int(IntType::I128 | IntType::U128))
     }
 
+    fn emit_all_map_key_methods(&mut self) {
+        let reserved = self.reserved_types();
+        for key in self.map_key_kinds() {
+            let reserve = reserved.iter().any(|ty| matches!(ty, Type::Map(k, _) if self.map_keys(k) == self.map_keys(&key)));
+            self.emit_map_key_methods(&key, reserve);
+        }
+    }
+
     fn emit_map_key_decls(&mut self, k: &Type) {
         let (keys, key) = (self.map_keys(k), self.c_type(k));
         let hash = if Self::hash_is_a_call(k) { "" } else { ", uint64_t hash" };
         writeln!(
             self.out,
             "extern KrMapPut {keys}_put(void* map, size_t entry, {key} key);\n\
+             extern void {keys}_reserve(void* map, size_t entry, size_t more, const KrAt* at);\n\
              extern size_t {keys}_find(const void* entries, size_t cap, size_t entry, {key} key{hash});"
         )
         .unwrap();
     }
 
     /// The functions that only need the key and the size of an entry. In C they get a map as a `KrMapAny`.
-    fn emit_map_key_methods(&mut self, k: &Type) {
+    fn emit_map_key_methods(&mut self, k: &Type, reserve: bool) {
         let link = self.linkage();
         let (keys, key) = (self.map_keys(k), self.c_type(k));
         let hash = self.emit_hash_expr(k, "key", "salt");
@@ -2731,14 +2774,12 @@ impl<'a> CGenerator<'a> {
              }}"
         )
         .unwrap();
-        // `grow` is for a new key that has no place. It moves all entries to a new table and gives the slot of the key,
-        // which is already marked. The table has as many slots as before if that is enough: then only the removed slots
-        // go away.
+        // `grow` moves all entries to a new table. If there also is a new key, it gives the slot of the key, which is
+        // already marked.
         writeln!(
             self.out,
-            "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, {key} new_key) {{\n\
+            "KR_UNUSED KR_NOINLINE static size_t {keys}_grow(void* map, size_t entry, size_t cap, bool add, {key} new_key) {{\n\
              \x20   KrMapAny m = kr_map_read(map);\n\
-             \x20   size_t cap = kr_map_grown(m.cap, m.len);\n\
              \x20   uint8_t* entries = (uint8_t*)kr_map_table(cap, entry);\n\
              \x20   uint8_t* marks = entries + cap * entry;\n\
              \x20   uint64_t salt = kr_map_salt(marks, cap);\n\
@@ -2747,19 +2788,22 @@ impl<'a> CGenerator<'a> {
              \x20   while (true) {{\n\
              \x20       bool more = kr_map_go(m.entries, entry, m.cap, &loop);\n\
              \x20       const uint8_t* from = NULL;\n\
+             \x20       size_t to = KR_MAP_NOWHERE;\n\
              \x20       {key} key = new_key;\n\
              \x20       if (more) {{\n\
              \x20           from = (const uint8_t*)m.entries + kr_map_at(loop) * entry;\n\
              \x20           memcpy(&key, from, sizeof(key));\n\
              \x20       }}\n\
-             \x20       uint64_t hash = {hash};\n\
-             \x20       size_t to = kr_map_place_next(marks, cap, hash, &counts);\n\
-             \x20       marks[to] = (uint8_t)(hash >> 57);\n\
+             \x20       if (more || add) {{\n\
+             \x20           uint64_t hash = {hash};\n\
+             \x20           to = kr_map_place_next(marks, cap, hash, &counts);\n\
+             \x20           marks[to] = (uint8_t)(hash >> 57);\n\
+             \x20       }}\n\
              \x20       if (!more) {{\n\
              \x20           kr_map_free(m.entries, m.cap, entry);\n\
              \x20           kr_map_write(map, offsetof(KrMapAny, cap), cap);\n\
-             \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + 1u);\n\
-             \x20           kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap) - m.len - 1u);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, len), m.len + add);\n\
+             \x20           kr_map_write(map, offsetof(KrMapAny, left), kr_map_room(cap) - m.len - add);\n\
              \x20           memcpy(map, &entries, sizeof(entries));\n\
              \x20           return to;\n\
              \x20       }}\n\
@@ -2781,10 +2825,23 @@ impl<'a> CGenerator<'a> {
              \x20           return (KrMapPut){{ i, false }};\n\
              \x20       }}\n\
              \x20   }}\n\
-             \x20   return (KrMapPut){{ {keys}_grow(map, entry, key), false }};\n\
+             \x20   return (KrMapPut){{ {keys}_grow(map, entry, kr_map_grown(m.cap, m.len), true, key), false }};\n\
              }}"
         )
         .unwrap();
+        if reserve {
+            writeln!(
+                self.out,
+                "KR_NOINLINE {link}void {keys}_reserve(void* map, size_t entry, size_t more, const KrAt* at) {{\n\
+                 \x20   KrMapAny m = kr_map_read(map);\n\
+                 \x20   if (more <= m.left) return;\n\
+                 \x20   {key} none;\n\
+                 \x20   memset(&none, 0, sizeof(none));\n\
+                 \x20   {keys}_grow(map, entry, kr_map_cap_for(&m, entry, more, at), false, none);\n\
+                 }}"
+            )
+            .unwrap();
+        }
     }
 
     fn emit_map_method_decls(&mut self, k: &Type, v: &Type) {
@@ -7020,6 +7077,19 @@ impl<'a> CGenerator<'a> {
                 let dst = dst.map_or(String::new(), |dst| format!("v{dst} = "));
                 writeln!(self.out, "    {dst}kr_list_{m}_{call};").unwrap();
             }
+            IrInst::Reserve { object, auto_deref, ty, more, at } => {
+                let object = self.emit_place_container_ptr(object, *auto_deref);
+                let more = count_to_size_t(self.local_type(*more), *more);
+                let at = self.at(*at);
+                let call = match ty {
+                    Type::List(item) => format!("kr_list_{}_reserve({object}, {more}, {at})", self.mangle(item)),
+                    Type::Map(k, v) => {
+                        format!("{}_reserve({object}, sizeof({}), {more}, {at})", self.map_keys(k), self.map_names(k, v).entry)
+                    }
+                    _ => format!("kr_str_reserve({object}, {more}, {at})"),
+                };
+                writeln!(self.out, "    {call};").unwrap();
+            }
             IrInst::ListLen {
                 dst, list, is_ref, ..
             } => {
@@ -7827,12 +7897,15 @@ impl<'a> CGenerator<'a> {
             }
             BinaryOp::Shl | BinaryOp::Shr => {
                 let ct = self.c_type(lty);
-                let mask = match lty {
-                    Type::Int(IntType::I8 | IntType::U8) => 7u32,
-                    Type::Int(IntType::I16 | IntType::U16) => 15u32,
-                    Type::Int(IntType::I32 | IntType::U32) => 31u32,
-                    Type::Int(IntType::I128 | IntType::U128) => 127u32,
-                    _ => 63u32,
+                let Type::Int(it) = lty else { unreachable!("the checker only allows integers") };
+                let last = it.bits() - 1;
+                let known = self.const_ints.get(&right).or_else(|| self.fn_const_ints.get(&right));
+                let bits = if !self.check_overflow || known.is_some_and(|&amount| is_shift_in_range(*it, amount)) {
+                    format!("((unsigned){r} & {last}u)")
+                } else if last > 63 {
+                    format!("kr_shift_wide((kr_u128){r}, {})", self.at(at))
+                } else {
+                    format!("kr_shift((uint64_t){r}, {last}u, {})", self.at(at))
                 };
                 if op == BinaryOp::Shl {
                     let uct = match lty {
@@ -7842,9 +7915,9 @@ impl<'a> CGenerator<'a> {
                         Type::Int(IntType::I128 | IntType::U128) => "kr_u128",
                         _ => "uint64_t",
                     };
-                    format!("({ct})(({uct}){l} << ((unsigned){r} & {mask}u))")
+                    format!("({ct})(({uct}){l} << {bits})")
                 } else {
-                    format!("({ct})({l} >> ((unsigned){r} & {mask}u))")
+                    format!("({ct})({l} >> {bits})")
                 }
             }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
@@ -8288,7 +8361,7 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Mutex,Shared}[T]` method.
+    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Sender,Receiver,Mutex,Shared}[T]` method.
     fn sync_owner_elem_type(&self, f: &IrFunction, is_ctor: bool) -> Option<Type> {
         let owner_ty = if is_ctor {
             &f.return_type
@@ -9731,28 +9804,21 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     KrChannel* _ch = kr_channel_new(v{0}, sizeof({elem_ct}));
     {ret_ct} _out;
     memset(&_out, 0, sizeof(_out));
-    _out.f_raw = (size_t)(uintptr_t)_ch;
+    _out.f_sender.f_raw = _out.f_receiver.f_raw = (size_t)(uintptr_t)_ch;
     return _out;",
                     p(0)
                 )
             }
-            "std/sync::Channel.send"
-            | "std/sync::Channel.try_send"
-            | "std/sync::Channel.send_timeout" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].send elem type");
+            "std/sync::Sender.send" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].send elem type");
                 let drop_v1 = self
                     .emit_drop_call(&elem_ty, &format!("&v{}", p(1)))
                     .map(|dc| format!("{dc}; "))
                     .unwrap_or_default();
-                let timeout = match template {
-                    "std/sync::Channel.send" => "-1".to_string(),
-                    "std/sync::Channel.try_send" => "0".to_string(),
-                    _ => format!("v{}", p(2)),
-                };
                 format!(
                     "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL && kr_channel_send(_ch, &v{1}, {timeout}) == KR_CHANNEL_OK) {{
+    if (_ch != NULL && kr_channel_send(_ch, &v{1}, -1) == KR_CHANNEL_OK) {{
         return true;
     }}
     {drop_v1}return false;",
@@ -9760,14 +9826,46 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     p(1)
                 )
             }
-            "std/sync::Channel.recv"
-            | "std/sync::Channel.try_recv"
-            | "std/sync::Channel.recv_timeout" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].recv elem type");
+            "std/sync::Sender.offer" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Sender[T].offer elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let send = format!(
+                    "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    KrChannelResult _sent = _ch == NULL ? KR_CHANNEL_CLOSED : kr_channel_send(_ch, &v{1}, v{2});
+    if (_sent != KR_CHANNEL_OK) *v{3} = _sent == KR_CHANNEL_CLOSED;
+",
+                    p(0),
+                    p(1),
+                    p(2),
+                    p(3)
+                );
+                if self.registry.is_boxed_optional(&elem_ty) {
+                    format!(
+                        "\
+{send}    if (_sent == KR_CHANNEL_OK) return NULL;
+    {elem_ct}* _box = ({elem_ct}*)kr_xmalloc(sizeof({elem_ct}));
+    *_box = v{0};
+    return _box;",
+                        p(1)
+                    )
+                } else {
+                    format!(
+                        "\
+{send}    {ret_ct} _res;
+    _res.is_some = _sent != KR_CHANNEL_OK;
+    if (_res.is_some) _res.val = v{0};
+    return _res;",
+                        p(1)
+                    )
+                }
+            }
+            "std/sync::Receiver.recv" | "std/sync::Receiver.try_recv" | "std/sync::Receiver.recv_timeout" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].recv elem type");
                 let elem_ct = self.c_type(&elem_ty);
                 let timeout = match template {
-                    "std/sync::Channel.recv" => "-1".to_string(),
-                    "std/sync::Channel.try_recv" => "0".to_string(),
+                    "std/sync::Receiver.recv" => "-1".to_string(),
+                    "std/sync::Receiver.try_recv" => "0".to_string(),
                     _ => format!("v{}", p(1)),
                 };
                 if self.registry.is_boxed_optional(&elem_ty) {
@@ -9797,25 +9895,36 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     )
                 }
             }
-            "std/sync::Channel.close_channel" => format!(
+            "std/sync::Receiver.has_ended" => format!(
                 "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL) kr_channel_close(_ch);",
+    return _ch == NULL || kr_channel_has_ended(_ch);",
                 p(0)
             ),
-            "std/sync::Channel.clone_handle" => format!(
-                "\
+            "std/sync::Sender.clone_handle" | "std/sync::Receiver.clone_handle" => {
+                let side = if template.starts_with("std/sync::Sender") { "sender" } else { "receiver" };
+                format!(
+                    "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
-    if (_ch != NULL) kr_channel_keep(_ch);
+    if (_ch != NULL) kr_channel_keep_{side}(_ch);
     {ret_ct} _out;
     memset(&_out, 0, sizeof(_out));
     _out.f_raw = (size_t)(uintptr_t)_ch;
     return _out;",
+                    p(0)
+                )
+            }
+            "std/sync::Sender.close" => format!(
+                "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_ch != NULL && kr_channel_drop_sender(_ch)) kr_channel_free(_ch);",
                 p(0)
             ),
-            "std/sync::Channel.close" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].close elem type");
+            "std/sync::Receiver.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Receiver[T].close elem type");
                 let elem_ct = self.c_type(&elem_ty);
+                // What is left is closed without the lock, because it can have an end of this channel itself.
                 let drain = match self.emit_drop_call(&elem_ty, "&_item") {
                     Some(drop_item) => format!(
                         "\
@@ -9831,8 +9940,8 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                     "\
     KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
     v{0}.f_raw = 0;
-    if (_ch != NULL && kr_channel_release(_ch)) {{
-{drain}        kr_channel_free(_ch);
+    if (_ch != NULL && kr_channel_leave_receiver(_ch)) {{
+{drain}        if (kr_channel_receiver_done(_ch)) kr_channel_free(_ch);
     }}",
                     p(0)
                 )
@@ -10597,6 +10706,16 @@ KR_DEFINE_SIGNED_NEG_OVF(i64, int64_t)
 KR_DEFINE_SIGNED_NEG_OVF(isize, ptrdiff_t)
 KR_DEFINE_SIGNED_NEG_OVF(i128, kr_i128)
 
+/* A negative number of bits becomes a very large one here. */
+KR_UNUSED static inline unsigned kr_shift(uint64_t bits, unsigned last, const KrAt* at) {
+    if (KR_UNLIKELY(bits > last)) kr_panic_at(\"shift by too many bits, or by a negative number\", at);
+    return (unsigned)bits;
+}
+KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
+    if (KR_UNLIKELY(bits > 127u)) kr_panic_at(\"shift by too many bits, or by a negative number\", at);
+    return (unsigned)bits;
+}
+
 #undef KR_DEFINE_INT_OVF_ADD_SUB
 #undef KR_DEFINE_INT_OVF
 #undef KR_DEFINE_SIGNED_NEG_OVF
@@ -10760,6 +10879,15 @@ fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
             format!("((v{id} > (kr_u128)SIZE_MAX) ? SIZE_MAX : (size_t)v{id})")
         }
         _ => format!("(size_t)v{id}"),
+    }
+}
+
+/// How many items an integer stands for. A negative number is none, and one that is too large for `size_t` is the
+/// largest one, which is never possible.
+fn count_to_size_t(ty: &Type, id: LocalId) -> String {
+    match ty {
+        Type::Int(int) if int.is_signed() => format!("(v{id} < 0 ? (size_t)0 : {})", emit_index_to_size_t(ty, id)),
+        _ => emit_index_to_size_t(ty, id),
     }
 }
 
@@ -11247,6 +11375,11 @@ fn is_safe_const_divisor(it: IntType, mag: u128, neg: bool) -> bool {
     true
 }
 
+/// Whether an integer of this type can be shifted by this amount, which isn't true for 8 bits of a `u8`.
+fn is_shift_in_range(it: IntType, (bits, is_negative, _): (u128, bool, IntType)) -> bool {
+    !is_negative && bits < u128::from(it.bits())
+}
+
 fn hoist_shape_of_type(ty: &Type, allow_owned: bool) -> Option<(Type, bool, bool, bool)> {
     // Returns (elem_ty, is_ref, can_mut, is_str)
     match ty {
@@ -11518,6 +11651,10 @@ fn classify_inst_for_hoist(
             for a in args {
                 disq!(*a);
             }
+        }
+        IrInst::Reserve { object, more, .. } => {
+            classify_place_for_hoist(object, true, shapes, alias_to_root, tracker);
+            disq!(*more);
         }
         IrInst::ArraySwap { arr, i, j, .. } => {
             classify_place_for_hoist(arr, true, shapes, alias_to_root, tracker);
@@ -11877,6 +12014,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
             }
         }
         IrInst::ListPush { .. }
+        | IrInst::Reserve { .. }
         | IrInst::ListSwap { .. }
         | IrInst::ArraySwap { .. }
         | IrInst::MapSet { .. }
@@ -12496,7 +12634,9 @@ fn analyze_loop_elem_promo(
                     (Type::Int(_), BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) => {
                         !check_overflow
                     }
-                    (Type::Int(_), BinaryOp::Shl | BinaryOp::Shr) => !check_overflow,
+                    (Type::Int(it), BinaryOp::Shl | BinaryOp::Shr) => {
+                        !check_overflow || const_ints.get(right).is_some_and(|&amount| is_shift_in_range(*it, amount))
+                    }
                     (Type::Int(_), _) => true,
                     _ => false,
                 },
@@ -13034,6 +13174,10 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             for a in args {
                 on_read(*a);
             }
+        }
+        IrInst::Reserve { object, more, .. } => {
+            visit_place_reads(object, on_read);
+            on_read(*more);
         }
         IrInst::ListLen { list, .. } => on_read(*list),
         IrInst::ListGet { list, index, .. } => {
@@ -13642,6 +13786,44 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn if_with_a_variable_runs() {
+        run_programs(include_str!("../tests/programs/if_let_run.txt"), 15);
+        // The `xs` in the block has another length.
+        let src = "fn one() -> [int]? { return [7] }\nfn main() {\n    let xs = [1, 2, 3]\n    let k = xs.len()\n    \
+                   if let xs = one() { for i in 0..k { print(xs[i]) } }\n}";
+        let out = build_and_run(src, None);
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
+    }
+
+    /// `if let x = f(); x < 50 { .. }` costs nothing: it gives the same C code as the long form.
+    #[test]
+    fn if_with_a_variable_is_the_long_form() {
+        let program = |body: &str| {
+            let types = "struct Log {\n    name: str\n    auto fn close(self) { print(self.name) }\n}";
+            let f = "fn f(n: int) -> int { return n * 10 }\nfn log(n: int) -> Log { return Log(name: f\"{n}\") }";
+            let src = format!("{types}\n{f}\nfn main() {{\n    for i in 0..9 {{ {body} }}\n}}");
+            let prog = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let reg = checker::check(&prog).expect("is right");
+            emit_c(&ir::lower(&prog, &reg), &reg)
+        };
+        let pairs = [
+            ("if let x = f(i); x < 50 { print(x) }", "{ let x = f(i); if x < 50 { print(x) } }"),
+            (
+                "if let x = log(i); i == 1 { continue } else if i == 2 { break } else if let mut y: u8 = 1; y > 3 { y = 2 } else { print(x.name, y) }",
+                "{ let x = log(i); if i == 1 { continue } else if i == 2 { break } else { let mut y: u8 = 1; if y > 3 { y = 2 } else { print(x.name, y) } } }",
+            ),
+            (
+                "print(if let x = log(i); i < 3 { x.name.copy() } else if let y = x; true { y.name.copy() } else { str(\"\") })",
+                "print({ let x = log(i); if i < 3 { x.name.copy() } else { let y = x; if true { y.name.copy() } else { str(\"\") } } })",
+            ),
+        ];
+        for (short, long) in pairs {
+            assert_eq!(program(short), program(long), "{short}");
+        }
+    }
+
+    #[test]
     fn arms_with_several_values_run() {
         run_programs(include_str!("../tests/programs/patterns_run.txt"), 18);
     }
@@ -13688,6 +13870,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn lengths_made_of_constants_run() {
+        run_programs(include_str!("../tests/programs/lengths_run.txt"), 5);
+    }
+
+    #[test]
     fn slices_run() {
         run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
     }
@@ -13707,7 +13894,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     fn modules_run() {
         let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
-        assert!(all.len() > 8);
+        assert!(all.len() > 16);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);
             let mistakes: Vec<_> = project.errors().collect();
@@ -15507,6 +15694,15 @@ fn main() {
             ("u128_add", "fn main() { let a: u128 = u128.max; print(a + 1u128) }"),
             ("u128_sub", "fn main() { let a: u128 = 0; print(a - 1u128) }"),
             ("u128_mul", "fn main() { let a: u128 = u128.max; print(a * 2u128) }"),
+            ("u8_shift", "fn main() { let a: u8 = 200; let n: u8 = 8; print(a << n) }"),
+            ("u8_shift_assign", "fn main() { let mut a: u8 = 200; a >>= 8; print(a) }"),
+            ("i8_shift_negative", "fn main() { let a: i8 = 1; let n: i8 = -1; print(a << n) }"),
+            ("i32_shift_assign", "fn f(n: i32) -> i32 { let mut a: i32 = 1; a <<= n; return a } fn main() { print(f(32)) }"),
+            ("usize_shift", "fn f(n: usize) -> usize { return n >> n } fn main() { print(f(64)) }"),
+            ("i64_shift_smallest", "fn f(n: int) -> int { return 1 >> n } fn main() { print(f(i64.min)) }"),
+            ("u128_shift", "fn f(n: u128) -> u128 { return 1 << n } fn main() { print(f(128)) }"),
+            ("u128_shift_wide", "fn f(n: u128) -> u128 { return 1 << n } fn main() { print(f(1u128 << 64)) }"),
+            ("i128_shift_negative", "fn f(n: i128) -> i128 { return 1 >> n } fn main() { print(f(-1)) }"),
         ];
         std::thread::scope(|s| {
             for chunk in panic_cases.chunks(panic_cases.len().div_ceil(4)) {
@@ -15514,9 +15710,10 @@ fn main() {
                     for (label, src) in chunk {
                         let out = build_and_run_opts(src, false, true);
                         let stderr = String::from_utf8_lossy(&out.stderr);
+                        let want = if label.contains("shift") { "shift by too many bits" } else { "integer overflow" };
                         assert!(
-                            !out.status.success() && stderr.contains("integer overflow"),
-                            "{label} (debug checked): expected integer overflow panic, got status={:?} stderr={stderr}",
+                            !out.status.success() && stderr.contains(want),
+                            "{label} (debug checked): expected `{want}`, got status={:?} stderr={stderr}",
                             out.status
                         );
                     }
@@ -16408,7 +16605,7 @@ fn main() {
         let project = crate::modules::tests::project_in(
             r#"--- main.kr
 import "std/sync"
-import { Channel, Mutex, Shared } from "std/sync"
+import { Channel, Mutex, Sender, Shared } from "std/sync"
 
 struct Config {
     tag: str
@@ -16436,7 +16633,7 @@ fn list_len(xs: &mut [str]) -> usize {
     return xs.len()
 }
 
-fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
+fn fiber_worker(id: int, ch: Sender[str], m: Mutex[int]) {
     if id % 2 == 0 {
         sync.yield_now()
     }
@@ -16444,16 +16641,22 @@ fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
     let _ = ch.send(f"fiber-{id}-heap-payload-0123456789")
 }
 
-fn os_worker(ch: Channel[str], logs: Mutex[[str]], cfg: Shared[Config]) {
+fn os_worker(ch: Sender[str], logs: Mutex[[str]], cfg: Shared[Config]) {
     let c = cfg.get()
     logs.update_with(f"os:{c.tag}:{c.factor}", push_msg)
     let _ = ch.send(f"os-done-{c.tag}-heap-payload")
 }
 
-fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Channel[int]) {
+fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Sender[int]) {
     let c = cfg.get()
     let t = text.get()
     let _ = out.send(c.factor + (t.len() as int))
+}
+
+/// How long the text is that comes back, or 0 if it was sent.
+fn len_of_returned(out: &Sender[str], text: str) -> usize {
+    out.try_send(text) else back { return back.value().len() }
+    return 0
 }
 
 fn main() {
@@ -16465,16 +16668,16 @@ fn main() {
     let logs = Mutex[[str]].new([])
 
     for i in 0..32 {
-        sync.spawn3(fiber_worker, i, ch.clone_handle(), counter.clone_handle())
+        sync.spawn3(fiber_worker, i, ch.sender.clone_handle(), counter.clone_handle())
     }
-    sync.spawn_os3(os_worker, ch.clone_handle(), logs.clone_handle(), cfg.clone_handle())
+    sync.spawn_os3(os_worker, ch.sender, logs.clone_handle(), cfg.clone_handle())
     for _ in 0..8 {
-        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.clone_handle())
+        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.sender.clone_handle())
     }
 
     let mut received = 0
     while received < 33 {
-        let msg = ch.recv() else { break }
+        let msg = ch.receiver.recv() else { break }
         if msg.len() > 0 {
             received += 1
         }
@@ -16482,29 +16685,31 @@ fn main() {
 
     let mut sum = 0
     for _ in 0..8 {
-        let v = nums.recv() else { break }
+        let v = nums.receiver.recv() else { break }
         sum += v
     }
 
     let all_done = sync.wait_all(10000)
 
-    // Exercise closed-channel failed send drop + unread queued item drop + recursive boxed optional channel.
+    // A text that is dropped because nobody receives any more, one that comes back, two that are still inside, and
+    // a type that contains itself.
     let drop_ch = Channel[str].new(4)
-    let _ = drop_ch.try_send(str("unread-heap-string-one-0123456789"))
-    let _ = drop_ch.try_send(str("unread-heap-string-two-0123456789"))
-    drop_ch.close_channel()
-    let failed_send = drop_ch.send(str("rejected-on-closed-0123456789"))
+    drop_ch.sender.try_send(str("unread-heap-string-one-0123456789")) else { return }
+    drop_ch.sender.try_send(str("unread-heap-string-two-0123456789")) else { return }
+    drop_ch.receiver.close()
+    let failed_send = drop_ch.sender.send(str("rejected-on-closed-0123456789"))
+    let returned = len_of_returned(&drop_ch.sender, str("returned-on-closed-0123456789"))
 
     let node_ch = Channel[Node].new(2)
-    let _ = node_ch.try_send(Node(val: 10, next: Node(val: 20, next: none)))
-    let popped = node_ch.try_recv() else { return }
+    node_ch.sender.try_send(Node(val: 10, next: Node(val: 20, next: none))) else { return }
+    let popped = node_ch.receiver.try_recv() else { return }
     let inner_val = popped.next else { return }
 
     let prev = counter.swap(100)
     counter.set(prev)
     let final_count = counter.with_lock(read_int)
     let final_logs = logs.with_lock(list_len)
-    print(all_done, received, sum, final_count, final_logs, failed_send, popped.val, inner_val.val)
+    print(all_done, received, sum, final_count, final_logs, failed_send, returned, popped.val, inner_val.val)
 }
 "#,
         );
@@ -16516,7 +16721,7 @@ fn main() {
         ir::verify(&module).expect("ir verify failed");
         let c_src = emit_c(&module, &reg);
 
-        let expected = "true 33 288 32 1 false 10 20\n";
+        let expected = "true 33 288 32 1 false 29 10 20\n";
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let c_path = std::env::temp_dir().join(format!("kraken_sync_{}_{id}.c", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();

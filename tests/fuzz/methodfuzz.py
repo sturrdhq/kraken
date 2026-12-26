@@ -2,6 +2,7 @@
 The compiler must find the same mistakes in both. usage: methodfuzz.py <kraken> <out> <seed> <count> [-r run the accepted ones]"""
 import sys,os,re,subprocess,concurrent.futures as cf
 from collections import Counter
+from jobs import JOBS
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','proofs','compare','compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
 from padfuzz import run
@@ -56,7 +57,7 @@ class Two(Kr):
             else: place=kr_place(r[3],r[4],True)+f'[{r[5]}]'; free=s.rhs(let[2],r)
             if r[0]=='move' and t=='m': free='&mut *'+free
         return f"{place}.{f.name}({', '.join(rest)})" if s.m else f"{f.name}({', '.join([free]+rest)})"
-    def full(s): return '\n'.join(s.lines)+'\n'
+    def full(s): return '\n'.join(IMPORTS+s.lines)+'\n'   # some of the structs have a channel in them
 def check(k,f):
     open(f,'w').write(k.full())
     try: c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
@@ -64,7 +65,7 @@ def check(k,f):
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH',c.stderr
     es=list(messages(c.stderr))
     if c.returncode and not es: return 'CRASH','refused without an error '+c.stderr
-    return [(m,k.at.get(int(l))) for m,l in es],c.stderr
+    return [(m,k.at.get(int(l)-len(IMPORTS))) for m,l in es],c.stderr
 def make(sd):
     ast=Gen.whole(sd); same=0; meth=0; fa,fb=f'{OUT}/{sd}_a.kr',f'{OUT}/{sd}_b.kr'
     rfrom={(f.name,how):[n for n,u in f.params] for f in ast.fns for how in('->','fails')}
@@ -91,7 +92,7 @@ def make(sd):
             os.remove(fa); os.remove(fb); return sd,res,same,meth
         both=ga&gb or gb; ast=repair(ast,[(m,n) for m,n in ea+eb if id(n) in both],k)
     return sd,'not finished',same,meth
-with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
+with cf.ThreadPoolExecutor(JOBS) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
 t=Counter(r[1].split('\n')[0][:12] for r in rs); print(dict(t),'|',sum(r[2] for r in rs),'pairs compared,',sum(r[3] for r in rs),'method calls in the final programs')
 for r in rs:
     if r[1] not in('ok','ran','panic','endless loop','not finished'): print(r[0],r[1])

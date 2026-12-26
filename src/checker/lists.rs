@@ -90,6 +90,35 @@ impl<'a> FnChecker<'a> {
         ExprInfo::void()
     }
 
+    /// Checks `xs.reserve(n)`, for a list, a `str` or a map. It adds nothing, but all items can move, as with `push`.
+    pub(super) fn check_reserve(
+        &mut self,
+        (object, recv): (&'a Expr, ExprInfo),
+        place: Option<PlaceInfo>,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        if !place.as_ref().is_some_and(|p| p.mutable && !p.through_immutable_ref) {
+            let found = self.cannot_change(Change::Call("reserve"), place.as_ref(), object.span);
+            self.report(found.with_code("read-only-borrow"));
+        }
+        if let Some(p) = &place {
+            self.check_place_not_locked(p, true, "make room in", span);
+        }
+        if args.len() != 1 || args[0].name.is_some() {
+            self.error("`.reserve(n)` expects 1 positional argument", span);
+            self.check_args(args);
+            return ExprInfo::void();
+        }
+        let locks = self.lock_object(&recv, place.as_ref(), span);
+        self.check_integer(&args[0], "`n`");
+        self.unlock_to(locks);
+        if let Some(p) = &place {
+            self.check_still_free(p, &[], false, args[0].span);
+        }
+        ExprInfo::void()
+    }
+
     /// Checks `xs.extend(&items)`. It copies the items, so `xs` can keep the pointers in them, but none to
     /// `items`. And it can't read its own list, which moves when it grows.
     fn check_extend(
@@ -138,10 +167,14 @@ impl<'a> FnChecker<'a> {
 
     /// Checks the position of an item, which can be any integer. True if it is one.
     pub(super) fn check_position(&mut self, arg: &'a CallArg, what: &str) -> bool {
+        self.check_integer(arg, &format!("{what} index"))
+    }
+
+    fn check_integer(&mut self, arg: &'a CallArg, what: &str) -> bool {
         let mut index = self.check_index_value(&arg.value);
         self.needs_value(&mut index, &arg.value);
         if !index.ty.is_error() && !index.ty.is_int() {
-            self.error(format!("{what} index must be an integer, found `{}`", index.ty), arg.span);
+            self.error(format!("{what} must be an integer, found `{}`", index.ty), arg.span);
         }
         index.ty.is_int()
     }
@@ -152,7 +185,7 @@ impl<'a> FnChecker<'a> {
         let (value_depth, write_depth, borrowed_vars) = if !self.registry.contains_borrow(&ty) {
             (0, usize::MAX, Vec::new())
         } else if let Some(p) = place.filter(|p| p.through_ref) {
-            let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), false);
+            let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), p.place_depth, false);
             (depth, if p.ref_targets.is_empty() { p.write_depth } else { limit }, borrows)
         } else {
             (object.value_depth, object.write_depth, object.borrowed_vars)

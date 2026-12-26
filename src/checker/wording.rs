@@ -149,6 +149,15 @@ pub(super) enum Wanted<'n> {
     Return(Span),
 }
 
+/// `c` or `self.jobs`, as it is written in the program.
+fn simple_place(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Field { object, field } => Some(format!("{}.{}", simple_place(object)?, field.name)),
+        _ => None,
+    }
+}
+
 impl<'a> FnChecker<'a> {
     /// The methods of a struct or enum that can be called here on a value, or else the functions that
     /// can be called on the type itself.
@@ -176,6 +185,28 @@ impl<'a> FnChecker<'a> {
         let own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
         let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
         or_similar(found, name, built_in.chain(own), "defined here")
+    }
+
+    /// The help for programs from before a channel had two ends, where `c.send(1)` was right.
+    pub(super) fn end_of_channel(&self, ty: &Type, channel: &Expr, method: &Ident) -> Option<String> {
+        if self.registry.declared_name(TypeRegistry::named(ty)?) != "std/sync::Channel" {
+            return None;
+        }
+        let channel = simple_place(channel).unwrap_or_else(|| "c".to_string());
+        let name = &method.name;
+        let form = match name.as_str() {
+            "send" | "try_send" | "send_timeout" => format!("`{channel}.sender.{name}(...)`"),
+            "recv" | "try_recv" => format!("`{channel}.receiver.{name}()`"),
+            "recv_timeout" => format!("`{channel}.receiver.{name}(...)`"),
+            "close_channel" => format!("`{channel}.sender.close()`"),
+            "close" => format!("`{channel}.sender.close()` or `{channel}.receiver.close()`"),
+            "clone_handle" => format!(
+                "give the task the one that it needs, `{channel}.sender` or `{channel}.receiver`. For more tasks, both \
+                 have `clone_handle()`, but a receiver waits until every sender is gone"
+            ),
+            _ => return None,
+        };
+        Some(format!("a channel has two ends now: {form}"))
     }
 
     /// `User.create()`, where `User` has no such function.

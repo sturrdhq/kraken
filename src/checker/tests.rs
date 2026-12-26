@@ -154,6 +154,15 @@ fn parts_that_run_sometimes_or_later_are_checked() {
 }
 
 #[test]
+fn if_with_a_variable_is_checked() {
+    let all = programs(include_str!("../../tests/programs/if_let_refused.txt"));
+    assert!(all.len() > 14);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
 fn arms_with_several_values_and_pointers_to_optionals_are_checked() {
     let all = programs(include_str!("../../tests/programs/patterns_refused.txt"));
     let pointers = programs(include_str!("../../tests/programs/optional_refused.txt"));
@@ -3227,5 +3236,45 @@ fn mistakes_come_with_places_and_help() {
         let text = errors.join("\n\n").replace("/no-such-folder/", "");
         let text: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(text.join("\n"), want, "{name}");
+    }
+}
+
+/// A value that ends up pointing into itself is found wherever it is declared: with 0 to 5 parameters in
+/// front of it, and 0 to 6 other variables between it and the pointer to it.
+#[test]
+fn a_pointer_into_itself_is_found_at_every_distance() {
+    let head = r#"
+struct T { a: [&str], b: [str] }
+struct F { a: &mut [&str], b: &[str] }
+fn new_t() -> T { return T(a: [], b: [str("a text that is long enough for the heap")]) }
+fn view(t: &mut T) -> F from t { return F(a: &mut t.a, b: &t.b) }
+fn keep(f: &mut F) { f.a.push(&f.b[0]) }
+"#;
+    let wrong = [
+        "f = view(&mut t)\n keep(&mut f)",
+        "f = view(&mut t)\n let g = &mut f\n keep(g)",
+        "f = F(a: &mut t.a, b: &t.b)\n keep(&mut f)",
+    ];
+    let right = "f = F(a: &mut t.a, b: &other.b)\n keep(&mut f)";
+    for params in 0..6 {
+        for between in 0..7 {
+            let params: Vec<String> = (0..params).map(|i| format!("p{i}: int")).collect();
+            let between: String = (0..between).map(|i| format!(" let v{i} = {i}\n")).collect();
+            let program = |store: &str| {
+                format!(
+                    "{head}fn go({}) {{\n let other = new_t()\n let mut first = new_t()\n let mut f = view(&mut first)\n\
+                     {between} let mut t = new_t()\n {store}\n t.b[0] = str(\"other\")\n print(t.a[0])\n}}\nfn main() {{}}\n",
+                    params.join(", "),
+                )
+            };
+            for store in wrong {
+                let src = program(store);
+                assert_eq!(refused(&src)[0].message, "cannot store a borrow of `t` into `t` itself", "{src}");
+            }
+            let src = program(right);
+            let tokens = lexer::lex(&src).unwrap();
+            let found = check(&parser::parse(&tokens).unwrap());
+            assert!(found.is_ok(), "{:?}\n{src}", found.err());
+        }
     }
 }

@@ -21,15 +21,46 @@ impl<'a> FnChecker<'a> {
 
     /// Keeps `entry` locked until `unlock_to` lets go of it.
     pub(super) fn lock(&mut self, entry: BorrowEntry, in_call: bool) {
-        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call });
+        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call, of_loop: None });
         self.next_lock += 1;
     }
 
-    fn active_locks(&self) -> impl Iterator<Item = &ScopedLock> {
-        let has_ended = |lock: &ScopedLock| {
-            self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
-        };
-        self.scoped_locks.iter().filter(move |lock| !has_ended(lock))
+    /// Locks what the `for` loop goes over that starts now.
+    pub(super) fn lock_for_loop(&mut self, entry: BorrowEntry) {
+        self.lock(entry, false);
+        self.scoped_locks.last_mut().unwrap().of_loop = Some(self.remaining_scopes.len());
+    }
+
+    fn has_ended(&self, lock: &ScopedLock) -> bool {
+        self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
+            || lock.of_loop.is_some_and(|at| self.has_no_next_round(at))
+    }
+
+    /// True if the loop at `at` in `remaining_scopes` surely ends in this round, because the statements after this one
+    /// lead to a `break` or a `return`. Then nothing reads what it goes over any more.
+    fn has_no_next_round(&self, at: usize) -> bool {
+        let uses = self.uses();
+        let search = Search::new(uses, "", &self.skip_spans);
+        let mut jump = None;
+        let mut in_loop = self.remaining_scopes.len();
+        for (i, scope) in self.remaining_scopes.iter().enumerate().skip(at + 1).rev() {
+            if scope.loop_depth.is_some() {
+                // What comes after an inner loop runs next, however that loop ends.
+                jump = None;
+                in_loop = i;
+            } else if jump.is_none()
+                && let Some(end) = uses.end(scope.remaining)
+            {
+                let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| inner.remaining);
+                let passed = inner.chain([&scope.remaining[..=end]]);
+                jump = passed.map(|stmts| search.jump(stmts, false)).max();
+                if jump == Some(Jump::Return) {
+                    return true;
+                }
+            }
+        }
+        // The loop isn't in there any more while a `break` is checked.
+        jump == Some(Jump::Break) || self.remaining_scopes.len() <= at
     }
 
     /// Ends the locks that went through the `&mut` in the variable `id`, because it gets another one.
@@ -52,7 +83,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.active_locks().map(|l| &l.entry);
+        let locks = self.scoped_locks.iter().filter(|lock| !self.has_ended(lock)).map(|lock| &lock.entry);
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -117,13 +148,46 @@ impl<'a> FnChecker<'a> {
         !self.registry.types_behind_mut(self.param_ty(param), path).is_empty()
     }
 
+    /// The type of the variable, or of the new value, that `b` points at.
+    pub(super) fn ty_of_target<'b>(&'b self, b: &'b BorrowEntry) -> &'b Type {
+        b.new_value.as_ref().map_or(&self.vars[b.target].ty, |new| &new.ty)
+    }
+
+    /// How long the variable, or the new value, lives that `b` points at.
+    fn depth_of_target(&self, b: &BorrowEntry) -> usize {
+        b.new_value.as_ref().map_or(self.vars[b.target].declared_depth, |new| new.depth)
+    }
+
+    /// What a pointer to the new value `info` borrows: the value itself, and through it everything that the
+    /// pointers in there lead to.
+    pub(super) fn to_new_value(&self, info: &ExprInfo, mutable: bool, span: Span) -> Vec<BorrowEntry> {
+        let itself = BorrowEntry {
+            target: self.new_values,
+            fields: Vec::new(),
+            deep: true,
+            flat: !self.registry.contains_borrow(&info.ty),
+            from_mut_reborrow: false,
+            through: false,
+            several: false,
+            came_in: None,
+            // When this value closes, it can change the data that the pointers in it lead to. So they can't be
+            // used any longer than the value.
+            in_new: u8::from(self.registry.closing_of(&info.ty).changes()),
+            new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
+            // Nothing else can point at it, so it needs no lock.
+            mutable: false,
+            span,
+        };
+        info.borrowed_vars.iter().map(|b| b.in_new(mutable, span)).chain([itself]).collect()
+    }
+
     /// The types of the data at a borrow.
     pub(super) fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
         match self.stand_in_param(b.target) {
             Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
             Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
             None => {
-                let whole = &self.vars[b.target].ty;
+                let whole = self.ty_of_target(b);
                 let mut found = self.registry.types_at(whole, &b.fields);
                 if matches!(whole, Type::Ref { .. } | Type::StrView)
                     || found.contains(&Type::Unknown)
@@ -166,7 +230,7 @@ impl<'a> FnChecker<'a> {
             return types.iter().any(|t| self.points_into(holder, t));
         }
         // `b` can also stand for the data behind this variable, if it is a pointer.
-        let mut ty = &self.vars[b.target].ty;
+        let mut ty = self.ty_of_target(b);
         loop {
             if self.points_into(holder, ty) {
                 return true;
@@ -414,12 +478,16 @@ impl<'a> FnChecker<'a> {
         id == self.caller_var || self.next_read(id).is_some()
     }
 
+    fn uses(&self) -> &Uses<'a> {
+        self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default())
+    }
+
     /// Where the value that the variable `id` has now is read next.
     fn next_read(&self, id: VarId) -> Option<NextRead> {
         let var = &self.vars[id];
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
-        let uses = self.uses.get_or_init(|| self.body.map(Uses::of).unwrap_or_default());
+        let uses = self.uses();
         let search = Search::new(uses, name, &self.skip_spans);
 
         // Where the value goes if it can't get to the end of a block. The rest of the loop is left out then.
@@ -497,12 +565,12 @@ impl<'a> FnChecker<'a> {
         need_mut: bool,
         ignore_mut_reborrow: bool,
     ) -> Option<ActiveLock> {
-        for lock in self.active_locks() {
+        for lock in &self.scoped_locks {
             let entry = &lock.entry;
             if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
-            if entry.hits(target, fields) && (need_mut || entry.mutable) {
+            if entry.hits(target, fields) && (need_mut || entry.mutable) && !self.has_ended(lock) {
                 return Some(ActiveLock { entry: entry.clone(), in_call: lock.in_call, holder: None });
             }
         }
@@ -741,6 +809,8 @@ impl<'a> FnChecker<'a> {
                         through: false,
                         several: false,
                         came_in: None,
+                        in_new: 0,
+                        new_value: None,
                         mutable,
                         span,
                     },
@@ -759,6 +829,8 @@ impl<'a> FnChecker<'a> {
                         through: false,
                         several: false,
                         came_in: None,
+                        in_new: 0,
+                        new_value: None,
                         mutable,
                         span,
                     },
@@ -784,6 +856,8 @@ impl<'a> FnChecker<'a> {
                         through: true,
                         several: false,
                         came_in: None,
+                        in_new: 0,
+                        new_value: None,
                         mutable,
                         span,
                     },
@@ -805,23 +879,36 @@ impl<'a> FnChecker<'a> {
 
     /// Collects borrows stored INSIDE the data referenced by `targets` (`Place.content` in Lean).
     /// `inside` is the place read through those pointers, so a parameter's data keeps its path.
+    /// `pointer_depth` says how long the data lives that the pointers lead to.
     /// Returns `(content_borrows, max_value_depth, min_write_depth)`.
     pub(super) fn collect_content_borrows(
         &self,
         targets: &[BorrowEntry],
         inside: Option<&PlaceInfo>,
+        pointer_depth: usize,
         mark_deep: bool,
     ) -> (Vec<BorrowEntry>, usize, usize) {
         let mut out = Vec::new();
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         for b in targets {
-            if b.from_mut_reborrow || b.flat {
-                continue;
-            }
             let Some(j) = self.vars.get(b.target) else {
                 continue;
             };
+            if b.in_new > 0 {
+                // What is read is in a new value, and it leads to `b` itself.
+                let depth = match b.points_at_target() {
+                    _ if b.in_new > 1 => pointer_depth,
+                    true => self.depth_of_target(b),
+                    false => j.value_depth,
+                };
+                max_depth = max_depth.max(depth);
+                min_write_depth = min_write_depth.min(self.depth_of_target(b));
+                push_borrow_unique(&mut out, BorrowEntry { in_new: b.in_new - 1, ..b.clone() });
+            }
+            if b.from_mut_reborrow || b.flat {
+                continue;
+            }
             max_depth = max_depth.max(j.value_depth);
             min_write_depth = min_write_depth.min(j.write_depth);
             let content = match inside {
@@ -880,13 +967,19 @@ impl<'a> FnChecker<'a> {
         Some(further)
     }
 
+    /// True if the pointers that lead to `place` say what the data there borrows. A pointer that lives only
+    /// as long as this statement says so if it leads to a new value.
+    pub(super) fn knows_inside(&self, place: &PlaceInfo) -> bool {
+        place.place_depth <= self.block_depth || place.ref_targets.iter().any(BorrowEntry::leads_to_new)
+    }
+
     /// Computes the value-content lifetime depth stored inside `place` (for non-flat `&place`).
     pub(super) fn place_content_depth(&self, place: &PlaceInfo, info: &ExprInfo) -> usize {
-        if !place.through_ref || place.place_depth > self.block_depth {
+        if !place.through_ref || !self.knows_inside(place) {
             info.value_depth
         } else {
             let (_, d, _) =
-                self.collect_content_borrows(&place.ref_targets, Some(place), false);
+                self.collect_content_borrows(&place.ref_targets, Some(place), place.place_depth, false);
             d
         }
     }
@@ -905,12 +998,11 @@ impl<'a> FnChecker<'a> {
         if !place.through_ref {
             return;
         }
-        // Deref of a temporary ref (`(&Pair(a: [&local], b: 0)).a[0]`): keep its temporary borrows & depth.
-        if place.place_depth > self.block_depth {
+        if !self.knows_inside(place) {
             return;
         }
         let (content, depth, wdepth) =
-            self.collect_content_borrows(&place.ref_targets, Some(place), false);
+            self.collect_content_borrows(&place.ref_targets, Some(place), place.place_depth, false);
         info.borrowed_vars = content;
         info.value_depth = depth;
         info.write_depth = if place.ref_targets.is_empty() {
@@ -1153,6 +1245,8 @@ impl<'a> FnChecker<'a> {
                 through: false,
                 several: false,
                 came_in: None,
+                in_new: 0,
+                new_value: None,
                 mutable: true,
                 span: Span::default(),
             });
@@ -1188,7 +1282,8 @@ impl<'a> FnChecker<'a> {
 
     /// The variable that `borrows` point at but that isn't declared at `depth` or further out.
     pub(super) fn short_lived_source(&self, borrows: &[BorrowEntry], depth: usize) -> Option<VarId> {
-        let is_short = |b: &&BorrowEntry| b.points_at_target() && self.vars[b.target].declared_depth > depth;
+        let is_named = |b: &BorrowEntry| b.new_value.is_none() && b.points_at_target();
+        let is_short = |b: &&BorrowEntry| is_named(b) && self.vars[b.target].declared_depth > depth;
         borrows.iter().find(is_short).map(|b| b.target)
     }
 

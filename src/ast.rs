@@ -1,6 +1,7 @@
 use std::fmt::{self, Write};
+use std::sync::{Arc, OnceLock};
 
-use crate::span::Span;
+use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -8,6 +9,8 @@ pub struct Program {
     /// Only in effect for the file they are written in.
     pub imports: Vec<Import>,
     pub items: Vec<Item>,
+    /// Every length in the items that is made of constants, for the checker.
+    pub lengths: Vec<Arc<ConstLen>>,
 }
 
 /// `import "net/http" as web`, `import Client from "http"` or
@@ -267,7 +270,7 @@ pub enum TypeKind {
     List(Box<TypeExpr>),
     Array {
         elem: Box<TypeExpr>,
-        len: usize,
+        len: ArrayLen,
     },
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Ref {
@@ -281,6 +284,100 @@ pub enum TypeKind {
     },
     Optional(Box<TypeExpr>),
     Fn(Box<FnTypeExpr>),
+}
+
+/// The length of an array, in a type or in `[0; 16]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArrayLen {
+    Number(usize),
+    /// All copies of generic code share it, so it is worked out once, and a mistake in it is reported once.
+    Constant(Arc<ConstLen>),
+}
+
+/// A length made of constants, as in `[0; SIZE * 2]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstLen {
+    pub expr: Expr,
+    /// Written by the checker. None inside if it has a mistake.
+    value: OnceLock<Option<usize>>,
+}
+
+/// The most items that an array can have.
+pub const MAX_ARRAY_LEN: usize = 16_777_216;
+
+pub fn array_too_long(len: u128, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("array length `{len}` exceeds the maximum size of {MAX_ARRAY_LEN}"), span)
+}
+
+impl ArrayLen {
+    /// None if it has a mistake, or if the checker didn't work it out yet.
+    pub fn get(&self) -> Option<usize> {
+        match self {
+            Self::Number(len) => Some(*len),
+            Self::Constant(len) => len.value()?,
+        }
+    }
+
+    /// The length in a program without mistakes.
+    pub fn checked(&self) -> usize {
+        self.get().expect("the checker works out every length")
+    }
+}
+
+impl ConstLen {
+    pub fn new(expr: Expr) -> Self {
+        Self { expr, value: OnceLock::new() }
+    }
+
+    /// Forgets what it is in another program, where the constants can be different.
+    pub fn reset(&mut self) {
+        self.value = OnceLock::new();
+    }
+
+    /// None if the checker didn't work it out yet.
+    pub fn value(&self) -> Option<Option<usize>> {
+        self.value.get().copied()
+    }
+
+    pub fn set(&self, len: Option<usize>) {
+        // Already there if the length needs itself, and that was reported.
+        let _ = self.value.set(len);
+    }
+}
+
+impl fmt::Display for ArrayLen {
+    /// The number, or the constants if the checker didn't work it out.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self, self.get()) {
+            (Self::Constant(len), None) => write!(f, "{}", fmt_len(&len.expr)),
+            (_, len) => write!(f, "{}", len.unwrap_or(0)),
+        }
+    }
+}
+
+/// `SIZE * 2`, with `...` for what is rare in a length.
+pub fn fmt_len(expr: &Expr) -> String {
+    let strength = |op: BinaryOp| match op {
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 2,
+        BinaryOp::Add | BinaryOp::Sub => 1,
+        _ => 0,
+    };
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int { value, .. }) => value.to_string(),
+        ExprKind::Ident(name) => name.clone(),
+        ExprKind::Field { object, field } => format!("{}.{}", fmt_len(object), field.name),
+        ExprKind::Index { object, index } => format!("{}[{}]", fmt_len(object), fmt_len(index)),
+        ExprKind::Binary { op, left, right } => {
+            // With brackets around a part, unless it is clear that it comes first.
+            let part = |part: &Expr, least: i32| match part.kind {
+                ExprKind::Binary { op, .. } if strength(op) < least.max(1) => format!("({})", fmt_len(part)),
+                _ => fmt_len(part),
+            };
+            let own = strength(*op);
+            format!("{} {} {}", part(left, own), op.as_str(), part(right, own + 1))
+        }
+        _ => "...".to_string(),
+    }
 }
 
 /// `fn(names: &[str], key: &str) -> &str from names`. What follows the `)` always belongs to the
@@ -338,6 +435,25 @@ pub struct FnTypeParam {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub span: Span,
+}
+
+impl Block {
+    /// The two parts of a block that is written as `if let x = f(); x < 50 { .. }`.
+    pub fn if_let(&self) -> Option<(&Stmt, &Expr)> {
+        if_let(&self.stmts)
+    }
+}
+
+/// The `let` and the `if` of `if let x = f(); x < 50 { .. }`. For the parser, this is a block with both of
+/// them: `{ let x = f(); if x < 50 { .. } }`. Only in the short form, the `if` starts with its condition.
+pub fn if_let(stmts: &[Stmt]) -> Option<(&Stmt, &Expr)> {
+    let [first, Stmt { kind: StmtKind::Expr { expr, .. }, .. }] = stmts else {
+        return None;
+    };
+    let ExprKind::If { cond, .. } = &expr.kind else {
+        return None;
+    };
+    (expr.span.start == cond.span.start).then_some((first, expr))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -480,7 +596,7 @@ pub enum ExprKind {
     List(Vec<Expr>),
     ArrayRepeat {
         value: Box<Expr>,
-        len: usize,
+        len: ArrayLen,
     },
     Map(Vec<(Expr, Expr)>),
     Unary {
@@ -505,6 +621,14 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+    },
+    /// The `let x = value` of `if let x = value { .. }`, which is true if there is a value. It is only ever the
+    /// condition of an `if`, and `x` is only there in the first block.
+    Let {
+        mutable: bool,
+        name: Ident,
+        ty: Option<Box<TypeExpr>>,
+        value: Box<Expr>,
     },
     If {
         cond: Box<Expr>,
@@ -1010,6 +1134,13 @@ fn fmt_block(out: &mut String, block: &Block, indent: usize) {
     }
 }
 
+fn fmt_let(out: &mut String, mutable: bool, name: &Ident, ty: Option<&TypeExpr>, value: &Expr, indent: usize) {
+    let kw = if mutable { "LetMut" } else { "Let" };
+    let ty_str = ty.map(|t| format!(": {}", fmt_type(t))).unwrap_or_default();
+    writeln!(out, "{kw} {}{ty_str} =", name.name).unwrap();
+    fmt_expr(out, value, indent + 1);
+}
+
 fn fmt_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
     pad(out, indent);
     match &stmt.kind {
@@ -1018,15 +1149,7 @@ fn fmt_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             name,
             ty,
             value,
-        } => {
-            let kw = if *mutable { "LetMut" } else { "Let" };
-            let ty_str = ty
-                .as_ref()
-                .map(|t| format!(": {}", fmt_type(t)))
-                .unwrap_or_default();
-            writeln!(out, "{kw} {}{ty_str} =", name.name).unwrap();
-            fmt_expr(out, value, indent + 1);
-        }
+        } => fmt_let(out, *mutable, name, ty.as_ref(), value, indent),
         StmtKind::Assign { target, op, value } => {
             writeln!(out, "Assign ({})", op.as_str()).unwrap();
             fmt_expr(out, target, indent + 1);
@@ -1148,6 +1271,9 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             fmt_expr(out, cond, indent + 1);
             fmt_expr(out, then_expr, indent + 1);
             fmt_expr(out, else_expr, indent + 1);
+        }
+        ExprKind::Let { mutable, name, ty, value } => {
+            fmt_let(out, *mutable, name, ty.as_deref(), value, indent);
         }
         ExprKind::If {
             cond,

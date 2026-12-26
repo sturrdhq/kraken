@@ -5,10 +5,14 @@ O3 mismatch, output mismatch, method/function diff, or compiler crash.
 Normal runtime stops (like `kraken panic: list index out of bounds`) are
 treated as expected stops unless accompanied by a sanitizer or leak error.
 
-A compiler that refuses everything finds no memory bugs either, so each fuzzer
-also fails if no program was accepted.
+A compiler that refuses everything finds no memory bugs either, and a fuzzer whose
+programs all have the same mistake doesn't test anything. So each one also fails
+if it tried fewer programs than it was asked to, or if the compiler accepted a lot
+fewer of them than usual.
 
 Each run starts from a new random seed and prints it. Pass --seed to repeat a run.
+
+Each fuzzer works on 3 programs at the same time. KRAKEN_FUZZ_JOBS=N changes that for all of them, also when one runs alone.
 
 Usage:
     python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick]
@@ -20,6 +24,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,12 +57,23 @@ NORMAL_PANIC_RE = re.compile(
 
 
 def run_cmd(cmd, cwd=None, timeout=600):
+    """Runs a fuzzer. If it takes too long, what it had already printed still counts."""
     t0 = time.time()
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    return p.returncode, p.stdout, p.stderr, time.time() - t0
+    # In a group of its own, so that what it has started ends with it, also when this script is stopped.
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return 1, out, f"it did not end in {timeout} s\n{err}", time.time() - t0
+    except BaseException:
+        os.killpg(p.pid, signal.SIGKILL)
+        raise
+    return p.returncode, out, err, time.time() - t0
 
 
-def check_output_for_failures(name, rc, out, err, extra_checks=None):
+def check_output_for_failures(name, rc, out, err, extra_checks, count):
     problems = []
     if rc != 0:
         problems.append(f"process exited with code {rc}")
@@ -68,9 +84,81 @@ def check_output_for_failures(name, rc, out, err, extra_checks=None):
         if HARD_FAIL_RE.search(line):
             problems.append(line.strip())
 
-    if extra_checks:
-        problems.extend(extra_checks(out))
+    problems.extend(p for p in extra_checks(out) + check_enough(name, out, count) if p not in problems)
+    return problems
 
+
+# For each fuzzer: its summary line, how many programs it writes for each of `count`, and which part of them at least has to be
+# accepted, or compared. That is about a third of what is usual, and more where nearly all of them are.
+# `all` is the number of programs, and `done` of those that say something. `left` are the others, and `counts` has both.
+SOME, RESULTS = r"^(?P<done>\d+) of (?P<all>\d+) ", r"^(?P<counts>\{.*\}) \| \d+ "
+USUAL = {
+    "edgefuzz2": (r"^(?P<all>\d+) programs ", 1, 0),
+    "genfuzz": (r"^(?P<all>\d+) programs ", 1, 0),
+    "flowfuzz": (r"^(?P<done>\d+) ran clean, \d+ refused, (?P<all>\d+) in all$", 1, 0.1),
+    "methodfuzz": (RESULTS, 1, 0.5),
+    "fnfuzz": (RESULTS, 1, 0.5),
+    "fnfits": (r"^(?P<all>\d+) pairs of a function and a type", 1, 0),
+    "padfuzz": (RESULTS, 1, 0.05),
+    "closefuzz": (RESULTS, 1, 0.5),
+    "takefuzz2": (SOME, 40, 0.2),
+    "movefuzz": (SOME, 1, 0.8),
+    "iterfuzz": (SOME, 40, 0.15),
+    "eqfuzz": (SOME, 12, 0.8),
+    "mixfuzz": (SOME, 80, 0.03),
+    # It leaves out programs whose helpers the compiler refuses: 10 seeds gave 257 to 365.
+    "camefuzz": (SOME, 15, 0.03),
+    "listfuzz": (SOME, 12, 0.8),
+    "orderfuzz": (SOME, 80, 0.1),
+    "partfuzz": (SOME, 80, 0.2),
+    "lockfuzz": (SOME, 80, 0.07),
+    "keepfuzz": (SOME, 40, 0.1),
+    "slicefuzz": (SOME, 14, 0.8),
+    "optfuzz": (SOME, 80, 0.2),
+    "whenfuzz": (SOME, 40, 0.25),
+    "choicefuzz": (SOME, 40, 0.2),
+    "bytefuzz": (SOME, 1, 0.5),
+    "fillfuzz": (SOME, 40, 0.5),
+    "crashfuzz": (SOME, 1, 1),
+    # These four and deepfuzz have a limit for the safe programs in their own check.
+    "storefuzz": (SOME, 80, 0),
+    "deepfuzz": (SOME, 40, 0),
+    "forfuzz": (SOME, 60, 0),
+    "newfuzz": (SOME, 80, 0),
+    "libfuzz": (SOME, 80, 0),
+    "jumpfuzz": (SOME, 60, 0.3),
+    "rustfuzz": (SOME, 25, 0.9),
+    "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
+    "callfuzz": (SOME, 100, 0.9),
+    "resultfuzz": (SOME, 30, 0.1),
+    "arrfuzz3_na": (SOME, 1, 0.05),
+    "fuzz2_na": (SOME, 1, 0.04),
+    "mapfuzz3_na": (SOME, 1, 0.1),
+    "takefuzz_na": (SOME, 1, 0.5),
+    "loopfuzz": (r"^(?P<all>\d+) programs; (?P<done>\d+) ok", 1, 1),
+    "recfuzz": (r"^(?P<all>\d+) programs; (?P<done>\d+) ok", 1, 1),
+}
+
+
+def check_enough(name, out, count):
+    """It has tried as many programs as it should, and enough of them say something."""
+    line, each, least = USUAL[name]
+    m = re.search(line, out, re.M)
+    if not m:
+        return ["missing summary line"]
+    found = m.groupdict()
+    if "counts" in found:
+        counts = ast.literal_eval(found["counts"])
+        done, tried = sum(counts.get(k, 0) for k in ("ok", "ran", "panic", "endless loop")), sum(counts.values())
+    else:
+        done = int(found.get("done") or 0)
+        tried = int(found["all"]) if "all" in found else done + int(found["left"])
+    problems = []
+    if tried < each * count:
+        problems.append(f"it tried only {tried} programs, and not {each * count}")
+    # Of a few programs, a good compiler may refuse nearly all by chance.
+    if done < tried * least and (least >= 0.5 or tried >= ENOUGH):
+        problems.append(f"only {done} of {tried} programs say something, and at least {least:.0%} should")
     return problems
 
 
@@ -146,7 +234,7 @@ def check_flowfuzz(out):
 def check_pairs(out):
     """For the fuzzers that write each program twice."""
     problems = []
-    m = re.search(r"^(\{.*\}) \| \d+ pairs compared", out, re.M)
+    m = re.search(r"^(\{.*\}) \| (\d+) pairs compared", out, re.M)
     if not m:
         problems.append("missing summary line")
     else:
@@ -157,6 +245,8 @@ def check_pairs(out):
         elif not accepted:
             # The others cut their programs down until they are accepted.
             problems.append("no program was accepted")
+        if int(m.group(2)) < accepted:
+            problems.append(f"only {m.group(2)} pairs compared in {accepted} programs")
     for line in out.splitlines():
         if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY|EXIT)", line):
             problems.append(line.strip())
@@ -216,16 +306,58 @@ def check_crashes(out):
     return problems
 
 
-def check_stored(out, least=0.5):
-    """For storefuzz.py, which writes three programs for each choice: two safe ones and a wrong one."""
+def check_stored(out, least=0.8):
+    """For forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
     m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
     if not m:
         return ["missing summary line"]
     accepted, safe, refused, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    # About three in four safe programs are accepted, and more than half of the wrong ones have a safe twin that is accepted.
+    # More than nine in ten safe programs are accepted, and a lot fewer mean that the compiler has become stricter by accident. More than
+    # half of the wrong ones have a safe twin that is accepted.
     if accepted < safe * least or refused * 10 < safe:
         problems.append(f"only {accepted} of {safe} safe programs were accepted, and only {refused} wrong ones say something")
+    return problems
+
+
+def check_stores(out):
+    """For storefuzz.py, where about three in four safe programs are accepted."""
+    return check_stored(out, least=0.5)
+
+
+def check_rust(out):
+    """For rustfuzz.py, where every program is right in Rust too, so nearly all of them have to be accepted and print the same."""
+    m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    same, all_, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
+    if same < all_ and not problems or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_jumps(out):
+    """For jumpfuzz.py. About half of its programs are right, and one in a hundred right ones is refused only by Kraken."""
+    m = re.search(r"^(\d+) of (\d+) programs print the same as in Rust, (\d+) are refused by both, (\d+) only by Kraken; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    same, all_, both, only, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z\-]", l)]
+    if same < all_ * 0.3 or both < all_ * 0.1 or only > all_ * 0.05 or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_split(out):
+    """For splitfuzz.py. Each project has 24 programs, and at least a third of them are right."""
+    m = re.search(r"^(\d+) programs accepted and (\d+) refused in the same way in more than one file, (\d+) ran in `kraken test`, (\d+) private names refused; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    accepted, refused, tests, private, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if accepted * 3 < accepted + refused or not tests or not private or bad and not problems:
+        problems.append(m.group(0))
     return problems
 
 
@@ -309,7 +441,7 @@ def main():
     ap.add_argument(
         "--quick",
         action="store_true",
-        help="Small smoke counts (~30s total) to verify every fuzzer runs clean",
+        help="Small smoke counts to verify every fuzzer runs clean. That is about 6 minutes of processor time",
     )
     ap.add_argument(
         "--proof",
@@ -322,6 +454,9 @@ def main():
         help="Keep temporary output directory after running",
     )
     args = ap.parse_args()
+    # Ctrl-C raises an exception already. These two would end this script, and leave the fuzzer running.
+    for stop in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(stop, lambda number, _: sys.exit(128 + number))
 
     kraken = os.path.abspath(args.kraken)
     if not os.path.isfile(kraken):
@@ -344,7 +479,7 @@ def main():
     suite = [
         (
             "edgefuzz2",
-            [py, os.path.join(FUZZ_DIR, "edgefuzz2.py"), kraken, os.path.join(tmp, "edge2"), str(seed), str(cnt(40, 8)), str(cnt(60, 20))],
+            [py, os.path.join(FUZZ_DIR, "edgefuzz2.py"), kraken, os.path.join(tmp, "edge2"), str(seed), str(cnt(40, 8)), "500"],
             check_edgefuzz,
         ),
         (
@@ -387,7 +522,7 @@ def main():
         ),
         (
             "genfuzz",
-            [py, os.path.join(FUZZ_DIR, "genfuzz.py"), kraken, os.path.join(tmp, "gen"), str(seed), str(cnt(40, 8))],
+            [py, os.path.join(FUZZ_DIR, "genfuzz.py"), kraken, os.path.join(tmp, "gen"), str(seed), str(cnt(40, 8)), "500"],
             check_edgefuzz,
         ),
         (
@@ -483,12 +618,42 @@ def main():
         (
             "storefuzz",
             [py, os.path.join(FUZZ_DIR, "storefuzz.py"), kraken, os.path.join(tmp, "store"), str(seed), str(cnt(4, 1))],
-            check_stored,
+            check_stores,
         ),
         (
             "deepfuzz",
             [py, os.path.join(FUZZ_DIR, "deepfuzz.py"), kraken, os.path.join(tmp, "deep"), str(seed), str(cnt(20, 2))],
             check_deep,
+        ),
+        (
+            "forfuzz",
+            [py, os.path.join(FUZZ_DIR, "forfuzz.py"), kraken, os.path.join(tmp, "for"), str(seed), str(cnt(12, 2))],
+            check_stored,
+        ),
+        (
+            "newfuzz",
+            [py, os.path.join(FUZZ_DIR, "newfuzz.py"), kraken, os.path.join(tmp, "new"), str(seed), str(cnt(15, 2))],
+            check_stored,
+        ),
+        (
+            "jumpfuzz",
+            [py, os.path.join(FUZZ_DIR, "jumpfuzz.py"), kraken, os.path.join(tmp, "jump"), str(seed), str(cnt(12, 2))],
+            check_jumps,
+        ),
+        (
+            "libfuzz",
+            [py, os.path.join(FUZZ_DIR, "libfuzz.py"), kraken, os.path.join(tmp, "lib"), str(seed), str(cnt(6, 1))],
+            check_stored,
+        ),
+        (
+            "rustfuzz",
+            [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
+            check_rust,
+        ),
+        (
+            "splitfuzz",
+            [py, os.path.join(FUZZ_DIR, "splitfuzz.py"), kraken, os.path.join(tmp, "split"), str(seed), str(cnt(15, 4))],
+            check_split,
         ),
         (
             "callfuzz",
@@ -531,10 +696,11 @@ def main():
     try:
         for name, cmd, checker in suite:
             rc, out, err, dt = run_cmd(cmd)
-            probs = check_output_for_failures(name, rc, out, err, checker)
+            # The number of programs comes after the seed.
+            probs = check_output_for_failures(name, rc, out, err, checker, int(cmd[cmd.index(str(seed)) + 1]))
             status = "FAIL" if probs else "PASS"
             summary = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "")
-            print(f"[{status}] {name:12s} ({dt:5.1f}s)  {summary[:100]}")
+            print(f"[{status}] {name:12s} ({dt:5.1f}s)  {summary[:100]}", flush=True)
             if probs:
                 failed.append((name, probs, out, err))
 
@@ -547,15 +713,15 @@ def main():
             )
             if rc1 != 0:
                 failed.append((name, [f"generator exited {rc1}: {err1[:300]}"], out1, err1))
-                print(f"[FAIL] {name:12s} ({dt1:5.1f}s)  generator failed")
+                print(f"[FAIL] {name:12s} ({dt1:5.1f}s)  generator failed", flush=True)
                 continue
             rc2, out2, err2, dt2 = run_cmd(
                 [py, os.path.join(TOOLS_DIR, runner_script), kraken, progs_file, out_dir]
             )
-            probs = check_output_for_failures(name, rc2, out2, err2, checker)
+            probs = check_output_for_failures(name, rc2, out2, err2, checker, n)
             status = "FAIL" if probs else "PASS"
             summary = next((l.strip() for l in reversed(out2.splitlines()) if l.strip()), "")
-            print(f"[{status}] {name:12s} ({dt1 + dt2:5.1f}s)  {summary[:100]}")
+            print(f"[{status}] {name:12s} ({dt1 + dt2:5.1f}s)  {summary[:100]}", flush=True)
             if probs:
                 failed.append((name, probs, out2, err2))
 

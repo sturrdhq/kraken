@@ -43,6 +43,7 @@ pub fn sort_by[T](values: &mut [T], before: fn(&T, &T) -> bool) {
     // once with a swap.
     let len = values.len()
     let mut order: [usize] = []
+    order.reserve(len)
     for i in 0..len { order.push(i) }
     let mut joined = order.copy()
     let mut size: usize = 1

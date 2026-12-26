@@ -264,14 +264,11 @@ fn main() {
 //> 1
 
 === borrow-checker-lifetime-error-46471.rs
-# A block has no value in Kraken, so it assigns the pointer to `y`.
 fn main() {
-    let mut a = 1
-    let mut y = &mut a
-    let mut z = 0       //+
-    {
-        let mut z = 0   //-
-        y = &mut z      //= E0597 cannot assign a shorter-lived borrow into `y`
+    let mut z = 0           //+
+    let y = {               //= E0597 block result borrows data that is dropped at the end of this block | cannot borrow a temporary value
+        let mut z = 0       //-
+        &mut z
     }
     print(*y)
 }
@@ -765,8 +762,8 @@ fn main() {
 
 === borrowck-borrow-from-owned-ptr.rs
 === borrowck-borrow-from-stack-variable.rs
-# The two originals differ only in the Box around `foo`. Kraken has no pattern for a struct, so `borrow_both_mut_pattern`
-# is left out, and `var_and_pattern` takes the second pointer without one.
+# The two originals differ only in the Box around `foo`. Kraken has no pattern for a struct, so
+# `borrow_both_mut_pattern` is left out, and `var_and_pattern` takes the second pointer without one.
 struct Foo { bar1: Bar, bar2: Bar }
 struct Bar { int1: int, int2: int }
 
@@ -1905,3 +1902,3885 @@ fn main() {
     print(b.n)
 }
 //> 1
+
+=== borrowck-issue-48962.rs
+# With a struct instead of the tuple.
+struct Node { elem: int, next: Node? }
+struct Two { a: int, b: int }
+
+fn a() {
+    let mut node = Node(elem: 5, next: none)
+    let src = &mut node
+    let moved = src         //-
+    src.next = none         //= E0382 `src` was already moved
+    print(src.elem)         //+
+}
+
+fn b() {
+    let mut two = Two(a: 22, b: 44)
+    let src = &mut two
+    let moved = src         //-
+    src.a = 66              //= E0382 `src` was already moved
+    print(src.a)            //+
+}
+
+fn main() {
+    a()
+    b()
+}
+//> 5
+//> 66
+
+=== borrowck-lend-args.rs
+# Kraken has no Box, so `borrow_from_arg_copy` would be the same as the first function.
+fn borrow(v: &int) {
+    print(*v)
+}
+
+fn borrow_from_arg_imm_ref(v: int) {
+    borrow(&v)
+}
+
+fn borrow_from_arg_mut_ref(v: &mut int) {
+    borrow(&*v)
+}
+
+fn main() {
+    borrow_from_arg_imm_ref(1)
+    let mut n = 2
+    borrow_from_arg_mut_ref(&mut n)
+}
+//> 1
+//> 2
+
+=== borrowck-lend-flow-if.rs
+# Kraken has no Box: `v` is a list.
+fn borrow_mut(v: &mut [int]) {
+    v.push(4)
+}
+
+fn pre_freeze_cond(cond: bool) {
+    let u = [0]
+    let mut v = [3]
+    let mut w = &u
+    if cond { w = &v }
+    print(w)                //+
+    borrow_mut(&mut v)      //= E0502 cannot mutably borrow `v` while it is borrowed
+    print(w)                //-
+}
+
+fn pre_freeze_else(cond: bool) {
+    let u = [0]
+    let mut v = [3]
+    let mut w = &u
+    if cond {
+        w = &v
+    } else {
+        borrow_mut(&mut v)
+    }
+    print(w)
+}
+
+fn main() {
+    pre_freeze_cond(true)
+    pre_freeze_else(true)
+    pre_freeze_else(false)
+}
+//> [3]
+//> [3]
+//> [0]
+
+=== borrowck-lend-flow-loop.rs
+# Kraken has no Box: `v` is a list. Without the two functions that call a closure in a loop. The loops end here.
+fn borrow(v: &[int]) {
+    print(v)
+}
+
+fn borrow_mut(v: &mut [int]) {
+    v.push(5)
+}
+
+fn loop_overarching_alias_mut() {
+    let mut v = [3]
+    let x = &mut v
+    x.push(1)
+    for _ in 0..2 { borrow(&v) }
+}
+
+fn block_overarching_alias_mut() {
+    let mut v = [3]
+    let x = &mut v
+    for _ in 0..1 {
+        borrow(&*x)         //+
+        borrow(&v)          //! E0502 cannot borrow `v` while it is mutably borrowed
+    }
+    *x = [5]
+}
+
+fn loop_aliased_mut() {
+    let mut v = [3]
+    let w = [4]
+    let mut x = &w
+    for _ in 0..2 {
+        x = &w              //+
+        borrow_mut(&mut v)  //= E0502 cannot mutably borrow `v` while it is borrowed
+        print(x)
+        x = &v
+    }
+}
+
+fn while_aliased_mut(rounds: int) {
+    let mut v = [3]
+    let w = [4]
+    let mut x = &w
+    let mut n = 0
+    while n < rounds {
+        x = &w              //+
+        borrow_mut(&mut v)  //= E0502 cannot mutably borrow `v` while it is borrowed
+        print(x)
+        x = &v
+        n += 1
+    }
+}
+
+fn loop_aliased_mut_break() {
+    let mut v = [3]
+    let w = [4]
+    let mut x = &w
+    while true {
+        borrow_mut(&mut v)
+        x = &v
+        break
+    }
+    print(x)
+    borrow_mut(&mut v)
+}
+
+fn while_aliased_mut_break(cond: bool) {
+    let mut v = [3]
+    let w = [4]
+    let mut x = &w
+    while cond {
+        borrow_mut(&mut v)
+        x = &v
+        break
+    }
+    print(x)
+    borrow_mut(&mut v)
+}
+
+fn while_aliased_mut_cond(cond: bool, cond2: bool) {
+    let mut v = [3]
+    let mut w = [4]
+    let mut x = &mut w
+    let mut n = 0
+    while cond {
+        x.push(1)
+        x = &mut w              //+
+        borrow(&v)              //= E0502 cannot borrow `v` while it is mutably borrowed
+        if cond2 { x = &mut v }
+        n += 1
+        if n > 1 { return }
+    }
+}
+
+fn main() {
+    loop_overarching_alias_mut()
+    block_overarching_alias_mut()
+    loop_aliased_mut()
+    while_aliased_mut(1)
+    loop_aliased_mut_break()
+    while_aliased_mut_break(false)
+    while_aliased_mut_cond(true, true)
+}
+//> [3, 1]
+//> [3, 1]
+//> [3]
+//> [4]
+//> [4]
+//> [4]
+//> [3, 5]
+//> [4]
+//> [3]
+//> [3, 1]
+
+=== borrowck-lend-flow-match.rs
+enum Maybe { Nothing, Some([int]) }
+
+fn separate_arms(first: Maybe) {
+    let mut x = first
+    when &x {
+        Nothing { x = Maybe.Some([0]) }
+        Some(r) {
+            print(r)                    //+
+            x = Maybe.Some([1])         //= E0506 cannot reassign `x` while it is borrowed
+            print(r)                    //-
+        }
+    }
+    print(x)
+}
+
+fn main() {
+    separate_arms(Maybe.Nothing)
+    separate_arms(Maybe.Some([5]))
+}
+//> Some([0])
+//> [5]
+//> Some([1])
+
+=== borrowck-lend-flow.rs
+fn borrow_mut(v: &mut [int]) {
+    v.push(4)
+}
+
+fn pre_freeze() {
+    let mut v = [3]
+    let w = &v
+    print(w)                //+
+    borrow_mut(&mut v)      //= E0502 cannot mutably borrow `v` while it is borrowed
+    print(w)                //-
+}
+
+fn post_freeze() {
+    let mut v = [3]
+    borrow_mut(&mut v)
+    let w = &v
+    print(w)
+}
+
+fn main() {
+    pre_freeze()
+    post_freeze()
+}
+//> [3]
+//> [3, 4]
+
+=== borrowck-loan-blocks-move-cc.rs
+# The closure of the original is a named function here, and gets `v` as an argument. The two functions of the original
+# are the same.
+import "std/sync"
+
+fn show(v: [int]) {
+    print("v =", v)
+}
+
+fn box_imm() {
+    let v = [3]
+    let w = &v
+    print(w)                //+
+    sync.spawn1(show, v)    //= E0505 cannot move `v` while it is borrowed
+    print(w)                //-
+    sync.wait_all(5000)
+}
+
+fn main() {
+    box_imm()
+}
+//> [3]
+//> v = [3]
+
+=== borrowck-loan-blocks-move.rs
+fn take(v: [int]) {
+    print("taken", v)
+}
+
+fn box_imm() {
+    let v = [3]
+    let w = &v
+    print(w)            //+
+    take(v)             //= E0505 cannot move `v` while it is borrowed
+    print(w)            //-
+}
+
+fn main() {
+    box_imm()
+}
+//> [3]
+//> taken [3]
+
+=== borrowck-loan-of-static-data-issue-27616.rs
+# The original does it with a text that lives forever.
+fn evil(s: &mut str) {
+    let alias = &mut *s
+    let inner = &*alias
+    print(inner)            //+
+    *s = str("")            //= E0506 cannot mutate `s` while it is borrowed
+    print(inner)            //-
+}
+
+fn main() {
+    let mut text = str("hello, a longer text")
+    evil(&mut text)
+    print(text.len())
+}
+//> hello, a longer text
+//> 0
+
+=== borrowck-loan-rcvr.rs
+# Without `blockm`, which gets a closure.
+struct Point {
+    x: int
+    y: int
+
+    fn impurem(&self) {
+        print(self.x, self.y)
+    }
+}
+
+fn b() {
+    let mut p = Point(x: 3, y: 4)
+    let l = &mut p
+    l.x += 1                //+
+    p.impurem()             //= E0502 cannot borrow `p` while it is mutably borrowed
+    l.x += 1                //-
+}
+
+fn main() {
+    b()
+}
+//> 4 4
+
+=== borrowck-local-borrow-outlives-fn.rs
+# In the original the result lives forever. Here `old` is the source.
+fn cplusplus_mode(x: int, old: &int) -> &int {
+    return &x           //! E0515 cannot return a borrow of local variable `x`
+    print(x)            //+
+    return old          //+
+}
+
+fn main() {
+    print(*cplusplus_mode(1, &2))
+}
+//> 1
+//> 2
+
+=== borrowck-local-borrow-with-panic-outlives-fn.rs
+# Without the crash at the end.
+struct Two { a: int, b: int }
+
+fn cplusplus_mode_exceptionally_unsafe(x: &mut (&mut int) from y, y: &mut int) {
+    let mut z = Two(a: 0, b: 0)
+    *x = &mut z.b           //! E0597 cannot assign a shorter-lived borrow into `x`
+    z.b = 1                 //+
+    *y = z.b                //+
+    *x = y                  //+
+}
+
+fn main() {
+    let mut n = 3
+    let mut m = 4
+    let mut p = &mut n
+    cplusplus_mode_exceptionally_unsafe(&mut p, &mut m)
+    print(*p)
+}
+//> 1
+
+=== borrowck-local-borrow.rs
+# Without the crash at the end.
+fn main() {
+    let x = 2
+    let y = &x
+    print(*y)
+}
+//> 2
+
+=== borrowck-match-already-borrowed.rs
+# Rust names each pattern with a value too: 4 errors for these 2 mistakes.
+enum Foo { A(int), B }
+
+fn match_enum() {
+    let mut foo = Foo.B
+    let p = &mut foo
+    *p = Foo.A(2)           //+
+    when foo {              //= E0503 cannot match on `foo` while it is mutably borrowed
+        B { print("b") }
+        A(x) { print(x) }
+    }
+    *p = Foo.B              //-
+}
+
+fn main() {
+    match_enum()
+    let mut x = 1
+    let r = &mut x
+    *r = 2                  //+
+    let y = x + 1           //= E0503 cannot use `x` while it is mutably borrowed
+    *r = 3                  //-
+    print(y)
+}
+//> 2
+//> 3
+
+=== borrowck-match-binding-is-assignment.rs
+# Without the 4 patterns that Kraken doesn't have.
+enum E { Foo(int) }
+
+fn main() {
+    when E.Foo(1) {
+        Foo(x) {
+            x += 1                  //! E0384 cannot assign to `x` because it is not mutable
+            let mut y = x           //+
+            y += 1                  //+
+            print(y)                //+
+        }
+    }
+}
+//> 2
+
+=== borrowck-move-error-with-note.rs
+# Rust names a `match` with several moves once, and Kraken too. Without the pattern for a struct.
+enum Foo {
+    Foo1(str, str)
+    Foo2(str)
+    Foo3
+}
+
+fn blah() {
+    let first = Foo.Foo1(str("1"), str("2"))
+    let f = &first
+    when *f {                       //! E0507 cannot move `Foo` through a pointer
+    when f {                        //+
+        Foo1(num1, num2) { print(num1, num2) }
+        Foo2(num) { print(num) }
+        Foo3 { }
+    }
+}
+
+struct S {
+    f: str
+    g: str
+
+    auto fn close(self) {
+        print("closed", self.f)
+    }
+}
+
+fn move_in_match() {
+    let s = S(f: str("foo"), g: str("bar"))
+    let g = s.g                     //! E0509 cannot move a field out of `S` because it has `auto fn close(self)`
+    let g = &s.g                    //+
+    print(g)
+}
+
+struct A { a: str }
+
+fn free[T](_x: T) { }
+
+fn blah2() {
+    let first = A(a: str("a"))
+    let a = &first
+    let n = a.a                     //! E0507 cannot move `str` through a pointer
+    let n = a.a.copy()              //+
+    print(n)
+    free(n)
+}
+
+fn main() {
+    blah()
+    move_in_match()
+    blah2()
+}
+//> 1 2
+//> bar
+//> closed foo
+//> a
+
+=== borrowck-move-from-subpath-of-borrowed-path.rs
+struct Boxed { inner: [int] }
+
+fn main() {
+    let a = Boxed(inner: [2])
+    let b = &a
+    print(b)                //+
+    let z = a.inner         //= E0505 cannot move `a.inner` while it is borrowed
+    print(b)                //-
+    print(z)
+}
+//> Boxed(inner: [2])
+//> [2]
+
+=== borrowck-move-in-irrefut-pat.rs
+# The three mistakes differ only in where the pattern stands. Kraken has no such patterns.
+fn arg_item(x: &str) {
+    let y: str = *x         //! E0507 cannot move `str` through a pointer
+    let y = x.copy()        //+
+    print(y)
+}
+
+fn main() {
+    arg_item(&str("hi"))
+}
+//> hi
+
+=== borrowck-move-mut-base-ptr.rs
+fn foo(t0: &mut int) {
+    let p = &*t0
+    print(*p)               //+
+    let t1 = t0             //= E0505 cannot move `t0` while it is borrowed
+    *t1 = 22
+    print(*p)               //-
+}
+
+fn main() {
+    let mut n = 1
+    foo(&mut n)
+    print(n)
+}
+//> 1
+//> 22
+
+=== borrowck-move-out-of-overloaded-auto-deref.rs
+import "std/sync"
+
+struct Items {
+    v: [int]
+
+    fn sum(self) -> int {
+        let mut n = 0
+        for x in self.v { n += x }
+        return n
+    }
+}
+
+fn main() {
+    let x = sync.shared(Items(v: [1, 2]))
+    print(x.get().sum())            //! E0507 `.sum()` takes `self` by value, not a borrow
+    print(x.get().copy().sum())     //+
+}
+//> 3
+
+=== borrowck-move-out-of-overloaded-deref.rs
+import "std/sync"
+
+fn main() {
+    let s = sync.shared(str("hi"))
+    let x: str = *s.get()           //! E0507 cannot move `str` through a pointer
+    let x = s.get().copy()          //+
+    print(x)
+}
+//> hi
+
+=== borrowck-move-out-of-struct-with-dtor.rs
+=== borrowck-move-out-of-tuple-struct-with-dtor.rs
+# The three mistakes in each original differ only in where the pattern stands.
+struct S {
+    f: str
+
+    auto fn close(self) {
+        print("closed", self.f)
+    }
+}
+
+fn move_in_let() {
+    let s = S(f: str("foo"))
+    let f = s.f             //! E0509 cannot move a field out of `S` because it has `auto fn close(self)`
+    let f = s.f.copy()      //+
+    print(f)
+}
+
+fn main() {
+    move_in_let()
+}
+//> foo
+//> closed foo
+
+=== borrowck-move-subcomponent.rs
+struct S { x: [int] }
+
+fn f[T](x: T) {
+    print(x)
+}
+
+fn main() {
+    let a = S(x: [1])
+    let pb = &a
+    f(pb)                   //+
+    let ax = a.x            //= E0505 cannot move `a.x` while it is borrowed
+    f(pb)                   //-
+    print(ax)
+}
+//> S(x: [1])
+//> [1]
+
+=== borrowck-multiple-borrows-interior-boxes.rs
+struct Foo { left: Foo?, right: Foo? }
+
+fn test(f: &mut Foo) -> int {
+    let left = &mut f.left else { return 0 }
+    let right = &mut f.right else { return 1 }
+    right.left = none
+    let l = &mut left.left else { return 2 }
+    let r = &mut left.right else { return 3 }
+    l.left = none
+    r.right = none
+    return 4
+}
+
+fn main() {
+    let mut f = Foo(left: Foo(left: none, right: none), right: Foo(left: none, right: none))
+    print(test(&mut f))
+}
+//> 2
+
+=== borrowck-mut-addr-of-imm-var.rs
+fn main() {
+    let x = 3               //-
+    let mut x = 3           //+
+    let y = &mut x          //= E0596 cannot borrow `x` as `&mut` because it is not mutable
+    *y = 5
+    print(*y)
+}
+//> 5
+
+=== borrowck-mut-borrow-linear-errors.rs
+# Each of the three lines is a mistake because of the next round of the loop.
+fn main() {
+    let mut x = 1
+    let mut addr: [&mut int] = []       //-
+    for n in 1..4 {
+        let mut addr: [&mut int] = []   //+
+        if n == 1 {
+            addr.push(&mut x)           //= E0499 cannot mutably borrow `x` while it is mutably borrowed
+        } else if n == 2 {
+            addr.push(&mut x)           //= E0499 cannot mutably borrow `x` while it is mutably borrowed
+        } else {
+            addr.push(&mut x)           //= E0499 cannot mutably borrow `x` while it is mutably borrowed
+        }
+        *addr[0] += 1                   //+
+    }
+    print(x)                            //+
+}
+//> 4
+
+=== borrowck-mut-borrow-of-mut-base-ptr.rs
+fn foo(a: &mut int) {
+    let mut t0 = a
+    let p = &*t0
+    print(*p)               //+
+    let t2 = &mut t0        //= E0502 cannot mutably borrow `t0` while it is borrowed
+    **t2 += 1
+    print(*p)               //-
+}
+
+fn bar(a: &mut int) {
+    let mut t0 = a
+    let p = &mut *t0
+    *p += 1                 //+
+    let t2 = &mut t0        //= E0499 cannot mutably borrow `t0` while it is mutably borrowed
+    **t2 += 1
+    *p += 1                 //-
+}
+
+fn main() {
+    let mut n = 1
+    foo(&mut n)
+    bar(&mut n)
+    print(n)
+}
+//> 1
+//> 4
+
+=== borrowck-mut-slice-of-imm-vec.rs
+fn write(v: &mut [int]) {
+    v[0] += 1
+}
+
+fn main() {
+    let v = [1, 2, 3]               //-
+    let mut v = [1, 2, 3]           //+
+    write(&mut v)                   //= E0596 cannot borrow `v` as `&mut` because it is not mutable
+    print(v)
+}
+//> [2, 2, 3]
+
+=== borrowck-mut-uniq.rs
+# `iter_ints` gets a named function instead of a closure.
+struct Ints { sum: int, values: [int] }
+
+fn add_int(x: &mut Ints, v: int) {
+    x.sum += v
+    let mut values = replace(&mut x.values, [])
+    values.push(v)
+    x.values = values
+}
+
+fn iter_ints(x: &Ints, f: fn(&int) -> bool) -> bool {
+    for v in &x.values {
+        if !f(&v) { return false }
+    }
+    return true
+}
+
+fn show(i: &int) -> bool {
+    print("int =", *i)
+    return true
+}
+
+fn main() {
+    let mut ints = Ints(sum: 0, values: [])
+    add_int(&mut ints, 22)
+    add_int(&mut ints, 44)
+    let _ = iter_ints(&ints, show)
+    print(ints)
+}
+//> int = 22
+//> int = 44
+//> Ints(sum: 66, values: [22, 44])
+
+=== borrowck-mut-vec-as-imm-slice.rs
+fn want_slice(v: &[int]) -> int {
+    let mut sum = 0
+    for i in v { sum += i }
+    return sum
+}
+
+fn has_mut_vec(v: [int]) -> int {
+    return want_slice(&v)
+}
+
+fn main() {
+    print(has_mut_vec([1, 2, 3]))
+}
+//> 6
+
+=== borrowck-no-cycle-in-exchange-heap.rs
+struct Node { a: Cycle? }
+enum Cycle { Of(Node), Empty }
+
+fn main() {
+    let mut x = Cycle.Of(Node(a: Cycle.Empty))
+    when &mut x {
+        Of(y) {
+            y.a = x                 //! E0505 cannot use `x` while it is mutably borrowed
+            y.a = Cycle.Of(Node(a: none))       //+
+        }
+        Empty { }
+    }
+    print(x)                        //+
+}
+//> Of(Node(a: Of(Node(a: none))))
+
+=== borrowck-partial-reinit-1.rs
+# Without the struct that has no names for its fields.
+struct Test {
+    n: int
+
+    auto fn close(self) {
+        print("dropping", self.n)
+    }
+}
+
+struct Test2 {
+    b: Test?
+
+    auto fn close(self) { }
+}
+
+fn drop[T](_x: T) { }
+
+fn stuff() {
+    let mut t = Test2(b: none)
+    let u = Test(n: 1)
+    drop(t)                         //-
+    t.b = u                         //= E0382 `t` was already moved
+}
+
+fn main() {
+    stuff()
+}
+//> dropping 1
+
+=== borrowck-partial-reinit-2.rs
+# A struct that can contain itself can't have an `auto fn close` in Kraken.
+struct Test {
+    a: int
+    b: Test?
+}
+
+fn stuff() {
+    let mut t = Test(a: 1, b: none)
+    let u = Test(a: 2, b: t)                    //-
+    let u = Test(a: 2, b: none)                 //+
+    t.b = u                                     //= E0382 `t` was already moved
+    print("done")
+}
+
+fn main() {
+    stuff()
+    print("Hello, world!")
+}
+//> done
+//> Hello, world!
+
+=== borrowck-partial-reinit-3.rs
+struct Test {
+    f: int
+
+    auto fn close(self) {
+        print("closed", self.f)
+    }
+}
+
+struct Two { a: Test, b: Test }
+
+fn drop[T](_x: T) { }
+
+fn main() {
+    let mut x = Two(a: Test(f: 2), b: Test(f: 4))
+    drop(x.a)                       //-
+    x.a.f = 3                       //= E0382 cannot assign to `x.a.f` because `x.a` was moved
+}
+//> closed 3
+//> closed 4
+
+=== borrowck-pat-enum.rs
+fn match_ref(v: int?) -> int {
+    let i = &v else { return 0 }
+    return i
+}
+
+fn match_ref_unused(v: int?) {
+    if v != none { print("some") }
+}
+
+fn impure(i: int) {
+    print(i)
+}
+
+fn match_imm_reg(v: &(int?)) {
+    let i = v else { return }
+    impure(i)
+}
+
+fn match_mut_reg(v: &mut (int?)) {
+    let i = &*v else { return }
+    impure(i)
+}
+
+fn main() {
+    print(match_ref(1), match_ref(none))
+    match_ref_unused(2)
+    let mut n: int? = 3
+    match_imm_reg(&n)
+    match_mut_reg(&mut n)
+}
+//> 1 0
+//> some
+//> 3
+//> 3
+
+=== borrowck-pat-reassign-binding.rs
+# With a list in it: Kraken copies a number out of the enum, so nothing would be borrowed.
+enum Maybe { Nothing, Some([int]) }
+
+fn change(first: Maybe) {
+    let mut x = first
+    when &x {
+        Nothing { x = Maybe.Some([0]) }
+        Some(i) {
+            let next = [i[0] + 1]
+            print(i)                    //+
+            x = Maybe.Some(next)        //= E0506 cannot reassign `x` while it is borrowed
+            print(i)                    //-
+        }
+    }
+    print(x)
+}
+
+fn in_one_line(first: Maybe) {
+    let mut x = first
+    when &x {
+        Nothing { }
+        Some(i) {
+            x = Maybe.Some([i[0] + 1])      //! OK cannot reassign `x` while it is borrowed
+            let next = [i[0] + 1]           //+
+            x = Maybe.Some(next)            //+
+        }
+    }
+    print(x)
+}
+
+fn main() {
+    change(Maybe.Nothing)
+    change(Maybe.Some([5]))
+    in_one_line(Maybe.Some([7]))
+}
+//> Some([0])
+//> [5]
+//> Some([6])
+//> Some([8])
+
+=== borrowck-pat-reassign-no-binding.rs
+enum Maybe { Nothing, Some(int) }
+
+fn main() {
+    let mut x = Maybe.Nothing
+    when &x {
+        Nothing { x = Maybe.Some(0) }
+        Some(_) { }
+    }
+    print(x)
+}
+//> Some(0)
+
+=== borrowck-reborrow-from-mut.rs
+# Without the function with a pattern for a struct.
+struct Bar { int1: int, int2: int }
+struct Foo { bar1: Bar, bar2: Bar }
+
+fn use_mut(x: &mut Bar) {
+    x.int1 += 1
+}
+
+fn use_int(x: &mut int) {
+    *x += 1
+}
+
+fn borrow_same_field_twice_mut_mut(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1
+    use_mut(bar1)                   //+
+    let bar2 = &mut foo.bar1        //= E0499 cannot mutably borrow `foo.bar1` while it is mutably borrowed
+    use_mut(bar1)                   //-
+    use_mut(bar2)                   //+
+}
+
+fn borrow_same_field_twice_mut_imm(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1
+    use_mut(bar1)                   //+
+    let bar2 = &foo.bar1            //= E0502 cannot borrow `foo.bar1` while it is mutably borrowed
+    use_mut(bar1)                   //-
+    print(bar2)                     //+
+}
+
+fn borrow_same_field_twice_imm_mut(foo: &mut Foo) {
+    let bar1 = &foo.bar1
+    print(bar1)                     //+
+    let bar2 = &mut foo.bar1        //= E0502 cannot mutably borrow `foo.bar1` while it is borrowed
+    print(bar1)                     //-
+    use_mut(bar2)                   //+
+}
+
+fn borrow_same_field_twice_imm_imm(foo: &mut Foo) {
+    let bar1 = &foo.bar1
+    let bar2 = &foo.bar1
+    print(bar1, bar2)
+}
+
+fn borrow_both_mut(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1
+    let bar2 = &mut foo.bar2
+    use_mut(bar1)
+    use_mut(bar2)
+}
+
+fn borrow_mut_and_base_imm(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1.int1
+    use_int(bar1)                   //+
+    let foo1 = &foo.bar1            //!1 E0502 cannot borrow `foo.bar1` while it is mutably borrowed
+    let foo2 = &*foo                //!2 E0502 cannot borrow `foo` while it is mutably borrowed
+    use_int(bar1)                   //-1
+    use_int(bar1)                   //-2
+}
+
+fn borrow_mut_and_base_mut(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1.int1
+    use_int(bar1)                   //+
+    let foo1 = &mut foo.bar1        //= E0499 cannot mutably borrow `foo.bar1` while it is mutably borrowed
+    use_int(bar1)                   //-
+    use_mut(foo1)                   //+
+}
+
+fn borrow_mut_and_base_mut2(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1.int1
+    use_int(bar1)                   //+
+    let foo2 = &mut *foo            //= E0499 cannot mutably borrow `foo` while it is mutably borrowed
+    use_int(bar1)                   //-
+    use_mut(&mut foo2.bar1)         //+
+}
+
+fn borrow_imm_and_base_mut(foo: &mut Foo) {
+    let bar1 = &foo.bar1.int1
+    print(*bar1)                    //+
+    let foo1 = &mut foo.bar1        //= E0502 cannot mutably borrow `foo.bar1` while it is borrowed
+    print(*bar1)                    //-
+    use_mut(foo1)                   //+
+}
+
+fn borrow_imm_and_base_mut2(foo: &mut Foo) {
+    let bar1 = &foo.bar1.int1
+    print(*bar1)                    //+
+    let foo2 = &mut *foo            //= E0502 cannot mutably borrow `foo` while it is borrowed
+    print(*bar1)                    //-
+    use_mut(&mut foo2.bar1)         //+
+}
+
+fn borrow_imm_and_base_imm(foo: &mut Foo) {
+    let bar1 = &foo.bar1.int1
+    let foo1 = &foo.bar1
+    let foo2 = &*foo
+    print(*bar1, foo1.int1, foo2.bar1.int1)
+}
+
+fn borrow_mut_and_imm(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1
+    let foo1 = &foo.bar2
+    use_mut(bar1)
+    print(foo1)
+}
+
+fn borrow_mut_from_imm(foo: &Foo) {         //-
+fn borrow_mut_from_imm(foo: &mut Foo) {     //+
+    let bar1 = &mut foo.bar1                //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    use_mut(bar1)                           //+
+}
+
+fn borrow_long_path_both_mut(foo: &mut Foo) {
+    let bar1 = &mut foo.bar1.int1
+    let foo1 = &mut foo.bar2.int2
+    use_int(bar1)
+    use_int(foo1)
+}
+
+fn main() {
+    let mut foo = Foo(bar1: Bar(int1: 0, int2: 0), bar2: Bar(int1: 0, int2: 0))
+    borrow_same_field_twice_mut_mut(&mut foo)
+    borrow_same_field_twice_mut_imm(&mut foo)
+    borrow_same_field_twice_imm_mut(&mut foo)
+    borrow_same_field_twice_imm_imm(&mut foo)
+    borrow_both_mut(&mut foo)
+    borrow_mut_and_base_imm(&mut foo)
+    borrow_mut_and_base_mut(&mut foo)
+    borrow_mut_and_base_mut2(&mut foo)
+    borrow_imm_and_base_mut(&mut foo)
+    borrow_imm_and_base_mut2(&mut foo)
+    borrow_imm_and_base_imm(&mut foo)
+    borrow_mut_and_imm(&mut foo)
+    borrow_mut_from_imm(&mut foo)
+    borrow_long_path_both_mut(&mut foo)
+    print(foo)
+}
+//> Bar(int1: 3, int2: 0)
+//> Bar(int1: 3, int2: 0)
+//> Bar(int1: 4, int2: 0) Bar(int1: 4, int2: 0)
+//> 10
+//> 11
+//> 12 12 12
+//> Bar(int1: 1, int2: 0)
+//> Foo(bar1: Bar(int1: 15, int2: 0), bar2: Bar(int1: 1, int2: 1))
+
+=== borrowck-reborrow-from-shorter-lived-andmut.rs
+# Rust refuses the function: its result says that it has nothing to do with `p`. In Kraken `from p.pointer` says what
+# the result borrows, so the function is right, and the mistake is in `main`.
+struct S { pointer: &mut int }
+
+fn copy_borrowed_ptr(p: &mut S) -> S from p.pointer {
+    return S(pointer: &mut *p.pointer)
+}
+
+fn main() {
+    let mut x = 1
+    {
+        let mut y = S(pointer: &mut x)
+        let z = copy_borrowed_ptr(&mut y)
+        *z.pointer += 1         //+
+        *y.pointer += 1         //= - cannot use `y.pointer` while it is mutably borrowed
+        *z.pointer += 1         //-
+    }
+    print(x)
+}
+//> 3
+
+=== borrowck-ref-mut-of-imm.rs
+fn destructure(x: int?) -> int {
+    let v = &mut x else { return 0 }        //! E0596 cannot borrow `x` as `&mut` because it is not mutable
+    return *v                               //-
+    let v = &x else { return 0 }            //+
+    return v                                //+
+}
+
+fn main() {
+    print(destructure(22), destructure(none))
+}
+//> 22 0
+
+=== borrowck-reinit.rs
+fn drop[T](_x: T) { }
+
+fn main() {
+    let mut x = [0]
+    let u = x
+    x = [1]
+    drop(x)                 //-
+    drop(x.copy())          //+
+    print(u, x)             //= E0382 `x` was already moved
+}
+//> [0] [1]
+
+=== borrowck-report-with-custom-diagnostic.rs
+# The closure of the original is a named function here.
+fn first() {
+    let mut x = 1
+    let y = &mut x
+    *y += 1                 //+
+    let z = &x              //= E0502 cannot borrow `x` while it is mutably borrowed
+    print(*z)
+    *y += 1                 //-
+}
+
+fn foo(cond: bool) {
+    if cond {
+        let mut x = 1
+        let y = &x
+        print(*y)           //+
+        let z = &mut x      //= E0502 cannot mutably borrow `x` while it is borrowed
+        *z += 1
+        print(*y)           //-
+    }
+}
+
+fn bar() {
+    let mut x = 1
+    let y = &mut x
+    *y += 1                 //+
+    let z = &mut x          //= E0499 cannot mutably borrow `x` while it is mutably borrowed
+    *z += 1
+    *y += 1                 //-
+    print(x)
+}
+
+fn main() {
+    first()
+    foo(true)
+    bar()
+}
+//> 2
+//> 1
+//> 3
+
+=== borrowck-return-variable-on-stack-via-clone.rs
+# `.copy()` of a pointer copies the value in Kraken, so `leak` only gives the pointer.
+fn leak[T](x: T, old: &T) -> &T {
+    return &x               //! E0515 cannot return a borrow of local variable `x`
+    return old              //+
+}
+
+fn main() {
+    print(*leak(1, &2))
+}
+//> 2
+
+=== borrowck-rvalues-mutable.rs
+struct Counter {
+    value: int
+
+    fn inc(&mut self) -> &mut Counter {
+        self.value += 1
+        return self
+    }
+
+    fn get(&self) -> int {
+        return self.value
+    }
+
+    fn get_and_inc(&mut self) -> int {
+        let v = self.value
+        self.value += 1
+        return v
+    }
+}
+
+fn new(v: int) -> Counter {
+    return Counter(value: v)
+}
+
+fn main() {
+    let v = new(22).get_and_inc()
+    print(v)
+    print(new(22).inc().inc().get())
+}
+//> 22
+//> 24
+
+=== borrowck-scope-of-deref-issue-4666.rs
+# Without `fun1`, which has a variable without a first value.
+struct Box {
+    x: int
+
+    fn get(&self) -> &int {
+        return &self.x
+    }
+
+    fn set(&mut self, x: int) {
+        self.x = x
+    }
+}
+
+fn main() {
+    let mut a_box = Box(x: 0)
+    a_box.set(22)
+    let v = *a_box.get()
+    a_box.set(v + 1)
+    print(*a_box.get())
+}
+//> 23
+
+=== borrowck-swap-mut-base-ptr.rs
+fn foo(a: &mut int, b: &mut int) {
+    let mut t0 = a
+    let mut t1 = b
+    let p = &*t0
+    print(*p)                           //+
+    let old = replace(&mut t0, t1)      //= E0502 cannot mutably borrow `t0` while it is borrowed
+    t1 = old
+    *t1 = 22
+    print(*p)                           //-
+}
+
+fn in_one_line(a: &mut int, b: &mut int) {
+    let mut t0 = a
+    let mut t1 = b
+    t1 = replace(&mut t0, t1)           //! OK cannot modify `t1` while `t0` keeps a borrow of it from the same statement
+    let old = replace(&mut t0, t1)      //+
+    t1 = old                            //+
+    *t1 = 33
+}
+
+fn main() {
+    let mut n = 1
+    let mut m = 2
+    foo(&mut n, &mut m)
+    print(n, m)
+    in_one_line(&mut n, &mut m)
+    print(n, m)
+}
+//> 1
+//> 22 2
+//> 33 2
+
+=== borrowck-unary-move.rs
+fn free(_x: [int]) { }
+
+fn foo(x: [int]) -> int {
+    let y = &x[0]
+    let n = *y              //+
+    free(x)                 //= E0505 cannot move `x` while it is borrowed
+    return *y               //-
+    return n                //+
+}
+
+fn main() {
+    print(foo([3]))
+}
+//> 3
+
+=== borrowck-uninit-field-access.rs
+# Without the variable that has no first value.
+struct Point { x: int, y: int, name: str }
+
+struct Line {
+    origin: Point
+    middle: Point
+    target: Point
+
+    fn consume(self) { }
+}
+
+fn point() -> Point {
+    return Point(x: 0, y: 0, name: str("p"))
+}
+
+fn line() -> Line {
+    return Line(origin: point(), middle: point(), target: point())
+}
+
+fn first() {
+    let line1 = line()
+    let moved = line1.origin            //-
+    let moved = line1.origin.copy()     //+
+    print(line1.origin.x + 1)           //= E0382 `line1.origin` was already moved
+    print(moved.x)
+}
+
+fn second() {
+    let line2 = line()
+    let origin = line2.origin           //-
+    let middle = line2.middle           //-
+    let origin = line2.origin.copy()    //+
+    let middle = line2.middle.copy()    //+
+    line2.consume()                     //= E0382 cannot use `line2` because `line2.origin` was moved out of it
+    print(origin.x, middle.x)
+}
+
+fn main() {
+    first()
+    second()
+}
+//> 1
+//> 0
+//> 0 0
+
+=== borrowck-uniq-via-lend.rs
+fn borrow(v: &[int]) {
+    print(v)
+}
+
+struct F { f: G }
+struct G { g: H }
+struct H { h: [int] }
+
+fn local() {
+    let v = [3]
+    borrow(&v)
+}
+
+fn local_rec() {
+    let v = H(h: [3])
+    borrow(&v.h)
+}
+
+fn local_recs() {
+    let v = F(f: G(g: H(h: [3])))
+    borrow(&v.f.g.h)
+}
+
+fn aliased_imm() {
+    let v = [3]
+    let w = &v
+    borrow(&v)
+    print(w)
+}
+
+fn aliased_mut() {
+    let mut v = [3]
+    let w = &mut v
+    w.push(1)               //+
+    borrow(&v)              //= E0502 cannot borrow `v` while it is mutably borrowed
+    w.push(1)               //-
+}
+
+fn aliased_other() {
+    let v = [3]
+    let mut w = [4]
+    let x = &mut w
+    borrow(&v)
+    x.push(1)
+}
+
+fn aliased_other_reassign() {
+    let mut v = [3]
+    let mut w = [4]
+    let mut x = &mut w
+    x = &mut v
+    x.push(1)               //+
+    borrow(&v)              //= E0502 cannot borrow `v` while it is mutably borrowed
+    x.push(1)               //-
+}
+
+fn main() {
+    local()
+    local_rec()
+    local_recs()
+    aliased_imm()
+    aliased_mut()
+    aliased_other()
+    aliased_other_reassign()
+}
+//> [3]
+//> [3]
+//> [3]
+//> [3]
+//> [3]
+//> [3, 1]
+//> [3]
+//> [3, 1]
+
+=== borrowck-uniq-via-ref.rs
+struct Rec { f: [int] }
+struct Outer { f: Inner }
+struct Inner { g: Innermost }
+struct Innermost { h: [int] }
+
+fn borrow(v: &[int]) {
+    print(v)
+}
+
+fn box_mut(v: &mut [int]) {
+    borrow(&*v)
+}
+
+fn box_mut_rec(v: &mut Rec) {
+    borrow(&v.f)
+}
+
+fn box_mut_recs(v: &mut Outer) {
+    borrow(&v.f.g.h)
+}
+
+fn box_imm(v: &[int]) {
+    borrow(&*v)
+}
+
+fn box_imm_rec(v: &Rec) {
+    borrow(&v.f)
+}
+
+fn box_imm_recs(v: &Outer) {
+    borrow(&v.f.g.h)
+}
+
+fn main() {
+    let mut v = [1]
+    box_mut(&mut v)
+    box_imm(&v)
+    let mut r = Rec(f: [2])
+    box_mut_rec(&mut r)
+    box_imm_rec(&r)
+    let mut o = Outer(f: Inner(g: Innermost(h: [3])))
+    box_mut_recs(&mut o)
+    box_imm_recs(&o)
+}
+//> [1]
+//> [1]
+//> [2]
+//> [2]
+//> [3]
+//> [3]
+
+=== borrowck-unused-mut-locals.rs
+struct A { n: int }
+struct B { ed: &mut A }
+struct C { pd: &mut B }
+struct D { sd: &mut C }
+
+fn init_b(ed: &mut A) -> B {
+    return B(ed: ed)
+}
+
+fn init_c(pd: &mut B) -> C {
+    return C(pd: pd)
+}
+
+fn init_d(sd: &mut C) -> D {
+    return D(sd: sd)
+}
+
+fn main() {
+    let mut a = A(n: 1)
+    let mut b = init_b(&mut a)
+    let mut c = init_c(&mut b)
+    let d = init_d(&mut c)
+    print(d)
+}
+//> D(sd: C(pd: B(ed: A(n: 1))))
+
+=== borrowck-use-mut-borrow-rpass.rs
+# Without the two functions with `..x`.
+struct A { a: int, b: [int] }
+
+fn drop[T](_x: T) { }
+
+fn field_copy_after_field_borrow() {
+    let mut x = A(a: 1, b: [2])
+    let p = &mut x.b
+    drop(x.a)
+    p.push(3)
+    print(x)
+}
+
+fn field_deref_after_field_borrow() {
+    let mut x = A(a: 1, b: [2])
+    let p = &mut x.a
+    drop(x.b[0])
+    *p = 3
+    print(x)
+}
+
+fn field_move_after_field_borrow() {
+    let mut x = A(a: 1, b: [2])
+    let p = &mut x.a
+    drop(x.b)
+    *p = 3
+    print(x.a)
+}
+
+fn main() {
+    field_copy_after_field_borrow()
+    field_deref_after_field_borrow()
+    field_move_after_field_borrow()
+}
+//> A(a: 1, b: [2, 3])
+//> A(a: 3, b: [2])
+//> 3
+
+=== borrowck-use-mut-borrow.rs
+# Without the two functions with `..x`. A struct isn't copied by itself in Kraken, so `x.copy()` reads all of it.
+struct A { a: int, b: int }
+struct B { a: int, b: [int] }
+
+fn var_copy_after_var_borrow() {
+    let mut x = 1
+    let p = &mut x
+    *p = 2                      //+
+    print(x)                    //= E0503 cannot use `x` while it is mutably borrowed
+    *p = 2                      //-
+}
+
+fn var_copy_after_field_borrow() {
+    let mut x = A(a: 1, b: 2)
+    let p = &mut x.a
+    *p = 3                      //+
+    print(x.copy())             //= E0503 cannot copy `x` while it is mutably borrowed
+    *p = 3                      //-
+}
+
+fn field_copy_after_var_borrow() {
+    let mut x = A(a: 1, b: 2)
+    let p = &mut x
+    p.a = 3                     //+
+    print(x.a)                  //= E0503 cannot use `x.a` while it is mutably borrowed
+    p.a = 3                     //-
+}
+
+fn field_copy_after_field_borrow() {
+    let mut x = A(a: 1, b: 2)
+    let p = &mut x.a
+    *p = 3                      //+
+    print(x.a)                  //= E0503 cannot use `x.a` while it is mutably borrowed
+    *p = 3                      //-
+}
+
+fn var_deref_after_var_borrow() {
+    let mut x = [1]
+    let p = &mut x
+    p[0] = 2                    //+
+    print(x[0])                 //= E0503 cannot use `x` while it is mutably borrowed
+    p[0] = 2                    //-
+}
+
+fn field_deref_after_var_borrow() {
+    let mut x = B(a: 1, b: [2])
+    let p = &mut x
+    p.a = 3                     //+
+    print(x.b[0])               //= E0503 cannot use `x.b` while it is mutably borrowed
+    p.a = 3                     //-
+}
+
+fn field_deref_after_field_borrow() {
+    let mut x = B(a: 1, b: [2])
+    let p = &mut x.b
+    p[0] = 3                    //+
+    print(x.b[0])               //= E0503 cannot use `x.b` while it is mutably borrowed
+    p[0] = 3                    //-
+}
+
+fn main() {
+    var_copy_after_var_borrow()
+    var_copy_after_field_borrow()
+    field_copy_after_var_borrow()
+    field_copy_after_field_borrow()
+    var_deref_after_var_borrow()
+    field_deref_after_var_borrow()
+    field_deref_after_field_borrow()
+}
+//> 2
+//> A(a: 3, b: 2)
+//> 3
+//> 3
+//> 2
+//> 2
+//> 3
+
+=== borrowck-vec-pattern-element-loan.rs
+# A part of the list with `[1..]` instead of a pattern, and `old` is the source that Kraken needs.
+fn a(old: &[int]) -> &[int] {
+    let vec = [1, 2, 3, 4]
+    let tail = vec[1..]
+    print(tail)                 //+
+    return tail                 //! E0515 cannot return a borrow of local variable `vec`
+    return old                  //+
+}
+
+fn b(old: &[int]) -> &[int] {
+    let vec = [1, 2, 3, 4]
+    let init = vec[..3]
+    print(init)                 //+
+    return init                 //! E0515 cannot return a borrow of local variable `vec`
+    return old                  //+
+}
+
+fn c(old: &[int]) -> &[int] {
+    let vec = [1, 2, 3, 4]
+    let slice = vec[1..3]
+    print(slice)                //+
+    return slice                //! E0515 cannot return a borrow of local variable `vec`
+    return old                  //+
+}
+
+fn main() {
+    let old = [5]
+    print(a(&old), b(&old), c(&old))
+}
+//> [2, 3, 4]
+//> [1, 2, 3]
+//> [2, 3]
+//> [5] [5] [5]
+
+=== borrowck-vec-pattern-loan-from-mut.rs
+# A part of the list with `[1..]` instead of a pattern.
+fn a() {
+    let mut v = [1, 2, 3]
+    let vb = &mut v
+    let tail = vb[1..]
+    v.push(tail[0] + tail[1])           //! E0499 cannot push into `v` while it is borrowed
+    let n = tail[0] + tail[1]           //+
+    v.push(n)                           //+
+    print(v)
+}
+
+fn main() {
+    a()
+}
+//> [1, 2, 3, 5]
+
+=== borrowck-vec-pattern-move-tail.rs
+# A part of the array with `[2..]` instead of a pattern.
+fn main() {
+    let mut a: [int; 4] = [1, 2, 3, 4]
+    let t = a[2..]
+    print("t[0]:", t[0])
+    a[2] = 0                            //= E0506 cannot mutate `a` while it is borrowed
+    print("t[0]:", t[0])                //-
+    print(a[2])
+}
+//> t[0]: 3
+//> 0
+
+=== borrowck-vec-pattern-nesting.rs
+# Kraken has no patterns for a list. The 6 mistakes that move an item out are the same line here.
+fn a() {
+    let mut vec: [[int]; 3] = [[1], [2], [3]]
+    let first = &vec[0]
+    print(first)                        //+
+    vec[0] = [4]                        //= E0506 cannot mutate `vec` while it is borrowed
+    print(first)                        //-
+}
+
+fn b() {
+    let mut vec = [[1], [2], [3]]
+    let v = &mut vec
+    let all = v[0..]
+    print(all)                          //+
+    v[0] = [4]                          //= E0506 cannot mutate `v` while it is borrowed
+    print(all)                          //-
+}
+
+fn c() {
+    let mut vec = [[1], [2], [3]]
+    let v = &mut vec
+    let a = v[0]                        //! E0508 cannot move `[i64]` out of a container
+    let a = v[0].copy()                 //+
+    print(a)
+}
+
+fn main() {
+    a()
+    b()
+    c()
+}
+//> [1]
+//> [[1], [2], [3]]
+//> [1]
+
+=== borrowck-vec-pattern-tail-element-loan.rs
+# A part of the list with `[1..]` instead of a pattern, and `old` is the source that Kraken needs.
+fn a(old: &int) -> &int {
+    let vec = [1, 2, 3, 4]
+    let tail = vec[1..]
+    print(tail[0])              //+
+    return &tail[0]             //! E0515 cannot return a borrow of local variable `vec`
+    return old                  //+
+}
+
+fn main() {
+    let five = 5
+    let fifth = a(&five)
+    print(*fifth)
+}
+//> 2
+//> 5
+
+=== borrowck_for_loop_pattern_assignment.rs
+fn main() {
+    let nums: [int; 3] = [1, 2, 3]
+    for num in nums {
+        num *= 2                //! E0384 cannot assign to `num` because it is not mutable
+        let twice = num * 2     //+
+        print(twice)            //+
+    }
+}
+//> 2
+//> 4
+//> 6
+
+=== borrowed-mut-pointer-assign-overflow-off.rs
+=== borrowed-mut-pointer-assign-overflow-on.rs
+# The two originals differ only in an option of the compiler.
+struct S { pointer: &mut int }
+
+fn copy_borrowed_ptr(p: &mut S) -> S {
+    return S(pointer: &mut *p.pointer)
+}
+
+fn main() {
+    let mut x = 1
+    {
+        let mut y = S(pointer: &mut x)
+        let z = copy_borrowed_ptr(&mut y)
+        *z.pointer += 1         //+
+        *y.pointer += 1         //= E0503 cannot use `y.pointer` while it is mutably borrowed
+        *z.pointer += 1         //-
+    }
+    print(x)
+}
+//> 3
+
+=== borrowed-pointer-in-struct-5884.rs
+struct Foo { a: int }
+struct Bar { a: int?, b: &Foo }
+
+fn check(a: Foo) {
+    let ic = Bar(b: &a, a: none)
+    print(ic.b.a)
+}
+
+fn main() {
+    check(Foo(a: 3))
+}
+//> 3
+
+=== buffer-reuse-pattern-issue-147694.rs
+# In the first two functions the buffer is empty at the end of each round. Rust refuses them too.
+fn process_data(d: &[&[int]]) {
+    print(d)
+}
+
+fn test_buffer_cleared_after_use() {
+    let sources = [[1, 2, 3], [6, 7]]
+    let mut buffer: [&[int]] = []               //-
+    for source in sources.copy() {
+        let mut buffer: [&[int]] = []           //+
+        let data = source.copy()
+        buffer.push(data[1..])                  //= E0597 cannot push a shorter-lived borrow into `buffer`
+        process_data(&buffer)
+        buffer.clear()
+    }
+}
+
+fn test_buffer_cleared_at_start() {
+    let sources = [[1, 2, 3], [6, 7]]
+    let mut buffer: [&[int]] = []               //-
+    for source in sources.copy() {
+        let mut buffer: [&[int]] = []           //+
+        buffer.clear()
+        let data = source.copy()
+        buffer.push(data[1..])                  //= E0597 cannot push a shorter-lived borrow into `buffer`
+        process_data(&buffer)
+    }
+}
+
+fn test_no_explicit_clear() {
+    let sources = [[1, 2, 3], [6, 7]]
+    let mut buffer: [&[int]] = []               //-
+    for source in sources.copy() {
+        let mut buffer: [&[int]] = []           //+
+        let data = source.copy()
+        buffer.push(data[1..])                  //= E0597 cannot push a shorter-lived borrow into `buffer`
+        process_data(&buffer)
+    }
+}
+
+fn main() {
+    test_buffer_cleared_after_use()
+    test_buffer_cleared_at_start()
+    test_no_explicit_clear()
+}
+//> [[2, 3]]
+//> [[7]]
+//> [[2, 3]]
+//> [[7]]
+//> [[2, 3]]
+//> [[7]]
+
+=== call-and-ref-option-mutate.rs
+# `f` is a named function, and the result can be `none`.
+struct S {
+    n: int
+
+    fn mutate(&mut self) {
+        self.n += 1
+    }
+}
+
+fn call_and_ref[T](x: &mut (T?), f: fn() -> T) -> (&mut T)? {
+    *x = f()
+    let v = &mut *x else { return none }
+    return v
+}
+
+fn make() -> [S] {
+    return [S(n: 0)]
+}
+
+fn main() {
+    let mut n: [S]? = none
+    let v = call_and_ref(&mut n, make) else { return }
+    v[0].mutate()
+    print(n)
+}
+//> [S(n: 1)]
+
+=== cannot-assign-borrowed-ref-in-slice.rs
+fn save_ref(refr: &int, to: &mut [&int] from refr) {
+    for i in 0..to.len() { to[i] = refr }
+}
+
+fn main() {
+    let init = 0
+    let mut refr = 1
+    let mut out = [&init]
+    save_ref(&refr, &mut out)
+    print(*out[0])                  //+
+    refr = 3                        //= E0506 cannot reassign `refr` while it is borrowed
+    print(*out[0])                  //-
+    print(refr)                     //+
+}
+//> 1
+//> 3
+
+=== cannot-borrow-index-of-hashmap-in-for.rs
+fn main() {
+    let things = ["a": ["c", "b"]]              //-
+    let mut things = ["a": ["c", "b"]]          //+
+    for src in ["a"] {
+        things[src].clear()                     //= E0596 cannot call `.clear()` on `things` because it is not mutable
+    }
+    print(things)
+}
+//> {"a": []}
+
+=== clone-on-ref.rs
+# `.copy()` of a pointer copies the value in Kraken, so the pointer itself is used again. `qux` would be the same as
+# `bar`.
+fn drop[T](_x: T) { }
+
+fn foo(list: &mut [str]) {
+    let mut cloned_items: [&str] = []
+    for v in &*list { cloned_items.push(v) }
+    print(cloned_items.len())                   //+
+    list.push(str("new"))                       //= E0502 cannot push into `list` while it is borrowed
+    drop(cloned_items)                          //-
+}
+
+fn bar(x: str) {
+    let a = &x
+    let b = a
+    print(b)                                    //+
+    drop(x)                                     //= E0505 cannot move `x` while it is borrowed
+    print(b)                                    //-
+}
+
+fn main() {
+    let mut list = [str("a")]
+    foo(&mut list)
+    print(list)
+    bar(str("text"))
+}
+//> 1
+//> ["a", "new"]
+//> text
+
+=== clone-span-on-try-operator.rs
+struct Foo {
+    s: str
+
+    fn foo(self) {
+        print(self.s)
+    }
+}
+
+fn main() {
+    let first = Foo(s: str("a"))
+    let foo = &first
+    foo.foo()                   //! E0507 `.foo()` takes `self` by value, not a borrow
+    foo.copy().foo()            //+
+}
+//> a
+
+=== copy-suggestion-region-vid.rs
+struct Helper { helpers: [[int]], is_empty: bool }
+
+fn f() -> Helper {
+    let helpers: [[int]] = [[], []]
+    let is_empty = helpers[0].len() == 0                                //+
+    return Helper(helpers: helpers, is_empty: is_empty)                 //+
+    return Helper(helpers: helpers, is_empty: helpers[0].len() == 0)    //! E0382 `helpers` was already moved
+}
+
+fn main() {
+    print(f())
+}
+//> Helper(helpers: [[], []], is_empty: true)
+
+=== drop-in-loop.rs
+# The loop ends here.
+struct WrapperWithDrop {
+    b: &mut bool
+
+    auto fn close(self) { }
+}
+
+fn drop_in_loop() {
+    let mut base = true
+    let mut wrapper = WrapperWithDrop(b: &mut base)     //-
+    for _ in 0..2 {
+        base = false                                    //= E0506 cannot reassign `base` while it is mutably borrowed
+        wrapper = WrapperWithDrop(b: &mut base)         //! OK cannot mutably borrow `base` while it is mutably borrowed
+        let wrapper = WrapperWithDrop(b: &mut base)     //+
+        print(*wrapper.b)                               //+
+    }
+}
+
+fn main() {
+    drop_in_loop()
+}
+//> false
+//> false
+
+=== enum-variants-share-field-name.rs
+enum Foo { X(foo: int), Y(foo: int) }
+
+fn foo(first: Foo) {
+    let mut x = first
+    let zero = 0
+    let mut other = 0
+    let mut y = &mut other
+    when &mut x {
+        Y(f) { y = f }
+        X(_) { }
+    }
+    *y += 1
+    print(x)
+}
+
+fn main() {
+    foo(Foo.X(1))
+    foo(Foo.Y(1))
+}
+//> X(1)
+//> Y(2)
+
+=== format-args-temporary-scopes.rs
+# Rust refuses this from edition 2024 on.
+struct T { n: int }
+
+fn temp() -> T {
+    return T(n: 1)
+}
+
+fn main() {
+    let t = temp()              //+
+    print({ &t })               //+
+    print({ &temp() })          //!1 E0716 block result borrows data that is dropped at the end of this block
+    print({ &t }, 2)            //+
+    print({ &temp() }, 2)       //!2 E0716 block result borrows data that is dropped at the end of this block
+}
+//> T(n: 1)
+//> T(n: 1) 2
+
+=== immut-function-arguments.rs
+# Kraken has no Box: a list instead. The closure of the original is a named function here.
+fn f(y: [int]) {
+    y[0] = 5                //! E0594 cannot assign to `y` because it is not mutable
+    let mut z = y           //+
+    z[0] = 5                //+
+    print(z)                //+
+}
+
+fn main() {
+    f([1])
+}
+//> [5]
+
+=== immutable-arg.rs
+fn foo(x: int) {
+    x = 4                   //! E0384 cannot assign to `x` because it is not mutable
+    let mut y = x           //+
+    y += 4                  //+
+    print(y)                //+
+}
+
+fn main() {
+    foo(1)
+}
+//> 5
+
+=== immutable-borrow-prevents-mut-method.rs
+fn do_something[T](collection: &mut [T]) {
+    let a = &collection
+    print(a.len())          //+
+    collection.swap(1, 2)   //= E0502 cannot swap elements of `collection` while it is borrowed
+    print(a.len())          //-
+}
+
+fn main() {
+    let mut list = [1, 2, 3]
+    do_something(&mut list)
+    print(list)
+}
+//> 3
+//> [1, 3, 2]
+
+=== incorrect-loan-error-on-local-update-5550.rs
+fn main() {
+    let s = str("foobar")
+    let mut t: &str = &s
+    t = t[0..3]
+    print(t)
+}
+//> foo
+
+=== index-self-with-arithmetic-on-self-item.rs
+fn main() {
+    let mut i: [int; 3] = [1, 2, 3]
+    i[i[0]] = 0
+    i[i[0] - 1] = 0
+    print(i)
+}
+//> [0, 0, 3]
+
+=== issue-10876.rs
+enum Nat { S(Nat), Z }
+
+fn test(x: &mut Nat) {
+    let mut p = &mut *x
+    let mut n = 0
+    while true {
+        let one = p
+        when one {
+            Z { break }
+            S(next) { p = next }
+        }
+        n += 1
+    }
+    print(n)
+}
+
+fn main() {
+    let mut two = Nat.S(Nat.S(Nat.Z))
+    test(&mut two)
+}
+//> 2
+
+=== issue-11493.rs
+fn id[T](x: T) -> T {
+    return x
+}
+
+fn unwrap_or(x: &([int]?), other: &[int]) -> &[int] {
+    let v = x else { return other }
+    return v
+}
+
+fn main() {
+    let x: [int]? = [3]
+    let five = id([5])                  //+
+    let y = unwrap_or(&x, &five)        //+
+    let y = unwrap_or(&x, &id([5]))     //! E0716 this value is gone after this statement, but `y` still needs it
+    print(y)
+}
+//> [3]
+
+=== issue-17263.rs
+struct Foo { a: int, b: int }
+
+fn use_mut(x: &mut int) {
+    *x += 1
+}
+
+fn use_imm(x: &int) {
+    print(*x)
+}
+
+fn main() {
+    let mut x = Foo(a: 1, b: 2)
+    let a = &mut x.a
+    let b = &mut x.b
+    let mut foo = Foo(a: 1, b: 2)
+    let c = &mut foo.a
+    let d = &foo.b
+    use_imm(d)
+    use_mut(c)
+    use_mut(b)
+    use_mut(a)
+    print(x, foo)
+}
+//> 2
+//> Foo(a: 2, b: 3) Foo(a: 2, b: 2)
+
+=== issue-25793.rs
+# With the macro written out.
+struct HasInfo {
+    width: int
+
+    fn get_size(&mut self, n: int) -> int {
+        self.width += 1
+        return n
+    }
+
+    fn get_other(&mut self) -> int {
+        let width = self.width              //+
+        let r = &mut *self
+        return r.get_size(self.width)       //! E0503 cannot use `self.width` while it is mutably borrowed
+        return r.get_size(width)            //+
+    }
+}
+
+fn main() {
+    let mut h = HasInfo(width: 3)
+    print(h.get_other(), h.width)
+}
+//> 3 4
+
+=== issue-29166.rs
+# The three functions of the original differ only in the way the list is made. Two are left, both in `main`.
+fn drop[T](_x: T) { }
+
+fn list() -> [int] {
+    return [1]
+}
+
+fn main() {
+    let n = 1
+    drop([&n])
+    let mut v: [&int] = []
+    v.push(&n)
+    drop(v)
+    print(n)
+}
+//> 1
+
+=== issue-33819.rs
+fn main() {
+    let op: [int]? = [2]
+    let v = &op else { return }
+    let mut w = v               //+
+    let a = &mut w              //+
+    let a = &mut v              //! E0596 cannot borrow `v` as `&mut` because it is not mutable
+    print(a.len())
+}
+//> 1
+
+=== issue-41962.rs
+# The loop ends here.
+fn main() {
+    let maybe: [bool]? = [true, true]
+    for _ in 0..2 {
+        let thing = maybe else { return }           //! E0382 `maybe` may have already been moved
+        let thing = &maybe else { return }          //+
+        print(thing)
+    }
+}
+//> [true, true]
+//> [true, true]
+
+=== issue-45199.rs
+# Without the variable that has no first value.
+fn test_call() {
+    let b = [1]                 //-
+    let mut b = [1]             //+
+    print(b)
+    b = [2]                     //= E0384 cannot assign to `b` because it is not mutable
+    print(b)
+}
+
+fn test_args(b: [int]) {
+    print(b)
+    b = [2]                     //! E0384 cannot assign to `b` because it is not mutable
+    let b = [2]                 //+
+    print(b)
+}
+
+fn main() {
+    test_call()
+    test_args([1])
+}
+//> [1]
+//> [2]
+//> [1]
+//> [2]
+
+=== issue-46095.rs
+struct A {
+    n: int
+
+    fn take_mutably(&mut self) {
+        self.n += 1
+    }
+}
+
+fn identity[T](t: T) -> T {
+    return t
+}
+
+fn main() {
+    let mut a1 = A(n: 1)
+    let mut a2 = A(n: 2)
+    {
+        let mut wrapped = [&mut a1, &mut a2]
+        wrapped[0 + 1 - 1].take_mutably()
+        wrapped[identity(0)].take_mutably()
+    }
+    print(a1, a2)
+}
+//> A(n: 3) A(n: 2)
+
+=== issue-46471.rs
+fn foo(old: &int) -> &int {
+    let x = 0
+    return &x               //! E0515 cannot return a borrow of local variable `x`
+    print(x)                //+
+    return old              //+
+}
+
+fn main() {
+    print(*foo(&2))
+}
+//> 0
+//> 2
+
+=== issue-47646.rs
+# `peek_mut` of Rust gives a value that changes the heap once more when it ends. `Peek` does that here.
+struct Peek {
+    heap: &mut [int]
+
+    auto fn close(self) {
+        self.heap.reverse()
+    }
+}
+
+fn peek_mut(heap: &mut [int]) -> Peek {
+    return Peek(heap: heap)
+}
+
+fn main() {
+    let mut heap = [2, 1]
+    let borrow = peek_mut(&mut heap)
+    borrow.heap[0] += 1
+    borrow.close()              //+
+    print(heap)                 //= E0502 cannot use `heap` while it is mutably borrowed
+    print("end")                //-
+    print("end")                //+
+}
+//> [1, 3]
+//> end
+
+=== issue-51117.rs
+fn main() {
+    let mut foo: [int]? = [1]
+    let bar = &mut foo
+    let baz = &mut *bar else { return }
+    baz.push(2)                 //+
+    let old = bar.take()        //= E0499 cannot take from `bar` while it is mutably borrowed
+    baz.push(2)                 //-
+    print(foo, old)
+}
+//> none [1, 2]
+
+=== issue-52713-bug.rs
+fn foo(cond: bool) -> int {
+    let mut x = 22
+    let y = &x
+    if cond { return x }
+    print(*y)                   //+
+    x += 1                      //= E0506 cannot mutate `x` while it is borrowed
+    print(*y)                   //-
+    return 0
+}
+
+fn main() {
+    print(foo(false), foo(true))
+}
+//> 22
+//> 0 22
+
+=== issue-54499-field-mutation-of-moved-out-with-mut.rs
+# The three mistakes differ only in the kind of the struct. Kraken has one kind. Rust names only the
+# first line that uses `v` again.
+struct S { n: int }
+struct Spair { x: S, y: int }
+
+fn drop[T](_x: T) { }
+
+fn main() {
+    let mut v = Spair(x: S(n: 0), y: 0)
+    drop(v)                     //-
+    v.x = S(n: 1)               //= E0382 `v` was already moved
+    v.y = 2                     //+
+    print(v.x, v.y)             //+
+}
+//> S(n: 1) 2
+
+=== issue-54499-field-mutation-of-moved-out.rs
+# The same without `mut`. The three mistakes differ only in the kind of the struct.
+struct S { n: int }
+struct Spair { x: S, y: int }
+
+fn drop[T](_x: T) { }
+
+fn main() {
+    let v = Spair(x: S(n: 0), y: 0)             //-
+    drop(v)                                     //-
+    let mut v = Spair(x: S(n: 0), y: 0)         //+
+    v.x = S(n: 1)               //= E0594 `v` was already moved | cannot assign to `v` because it is not mutable
+    v.y = 2                     //+
+    print(v.x, v.y)             //+
+}
+//> S(n: 1) 2
+
+=== issue-54597-reject-move-out-of-borrow-via-pat.rs
+struct Value {
+    parts: [str]
+
+    fn as_array(&self) -> (&[str])? {
+        return &self.parts
+    }
+}
+
+fn foo(val: Value) {
+    let array = val.as_array() else { return }
+    let original: [str] = *array                //! E0507 cannot move `[str]` through a pointer
+    let original = array.copy()                 //+
+    print(original)
+}
+
+fn main() {
+    foo(Value(parts: [str("a")]))
+}
+//> ["a"]
+
+=== issue-62007-assign-box.rs
+=== issue-62007-assign-field.rs
+# In the originals the pointer is in a Box, or in a tuple. The repaired program has a new variable for each item.
+struct List { value: [int], next: List? }
+struct Place { list: &mut List }
+
+fn to_refs(list: &mut List) -> [&mut [int]] {
+    let mut result: [&mut [int]] = []
+    let mut place = Place(list: list)                                   //-
+    let mut one = list                                                  //+
+    while true {
+        result.push(&mut place.list.value)                              //! OK cannot use `place.list` while it is mutably borrowed | cannot mutably borrow `place.list` while it is mutably borrowed
+        let next = &mut place.list.next else { return result }          //! OK cannot use `place.list` while it is mutably borrowed | cannot mutably borrow `place.list` while it is mutably borrowed
+        place.list = next                                               //! OK cannot mutate `place.list` while it is mutably borrowed | cannot store a borrow of `place` into `place` itself
+        let now = one                                                   //+
+        result.push(&mut now.value)                                     //+
+        let next = &mut now.next else { return result }                 //+
+        one = next                                                      //+
+    }
+    return result
+}
+
+fn main() {
+    let mut list = List(value: [1], next: List(value: [2], next: none))
+    let refs = to_refs(&mut list)
+    for r in refs { print(r) }
+}
+//> [1]
+//> [2]
+
+=== issue-69789-iterator-mut-suggestion.rs
+fn main() {
+    let one = [1]
+    let items = [&one]
+    for item in items {
+        item[0] = 2             //! E0594 cannot assign through a read-only `&` borrow
+        print(item[0])
+    }
+}
+//> 1
+
+=== issue-70919-drop-in-loop.rs
+# The loop ends here.
+struct WrapperWithDrop {
+    b: &mut bool
+
+    auto fn close(self) {
+        print("closed", *self.b)
+    }
+}
+
+fn drop[T](_x: T) { }
+
+fn drop_in_loop() {
+    let mut base = true
+    let mut wrapper = WrapperWithDrop(b: &mut base)
+    for _ in 0..2 {
+        drop(wrapper)
+        base = false
+        wrapper = WrapperWithDrop(b: &mut base)
+    }
+}
+
+fn main() {
+    drop_in_loop()
+}
+//> closed true
+//> closed false
+//> closed false
+
+=== issue-82032.rs
+struct Handle {
+    n: int
+
+    fn flush(&mut self) {
+        self.n = 0
+    }
+}
+
+struct Thing {
+    m: [str: Handle]
+
+    fn die_horribly(&mut self) {
+        for _, v in &self.m {           //-
+        for _, v in &mut self.m {       //+
+            v.flush()                   //= E0596 cannot call `.flush()` through a read-only `&` borrow
+        }
+    }
+}
+
+fn main() {
+    let mut t = Thing(m: [str("a"): Handle(n: 1)])
+    t.die_horribly()
+    print(t)
+}
+//> Thing(m: {"a": Handle(n: 0)})
+
+=== issue-82462.rs
+struct DroppingSlice {
+    s: &[int]
+
+    auto fn close(self) {
+        print("hi from slice", self.s.len())
+    }
+
+    fn iter(&self) -> &[int] {
+        return self.s
+    }
+}
+
+fn main() {
+    let mut v = [1, 2, 3, 4]
+    let mut found = 0                   //+
+    {                                   //+
+        let d = DroppingSlice(s: &v)    //+
+        found = d.iter()[0]             //+
+    }                                   //+
+    v.push(found)                       //+
+    let d = DroppingSlice(s: &v)        //-
+    for x in d.iter() {                 //-
+        v.push(x)                       //! E0502 cannot push into `v` while it is borrowed
+        break                           //-
+    }                                   //-
+    print(v)
+}
+//> hi from slice 4
+//> [1, 2, 3, 4, 1]
+
+=== issue-83309-ice-immut-in-for-loop.rs
+struct P { n: int }
+
+struct Query {
+    items: [P]
+
+    fn iter_mut(&mut self) -> &[P] {
+        return &self.items
+    }
+
+    fn really_mut(&mut self) -> &mut [P] {
+        return &mut self.items
+    }
+}
+
+fn main() {
+    let mut q = Query(items: [P(n: 1)])
+    for v in q.iter_mut() {                     //-
+    for v in q.really_mut() {                   //+
+        v.n -= 1                                //= E0594 cannot assign through a read-only `&` borrow
+    }
+    print(q)
+}
+//> Query(items: [P(n: 0)])
+
+=== issue-83760.rs
+struct S { n: int }
+
+fn test1(cond: bool) {
+    let mut val: S? = S(n: 1)
+    while true {
+        let foo = val else { return }           //= E0382 `val` may have already been moved
+        print(foo)
+        if cond {
+            val = none
+        } else {
+            print("again")
+            return                              //+
+        }
+    }
+}
+
+fn test2(cond: bool) {
+    let mut foo: S? = S(n: 1)
+    let x = foo else { return }
+    if cond {
+        foo = S(n: 2)
+    } else {                                    //+
+        foo = none                              //+
+    }
+    let y = foo                                 //= E0382 `foo` may have already been moved
+    print(x, y)
+}
+
+fn test3(cond: bool) {
+    let mut foo: S? = S(n: 1)
+    let x = foo else { return }
+    if cond {
+        foo = S(n: 2)
+    } else if x.n == 1 {
+        foo = S(n: 3)
+    } else if x.n == 2 {
+        foo = S(n: 4)
+    } else {                                    //+
+        foo = S(n: 5)                           //+
+    }
+    let y = foo                                 //= E0382 `foo` may have already been moved
+    print(x, y)
+}
+
+fn main() {
+    test1(true)
+    test2(false)
+    test3(false)
+}
+//> S(n: 1)
+//> S(n: 1) none
+//> S(n: 1) S(n: 3)
+
+=== issue-83924.rs
+# Safe at `//?`: a `for` in Kraken borrows the list only for the loop, also through a pointer. Rust moves the pointer
+# into the loop.
+fn main() {
+    let mut values = [10, 11, 12]
+    let v = &mut values
+    let mut max = 0
+    for n in v {                        //? E0382
+        if *n > max { max = *n }
+    }
+    print("max is", max)
+    for n in &mut *v { *n = 100 * *n / max }
+    print("values:", values)
+}
+//> max is 12
+//> values: [83, 91, 100]
+
+=== issue-85581.rs
+# `peek_mut` of Rust gives a value that changes the heap once more when it ends. `Peek` does that here.
+struct Peek {
+    heap: &mut [int]
+
+    auto fn close(self) {
+        self.heap.reverse()
+    }
+}
+
+fn peek_mut(heap: &mut [int]) -> Peek {
+    return Peek(heap: heap)
+}
+
+fn foo(heap: &mut [int]) {
+    let top = peek_mut(heap)
+    top.close()                 //+
+    print(heap.pop())           //= E0499 cannot pop from `heap` while it is mutably borrowed
+}
+
+fn main() {
+    let mut heap = [3, 1]
+    foo(&mut heap)
+}
+//> 3
+
+=== issue-85765.rs
+# The last three mistakes of the original are the same.
+fn first() {
+    let mut test: [[int]] = []
+    let rofl: &[[int]] = &mut test          //-
+    let rofl = &mut test                    //+
+    rofl.push([])                           //= E0596 cannot call `.push()` through a read-only `&` borrow
+    print(test.len())
+}
+
+fn second() {
+    let mut mutvar = 42
+    let r = &mutvar                         //-
+    let r = &mut mutvar                     //+
+    *r = 0                                  //= E0594 cannot assign through a read-only `&` borrow
+    print(mutvar)
+}
+
+fn third() {
+    let mut n = 0
+    let x: &int = &mut n                    //-
+    let x = &mut n                          //+
+    *x = 1                                  //= E0594 cannot assign through a read-only `&` borrow
+    print(n)
+}
+
+fn main() {
+    first()
+    second()
+    third()
+}
+//> 1
+//> 0
+//> 1
+
+=== issue-91206.rs
+struct TestClient {
+    inner: [int]
+
+    fn get_inner_ref(&self) -> &[int] {
+        return &self.inner
+    }
+
+    fn get_inner_mut(&mut self) -> &mut [int] {
+        return &mut self.inner
+    }
+}
+
+fn main() {
+    let mut client = TestClient(inner: [1])
+    let inner = client.get_inner_ref()          //-
+    let inner = client.get_inner_mut()          //+
+    inner.clear()                               //= E0596 cannot call `.clear()` through a read-only `&` borrow
+    print(client)
+}
+//> TestClient(inner: [])
+
+=== issue-92015.rs
+fn main() {
+    let mut zero = 0
+    let p: (&int)? = &zero                  //-
+    let p: (&mut int)? = &mut zero          //+
+    let foo = p else { return }
+    *foo = 1                                //= E0594 cannot assign through a read-only `&` borrow
+    print(zero)
+}
+//> 1
+
+=== let_underscore_temporary.rs
+# Without the patterns with `ref` and the function `matched`, which has the same mistakes.
+fn let_underscore(cond: bool, num: &mut int) {
+    let a = 0               //+
+    let _ = if cond {       //= OK cannot borrow a temporary value
+        *num += 1
+        &*num
+    } else {                //= E0597 block result borrows data that is dropped at the end of this block
+        let a = 0           //-
+        &a
+    }
+    print(*num)
+}
+
+fn let_ascribe(cond: bool, num: &mut int) {
+    let a = 0               //+
+    let _: &int = if cond { //= OK cannot borrow a temporary value
+        *num += 1
+        &*num
+    } else {                //= E0597 block result borrows data that is dropped at the end of this block
+        let a = 0           //-
+        &a
+    }
+    print(*num)
+}
+
+fn main() {
+    let mut n = 1
+    let_underscore(true, &mut n)
+    let_ascribe(false, &mut n)
+}
+//> 2
+//> 2
+
+=== move-error-in-promoted-2.rs
+struct S { n: int }
+
+fn foo() {
+    let s = [S(n: 1)][0]                //! E0508 cannot move `S` out of a container
+    let mut list = [S(n: 1)]            //+
+    let s = list.pop() else { return }  //+
+    print(s)
+}
+
+fn main() {
+    foo()
+}
+//> S(n: 1)
+
+=== move-in-pattern-mut-in-loop.rs
+fn main() {
+    let mut x = 42
+    let mut opt: (&mut int)? = &mut x
+    for _ in 0..5 {
+        let p = opt else { return }             //! E0382 `opt` may have already been moved
+        let p = &mut opt else { return }        //+
+        *p += 1                                 //+
+    }
+    print(x)
+}
+//> 47
+
+=== move-in-pattern-mut.rs
+struct S { n: int }
+enum E { V(S) }
+
+fn foo(s: S?) {
+    print(s)
+}
+
+fn bar(e: E) {
+    print(e)
+}
+
+fn first() {
+    let s: S? = S(n: 1)
+    let mut x = s else { return }               //-
+    let mut x = s.copy() else { return }        //+
+    x = S(n: 2)
+    foo(s)                                      //= E0382 `s` was already moved
+    print(x)
+}
+
+fn second() {
+    let e = E.V(S(n: 1))
+    when e {                                    //-
+    when e.copy() {                             //+
+        V(x) {
+            let mut y = x
+            y = S(n: 2)
+            print(y)
+        }
+    }
+    bar(e)                                      //= E0382 `e` was already moved
+}
+
+fn main() {
+    first()
+    second()
+}
+//> S(n: 1)
+//> S(n: 2)
+//> S(n: 2)
+//> V(S(n: 1))
+
+=== move-in-pattern.rs
+struct S { n: int }
+enum E { V(S) }
+
+fn foo(s: S?) {
+    print(s)
+}
+
+fn bar(e: E) {
+    print(e)
+}
+
+fn first() {
+    let s: S? = S(n: 1)
+    let x = s else { return }                   //-
+    let x = &s else { return }                  //+
+    print(x)
+    foo(s)                                      //= E0382 `s` was already moved
+}
+
+fn second() {
+    let e = E.V(S(n: 1))
+    when e {                                    //-
+    when &e {                                   //+
+        V(x) { print(x) }
+    }
+    bar(e)                                      //= E0382 `e` was already moved
+}
+
+fn main() {
+    first()
+    second()
+}
+//> S(n: 1)
+//> S(n: 1)
+//> S(n: 1)
+//> V(S(n: 1))
+
+=== moved-into-question-mark.rs
+# With `else` instead of `?`.
+struct Entry { name: str }
+
+fn show(entry: Entry?) {
+    let first = entry else { return }           //-
+    let first = &entry else { return }          //+
+    print(first.name.len())
+    let second = entry else { return }          //= E0382 `entry` was already moved
+    print(second.name)
+}
+
+fn main() {
+    show(Entry(name: str("abc")))
+    show(none)
+}
+//> 3
+//> abc
+
+=== moved-value-in-thread-loop-12041.rs
+# The thread is a named function, and the loop ends here.
+import { Sender } from "std/sync"
+import "std/sync"
+
+fn work(tx: Sender[int]) {
+    for n in 0..2 {
+        let one = tx                    //! E0382 `tx` may have already been moved
+        let one = &tx                   //+
+        print("sent", one.send(n))
+    }
+}
+
+fn main() {
+    let c = sync.channel[int](2)
+    sync.spawn1(work, c.sender)
+    sync.wait_all(5000)
+    print(c.receiver.recv(), c.receiver.recv())
+}
+//> sent true
+//> sent true
+//> 0 1
+
+=== moved-value-suggest-reborrow-issue-127285.rs
+# Safe at `//?`: Kraken borrows a `&mut` only for the call, also if the parameter is generic, and `generic` keeps
+# nothing. Rust moves it into the call.
+struct X {
+    n: int
+
+    fn f(&mut self) {
+        generic(self)           //? E0382
+        self.n += 1
+    }
+}
+
+fn generic[T](_x: T) { }
+
+fn main() {
+    let mut x = X(n: 1)
+    x.f()
+    print(x)
+}
+//> X(n: 2)
+
+=== mut-borrow-of-mut-ref.rs
+# The other mistakes of the original are the same.
+fn f(b: &mut int) {
+    let c = &mut b              //! E0596 cannot borrow `b` as `&mut` because it is not mutable
+    let mut d = b               //+
+    let c = &mut d              //+
+    h(c)
+}
+
+fn h(p: &mut (&mut int)) {
+    **p += 1
+}
+
+fn main() {
+    let mut n = 1
+    f(&mut n)
+    print(n)
+}
+//> 2
+
+=== mut-borrow-outside-loop.rs
+fn main() {
+    let mut void = 0
+    let first = &mut void
+    *first += 1                         //+
+    let second = &mut void              //= E0499 cannot mutably borrow `void` while it is mutably borrowed
+    *first += 1                         //-
+    *second += 1
+
+    for _ in 0..1 {
+        let mut inner_void = 0
+        let inner_first = &mut inner_void
+        *inner_first += 1               //+
+        let inner_second = &mut inner_void      //= E0499 cannot mutably borrow `inner_void` while it is mutably borrowed
+        *inner_second += 1
+        *inner_first += 1               //-
+        print(inner_void)
+    }
+    print(void)
+}
+//> 2
+//> 2
+
+=== mutability-errors.rs
+# Without raw pointers, closures and a changed static.
+struct One { n: int }
+
+fn named_ref(x: &One) {             //-
+fn named_ref(x: &mut One) {         //+
+    *x = One(n: 1)                  //= E0594 cannot assign through a read-only `&` borrow
+    x.n = 1                         //= E0594 cannot assign through a read-only `&` borrow
+    let a = &mut *x                 //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    a.n += 1                        //+
+    let b = &mut x.n                //= E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    *b += 1                         //+
+    print(x.n)
+}
+
+fn unnamed_ref(f: fn(&mut One) -> &One, g: fn(&mut One) -> &mut One, x: &mut One) {
+    *f(x) = One(n: 1)               //! E0594 cannot assign through a read-only `&` borrow
+    f(x).n = 1                      //! E0594 cannot assign through a read-only `&` borrow
+    let a = &mut *f(x)              //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    let b = &mut f(x).n             //! E0596 cannot borrow as `&mut` through a read-only `&` borrow
+    *g(x) = One(n: 1)               //+
+    g(x).n = 1                      //+
+    let a = &mut *g(x)              //+
+    a.n += 1                        //+
+    let b = &mut g(x).n             //+
+    *b += 1                         //+
+    print(x.n)
+}
+
+fn imm_local(x: One) {
+    let mut y = x.copy()            //+
+    let a = &mut x                  //!1 E0596 cannot borrow `x` as `&mut` because it is not mutable
+    let b = &mut x.n                //!2 E0596 cannot borrow `x` as `&mut` because it is not mutable
+    let a = &mut y                  //+
+    a.n += 1                        //+
+    let b = &mut y.n                //+
+    *b += 1                         //+
+    print(y.n)                      //+
+}
+
+fn only_read(x: &mut One) -> &One {
+    return x
+}
+
+fn same(x: &mut One) -> &mut One {
+    return x
+}
+
+fn main() {
+    let mut x = One(n: 0)
+    named_ref(&mut x)
+    unnamed_ref(only_read, same, &mut x)
+    imm_local(x)
+}
+//> 3
+//> 3
+//> 5
+
+=== mutate-vec-while-iterating.rs
+fn first() {
+    let mut values = [1, 2, 3]
+    for value in &values {              //-
+    for value in values.copy() {        //+
+        if value == 2 {
+            values.push(4)              //= E0502 cannot push into `values` while it is borrowed
+        }
+    }
+    print(values)
+}
+
+fn mutate_while_iterating_mut() {
+    let mut values = [1, 2, 3]
+    let mut two = 0                     //+
+    for value in &mut values {
+        if *value == 2 {
+            two += 1                    //+
+            values.push(4)              //! E0499 cannot push into `values` while it is mutably borrowed
+        }
+    }
+    if two > 0 { values.push(4) }       //+
+    print(values)
+}
+
+fn main() {
+    first()
+    mutate_while_iterating_mut()
+}
+//> [1, 2, 3, 4]
+//> [1, 2, 3, 4]
+
+=== promote-ref-mut-in-let-issue-46557.rs
+# Without the four patterns. `old` is the source that Kraken needs.
+fn gimme_static_mut_let(old: &mut int) -> &mut int {
+    let mut x = 1234543
+    let p = &mut x
+    *p += 1                         //+
+    return p                        //! E0515 cannot return a borrow of local variable `x`
+    return old                      //+
+}
+
+fn gimme_static_mut_ampersand(old: &mut int) -> &mut int {
+    return &mut 1234543             //! E0515 cannot take `&mut` of a temporary value | cannot return a borrow of a local variable
+    return old                      //+
+}
+
+fn main() {
+    let mut n = 1
+    *gimme_static_mut_let(&mut n) += 1
+    *gimme_static_mut_ampersand(&mut n) += 1
+    print(n)
+}
+//> 3
+
+=== push-on-nested-vec.rs
+struct HasNested {
+    nest: [[int]]
+
+    fn method_push_local(&mut self) {
+        self.nest[0].push(0)
+    }
+}
+
+fn main() {
+    let mut h = HasNested(nest: [[1]])
+    h.method_push_local()
+    print(h)
+}
+//> HasNested(nest: [[1, 0]])
+
+=== reborrow-in-loop-match-recursive-enum.rs
+# The original never ends at a `Num`.
+enum Sexpression { Num(int), Cons(&mut Sexpression) }
+
+fn causes_error_in_ast(first: &mut Sexpression) {
+    let mut l = first
+    while true {
+        let one = l
+        when one {
+            Num(n) {
+                *n += 1
+                return
+            }
+            Cons(expr) { l = &mut **expr }
+        }
+    }
+}
+
+fn main() {
+    let mut num = Sexpression.Num(1)
+    {
+        let mut cons = Sexpression.Cons(&mut num)
+        causes_error_in_ast(&mut cons)
+    }
+    print(num)
+}
+//> Num(2)
+
+=== reborrow-in-match-ref-mut-option.rs
+struct Foo { n: int }
+
+fn get_foo2(foo: &mut ((&mut Foo)?)) -> (&mut Foo)? {
+    let x = &mut *foo else { return none }
+    return &mut *x
+}
+
+fn main() {
+    let mut f = Foo(n: 1)
+    let mut o: (&mut Foo)? = &mut f
+    let x = get_foo2(&mut o) else { return }
+    x.n += 1
+    print(f)
+}
+//> Foo(n: 2)
+
+=== ref-mut-rebind-does-not-affect-outer.rs
+fn main() {
+    let x: &str = "x"
+    {
+        let y = str("y")
+        let mut inner: &str = x
+        let p = &mut inner
+        *p = &y
+        print(inner)
+    }
+    print(x)
+}
+//> y
+//> x
+
+=== return-local-binding-from-desugaring.rs
+# Rust names only the `return`, and Kraken also the line that puts the pointer into the list.
+# A list of numbers instead of the map, and `first` is the source that Kraken needs.
+fn group_by(xs: &[int], first: &int) -> [&int] {
+    let mut result = [first]
+    for i in 0..xs.len() {
+        let x = xs[i] + 1
+        result.push(&x)                     //! OK cannot push a shorter-lived borrow into `result`
+        print(x)                            //+
+    }
+    return result                           //= E0515 cannot return a borrow of a local variable
+}
+
+fn main() {
+    let xs = [1, 2]
+    let zero = 0
+    print(group_by(&xs, &zero).len())
+}
+//> 2
+//> 3
+//> 1
+
+=== return-ref-to-temporary.rs
+fn bar(old: &mut int) -> &mut int {
+    return &mut 4               //! E0515 cannot take `&mut` of a temporary value | cannot return a borrow of a local variable
+    return old                  //+
+}
+
+fn main() {
+    let mut n = 1
+    *bar(&mut n) += 1
+    print(n)
+}
+//> 2
+
+=== rvalue-borrow-scope-error.rs
+# Without the patterns with `ref`. They have the same mistake as the first line.
+struct StackBox { f: &AddFlags }
+
+struct AddFlags {
+    bits: int
+
+    fn get(&self) -> &AddFlags {
+        return self
+    }
+}
+
+fn arg(x: &AddFlags) -> &AddFlags {
+    return x
+}
+
+fn main() {
+    let a = AddFlags(bits: 1)
+
+    let x1 = arg(&AddFlags(bits: 1))                    //! E0716 this value is gone after this statement, but `x1` still needs it
+    let x1 = arg(&a)                                    //+
+
+    let x2 = AddFlags(bits: 1).get()                    //! E0716 this value is gone after this statement, but `x2` still needs it
+    let x2 = a.get()                                    //+
+
+    let x3 = &*arg(&AddFlags(bits: 1))                  //! E0716 this value is gone after this statement, but `x3` still needs it
+    let x3 = &*arg(&a)                                  //+
+
+    let x7 = StackBox(f: AddFlags(bits: 1).get())       //! E0716 this value is gone after this statement, but `x7` still needs it
+    let x7 = StackBox(f: a.get())                       //+
+
+    print(x1, x2, x3, x7)
+}
+//> AddFlags(bits: 1) AddFlags(bits: 1) AddFlags(bits: 1) StackBox(f: AddFlags(bits: 1))
+
+=== rvalue-lifetime-match-equivalence-7660.rs
+struct A { a: int, b: int }
+
+fn main() {
+    let mut m = [1: A(a: 0, b: 1)]
+    let a = &m[1].a
+    let b = &m[1].b
+    print(*a, *b)
+    m[1].a = 2
+    print(m)
+}
+//> 0 1
+//> {1: A(a: 2, b: 1)}
+
+=== self-field-consume-with-drop-type.rs
+=== tuple-field-move-with-drop-borrow.rs
+struct WithDrop {
+    n: int
+
+    auto fn close(self) {
+        print("closed", self.n)
+    }
+}
+
+struct MyStruct {
+    field: &mut int
+    field2: WithDrop
+
+    fn consume(self) -> &mut int {
+        return self.field
+    }
+}
+
+fn main() {
+    let mut n = 1
+    let p = MyStruct(field: &mut n, field2: WithDrop(n: 2)).consume()
+    *p += 1
+    print(n)
+}
+//> closed 2
+//> 2
+
+=== slice-index-bounds-check-invalidation.rs
+# The other functions of the original differ only in arrays and slices.
+fn modify_before_assert(first: &[&[int]], y: &[&[int]]) -> int {
+    let mut x = first
+    x = y                               //+
+    return x[0][2]                      //+
+    return x[{ x = y; 0 }][2]           //! OK cannot modify `x` while this statement still uses what it points to
+}
+
+fn modify_after_assert(first: &[&[int]], y: &[&[int]]) -> int {
+    let mut x = first
+    x = y                               //+
+    return x[1][2]                      //+
+    return x[1][{ x = y; 2 }]           //! E0510 cannot modify `x` while this statement still uses what it points to | cannot reassign `x` while it is borrowed
+}
+
+fn main() {
+    let a = [1, 2, 3]
+    let b = [4, 5, 6]
+    print(modify_before_assert(&[&a, &a], &[&b, &b]), modify_after_assert(&[&a, &a], &[&b, &b]))
+}
+//> 6 6
+
+=== string-borrowing-pattern-matching-11869.rs
+=== string-literal-match-patterns-11869.rs
+# With `if` instead of patterns.
+struct A { a: str }
+
+fn borrow(binding: &A) -> &str {
+    if binding.a == "in" { return "in_" }
+    if binding.a == "ref" { return "ref_" }
+    return &binding.a
+}
+
+fn main() {
+    print(borrow(&A(a: str("in"))), borrow(&A(a: str("ref"))), borrow(&A(a: str("other"))))
+}
+//> in_ ref_ other
+
+=== struct-field-move-with-drop-borrow.rs
+struct AtomicRefMut { value: &mut int, borrow: AtomicBorrowRefMut }
+
+struct AtomicBorrowRefMut {
+    n: int
+
+    auto fn close(self) {
+        print("closed", self.n)
+    }
+}
+
+fn change(orig: AtomicRefMut) -> AtomicRefMut {
+    return AtomicRefMut(value: orig.value, borrow: orig.borrow)
+}
+
+fn main() {
+    let mut n = 1
+    {
+        let r = change(AtomicRefMut(value: &mut n, borrow: AtomicBorrowRefMut(n: 5)))
+        *r.value += 1
+        print("changed")
+    }
+    print(n)
+}
+//> changed
+//> closed 5
+//> 2
+
+=== suggest-local-var-double-mut.rs
+# The two mistakes of the original differ only in the way the function is called.
+struct Foo {
+    n: int
+
+    fn foo(&mut self, x: int) -> int {
+        self.n += x
+        return self.n
+    }
+
+    fn bar(&mut self) -> int {
+        self.n += 1
+        return self.n
+    }
+
+    fn baz(&mut self) {
+        let x = self.bar()              //+
+        print(self.foo(x))              //+
+        print(self.foo(self.bar()))     //! E0499 cannot mutably borrow `self` while it is borrowed
+    }
+}
+
+fn main() {
+    let mut f = Foo(n: 1)
+    f.baz()
+}
+//> 4
+
+=== suggest-local-var-imm-and-mut.rs
+# The two mistakes of the original differ only in the way the function is called.
+struct Foo {
+    n: int
+
+    fn foo(&self, x: int) -> int {
+        return self.n + x
+    }
+
+    fn bar(&mut self) -> int {
+        self.n += 1
+        return self.n
+    }
+
+    fn baz(&mut self) {
+        let x = self.bar()              //+
+        print(self.foo(x))              //+
+        print(self.foo(self.bar()))     //! E0502 cannot mutably borrow `self` while it is borrowed
+    }
+}
+
+fn main() {
+    let mut f = Foo(n: 1)
+    f.baz()
+}
+//> 4
+
+=== suggest-mut-iterator.rs
+struct Test {
+    a: int
+
+    fn add(&mut self, value: int) {
+        self.a += value
+    }
+
+    fn print_value(&self) {
+        print("Value of a is:", self.a)
+    }
+}
+
+fn main() {
+    let mut tests: [Test] = []
+    for i in 0..3 { tests.push(Test(a: i)) }
+
+    for test in &tests {                //-
+    for test in &mut tests {            //+
+        test.add(2)                     //= E0596 cannot call `.add()` through a read-only `&` borrow
+    }
+
+    for test in &mut tests { test.add(2) }
+    for test in &tests { test.print_value() }
+}
+//> Value of a is: 4
+//> Value of a is: 5
+//> Value of a is: 6
+
+=== suggest-ref-mut-issue-118596.rs
+# With `[0]` instead of a pattern for the array.
+fn main() {
+    let y: int? = 0
+    let x = y else { return }           //-
+    let mut x = y else { return }       //+
+    x = 2                               //= E0384 cannot assign to `x` because it is not mutable
+    print(x)
+
+    let mut arr: [int; 3] = [1, 2, 3]
+    let z = arr[0]                      //-
+    let z = &mut arr[0]                 //+
+    z = 0                               //! E0384 cannot assign to `z` because it is not mutable
+    *z = 0                              //+
+    print(arr)
+}
+//> 2
+//> [0, 2, 3]
+
+=== suggest-storing-local-var-for-vector.rs
+# Safe at `//?`: `vec.len()` is finished before the list changes.
+fn main() {
+    let mut vec = [0, 0, 0]
+    vec[vec.len() - 1] = 123            //? E0502
+    print(vec)
+}
+//> [0, 0, 123]
+
+=== suggestions/overloaded-index-not-mut-but-should-be-mut.rs
+# One kind of map instead of two.
+fn main() {
+    let mut m = [0: str("string")]
+    let string = &m[0]                  //-
+    let string = &mut m[0]              //+
+    string.push('!')                   //= E0596 cannot call `.push()` on `&str`
+    print(m)
+
+    let mut vec = [str(""), str("")]
+    let first = &vec[0]                 //-
+    let first = &mut vec[0]             //+
+    first.push('!')                    //= E0596 cannot call `.push()` on `&str`
+    print(vec)
+}
+//> {0: "string!"}
+//> ["!", ""]
+
+=== tainted-promoteds.rs
+fn f() -> int {
+    let a = 0                   //-
+    let mut a = 0               //+
+    a = a + 0 * 1 * 2 * 3       //= E0384 cannot assign to `a` because it is not mutable
+    return a
+}
+
+fn main() {
+    print(f())
+}
+//> 0
+
+=== two-phase-across-loop.rs
+struct Foo {
+    x: str
+
+    fn get_string(&mut self) -> &str {
+        return &self.x
+    }
+}
+
+fn main() {
+    let mut foo = Foo(x: str("Hello, world"))
+    let mut strings: [&str] = []                //-
+    let mut strings: [str] = []                 //+
+    while true {
+        strings.push(foo.get_string())          //! E0499 cannot mutably borrow `foo` while it is mutably borrowed
+        strings.push(foo.get_string().copy())   //+
+        if strings.len() > 2 { break }
+    }
+    print(strings.len())
+}
+//> 3
+
+=== two-phase-activation-sharing-interference.rs
+# The four mistakes differ in what is used after the second borrow.
+fn read(x: &int) {
+    print(*x)
+}
+
+fn ok() {
+    let mut x = 3
+    let y = &mut x
+    *y += 1                 //+
+    {
+        let z = &x          //= E0502 cannot borrow `x` while it is mutably borrowed
+        read(z)
+    }
+    *y += 1                 //-
+}
+
+fn not_ok() {
+    let mut x = 3
+    let y = &mut x
+    *y += 1                 //+
+    let z = &x              //= E0502 cannot borrow `x` while it is mutably borrowed
+    *y += 1                 //-
+    read(z)
+}
+
+fn should_be_ok_with_nll() {
+    let mut x = 3
+    let y = &mut x
+    *y += 1                 //+
+    let z = &x              //= E0502 cannot borrow `x` while it is mutably borrowed
+    read(z)
+    *y += 1                 //-
+}
+
+fn should_also_eventually_be_ok_with_nll() {
+    let mut x = 3
+    let y = &mut x
+    *y += 1                 //+
+    let z = &x              //= E0502 cannot borrow `x` while it is mutably borrowed
+    *y += 1                 //-
+}
+
+fn main() {
+    ok()
+    not_ok()
+    should_be_ok_with_nll()
+    should_also_eventually_be_ok_with_nll()
+}
+//> 4
+//> 4
+//> 4
+
+=== two-phase-allow-access-during-reservation.rs
+fn main() {
+    let mut i = 0
+    let j0 = i              //+
+    let p = &mut i
+    let j = i               //! E0503 cannot use `i` while it is mutably borrowed
+    let j = j0              //+
+    *p += 1
+
+    *p += 1                 //+
+    let k = i               //= E0503 cannot use `i` while it is mutably borrowed
+    *p += 1                 //-
+    print(j, k)
+}
+//> 0 2
+
+=== two-phase-baseline.rs
+fn main() {
+    let mut v: [usize] = [0, 1, 2]
+    v.push(v.len())
+    print(v)
+}
+//> [0, 1, 2, 3]
+
+=== two-phase-cannot-nest-mut-self-calls.rs
+fn get(v: &[int], i: int) -> int {
+    return v[i]
+}
+
+fn main() {
+    let mut vec = [0, 1]
+    let i = { vec.push(2); 0 }              //+
+    print(get(&vec, i))                     //+
+    print(get(&vec, { vec.push(2); 0 }))    //! E0502 cannot push into `vec` while it is borrowed
+}
+//> 0
+
+=== two-phase-control-flow-split-before-activation.rs
+fn maybe() -> bool {
+    return false
+}
+
+fn use_it[T](_x: T) { }
+
+fn main() {
+    let mut a = 0
+    let mut b = 0
+    let p = maybe() ? &mut a : &mut b
+    *p += 1
+    use_it(p)
+    print(a, b)
+}
+//> 0 1
+
+=== two-phase-method-receivers.rs
+struct Foo {
+    x: &int
+
+    fn method(&mut self, n: &int) {
+        print(*self.x + *n)
+    }
+}
+
+fn main() {
+    let n = 22
+    let mut f = Foo(x: &n)
+    let a = &mut f
+    a.method(a.x)
+}
+//> 44
+
+=== two-phase-multi-mut.rs
+# The two mistakes of the original differ only in the way the function is called.
+struct Foo {
+    n: int
+
+    fn method(&mut self, foo: &mut Foo) {
+        self.n += foo.n
+    }
+}
+
+fn main() {
+    let mut foo = Foo(n: 1)
+    let mut bar = foo.copy()        //+
+    foo.method(&mut bar)            //+
+    foo.method(&mut foo)            //! E0499 cannot mutably borrow `foo` while it is borrowed | cannot borrow `foo` while `.method()` mutably borrows it
+    print(foo)
+}
+//> Foo(n: 2)
+
+=== two-phase-multiple-activations.rs
+struct Foo {
+    n: int
+
+    fn read_to_end(&mut self, buf: &mut [int]) -> int fails str {
+        buf.push(self.n)
+        return 4
+    }
+}
+
+fn main() fails str {
+    let mut a = Foo(n: 1)
+    let mut v: [int] = []
+    print(try a.read_to_end(&mut v))
+    print(v)
+}
+//> 4
+//> [1]
+
+=== two-phase-nonrecv-autoref.rs
+# Without the closures. A list instead of the type with its own `[]`. Safe at `//?`: the item that gives the index is
+# read before the list changes.
+struct S {
+    n: int
+
+    fn m(&mut self, x: int) -> int {
+        self.n += x
+        return self.n
+    }
+
+    fn i(&self, x: int) -> int {
+        return self.n + x
+    }
+}
+
+fn foo(x: &mut int, y: int) {
+    *x += y
+}
+
+fn deref_coercion(x: &mut int) {
+    let n = *x                          //+
+    foo(x, n)                           //+
+    foo(x, *x)                          //! OK cannot use `x` while it is mutably borrowed
+    print(*x)
+}
+
+fn double_access(m: &mut [int], s: &[int]) {
+    m[0] = s[1]
+}
+
+fn coerce_unsized() {
+    let mut a = [1, 2, 3]
+    let b = a.copy()                    //+
+    double_access(&mut a, &b)           //+
+    double_access(&mut a, &a)           //! E0502 cannot borrow `a` more than once in the same call when one borrow is `&mut`
+    print(a)
+}
+
+fn coerce_index_op() {
+    let mut i = [1, 0, 3, 1, 5]
+    i[i[3]] = 4                         //? E0502
+    i[3] = i[4]
+    i[i[3] - 1] = i[4]                  //? E0502
+    print(i)
+}
+
+fn main() {
+    let mut v: [usize] = [1, 2, 3]
+    v.push(v.len())
+    print(v)
+    let mut n = 5
+    deref_coercion(&mut n)
+    let mut s = S(n: 1)
+    print(s.m(s.i(10)))
+    coerce_unsized()
+    coerce_index_op()
+}
+//> [1, 2, 3, 3]
+//> 10
+//> 12
+//> [2, 2, 3]
+//> [1, 4, 3, 5, 5]
+
+=== two-phase-reservation-sharing-interference-2.rs
+fn extend(v: &mut [int], other: &[int]) {
+    for x in other { v.push(x) }
+}
+
+fn double_conflicts() {
+    let mut v = [0, 1, 2]
+    let shared = &v                     //-
+    let copy = v.copy()                 //+
+    let shared = &copy                  //+
+    extend(&mut v, shared)              //= E0502 cannot mutably borrow `v` while it is borrowed
+    print(v)
+}
+
+fn activation_conflict() {
+    let mut v = [0, 1, 2]
+    let copy = v.copy()                 //+
+    extend(&mut v, &copy)               //+
+    extend(&mut v, &v)                  //! E0502 cannot borrow `v` more than once in the same call when one borrow is `&mut`
+    print(v)
+}
+
+fn reservation_allowed() {
+    let mut v: [usize] = [0, 1, 2]
+    let shared = &v
+    let n = shared.len()                //+
+    v.push(n)                           //+
+    v.push(shared.len())                //! OK cannot push into `v` while it is borrowed
+    print(v)
+}
+
+fn main() {
+    double_conflicts()
+    activation_conflict()
+    reservation_allowed()
+}
+//> [0, 1, 2, 0, 1, 2]
+//> [0, 1, 2, 0, 1, 2]
+//> [0, 1, 2, 3]
+
+=== two-phase-reservation-sharing-interference.rs
+fn main() {
+    let mut vec = [0, 1]
+    let mut other = [5]
+    let mut delay = &mut other
+    {
+        let shared = &vec
+        print(shared[0])                //+
+        delay = &mut vec                //= E0502 cannot mutably borrow `vec` while it is borrowed
+        print(shared[0])                //-
+    }
+    delay.push(2)
+    print(vec)
+}
+//> 0
+//> [0, 1, 2]
+
+=== two-phase-sneaky.rs
+fn main() {
+    let mut v = [[1]]
+    let n = { v.push([2]); 3 }          //+
+    v[0].push(n)                        //+
+    v[0].push({ v.push([2]); 3 })       //! E0499 cannot push into `v` while it is borrowed
+    print(v)
+}
+//> [[1, 3], [2]]
+
+=== two-phase-surprise-no-conflict.rs
+# The mistakes with `register_...` in the original differ only in the traits.
+struct BodyId { n: usize }
+enum Expr { Closure(BodyId), Others }
+struct Body { value: Expr }
+
+struct Map {
+    bodies: [Body]
+
+    fn body(&self, id: &BodyId) -> &Body {
+        return &self.bodies[id.n]
+    }
+}
+
+struct SpanlessHash {
+    cx: &Map
+    cx_mut: &mut Map
+    n: int
+
+    fn demo(&mut self) {
+        let mut_borrow = &mut *self
+        mut_borrow.n += 1                   //+
+        let access = self.cx                //= E0503 cannot use `self.cx` while it is mutably borrowed
+        mut_borrow.n += 1                   //-
+        print(access.bodies.len())
+    }
+
+    fn hash_expr(&mut self, e: &Expr) {
+        self.n += 1
+        when e {
+            Closure(eid) { self.hash_expr(&self.cx.body(eid).value) }
+            Others { }
+        }
+    }
+
+    fn hash_expr_mut(&mut self, e: &Expr) {
+        self.n += 1
+        when e {
+            Closure(eid) {
+                self.hash_expr(&self.cx_mut.body(eid).value)        //! E0502 cannot borrow `self` while `.hash_expr()` mutably borrows it
+                let copy = self.cx_mut.body(eid).value.copy()       //+
+                self.hash_expr(&copy)                               //+
+            }
+            Others { }
+        }
+    }
+}
+
+struct Session { n: int }
+struct TrivialPass { n: int }
+struct CapturePass { s: &Session }
+
+fn trivial(s: &Session) -> TrivialPass {
+    return TrivialPass(n: s.n)
+}
+
+fn trivial_mut(s: &mut Session) -> TrivialPass {
+    s.n += 1
+    return TrivialPass(n: s.n)
+}
+
+fn capture(s: &Session) -> CapturePass {
+    return CapturePass(s: s)
+}
+
+fn capture_mut(s: &mut Session) -> CapturePass {
+    s.n += 1
+    return CapturePass(s: s)
+}
+
+struct Registry {
+    sess_mut: &mut Session
+
+    fn register_static(&mut self, pass: TrivialPass) {
+        self.sess_mut.n += pass.n
+    }
+
+    fn register_ref(&mut self, pass: &CapturePass) {
+        self.sess_mut.n += pass.s.n
+    }
+}
+
+fn register_plugins(reg: &mut Registry) {
+    let session = Session(n: 1)                                     //+
+    reg.register_static(trivial(&*reg.sess_mut))
+    reg.register_static(trivial_mut(&mut *reg.sess_mut))            //! E0499 cannot mutably borrow `reg.sess_mut` while it is borrowed
+    let pass = trivial_mut(&mut *reg.sess_mut)                      //+
+    reg.register_static(pass)                                       //+
+
+    let session = Session(n: 1)                                     //+
+    reg.register_ref(&capture(&*reg.sess_mut))                      //! E0502 cannot borrow `reg` while `.register_ref()` mutably borrows it
+    reg.register_ref(&capture(&session))                            //+
+
+    let mut session = Session(n: 1)                                 //+
+    reg.register_ref(&capture_mut(&mut *reg.sess_mut))              //! E0499 cannot mutably borrow `reg.sess_mut` while it is borrowed | cannot borrow `reg` while `.register_ref()` mutably borrows it
+    reg.register_ref(&capture_mut(&mut session))                    //+
+}
+
+fn main() {
+    let cx = Map(bodies: [Body(value: Expr.Others)])
+    let mut cx_mut = Map(bodies: [Body(value: Expr.Others)])
+    let mut h = SpanlessHash(cx: &cx, cx_mut: &mut cx_mut, n: 0)
+    h.demo()
+    h.hash_expr(&Expr.Closure(BodyId(n: 0)))
+    h.hash_expr_mut(&Expr.Closure(BodyId(n: 0)))
+    print(h.n)
+    let mut session = Session(n: 1)
+    let mut reg = Registry(sess_mut: &mut session)
+    register_plugins(&mut reg)
+    print(session)
+}
+//> 1
+//> 5
+//> Session(n: 9)
+
+=== writing-to-immutable-vec.rs
+fn main() {
+    let v = [1, 2, 3]               //-
+    let mut v = [1, 2, 3]           //+
+    v[1] = 4                        //= E0596 cannot assign to `v` because it is not mutable
+    print(v)
+}
+//> [1, 4, 3]

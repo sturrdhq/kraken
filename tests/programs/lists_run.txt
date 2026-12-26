@@ -497,3 +497,67 @@ fn main() {
 }
 //> true false true true
 //> true true true
+
+=== reserve_makes_room_and_adds_nothing
+struct Shelf { items: [int], name: str, seen: [str: int] }
+
+fn more(xs: &mut [int], n: i32) { xs.reserve(n) }
+
+fn count(calls: &mut int) -> int {
+    *calls += 1
+    return 5
+}
+
+fn copies[T](xs: &[T], more: usize) -> [T] {
+    let mut out: [T] = []
+    out.reserve(xs.len() + more)
+    for x in xs { out.push(x.copy()) }
+    return out
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    let less = -5
+    xs.reserve(100)
+    xs.reserve(0)
+    xs.reserve(less)
+    more(&mut xs, -1i32)
+    more(&mut xs, 1000i32)
+    xs.reserve(7u8)
+    xs.reserve(7i128)
+    xs.reserve(xs.len())
+    xs.push(4)
+    print(xs, xs.len())
+
+    let mut s = str("ab")
+    s.reserve(50)
+    s.push_str("cd")
+    print(s, s.len())
+
+    let mut m: [str: int] = [:]
+    m.reserve(less)
+    m.reserve(1000)
+    print(m.len())
+    for i in 0..1000 { m[f"{i}"] = i }
+    m.reserve(5000)
+    let mut sum = 0
+    for i in 0..1000 { sum += m[f"{i}"] }
+    print(m.len(), sum)
+
+    let mut calls = 0
+    let mut shelves = [Shelf(items: [], name: str("a"), seen: [:])]
+    shelves[0].items.reserve(count(&mut calls))
+    shelves[0].name.reserve(count(&mut calls))
+    shelves[0].seen.reserve(count(&mut calls))
+    let first = &mut shelves[0]
+    first.items.reserve(2)
+    first.items.push(1)
+    print(calls, first.items, first.name, first.seen)
+    print(copies(&[str("x"), str("y")], 3), copies(&[1, 2], 0))
+}
+//> [1, 2, 3, 4] 4
+//> abcd 4
+//> 0
+//> 1000 499500
+//> 3 [1] a {}
+//> ["x", "y"] [1, 2]

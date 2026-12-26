@@ -114,7 +114,7 @@ pub const METHODS: &[Method] = &[
         "trim",
         "trim() -> &str",
         false,
-        "The text without spaces at both ends.",
+        "The text without the white space at both ends: spaces, tabs, line ends and all others that Unicode has.",
     ),
     method(
         On::Text,
@@ -143,6 +143,13 @@ pub const METHODS: &[Method] = &[
         "push(c: char)",
         true,
         "Adds a character to the end.",
+    ),
+    method(
+        On::Text,
+        "reserve",
+        "reserve(n: usize)",
+        true,
+        "Makes room for `n` more bytes. Nothing is added. Adding them afterwards is faster and takes less memory.",
     ),
     method(
         On::Text,
@@ -350,6 +357,13 @@ pub const METHODS: &[Method] = &[
         true,
         "Keeps the first `len` items and removes the others.",
     ),
+    method(
+        On::List,
+        "reserve",
+        "reserve(n: usize)",
+        true,
+        "Makes room for `n` more items. Nothing is added. Adding them afterwards is faster and takes less memory.",
+    ),
     method(On::List, "clear", "clear()", true, "Removes all items."),
     method(
         On::List,
@@ -442,6 +456,13 @@ pub const METHODS: &[Method] = &[
         "remove(key: K) -> V?",
         true,
         "Removes a key and returns its value, or `none`. If the keys are `str`, a `&str` works too.",
+    ),
+    method(
+        On::Map,
+        "reserve",
+        "reserve(n: usize)",
+        true,
+        "Makes room for `n` more entries. Nothing is added. Adding them afterwards is faster and takes less memory.",
     ),
     method(
         On::Map,
@@ -708,7 +729,7 @@ pub enum Ty {
     Module(String),
     List(Box<Ty>),
     /// A fixed number of items, like `[int; 4]`.
-    Array(Box<Ty>, usize),
+    Array(Box<Ty>, Len),
     Map(Box<Ty>, Box<Ty>),
     Range(Box<Ty>),
     Ref {
@@ -719,6 +740,42 @@ pub enum Ty {
     Fails(Box<Ty>, Box<Ty>),
     /// A function as a value: `fn(&str) -> int`.
     Fn(Box<FnTy>),
+}
+
+/// The length of an array.
+#[derive(Debug, Clone)]
+pub enum Len {
+    Number(usize),
+    /// Made of constants, as in `SIZE * 2`. Only the checker works these out.
+    Written(String),
+}
+
+impl Len {
+    fn new(len: &ArrayLen) -> Len {
+        match len {
+            ArrayLen::Number(number) => Len::Number(*number),
+            ArrayLen::Constant(len) => Len::Written(fmt_len(&len.expr)),
+        }
+    }
+}
+
+impl PartialEq for Len {
+    /// True if they can be the same.
+    fn eq(&self, other: &Len) -> bool {
+        match (self, other) {
+            (Len::Number(a), Len::Number(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+impl fmt::Display for Len {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Len::Number(number) => write!(f, "{number}"),
+            Len::Written(text) => write!(f, "{text}"),
+        }
+    }
 }
 
 /// The type of a function that is used as a value.
@@ -796,7 +853,7 @@ impl Ty {
                 other => other,
             },
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
-            TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
+            TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), Len::new(len)),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             // It has no parts and no methods, so its name is enough.
@@ -885,7 +942,7 @@ impl Ty {
             Ty::Generic(name, args) => Ty::Generic(name.clone(), all(args)),
             Ty::TypeName(name, args) => Ty::TypeName(name.clone(), all(args)),
             Ty::List(inner) => Ty::List(boxed(inner)),
-            Ty::Array(inner, len) => Ty::Array(boxed(inner), *len),
+            Ty::Array(inner, len) => Ty::Array(boxed(inner), len.clone()),
             Ty::Map(k, v) => Ty::Map(boxed(k), boxed(v)),
             Ty::Range(inner) => Ty::Range(boxed(inner)),
             Ty::Ref { mutable, inner } => Ty::reference(*mutable, inner.map(change)),
@@ -1328,6 +1385,9 @@ pub struct Probe {
     /// True if it can't be moved away: it is behind a pointer, in a list or a map, or part of something
     /// whose `close` gets all of it.
     pub has_to_stay: bool,
+    /// True for a part of a new value that no variable keeps, as in `names().pop()`. It is gone after the
+    /// statement, so a change only makes sense if it also gives something back.
+    pub is_new: bool,
 }
 
 impl Probe {
@@ -1335,6 +1395,7 @@ impl Probe {
     fn pass(&mut self, mut ty: &Ty) {
         while let Ty::Ref { mutable, inner } = ty {
             self.has_to_stay = true;
+            self.is_new = false;
             self.is_shared |= !mutable;
             ty = inner;
         }
@@ -1562,6 +1623,8 @@ impl Analysis {
         ty.map(&|part| {
             let fits = match part {
                 Ty::Fn(function) => self.can_lend(function),
+                // The constants in it can belong to another file.
+                Ty::Array(_, Len::Written(_)) => false,
                 _ => part.parts().is_none_or(|(name, _)| has_name(name)),
             };
             can.set(can.get() && fits);
@@ -2561,7 +2624,7 @@ impl Walker {
             ExprKind::ArrayRepeat { value, len } => {
                 let elem = self.const_expr_ty(value).settled();
                 if elem.is_known() {
-                    Ty::Array(Box::new(elem), *len)
+                    Ty::Array(Box::new(elem), Len::new(len))
                 } else {
                     Ty::Unknown
                 }
@@ -3070,8 +3133,11 @@ impl Walker {
                     self.type_expr(arg);
                 }
             }
+            TypeKind::Array { elem, len } => {
+                self.type_expr(elem);
+                self.length(len);
+            }
             TypeKind::List(inner)
-            | TypeKind::Array { elem: inner, .. }
             | TypeKind::Optional(inner)
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Ref { inner, .. } => {
@@ -3092,6 +3158,13 @@ impl Walker {
                     }
                 }
             }
+        }
+    }
+
+    /// The names in the length of an array.
+    fn length(&mut self, len: &ArrayLen) {
+        if let ArrayLen::Constant(len) = len {
+            self.expr(&len.expr);
         }
     }
 
@@ -3176,16 +3249,7 @@ impl Walker {
                 if let Ty::Fails(ok, _) = found {
                     found = *ok;
                 }
-                let kind = Kind::Let { mutable: *mutable };
-                let is_ascii = !mutable && self.is_ascii(value);
-                let function = self.function_in(value).filter(|_| !mutable);
-                let bytes = self.texts_of_bytes(value);
-                let id = self.declare_local(name, kind, stmt.span, found);
-                self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
-                self.held.extend(function.map(|function| (id, function)));
-                if is_ascii {
-                    self.ascii.insert(id);
-                }
+                self.declare_with(name, *mutable, value, stmt.span, found);
             }
             StmtKind::Assign { target, op, value } => {
                 let found = self.expr(value);
@@ -3834,6 +3898,55 @@ impl Walker {
         );
     }
 
+    /// Declares the variable of a `let` that gets this value.
+    fn declare_with(&mut self, name: &Ident, mutable: bool, value: &Expr, full: Span, ty: Ty) {
+        let is_ascii = !mutable && self.is_ascii(value);
+        let function = self.function_in(value).filter(|_| !mutable);
+        let bytes = self.texts_of_bytes(value);
+        let id = self.declare_local(name, Kind::Let { mutable }, full, ty);
+        self.positions.bytes.extend(bytes.map(|texts| (id, texts)));
+        self.held.extend(function.map(|function| (id, function)));
+        if is_ascii {
+            self.ascii.insert(id);
+        }
+    }
+
+    /// Visits `if let x = value { .. }` up to the end of its first block, and returns the type of the block.
+    fn if_let(&mut self, cond: &Expr, block: &Block, is_value: bool) -> Ty {
+        let ExprKind::Let {
+            mutable,
+            name,
+            ty,
+            value,
+        } = &cond.kind
+        else {
+            self.expr(cond);
+            self.check_constant(cond);
+            return self.block(block, is_value);
+        };
+        self.remember(cond.span, &Ty::named("bool"));
+        let found = self.expr(value);
+        self.check_handled(value, &found);
+        self.check_else_exits(value);
+        let found = match found {
+            Ty::Fails(ok, _) => *ok,
+            found => found,
+        };
+        let mut found = unwrap(value, found);
+        if let Some(ty) = ty {
+            self.type_expr(ty);
+            found = self.ty(ty);
+            self.expect_call(value, &found, true);
+        }
+        self.scopes.push(HashMap::new());
+        self.block_ends.push(block.span.end);
+        self.declare_with(name, *mutable, value, cond.span, found);
+        let last = self.block(block, is_value);
+        self.block_ends.pop();
+        self.scopes.pop();
+        last
+    }
+
     fn check_else_exits(&mut self, value: &Expr) {
         if let ExprKind::ElseBlock { block, .. } = &value.kind
             && !block_exits(block, &self.function.ends)
@@ -3926,7 +4039,11 @@ impl Walker {
                 let ty = types.into_iter().next().unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
-            ExprKind::ArrayRepeat { value, len } => Ty::Array(Box::new(self.expr(value)), *len),
+            ExprKind::ArrayRepeat { value, len } => {
+                let item = self.expr(value);
+                self.length(len);
+                Ty::Array(Box::new(item), Len::new(len))
+            }
             ExprKind::Map(entries) => {
                 let mut first = None;
                 for (key, value) in entries {
@@ -3973,9 +4090,7 @@ impl Walker {
                 then_branch,
                 else_branch,
             } => {
-                self.expr(cond);
-                self.check_constant(cond);
-                let a = self.block(then_branch, is_value);
+                let a = self.if_let(cond, then_branch, is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
@@ -4093,6 +4208,8 @@ impl Walker {
                 unwrap(expr, ty)
             }
             ExprKind::Block(block) => self.block(block, is_value),
+            // Only the condition of an `if`, see `if_let`.
+            ExprKind::Let { .. } => Ty::named("bool"),
         }
     }
 
@@ -4553,7 +4670,10 @@ impl Walker {
 
     /// Remembers what is known about this value, which has the type `ty`.
     fn probe_value(&mut self, value: &Expr, ty: Ty) {
-        let mut probe = Probe::default();
+        let mut probe = Probe {
+            is_new: is_made_here(value),
+            ..Probe::default()
+        };
         probe.pass(&ty);
         probe.has_to_stay |= self.function.is_auto && is_self(value);
         let mut place = value;
@@ -5298,7 +5418,7 @@ impl Walker {
             }
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap" | "slice", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
-            ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
+            ("remove" | "truncate", Ty::List(_)) | ("reserve", _) => Some(Ty::named("usize")),
             ("next_key", Ty::Map(..)) => Some(Ty::reference(true, Ty::named("usize"))),
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
@@ -5330,7 +5450,7 @@ impl Walker {
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied(),
             ("len", _) => Ty::named("usize"),
-            ("push" | "push_str" | "swap", _) => Ty::Void,
+            ("push" | "push_str" | "swap" | "reserve", _) => Ty::Void,
             ("insert" | "append" | "extend" | "truncate" | "clear" | "reverse", Ty::List(_)) => {
                 Ty::Void
             }
@@ -5869,7 +5989,7 @@ fn closes(
     seen: &mut Vec<Ty>,
 ) -> bool {
     // Nothing is in an array without items. What is behind a pointer belongs to something else.
-    let has_none = |ty: &Ty| matches!(ty, Ty::Array(_, 0) | Ty::Ref { .. });
+    let has_none = |ty: &Ty| matches!(ty, Ty::Array(_, Len::Number(0)) | Ty::Ref { .. });
     holds(symbols, types, ty, seen, &|ty| {
         has_none(ty).then_some(false)
     })
@@ -6153,6 +6273,15 @@ fn is_new(expr: &Expr) -> bool {
     }
 }
 
+/// True for a new value, and for a part of one, such as `keep().names[0]`.
+fn is_made_here(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Field { object, .. } | ExprKind::Index { object, .. } => is_made_here(object),
+        ExprKind::List(_) | ExprKind::Map(_) | ExprKind::Format(_) => true,
+        _ => is_new(expr),
+    }
+}
+
 /// True for a field, an item, or what a pointer points at, rather than a whole variable.
 fn is_part(expr: &Expr) -> bool {
     matches!(
@@ -6332,12 +6461,14 @@ fn has_break(block: &Block) -> bool {
     fn in_expr(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Block(block) => has_break(block),
+            ExprKind::Let { value, .. } => in_expr(value),
             ExprKind::If {
+                cond,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                has_break(then_branch)
+                in_expr(cond)
+                    || has_break(then_branch)
                     || match else_branch.as_deref() {
                         Some(ElseBranch::If(nested)) => in_expr(nested),
                         Some(ElseBranch::Block(block)) => has_break(block),
@@ -6625,7 +6756,34 @@ pub(crate) mod tests {
     /// names of its own, so then the texts can be different.
     fn is_same(ours: &str, real: &str) -> bool {
         let read = |types: &str| read(&format!("fn({types})"));
-        ours == real || (real.contains("fn(") && read(ours) == read(real))
+        ours == real || (real.contains("fn(") && read(ours) == read(real)) || is_same_but_lengths(ours, real)
+    }
+
+    /// The same for arrays, where the compiler works out `SIZE * 2`, and the editor shows it.
+    fn is_same_but_lengths(ours: &str, real: &str) -> bool {
+        let split = |types: &str| {
+            let (mut rest, mut lengths, mut open) = (String::new(), Vec::new(), None);
+            for c in types.chars() {
+                match (&mut open, c) {
+                    (Some(0), ']') => open = None,
+                    (Some(depth), '[') => *depth += 1,
+                    (Some(depth), ']') => *depth -= 1,
+                    _ => {}
+                }
+                match open {
+                    Some(_) => lengths.last_mut().map_or((), |len: &mut String| len.push(c)),
+                    None => rest.push(c),
+                }
+                if open.is_none() && c == ';' {
+                    open = Some(0);
+                    lengths.push(String::new());
+                }
+            }
+            (rest, lengths)
+        };
+        let (ours, real) = (split(ours), split(real));
+        let fits = |(ours, real): (&String, &String)| ours == real || ours.trim().parse::<usize>().is_err();
+        ours.0 == real.0 && ours.1.len() == real.1.len() && ours.1.iter().zip(&real.1).all(fits)
     }
 
     fn parsed(src: &str) -> Program {
@@ -6664,7 +6822,7 @@ pub(crate) mod tests {
             };
             let Some(op) = op else {
                 // The checker handles these by itself.
-                let own = ["len", "is_empty", "trim", "lines", "slice", "byte"];
+                let own = ["len", "is_empty", "trim", "lines", "slice", "byte", "reserve"];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
             };
@@ -6696,7 +6854,7 @@ pub(crate) mod tests {
                 // The checker handles these by itself.
                 let own = [
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap",
+                    "swap", "reserve",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
@@ -6782,6 +6940,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
@@ -6966,6 +7126,16 @@ pub(crate) mod tests {
             ("let a = o else { os.exit(1) }\nprint(a)", ""),
             ("let a = o else os.exit(1)\nprint(a)", ""),
             ("let a = c ? 5 : os.exit(1)\nprint(a)", ""),
+            (
+                "if let a = o { return a } else { return 1 }\nprint(2)",
+                "print(2)",
+            ),
+            ("if let a = o { return a }\nprint(2)", ""),
+            // A `break` in front of the block.
+            (
+                "while true { if let a = (o else { break }); a == 3 { m = 2 } }\nreturn m",
+                "",
+            ),
             ("let stop = 2\nprint(stop)", ""),
             ("os.eprint(\"a\")\nprint(2)", ""),
             // Another function with the same name.
@@ -7011,6 +7181,8 @@ pub(crate) mod tests {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
@@ -7503,7 +7675,7 @@ import "std/sync"
 import "std/tls"
 import { catch_panic as caught } from "std/sync"
 
-fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
+fn work(jobs: sync.Receiver[int], total: sync.Mutex[int]) {
     while true {
         let job = jobs.recv() else { break }
         total.update_with(job, add)
@@ -7581,11 +7753,18 @@ fn main() {
     let jobs = sync.channel[int](4)
     let names = sync.Channel[str].new(2)
     let total = sync.mutex(0)
-    let same = jobs.clone_handle()
+    let same = jobs.receiver.clone_handle()
+    let other = jobs.sender.clone_handle()
     sync.spawn2(work, same, total.clone_handle())
-    let was_sent = jobs.send(1)
-    let name = names.try_recv()
-    let next = jobs.recv_timeout(10)
+    let was_sent = jobs.sender.send(1)
+    let name = names.receiver.try_recv()
+    let has_ended = names.receiver.has_ended()
+    names.sender.send_timeout(str("a"), 1) else back {
+        let text = back.value()
+        print(text)
+        return
+    }
+    let next = jobs.receiver.recv_timeout(10)
     let is_done = sync.wait_all(100)
     let sum = total.with_lock(read)
     let config = sync.shared([str("a")])
@@ -7618,6 +7797,8 @@ fn main() {
             include_str!("../tests/programs/order_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -8003,6 +8184,8 @@ fn main() {
             include_str!("../tests/programs/slices_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/if_let_run.txt"),
+            include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),

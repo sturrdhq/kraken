@@ -3,7 +3,7 @@ import "std/net"
 import { WakeReason } from "std/net"
 import "std/os"
 import "std/sync"
-import { Channel, Mutex, Shared } from "std/sync"
+import { Mutex, Sender, Shared } from "std/sync"
 
 /// How a server treats its visitors. Start with `ServerConfig.standard()`, and change what should be different.
 /// The times are in milliseconds, and one day at most.
@@ -16,8 +16,9 @@ pub struct ServerConfig {
     // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
     // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
-    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for the
-    // longest time, but only after at least 2 seconds without any. Less than 64 KB isn't progress. If nobody is that
+    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at
+    // least 2 seconds. It begins with the size that needs the most memory together, for example many large responses,
+    // and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that
     // silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to
     // wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a
     // very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory
@@ -323,8 +324,8 @@ fn run[A](
     // A task starts other tasks faster than `main` can. It ends when the server has to stop.
     let ended = sync.channel[bool](1)
     let taking = Taking(site: sync.shared(site), listener: listener)
-    sync.spawn2(take_visitors[A], taking, ended.clone_handle())
-    let is_well = ended.recv() else false
+    sync.spawn2(take_visitors[A], taking, ended.sender)
+    let is_well = ended.receiver.recv() else false
     // Without this, it would go on, but nobody new could visit it.
     if !is_well { fail str("the part of the server that takes new visitors has crashed") }
     if !sync.wait_all(last_ms < ENDING_MS ? ENDING_MS : last_ms) {
@@ -477,7 +478,7 @@ struct Taking[A] {
 }
 
 /// Takes new visitors until the server has to stop, and then says in `ended` if all went well.
-fn take_visitors[A](taking: Taking[A], ended: Channel[bool]) {
+fn take_visitors[A](taking: Taking[A], ended: Sender[bool]) {
     let is_well = sync.catch_panic(accept_all[A], taking)
     let _ = ended.send(is_well)
 }
