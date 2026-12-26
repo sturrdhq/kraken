@@ -11,10 +11,10 @@ const HEADER: &str = include_str!("c_code/store.h");
 const LIBRARY: &str = include_str!("c_code/store.c");
 /// Calls every function of the library.
 const PROGRAM: &str = include_str!("c_code/main.kr");
-const PROGRAM_OUT: &str = include_str!("c_code/main.out");
+const PROGRAM_OUT: &str = include_str!("c_code/main.txt");
 /// Declares most functions of the library in a wrong way.
 const WRONG: &str = include_str!("c_code/wrong.kr");
-const WRONG_OUT: &str = include_str!("c_code/wrong.out");
+const WRONG_OUT: &str = include_str!("c_code/wrong.txt");
 
 const MANIFEST: &str = r#"[package]
 name = "store"
