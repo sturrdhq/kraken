@@ -12237,8 +12237,12 @@ fn main() {
                         || main.iter().any(|shown| shown.ends_with(message));
                     assert!(is_shown, "{name}: {line}\n{found:#?}");
                 }
-                // Every file in a cycle says so, and the compiler reports it once.
-                if !found.iter().any(|error| error.contains("import cycle")) {
+                // Every file in a cycle says so, and the compiler reports it once. And if two modules
+                // have the same `impl` and don't know each other, the file that imports both shows it.
+                let is_elsewhere = |error: &String| {
+                    error.contains("import cycle") || error.contains("there are two `impl")
+                };
+                if !found.iter().any(is_elsewhere) {
                     let is_wrong = want.contains(&here);
                     assert_eq!(!found.is_empty(), is_wrong, "{name}: {found:#?}");
                 }
@@ -12414,7 +12418,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                         .unresolved_args
                                         .iter()
                                         .any(|u| u.1.span.start == pos);
-                            if !is_built_in(old) && !is_open && !["auto", "const"].contains(&old.as_str()) {
+                            let is_word =
+                                ["auto", "const", "trait", "impl"].contains(&old.as_str());
+                            if !is_built_in(old) && !is_open && !is_word {
                                 unknown
                                     .lock()
                                     .unwrap()

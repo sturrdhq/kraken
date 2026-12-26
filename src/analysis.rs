@@ -2342,6 +2342,14 @@ impl Walker {
         method_of(&self.symbols, &self.types, &self.built_in, ty, name)
     }
 
+    /// The function in `User.new`. A trait can have one with the name of a variant, and `Light.Red` is the variant.
+    fn function_of_type(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        let variant = self
+            .global_of(ty.target(), Kind::Enum)
+            .and_then(|id| self.member(id, name));
+        self.method_of(ty, name).filter(|_| variant.is_none())
+    }
+
     fn global_of(&self, ty: &Ty, kind: Kind) -> Option<SymbolId> {
         let id = *self.types.get(ty.parts()?.0)?;
         (self.symbols[id].kind == kind).then_some(id)
@@ -4982,7 +4990,7 @@ impl Walker {
             };
         }
         if let Ty::TypeName(name, _) = &ty {
-            if let Some(id) = self.method_of(&ty, &field.name) {
+            if let Some(id) = self.function_of_type(&ty, &field.name) {
                 self.use_symbol(id, field.span);
                 return self.function_value(id, field.span, &ty, given);
             }
@@ -5250,7 +5258,7 @@ impl Walker {
                 }
                 // `User.create(...)`, or `Shape.Circle(...)`.
                 owner = self.symbols[parent].ty.clone();
-                if let Some(id) = self.method_of(&owner, &field.name) {
+                if let Some(id) = self.function_of_type(&owner, &field.name) {
                     owner = self.expr(object);
                     self.use_symbol(id, field.span);
                     self.use_trait_of(id);
@@ -5416,7 +5424,7 @@ impl Walker {
         let owner = &self.symbols[self.item_named(without_types(object))?];
         // Without a call, `a.go` on a value is a field, even if there is a method `go` too.
         let is_type = matches!(owner.kind, Kind::Struct | Kind::Enum);
-        let method = is_type.then(|| self.method_of(&owner.ty, &field.name));
+        let method = is_type.then(|| self.function_of_type(&owner.ty, &field.name));
         method.flatten()
     }
 
@@ -6978,7 +6986,13 @@ pub(crate) mod tests {
         let registry = checker::check(&program).ok()?;
         let module = ir::lower(&program, &registry);
         let analysis = Analysis::new(&program);
-        let functions: Vec<&FnDecl> = program.items.iter().flat_map(Item::functions).collect();
+        let mut named = program.clone();
+        for item in &mut named.items {
+            if let Item::Impl(i) = item {
+                crate::names::name_functions(i);
+            }
+        }
+        let functions: Vec<&FnDecl> = named.items.iter().flat_map(Item::functions).collect();
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
         let in_maps = names_in_map_loops(src);
@@ -6993,10 +7007,7 @@ pub(crate) mod tests {
                 None => f.name.name == name,
             };
             let f = functions.iter().find(full_name).expect(&lowered.name);
-            let params = analysis.symbols.iter().filter(|s| {
-                let owns = |p: SymbolId| f.owner.as_ref() == Some(&analysis.symbols[p].name);
-                s.kind == Kind::TypeParam && (s.visible == f.span || s.parent.is_some_and(owns))
-            });
+            let params = type_params_around(&analysis, f, f.owner.clone());
             let types: Types = params.map(|p| p.name.clone()).zip(args).collect();
             let mut seen: HashMap<&str, usize> = HashMap::new();
             for s in &analysis.symbols {
@@ -7023,6 +7034,20 @@ pub(crate) mod tests {
         Some(out)
     }
 
+    /// The type parameters of a function, and those of the type or the `impl` around it.
+    fn type_params_around<'a>(
+        analysis: &'a Analysis,
+        f: &'a FnDecl,
+        owner: Option<String>,
+    ) -> impl Iterator<Item = &'a Symbol> {
+        analysis.symbols.iter().filter(move |s| {
+            let is_owner = |p: SymbolId| owner.as_ref() == Some(&analysis.symbols[p].name);
+            let is_around = s.visible.start <= f.span.start && f.span.end <= s.visible.end;
+            let owns = s.parent.is_some_and(is_owner) && is_around;
+            s.kind == Kind::TypeParam && (s.visible == f.span || owns)
+        })
+    }
+
     /// Every call to generic code in a program, with its types here and in the compiler, as in
     /// `Box[&str]`. The compiler puts the full name in the program it writes out.
     fn compare_calls(src: &str) -> Option<Vec<(usize, String, String)>> {
@@ -7039,11 +7064,8 @@ pub(crate) mod tests {
         {
             // The types of the function around the call.
             let own = split_name(&f.key());
-            let around = analysis.symbols.iter().filter(|s| {
-                let owner = f.owner.as_ref().map(|o| split_name(o).0);
-                let owns = |p: SymbolId| owner.as_ref() == Some(&analysis.symbols[p].name);
-                s.kind == Kind::TypeParam && (s.visible == f.span || s.parent.is_some_and(owns))
-            });
+            let owner = f.owner.as_ref().map(|o| split_name(o).0);
+            let around = type_params_around(&analysis, f, owner);
             let around: Types = around.map(|p| p.name.clone()).zip(own.1).collect();
             // Names are easiest to find in the debug text: `"first[i64]"`, then where it starts.
             let text = format!("{:?}", f.body);
