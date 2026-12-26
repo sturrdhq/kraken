@@ -1418,7 +1418,7 @@ impl<'p> ProgramChecker<'p> {
         }
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
         self.registry.taken_out = with_borrow.registry.taken_out;
-        // Calls in ordinary code have to know which `impl`s for generic types have a mistake.
+        // Calls have to know which `impl`s for generic types have a mistake.
         self.registry.impls = with_borrow.registry.impls;
         let mut plain = self.check_alone(false);
         if self.stopped_with(&mut plain) {
@@ -1507,9 +1507,6 @@ impl<'p> ProgramChecker<'p> {
             alone.write_out_function(name, owner, own, origin, Impossible::RefuseIfCertain);
         }
         alone.settle_new_types();
-        let before = alone.diagnostics.len();
-        alone.check_impls();
-        alone.in_impls = alone.diagnostics.split_off(before);
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
         if holds_borrow {
@@ -1521,6 +1518,10 @@ impl<'p> ProgramChecker<'p> {
                     alone.registry.find_taken_out(&template, &sig);
                 }
             }
+            // This needs what was just found. The other check gets the result.
+            let before = alone.diagnostics.len();
+            alone.check_impls();
+            alone.in_impls = alone.diagnostics.split_off(before);
         }
         for mut v in own {
             alone.in_versions.append(&mut v.found);

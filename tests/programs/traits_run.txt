@@ -450,3 +450,60 @@ fn main() {
     print(trait(impl), trait1.trait)
 }
 //> 2 1
+
+=== values_that_move_from_one_list_to_another
+enum Item {
+    One(all: &[int])
+    Two(all: &[int], own: [int])
+}
+
+struct Pair[T] { v: T }
+
+struct Plain {}
+
+trait Adds {
+    fn add(&self, all: &mut [Item] from more, more: &mut [Item])
+
+    fn last(&self, more: &mut [Item]) -> Item? from more
+
+    fn rest(&self, more: &mut [int: Item]) -> [Item] from more
+}
+
+impl Adds for Plain {
+    fn add(&self, all: &mut [Item] from more, more: &mut [Item]) {
+        all.push(more.pop() else { return })
+    }
+
+    fn last(&self, more: &mut [Item]) -> Item? from more { return more.pop() }
+
+    fn rest(&self, more: &mut [int: Item]) -> [Item] from more {
+        return [more.remove(1) else { return [] }]
+    }
+}
+
+impl Adds for Pair[X] {
+    fn add(&self, all: &mut [Item] from more, more: &mut [Item]) {
+        all.push(more.pop() else { return })
+    }
+
+    fn last(&self, more: &mut [Item]) -> Item? from more { return more.pop() }
+
+    fn rest(&self, more: &mut [int: Item]) -> [Item] from more {
+        return [more.remove(1) else { return [] }]
+    }
+}
+
+fn main() {
+    let list = [1, 2]
+    let mut all: [Item] = []
+    let mut more = [Item.One(&list), Item.Two(&list, [3]), Item.One(&list), Item.Two(&list, [4])]
+    Plain().add(&mut all, &mut more)
+    Pair(v: 1).add(&mut all, &mut more)
+    let last = Pair(v: str("x")).last(&mut more)
+    print(all.len(), more.len(), last == none)
+    let mut named = [1: Item.One(&list)]
+    let rest = Pair(v: 1).rest(&mut named)
+    print(rest.len(), named.len())
+}
+//> 2 1 false
+//> 1 0

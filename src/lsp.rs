@@ -12239,10 +12239,8 @@ fn main() {
                 }
                 // Every file in a cycle says so, and the compiler reports it once. And if two modules
                 // have the same `impl` and don't know each other, the file that imports both shows it.
-                let is_elsewhere = |error: &String| {
-                    error.contains("import cycle") || error.contains("there are two `impl")
-                };
-                if !found.iter().any(is_elsewhere) {
+                let says = |errors: &[String], text| errors.iter().any(|e| e.contains(text));
+                if !says(&found, "import cycle") && !says(&main, "there are two `impl") {
                     let is_wrong = want.contains(&here);
                     assert_eq!(!found.is_empty(), is_wrong, "{name}: {found:#?}");
                 }
