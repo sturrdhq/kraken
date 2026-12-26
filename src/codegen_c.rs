@@ -847,7 +847,7 @@ impl<'a> CGenerator<'a> {
         self.out.push_str(PRINT_QUOTED_HELPERS);
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
-            IrInst::Format { .. } => true,
+            IrInst::Format { .. } | IrInst::SplitNext { .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
                 !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8)
             }

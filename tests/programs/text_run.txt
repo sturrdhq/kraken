@@ -464,6 +464,14 @@ fn main() {
 //> ? .= .( ./ .) .' .< .! .> .-
 //> true {"??>": 1}
 
+=== nothing else that uses the functions for text
+fn main() {
+    for part in "a, b,c, d".split(", ") { print(part) }
+}
+//> a
+//> b,c
+//> d
+
 === the parts of a text in a loop, without a list
 struct Page { text: str, by: str }
 
