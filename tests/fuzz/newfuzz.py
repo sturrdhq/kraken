@@ -142,7 +142,13 @@ KEPT = {
 # What reads the pointer K at once, and after the change.
 TEXT = 'the first text that goes to the heap'
 READS = ['let k = K; C; print("<", k)', 'show(K, I)', 'print("<", keep(K, I))', 'let k = [K, "x"]; C; print("<", k[0])', 'let k = Sx(v: K); C; print("<", k.v)',
-         'let k = Two(v: K, w: I); print("<", k.v)', 'let k = [K: I]; for y in k { print("<", y) }', 'At(t: K).show(I)', 'if K != f"{(I)}" { print("<", "' + TEXT + '") }']
+         'let k = Two(v: K, w: I); print("<", k.v)', 'let k = [K: I]; for y in k { print("<", y) }', 'At(t: K).show(I)', 'if K != f"{(I)}" { print("<", "' + TEXT + '") }',
+         # The text methods and `when` over a text, with the change in an argument, or with a part of the text that is kept.
+         'print("<", K.replace("zz", f"{(I)}"[..]))', 'print("<", K.replace(keep("zz", I), ""))', 'print("<", [K, keep("", I)].join(""))', 'print("<", [K, ""].join(keep("", I)))',
+         'print("<", K.split(keep("zz", I))[0])', 'let k = K.trim(); C; print("<", k)', 'let k = K.split("zz"); C; print("<", k[0])', 'let k = K.lines(); C; for y in k { print("<", y) }',
+         'let k = K.slice(0, 36) else ""; C; print("<", k)', 'print("<", keep(K.trim(), I))', 'for y in K.split("zz") { C; print("<", y) }', 'if K.starts_with(keep("the", I)) { print("<", "' + TEXT + '") }',
+         'if K.ends_with(f"{(I)}"[..].slice(1, 1) else "") { print("<", "' + TEXT + '") }', 'when keep(K, I) { "' + TEXT + '" { print("<", "' + TEXT + '") } _ { print("<", "another") } }',
+         'when K[..] { "" { } _ { let k = K; C; print("<", k) } }', 'print("<", (K == keep("' + TEXT + '", I) ? "' + TEXT + '" : "another"))']
 
 
 def pick(r):
