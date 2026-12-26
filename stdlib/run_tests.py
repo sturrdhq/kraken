@@ -2521,6 +2521,25 @@ def random_search(rng):
     return rng.choice(["", "", "(?i)", "(?m)"]) + "|".join(ways), "".join(text)
 
 
+SIMPLE_PIECES = ["a", "b", "ab", "[ab]", "é", ".", "[^a]", "(a)", "(?:ab)", "(?:a|b)", "(?:a|bb)", "(?:|a)", r"\b", r"\w", "-"]
+SIMPLE_REPEATS = ["", "", "+", "*", "?", "{2}", "{1,3}", "{2,}", "+?", "*?"]
+
+
+def simple_piece(rng):
+    piece = rng.choice(SIMPLE_PIECES)
+    repeat = "" if piece == r"\b" else rng.choice(SIMPLE_REPEATS)
+    return (f"(?:{piece})" if piece == "ab" and repeat else piece) + repeat
+
+
+def simple_regex(rng):
+    """A pattern and a text of only a few characters. They match often, and each loop can have more than one round."""
+    ways = ["".join(simple_piece(rng) for _ in range(rng.randint(1, 4))) for _ in range(rng.choice([1, 1, 1, 1, 2]))]
+    flags = rng.choice(["", "", "", "", "(?i)", "(?m)", "^"])
+    end = rng.choice(["", "", "", "", "$"])
+    text = "".join(rng.choices(rng.choice(["ab", "ab", "abé", "ab-", "aB\n", "ab-é"]), k=rng.randint(2, 20)))
+    return flags + "|".join(ways) + end, text
+
+
 def regex_step(pattern, text):
     return f"find {pattern.encode().hex()} {text.encode().hex()}", regex_answer(pattern, text)
 
@@ -2541,7 +2560,36 @@ def short_regexes():
             yield regex_step("".join(chosen), text)
             if "^" in chosen or "$" in chosen:
                 yield regex_step("(?m)" + "".join(chosen), text)
+    # A loop with every kind of thing before and after it.
+    pieces = [piece + repeat for piece in ["a", "b", "[ab]", "é", "."] for repeat in ["", "+", "*", "{2}", "{1,3}", "+?"]]
+    for size in (2, 3):
+        for chosen in itertools.product(pieces if size == 2 else [*pieces[:12:2], "é", ".*"], repeat=size):
+            yield regex_step("".join(chosen), "aab-abb-éab-aaéé-bba-aaaab-b")
     # A search that goes on at a later place has to try all steps again there.
+    many = "".join(random.Random(1).choices("ab", k=300))
+    later = [
+        # The round of a step that a loop has already seen before a jump.
+        (r"(?:\bab)+\b-", "abxx ab-"),
+        # The best way depends on a loop that comes before a check.
+        (r"(\B|.{1,}?)*", " \u0301"),
+        # All characters after ASCII are the same here, but not the same as the ones before.
+        (r"[\x00-\x7f]+", "aé日b"),
+        (r"[^\x00-\x7f]+", "aé日b"),
+        # Only `\n` ends a line.
+        ("(?m)^a$", "a\va\fa\ra\na"),
+        # These have more than 32 states, and the last one has thousands.
+        (r"(?:a|b)*?a[ab]{6}b", many),
+        (r"a[ab]{7}b", many),
+        (r"b[ab]{12}aa", many),
+    ]
+    for pattern, text in later:
+        yield regex_step(pattern, text)
+    # A search looks at 64 places at once for the first three bytes, and here there are four of each.
+    words = ["zebra", "lion", "tiger", "wolf"]
+    for before in range(131):
+        for word in words:
+            yield regex_step("|".join(words), "a" * before + word)
+            yield regex_step("(?i)" + "|".join(words), "a" * before + word.upper() + "a" * 70)
     for pattern, text in [(r"a?\bb", "ac b"), (r"a?\Bb", "a -cb"), (r"(?:ab|[^\n]|)a", "ab\na"), ("(?m)a?^b", "ac\nb"), (r"(?m)a?$\n", "ab\n")]:
         yield regex_step(pattern, text)
     every = "".join(map(chr, range(128))) + "é日😀"
@@ -2607,6 +2655,8 @@ def random_regexes(rng):
         if rng.random() < 0.15:
             pattern = damaged_regex(rng, pattern)
         yield regex_step(pattern, random_regex_text(rng))
+    for _ in range(3000):
+        yield regex_step(*simple_regex(rng))
     for _ in range(300):
         yield regex_step(*random_search(rng))
 
