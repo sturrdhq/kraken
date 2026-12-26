@@ -606,6 +606,9 @@ pub struct TcpStream {
     /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
     /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
     ///
+    /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+    /// more before you give up.
+    ///
     /// After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
     /// then, instead of parking again.
     pub fn park_writing_with[A](
@@ -1435,6 +1438,9 @@ pub struct TlsStream {
     /// `write_some` has returned `0`. Moves `self` and `state` (which cannot contain borrows) into the runtime. If
     /// `park_writing_with` succeeds, `handler(stream, state, reason)` runs exactly once in a new task (and
     /// `sync.wait_all` waits for it). Pass a negative `timeout_ms` for no limit.
+    ///
+    /// The system only reports room after the other side has read a lot. So after `TimedOut`, try `write_some` once
+    /// more before you give up.
     ///
     /// After `stop()` it always resumes at once with `Stopped`, so send the rest with `write_parts` and a short limit
     /// then, instead of parking again.
