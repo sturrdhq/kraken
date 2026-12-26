@@ -63,7 +63,7 @@ STRUCTS = Table({'P': (L, I), 'Q': (LL, L), 'R': (RL, L), 'S': (P, LP),
            'SV': (span(I), L), 'SW': (span(L), RL), 'SM': (mut(own(span(I))), L),
            'HT': (LR, LL), 'IM': (I, ML), 'IT': (I, mut(LL)), 'KI': (mut(IM), I)})
 ENUMS = {'E': (('E1', (L,)), ('E2', (L, L)), ('E3', ())), 'X': (('X1', (RL,)), ('X2', (RL, L))),
-         'Y': (('Y1', (ML,)), ('Y2', ())), 'Z': (('Z1', (L,)), ('Z2', (Z, Z)), ('Z3', ()))}
+         'Y': (('Y1', (ML,)), ('Y2', (L, ML)), ('Y3', ())), 'Z': (('Z1', (L,)), ('Z2', (Z, Z)), ('Z3', (L, Z)), ('Z4', ()))}
 NAMES = [N, K, C, V, A, Z, J, NP, KR]     # the types that the small language has to look up by name
 FAILS = True                # make functions that can fail
 BOXED = {N, V, Z, NP}       # types that would have themselves inline, so Kraken puts them in a box
@@ -74,6 +74,12 @@ RICH_MUTS = [Y, Y, C, U, OM, B, B, own(Y)]
 DICS = [dic(I, L), dic(I, L), dic(I, RL), dic(I, RL), dic(STR, L), dic(STR, P), dic(STR, VIEW), dic(VIEW, L), dic(VIEW, L),
         dic(VIEW, I), dic(VIEW, VIEW), dic(I, LL), dic(I, N), dic(I, E), J, J, D]
 DIC_MUTS = [dic(I, ML), dic(I, ML), dic(VIEW, ML), dic(STR, M), G, G]
+# With `-b`, every `&str` is written as a `&[u8]`, made with `.bytes()`. A map can't have such keys, and `.copy()` of one isn't a `str`.
+BYTES = '-b' in sys.argv; keyed = lambda l: [t for t in l if not BYTES or t[0] != 'k' or t[1] != VIEW]
+if BYTES:
+    DICS, DIC_MUTS = keyed(DICS), keyed(DIC_MUTS); STRUCTS.update(G=(mut(dic(STR, L)), STR), SW=(span(L), VIEW), T=(mut(P), VIEW), TX=(VIEW, STR), TM=(mut(STR), VIEW))
+    TX, TM = ('p', 'TX'), ('p', 'TM'); DIC_MUTS += [TM, TM, TM, TM, own(TM), mut(TX), mut(TX), mut(STR), mut(STR), mut(own(VIEW)), mut(own(VIEW))]
+    DICS += [TX] * 9 + [own(TX)] * 6 + [VIEW] * 12 + [own(VIEW)] * 12 + [STR] * 9 + [own(STR)] * 4 + [opt(VIEW)] * 3 + [dic(I, VIEW)] * 2 + [span(VIEW)] * 3
 STRS = [STR, STR, own(STR), own(VIEW)]
 CAN = [*'PQRSMTHWOUGDBFFF', 'PR', 'FQ', 'MO', 'FM', 'FM', 'FG']    # the structs that can get an `auto fn close(self)`. Closing an `F` can store its pointer in its list
 OP, OF = opt(P), opt(F)
@@ -96,8 +102,9 @@ class Now(threading.local):
     """About the program that this thread works on: the structs that close themselves, those that are generic, the
     types of its variables, and its functions and function types (`sigs`, by name). `ids` has the number of each of those in
     the small language, and `pairs` has the functions that are used as a value, each with its type. `half`: a struct may have a field that closes itself next to one with pointers that doesn't.
-    The proven checker often refuses that, so it is rare. `slices`: the compiler has `xs[a..b]`, and lets a loop keep a part of its items."""
-    closers = (); generic = (); types = {}; sigs = {}; ids = {}; pairs = {}; half = False; takes = True; moves = False; soon = False; slices = False
+    The proven checker often refuses that, so it is rare. `bytes`: write `&[u8]` instead of `&str`,
+    or a pointer to the first byte if it is 'one'."""
+    closers = (); generic = (); types = {}; sigs = {}; ids = {}; pairs = {}; half = False; takes = True; moves = False; soon = False; bytes = BYTES
 now = Now()
 MAPS = sorted({t for t in DICS + DIC_MUTS + FULL_DICS + [dic(I, J)] if t[0] == 'k'}, key=repr)
 
@@ -105,6 +112,7 @@ def kr(t):
     if t == I: return 'int'
     if t[0] in 'pe': n = t[1].rstrip('_'); return f"{n}[{', '.join(map(kr, STRUCTS[n]))}]" if n in now.generic else n
     if t == STR: return 'str'
+    if t == VIEW and now.bytes: return '&u8' if now.bytes == 'one' else '&[u8]'
     if t[0] == 'k': return f'[{kr(t[1])}: {kr(t[2])}]'
     if t[0] == 'q': return kr(t[1]) + '?'
     if t[0] == 'f': return fn_type(now.sigs[t[1]])
@@ -219,7 +227,7 @@ def ends_in(n):
 class Gen:
     kit = None; nests = False
     def __init__(g, rnd, fns=(), name='v', fn=None, muts=False, rich=False, dics=False, close=None):
-        g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics + SPANS * now.slices; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics + SPAN_MUTS * now.slices; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.moved = []; g.loops = 0; g.leaving = 0
+        g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics + SPANS; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics + SPAN_MUTS; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.moved = []; g.loops = 0; g.leaving = 0
         if close:
             fits = lambda t: now.half or not any(u in inline(t) and x in now.closers and y not in now.closers for u, x, y in ((PR, 'P', 'R'), (FQ, 'Q', 'F')))
             g.plain = g.plain + [t for t in HOLD if fits(t)]; g.muts_ = g.muts_ + [t for t in HOLD_MUTS if fits(t)]
@@ -296,7 +304,7 @@ class Gen:
         if t[0] == 'r':
             o = [('borrow', 0, t[1], pl, f) for pl, f in g.places(t[1])]
             o += [('copy', pl, f) for pl, f in g.places(t)]
-            it = g.places(own(t[1])) + g.places(span(t[1])) * now.slices
+            it = g.places(own(t[1])) + g.places(span(t[1]))
             if it and r.random() < .5: return g.item(0, t, *r.choice(it), keep)
             it = g.dics and g.held_in(t[1])
             if it and r.random() < .5: return g.at(0, t, *r.choice(it), keep)
@@ -329,7 +337,7 @@ class Gen:
         sw = g.places(t, True) if d < 2 else []; cut = g.places(own(t[1]), True) if t[0] == 'q' else []
         if sw: o += ['swap']
         if cut: o += ['cut'] * 2
-        sl = [x for w in (own(t[1][1]), t[1]) for x in g.places(w)] if t[0] == 'q' and t[1][0] == 'z' else []; sp = g.places(span(t[1])) if now.slices and t[0] == 'o' and not has_mut(t) and not closing(t) else []
+        sl = [x for w in (own(t[1][1]), t[1]) for x in g.places(w)] if t[0] == 'q' and t[1][0] == 'z' else []; sp = g.places(span(t[1])) if t[0] == 'o' and not has_mut(t) and not closing(t) else []
         if sl: o += ['slice'] * 4
         if sp: o += ['copied'] * 2
         gone = g.held_in(t[1], True) if g.dics and t[0] == 'q' else []
@@ -506,9 +514,9 @@ class Gen:
         r = g.r
         if t == I: return (*(g.let(I, ('int', 0)) if r.random() < .8 else g.val(I)), I)
         if t == STR and not new:
-            q = [(n, u) for n, u in g.vars() if u in (STR, VIEW)]
+            q = [(n, u) for n, u in g.vars() if u == STR or u == VIEW and not BYTES]
             if q and r.random() < .6: return [], *r.choice(q)
-            t = VIEW
+            if not BYTES: t = VIEW
         q = [n for n, u in g.vars() if u == t]
         if q and r.random() < .3: return [], r.choice(q), t   # it may be used again, although a `str` has moved into the map
         if r.random() < .4: return (*g.val(t, 2), t)
@@ -550,17 +558,39 @@ class Gen:
             g.scopes.append([(y, u)]); c, x = g.let(t[2], ('copy', ('d', y), ()), True); c += g.clash([(x, t[2])], None); g.scopes.pop()
         else: c = g.branch([(y, u)], r.randint(0, 3), d - 1, ((pl, f), t, 1))
         return s + [('unwrap', 'own', o, opt(u), y, u, c, b)]
+    def extend(g, t, pl, f):
+        """`xs.extend(&items)`. Sometimes with the list itself, which is a mistake."""
+        k = g.r.random(); s = []
+        if k < .7:   # another list: a copy of this one, or a new one with one or two items
+            s, y = g.let(t, ('clone', pl, f)) if k < .25 else g.let(t, ('new', t[1]))
+            for _ in range(g.r.randint(1, 2)): a, x = g.val(t[1], 1); s += a + [('push', ('v', y), (), x)]
+            pl_, f_ = ('v', y), ()
+        a, x = g.let(span(t[1]), ('range', *((pl_, f_) if k < .7 else (pl, f)), '&', None)) if k < .8 else g.val(span(t[1]), 1); return s + a + [('change', 'extend', pl, f, x)]
+    def texts(g):
+        """Make pointers into texts, keep them in lists and structs, change a text, and use the pointers."""
+        r = g.r; s = []; mine = lambda: [(n, t) for n, t in g.vars() if any(w == VIEW for w in inline(t)) or t[0] in 'rm' and VIEW in inline(t[1])]
+        for _ in range(r.randint(2, 5)):
+            k = r.random(); t = r.choice([own(VIEW), own(VIEW), own(TX)]); q = g.places(STR if k < .3 else VIEW if k < .4 else t, True)
+            if k < .4 and q: s += g.change(STR if k < .3 else VIEW, *r.choice(q))
+            elif k < .7:
+                if q and r.random() < .8: pl, f = r.choice(q)
+                else: a, x = g.val(t, 0, True); s += a; pl, f = ('v', x), ()
+                a, x = g.val(t[1], 1); s += a + [('push', pl, f, x)] if r.random() < .4 else g.extend(t, pl, f)
+            else: s += g.val(r.choice([VIEW, VIEW, VIEW, STR, TX, TX, t, opt(VIEW), ref(TX), mut(TX), mut(STR)] + [TM, TM] * g.muts), 0, True)[0]
+            if (l := mine()) and r.random() < .5: s += g.look([r.choice(l[-6:])])
+        return s + g.look(l[-3:] if (l := mine()) else [])
     def lists(g, d):
         """Loop over a list, or change it with one of its methods."""
         r = g.r; s = []; kinds = sorted({t for t in g.plain + g.muts_ * g.muts if t[0] == 'o' and g.may(t)}, key=repr); q = [(t, *x) for t in kinds for x in g.places(t, True)]
         if q and r.random() < .8: t, pl, f = r.choice(q)
         else: t = r.choice(kinds); s, x = g.val(t, 0, True); pl, f = ('v', x), ()
         for _ in range(r.randint(0, 2)): s += g.fill(t[1], pl, f, 1)
-        k = r.choice(['for'] * 6 + ['insert', 'append', 'truncate', 'clear'] * 2 + ['reverse', 'cut', 'cut', 'swap'])
+        k = r.choice(['for'] * 6 + ['insert', 'append', 'truncate', 'clear'] * 2 + ['reverse', 'cut', 'cut', 'swap'] + ['extend'] * 3 * (not has_mut(t) and not closing(t)))
         if k == 'for': return s + g.each(t, pl, f, d)
         a, i = g.let(I, ('int', r.choice([0, 1, 1, 2, -1] if k == 'truncate' else [0] * 6 + [1] * 2 + [-1] * (k == 'cut')))); s += a
         x = None
         if k in ('insert', 'append'): a, x = g.val(t[1] if k == 'insert' else t, 1); s += a
+        if k == 'extend': return s + g.extend(t, pl, f)
         if k == 'swap':
             a, x = g.val(t[1], 1); b, p = g.let(mut(t[1]), ('item', 1, t[1], pl, f, i)); c, n = g.let(t[1], ('swap', ('d', p), (), x), True); s += a + b + c; u = t[1]
         elif k == 'cut': a, n = g.let(opt(t[1]), ('cut', pl, f, i), True); s += a; u = opt(t[1])
@@ -602,7 +632,7 @@ class Gen:
     def each(g, t, pl, f, d):
         """A loop over a list, or over a `&[T]`. It often keeps its items, or a part of each, and uses them after the loop."""
         r = g.r; u = t[1]; m = None if t[0] == 'z' else int(r.random() < .75); w = mut(u) if m else u if copies(u) else ref(u); s = []; y = g.new_name(); how = r.choice(['push'] * 3 + ['last', 'no', 'no']) if w != I else 'no'; item = w; way = None
-        if now.slices and how != 'no' and w[0] in 'rm' and r.random() < .8: way, v = g.way(m, u); w = mut(v) if m else ref(v)
+        if how != 'no' and w[0] in 'rm' and r.random() < .8: way, v = g.way(m, u); w = mut(v) if m else ref(v)
         if how == 'push': s, k = g.let(own(w), ('new', w), True)
         if how == 'last': s, k = g.let(opt(w), ('none',), True)
         def keep(y=y, way=way):
@@ -712,10 +742,10 @@ class Gen:
     def new_name(g): g.k += 1; return f'{g.name}{g.k}'
     def open(g, d):
         """Look inside an enum or a `T?`."""
-        r = g.r; kinds = sorted({t for t in RICH + SPANS * now.slices + (RICH_MUTS if g.muts else []) + (HOLD + HOLD_MUTS * g.muts if g.close else []) if t[0] in 'eq' and g.may(t)}, key=repr)
+        r = g.r; kinds = sorted({t for t in RICH + SPANS + (RICH_MUTS if g.muts else []) + (HOLD + HOLD_MUTS * g.muts if g.close else []) if t[0] in 'eq' and g.may(t)}, key=repr)
         m = r.choice(['own', 0, 1, 1]); s = []
         if m == 'own': q = [(n, t) for n, t in g.vars() if t in kinds]
-        else: q = [((pl, f), t) for t in kinds for pl, f in g.places(t, bool(m)) if t[0] == 'e' or pl[0] == 'd' or f]
+        else: q = [((pl, f), t) for t in kinds for pl, f in g.places(t, bool(m))]
         if q and r.random() < .7: x, t = r.choice(q)
         else:
             t = r.choice(kinds)
@@ -744,9 +774,15 @@ class Gen:
         a, x = g.let(OM, ('take', *pl), True); y = g.new_name(); b = g.leave()
         return s + a + [('unwrap', 'own', x, OM, y, ML, g.branch([(y, ML)], g.r.randint(0, 2), d - 1), b)]
     def when(g, x, t, m, branch):
-        names = tuple(tuple(g.new_name() for _ in fs) for _, fs in ENUMS[t[1]])
+        """A branch for each variant. Often two of them have the same body, and a variable in common. `Kr` makes one arm of these:
+        `E1(x) | E2(_, x) { .. }`. The small language has two branches."""
+        vs = ENUMS[t[1]]; names = [[g.new_name() for _ in fs] for _, fs in vs]
+        both = [(i, a, j, b) for i, (_, fs) in enumerate(vs) for j in range(i) for a, u in enumerate(fs) for b, w in enumerate(vs[j][1]) if u == w]; same = ()
+        if both and g.r.random() < .6:
+            i, a, j, b = g.r.choice(both); names[i][a] = names[j][b]; body = branch(names[j][b:b + 1], vs[j][1][b:b + 1]); same = {i: body, j: again(body)}
+        names = tuple(map(tuple, names))
         given = m != 'own' and g.behind(*x) == (m, t) and g.r.random() < .5   # `when p` instead of `when &mut *p`
-        return ('when', (m, given), x, t, names, *(branch(ys, fs) for ys, (_, fs) in zip(names, ENUMS[t[1]])))
+        return ('when', (m, given), x, t, names, *(same[k] if k in same else branch(ys, fs) for k, (ys, (_, fs)) in enumerate(zip(names, vs))))
     def shut(g):
         """Close a variable early, or give one a new value that is made from its old one."""
         r = g.r; vs = [(n, t) for n, t in g.vars() if t[0] == 'p']
@@ -811,6 +847,7 @@ class Gen:
         elif k < .85 and (q := spots(lambda t: t[0] == 'o')):
             t_, pl, f = near(q); how = r.choice(['push', 'push', 'put', 'put', 'insert', 'append', 'cut'])
             if how == 'push': s.append(('push', pl, f, add(t_[1])))
+            elif how == 'append' and not has_mut(t_) and not closing(t_) and r.random() < .5: s.append(('change', 'extend', pl, f, add(span(t_[1]))))
             elif how == 'append': s.append(('change', how, pl, f, add(t_)))
             else:
                 i = add(I)
@@ -884,6 +921,7 @@ class Gen:
         p = g.fresh(('p', 'R'), False); o.append(('in', p, ('p', 'R'), block(go))); g.scopes[-1].append((p, ('p', 'R'))); return o + g.look([(p, ('p', 'R'))]) * (r.random() < .8)
     def stmt(g, d):
         r = g.r
+        if BYTES and r.random() < .3: return g.texts()
         if d and g.nests and r.random() < .3: return g.ordered() if r.random() < .2 else g.nested(d)
         if g.close and r.random() < .1: return g.shut()
         if d and g.fns and r.random() < .1: return g.reuse(d)
@@ -891,7 +929,7 @@ class Gen:
         if d and g.rich and r.random() < .22: return g.open(d)
         if d and g.dics and r.random() < .22: return g.dic(d)
         if d and r.random() < .18: return g.lists(d)
-        if d and now.slices and r.random() < .25: return g.slices(d) if r.random() < .7 else g.loop_parts(d)
+        if d and r.random() < .25: return g.slices(d) if r.random() < .7 else g.loop_parts(d)
         if d and r.random() < .1: return g.apart(d)
         k = r.random()
         if d and k < .22:
@@ -955,13 +993,13 @@ class Gen:
             rets += [E, X, N, Z, OL, OL, OR, OR, V, mut(E), mut(N)]
             if muts: ps += [Y, mut(Y), OM, mut(U), mut(OM), ref(C), ref(C)]; rets += [Y, OM, OM]
         if dics:
-            maps = [dic(I, L), dic(I, RL), dic(STR, L), dic(STR, VIEW), dic(VIEW, L), dic(VIEW, VIEW)]
+            maps = keyed([dic(I, L), dic(I, RL), dic(STR, L), dic(STR, VIEW), dic(VIEW, L), dic(VIEW, VIEW)])
             ps += [VIEW, VIEW, VIEW, STR, mut(STR), mut(own(VIEW)), ref(J), mut(J), D, mut(D), *maps, *map(ref, maps), *map(mut, maps), *map(mut, maps)]
-            rets += [VIEW, VIEW, VIEW, STR, opt(RL), opt(VIEW), D, dic(I, RL), dic(VIEW, L), mut(dic(I, L))]
+            rets += [VIEW, VIEW, VIEW, STR, opt(RL), opt(VIEW), D, *keyed([dic(I, RL), dic(VIEW, L)]), mut(dic(I, L))]
+            if BYTES: ps += [TX, mut(TX), mut(TX), ref(TX), own(TX), mut(STR), mut(own(VIEW)), *[TM, mut(TM), mut(TM)] * muts]; rets += [VIEW, VIEW, TX, TX, own(VIEW), *[TM] * muts]
             if muts: ps += [dic(I, ML), mut(dic(I, ML)), mut(dic(STR, M)), ref(dic(I, ML)), G, mut(G)]; rets += [G, dic(I, ML)]   # not `[&str: &mut [int]]`, see the README
-        if now.slices:
-            ps += [span(I)] * 4 + [span(L)] * 4 + [span(P), span(RL), SV, SW, mut(SV), mut(own(span(I))), mut(own(span(L))), ref(SV)]; rets += [span(I)] * 3 + [span(L)] * 3 + [opt(span(I)), SV, SW, own(span(I)), span(P)]
-            if muts: ps += [SM, SM, mut(SM), span(M)]; rets += [SM]
+        ps += [span(I)] * 4 + [span(L)] * 4 + [span(P), span(RL), SV, SW, mut(SV), mut(own(span(I))), mut(own(span(L))), ref(SV)]; rets += [span(I)] * 3 + [span(L)] * 3 + [opt(span(I)), SV, SW, own(span(I)), span(P)]
+        if muts: ps += [SM, SM, mut(SM), span(M)]; rets += [SM]
         if close: ps += [P, R, NP, OP, KR, mut(NP), mut(R), mut(OP), Q]; rets += [P, R, NP, OP, R]
         for t in [('p', n) for n in now.closers]:
             if muts or not has_mut(t): ps += [t, t, t, mut(t), mut(t), ref(t), opt(t), own(t)]; rets += [t, t, t, opt(t), own(t)]
@@ -1008,7 +1046,7 @@ class Gen:
     @staticmethod
     def whole(seed, close=False, short=False):
         """With `close`, some of the structs close themselves. With `short`, the program mostly moves fields out of structs."""
-        rnd = random.Random(seed); fns = []; muts = seed % 4 != 0; rich = seed % 3 != 0; dics = seed % 5 in (1, 2); shut = {}; now.closers = now.generic = ()
+        rnd = random.Random(seed); fns = []; muts = seed % 4 != 0; rich = seed % 3 != 0; dics = BYTES or seed % 5 in (1, 2); shut = {}; now.closers = now.generic = ()
         if close:
             muts = seed // 7 % 4 != 0; some = rnd.sample(CAN, rnd.randint(2, 7)) + rnd.choice([[], [], ['P', 'R'], ['F', 'Q']]) + ['R'] * (random.Random(seed + .25).random() < .3)   # both fields of a `PR` or an `FQ`
             now.closers = tuple(sorted(sorted(set(some)), key=lambda _: rnd.random()))
@@ -1074,6 +1112,25 @@ def kr_place(pl, f, method=False):
     f = (('*',) if pl[0] == 'd' else ()) + tuple(f); stars = 0
     while f and f[-1] == '*': f = f[:-1]; stars += 1
     return '*' * (0 if method else stars) + pl[1] + ''.join('.' + 'ab'[k] for k in f if k != '*')
+def type_at(p, f):
+    """The type of what is at a place."""
+    t = now.types[p[1]]
+    for x in (('*',) if p[0] == 'd' else ()) + tuple(f): t = t[1] if x == '*' else STRUCTS[t[1]][x]
+    return t
+def types_in(prog):
+    """The types of all variables."""
+    o = {n: t for f in [*prog.close.values(), *prog.fns] for n, t in f.params}
+    for n in (n for b in prog.bodies() for n in nodes(b)):
+        k = n[0]
+        if k in ('let', 'in', 'pick', 'or', 'pop', 'both'): o[n[1]] = I if k == 'both' else n[2]
+        elif k in ('call', 'fcall') and n[1]: o[n[1]] = n[2].ret
+        elif k == 'for': o[n[2]] = n[3]
+        elif k == 'unwrap': o[n[4]] = n[5]
+        elif k == 'when':
+            m = n[1][0]
+            for ys, (_, fs) in zip(n[4], ENUMS[n[3][1]]): o.update((y, u if m == 'own' or copies(u) else mut(u) if m else ref(u)) for y, u in zip(ys, fs))
+        if k == 'fcall' and n[4] != 'try': o[n[5]] = n[2].err
+    return o
 def inline(t, seen=None):
     """Every type that is inside `t` without following a pointer."""
     seen = set() if seen is None else seen
@@ -1352,7 +1409,7 @@ class Kr:
     argument that can fail may leave the function first."""
     makes, sure = False, True
     def __init__(s, prog, makes=False):
-        prog.use(); s.makes = makes; s.lines = []; s.at = {}; s.fn = None; s.types = []
+        prog.use(); now.types = types_in(prog) if BYTES else {}; s.makes = makes; s.lines = []; s.at = {}; s.fn = None; s.types = []
         for h in prog.types: s.types.append(f'struct Has_{h.name} {{\n    a: {fn_type(h)}\n    b: int\n}}')
         for n, plain in zip([*STRUCTS, *ENUMS], [f'struct {n} {{\n    a: {kr(a)}\n    b: {kr(b)}\n}}' for n, (a, b) in STRUCTS.items()] + enums()):
             fs = [f for f in [*prog.close.values(), *prog.fns] if f.method and base(f.params[0][1])[1].rstrip('_') == n]
@@ -1378,6 +1435,13 @@ class Kr:
         if node is not None: s.at[len(s.lines)] = node
     def rhs(s, t, r):
         k = r[0]
+        if BYTES and k in ('clone', 'len', 'borrow', 'item', 'at'):   # does it look into a text, or is it a `&[u8]` already?
+            place = r[1:3] if k in ('clone', 'len') else r[3:5]; f = (('*',) if place[0][0] == 'd' else ()) + tuple(place[1])
+            held = f[-1:] == ('*',) and place[0][1] in now.types and type_at(('v', place[0][1]), f[:-1]) == VIEW; one = now.bytes == 'one'; x = held and kr_place(('v', place[0][1]), f[:-1])
+            if k == 'borrow' and t == VIEW and held: return x   # `&*d.b` locks `d.b` as well if it isn't a `&str`
+            if k == 'clone' and t == STR and held and now.bytes: return f'(str.from_utf8({f"&[*{x}]" if one else x}) else str(""))'
+            if k == 'len' and held and one: return f'*{x} as int'
+            if k not in ('clone', 'len') and t == VIEW and not held and now.bytes: return '&' * one + kr_place(*place, True) + (f'[{r[5]}]' if k != 'borrow' else '') + '.bytes()' + '[0]' * one
         if k == 'int': return str(r[1])
         if k == 'fn': f = now.sigs[r[1]]; return (base(f.params[0][1])[1] + '.' if f.method else '') + f.name
         if k == 'add': return f'{r[1]} + {r[2]}'
@@ -1499,18 +1563,25 @@ class Kr:
             elif k == 'set': s.out(d, f'{kr_place(n[2], n[3], True)}[{n[4]}] = {n[5]}', n)
             elif k == 'push': s.out(d, f'{kr_place(n[1], n[2], True)}.push({n[3]})', n)
             elif k == 'change': s.out(d, f"{kr_place(n[2], n[3], True)}.{n[1]}({', '.join(n[4:])})", n)
+            elif k == 'for' and now.bytes and n[3] == VIEW and n[4][1] in now.types and type_at(n[4], n[5])[1] == STR:   # it gives a `&str`
+                s.out(d, f"for {n[2]}_ in {'&' if n[1] == 0 else ''}{kr_place(n[4], n[5])} {{ let {n[2]} = {'&' if now.bytes == 'one' else ''}{n[2]}_.bytes(){'[0]' if now.bytes == 'one' else ''}", n); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'for': s.out(d, f"for {n[2]} in {'' if n[1] is None else '&mut ' if n[1] else '&'}{kr_place(n[4], n[5])} {{", n); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'block': s.out(d, '{'); s.block(n[1], d + 1); s.out(d, '}')
             elif k == 'if': s.out(d, f'if {n[1]} != 0 {{', n); s.block(n[2], d + 1); s.out(d, '} else {'); s.block(n[3], d + 1); s.out(d, '}')
             elif k == 'while': s.out(d, f'while {n[1]} != 0 {{', n); s.block(n[2], d + 1); s.out(d, '}')
             elif k == 'unwrap':
-                x = n[2] if n[1] == 'own' else ('&mut ' if n[1] else '') + kr_place(*n[2])
+                x = n[2] if n[1] == 'own' else kr_place(*n[2])
+                # `p else {` and `&*p else {` do the same as `*p else {`. A variable without `&` would move.
+                if n[1] != 'own': how = int(re.search(r'\d+$', n[4])[0]) % 3; x = '&mut ' + x if n[1] else x[1:] if x[0] == '*' and how else '&' + x if not how or n[2][0][0] == 'v' and not n[2][1] else x
                 s.out(d, '{'); s.out(d + 1, f'let {n[4]}: {kr(n[5])} = {x} else {{', n); s.block(n[7], d + 2); s.out(d + 1, '}'); s.block(n[6], d + 1); s.out(d, '}')
             elif k == 'when':
                 m, given = n[1]; x = n[2] if m == 'own' else kr_place(*n[2])
                 s.out(d, 'when ' + (x if m == 'own' else x[1:] if given else ('&mut ' if m else '&') + x) + ' {', n)
-                for (v, _), ys, b2 in zip(ENUMS[n[3][1]], n[4], n[5:]):
-                    s.out(d + 1, v + (f"({', '.join(ys)})" if ys else '') + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
+                arms = list(zip([v for v, _ in ENUMS[n[3][1]]], n[4], n[5:]))
+                while arms:   # variants with the same body are one arm, with a `_` for what it doesn't use
+                    b2 = arms[0][2]; one = [a for a in arms if a is arms[0] or a[2] == b2 and (b2 or len(arms) == 2)]; arms = [a for a in arms if a not in one]
+                    if len(one) > 1: used = strings(b2); one = [(v, [y if y in used else '_' for y in ys], b) for v, ys, b in one]
+                    s.out(d + 1, ' | '.join(v + (f"({', '.join(ys)})" if ys else '') for v, ys, _ in one) + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
                 s.out(d, '}')
     def text(s):
         pre = ''.join(t + '\n' for t in s.types); return pre + '\n'.join(s.lines) + '\n', pre.count('\n')
@@ -1791,10 +1862,6 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
             put = lambda m: y if isinstance(m, str) and m == x else tuple(map(put, m)) if isinstance(m, tuple) else m
             n = (*n[:3], [put(m) for m in n[3]], *n[4:]) if n[0] in ('call', 'fcall') else (n[0], n[1] if n[0] in ('let', 'assign') else put(n[1]), *map(put, n[2:]))
         return n
-    def type_at(p, f):
-        t = now.types[p[1]]
-        for x in (('*',) if p[0] == 'd' else ()) + tuple(f): t = t[1] if x == '*' else STRUCTS[t[1]][x]
-        return t
     def ranged(p, t, a, b, name):
         """`p[a..b]`, where `t` is the type of `p`: a pointer to every item, and then only those in the range. '&' is `&p`."""
         every = lambda name=None: let(f'clone {p}' if t[0] == 'z' else f'all 0 {core_ty(t[1], True)} {p}', name)
@@ -1876,6 +1943,7 @@ def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
         p = pl(pl_, f); again = lambda i: o.append(f'push {p} ' + ix(let(f'pull {p} {ix(i)}')))
         if how == 'insert': c, k = after(p, xs[0]); o.append(f'if {ix(k)} stop skip'); o.append(f'push {p} {ix(xs[1])}'); repeat(c, lambda: again(xs[0]))
         if how == 'append': one = let('int 1'); x = f' {len(env)}'; o.append(f"scope while {ix(one)} scope first {ix(xs[0])} {sub([x], lambda: o.append(f'push {p} {ix(x)}'))} exit 1")
+        if how == 'extend': xs = let(f'clone {ix(xs[0])} 0'); one = let('int 1'); x = f' {len(env)}'; o.append(f"scope while {ix(one)} scope first {ix(xs)} {sub([x], lambda: o.append(f'push {p} ' + ix(let(f"{'clone' if (u := type_at(pl_, f)[1])[0] in 'qz' or not copies(u) else 'copy'} {ix(x)} 1 *"))))} exit 1")
         if how == 'truncate': c, _ = after(p, xs[0]); repeat(c, lambda: let(f'pull {p} {ix(xs[0])}'))
         if how == 'clear' and pl_[0] == 'v' and not f: x = let('new ' + core_ty(now.types[pl_[1]][1], True)); o.append(f'assign {ix(pl_[1])} {ix(x)}')   # the variable has no pointers any more
         elif how == 'clear': c = let(f'len {p}'); z = let('int 0'); repeat(c, lambda: let(f'pull {p} {ix(z)}'))
@@ -2107,6 +2175,9 @@ def repair(prog, errors, k):
         elif n[1].tries < 4 and n[1].ret[0] != 'f': redo(n[1])
         else: gone.append(n[1])
     return mend(prog.map(lambda b: drop(before(b, new), gone), [f for f in gone if isinstance(f, Fn)]), 100 * k)
+def again(b):
+    """A copy of these statements."""
+    return [tuple((list(x) if n[0] == 'call' else again(x)) if isinstance(x, list) else x for x in n) for n in b]
 def nodes(b):
     for n in b:
         yield n
@@ -2216,14 +2287,9 @@ def pairs(kraken, lean, out, seed):
         ok |= {h.name for h, l in zip(ts, res) if l.startswith('accept')}
     return [(seed, h.of.name, fn_type(h.of), fn_type(h), 'g' + h.name not in no, h.name in ok, stores_more(h, h.of)) for h in ts]
 
-def try_slices(kraken, out):
-    """Use `xs[a..b]` in the programs if the compiler has it. Older ones don't."""
-    os.makedirs(out, exist_ok=True); f = f'{out}/slices.kr'; open(f, 'w').write('fn main() { let a = [1, 2]; print(a[0..1].len()) }\n')
-    Now.slices = subprocess.run([kraken, 'check', f], capture_output=True, timeout=20).returncode == 0; os.remove(f)
-
 def main():
     kraken, lean, out = map(os.path.abspath, sys.argv[1:4]); seed, count = int(sys.argv[4]), int(sys.argv[5])
-    try_slices(kraken, out)
+    os.makedirs(out, exist_ok=True)
     if '-t' in sys.argv:
         with cf.ThreadPoolExecutor(6) as ex: rs = [x for l in ex.map(lambda sd: pairs(kraken, lean, out, sd), range(seed, seed + count)) for x in l]
         for x in rs:

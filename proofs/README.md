@@ -329,7 +329,7 @@ accepts it. The proven checker should accept it too.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each other. They loop
 over lists, often keep the items, and use them after the loop. They also call `replace`, `insert`, `append`, `remove`,
-`truncate`, `clear` and `reverse`. They leave functions, loops and `else` blocks early, and nearly half of the functions can
+`truncate`, `clear`, `reverse` and `extend`. They leave functions, loops and `else` blocks early, and nearly half of the functions can
 fail. Every third program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str`
 as keys. Most functions with a struct or an enum as a parameter become methods, and are called on a variable, a field, a list
 item, a map value or a pointer. In most functions the parameters get an order, and each can store from the ones before it
@@ -354,11 +354,21 @@ use the fields that are left, and often give the field or the whole struct a new
 fields may be gone, and writes the flags into the small program. If it gets a field wrong, the types don't fit, and the
 proven checker refuses the program. With `-m`, the programs are shorter and mostly do this.
 
-If the compiler has parts of lists, most programs use them: `xs[a..b]` and `xs.slice(a, b)` of a list, or of another part. The
+Most programs use parts of lists: `xs[a..b]` and `xs.slice(a, b)` of a list, or of another part. The
 parts are kept in variables, structs, lists and `T?`, passed to functions, returned, copied and looped over. Many loops also keep
 a field of an item, or an item of a list in it. In these programs, a `&[T]` that is a `&` to a whole list stays a `&` in the small
 program, and one that can be a part is a list of pointers there. `../tests/fuzz/keepfuzz.py` has more loops that keep parts of
 items, and runs them with memory checks.
+
+Often two cases of an enum have the same code. Kraken writes them as one arm, such as `E1(x) | E2(_, x) { .. }`, and the small
+language has two branches with the same statements. So the proof already covers such arms. The same goes for `p else { .. }`, where
+`p` is a `&(T?)` or a `&mut (T?)`: in the small language, all of these look at the optional through the pointer. In `../tests/fuzz`,
+`whenfuzz.py` and `optfuzz.py` test only these two, with more types, and run the programs with memory checks.
+
+With `-b`, every `&str` is a `&[u8]` instead, made with `text.bytes()`. The small language has one type for a text and a list of
+numbers, so its rules for pointers into a text are the ones for a list. These programs put many such pointers in lists, structs and
+`T?`, and then change the text. They need a compiler with `bytes` (`60fc153` or later). `../tests/fuzz/bytefuzz.py` writes the same
+programs with `&str`, with `&[u8]`, and with a `&u8` to the first byte. The compiler has to find the same mistakes in all three.
 
 In half of the programs, some calls go through a function value. It is in a variable, a field, behind a `&`, or in a list with
 another function, or it comes from a parameter or a result. Its type often says more than the function does.
@@ -439,6 +449,12 @@ pointer between that list and `self`, and it then reads another field of `self`.
 In 1,270 random programs for a compiler with parts of lists (`8b2095b`), 10 were rejected. All of them have one of these causes, or
 two functions that need different kinds of signature. None of them comes from parts of lists.
 
+In 1,440 random programs for the compilers at `0c17bba`, `324ac9d` and `60fc153`, 1,000 of them with `-b`, 13 were rejected. All
+13 run without an error in the small language. Eleven have one of these causes, or two functions that need different kinds of
+signature. Two aren't clear yet. In both, a struct with two pointers closes itself. One has two pointers into another struct. The
+other one puts its second pointer in the list behind the first one, with `replace`. None of the 13 comes from arms with `|`, from
+`else` on a pointer or from bytes.
+
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 
 - Calling a function with a parameter of type `&mut Chain`, where `Chain` has a `&mut Chain?` in it.
@@ -468,6 +484,9 @@ Five rules for parts of lists, and for loops that keep parts of items, were swit
 - A part can't be made while the list is changed through a `&mut`.
 
 80 programs were enough to find each of them. `slicefuzz.py` finds the last four too, and `keepfuzz.py` the first two.
+
+Six parts of the rule that a `&[u8]` or a `&u8` can point into a text were switched off in a copy of the compiler at `324ac9d`.
+`bytefuzz.py` finds each of them within 40 programs.
 
 ## Files
 

@@ -194,6 +194,19 @@ def check_tried(out):
     return problems
 
 
+def check_same(out):
+    """For bytefuzz.py, which writes each program in three ways and ends with how many of those had the same errors."""
+    m = re.search(r"^(\d+) of (\d+) programs compared to the end, (\d+) versions with the same errors; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    # It cuts its programs down until they are accepted, so even a few must get to the end.
+    problems = [] if int(m.group(1)) else [f"none of the {m.group(2)} programs was compared to the end"]
+    if m.group(4) != "0":
+        problems.append(f"{m.group(4)} programs with a problem")
+        problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+ [A-Z]", l)]
+    return problems
+
+
 def check_fits(out):
     """For compare.py -t, which compares the compiler with the proof on one rule: which functions fit in which function types."""
     m = re.search(
@@ -396,6 +409,21 @@ def main():
             "slicefuzz",
             [py, os.path.join(FUZZ_DIR, "slicefuzz.py"), kraken, os.path.join(tmp, "slice"), str(seed), str(cnt(20, 5))],
             check_tried,
+        ),
+        (
+            "optfuzz",
+            [py, os.path.join(FUZZ_DIR, "optfuzz.py"), kraken, os.path.join(tmp, "opt"), str(seed), str(cnt(20, 5))],
+            check_tried,
+        ),
+        (
+            "whenfuzz",
+            [py, os.path.join(FUZZ_DIR, "whenfuzz.py"), kraken, os.path.join(tmp, "when"), str(seed), str(cnt(20, 5))],
+            check_tried,
+        ),
+        (
+            "bytefuzz",
+            [py, os.path.join(FUZZ_DIR, "bytefuzz.py"), kraken, os.path.join(tmp, "bytes"), str(seed), str(cnt(40, 10))],
+            check_same,
         ),
         (
             "callfuzz",
