@@ -4456,8 +4456,7 @@ def random_visits(program, seed):
     def visit(i):
         sent, want, _ = visits[i]
         own = random.Random(i)
-        # They read at once, so the normal size takes no memory from others.
-        with server.connect(own.choice([None, 65536])) as visitor:
+        with server.connect() as visitor:
             at = 0
             while at < len(sent):
                 size = own.choice([1, 7, 100, 5000, 1 << 20])
@@ -4712,7 +4711,8 @@ def shared_content(program):
     """Many visitors who get the same large content, and take it only later. They must not each need a copy."""
     server = RunningServer(program)
     before, memory = server.count(), resident_bytes(server.process.pid)
-    visitors = [server.connect() for _ in range(40)]
+    # Real visitors have the normal size, so some here do too.
+    visitors = [server.connect(None if i < 4 else 65536) for i in range(40)]
     for visitor in visitors:
         visitor.sendall(b"GET /shared HTTP/1.0\r\n\r\n")
     # Each `count` counts too.
