@@ -619,6 +619,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     error_type: f.error_type.clone(),
                     error_from: f.error_from.clone(),
                     body: empty(f.body.span),
+                    is_c: f.is_c,
                     span: f.span,
                 },
             };
@@ -638,6 +639,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     fields: s.fields.clone(),
                     methods: methods(),
                     span: s.span,
+                    is_c: s.is_c,
                 }),
                 Item::Enum(e) => Item::Enum(EnumDecl {
                     is_pub: e.is_pub,
@@ -652,7 +654,7 @@ fn without_bodies(project: &Project, kept: &HashSet<Place>, gone: &HashSet<Place
                     body: empty(t.body.span),
                     span: t.span,
                 }),
-                Item::Test(_) | Item::Const(_) => item.clone(),
+                Item::Test(_) | Item::Const(_) | Item::Extern(_) => item.clone(),
             })
         };
         LoadedFile {
