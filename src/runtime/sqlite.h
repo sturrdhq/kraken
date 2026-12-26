@@ -191,7 +191,7 @@ KR_UNUSED static int kr_db_refuse(int err, KrStr* why) {
 /* A code from SQLite as an error. Without memory a program cannot go on. */
 KR_UNUSED static int kr_db_err(int code) {
     if (code == KR_SQLITE_OK) return 0;
-    if ((code & 255) == KR_SQLITE_NOMEM || code == KR_SQLITE_IOERR_NOMEM) kr_panic("out of memory");
+    if ((code & 255) == KR_SQLITE_NOMEM || code == KR_SQLITE_IOERR_NOMEM) kr_fatal("out of memory");
     return KR_ERR_DB(code);
 }
 
@@ -213,7 +213,7 @@ typedef struct KrDb {
 KR_UNUSED static void kr_db_release(KrDbOpen* open) {
     /* The last owner has to see everything the others did before they let go. */
     if (atomic_fetch_sub_explicit(&open->owners, 1u, memory_order_acq_rel) != 1u) return;
-    if (sqlite3_close(open->h) != KR_SQLITE_OK) kr_panic("closed a database that is still in use");
+    if (sqlite3_close(open->h) != KR_SQLITE_OK) kr_fatal("closed a database that is still in use");
     kr_free(open, sizeof(KrDbOpen));
 }
 
@@ -249,7 +249,7 @@ static pthread_once_t kr_db_once = PTHREAD_ONCE_INIT;
 
 /* SQLite also does this by itself, but not in a way that ThreadSanitizer accepts. */
 KR_UNUSED static void kr_db_start(void) {
-    if (sqlite3_initialize() != KR_SQLITE_OK) kr_panic("could not start SQLite");
+    if (sqlite3_initialize() != KR_SQLITE_OK) kr_fatal("could not start SQLite");
 }
 
 /* SQLite only says that it could not open or write the file, so this looks for the
@@ -318,7 +318,7 @@ KR_UNUSED static int kr_db_open_as(KrStrView path, int64_t wait_ms, bool read_on
     int err = kr_sys_name(path, &name);
     if (err != 0) return kr_db_refuse(err, why);
     const char* file = (const char*)name.ptr;
-    if (pthread_once(&kr_db_once, kr_db_start) != 0) kr_panic("could not start SQLite");
+    if (pthread_once(&kr_db_once, kr_db_start) != 0) kr_fatal("could not start SQLite");
     kr_sys_more_files(); /* each open database needs two or three */
 
     /* Without SQLITE_OPEN_URI, a name that starts with "file:" is only a name. */
@@ -326,7 +326,7 @@ KR_UNUSED static int kr_db_open_as(KrStrView path, int64_t wait_ms, bool read_on
     flags |= KR_SQLITE_OPEN_FULLMUTEX | KR_SQLITE_OPEN_EXRESCODE;
     sqlite3* h = NULL;
     int code = sqlite3_open_v2(file, &h, flags, NULL);
-    if (h == NULL) kr_panic("out of memory");
+    if (h == NULL) kr_fatal("out of memory");
     /* SQLite opens a file that it cannot write for reading only, without an error. */
     bool cannot_write = code == KR_SQLITE_OK && !read_only && sqlite3_db_readonly(h, "main") == 1;
     if (code == KR_SQLITE_OK && !cannot_write) code = kr_db_set_up(h, wait_ms, read_only);
@@ -640,7 +640,7 @@ KR_UNUSED static int kr_stmt_name(KrStmt s, int64_t at, KrStr* out) {
     kr_db_lock(s.open->db->h);
     if (at >= 0 && at < kr_stmt_columns(s)) {
         const char* name = sqlite3_column_name(s.open->h, (int)at);
-        if (name == NULL) kr_panic("out of memory");
+        if (name == NULL) kr_fatal("out of memory");
         err = kr_sys_text(name, out);
     }
     kr_db_unlock(s.open->db->h);
@@ -695,7 +695,7 @@ KR_UNUSED static int kr_stmt_text(KrStmt s, int64_t at, KrStrView* out) {
     int err = kr_stmt_expect(s, at, KR_DB_TEXT);
     if (err != 0) return err;
     const unsigned char* text = sqlite3_column_text(s.open->h, (int)at);
-    if (text == NULL) kr_panic("out of memory");
+    if (text == NULL) kr_fatal("out of memory");
     KrStrView v = {text, (size_t)sqlite3_column_bytes(s.open->h, (int)at)};
     /* Another program can have put anything into the file. */
     if (!kr_utf8_valid(v)) return KR_ERR_NOT_TEXT;
@@ -711,7 +711,7 @@ KR_UNUSED static int kr_stmt_blob(KrStmt s, int64_t at, KrStrView* out) {
     size_t len = (size_t)sqlite3_column_bytes(s.open->h, (int)at);
     /* The pointer of an empty value is NULL. */
     if (len == 0) return 0;
-    if (bytes == NULL) kr_panic("out of memory");
+    if (bytes == NULL) kr_fatal("out of memory");
     *out = (KrStrView){(const uint8_t*)bytes, len};
     return 0;
 }

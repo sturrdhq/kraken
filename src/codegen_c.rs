@@ -5,7 +5,7 @@
 //! fast sized-free allocation, and bounds-check elision.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::cache;
+use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
@@ -59,6 +60,14 @@ pub fn emit_c_tests(
     cg.out
 }
 
+/// At the start of a program where a crash closes what its task owned. Without `-fexceptions`, a crash would close
+/// nothing and say nothing about it, so such a build of the C code from `kraken emit-c` has to fail.
+pub(crate) const CLEANS_UP: &str = "#define KR_CLEANS_UP 1
+#if !defined(__EXCEPTIONS)
+#error \"this program needs the flag -fexceptions, so that a panic in a task closes what the task owned\"
+#endif
+";
+
 /// Sharded C11 translation units produced for parallel compilation.
 pub(crate) struct ShardedC {
     pub shared_header: String,
@@ -68,6 +77,8 @@ pub(crate) struct ShardedC {
     /// Where each check is in the source. It is on its own, because it changes with every new line.
     pub checks_shard: String,
     pub uses_tasks: bool,
+    /// A crash ends only its task, and closes what the task owned.
+    pub cleans_up: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uses_net: bool,
     pub uses_sqlite: bool,
@@ -273,6 +284,9 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     } else {
         cmd.arg("-O0").arg("-g");
     }
+    if c_source.contains(CLEANS_UP) {
+        cmd.args(parallel_build::CLEANS_UP_FLAGS);
+    }
     // Without this, a function with large arrays can move past the end of its
     // thread's stack without touching the guard there, and then change another
     // thread's data. On macOS clang always checks.
@@ -287,6 +301,10 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
         cmd.arg(tls).args(crate::runtime::awslc::LINK);
     }
     cmd.arg("-lm");
+    #[cfg(target_os = "linux")]
+    if c_source.contains(CLEANS_UP) {
+        cmd.arg(parallel_build::CLEANS_UP_LINK);
+    }
     #[cfg(target_os = "linux")]
     if uses_sqlite
         || c_source.contains("#define KR_STD_NET\n")
@@ -419,6 +437,8 @@ struct CGenerator<'a> {
     fn_const_ints: HashMap<LocalId, (u128, bool, IntType)>,
     /// Per-function pure drop-flag elision decisions (`(block_id, inst_idx) -> DropAction`).
     active_drop_actions: HashMap<(BlockId, usize), DropAction>,
+    /// Set if the program can start tasks, so that a crash closes what its task owns.
+    crashes: Option<Crashes<'a>>,
     /// Per-function locals whose address is taken (never tracked in `const_ints`).
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
@@ -481,6 +501,7 @@ impl<'a> CGenerator<'a> {
             fn_const_exprs: HashMap::new(),
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
+            crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
             list_const_counter: 0,
@@ -591,6 +612,9 @@ impl<'a> CGenerator<'a> {
 
         // 1. Shared header (`kr_shared.h`)
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
+        if self.crashes.is_some() {
+            self.out.push_str(CLEANS_UP);
+        }
         self.out.push_str(runtime_header_prefix);
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
@@ -737,6 +761,7 @@ impl<'a> CGenerator<'a> {
             user_shards,
             checks_shard,
             uses_tasks: uses_sync,
+            cleans_up: self.crashes.is_some(),
             uses_net,
             uses_sqlite,
             uses_tls,
@@ -762,6 +787,9 @@ impl<'a> CGenerator<'a> {
 
         if uses_sync {
             self.out.push_str("#define KR_TASKS 1\n");
+        }
+        if self.crashes.is_some() {
+            self.out.push_str(CLEANS_UP);
         }
         self.out.push_str(KRAKEN_RUNTIME_H);
         if self.check_overflow {
@@ -1291,13 +1319,6 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_container_headers(&mut self) {
-        if !self.lists.is_empty() {
-            self.out.push_str(
-                "KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len, const KrAt* at) {\n\
-                 \x20   KR_PANIC_SHOW(at, \"list part out of bounds: %zu..%zu, len %zu\", from, to, len);\n\
-                 }\n",
-            );
-        }
         for elem in &self.lists {
             let m = self.mangle(elem);
             let ct = self.c_type(elem);
@@ -1643,7 +1664,20 @@ impl<'a> CGenerator<'a> {
             let m = self.mangle(ty);
             let ct = self.c_type(ty);
             if self.needs_drop(ty) && *ty != Type::Str {
-                writeln!(self.out, "{decl}void kr_drop_{m}({ct}* v);").unwrap();
+                writeln!(self.out, "{decl}void kr_drop_{m}({ct}* v){};", self.never_crashes()).unwrap();
+            }
+            if self.crashes.is_some()
+                && let Some(drop) = self.emit_drop_call(ty, "&lost")
+            {
+                // A copy is closed, so that the value itself never needs an address and can stay in registers.
+                writeln!(
+                    self.out,
+                    "typedef struct {{ const {ct}* v; const bool* on; }} KrGuard_{m};\n\
+                     KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{m}(KrGuard_{m}* g) {{\n\
+                     \x20   if (KR_UNLIKELY(*g->on)) {{ {ct} lost = *g->v; {drop}; }}\n\
+                     }}"
+                )
+                .unwrap();
             }
             if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !is_scalar_copy(ty) {
                 writeln!(self.out, "{decl}{ct} kr_clone_{m}({ct} v);").unwrap();
@@ -2024,12 +2058,12 @@ impl<'a> CGenerator<'a> {
              \x20   if (l->len == 0) return (KrStr){{ NULL, 0, 0 }};\n\
              \x20   size_t total = 0;\n\
              \x20   for (size_t i = 0; i < l->len; i++) {{\n\
-             \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_panic(\"out of memory\");\n\
+             \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_fatal(\"out of memory\");\n\
              \x20       total += l->data[i].len;\n\
              \x20   }}\n\
              \x20   if (l->len > 1u && sep.len > 0) {{\n\
              \x20       size_t seps = l->len - 1u;\n\
-             \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_panic(\"out of memory\");\n\
+             \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_fatal(\"out of memory\");\n\
              \x20       total += seps * sep.len;\n\
              \x20   }}\n\
              \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
@@ -2049,6 +2083,45 @@ impl<'a> CGenerator<'a> {
              }}\n"
         )
         .unwrap();
+    }
+
+    /// For a function in C that closes something. In a program with tasks, clang would otherwise add code for
+    /// a crash in it. But if a `close` that runs by itself crashes, the whole program ends.
+    fn never_crashes(&self) -> &'static str {
+        if self.crashes.is_some() { " __attribute__((nothrow))" } else { "" }
+    }
+
+    /// Writes the guards of the function `f`, which close its values if the task crashes. The ones of
+    /// values that can lose parts have a type of their own, which goes to `before`.
+    fn guards_of(&mut self, f: &IrFunction, guards: &[Guard]) -> (String, String) {
+        let cname = c_fn_name(&f.name);
+        let mut inside = String::new();
+        let body = std::mem::take(&mut self.out);
+        for Guard { local, flag, parts } in guards {
+            let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
+            let Some(parts) = parts else {
+                let m = self.mangle(ty);
+                writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
+                continue;
+            };
+            let gone: BTreeSet<LocalId> = parts.iter().flat_map(|part| &part.unless).copied().collect();
+            let name = format!("{cname}_{local}");
+            let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
+            let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
+            write!(
+                self.out,
+                "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};\n\
+                 KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{\n\
+                 \x20   if (KR_LIKELY(!*g->on)) return;\n\
+                 \x20   {ct} v{local} = *g->v;{copies}\n"
+            )
+            .unwrap();
+            self.emit_inst(f, &IrInst::DropParts { flag: None, parts: parts.clone() });
+            self.out.push_str("}\n");
+            let addresses: String = gone.iter().map(|id| format!(", &v{id}")).collect();
+            writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
+        }
+        (std::mem::replace(&mut self.out, body), inside)
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {
@@ -2225,7 +2298,7 @@ impl<'a> CGenerator<'a> {
         writeln!(
             self.out,
             "KR_UNUSED KR_NOINLINE KR_COLD static {ct}* kr_list_{m}_grow({ct}* data, size_t ocap, size_t ncap) {{\n\
-             \x20   if (KR_UNLIKELY(ncap > SIZE_MAX / sizeof({ct}))) kr_panic(\"out of memory\");\n\
+             \x20   if (KR_UNLIKELY(ncap > SIZE_MAX / sizeof({ct}))) kr_fatal(\"out of memory\");\n\
              \x20   return ({ct}*)kr_xrealloc(data, ocap * sizeof({ct}), ncap * sizeof({ct}));\n\
              }}\n\
              KR_UNUSED static inline void kr_list_{m}_push({list_ct}* l, {ct} val) {{\n\
@@ -2396,11 +2469,11 @@ impl<'a> CGenerator<'a> {
         let opt = self.c_type(&Type::Optional(Box::new(elem.clone())));
         // Makes room for the items of `other`.
         let grow = format!(
-            "\x20   if (other.len > SIZE_MAX - l->len) kr_panic(\"out of memory\");\n\
+            "\x20   if (other.len > SIZE_MAX - l->len) kr_fatal(\"out of memory\");\n\
              \x20   size_t len = l->len + other.len;\n\
              \x20   if (len > l->cap) {{\n\
              \x20       size_t ncap = len > l->cap * 2u ? len : l->cap * 2u;\n\
-             \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
+             \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_fatal(\"out of memory\");\n\
              \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
              \x20       l->cap = ncap;\n\
              \x20   }}\n"
@@ -3189,7 +3262,7 @@ impl<'a> CGenerator<'a> {
              KR_UNUSED static inline void kr_dstk{scc_id}_push(KrDStk_scc{scc_id}* s, KrDW_scc{scc_id} item) {{\n\
              \x20   if (s->len == s->cap) {{\n\
              \x20       size_t ncap = s->cap * 2u;\n\
-             \x20       if (ncap > SIZE_MAX / sizeof(KrDW_scc{scc_id})) kr_panic(\"out of memory\");\n\
+             \x20       if (ncap > SIZE_MAX / sizeof(KrDW_scc{scc_id})) kr_fatal(\"out of memory\");\n\
              \x20       if (s->buf == s->inline_buf) {{\n\
              \x20           KrDW_scc{scc_id}* nb = (KrDW_scc{scc_id}*)kr_xmalloc(ncap * sizeof(KrDW_scc{scc_id}));\n\
              \x20           memcpy(nb, s->inline_buf, s->len * sizeof(KrDW_scc{scc_id}));\n\
@@ -3688,7 +3761,7 @@ impl<'a> CGenerator<'a> {
              KR_UNUSED static inline void kr_cstk{scc_id}_push(KrCStk_scc{scc_id}* s, KrCW_scc{scc_id} item) {{\n\
              \x20   if (s->len == s->cap) {{\n\
              \x20       size_t ncap = s->cap * 2u;\n\
-             \x20       if (ncap > SIZE_MAX / sizeof(KrCW_scc{scc_id})) kr_panic(\"out of memory\");\n\
+             \x20       if (ncap > SIZE_MAX / sizeof(KrCW_scc{scc_id})) kr_fatal(\"out of memory\");\n\
              \x20       if (s->buf == s->inline_buf) {{\n\
              \x20           KrCW_scc{scc_id}* nb = (KrCW_scc{scc_id}*)kr_xmalloc(ncap * sizeof(KrCW_scc{scc_id}));\n\
              \x20           memcpy(nb, s->inline_buf, s->len * sizeof(KrCW_scc{scc_id}));\n\
@@ -4180,7 +4253,7 @@ impl<'a> CGenerator<'a> {
              KR_UNUSED static inline void kr_estk{scc_id}_push(KrEStk_scc{scc_id}* s, KrEW_scc{scc_id} item) {{\n\
              \x20   if (s->len == s->cap) {{\n\
              \x20       size_t ncap = s->cap * 2u;\n\
-             \x20       if (ncap > SIZE_MAX / sizeof(KrEW_scc{scc_id})) kr_panic(\"out of memory\");\n\
+             \x20       if (ncap > SIZE_MAX / sizeof(KrEW_scc{scc_id})) kr_fatal(\"out of memory\");\n\
              \x20       if (s->buf == s->inline_buf) {{\n\
              \x20           KrEW_scc{scc_id}* nb = (KrEW_scc{scc_id}*)kr_xmalloc(ncap * sizeof(KrEW_scc{scc_id}));\n\
              \x20           memcpy(nb, s->inline_buf, s->len * sizeof(KrEW_scc{scc_id}));\n\
@@ -4447,9 +4520,19 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "            }}\n            return true;\n        }}").unwrap();
         }
 
+        // An own `equals` can crash in the middle, so the list of what is left to compare is freed there too.
+        let (guard, end) = match self.crashes.is_some() {
+            true => (format!("__attribute__((cleanup(kr_estk{scc_id}_end))) "), String::new()),
+            false => (String::new(), format!("    kr_estk{scc_id}_end(stk);\n")),
+        };
         writeln!(
             self.out,
             "        default: return true;\n\
+             \x20   }}\n\
+             }}\n\
+             KR_UNUSED static inline void kr_estk{scc_id}_end(KrEStk_scc{scc_id}* stk) {{\n\
+             \x20   if (stk->buf != stk->inline_buf) {{\n\
+             \x20       kr_free(stk->buf, stk->cap * sizeof(KrEW_scc{scc_id}));\n\
              \x20   }}\n\
              }}\n\
              KR_UNUSED static bool kr_scc{scc_id}_eq_run(KrEStk_scc{scc_id}* stk, bool init_ok) {{\n\
@@ -4458,9 +4541,7 @@ impl<'a> CGenerator<'a> {
              \x20       KrEW_scc{scc_id} w = stk->buf[--stk->len];\n\
              \x20       if (!kr_scc{scc_id}_eq_step(w, stk)) res = false;\n\
              \x20   }}\n\
-             \x20   if (stk->buf != stk->inline_buf) {{\n\
-             \x20       kr_free(stk->buf, stk->cap * sizeof(KrEW_scc{scc_id}));\n\
-             \x20   }}\n\
+             {end}\
              \x20   return res;\n\
              }}"
         )
@@ -4474,7 +4555,7 @@ impl<'a> CGenerator<'a> {
             writeln!(
                 self.out,
                 "{} {{\n\
-                 \x20   KrEStk_scc{scc_id} _stk;\n\
+                 \x20   {guard}KrEStk_scc{scc_id} _stk;\n\
                  \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
                  \x20   KrEStk_scc{scc_id}* stk = &_stk;\n\
                  \x20   bool _ok = true;",
@@ -4785,10 +4866,16 @@ impl<'a> CGenerator<'a> {
                 let call = format!("{}(*v)", c_fn_name(&key));
                 let error = self.registry.functions[&key].error_type.clone();
                 let result = error.map(|err| Type::Fallible { ok: Box::new(Type::Void), err: Box::new(err) });
+                if self.crashes.is_some() {
+                    self.out.push_str("    kr_crash_off();\n");
+                }
                 match result.map(|ty| (self.c_type(&ty), self.emit_drop_call(&ty, "&failed"))) {
                     // Nobody is there to handle the error, so it is freed.
                     Some((ct, Some(drop))) => writeln!(self.out, "    {ct} failed = {call};\n    {drop};").unwrap(),
                     _ => writeln!(self.out, "    {call};").unwrap(),
+                }
+                if self.crashes.is_some() {
+                    self.out.push_str("    kr_crash_on();\n");
                 }
             }
             Type::Struct(name) => {
@@ -4896,7 +4983,7 @@ impl<'a> CGenerator<'a> {
                     self.out,
                     "    {ct} out = kr_list_{em}_new();\n\
                      \x20   if (v.len == 0) return out;\n\
-                     \x20   if (v.len > SIZE_MAX / sizeof({ect})) kr_panic(\"out of memory\");\n\
+                     \x20   if (v.len > SIZE_MAX / sizeof({ect})) kr_fatal(\"out of memory\");\n\
                      \x20   out.data = ({ect}*)kr_xmalloc(v.len * sizeof({ect}));\n\
                      \x20   {copy}\n\
                      \x20   out.len = v.len; out.cap = v.len;\n\
@@ -5041,7 +5128,7 @@ impl<'a> CGenerator<'a> {
             return format!("{}({a}, {b})", c_fn_name(&key));
         }
         // The program never compares these, so this version of `equals` was never written out.
-        format!("((void){a}, (void){b}, kr_panic(\"`{key}` is missing\"), false)")
+        format!("((void){a}, (void){b}, kr_fatal(\"`{key}` is missing\"), false)")
     }
 
     fn emit_eq_helper(&mut self, ty: &Type) {
@@ -5386,7 +5473,11 @@ impl<'a> CGenerator<'a> {
         lh: &LoopHoistRegion,
         outline: &LoopOutlinePlan,
         fold_plan: &FnFoldPlan,
+        guards: &[Guard],
     ) {
+        let guards: Vec<Guard> = guards.iter().filter(|guard| outline.local_vars.contains(&guard.local)).cloned().collect();
+        let (types, guards) = self.guards_of(f, &guards);
+        self.out.push_str(&types);
         let mut params = Vec::new();
         let mut void_suppressions = Vec::new();
 
@@ -5442,6 +5533,7 @@ impl<'a> CGenerator<'a> {
             let ct = self.c_type(&f.locals[id].ty);
             writeln!(self.out, "    KR_UNUSED {ct} v{id} = {{0}};").unwrap();
         }
+        self.out.push_str(&guards);
         if let Some(promo) = &outline.promo {
             self.emit_promo_var_decls(promo);
         }
@@ -5655,9 +5747,27 @@ impl<'a> CGenerator<'a> {
             loop_outlines.push(outline);
         }
 
+        // A crash in the middle of a round would lose what is still in the registers.
+        if let Some(crashes) = &self.crashes {
+            for (outline, lh) in loop_outlines.iter_mut().zip(&loop_hoists) {
+                if let Some(outline) = outline
+                    && crashes.can_crash_in(f, &lh.region.body_blocks)
+                {
+                    outline.promo = None;
+                }
+            }
+        }
+
+        let guards = self.crashes.as_ref().map_or(Vec::new(), |crashes| crashes.guards(f));
+        // The values of a loop that is a function of its own are guarded there.
+        let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
+            loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
+        });
+
         // Eliminate dead pure drop flags across non-outlined blocks.
+        let guarded = guards.iter().map(|guard| guard.flag).collect();
         let (drop_actions, dead_drop_flags) =
-            analyze_pure_drop_flags(f, &targeted_bbs, &param_ids, &self.addr_taken, &loop_outlines);
+            analyze_pure_drop_flags(f, &targeted_bbs, &param_ids, &self.addr_taken, &loop_outlines, &guarded);
         self.active_drop_actions = drop_actions;
 
         // Plan element register promotion for non-outlined innermost loops.
@@ -5668,6 +5778,9 @@ impl<'a> CGenerator<'a> {
                 continue;
             }
             if region.body_blocks.iter().any(|b| promo_by_bb.contains_key(b)) {
+                continue;
+            }
+            if self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &region.body_blocks)) {
                 continue;
             }
             let combined_hoisted = if let Some(&lh_idx) = region_by_preheader.get(&region.preheader) {
@@ -5718,7 +5831,7 @@ impl<'a> CGenerator<'a> {
         };
         for (ridx, lh) in loop_hoists.iter().enumerate() {
             if let Some(outline) = &loop_outlines[ridx] {
-                self.emit_outlined_loop_helper(f, ridx, lh, outline, &fold_plan);
+                self.emit_outlined_loop_helper(f, ridx, lh, outline, &fold_plan, &loop_guards);
             }
         }
 
@@ -5758,6 +5871,9 @@ impl<'a> CGenerator<'a> {
                 live_locals[id] = true;
             }
         }
+
+        let (guard_types, guards) = self.guards_of(f, &guards);
+        self.out.push_str(&guard_types);
 
         let use_noalias_worker = !fn_hoists.is_empty();
         let radix_dispatch = if !use_noalias_worker {
@@ -5852,6 +5968,7 @@ impl<'a> CGenerator<'a> {
         for promo in &fn_loop_promos {
             self.emit_promo_var_decls(promo);
         }
+        self.out.push_str(&guards);
 
         if let Some(dispatch) = radix_dispatch {
             self.out.push_str(&dispatch);
@@ -8042,7 +8159,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    return {e};").unwrap();
             }
             IrTerm::Return(None) => writeln!(self.out, "    return;").unwrap(),
-            IrTerm::Unreachable => writeln!(self.out, "    kr_panic(\"unreachable\");").unwrap(),
+            IrTerm::Unreachable => writeln!(self.out, "    kr_fatal(\"unreachable\");").unwrap(),
         }
     }
 
@@ -8215,12 +8332,74 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             return true;
         }
 
+        // The function gets its value, and leaves its result, in a struct.
+        if template == "std/sync::catch_panic_only" {
+            let cname = c_fn_name(&f.name);
+            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
+            writeln!(
+                self.out,
+                "typedef struct {{ {fn_ct} fn; {value_ct} value; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->fn(_c->value);
+}}
+{} {{
+    _KrCatch_{cname} _c = {{ v{}, v{} }};
+    return !kr_crash_catch(_kr_catch_{cname}, &_c);
+}}\n",
+                self.fn_sig_string(f),
+                p(0),
+                p(1),
+            )
+            .unwrap();
+            return true;
+        }
+        if template == "std/sync::catch_panic" {
+            let Type::Optional(result) = &ret_ty else { unreachable!() };
+            let cname = c_fn_name(&f.name);
+            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
+            let result_ct = self.c_type(result);
+            let (none, some) = if is_nullable_pointer(&ret_ty) {
+                ("return NULL;", "return _c.result;".to_string())
+            } else if self.is_opt_boxed(&ret_ty) {
+                let some = format!(
+                    "{result_ct}* _box = ({result_ct}*)kr_xmalloc(sizeof({result_ct}));
+    *_box = _c.result;
+    return _box;"
+                );
+                ("return NULL;", some)
+            } else {
+                ("{ _res.is_some = false; return _res; }", "_res.is_some = true;\n    _res.val = _c.result;\n    return _res;".into())
+            };
+            let result_here = if none.contains("_res") { format!("    {ret_ct} _res;\n    memset(&_res, 0, sizeof(_res));\n") } else { String::new() };
+            writeln!(
+                self.out,
+                "typedef struct {{ {fn_ct} fn; {value_ct} value; {result_ct} result; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->result = _c->fn(_c->value);
+}}
+{} {{
+    _KrCatch_{cname} _c;
+    _c.fn = v{};
+    _c.value = v{};
+{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
+    {some}
+}}\n",
+                self.fn_sig_string(f),
+                p(0),
+                p(1),
+            )
+            .unwrap();
+            return true;
+        }
+
         let body: String = match template {
             // ---- std/os ----
             "std/os::args" => "\
     KrStrs _s;
     int _err = kr_os_args(&_s);
-    if (_err != 0) kr_panic(\"program arguments are not valid UTF-8\");
+    if (_err != 0) kr_fatal(\"program arguments are not valid UTF-8\");
     return (KrList_str){ _s.data, _s.len, _s.cap };"
                 .to_string(),
             "std/os::env" => format!(
@@ -8631,7 +8810,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                     "\
     {ret_ct} _res;
     size_t _argc = 1u + v{1}.len;
-    if (_argc > SIZE_MAX / sizeof(KrStrView)) kr_panic(\"out of memory\");
+    if (_argc > SIZE_MAX / sizeof(KrStrView)) kr_fatal(\"out of memory\");
     KrStrView* _argv = (KrStrView*)kr_xmalloc(_argc * sizeof(KrStrView));
     _argv[0] = v{0};
     for (size_t _i = 0; _i < v{1}.len; _i++) {{
@@ -9502,7 +9681,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
     v{1}(&_b->val);
     kr_mutex_unlock(_b->lock);",
@@ -9516,7 +9695,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
     v{2}(&_b->val, v{1});
     kr_mutex_unlock(_b->lock);",
@@ -9531,7 +9710,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
     {ret_ct} _res = v{1}(&_b->val);
     kr_mutex_unlock(_b->lock);
@@ -9546,7 +9725,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
     {ret_ct} _res = v{2}(&_b->val, v{1});
     kr_mutex_unlock(_b->lock);
@@ -9567,7 +9746,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
     {elem_ct} _old = _b->val;
     _b->val = v{1};
@@ -9583,7 +9762,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
     {elem_ct} _old = _b->val;
     _b->val = v{1};
@@ -9656,7 +9835,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     {elem_ct} const* _p = ({elem_ct} const*)(uintptr_t)v{0}->f_raw;
-    if (_p == NULL) kr_panic(\"used a closed shared value\");
+    if (_p == NULL) kr_fatal(\"used a closed shared value\");
     return {item};",
                     p(0)
                 )
@@ -9685,6 +9864,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         true
     }
 
+    /// What a program returns if it gets to its end.
+    fn exit_code(&self) -> &'static str {
+        if self.crashes.is_some() { "kr_exit_code(0)" } else { "0" }
+    }
+
     fn emit_c_main_if_present(&mut self) {
         if self.test_mode {
             self.out.push_str("int main(int argc, char** argv) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n");
@@ -9695,7 +9879,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 "    if (argc < 2) {\n        fprintf(stderr, \"kraken test harness: missing test index\\n\");\n        return 2;\n    }\n    char* end = NULL;\n    long idx = strtol(argv[1], &end, 10);\n    if (end == argv[1] || *end != '\\0') {\n        fprintf(stderr, \"kraken test harness: invalid test index\\n\");\n        return 2;\n    }\n    switch (idx) {\n",
             );
             for (i, t) in self.module.tests.iter().enumerate() {
-                writeln!(self.out, "        case {i}: {}(); return 0;", c_fn_name(&t.func.name))
+                writeln!(self.out, "        case {i}: {}(); return {};", c_fn_name(&t.func.name), self.exit_code())
                     .unwrap();
             }
             self.out.push_str(
@@ -9716,13 +9900,14 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                     };
                     let result = self.c_type(&Self::fn_ret_type(main));
                     format!(
-                        "    {result} end = kr_fn_main();\n    if (end.is_ok) return 0;\n    \
+                        "    {result} end = kr_fn_main();\n    if (end.is_ok) return {};\n    \
                          fflush(stdout);\n    KrStrView text = {view};\n    \
                          fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
-                         {free}return 1;\n"
+                         {free}return 1;\n",
+                        self.exit_code()
                     )
                 }
-                None => "    kr_fn_main();\n    return 0;\n".to_string(),
+                None => format!("    kr_fn_main();\n    return {};\n", self.exit_code()),
             };
             let lines = "    setvbuf(stdout, NULL, _IOLBF, 0);\n";
             write!(self.out, "int main({params}) {{\n{lines}{start}{call}}}\n").unwrap();
@@ -10673,6 +10858,7 @@ fn analyze_pure_drop_flags(
     param_ids: &HashSet<LocalId>,
     addr_taken: &HashSet<LocalId>,
     loop_outlines: &[Option<LoopOutlinePlan>],
+    guarded: &HashSet<LocalId>,
 ) -> (HashMap<(BlockId, usize), DropAction>, HashSet<LocalId>) {
     let n = f.locals.len();
     let mut is_pure_flag = vec![false; n];
@@ -10680,6 +10866,7 @@ fn analyze_pure_drop_flags(
         if loc.ty == Type::Bool
             && !param_ids.contains(&loc.id)
             && !addr_taken.contains(&loc.id)
+            && !guarded.contains(&loc.id)
         {
             is_pure_flag[loc.id] = true;
         }
@@ -16134,7 +16321,7 @@ fn main() {
                 std::process::id()
             ));
             let mut cmd = Command::new("clang");
-            cmd.args(*flags).arg("-o").arg(&bin).arg(&c_path).arg("-lm");
+            cmd.args(*flags).arg("-fexceptions").arg("-o").arg(&bin).arg(&c_path).arg("-lm");
             #[cfg(target_os = "linux")]
             cmd.arg("-lpthread");
             let cc = cmd.output().expect("clang failed");

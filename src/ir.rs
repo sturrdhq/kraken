@@ -1799,7 +1799,9 @@ impl<'a> FnLowerer<'a> {
             lowerer.params.push((id, pname.clone(), pty.clone()));
             let drop_flag = if decl.is_auto {
                 lowerer.closing_self = Some(id);
-                root_scope.drops.push((id, None));
+                let flag = lowerer.new_local("_open", Type::Bool);
+                lowerer.emit(IrInst::SetFlag { flag, active: true });
+                root_scope.drops.push((id, Some(flag)));
                 None
             } else if lowerer.needs_drop(pty) {
                 let fl = lowerer.new_local(format!("_drop_{pname}"), Type::Bool);
@@ -2002,7 +2004,7 @@ impl<'a> FnLowerer<'a> {
         let drops = self.scopes[scope_idx].drops.clone();
         for (local, flag) in drops.into_iter().rev() {
             if self.closing_self == Some(local) {
-                self.drop_fields(local);
+                self.drop_fields(local, flag);
             } else {
                 self.emit(IrInst::Drop { local, flag });
             }
@@ -2010,22 +2012,24 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Frees each field of the struct in `local`, but doesn't close the struct itself.
-    fn drop_fields(&mut self, local: LocalId) {
+    fn drop_fields(&mut self, local: LocalId, flag: Option<LocalId>) {
         let Type::Struct(name) = &self.locals[local].ty else {
             return;
         };
-        let fields = &self.registry.structs[name].fields;
-        for (i, (field, ty, _)) in fields.iter().enumerate() {
-            if self.needs_drop(ty) {
-                let place = IrPlace::Field {
-                    base: Box::new(IrPlace::Local(local)),
-                    struct_name: name.clone(),
-                    field_name: field.clone(),
-                    field_idx: i,
-                    auto_deref_count: 0,
-                };
-                self.blocks[self.cur_bb].insts.push(IrInst::DropPlace { place, ty: ty.clone() });
-            }
+        let fields = self.registry.structs[name].fields.iter().enumerate();
+        let parts = fields.filter(|(_, (_, ty, _))| self.needs_drop(ty)).map(|(i, (field, ty, _))| {
+            let place = IrPlace::Field {
+                base: Box::new(IrPlace::Local(local)),
+                struct_name: name.clone(),
+                field_name: field.clone(),
+                field_idx: i,
+                auto_deref_count: 0,
+            };
+            DropPart { place, ty: ty.clone(), unless: Vec::new() }
+        });
+        let parts: Vec<DropPart> = parts.collect();
+        if !parts.is_empty() {
+            self.emit(IrInst::DropParts { flag, parts });
         }
     }
 
@@ -2234,8 +2238,6 @@ impl<'a> FnLowerer<'a> {
                             return;
                         };
                         let v_coerced = self.coerce_if_needed(v_id, &v_ty);
-                        self.consume_temp(k_coerced);
-                        self.consume_temp(v_coerced);
                         self.emit(IrInst::MapSet {
                             map: map_place,
                             auto_deref: deref,
@@ -2244,6 +2246,8 @@ impl<'a> FnLowerer<'a> {
                             key_ty: *k_ty,
                             val_ty: *v_ty,
                         });
+                        self.consume_temp(k_coerced);
+                        self.consume_temp(v_coerced);
                         self.pop_scope();
                         return;
                     }
@@ -2263,8 +2267,10 @@ impl<'a> FnLowerer<'a> {
                         return;
                     };
                     let coerced = self.coerce_if_needed(val_id, &target_ty);
-                    self.consume_temp(coerced);
 
+                    // The value is given away after the store. If its index is wrong, the value is still here
+                    // to be closed.
+                    //
                     // Drop old owned value before overwriting a direct variable, then reactivate flag.
                     if let IrPlace::Local(lid) = place
                         && let ExprKind::Ident(vname) = &target.kind
@@ -2278,6 +2284,7 @@ impl<'a> FnLowerer<'a> {
                             place,
                             val: coerced,
                         });
+                        self.consume_temp(coerced);
                         self.emit(IrInst::SetFlag { flag, active: true });
                         self.pop_scope();
                         return;
@@ -2305,6 +2312,7 @@ impl<'a> FnLowerer<'a> {
                             place,
                             val: coerced,
                         });
+                        self.consume_temp(coerced);
                         self.pop_scope();
                         return;
                     }
@@ -5789,13 +5797,13 @@ impl<'a> FnLowerer<'a> {
                 continue;
             };
             let value = self.lower_expr_move(&arg.value, Some(&ty))?;
-            let value = self.coerce_if_needed(value, &ty);
-            self.consume_temp(value);
-            values.push(value);
+            values.push(self.coerce_if_needed(value, &ty));
         }
         let dst = (op == ListOp::Remove).then(|| self.new_local("_removed", Type::Optional(Box::new(item.clone()))));
         let at = args.first().map_or(Span::default(), |arg| arg.value.span);
-        self.emit(IrInst::ListChange { op, dst, list, auto_deref, args: values, elem_ty: item.clone(), at });
+        self.emit(IrInst::ListChange { op, dst, list, auto_deref, args: values.clone(), elem_ty: item.clone(), at });
+        // Only now, because `insert` can fail before it takes the value.
+        values.into_iter().for_each(|value| self.consume_temp(value));
         if let Some(dst) = dst {
             self.register_temp(dst);
         }
@@ -5949,13 +5957,13 @@ impl<'a> FnLowerer<'a> {
                 (Type::List(elem_ty), "push") => {
                     let v = self.lower_expr_move(&args[0].value, Some(&elem_ty))?;
                     let cv = self.coerce_if_needed(v, &elem_ty);
-                    self.consume_temp(cv);
                     self.emit(IrInst::ListPush {
                         list: place,
                         auto_deref: deref,
                         val: cv,
                         elem_ty: *elem_ty,
                     });
+                    self.consume_temp(cv);
                     return None;
                 }
                 (Type::List(elem_ty), "pop") => {
