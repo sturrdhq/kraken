@@ -253,5 +253,5 @@ fn the_file_is_well_formed() {
             assert!(known, "{}: `{}` repairs nothing", test.name, line.code);
         }
     }
-    assert_eq!((tests.len(), mistakes), (50, 103));
+    assert_eq!((tests.len(), mistakes), (50, 105));
 }

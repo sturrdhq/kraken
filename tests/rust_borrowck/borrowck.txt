@@ -17,8 +17,8 @@ fn main() {
 //> [1, 2]
 
 === already-borrowed-as-mutable-if-let-133941.rs
-# Kraken has no `if let` and no `while let`: `else` leaves the loop or the function. Of the 6 mistakes in the original
-# there is one for each form; the other 3 are the same with `_` instead of a name.
+# Kraken has no `if let` and no `while let`: `else` leaves the loop or the function. The original has 6 mistakes. The
+# last one, the block in an `if`, is the same here as the block in a `while`.
 struct Bar {
     n: &mut int
 
@@ -56,6 +56,22 @@ fn if_some(foo: &mut Foo) {
     foo.g()             //+
 }
 
+fn while_some_without_name(foo: &mut Foo) {
+    while true {
+        {                                       //+
+            let _ = foo.f() else { break }
+        }                                       //+
+        foo.g()                                 //= E0499 cannot mutably borrow `foo` while it is mutably borrowed
+    }
+}
+
+fn if_some_without_name(foo: &mut Foo) {
+    {                                           //+
+        let _ = foo.f() else { return }
+    }                                           //+
+    foo.g()                                     //= E0499 cannot mutably borrow `foo` while it is mutably borrowed
+}
+
 fn in_a_block(foo: &mut Foo) {
     {                   //+
         let _x = foo.f()
@@ -66,11 +82,17 @@ fn in_a_block(foo: &mut Foo) {
 fn main() {
     let mut foo = Foo(n: 0)
     if_some(&mut foo)
+    if_some_without_name(&mut foo)
     in_a_block(&mut foo)
-    while_some(&mut foo)
     print(foo.n)
+    let mut second = Foo(n: 0)
+    while_some(&mut second)
+    let mut third = Foo(n: 0)
+    while_some_without_name(&mut third)
+    print(second.n, third.n)
 }
 //> 33
+//> 33 33
 
 === array-disjoint-borrows-issue-135671.rs
 # Rust accepts all three. In Kraken a list counts as one place, so two parts of the same item are refused.
@@ -241,6 +263,7 @@ fn main() {
 //> 1
 
 === borrow-checker-lifetime-error-46471.rs
+# A block has no value in Kraken, so it assigns the pointer to `y`.
 fn main() {
     let mut a = 1
     let mut y = &mut a
@@ -629,7 +652,9 @@ fn c(s: &mut (&mut S)) {        //+
 fn main() { }
 
 === borrowck-assign-to-andmut-in-borrowed-loc.rs
-# Rust names two mistakes in one line, for reading and for writing. Kraken names one.
+# Rust names two mistakes in one line, for reading and for writing. Kraken names one. In the original, the function has
+# `&'a mut S<'a>`, which locks `y` as long as it lives. So Rust would refuse the repaired program with that signature.
+# The function in Kraken is like `fn(&'b mut S<'_>) -> S<'b>` in Rust, and with that Rust accepts it.
 struct S { pointer: &mut int }
 
 fn copy_borrowed_ptr(p: &mut S) -> S {
@@ -723,6 +748,7 @@ fn main() {
 //> 2
 
 === borrowck-binding-mutbl.rs
+# The pointer is taken from the part and not with a pattern.
 struct F { f: [int] }
 
 fn impure(v: &[int]) {
@@ -738,7 +764,8 @@ fn main() {
 
 === borrowck-borrow-from-owned-ptr.rs
 === borrowck-borrow-from-stack-variable.rs
-# The two originals differ only in the Box around `foo`.
+# The two originals differ only in the Box around `foo`. Kraken has no pattern for a struct, so `borrow_both_mut_pattern`
+# is left out, and `var_and_pattern` takes the second pointer without one.
 struct Foo { bar1: Bar, bar2: Bar }
 struct Bar { int1: int, int2: int }
 
@@ -1463,7 +1490,7 @@ fn main() {
 //> 8
 
 === borrowck-field-sensitivity-rpass.rs
-# Without the functions with `..x` and with variables that have no first value (22 of 32).
+# Without the functions with `..x` and with variables that have no first value (20 of 32).
 struct Num { n: int }
 struct A { a: int, b: Num }
 struct B { a: Num, b: Num }
