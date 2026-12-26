@@ -6051,10 +6051,18 @@ fn return_it() {}
                 "fn f(xs: &[int]) { grow(xs) }\nfn g(ys: &[int]) { f(ys) }",
                 "Take `xs` as `&mut [int]`",
             ),
-            // Next, `c` needs a `from a`.
+            // Next, each of these needs a `from`. Two of those errors are at the same place.
             (
                 "struct C { p: &int }\nfn f(c: &C, a: &int) { c.p = a }",
                 "Take `c` as `&mut C`",
+            ),
+            (
+                "fn point(o: &mut &mut [int], xs: &[int]) { *o = xs }",
+                "Take `xs` as `&mut [int]`",
+            ),
+            (
+                "fn one(a: &[int], b: &mut [int]) -> &mut [int] from b { return a }",
+                "Take `a` as `&mut [int]`",
             ),
             // The new parameter also matters for the call.
             (
