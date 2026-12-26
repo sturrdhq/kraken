@@ -265,7 +265,8 @@ fn make_tls_library_once(
 }
 
 /// For the linker in a release build, so that a program has no code that it doesn't use. The parts of a program see
-/// each other's functions, and clang keeps all of those. A debug build would take 4 to 9% longer with it.
+/// each other's functions, and clang keeps all of those. Debug builds go without it: on Linux, they took 4 to 9%
+/// longer with it when only the linker had something to do.
 pub(crate) const DROP_UNUSED: &str =
     if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
 

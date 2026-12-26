@@ -816,7 +816,6 @@ fn wrap_signed_consts() -> int {
     assert_eq!(run_bin(&ovf_bin, &[]), "2416\n");
 }
 
-/// Libraries can come with the compiler, in `lib/kraken` next to its `bin` folder.
 /// The parts of a program see each other's functions, so clang keeps all of them. The linker has to drop the rest.
 #[test]
 fn a_program_only_has_the_functions_that_it_uses() {
@@ -850,6 +849,7 @@ fn main() {
     }
 }
 
+/// Libraries can come with the compiler, in `lib/kraken` next to its `bin` folder.
 #[test]
 fn a_finished_library_is_not_made_again() {
     let dir = TempDir::new("finished_library");
