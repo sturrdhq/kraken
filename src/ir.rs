@@ -3945,7 +3945,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Cast { expr: inner, ty } => {
                 let mut dummy = Vec::new();
                 let dst_ty = resolve_type_for_ir(self.registry, ty, &mut dummy);
-                let val = self.lower_expr(inner, None)?;
+                let val = self.lower_expr(inner, inner.cast_expects(&dst_ty))?;
                 let dst = self.new_local("_cast", dst_ty.clone());
                 self.emit(IrInst::Cast {
                     dst,
@@ -4165,7 +4165,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 dst
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = unwrapped {
@@ -4174,7 +4174,7 @@ impl<'a> FnLowerer<'a> {
                     FloatType::F64
                 };
                 let dst = self.new_local("_f", Type::Float(ft));
-                let v = if neg { -*value } else { *value };
+                let v = ft.of_literal(*value, *single, neg);
                 self.emit(IrInst::Const {
                     dst,
                     value: IrConst::Float(v, ft),
@@ -4237,7 +4237,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 Some((Type::Int(it), IrConst::Int(*value, neg, it)))
             }
-            Literal::Float { value, suffix } => {
+            Literal::Float { value, single, suffix } => {
                 let ft = if let Some(s) = suffix {
                     FloatType::from_suffix(*s)
                 } else if let Some(Type::Float(ft)) = expected {
@@ -4245,8 +4245,7 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     FloatType::F64
                 };
-                let v = if neg { -*value } else { *value };
-                Some((Type::Float(ft), IrConst::Float(v, ft)))
+                Some((Type::Float(ft), IrConst::Float(ft.of_literal(*value, *single, neg), ft)))
             }
             Literal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
             Literal::Str(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
