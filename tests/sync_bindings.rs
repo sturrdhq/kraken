@@ -374,6 +374,27 @@ fn main() {
             "`Work` can't be changed inside `catch_panic`",
         ),
         (
+            "catch_panic_mut_borrow_without_result",
+            r#"
+import "std/sync"
+fn change(list: &mut [int]) { list.push(1) }
+fn main() {
+    let mut list = [1, 2, 3]
+    print(sync.catch_panic(change, &mut list))
+}
+"#,
+            "`&mut [i64]` can't be changed inside `catch_panic`",
+        ),
+        (
+            "catch_panic_can_fail",
+            r#"
+import "std/sync"
+fn risky(n: int) fails str { if n == 0 { fail str("zero") } }
+fn main() { print(sync.catch_panic(risky, 0)) }
+"#,
+            "`catch_panic` can't take a function that can fail",
+        ),
+        (
             "catch_panic_borrow_escape",
             r#"
 import "std/sync"

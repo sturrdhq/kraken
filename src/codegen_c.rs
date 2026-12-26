@@ -8315,6 +8315,27 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         }
 
         // The function gets its value, and leaves its result, in a struct.
+        if template == "std/sync::catch_panic_only" {
+            let cname = c_fn_name(&f.name);
+            let (fn_ct, value_ct) = (self.c_type(&f.params[0].2), self.c_type(&f.params[1].2));
+            writeln!(
+                self.out,
+                "typedef struct {{ {fn_ct} fn; {value_ct} value; }} _KrCatch_{cname};
+KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
+    _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
+    _c->fn(_c->value);
+}}
+{} {{
+    _KrCatch_{cname} _c = {{ v{}, v{} }};
+    return !kr_crash_catch(_kr_catch_{cname}, &_c);
+}}\n",
+                self.fn_sig_string(f),
+                p(0),
+                p(1),
+            )
+            .unwrap();
+            return true;
+        }
         if template == "std/sync::catch_panic" {
             let Type::Optional(result) = &ret_ty else { unreachable!() };
             let cname = c_fn_name(&f.name);

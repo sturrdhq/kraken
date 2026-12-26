@@ -4,6 +4,7 @@
  *                      test makes the cases and knows the right answers
  *   text_test threads  many threads use every function at the same time
  *   text_test huge X   sizes that do not fit must end in a panic (X: hex, base64, add)
+ *   text_test sha256   the processor's instructions give the same hashes as the plain way
  *   text_test locale   numbers must not depend on the system's language settings
  *   text_test speed    how fast each function is (not part of the tests)
  *
@@ -321,15 +322,49 @@ static void speed(void) {
     printf("%-34s %8.0f ns each (%g)\n", "parse_float 3.14159265", (now() - start) * 1e3, sum);
 }
 
+#if defined(KR_SHA256_FAST)
+static uint32_t next_number(void) {
+    static uint32_t x = 1;
+    x = x * 1664525u + 1013904223u;
+    return x ^ x >> 13;
+}
+#endif
+
+static void sha256(void) {
+#if defined(KR_SHA256_FAST)
+    bool can = kr_sha256_look();
+    printf("SHA-256 instructions: %s\n", can ? "yes" : "this processor has none");
+#if defined(__x86_64__)
+    if (!__builtin_cpu_supports("sse4.1")) return; /* it cannot even load the state */
+#endif
+    static uint8_t data[40 * 64 + 9];
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)next_number();
+    for (size_t i = 0; i < 20000; i++) {
+        uint32_t want[8];
+        uint32_t got[8];
+        for (size_t k = 0; k < 8; k++) want[k] = got[k] = next_number();
+        /* Without them, it can still load and store the state. */
+        size_t blocks = can ? i % 41u : 0;
+        data[i % sizeof(data)] = (uint8_t)next_number();
+        kr_sha256_blocks_plain(want, data + i % 9u, blocks);
+        kr_sha256_blocks_fast(got, data + i % 9u, blocks);
+        CHECK(memcmp(want, got, sizeof(want)) == 0, "both ways give the same state");
+    }
+#else
+    printf("SHA-256 instructions: not for this kind of processor\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "cases") == 0) cases();
     else if (strcmp(mode, "threads") == 0) threads();
     else if (strcmp(mode, "huge") == 0 && argc > 2) huge(argv[2]);
+    else if (strcmp(mode, "sha256") == 0) sha256();
     else if (strcmp(mode, "locale") == 0) locale();
     else if (strcmp(mode, "speed") == 0) speed();
     else {
-        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|locale|speed\n");
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|sha256|locale|speed\n");
         return 2;
     }
     return 0;
