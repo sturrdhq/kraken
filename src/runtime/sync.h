@@ -104,6 +104,14 @@ KR_UNUSED static void kr_mutex_lock(KrMutex m) {
     kr_crash_off(); /* the value could be half changed */
 }
 
+/* Returns false if somebody else has it. */
+KR_UNUSED static bool kr_mutex_try(KrMutex m) {
+    uintptr_t nobody = 0;
+    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, kr_lock_me())) return false;
+    kr_crash_off();
+    return true;
+}
+
 KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
     kr_sys_lock(&l->lock);
     KrLockWait* w = l->first;

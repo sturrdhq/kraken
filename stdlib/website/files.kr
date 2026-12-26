@@ -1,4 +1,4 @@
-import sha256_hex from "hash"
+import sha256_hex from "std/hash"
 import { Request, Response, Status, mime_type } from "http"
 
 /// Something that a browser can keep: a page or a file of the website.

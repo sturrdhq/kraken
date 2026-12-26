@@ -23,7 +23,7 @@ use crate::ir::{
 };
 use crate::parallel_build;
 use crate::runtime::{
-    KR_AT_TYPE, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H,
+    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H,
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
@@ -113,6 +113,8 @@ pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
         || name.starts_with("std/sync::")
         || name.starts_with("std/tls::")
         || name.starts_with("std/compress::")
+        || name.starts_with("std/encoding::")
+        || name.starts_with("std/hash::")
 }
 
 fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
@@ -568,6 +570,11 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/compress::")
     }
 
+    /// `std/encoding` and `std/hash` share one part of the runtime.
+    fn uses_std_bytes(&self) -> bool {
+        self.uses_std_module("std/encoding::") || self.uses_std_module("std/hash::")
+    }
+
     fn uses_std_sync(&self) -> bool {
         self.uses_std_module("std/sync::")
     }
@@ -604,11 +611,12 @@ impl<'a> CGenerator<'a> {
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
+        let uses_bytes = self.uses_std_bytes();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite || uses_compress;
         let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
         let uses_sync = uses_net || uses_sync_mod;
-        let needs_std_shard = uses_sys || uses_clock || uses_sync;
+        let needs_std_shard = uses_sys || uses_clock || uses_sync || uses_bytes;
 
         // 1. Shared header (`kr_shared.h`)
         self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
@@ -671,6 +679,9 @@ impl<'a> CGenerator<'a> {
             }
             if uses_compress {
                 self.out.push_str(KRAKEN_COMPRESS_H);
+            }
+            if uses_bytes {
+                self.out.push_str(KRAKEN_BYTES_H);
             }
             self.out.push('\n');
             for f in &all_fns {
@@ -780,6 +791,7 @@ impl<'a> CGenerator<'a> {
         let uses_net = uses_tls || self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
         let uses_compress = self.uses_std_compress();
+        let uses_bytes = self.uses_std_bytes();
         let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite || uses_compress;
         let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
@@ -836,6 +848,9 @@ impl<'a> CGenerator<'a> {
         }
         if uses_compress {
             self.out.push_str(KRAKEN_COMPRESS_H);
+        }
+        if uses_bytes {
+            self.out.push_str(KRAKEN_BYTES_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
@@ -8184,9 +8199,10 @@ impl<'a> CGenerator<'a> {
             .and_then(|(_, args)| args.first().cloned())
     }
 
-    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`. Before it comes the
-    /// function that starts the new task, which gives everything to the handler.
-    fn emit_park(&mut self, f: &IrFunction, tls: bool) {
+    /// Emits `park(self, timeout_ms, handler)` or `park_with(self, timeout_ms, state, handler)`, or for `writing` the
+    /// same as `park_with` until there is room to write. Before it comes the function that starts the new task, which
+    /// gives everything to the handler.
+    fn emit_park(&mut self, f: &IrFunction, tls: bool, writing: bool) {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
         let cname = c_fn_name(&f.name);
         let (Some((stream, _, stream_ty)), Some((handler, _, handler_ty))) = (f.params.first(), f.params.last()) else {
@@ -8210,13 +8226,14 @@ impl<'a> CGenerator<'a> {
                 drops = format!("{drops};\n        {drop}");
             }
         }
+        let to_write = if writing { "_to_write" } else { "" };
         let (closed, start, keep) = if tls {
             // The handle in the arguments is still an owner, also when somebody has closed the connection.
-            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
+            (format!("v{stream}.f_raw == 0"), format!("kr_tls_park{to_write}((KrTls*)(uintptr_t)v{stream}.f_raw"), "")
         } else {
             let keep = "    /* Its number can already belong to something else, so the stream must not close it again. */\n    \
                         if (_reason.tag == 3) _a.stream.f_fd = -1;\n";
-            (format!("v{stream}.f_fd < 0"), format!("kr_net_park((int)v{stream}.f_fd"), keep)
+            (format!("v{stream}.f_fd < 0"), format!("kr_net_park{to_write}((int)v{stream}.f_fd"), keep)
         };
         writeln!(
             self.out,
@@ -8323,12 +8340,14 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
             template,
             "std/net::TcpStream.park"
                 | "std/net::TcpStream.park_with"
+                | "std/net::TcpStream.park_writing_with"
                 | "std/net::UnixStream.park"
                 | "std/net::UnixStream.park_with"
                 | "std/tls::TlsStream.park"
                 | "std/tls::TlsStream.park_with"
+                | "std/tls::TlsStream.park_writing_with"
         ) {
-            self.emit_park(f, template.starts_with("std/tls::"));
+            self.emit_park(f, template.starts_with("std/tls::"), template.ends_with(".park_writing_with"));
             return true;
         }
 
@@ -9018,6 +9037,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 p(1),
                 p(2)
             ),
+            "std/net::TcpStream.write_some" => {
+                let call = format!("kr_net_write_some((int)v{}->f_fd, {}, &_sent)", p(0), two_texts(p(1), p(2)));
+                sent_or_error(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
+            }
             "std/net::TcpStream.write_parts" => {
                 let call = format!("kr_net_write_parts((int)v{}->f_fd, {}, v{}, v{})", p(0), two_texts(p(1), p(2)), p(3), p(4));
                 fallible_unit(&ret_ct, &format!("v{}->f_fd < 0 ? EBADF : {call}", p(0)))
@@ -9177,6 +9200,14 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
                 };
                 // It has more errors than the other modules.
                 body.replace("kr_err_text(", "kr_pack_err_text(")
+            }
+
+            // ---- std/encoding and std/hash ----
+            name if name.starts_with("std/encoding::") || name.starts_with("std/hash::") => {
+                let Some(body) = std_bytes_body(name, &ret_ct, &p) else {
+                    return false;
+                };
+                body
             }
 
             // ---- std/sqlite ----
@@ -10158,6 +10189,10 @@ fn std_tls_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<
         ),
         "TlsStream.write_all" => write(&format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(1))),
         "TlsStream.write_str" => write(&format!("v{}", p(1))),
+        "TlsStream.write_some" => {
+            let call = format!("kr_tls_write_some({}, {}, &_sent)", own("KrTls"), two_texts(p(1), p(2)));
+            sent_or_error(ret_ct, &format!("{closed} ? EBADF : {call}"))
+        }
         "TlsStream.write_parts" => {
             let call = format!("kr_tls_write_parts({}, {}, v{}, v{})", own("KrTls"), two_texts(p(1), p(2)), p(3), p(4));
             fallible_unit(ret_ct, &format!("{closed} ? EBADF : {call}"))
@@ -10221,6 +10256,68 @@ fn fallible_fd(ret_ct: &str, call: &str) -> String {
     else _res.u.err = kr_err_text(_err);
     return _res;"
     )
+}
+
+/// The same for `write_some`: `call` writes to `_sent` how many bytes it has sent.
+fn sent_or_error(ret_ct: &str, call: &str) -> String {
+    format!(
+        "\
+    size_t _sent = 0;
+    int _err = {call};
+    {ret_ct} _res;
+    _res.is_ok = _err == 0;
+    if (_err == 0) _res.u.ok = _sent;
+    else _res.u.err = kr_err_text(_err);
+    return _res;"
+    )
+}
+
+/// The body of a function from `std/encoding` or `std/hash`. `None` if it is written in Kraken.
+fn std_bytes_body(name: &str, ret_ct: &str, p: &dyn Fn(usize) -> usize) -> Option<String> {
+    let view = |i: usize| format!("(KrStrView){{ v{0}.data, v{0}.len }}", p(i));
+    // It returns false for a text that it doesn't accept.
+    let decoded = |call: &str| {
+        format!(
+            "\
+    KrStr _out;
+    if (!{call}) return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
+    return ({ret_ct}){{ true, {{ _out.ptr, _out.len, _out.cap }} }};"
+        )
+    };
+    Some(match name {
+        "std/encoding::encode_hex" => format!("    return kr_hex_encode({});", view(0)),
+        "std/encoding::encode_base64" => format!("    return kr_base64_encode({}, false);", view(0)),
+        "std/encoding::encode_base64_url" => format!("    return kr_base64_encode({}, true);", view(0)),
+        "std/encoding::decode_hex" => decoded(&format!("kr_hex_decode(v{}, &_out)", p(0))),
+        "std/encoding::decode_base64" => decoded(&format!("kr_base64_decode(v{}, false, &_out)", p(0))),
+        "std/encoding::decode_base64_url" => decoded(&format!("kr_base64_decode(v{}, true, &_out)", p(0))),
+        "std/hash::sha256" => format!("    {ret_ct} _hash;\n    kr_sha256({}, _hash.data);\n    return _hash;", view(0)),
+        "std/hash::hmac_sha256" => format!(
+            "    {ret_ct} _hash;\n    kr_hmac_sha256({}, {}, _hash.data);\n    return _hash;",
+            view(0),
+            view(1)
+        ),
+        "std/hash::sha256_hex" => format!(
+            "\
+    uint8_t _hash[32];
+    kr_sha256({}, _hash);
+    return kr_hex_encode((KrStrView){{ _hash, sizeof(_hash) }});",
+            view(0)
+        ),
+        "std/hash::Sha256.update" => {
+            let hash = p(0);
+            let data = view(1);
+            format!("    kr_sha256_add(v{hash}->f_state.data, &v{hash}->f_size, v{hash}->f_block.data, {data});")
+        }
+        "std/hash::Sha256.finish" => format!(
+            "\
+    {ret_ct} _hash;
+    kr_sha256_finish(v{0}->f_state.data, v{0}->f_size, v{0}->f_block.data, _hash.data);
+    return _hash;",
+            p(0)
+        ),
+        _ => return None,
+    })
 }
 
 /// Two `&[u8]` as two arguments for the runtime.
