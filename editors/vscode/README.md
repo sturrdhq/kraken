@@ -27,6 +27,13 @@ save, add this to your settings:
 { "[kraken]": { "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } } }
 ```
 
+To format only some lines, select them and run "Format Selection". To format only the lines that you
+changed since the last commit, add this to your settings:
+
+```json
+{ "[kraken]": { "editor.formatOnSaveMode": "modifications" } }
+```
+
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, set `kraken.path`.
 
 To build and install it from this folder:
