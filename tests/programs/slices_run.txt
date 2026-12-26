@@ -898,8 +898,10 @@ fn main() {
 
 === contains_among_lists_of_lists
 struct P { x: int, n: str }
+
 struct Q {
     x: int
+
     fn equals(&self, o: &Q) -> bool { return self.x % 10 == o.x % 10 }
 }
 
@@ -920,7 +922,12 @@ fn main() {
     let fixed: [[int]; 2] = [[1, 2], []]
     let small: [int; 2] = [1, 2]
     let none_there: [[int]; 0] = []
-    print(fixed.contains(small[..]), fixed.contains(small[1..]), fixed.contains(small[..0]), none_there.contains(small[..]))
+    print(
+        fixed.contains(small[..]),
+        fixed.contains(small[1..]),
+        fixed.contains(small[..0]),
+        none_there.contains(small[..]),
+    )
 
     let parts = [small[..], small[1..]]
     print(parts.contains(rows[0][..]), parts.contains(rows[1][..]))
