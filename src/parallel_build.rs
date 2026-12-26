@@ -4,8 +4,10 @@
 //! fast path (one `clang` invocation, zero extra overhead). Larger programs are split into a
 //! shared header (`kr_shared.h`), a cached precompiled runtime object (`runtime-<hash>.o`),
 //! a globals/helpers shard, an optional stdlib/main shard, and `S` user-function shards compiled
-//! in parallel and cached by content SHA-256.
+//! in parallel and cached by content SHA-256. In a release build, each of them also gets copies of the small
+//! functions it calls from the others, so the compiler can inline those (see `with_copies_to_inline`).
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
@@ -183,13 +185,14 @@ fn cache_root_dir() -> PathBuf {
     env::temp_dir().join("kraken-cache")
 }
 
+/// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
 fn common_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
     let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
     if werror {
         flags.push("-Werror");
     }
     if release {
-        flags.push("-O3");
+        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
     } else {
         flags.push("-O0");
         flags.push("-g");
@@ -205,7 +208,7 @@ fn runtime_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
         flags.push("-Werror");
     }
     if release {
-        flags.push("-O3");
+        flags.extend(["-O3", "-fno-math-errno", "-ffp-contract=on"]);
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
@@ -397,6 +400,150 @@ fn ensure_cached_pch(
     Ok(cached_pch)
 }
 
+/// The largest function that other files get a copy of, in bytes of C, with the static functions it calls.
+const MAX_SHARED_FN: usize = 800;
+
+/// A function in one of the generated files.
+struct CFn<'a> {
+    file: usize,
+    text: &'a str,
+    /// Where it starts in its file.
+    at: usize,
+    /// Only seen in its own file, so a copy of a function that calls it needs a copy of this one too.
+    is_static: bool,
+}
+
+/// The words in C code that can name something Kraken generated.
+fn generated_names(c: &str) -> impl Iterator<Item = &str> {
+    c.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|word| ["kr_", "Kr", "KR_"].iter().any(|start| word.trim_start_matches('_').starts_with(start)))
+}
+
+/// The functions in a generated file, by name, and every name the file has outside of them. A function starts
+/// with a line that ends in `) {`, and ends with the first `}` that is not indented.
+fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
+    let mut found = Vec::new();
+    let mut outside = HashSet::new();
+    let mut at = 0;
+    while at < c.len() {
+        let line_end = c[at..].find('\n').map_or(c.len(), |len| at + len);
+        let line = &c[at..line_end];
+        let starts = line.ends_with(") {") && line.starts_with(|ch: char| ch.is_ascii_alphabetic());
+        let end = if starts { c[line_end..].find("\n}\n").map(|len| line_end + len + 3) } else { None };
+        let Some(end) = end else {
+            outside.extend(generated_names(line));
+            at = line_end + 1;
+            continue;
+        };
+        // The name is the word before the first `(`.
+        let before = &line[..line.find('(').unwrap_or(0)];
+        let name = before.rsplit([' ', '*']).next().unwrap_or("");
+        let is_static = before.split(' ').any(|word| word == "static");
+        outside.extend(generated_names(line));
+        found.push((name, CFn { file, text: &c[at..end], at, is_static }));
+        at = end;
+    }
+    (found, outside)
+}
+
+/// The files, each with copies of the small functions it calls from other files. The compiler can inline them,
+/// and never makes code for the copies themselves, so each function still has one definition for the linker.
+/// Unlike `-flto`, this works with every linker, and files that did not change stay in the cache.
+fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> {
+    let declared: HashSet<&str> = generated_names(header).collect();
+    let (found, mut own): (Vec<_>, Vec<_>) = files.iter().enumerate().map(|(file, c)| functions(file, c)).unzip();
+    for names in &mut own {
+        names.retain(|name| !declared.contains(name));
+    }
+    // Two files can have different static functions with the same name.
+    let mut statics: HashMap<(usize, &str), &CFn> = HashMap::new();
+    let mut shared: HashMap<&str, &CFn> = HashMap::new();
+    for (name, function) in found.iter().flatten() {
+        if function.is_static {
+            statics.insert((function.file, *name), function);
+        } else if declared.contains(name) {
+            shared.insert(*name, function);
+        }
+    }
+
+    // The static functions that a function needs, in the order of their file, so each is there before it is
+    // called. Nothing if they are too large together, or need anything else that only their own file has.
+    let statics_of = |first: &CFn<'a>| -> Option<Vec<&'a str>> {
+        let mut names: Vec<&'a str> = Vec::new();
+        let mut size = 0;
+        let mut next = Some(first);
+        let mut done = 0;
+        while let Some(function) = next {
+            size += function.text.len();
+            // A variable that is `static` in a function must not exist twice.
+            let body = &function.text[function.text.find('{').unwrap_or(0)..];
+            if size > MAX_SHARED_FN || function.text.contains("KR_NOINLINE") || body.contains("static ") {
+                return None;
+            }
+            for word in generated_names(function.text).filter(|word| own[first.file].contains(word)) {
+                if !statics.contains_key(&(first.file, word)) {
+                    return None;
+                }
+                if !names.contains(&word) {
+                    names.push(word);
+                }
+            }
+            next = names.get(done).map(|name| statics[&(first.file, *name)]);
+            done += 1;
+        }
+        names.sort_unstable_by_key(|name| statics[&(first.file, *name)].at);
+        Some(names)
+    };
+    let small: HashMap<&str, Vec<&str>> =
+        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
+
+    let with_copies = |(file, c): (usize, &&str)| {
+        // After the line that includes the header, or nowhere if the file has none.
+        let Some(start) = c.find("#endif\n").map(|at| at + "#endif\n".len()) else { return c.to_string() };
+        let mut room = (c.len() / 4).max(16 * 1024);
+        let mut out = c[..start].to_string();
+        let mut seen: HashSet<&str> = HashSet::new();
+        // The static functions that are in this file already, with the file each is from.
+        let mut has: HashMap<&str, usize> = HashMap::new();
+        has.extend(statics.keys().filter(|(home, _)| *home == file).map(|(home, name)| (*name, *home)));
+        let mut texts: Vec<&str> = vec![c];
+        // A copy can call another small function, so this looks three calls deep.
+        for _ in 0..3 {
+            let mut names: Vec<&str> = texts
+                .iter()
+                .flat_map(|text| generated_names(text))
+                .filter(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name))
+                .collect();
+            texts.clear();
+            // Always in the same order, or the cache would never have the file.
+            names.sort_unstable_by_key(|name| (shared[name].text.len(), *name));
+            for name in names {
+                let function = shared[name];
+                let needed = &small[name];
+                let size: usize = needed.iter().map(|name| statics[&(function.file, *name)].text.len()).sum();
+                let taken = needed.iter().any(|name| has.get(name).is_some_and(|home| *home != function.file));
+                if taken || size + function.text.len() > room {
+                    continue;
+                }
+                room -= size + function.text.len();
+                for name in needed {
+                    let text = statics[&(function.file, *name)].text;
+                    if has.insert(*name, function.file).is_none() {
+                        out.push_str(text);
+                    }
+                    texts.push(text);
+                }
+                out.push_str("extern inline __attribute__((gnu_inline)) ");
+                out.push_str(function.text);
+                texts.push(function.text);
+            }
+        }
+        out.push_str(&c[start..]);
+        out
+    };
+    files.iter().enumerate().map(with_copies).collect()
+}
+
 fn compile_sharded(
     sharded: &codegen_c::ShardedC,
     out_bin: &Path,
@@ -435,14 +582,22 @@ fn compile_sharded(
     let shared_prefix_hash = header_hasher.finalize();
     let shared_prefix_hex = bytes_to_hex(&shared_prefix_hash);
 
+    let mut fn_shards: Vec<&str> = vec![&sharded.helpers_shard];
+    fn_shards.extend(sharded.user_shards.iter().map(String::as_str));
+    // The copies are part of the key in the cache, so a file is compiled again if a function in it changes.
+    let with_copies = if release { with_copies_to_inline(&sharded.shared_header, &fn_shards) } else { Vec::new() };
+    if release {
+        fn_shards = with_copies.iter().map(String::as_str).collect();
+    }
+
     // Collect every shard's source in deterministic link order.
     let mut shard_sources: Vec<(String, &str)> =
         Vec::with_capacity(sharded.user_shards.len() + 2);
-    shard_sources.push(("helpers".to_string(), &sharded.helpers_shard));
+    shard_sources.push(("helpers".to_string(), fn_shards[0]));
     if let Some(std_src) = &sharded.std_main_shard {
         shard_sources.push(("std_main".to_string(), std_src));
     }
-    for (idx, src) in sharded.user_shards.iter().enumerate() {
+    for (idx, src) in fn_shards[1..].iter().enumerate() {
         shard_sources.push((format!("shard_{idx}"), src));
     }
 
@@ -1451,34 +1606,12 @@ mod tests {
 
     #[test]
     fn tiny_program_uses_single_file_and_large_program_shards_and_caches() {
-        use crate::{checker, ir, lexer, parser};
-
         let dir = env::temp_dir().join(format!("kraken_par_unit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let private_cache = dir.join("private-cache");
 
-        let compile_src = |src: &str, out_bin: &Path| {
-            let tokens = lexer::lex(src).unwrap();
-            let prog = parser::parse(&tokens).unwrap();
-            let reg = checker::check(&prog).unwrap();
-            let module = ir::lower(&prog, &reg);
-            ir::verify(&module).unwrap();
-            let stats = build_native_with_stats_in(
-                &module,
-                &reg,
-                out_bin,
-                false,
-                true,
-                false,
-                true,
-                Some(&private_cache),
-            )
-            .unwrap();
-            let out = Command::new(out_bin).output().unwrap();
-            assert!(out.status.success());
-            (stats, String::from_utf8(out.stdout).unwrap())
-        };
+        let compile_src = |src: &str, out_bin: &Path| build_and_run(src, out_bin, false, &private_cache);
 
         // 1. Tiny 10-function program stays on single-file path.
         let mut tiny = String::new();
@@ -1532,6 +1665,105 @@ mod tests {
         assert!(s3.runtime_cached);
         assert_ne!(out1, out3);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a program with a cache of its own and every warning as an error, and returns what it prints.
+    fn build_and_run(src: &str, out_bin: &Path, release: bool, cache: &Path) -> (BuildStats, String) {
+        use crate::{checker, ir, lexer, parser};
+
+        let tokens = lexer::lex(src).unwrap();
+        let prog = parser::parse(&tokens).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap();
+        let stats =
+            build_native_with_stats_in(&module, &reg, out_bin, release, true, false, true, Some(cache)).unwrap();
+        let out = Command::new(out_bin).output().unwrap();
+        assert!(out.status.success());
+        (stats, String::from_utf8(out.stdout).unwrap())
+    }
+
+    #[test]
+    fn only_small_functions_that_can_be_copied_are() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let names = ["small", "last", "table", "state", "count", "large", "cold", "odd", "caller"];
+        let mut header = "#define KR_UNUSED __attribute__((unused))\n".to_string();
+        header.extend(names.iter().map(|name| format!("extern int kr_fn_{name}(int v0);\n")));
+        let last = "int kr_fn_last(int v0) {\n    return v0 + 1;\n}\n";
+        let step = "KR_UNUSED static inline int kr_loop_step(int v0) {\n    return v0 * 2;\n}\n";
+        let twice = "KR_UNUSED static inline int kr_loop_a(int v0) {\n    return kr_loop_step(kr_loop_step(v0));\n}\n";
+        let small = "int kr_fn_small(int v0) {\n    return kr_loop_a(v0) + kr_fn_last(v0) + kr_loop_step(v0);\n}\n";
+        let first = [
+            start,
+            last,
+            step,
+            twice,
+            small,
+            // A table in a function, a variable of the file, and a variable that has to exist only once.
+            "int kr_fn_table(int v0) {\n    static const int _kr_aconst_0[1] = { 1 };\n    return _kr_aconst_0[v0];\n}\n",
+            "static int kr_total;\nint kr_fn_state(int v0) {\n    return kr_total += v0;\n}\n",
+            "int kr_fn_count(int v0) {\n    static int count = 0;\n    return count += v0;\n}\n",
+            &format!("int kr_fn_large(int v0) {{\n{}    return v0;\n}}\n", "    v0 = v0 * 3 + 1;\n".repeat(60)),
+            "KR_NOINLINE int kr_fn_cold(int v0) {\n    return v0;\n}\n",
+            // A static function that cannot be read, because of the bracket before its name.
+            "__attribute__((unused)) static int kr_odd(int v0) {\n    return v0;\n}\n",
+            "int kr_fn_odd(int v0) {\n    return kr_odd(v0);\n}\n",
+        ]
+        .concat();
+        let calls: Vec<String> = names[..8].iter().map(|name| format!("kr_fn_{name}(v0)")).collect();
+        let caller = format!("int kr_fn_caller(int v0) {{\n    return {};\n}}\n", calls.join(" + "));
+
+        let files = with_copies_to_inline(&header, &[&first, &format!("{start}{caller}")]);
+        // The caller is small as well, but nothing in the first file calls it.
+        assert_eq!(files[0], first);
+        let copy = "extern inline __attribute__((gnu_inline)) ";
+        let (start, rest) = start.split_at(start.len() - 1);
+        assert_eq!(files[1], format!("{start}{copy}{last}{step}{twice}{copy}{small}{rest}{caller}"));
+    }
+
+    #[test]
+    fn a_changed_function_is_also_new_where_it_was_copied() {
+        let dir = env::temp_dir().join(format!("kraken_par_inline_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("cache");
+        // `small` and `table` are in the first file of functions, and `caller` in the last.
+        let program = |add: i64, prime: i64| {
+            let mut s = format!(
+                "fn small(x: int) -> int {{ return x * 3 + {add} }}\n\
+                 fn table(i: int) -> int {{\n    let primes = [2, 3, 5, 7, 11, {prime}]\n    return primes[i]\n}}\n"
+            );
+            for i in 0..130 {
+                s.push_str(&format!("fn f_{i}(x: int) -> int {{ return x + {i} }}\n"));
+            }
+            s.push_str("fn caller(x: int) -> int { return small(x) + small(x + 1) * 1000 + table(5) * 1000000 }\n");
+            s.push_str("fn main() {\n    let mut sum = 0\n");
+            for i in 0..130 {
+                s.push_str(&format!("    sum += f_{i}(1)\n"));
+            }
+            s.push_str("    print(sum, caller(1))\n}\n");
+            s
+        };
+        let bin = dir.join("program");
+        let run = |add, prime, release| build_and_run(&program(add, prime), &bin, release, &cache);
+
+        let (first, out) = run(1, 13, true);
+        assert!(first.sharded);
+        assert_eq!(out, "8515 13007004\n");
+        // The file with `small`, and the one with a copy of it.
+        let (stats, out) = run(2, 13, true);
+        assert_eq!((stats.compiled_shards, out.as_str()), (2, "8515 13008005\n"));
+        // A function with a table is never copied.
+        let (stats, out) = run(2, 17, true);
+        assert_eq!((stats.compiled_shards, out.as_str()), (1, "8515 17008005\n"));
+        // All of the first program is still in the cache.
+        let (stats, out) = run(1, 13, true);
+        assert_eq!((stats.compiled_shards, out.as_str()), (0, "8515 13007004\n"));
+
+        // A debug build has no copies.
+        assert_eq!(run(1, 13, false).1, "8515 13007004\n");
+        let (stats, out) = run(2, 13, false);
+        assert_eq!((stats.compiled_shards, out.as_str()), (1, "8515 13008005\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

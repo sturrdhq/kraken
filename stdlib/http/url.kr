@@ -75,6 +75,8 @@ pub fn percent_encode(text: &str) -> str {
 
 fn decode(text: &str, plus_is_space: bool) -> str? {
     if text.contains("\0") { return none }
+    // Most texts stay as they are.
+    if !text.contains("%") && !(plus_is_space && text.contains("+")) { return str(text) }
     let mut out: [u8] = []
     let mut i = 0usize
     while i < text.len() {

@@ -9225,7 +9225,7 @@ test \"second\" {
         }
         let write = |entry: &str| {
             let text =
-                format!("[package]\nname = \"shop\"\nversion = \"1\"\nentry = \"{entry}\"\n");
+                format!("[package]\nname = \"shop\"\nversion = \"1.0.0\"\nentry = \"{entry}\"\n");
             fs::write(shop.join("kraken.toml"), text).expect("a file");
         };
         let run = |path: &str| {
@@ -9266,7 +9266,7 @@ test \"second\" {
             fs::write(path, text).expect("a file");
         };
         let manifest = |entry: &str| {
-            format!("[package]\nname = \"shop\"\nversion = \"1\"\nentry = \"{entry}\"\n")
+            format!("[package]\nname = \"shop\"\nversion = \"1.0.0\"\nentry = \"{entry}\"\n")
         };
         write("other.kr", "fn main() {}\n");
         write("app/server.kr", "fn main() {}\n");

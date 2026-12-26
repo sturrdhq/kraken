@@ -4840,11 +4840,22 @@ impl<'a> CGenerator<'a> {
         match ty {
             Type::List(elem) => {
                 let em = self.mangle(elem);
-                let clone_el = self.emit_clone_expr(elem, "v.data[i]");
+                let ect = self.c_type(elem);
+                // Without memory of their own, the items can be copied all at once.
+                let copy = if self.needs_drop(elem) {
+                    let clone_el = self.emit_clone_expr(elem, "v.data[i]");
+                    format!("for (size_t i = 0; i < v.len; i++) out.data[i] = {clone_el};")
+                } else {
+                    format!("memcpy(out.data, v.data, v.len * sizeof({ect}));")
+                };
                 writeln!(
                     self.out,
                     "    {ct} out = kr_list_{em}_new();\n\
-                     \x20   for (size_t i = 0; i < v.len; i++) kr_list_{em}_push(&out, {clone_el});\n\
+                     \x20   if (v.len == 0) return out;\n\
+                     \x20   if (v.len > SIZE_MAX / sizeof({ect})) kr_panic(\"out of memory\");\n\
+                     \x20   out.data = ({ect}*)kr_xmalloc(v.len * sizeof({ect}));\n\
+                     \x20   {copy}\n\
+                     \x20   out.len = v.len; out.cap = v.len;\n\
                      \x20   return out;"
                 )
                 .unwrap();
