@@ -23,6 +23,8 @@ import { Json, Member, parse } from "std/json"
 import "std/toml"
 import "std/csv"
 import "std/path"
+import { Headers, Params, parse_query } from "std/http"
+import { Docs } from "std/docs"
 import { BTreeMap, Deque, Pool, Set, Entry } from "std/collections"
 
 struct At {
@@ -43,6 +45,9 @@ fn show(t: &str, n: int) { print("<", t) }
 fn json(t: &str) -> Json { return parse(f"{{\\"a\\": [1, {{\\"b\\": \\"{t}\\"}}], \\"c\\": \\"{t}\\", \\"{t}\\": null}}") else { return Json.Null } }
 fn table(t: &str) -> csv.Table { return csv.Table.parse(f"n,{t}\\n1,{t}\\n") else { return csv.Table.new([str("n")]) else { return table(t) } } }
 fn config(t: &str) -> toml.Table { return toml.parse(f"c = \\"{t}\\"\\nl = [1, \\"{t}\\"]\\n[s]\\nd = \\"{t}\\"\\n") else { return toml.Table.new() } }
+fn headers(t: &str) -> Headers { let mut h = Headers.new(); h.add("a", t) else { return h }; h.add("b", t) else { return h }; return h }
+fn query(t: &str) -> Params { return parse_query(f"a=1&b={t}&b={t}") else { return Params(items: []) } }
+fn docs(t: &str) -> Docs { return Docs.read(f"# Docs\\n\\n- [{t}](one.md)\\n") else { return docs("no") } }
 fn tree(t: &str) -> BTreeMap[int, str] { let mut m: BTreeMap[int, str] = BTreeMap.new(); for i in 1..40 { let _ = m.insert(i, str(t)) }; return m }
 fn names(t: &str) -> BTreeMap[str, int] { let mut m: BTreeMap[str, int] = BTreeMap.new(); let _ = m.insert(str(t), 1); return m }
 fn queue(t: &str) -> Deque[str] { let mut q: Deque[str] = Deque.new(); q.push_back(str(t)); q.push_front(str(t)); return q }
@@ -74,6 +79,11 @@ SOURCES = {
             [[('(O.get(0, "V")' + OUT + ')', 'pointer'), ('O.rows()[0][1][..]', 'pointer'), ('O.columns()[1][..]', 'pointer')]]),
     'csv, a new row': ('let mut O = table("V")', ['for _ in 0..20 { O.add([str("a"), str("b")])' + OUT + ' }'], [[('O.rows()', 'pointer')], [('E[0][1][..]', 'pointer')]]),
     'path': ('let mut O = str("V/V.V")', TEXTS, [[('path.stem(&O)', 'pointer'), ('(path.extension(&O)' + OUT + ')', 'pointer'), ('path.dirname(&O)', 'pointer'), ('path.stem(path.basename(&O))', 'pointer')]]),
+    'headers': ('let mut O = headers("V")', ['O = Headers.new()', 'for _ in 0..20 { O.add("c", "x") else { return } }', 'let _ = replace(&mut O, Headers.new())'],
+                [[('(O.get("b")' + OUT + ')', 'pointer'), ('O.all("b")[0]', 'pointer'), ('for X in O.all("a") {', 'last'), ('O.list()[1].value[..]', 'pointer'), ('(O.all("a").pop()' + OUT + ')', 'pointer')]]),
+    'query': ('let mut O = query("V")', ['O = query("x")', 'O.items.clear()', 'O.items[1].value = str("x"); O.items[2].value = str("x")', 'for _ in 0..20 { let _ = replace(&mut O, query("x")) }'],
+              [[('(O.get("b")' + OUT + ')', 'pointer'), ('O.all("b")[1]', 'pointer'), ('for X in O.all("b") {', 'last'), ('O.items[1].value[..]', 'pointer')]]),
+    'docs': ('let mut O = docs("V")', ['O = docs("x")', 'let _ = replace(&mut O, docs("x"))'], [[('O.list()', 'pointer')], [('E[0].title[..]', 'pointer'), ('(E.get(0)' + OUT + ').title[..]', 'pointer')]]),
     'tree': ('let mut O = tree("V")', ['O.clear()', 'O = BTreeMap.new()', 'for i in 1..40 { let _ = O.remove(&i) }', 'for i in 1..40 { let _ = O.insert(i, str("x")) }', 'for i in 1..40 { (O.get_mut(&i)' + OUT + ').push_str(more()) }', 'let _ = replace(&mut O, BTreeMap.new())'],
              [[('(O.get(&7)' + OUT + ')', 'last'), ('(O.min()' + OUT + ')', 'new'), ('(O.max()' + OUT + ')', 'new'), ('O.entries()[3]', 'inside'), ('for X in O.entries() {', 'pointer'), ('for X in O.iter() {', 'new'), ('(O.range(&3, none).pop()' + OUT + ')', 'new')],
               [('E.value[..]', 'pointer')]]),
