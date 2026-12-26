@@ -12,6 +12,7 @@
  *   net_test idle         how much memory visitors need who do nothing
  *   net_test park         visitors without a task, which starts when something arrives
  *   net_test room         visitors who don't read, without a task until there is room to write
+ *   net_test pollers      who waits for connections, with few visitors and with many
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
@@ -25,6 +26,7 @@
  *   net_test serve_quiet  the same, started by somebody who ignores Ctrl-C
  */
 #define KR_TASKS 1
+#define KR_TASKS_RUSH_NS 1000000 /* the checkers need long for each visitor, see `pollers` */
 #include "kraken_rt.h"
 #include "text.h"
 #include <stdatomic.h>
@@ -2080,6 +2082,191 @@ static void room(void) {
     room_stops();
 }
 
+/* ---- pollers ---- */
+
+typedef struct Answers {
+    int why;
+    int fd;
+} Answers;
+
+static atomic_int keeps_going; /* the next task that starts keeps its thread until this is 0 again */
+
+/* Sends one byte back, and parks the connection for the next one. */
+static void answers(void* args) {
+    Answers x;
+    memcpy(&x, args, sizeof(x));
+    CHECK(x.why == 0, "something has arrived");
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(x.fd, &got, 1, 60000, &n) == 0, "read");
+    int keeps = 1;
+    if (atomic_compare_exchange_strong(&keeps_going, &keeps, 2)) {
+        while (atomic_load(&keeps_going) != 0) {}
+    }
+    if (n == 0) {
+        kr_net_close(&x.fd);
+    } else {
+        CHECK(kr_net_write(x.fd, view(&got), 60000) == 0, "write");
+        CHECK(kr_net_park(x.fd, 60000, answers, &x, sizeof(x)) == 0, "park");
+    }
+    kr_str_drop(&got);
+}
+
+static void asks(int fd) {
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_write(fd, lit("x"), 60000) == 0, "write");
+    CHECK(kr_net_read(fd, &got, 1, 60000, &n) == 0 && n == 1, "the answer");
+    kr_str_drop(&got);
+}
+
+typedef struct Pollers {
+    size_t n;
+    size_t calls;
+    size_t awake;
+    bool calm;
+    bool watched;
+} Pollers;
+
+static Pollers pollers_now(void) {
+    KrTasks* p = &kr_tasks;
+    kr_tasks_lock();
+    Pollers now = {p->pollers, p->poll_calls, atomic_load(&p->awake) + atomic_load(&p->searching),
+                   atomic_load(&p->poll_calm), p->poll_watched};
+    kr_sys_unlock(&p->lock);
+    CHECK(now.calls <= now.n && now.n <= 2, "only a poller can be called");
+    return now;
+}
+
+/* How many workers have kept a stack. The checkers would not like how it looks. */
+static int stacks_kept(void) {
+    int n = 0;
+    for (size_t i = 0; i < atomic_load(&kr_tasks.slots); i++) {
+        n += *(uint8_t* volatile*)&kr_workers[i].spare != NULL;
+    }
+    return n;
+}
+
+static void gets_calm(int fd) {
+    int64_t from = kr_time_timer_ns();
+    for (Pollers now = pollers_now(); !now.calm || now.n != 2; now = pollers_now()) {
+        CHECK(ms_since(from) < 60000, "with few visitors, two wait");
+        asks(fd);
+        kr_time_sleep_ms(5);
+    }
+}
+
+static void nothing(void* args) { (void)args; }
+
+static void all_have_come(void) {
+    int64_t from = kr_time_timer_ns();
+    for (Pollers now = pollers_now(); now.calls + now.awake > 0; now = pollers_now()) {
+        CHECK(ms_since(from) < 20000, "whoever is called comes, and sleeps again");
+        sched_yield();
+    }
+}
+
+/* The system can report two calls as one, and somebody who only looks can take a call. */
+static void calls_arrive(int fd) {
+    int64_t from = kr_time_timer_ns();
+    int both = 0;
+    for (int i = 0; both < 100 || ms_since(from) < 300; i++) {
+        CHECK(ms_since(from) < 60000, "both can be called at once");
+        gets_calm(fd);
+        all_have_come();
+        int called = 0;
+        for (int k = 0; k < 2; k++) {
+            kr_tasks_lock();
+            bool can = kr_tasks.pollers > kr_tasks.poll_calls;
+            if (can) kr_tasks_call_poller();
+            kr_sys_unlock(&kr_tasks.lock);
+            called += can;
+            if (i % 3 == 1) kr_poll_look();
+            for (volatile int wait = 0; i % 3 == 2 && wait < i % 100 * 50; wait++) {}
+        }
+        both += called == 2;
+        all_have_come();
+    }
+}
+
+static void pollers(void) {
+    int a;
+    int b;
+    pair(&a, &b);
+    Answers x = {0, a};
+    kr_tasks_limit(1);
+    CHECK(kr_net_park(a, 60000, answers, &x, sizeof(x)) == 0, "park");
+    for (int i = 0; i < 20; i++) {
+        asks(b);
+        kr_time_sleep_ms(3);
+    }
+    CHECK(atomic_load(&kr_tasks.slots) == 1, "one task at a time needs only one thread");
+    kr_tasks_limit(KR_TASKS_MOST_SAFE);
+
+    gets_calm(b);
+    enum { ROUNDS = 40 };
+    int watched = 0;
+    int kept = 0;
+    for (int i = 0; i < ROUNDS; i++) {
+        asks(b);
+        watched += pollers_now().watched;
+        kr_time_sleep_ms(3);
+        if (!SLOW) kept += stacks_kept() > 0;
+    }
+    CHECK(watched < ROUNDS / 2, "the watcher does not wake up for each visitor");
+    CHECK(SLOW || kept > ROUNDS / 2, "the next task gets the same stack");
+    int64_t from = kr_time_timer_ns();
+    while (!SLOW && stacks_kept() > 0) {
+        CHECK(ms_since(from) < 60000, "without visitors, the stacks are given back");
+        kr_time_sleep_ms(10);
+    }
+
+    /* While one of them calculates, the other one is there. */
+    int c;
+    int d;
+    pair(&c, &d);
+    Answers y = {0, c};
+    CHECK(kr_net_park(c, 60000, answers, &y, sizeof(y)) == 0, "park");
+    gets_calm(b);
+    atomic_store(&keeps_going, 1);
+    CHECK(kr_net_write(d, lit("x"), 60000) == 0, "write");
+    while (atomic_load(&keeps_going) != 2) sched_yield();
+    for (int i = 0; i < 20; i++) asks(b);
+    atomic_store(&keeps_going, 0);
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(d, &got, 1, 60000, &n) == 0 && n == 1, "the answer");
+    kr_str_drop(&got);
+
+    from = kr_time_timer_ns();
+    while (pollers_now().calm) {
+        CHECK(ms_since(from) < 60000, "with many visitors, one is enough");
+        asks(b);
+    }
+    while (pollers_now().n > 1) {
+        CHECK(ms_since(from) < 60000, "the second one stops");
+        kr_time_sleep_ms(1);
+    }
+
+    calls_arrive(b);
+    /* Without other workers, all calls go to the pollers. */
+    kr_tasks_lock();
+    kr_tasks.idle_ms = 1;
+    kr_sys_unlock(&kr_tasks.lock);
+    from = kr_time_timer_ns();
+    for (int i = 0; i < 100 || ms_since(from) < 700; i++) {
+        if (i % 50 == 0) gets_calm(b);
+        for (int k = 0; k < i % 4; k++) kr_spawn(nothing, NULL, 0);
+        asks(b);
+        for (int k = 0; k < i % 3; k++) kr_spawn(nothing, NULL, 0);
+        if (i % 5 == 0) kr_time_sleep_ms(2);
+        all_have_come();
+    }
+    kr_net_close(&b);
+    kr_net_close(&d);
+    others_end();
+}
+
 /* ---- both ---- */
 
 #define BOTH_BYTES ((size_t)3 << 20)
@@ -3372,6 +3559,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "idle") == 0) idle();
     else if (strcmp(mode, "park") == 0) park();
     else if (strcmp(mode, "room") == 0) room();
+    else if (strcmp(mode, "pollers") == 0) pollers();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();
