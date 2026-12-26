@@ -16314,7 +16314,7 @@ fn main() {
                 std::process::id()
             ));
             let mut cmd = Command::new("clang");
-            cmd.args(*flags).arg("-o").arg(&bin).arg(&c_path).arg("-lm");
+            cmd.args(*flags).arg("-fexceptions").arg("-o").arg(&bin).arg(&c_path).arg("-lm");
             #[cfg(target_os = "linux")]
             cmd.arg("-lpthread");
             let cc = cmd.output().expect("clang failed");
