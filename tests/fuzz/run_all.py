@@ -217,7 +217,7 @@ def check_crashes(out):
 
 
 def check_stored(out, least=0.5):
-    """For storefuzz.py, forfuzz.py and newfuzz.py, which write a wrong program and one or more safe ones for each choice."""
+    """For storefuzz.py, forfuzz.py, newfuzz.py and libfuzz.py, which write a wrong program and one or more safe ones for each choice."""
     m = re.search(r"^(\d+) of (\d+) safe programs accepted, and (\d+) wrong ones refused where .*; (\d+) programs with a problem$", out, re.M)
     if not m:
         return ["missing summary line"]
@@ -528,6 +528,11 @@ def main():
             "jumpfuzz",
             [py, os.path.join(FUZZ_DIR, "jumpfuzz.py"), kraken, os.path.join(tmp, "jump"), str(seed), str(cnt(12, 2))],
             check_jumps,
+        ),
+        (
+            "libfuzz",
+            [py, os.path.join(FUZZ_DIR, "libfuzz.py"), kraken, os.path.join(tmp, "lib"), str(seed), str(cnt(6, 1))],
+            check_stored,
         ),
         (
             "rustfuzz",
