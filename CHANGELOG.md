@@ -32,6 +32,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - C macros that are a statement, such as `do { .. } while (0)`, can be declared as functions too. Before, the linker stopped with `Undefined symbols`. And mistakes in the declaration of a macro have clear messages.
 - After a `&mut xs` for a C function, the other arguments can read `xs`: `memset(&mut xs, 0, xs.len())`. Before, the length needed a variable of its own.
 - `kraken reach` shows for each module of a program whether it can use files, the network, other programs, C code or environment variables, and where: `the network: std/net, in src/report.kr:9:15`. It follows the code through other modules, and counts code that nobody calls too. The C files, libraries and frameworks in `kraken.toml` are in the list as well, with their place there.
+- A line of `print` goes out in one piece, with its end, also if many tasks print at the same time. Before, lines could get into each other, such as `1234512345`. This also holds for several values, for long lists, and for a type whose `string` prints something itself, which now comes before the line. Long texts of `os.eprint` stay whole in a pipe as well.
 
 ## 0.3.0
 

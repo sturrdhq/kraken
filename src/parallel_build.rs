@@ -1450,14 +1450,17 @@ KR_CALM extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
 KR_CALM extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
 
-KR_CALM extern void kr_rt_print_u64(uint64_t v);
-KR_CALM extern void kr_rt_print_i64(int64_t v);
-KR_CALM extern void kr_rt_print_u128(kr_u128 v);
-KR_CALM extern void kr_rt_print_i128(kr_i128 v);
-KR_CALM extern void kr_rt_print_f32(float v);
-KR_CALM extern void kr_rt_print_f64(double v);
-KR_CALM extern void kr_rt_print_char(uint32_t v);
-KR_CALM extern void kr_rt_print_bool(bool v);
+KR_CALM extern void kr_rt_print_u64(uint64_t v, char after);
+KR_CALM extern void kr_rt_print_i64(int64_t v, char after);
+KR_CALM extern void kr_rt_print_u128(kr_u128 v, char after);
+KR_CALM extern void kr_rt_print_i128(kr_i128 v, char after);
+KR_CALM extern void kr_rt_print_f32(float v, char after);
+KR_CALM extern void kr_rt_print_f64(double v, char after);
+KR_CALM extern void kr_rt_print_char(uint32_t v, char after);
+KR_CALM extern void kr_rt_print_bool(bool v, char after);
+KR_CALM extern void kr_rt_print_text(const uint8_t* text, size_t len, char after);
+KR_CALM extern void kr_rt_show_out(KrStr* to);
+KR_CALM extern void kr_rt_show_stop(void);
 KR_CALM extern void kr_rt_show_start(KrStr* to);
 KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
 KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
@@ -1517,6 +1520,9 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_f64 kr_rt_print_f64
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
+#define kr_print_text kr_rt_print_text
+#define kr_show_out kr_rt_show_out
+#define kr_show_stop kr_rt_show_stop
 #define kr_show_start kr_rt_show_start
 #define kr_show_text kr_rt_show_text
 #define kr_show_str kr_rt_show_str
@@ -1815,13 +1821,12 @@ KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
     return b ? 4u : 5u;
 }
 KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
-KR_UNUSED static inline void kr_print_strview(KrStrView v) { if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout); }
-KR_UNUSED static inline void kr_print_str(KrStr s) { if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout); }
+KR_UNUSED static inline void kr_print_strview(KrStrView v, char after) { kr_print_text(v.ptr, v.len, after); }
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
-    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
-        fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
-    }
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
+}
+KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
+    if (KR_UNLIKELY(*crashes)) kr_show_stop();
 }
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
@@ -1994,14 +1999,17 @@ size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, 
 size_t kr_rt_fmt_f32(float v, uint8_t* out) { return kr_fmt_f32(v, out); }
 size_t kr_rt_fmt_f64(double v, uint8_t* out) { return kr_fmt_f64(v, out); }
 
-void kr_rt_print_u64(uint64_t v) { kr_print_u64(v); }
-void kr_rt_print_i64(int64_t v) { kr_print_i64(v); }
-void kr_rt_print_u128(kr_u128 v) { kr_print_u128(v); }
-void kr_rt_print_i128(kr_i128 v) { kr_print_i128(v); }
-void kr_rt_print_f32(float v) { kr_print_f32(v); }
-void kr_rt_print_f64(double v) { kr_print_f64(v); }
-void kr_rt_print_char(uint32_t v) { kr_print_char(v); }
-void kr_rt_print_bool(bool v) { kr_print_bool(v); }
+void kr_rt_print_u64(uint64_t v, char after) { kr_print_u64(v, after); }
+void kr_rt_print_i64(int64_t v, char after) { kr_print_i64(v, after); }
+void kr_rt_print_u128(kr_u128 v, char after) { kr_print_u128(v, after); }
+void kr_rt_print_i128(kr_i128 v, char after) { kr_print_i128(v, after); }
+void kr_rt_print_f32(float v, char after) { kr_print_f32(v, after); }
+void kr_rt_print_f64(double v, char after) { kr_print_f64(v, after); }
+void kr_rt_print_char(uint32_t v, char after) { kr_print_char(v, after); }
+void kr_rt_print_bool(bool v, char after) { kr_print_bool(v, after); }
+void kr_rt_print_text(const uint8_t* text, size_t len, char after) { kr_print_text(text, len, after); }
+void kr_rt_show_out(KrStr* to) { kr_show_out(to); }
+void kr_rt_show_stop(void) { kr_show_stop(); }
 void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
 void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
 void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }

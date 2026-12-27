@@ -25,6 +25,11 @@
         }                                                                      \
     } while (0)
 
+/* Writes the text as it is, without an end of the line. */
+static void write_str(KrStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
+}
+
 static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
 
 static KrStrView lit(const char* s) { return kr_strview_lit(s, strlen(s)); }
@@ -191,7 +196,7 @@ static void cases(void) {
         uint8_t n[4];
         for (size_t i = 0; i < 4; i++) n[i] = (uint8_t)(out.len >> (i * 8u));
         fwrite(n, 1, 4, stdout);
-        kr_print_str(out);
+        write_str(out);
         kr_str_drop(&out);
         for (size_t i = 0; i < 3; i++) free((void*)in[i].ptr);
     }
