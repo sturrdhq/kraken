@@ -975,7 +975,9 @@ impl Function<'_> {
                 let is_new = |name: &&String| !file.structs.iter().any(|s| s.decl.name.name == **name);
                 let new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
                 let and = if new.is_empty() { String::new() } else { format!(", and add {} to the block", new.join(" and ")) };
-                found.with_help(format!("write `{line}`{and}"))
+                let or_none = self.or_none(&plain, file);
+                let or_none = or_none.map_or(String::new(), |own| format!(". If it can be null, write `{own}`"));
+                found.with_help(format!("write `{line}`{and}{or_none}"))
             }
             Err(ty) => {
                 found.with_note(format!("Kraken can't use it yet, because of the type `{ty}`")).with_help(OWN_FUNCTION)
@@ -992,6 +994,19 @@ impl Function<'_> {
         };
         let mut all = params.iter().filter(keeps).map(|param| &param.name.name[..]);
         all.find(|name| !params.iter().any(|param| param.name.name == format!("{name}.free")))
+    }
+
+    /// The first parameter that is a function in C, but not in the declaration, as one that can be `none`. C headers don't
+    /// say whether it can be.
+    fn or_none(&self, plain: &CSignature, file: &CFile) -> Option<String> {
+        if self.decl.params.len() != plain.params.len() {
+            return None;
+        }
+        let is_other = |param: &Param| callbacks::written_parts(&param.ty).is_none() && !param.ty.is_c_part();
+        let mut others = self.decl.params.iter().zip(&plain.params).filter(|(param, _)| is_other(param));
+        let (param, c) = others.find_map(|(param, plain)| Some((param, CSignature::behind_pointer(plain)?)))?;
+        let ty = callbacks::in_kraken(&c, None, true, |_| true, &mut Vec::new())?;
+        Some(format!("{}: ({})?", param.name.name, file.as_written(&ty)))
     }
 
     /// How this function has to be declared, with the names of the structs in it. Or the C type that has no form

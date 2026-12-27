@@ -210,6 +210,15 @@ fn uses_outside(name: &str, at: Span, (function, sign): (&str, &str)) -> Diagnos
         .with_help(help)
 }
 
+/// `function` is the name of the parameter that gets the `none`, and has the type `f`.
+fn cant_be_none(at: Span, function: &str, f: &FnType) -> Diagnostic {
+    let wanted = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+    Diagnostic::error(format!("`{function}` can't be `none` here"), at)
+        .with_code("c-function")
+        .with_note("C headers don't say whether a function can be null")
+        .with_help(format!("if it can, declare `{function}: ({wanted})?`"))
+}
+
 impl<'a> FnChecker<'a> {
     /// The signature of a C function as a call sees it, without any `clicked.data`. A function with one can be any closure.
     /// For the others, C only gets an address, so they have the type of a function value, also for `&fn`.
@@ -244,11 +253,15 @@ impl<'a> FnChecker<'a> {
         all.map(|(arg, (i, _))| (&arg.value, sig.params[*i].0.clone(), sign(&sig.params[*i].1))).collect()
     }
 
-    /// Reports the first variable from outside that a closure for C uses. This comes before the closure is checked, because
-    /// the other rules for closures say nothing about C.
-    pub(super) fn closure_uses_outside(&mut self, sig: &FnSig, args: &'a [CallArg]) -> bool {
+    /// Reports a `none` for a function that has to be there, and the first variable from outside that a closure for C uses.
+    /// This comes before the arguments are checked, because the other rules say nothing about C.
+    pub(super) fn cant_go_to_c(&mut self, sig: &FnSig, args: &'a [CallArg]) -> bool {
         let mut found = Vec::new();
         for (arg, function, sign) in self.only_addresses(sig, args) {
+            let wanted = sig.params.iter().find(|(name, ..)| *name == function).map(|(_, ty, _)| ty);
+            if let (ExprKind::Literal(Literal::None), Some(f)) = (&arg.kind, wanted.and_then(Type::as_fn)) {
+                found.push(cant_be_none(arg.span, &function, f));
+            }
             let ExprKind::Closure(closure) = &arg.kind else { continue };
             let mut names: Vec<&str> = Vec::new();
             in_block(&closure.body, &mut |node| match node {

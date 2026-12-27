@@ -1408,6 +1408,7 @@ fn main() {
 
 - **`&fn(..)`** is for a function that C only calls during this call, and on the same thread. **`fn(..)`** is for one that C can keep, and call later or from another thread. The header doesn't say which one it is, so this has to come from the documentation of the C library.
 - **What C can get:** the name of a function, or a closure that uses nothing from outside. C only gets an address, and it is always the same one for the same function, so functions such as `SDL_RemoveEventWatch` find it.
+- **No function:** if C also takes null, write `fill: (fn(*mut u8, i32))?`. Then a call can give `none`, or a function as before. C headers don't say whether null is allowed, so this comes from the documentation too. It costs nothing: C gets the same address, or null.
 - **A closure that uses something** needs a `void *` in C that comes back with every call. In the declaration, `clicked.data` is the one that belongs to `clicked`, and a call leaves it out:
 
   ```rust

@@ -26,6 +26,9 @@ true
 hello
 called
 2
+-1 8 5
+fills true 7 1
+true false
 true false false true
 0
 main has ended
