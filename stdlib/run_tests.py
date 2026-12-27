@@ -4972,9 +4972,10 @@ def waiting_limit(program):
     """All answers that wait because nobody reads them have a limit together. Above it, new large ones become a 503, and
     after 2 seconds, those who have read nothing lose theirs. Somebody who reads gets everything, and those who need the
     most memory together lose something first."""
-    with concurrent.futures.ThreadPoolExecutor(7) as pool:
+    with concurrent.futures.ThreadPoolExecutor(9) as pool:
         tasks = [pool.submit(part, program) for part in (large_answers_wait, small_answers_wait, requests_wait,
-                                                        slow_uploads_stay, slow_download_stays)]
+                                                        slow_uploads_stay, slow_download_stays, finished_gives_room,
+                                                        next_in_two_parts)]
         tasks += [pool.submit(whole_or_refused, program, *case) for case in ((0, 50_001_000), (400, 50_125_600))]
         return next((task.result() for task in tasks if task.result()), None)
 
@@ -5072,6 +5073,60 @@ def slow_download_stays(program):
         visitor.close()
     is_whole = got.partition(b"\r\n\r\n")[2] == some_bytes(size)
     return server.stop() or (None if is_whole else f"a slow download got only {len(got)} bytes while others read nothing")
+
+
+def taken_in_two_steps():
+    """Returns a size that the system doesn't take at once from a server, but 2 seconds later, although nobody reads. Linux
+    does that. Elsewhere it is a size that waits."""
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as visitor:
+        visitor.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        visitor.connect(listener.getsockname())
+        server, _ = listener.accept()
+        with server:
+            server.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            server.setblocking(False)
+            taken, steps = 0, []
+            for wait in (0, 2):
+                time.sleep(wait)
+                try:
+                    while True:
+                        taken += server.send(bytes(8_000_000))
+                except BlockingIOError:
+                    steps.append(taken)
+    return (steps[0] + steps[1]) // 2
+
+
+def finished_gives_room(program):
+    # The system takes the end of these answers by itself after 2 seconds. Their memory is free then, so somebody else can
+    # have the room, also while the next function of these visitors still runs.
+    size, count, want = taken_in_two_steps(), 8, some_bytes(1_500_000)
+    server = RunningServer(program, waiting=count * (size + 400) + 200_000)
+    others = [server.connect() for _ in range(count)]
+    for visitor in others:
+        visitor.sendall(f"GET /large/{size} HTTP/1.1\r\nhost: a\r\n\r\nGET /slow/6000 HTTP/1.1\r\nhost: a\r\n\r\n".encode())
+    time.sleep(3)
+    got = server.ask(b"GET /large/1500000 HTTP/1.0\r\n\r\n")
+    for visitor in others:
+        visitor.close()
+    problem = None if got.partition(b"\r\n\r\n")[2] == want else f"no room behind {count} finished answers of {size} bytes: {got[:40]}"
+    return server.stop() or problem
+
+
+def next_in_two_parts(program):
+    # A visitor alone has room for a large answer, and after it for the first part of the next request.
+    size = taken_in_two_steps()
+    server = RunningServer(program, waiting=size + 12_000)
+    with server.connect() as visitor:
+        visitor.sendall(f"GET /large/{size} HTTP/1.1\r\nhost: a\r\n\r\n".encode() +
+                        b"GET /echo/b HTTP/1.1\r\nhost: a\r\nconnection: close\r\nx-long: " + b"y" * 7000)
+        time.sleep(3)
+        try:
+            visitor.sendall(b"\r\n\r\n")
+        except OSError:
+            pass  # The server has ended the connection, and what has arrived says why.
+        got = receive_until_closed(visitor)
+    codes = re.findall(rb"HTTP/1\.1 (\d+)", got)
+    return server.stop() or (None if codes == [b"200"] * 2 else f"a request in two parts behind an answer of {size} bytes: {codes}")
 
 
 def whole_or_refused(program, behind, limit):
