@@ -320,3 +320,220 @@ struct Reader {
 
 fn main() {}
 //> cannot borrow `self` while `.step()` mutably borrows it
+
+=== the_other_pointer_of_a_pair_becomes_a_view
+struct Store { views: [&[int]], nums: [int] }
+
+struct Pair { views: &mut [&[int]], nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, nums: &mut s.nums) }
+
+// The `&mut [int]` becomes a `&[int]` here. The caller can't see that, so the function has to be refused.
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.views.push(p.nums)
+}
+
+fn main() {
+    let mut s = Store(views: [], nums: [1, 2, 3])
+    if true {
+        let mut pairs = [pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.nums = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== a_view_in_append
+struct Store { views: [&[int]], nums: [int] }
+
+struct Pair { views: &mut [&[int]], nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, nums: &mut s.nums) }
+
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.remove(0) else { return }
+    p.views.append([p.nums])
+}
+
+fn main() {
+    let mut s = Store(views: [], nums: [1, 2, 3])
+    if true {
+        let mut pairs = [pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.nums = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== a_view_in_insert_after_a_new_name
+struct Store { views: [&[int]], nums: [int] }
+
+struct Pair { views: &mut [&[int]], nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, nums: &mut s.nums) }
+
+fn keep(pairs: &mut [int: Pair]) {
+    let p = pairs.remove(1) else { return }
+    let views = p.views
+    let nums = p.nums
+    views.insert(0, nums)
+}
+
+fn main() {
+    let mut s = Store(views: [], nums: [1, 2, 3])
+    if true {
+        let mut pairs = [1: pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.nums = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== a_view_in_a_method
+struct Store { views: [&[int]], nums: [int] }
+
+struct Pair { views: &mut [&[int]], nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, nums: &mut s.nums) }
+
+struct Keeper {
+    pair: Pair?
+
+    fn keep(&mut self) {
+        let p = self.pair.take() else { return }
+        p.views.push(p.nums)
+    }
+}
+
+fn main() {
+    let mut s = Store(views: [], nums: [1, 2, 3])
+    if true {
+        let mut k = Keeper(pair: pair(&mut s))
+        k.keep()
+    }
+    s.nums = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `self` into `self` itself
+
+=== a_view_as_a_value_of_a_map
+struct Store { views: [int: &[int]], nums: [int] }
+
+struct Pair { views: &mut [int: &[int]], nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, nums: &mut s.nums) }
+
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.views[0] = p.nums
+}
+
+fn main() {
+    let mut s = Store(views: [:], nums: [1, 2, 3])
+    if true {
+        let mut pairs = [pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.nums = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== a_text_as_a_key_of_a_map
+struct Store { keys: [&str: int], text: str }
+
+struct Pair { keys: &mut [&str: int], text: &mut str }
+
+fn pair(s: &mut Store) -> Pair { return Pair(keys: &mut s.keys, text: &mut s.text) }
+
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.keys[p.text] = 1
+}
+
+fn main() {
+    let mut s = Store(keys: [:], text: str("a text that is long enough for the heap"))
+    if true {
+        let mut pairs = [pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.text = str("another text that is long enough for the heap")
+    print(s.keys)
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== a_view_in_a_field_with_an_optional
+struct Slot { view: &[int]? }
+
+struct Store { slot: Slot, nums: [int] }
+
+struct Pair { slot: &mut Slot, nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(slot: &mut s.slot, nums: &mut s.nums) }
+
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.slot.view = p.nums
+}
+
+fn main() {
+    let mut s = Store(slot: Slot(view: none), nums: [1, 2, 3])
+    if true {
+        let mut pairs = [pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.nums = []
+    print(s.slot.view)
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== a_whole_array_becomes_a_slice
+struct Store { views: [&[int]], threes: [[int; 3]] }
+
+struct Pair { views: &mut [&[int]], three: &mut [int; 3] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, three: &mut s.threes[0]) }
+
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.views.push(p.three)
+}
+
+fn main() {
+    let mut s = Store(views: [], threes: [[1, 2, 3]])
+    if true {
+        let mut pairs = [pair(&mut s)]
+        keep(&mut pairs)
+    }
+    s.threes = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `pairs` into `pairs` itself
+
+=== the_replaced_pointer_becomes_a_view
+struct Store { views: [&[int]], nums: [int] }
+
+struct Pair { views: &mut [&[int]], nums: &mut [int] }
+
+fn pair(s: &mut Store) -> Pair { return Pair(views: &mut s.views, nums: &mut s.nums) }
+
+fn keep(pair: &mut Pair from other, other: &mut [int]) {
+    let old = replace(&mut pair.nums, other)
+    pair.views.push(old)
+}
+
+fn main() {
+    let mut other = [7]
+    let mut s = Store(views: [], nums: [1, 2, 3])
+    if true {
+        let mut p = pair(&mut s)
+        keep(&mut p, &mut other)
+    }
+    s.nums = []
+    print(s.views[0])
+}
+//> cannot store a borrow of `pair` into `pair` itself

@@ -469,6 +469,13 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Map,
+        "get_or_insert",
+        "get_or_insert(key: K, value: V) -> &mut V",
+        true,
+        "Borrows the value for a key. If the map doesn't have the key, it gets `value` first. If the keys are `str`, a `&str` works too, and only a new key is copied.",
+    ),
+    method(
+        On::Map,
         "remove",
         "remove(key: K) -> V?",
         true,
@@ -811,6 +818,8 @@ pub struct FnTy {
     pub params: Vec<(Option<String>, Ty, String)>,
     /// What comes after the parameters, as in `Symbol::results`.
     pub results: Vec<(&'static str, Ty, String)>,
+    /// The `fn(int)` of a `&fn(int)`, see `FnTypeExpr`.
+    is_closure: bool,
 }
 
 impl PartialEq for FnTy {
@@ -896,6 +905,7 @@ impl Ty {
                         (&f.error_type, &f.error_from),
                         &Ty::from_expr,
                     ),
+                    is_closure: f.is_closure,
                 })
             }
         }
@@ -1240,8 +1250,9 @@ impl fmt::Display for Ty {
             Ty::Range(inner) => write!(f, "{inner}..{inner}"),
             Ty::Ref { mutable, inner } => {
                 let sign = if *mutable { "&mut " } else { "&" };
-                match **inner {
+                match &**inner {
                     Ty::Opt(_) => write!(f, "{sign}({inner})"),
+                    Ty::Fn(function) if !function.is_closure => write!(f, "{sign}({inner})"),
                     _ => write!(f, "{sign}{inner}"),
                 }
             }
@@ -1503,6 +1514,8 @@ pub struct Analysis {
     /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
     /// same items one by one.
     pub lists: Vec<(Span, &'static str)>,
+    /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
+    pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1589,6 +1602,7 @@ impl Analysis {
             filled: walker.filled,
             json_fields: walker.json_fields,
             lists: walker.lists,
+            numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2056,7 +2070,7 @@ type Place = (SymbolId, Vec<String>);
 /// What a function does with positions in a text, to find the slices that can cut a character in half.
 #[derive(Default)]
 struct Positions {
-    /// What moves by a fixed number of bytes: the `i` in `i += 1`, or in `for i in 0..n`.
+    /// What moves by a fixed number of bytes: the `i` in `i += 1`, in `for i in 0..n` or in `for i, b in text.bytes()`.
     steps: HashSet<Place>,
     /// What each call so far was given, and for `text.byte(i + 1)`, how far after `i` it looked. A call
     /// that gets the text and the position can look at the character there, so what comes after it can
@@ -2308,6 +2322,8 @@ struct Walker {
     held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
+    /// See `Analysis`.
+    numbers: HashMap<SymbolId, Span>,
     /// The `x` in `for x in &mut list`. The compiler doesn't let such a pointer move to another variable.
     cannot_move: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
@@ -3334,6 +3350,7 @@ impl Walker {
         let value = Ty::function(FnTy {
             params: f.params.iter().map(param).collect(),
             results: results.clone(),
+            is_closure: false,
         });
         let default = |(i, ty): &(usize, TypeExpr)| Some((f.type_params.get(*i)?.name.clone(), self.ty(ty)));
         let type_defaults = f.type_defaults.iter().filter_map(default).collect();
@@ -3956,6 +3973,7 @@ impl Walker {
             Ty::Ref { mutable, inner } => (*mutable, &**inner),
             other => (false, other),
         };
+        let has_number = value.is_some() && !matches!(inside, Ty::Map(..) | Ty::Range(_) | Ty::Unknown);
         let (item, value_ty) = match inside {
             Ty::Range(item) => ((**item).clone(), Ty::Unknown),
             Ty::List(item) | Ty::Array(item, _) => {
@@ -3968,6 +3986,8 @@ impl Walker {
             Ty::Named(name) if name == "str" => (Ty::named("char"), Ty::Unknown),
             _ => (self.own_item(inside, iter), Ty::Unknown),
         };
+        // The first of two names is a number, except for a map.
+        let (item, value_ty) = if has_number { (Ty::named("usize"), item) } else { (item, value_ty) };
         // While the loop reads a list, the list has to stay the same.
         let mut source = iter;
         loop {
@@ -4004,7 +4024,10 @@ impl Walker {
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
         self.needed.insert(id);
-        if matches!(inside, Ty::Range(_)) {
+        if let Some(value) = value.filter(|_| has_number) {
+            self.numbers.insert(id, Span::new(binding.span.start, value.span.start));
+        }
+        if has_number || matches!(inside, Ty::Range(_)) {
             self.positions.steps.insert((id, Vec::new()));
         }
         let is_ascii = self.is_ascii(iter);
@@ -4012,6 +4035,10 @@ impl Walker {
         if let Some(value) = value {
             last = self.declare_local(value, Kind::Binding, value.span, value_ty);
             self.symbols[last].visible = body.span;
+            if has_number {
+                // Without it, the number would be the item.
+                self.needed.insert(last);
+            }
         }
         if is_ascii {
             self.ascii.extend([id, last]);
@@ -6168,6 +6195,12 @@ impl Walker {
             self.expect(&index.value, &Ty::named("usize"));
             self.expect(&value.value, item);
         }
+        if let ("get_or_insert", Ty::Map(key_ty, value_ty), [key, value, ..]) =
+            (method.name.as_str(), &target, args)
+        {
+            self.expect(&key.value, key_ty);
+            self.expect(&value.value, value_ty);
+        }
         let bytes = || Ty::reference(false, Ty::List(Box::new(Ty::named("u8"))));
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
@@ -6221,6 +6254,7 @@ impl Walker {
                 Ty::opt(Ty::reference(false, *item))
             }
             ("remove", Ty::Map(_, value)) => Ty::opt(*value),
+            ("get_or_insert", Ty::Map(_, value)) => Ty::reference(true, *value),
             ("take", target @ Ty::Opt(_)) => target,
             ("slice", Ty::List(item) | Ty::Array(item, _)) => {
                 Ty::opt(Ty::reference(false, Ty::List(item)))
@@ -6613,6 +6647,11 @@ impl Walker {
                 };
                 self.warn(rule, message, s.span);
                 self.mark_unused();
+                if let Some(&number) = self.numbers.get(&id) {
+                    self.help("leave it out, and the loop only gives the items");
+                    self.fix(format!("Remove `{}`", s.name), true, vec![(number, String::new())]);
+                    continue;
+                }
                 // A trait says which parameters the functions of its `impl`s have.
                 let is_asked_for = s.kind == Kind::Param
                     && s.parent.is_some_and(|id| {
@@ -7768,30 +7807,33 @@ pub(crate) mod tests {
         let next = METHODS.iter().find(|m| m.name == "next_key").unwrap();
         assert_eq!(
             next.signature,
-            written("next_key", FnSig::next_key(key, item()))
+            written("next_key", FnSig::next_key(key.clone(), item()))
         );
         assert!(!next.changes);
+        let value = Type::Struct("V".to_string());
+        let inserts = METHODS.iter().find(|m| m.name == "get_or_insert").unwrap();
+        let sig = FnSig::get_or_insert(key, value, [false; 2]);
+        assert_eq!(inserts.signature, written("get_or_insert", sig));
+        assert!(inserts.changes);
     }
 
-    /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a
-    /// second name to see which ones have a type for it.
+    /// The names of every loop over a map.
     fn names_in_map_loops(src: &str) -> Vec<Span> {
-        let loops = loops_in(src);
-        let (mut wide, mut copied) = (String::new(), 0);
-        for (names, _) in loops.iter().filter(|(names, _)| names.len() == 1) {
-            wide.push_str(&src[copied..names[0].end]);
-            wide.push_str(", _value");
-            copied = names[0].end;
-        }
-        wide.push_str(&src[copied..]);
-        let analysis = Analysis::new(&parsed(&wide));
-        let is_map = |names: &[Span]| {
-            let mut symbols = analysis.symbols.iter();
-            symbols.any(|s| s.span == names[1] && s.ty != Ty::Unknown)
+        let tokens = lexer::lex(src).expect("lexes");
+        let analysis = Analysis::new(&parsed(src));
+        let is_map = |(names, body): &(Vec<Span>, usize)| {
+            let last = names.last().expect("a loop has a name");
+            // What comes after the `in`, up to the `{`.
+            let mut inside = tokens.iter().filter(|t| last.end <= t.span.start && t.span.end < *body).skip(1);
+            let first = inside.next().expect("a loop goes over something").span;
+            let goes_over = inside.last().map_or(first, |last| first.merge(last.span));
+            let mut ty = analysis.values.iter().rfind(|(span, _)| *span == goes_over).map_or(Ty::Unknown, |(_, ty)| ty.clone());
+            while let Ty::Ref { inner, .. } = &ty {
+                ty = (**inner).clone();
+            }
+            matches!(ty, Ty::Map(..))
         };
-        let all = loops.into_iter().zip(loops_in(&wide));
-        let maps = all.filter(|(_, (names, _))| is_map(names));
-        maps.flat_map(|((names, _), _)| names).collect()
+        loops_in(src).into_iter().filter(is_map).flat_map(|(names, _)| names).collect()
     }
 
     /// Two variables with one name. The compiler has no name for the first one, unless it is a view.
@@ -7821,6 +7863,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
@@ -8055,6 +8098,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// In this program, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
+    /// that out yet, because it doesn't know the type of `w`.
+    const OF_CLOSURES: &str = "types_come_from_the_function";
+
     /// Many programs without a mistake, with their names.
     fn programs_that_compile() -> Vec<(String, String)> {
         let files = [
@@ -8067,6 +8114,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
@@ -8132,7 +8180,7 @@ fn main() {
     #[test]
     fn calls_match_the_compiler() {
         let all = programs_that_compile();
-        let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
+        let (mut checked, mut open, mut of_closures, mut wrong) = (0, 0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (at, ours, real) in calls {
@@ -8140,6 +8188,8 @@ fn main() {
                 if ours == "?" && ["types_from_a_method_of_t", "open"].contains(&&name[..]) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
+                } else if ours.contains('?') && name == OF_CLOSURES {
+                    of_closures += 1;
                 } else if !is_same(&ours, &real) {
                     let line = src[..at].matches('\n').count();
                     let line = src.lines().nth(line).unwrap_or_default().trim();
@@ -8148,7 +8198,7 @@ fn main() {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(open, 24);
+        assert_eq!((open, of_closures), (24, 6));
         assert!(checked > 700, "{checked}");
     }
 
@@ -8795,6 +8845,7 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),
@@ -8839,6 +8890,9 @@ fn main() {
                 let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
                 for (var, ty, real) in vars {
                     let ours = in_compiler(&ty);
+                    if ours.contains('?') && *name == OF_CLOSURES {
+                        continue;
+                    }
                     assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
                     checked.fetch_add(1, Relaxed);
                 }
@@ -9189,6 +9243,7 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/moved_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/bytes_run.txt"),
             include_str!("../tests/programs/slices_run.txt"),

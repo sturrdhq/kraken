@@ -3,7 +3,7 @@ use super::limits::STORE_BY_LIMIT;
 use super::own_names::Used;
 use super::*;
 use crate::names::module_of;
-use crate::types::STRING;
+use crate::types::{GET_OR_INSERT, STRING};
 
 /// Whether formatted text has to become a `&str` to fit the type that is expected of it.
 pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
@@ -741,6 +741,12 @@ impl<'a> FnChecker<'a> {
                 self.or_take_the_value(sig, arg_infos.len(), &arg.value);
             }
             self.needs_value(&mut info, &arg.value);
+            // A map that owns its keys only reads this one, like in `m.get(key)`, so it can be a `str` too.
+            let owns_keys = |map: &Type| matches!(map.behind_pointers(), Type::Map(key, _) if **key == Type::Str);
+            if sig.name == GET_OR_INSERT && pname == "key" && info.ty == Type::Str && owns_keys(&sig.params[0].1) {
+                let borrowed_vars = self.key_borrows(&info, arg.value.span);
+                info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
+            }
             self.check_type_for(pty, &mut info, &arg.value, Wanted::Param { name: pname, span: *pspan, can_edit });
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
@@ -1538,7 +1544,10 @@ impl<'a> FnChecker<'a> {
                 })
             };
             let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
-            let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));
+            // The same data can have several entries, such as for a list that the value was in before a call moved it.
+            // One that the function gets to is enough.
+            let mut ways_to_it = movable.iter().filter(|r| same_but_for_deep(&r.borrow, to)).peekable();
+            let to_is_led = ways_to_it.peek().is_none() || ways_to_it.any(|r| r.is_new);
             for (Reached { borrow, is_view, depth, is_new, .. }, is_direct) in movable.iter().zip(&are_direct) {
                 if *is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
                     continue;
@@ -2540,7 +2549,7 @@ impl<'a> FnChecker<'a> {
 
                     if let Some(p) = &deref_place {
                         self.check_still_free(p, &[&item.borrowed_vars], false, args[0].span);
-                        self.record_place_write(p, &item, args[0].span, "push");
+                        self.record_place_write(p, &elem_ty, &item, args[0].span, "push");
                     }
                     ExprInfo::void()
                 }
@@ -2700,6 +2709,12 @@ impl<'a> FnChecker<'a> {
 
             Type::Map(k_ty, v_ty) => match method.name.as_str() {
                 "next_key" => self.check_user_fn_call(&FnSig::next_key(*k_ty, *v_ty), Some((object, recv)), args, span),
+                "get_or_insert" => {
+                    self.check_key_by_limit(&k_ty, args.first().map_or(span, |key| key.span));
+                    let keeps = [&k_ty, &v_ty].map(|ty| self.registry.contains_borrow(ty));
+                    let sig = FnSig::get_or_insert(*k_ty, *v_ty, keeps);
+                    self.check_user_fn_call(&sig, Some((object, recv)), args, span)
+                }
                 "len" => {
                     if !args.is_empty() {
                         self.mistake("argument-form", "`.len()` takes no arguments", span);
