@@ -4,6 +4,17 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.2.1
+
+### Programs that do something else now
+
+- `print(err)` and `f"{err}"` show the text of an error of `json`, `toml`, `csv`, `regex` and `http`, such as `line 1, column 5: expected a value, but the text ended`. Before, they showed its fields. `err.to_text()` stays.
+
+### New
+
+- `try` turns an error into the one of the function. With `fails str`, it takes a `&str` and every error with an `impl Debug`: `fn load(text: &str) -> [int] fails str { return try json.parse(text) }`. For an own error type, write the way once: `impl From[json.ParseError] for AppError { fn from(error: json.ParseError) -> Self { return AppError.Json(error) } }`.
+- Functions that can fail need fewer instructions while nothing fails.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.
