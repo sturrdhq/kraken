@@ -1,0 +1,112 @@
+enum Tree { Leaf, Node(Tree, Tree) }
+enum Chain { End, Item(int, Chain) }
+enum Three { None, One(Three), Two(Three, Three) }
+enum Json { Null, Bool(bool), Int(int), Float(f64), Text(str), List([Json]), Object([str: Json]) }
+enum Order { Text(str, int), Numbers(int, int) }
+enum Tight { Text(str, int), Numbers(int, int, int) }
+enum Full { Text(str), Numbers(int, int, int) }
+enum Front { Flag(bool, int), Number(int), Small(u8, u16), Empty }
+enum Letter { Char(char), Digit(u8), Space }
+enum Only { One(int, bool) }
+enum Bare { One(int) }
+enum Color { Red, Green, Blue }
+enum Paint { Of(Color), Clear, Mixed }
+enum Outer { Of(Json), Paint(Paint), Nothing }
+enum Pointer { At(&int), Nowhere }
+enum Call { Do(fn(int) -> int), Skip }
+enum Deep { Of(Pair, u8), Other(u8, u32) }
+enum Fixed { Names([str; 2]), Count(int) }
+enum Maybe { Text(str?), Number(int?), Empty }
+struct Pair { flag: bool?, names: [str], n: int }
+
+struct Loud {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+enum Owner { Nobody, One(Loud), Many([Loud], int), Number(int) }
+
+fn double(x: int) -> int { return x * 2 }
+
+fn grow(depth: int) -> Tree {
+    if depth == 0 { return Tree.Leaf }
+    return Tree.Node(grow(depth - 1), grow(depth / 2))
+}
+
+fn depth(t: &Tree) -> int {
+    when t {
+        Leaf { return 0 }
+        Node(a, b) {
+            let x = depth(a)
+            let y = depth(b)
+            return 1 + if x > y { x } else { y }
+        }
+    }
+}
+
+fn length(c: Chain) -> int {
+    let mut all = 0
+    let mut rest = c
+    while true {
+        when rest {
+            End { return all }
+            Item(n, next) {
+                all += n
+                rest = next
+            }
+        }
+    }
+    return all
+}
+
+// Each value alone, as `T?`, as `T??`, copied, compared with each other one, in a map and changed.
+fn each[T](what: &str, all: [T]) {
+    print(what, all)
+    let twin = all.copy()
+    let mut same = 0
+    for a in &all { for b in &twin { if *a == *b { same += 1 } } }
+    let mut opts: [T?] = [none]
+    for a in &all { opts.push(a.copy()) }
+    opts.push(none)
+    let empty: T? = none
+    let twice: [T??] = [empty, opts[1].copy(), none]
+    print(same, opts, twice)
+    let mut map: [int: T] = [:]
+    for i in 0..all.len() { map[i as int] = all[i].copy() }
+    let mut slot = opts[1].copy()
+    for a in &all {
+        slot = a.copy()
+        if slot.is_none() { print("lost") }
+    }
+    let gone = map.remove(0)
+    print(gone, map.len(), slot)
+}
+
+fn main() {
+    let number = 5
+    each("tree", [Tree.Leaf, Tree.Node(Tree.Leaf, Tree.Leaf), Tree.Node(Tree.Node(Tree.Leaf, Tree.Leaf), Tree.Leaf)])
+    each("chain", [Chain.End, Chain.Item(1, Chain.End), Chain.Item(0, Chain.Item(2, Chain.End))])
+    each("three", [Three.None, Three.One(Three.None), Three.Two(Three.One(Three.None), Three.None)])
+    each("json", [Json.Null, Json.Bool(false), Json.Bool(true), Json.Int(0), Json.Int(-1), Json.Float(0.5), Json.Text(str("")), Json.Text(str("x")), Json.List([]), Json.List([Json.Null, Json.Text(str("y"))]), Json.Object([:]), Json.Object([str("k"): Json.List([Json.Int(3)])])])
+    each("order", [Order.Text(str(""), 0), Order.Numbers(-1, -1), Order.Text(str("a"), -1)])
+    each("tight", [Tight.Text(str(""), 0), Tight.Numbers(-1, -1, -1), Tight.Text(str("a"), -1)])
+    each("full", [Full.Text(str("")), Full.Numbers(-1, -1, -1)])
+    each("front", [Front.Flag(false, -1), Front.Flag(true, 0), Front.Number(-1), Front.Small(255, 65535), Front.Empty])
+    each("letter", [Letter.Char('a'), Letter.Char('\u{10FFFF}'), Letter.Digit(255), Letter.Space])
+    each("only", [Only.One(1, true), Only.One(-1, false)])
+    each("bare", [Bare.One(1), Bare.One(-1)])
+    each("paint", [Paint.Of(Color.Red), Paint.Of(Color.Blue), Paint.Clear, Paint.Mixed])
+    each("outer", [Outer.Of(Json.Null), Outer.Of(Json.Object([:])), Outer.Of(Json.Text(str("z"))), Outer.Paint(Paint.Mixed), Outer.Paint(Paint.Of(Color.Green)), Outer.Nothing])
+    each("deep", [Deep.Of(Pair(flag: none, names: [], n: -1), 255), Deep.Of(Pair(flag: true, names: [str("q")], n: 1), 0), Deep.Other(255, 4294967295)])
+    each("fixed", [Fixed.Names([str(""), str("")]), Fixed.Names([str("a"), str("b")]), Fixed.Count(-1)])
+    each("maybe", [Maybe.Text(none), Maybe.Text(str("")), Maybe.Number(none), Maybe.Number(-1), Maybe.Empty])
+    for p in [Pointer.At(&number), Pointer.Nowhere] { when p { At(n) { print(*n) } Nowhere { print("nowhere") } } }
+    for c in [Call.Do(double), Call.Skip] { when c { Do(f) { print(f(4)) } Skip { print("skip") } } }
+    print(depth(&grow(9)), length(Chain.Item(1, Chain.Item(2, Chain.Item(3, Chain.End)))))
+    let mut all = [Owner.Nobody, Owner.One(Loud(name: str("a"))), Owner.Many([Loud(name: str("b")), Loud(name: str("c"))], 1), Owner.Number(-1)]
+    all[0] = Owner.One(Loud(name: str("d")))
+    all[1] = Owner.Nobody
+    for o in &mut all { when o { Nobody { } One(x) { x.name = str("") } Many(xs, n) { xs.clear() ; *n = 7 } Number(n) { *n = 8 } } }
+    for o in &all { when o { Nobody { print("nobody") } One(x) { print("one", x.name) } Many(xs, n) { print("many", xs.len(), n) } Number(n) { print("number", n) } } }
+    print("end")
+}

@@ -154,12 +154,30 @@ def why (fns : List Fn) (p : Stmt) : String :=
 
 end
 
+/-- The same world, faster to run. Each change of a variable or a channel puts one more function around the others, and
+reading goes through all of them. Here they become tables again. What a task holds only matters for the question which
+ends are still there. The arrays have to be made here: in a function that gives a function, each read would make them
+again. -/
+def Kraken.World.tidy (W : World) : World :=
+  let cells := W.types.map fun t => (t, W.cells t)
+  let chans := W.types.map fun t => (t, W.chans t)
+  let tasks := W.tasks.map fun
+    | .ask e s go =>
+      let vals := (Array.range s.n).map s.vals
+      .ask e { s with vals := fun x => vals.getD x .moved } go
+    | r => r
+  { W with
+    cells := fun t => ((cells.find? (·.1 = t)).map (·.2)).getD []
+    chans := fun t => ((chans.find? (·.1 = t)).map (·.2)).getD []
+    tasks }
+
 /-- Give every task a turn, over and over, until all are over. In every eighth round, the time limits run out. After `n`
 rounds, the tasks that are left wait for each other. -/
 def finish (fns : List Stmt) : Nat → World → World
   | 0, W => W
   | n + 1, W => if W.tasks.all (·.over) then W else
-    finish fns n (W.steps fns 2000 ((List.range W.tasks.length).map (if n % 8 = 0 then .late else .run)))
+    -- The same as `W.steps`, but tidy after each turn.
+    finish fns n (((List.range W.tasks.length).map (if n % 8 = 0 then .late else .run)).foldl (fun W t => (W.turn fns 2000 t).tidy) W)
 
 /-- What happens in the main program, and what closed there. A fault or a leak counts in any task. -/
 def result (fns : List Fn) (p : Stmt) : String :=
