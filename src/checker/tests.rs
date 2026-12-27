@@ -111,6 +111,18 @@ fn values_moved_out_are_checked() {
     }
 }
 
+/// A struct with pointers can't store one behind the other after a function moved it to another place either.
+#[test]
+fn moved_structs_are_checked() {
+    let all = programs(include_str!("../../tests/programs/moved_refused.txt"));
+    assert!(all.len() > 15);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// A call that gets two pointers into separate parts of one value can't store one part in the other.
 #[test]
 fn pointers_to_parts_of_one_value_are_checked() {
@@ -346,6 +358,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
+        include_str!("../../tests/programs/moved_refused.txt"),
     ];
     let fine = [
         include_str!("../../tests/programs/closing_run.txt"),
@@ -359,6 +372,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/parts_run.txt"),
         include_str!("../../tests/programs/pointer_fields_run.txt"),
         include_str!("../../tests/programs/taken_run.txt"),
+        include_str!("../../tests/programs/moved_run.txt"),
     ];
     let translated = |files: &[&'static str]| -> Vec<_> {
         let all = files.iter().flat_map(|file| programs(file)).filter(|(_, src, _)| src.contains("&str"));
