@@ -6662,7 +6662,10 @@ fn fn_header(
         (&f.error_type, &f.error_from),
         to_type,
     );
-    let defaults = f.type_defaults.iter().map(|(i, ty)| (*i, to_type(ty).to_string()));
+    let defaults = f
+        .type_defaults
+        .iter()
+        .map(|(i, ty)| (*i, to_type(ty).to_string()));
     let defaults: Vec<(usize, String)> = defaults.collect();
     let header = format!(
         "{}fn {name}{}({}){}",

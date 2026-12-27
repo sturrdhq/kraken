@@ -6551,6 +6551,50 @@ fn main() {
         }
     }
 
+    /// An `impl` has the parameter names of its trait, or the same with `_` in front.
+    #[test]
+    fn a_parameter_of_a_trait_has_one_name() {
+        let src = "\
+trait Shape { fn grow(&mut self, <by>: int, times: int) }
+struct Sq { n: int }
+impl Shape for Sq { fn grow(&mut self, <by>: int, _times: int) { self.n += <by> } }
+struct Lazy { n: int }
+impl Shape for Lazy { fn grow(&mut self, _<by>: int, times: int) { self.n += times } }
+struct Own {
+    n: int
+    fn grow(&mut self, <by>: int, times: int) { self.n += <by> * times }
+}
+impl Shape for Own {}
+struct Other { fn grow(&self, by: int) -> int { return by } }
+fn f[T: Shape](x: &mut T) {
+    x.grow(<by>: 3, times: 1)
+    Shape.grow(x, <by>: 1, times: 1)
+}
+fn main() {
+    let mut s = Sq(n: 1)
+    s.grow(<by>: 3, times: 1)
+    let mut l = Lazy(n: 1)
+    l.grow(<by>: 3, times: 1)
+    print(Other().grow(by: 1))
+}
+";
+        let plain = |text: &str| text.replace("<by>", "by");
+        let check = |at: usize, new: &str, want: &str| {
+            let asked = format!("{}|{}", plain(&src[..at]), plain(&src[at..]));
+            let reply = ask(&asked, "rename", vec![("newName", new.into())]);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            assert_eq!(edited(&asked, &changes), want, "{asked}");
+        };
+        let all = plain(&src.replace("<by>", "step"));
+        let lazy = src.find("_<by>").expect("it is there");
+        for (at, _) in src.match_indices("<by>") {
+            check(at, if at == lazy + 1 { "_step" } else { "step" }, &all);
+        }
+        // Without the `_`, only this one changes.
+        check(lazy, "by", &plain(&src.replace("_<by>", "by")));
+        check(lazy, "step", &all.replace("_step", "step"));
+    }
+
     /// The length of an array can be made of constants.
     #[test]
     fn constants_in_lengths() {

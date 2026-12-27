@@ -1424,3 +1424,70 @@ impl Shape for int { fn area(&self) -> int { return 2 } }
 
 pub fn two() -> int { return 2.area() }
 //> main.kr:4:1 there are two `impl bank.Shape for i64`
+
+=== names_of_parameters
+--- main.kr
+trait Shape {
+    fn grow(&mut self, by: int, times: int)
+}
+
+struct Other { n: int }
+
+impl Shape for Other {
+    fn grow(&mut self, by: int, n: int) { self.n += by * n }
+}
+
+struct Swapped { n: int }
+
+impl Shape for Swapped {
+    fn grow(&mut self, times: int, by: int) { self.n += by * times }
+}
+
+struct Own {
+    n: int
+
+    fn grow(&mut self, m: int, _times: int) { self.n += m }
+}
+
+impl Shape for Own {}
+
+struct Nameless { n: int }
+
+impl Shape for Nameless {
+    fn grow(&mut self, by: int, _: int) { self.n += by }
+}
+
+fn f(_a: int, b: int) -> int { return b }
+
+fn main() { print(f(a: 1, _b: 2)) }
+//> main.kr:8:33 `grow` doesn't fit the trait `Shape`: the trait calls this parameter `times`
+//> main.kr:14:24 `grow` doesn't fit the trait `Shape`: the trait calls this parameter `by`
+//> main.kr:23:1 `Own` has a function `grow`, but it doesn't fit the trait `Shape`
+//> main.kr:28:33 `grow` doesn't fit the trait `Shape`: the trait calls this parameter `times`
+//> main.kr:33:27 argument name `_b` does not match parameter `b`
+
+=== names_of_parameters_in_another_module
+--- main.kr
+import Shape from "shapes"
+import "std/json"
+import Codable from "std/json"
+
+struct Own {
+    n: int
+
+    fn grow(&mut self, times: int, by: int) { self.n += times }
+}
+
+impl Shape for Own {}
+
+impl Codable for Own {
+    fn fields(n: int) -> [&str: [json.Field]] { return [:] }
+}
+
+fn main() {}
+--- shapes.kr
+pub trait Shape {
+    fn grow(&mut self, by: int, times: int)
+}
+//> main.kr:11:1 `Own` has a function `grow`, but it doesn't fit the trait `shapes.Shape`
+//> main.kr:14:8 `fields` doesn't fit the trait `std/json.Codable`: it takes 1 argument, but the trait says 0

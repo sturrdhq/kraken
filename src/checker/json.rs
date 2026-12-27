@@ -178,9 +178,7 @@ pub(super) struct Problem {
 /// Whether a type has the trait `Codable`. It needs no `impl` for that, JSON only has to be able to read and write it.
 pub(crate) fn is_codable(registry: &TypeRegistry, ty: &Type, here: &[Limit]) -> HasTrait {
     match [Way::Read, Way::Write].into_iter().find_map(|way| problem(registry, ty, way, here)) {
-        Some(found) => {
-            HasTrait::No { inner: found.param.unwrap_or_else(|| ty.clone()), needs: CODABLE.to_string() }
-        }
+        Some(found) => HasTrait::No { inner: found.param.unwrap_or_else(|| ty.clone()), needs: CODABLE.to_string() },
         None if registry.mentions_stand_in(ty) => HasTrait::Open,
         None => HasTrait::Yes,
     }

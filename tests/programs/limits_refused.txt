@@ -700,3 +700,260 @@ fn main() {}
 //> main.kr:27:13 cannot mutably borrow `x` while it is mutably borrowed
 //> main.kr:33:13 cannot pop from `all` while it is mutably borrowed
 //> main.kr:47:15 `put_in[T]` may store a shorter-lived borrow into `x`
+
+=== given_to_a_function_without_a_limit
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+trait Named {
+    fn name(&self) -> str
+}
+
+fn plus[U](u: U) -> U { return u + u }
+
+fn larger[U](a: &U, b: &U) -> bool { return a > b }
+
+fn name_of[U](u: &U) -> str { return u.name() }
+
+fn area_of[U](u: &U) -> int { return u.area() }
+
+fn first[U](all: &[U]) -> U { return all[0] }
+
+fn two[U](u: U) -> [U] { return [u, u] }
+
+fn index_of[U](u: U) -> int { return [5, 6][u] }
+
+fn key_of[U](u: U) -> usize { return [u: 1].len() }
+
+fn twice_plus[U](u: U) -> U { return plus(plus(u)) }
+
+fn same[U](a: &U, b: &U) -> bool { return a == b }
+
+fn swapped[U](a: U, b: U) -> [U] { return [b, a] }
+
+fn copied[U](u: &U) -> U { return u.copy() }
+
+struct Hold[U] {
+    u: U
+
+    fn twice(&self) -> U { return self.u + self.u }
+
+    fn out(self) -> U { return self.u }
+}
+
+fn uses_plus[T: Shape](x: T) -> T { return plus(x) }
+
+fn uses_larger[T: Shape + Named](x: &T) -> bool { return larger(x, x) }
+
+fn uses_name_of[T: Shape](x: &T) -> str { return name_of(x) }
+
+fn uses_first[T: Shape](all: &[T]) -> T { return first(all) }
+
+fn uses_two[T: Shape](x: T) -> [T] { return two(x) }
+
+fn uses_index_of[T: Shape](x: T) -> int { return index_of(x) }
+
+fn uses_key_of[T: Shape](x: T) -> usize { return key_of(x) }
+
+fn uses_twice_plus[T: Shape](x: T) -> T { return twice_plus(x) }
+
+fn uses_a_method[T: Shape](x: T) -> T { return Hold(u: x).twice() }
+
+fn uses_a_value[T: Shape](x: T) -> T {
+    let f: fn(T) -> T = plus
+    return f(x)
+}
+
+fn in_a_list[T: Shape](x: T) -> usize { return two([x]).len() }
+
+fn allowed[T: Shape + Named](x: T, y: T) -> str {
+    let n = area_of(&x)
+    let is_same = same(&x, &y)
+    let z = copied(&x)
+    let w = Hold(u: z).out()
+    return f"{n} {is_same} {name_of(&w)} {swapped(x, y).len()}"
+}
+
+struct Pair[T: Shape] {
+    a: T
+    b: T
+
+    fn sum(&self) -> T { return plus(self.a.copy()) }
+}
+
+impl Shape for Pair[T: Shape] {
+    fn area(&self) -> int { return index_of(self.a.copy()) }
+}
+
+fn main() {}
+//> main.kr:41:44 `plus` uses `+`, which `Shape` doesn't have
+//> main.kr:43:58 `larger` uses `>`, which `Shape` and `Named` don't have
+//> main.kr:45:50 `name_of` uses `name`, which `Shape` doesn't have
+//> main.kr:47:50 `first` copies a `T`, which `Shape` doesn't allow
+//> main.kr:49:45 `two` copies a `T`, which `Shape` doesn't allow
+//> main.kr:51:50 `index_of` needs more of `T` than `Shape` says
+//> main.kr:53:50 `key_of` uses a `T` as a map key, which `Shape` doesn't allow
+//> main.kr:55:50 `twice_plus` uses `+`, which `Shape` doesn't have
+//> main.kr:57:59 `Hold.twice` uses `+`, which `Shape` doesn't have
+//> main.kr:60:25 `plus` uses `+`, which `Shape` doesn't have
+//> main.kr:64:48 `two` copies a `[T]`, which `Shape` doesn't allow
+//> main.kr:78:33 `plus` uses `+`, which `Shape` doesn't have
+//> main.kr:82:36 `index_of` needs more of `T` than `Shape` says
+
+=== the_same_names_and_calls_in_a_circle
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+fn plus[T](x: T) -> T { return x + x }
+
+fn even[T](x: &T, n: int) -> bool { return n == 0 ? true : odd(x, n - 1) }
+
+fn odd[T](x: &T, n: int) -> bool { return n == 0 ? x > x : even(x, n - 1) }
+
+fn uses_plus[T: Shape](x: T) -> T { return plus(x) }
+
+fn uses_even[T: Shape](x: &T) -> bool { return even(x, 3) }
+
+fn open[T](x: T) -> T { return plus(x) }
+
+fn main() { print(plus(2), open(2)) }
+//> main.kr:11:44 `plus` uses `+`, which `Shape` doesn't have
+//> main.kr:13:48 `even` uses `>`, which `Shape` doesn't have
+
+=== given_to_the_library
+--- main.kr
+import { BTreeMap, Deque, Set, binary_search, is_sorted, sort, sort_by } from "std/collections"
+
+trait Shape {
+    fn area(&self) -> int
+}
+
+fn before[T: Shape](a: &T, b: &T) -> bool { return a.area() < b.area() }
+
+fn stays_usable[T: Shape](all: &mut [T], x: T, y: T) -> int {
+    sort_by(all, before)
+    let mut queue: Deque[T] = Deque.new()
+    queue.push_back(x)
+    let mut tree: BTreeMap[int, T] = BTreeMap.new()
+    tree.insert(1, y)
+    let mut sum = 0
+    for x in queue.iter() { sum += x.area() }
+    for e in tree.iter() { sum += e.value.area() }
+    return sum
+}
+
+fn sorts[T: Shape](all: &mut [T]) { sort(all) }
+
+fn sorted[T: Shape](all: &[T]) -> bool { return is_sorted(all) }
+
+fn finds[T: Shape](all: &[T], x: &T) -> usize? { return binary_search(all, x) }
+
+fn in_a_set[T: Shape](x: T) {
+    let mut set: Set[T] = Set.new()
+    set.insert(x)
+}
+
+fn in_a_tree[T: Shape](x: T) {
+    let mut tree: BTreeMap[T, int] = BTreeMap.new()
+    tree.insert(x, 1)
+}
+
+fn main() {}
+//> main.kr:21:37 `sort` uses `<`, which `Shape` doesn't have
+//> main.kr:23:49 `is_sorted` uses `<`, which `Shape` doesn't have
+//> main.kr:25:57 `binary_search` uses `<`, which `Shape` doesn't have
+//> main.kr:29:9 `Set.insert` uses a `T` as a map key, which `Shape` doesn't allow
+//> main.kr:34:10 `BTreeMap.insert` uses `<`, which `Shape` doesn't have
+
+=== json
+--- main.kr
+import "std/json"
+import Codable from "std/json"
+
+trait Shape {
+    fn area(&self) -> int
+}
+
+enum Color {
+    Red
+    Blue
+}
+
+struct Cell {
+    n: int
+    color: Color
+}
+
+fn save[T: Shape](x: &T) -> str { return json.stringify(x) }
+
+fn load[T: Shape](text: &str) -> T? { return json.parse[T](text) else { return none } }
+
+fn list[T: Shape](all: &[T]) -> str { return json.pretty(all) }
+
+fn anything[U](x: &U) -> str { return json.stringify(x) }
+
+fn by_another[T: Shape](x: &T) -> str { return anything(x) }
+
+fn needs[T: Codable](x: &T) -> str { return json.stringify(x) }
+
+fn passes[T: Shape](x: T) -> str { return needs(&[x]) }
+
+fn open[T](x: T) -> str { return needs(&[x]) }
+
+fn main() {
+    let cell = Cell(n: 1, color: Color.Red)
+    let near = &cell
+    print(needs(&cell), needs(&Color.Red), needs(&near), needs(&cell.n))
+    print(open(cell))
+}
+//> main.kr:18:42 no limit says that a `T` has JSON, so it can't be written as JSON
+//> main.kr:20:46 no limit says that a `T` has JSON, so it can't be read from JSON
+//> main.kr:22:46 no limit says that a `T` has JSON, so it can't be written as JSON
+//> main.kr:26:48 `anything` uses a `T` as JSON, which `Shape` doesn't allow
+//> main.kr:30:43 `[T]` doesn't have the trait `std/json.Codable`
+//> main.kr:37:11 `Cell` doesn't have the trait `std/json.Codable`
+//> main.kr:37:25 `Color` doesn't have the trait `std/json.Codable`
+//> main.kr:37:44 `&Cell` doesn't have the trait `std/json.Codable`
+//> main.kr:32:34 `[Cell]` doesn't have the trait `std/json.Codable`
+
+=== lists_and_types_that_are_not_known
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+fn text[U](value: &U) -> int { return 1 }
+
+fn one(value: &int) -> int { return 1 }
+
+fn list[U](value: &[U]) -> int { return 1 }
+
+fn a[T: Shape](x: &T) -> int { return text([x]) }
+
+fn b[T: Shape](x: &T) -> int { return one([x]) }
+
+fn c[T: Shape](x: T) -> int { return text(x) }
+
+fn d[T: Shape](x: T) -> int { return list(x) }
+
+fn e[T: Shape](x: T) -> int { return list([x]) }
+
+fn f[T: Shape](x: [T]) -> int {
+    let y: &[T] = x
+    return 1
+}
+
+fn g[T: Shape](x: T) -> int { return text(5) }
+
+fn main() {}
+//> main.kr:11:44 type mismatch: expected `&[&T]`, found `[&T]`
+//> main.kr:13:43 type mismatch: expected `&i64`, found `[&T]`
+//> main.kr:15:43 type mismatch: expected `&T`, found `T`
+//> main.kr:17:38 cannot infer type parameter `U` for `list`
+//> main.kr:19:43 type mismatch: expected `&[T]`, found `[T]`
+//> main.kr:22:19 type mismatch: expected `&[T]`, found `[T]`
+//> main.kr:26:43 type mismatch: expected `&i64`, found `i64`

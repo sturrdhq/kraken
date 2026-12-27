@@ -1280,6 +1280,9 @@ impl<'p> ProgramChecker<'p> {
         }
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
+            if let Some(within) = &self.within {
+                checker.limits = self.registry.limits_in(within);
+            }
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
             if !checker.findings.own_loops.is_empty() {
                 let mut own_loops = OwnLoops(checker.findings.own_loops);
@@ -1346,6 +1349,13 @@ impl<'p> ProgramChecker<'p> {
     }
 
     fn use_findings(&mut self, caller: &str, kind: BodyKind, findings: Findings) {
+        if self.alone && !self.registry.limited.is_empty() {
+            self.called = findings.calls.iter().map(|(span, key)| (*span, key.clone())).collect();
+            self.called.sort_by_key(|(span, _)| span.start);
+        }
+        if self.within.is_some() {
+            return;
+        }
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
             self.open_sites.extend(findings.open_sites);
@@ -1611,6 +1621,8 @@ impl<'p> ProgramChecker<'p> {
             alone.check_impls();
             alone.in_impls = alone.diagnostics.split_off(before);
         }
+        let mut with_calls = Vec::new();
+        let mut checked = Vec::new();
         for mut v in own {
             alone.in_versions.append(&mut v.found);
             let before = alone.diagnostics.len();
@@ -1626,6 +1638,15 @@ impl<'p> ProgramChecker<'p> {
                 }
             };
             alone.by_limits.extend(found);
+            let called = std::mem::take(&mut alone.called);
+            if !holds_borrow {
+                with_calls.extend((!called.is_empty()).then_some((template, called)));
+                checked.push(v);
+            }
+        }
+        if !with_calls.is_empty() {
+            alone.waiting.extend(checked.into_iter().map(|v| (v.decl.key(), v)));
+            alone.check_what_is_called(with_calls);
         }
         let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();
         let found = in_types.chain(std::mem::take(&mut alone.in_versions));
