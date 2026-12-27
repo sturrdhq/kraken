@@ -19,8 +19,10 @@ Some calls go through a generic function that takes every type with the trait. I
 - With one mistake in each generic function, each needs an error of its own, although nobody calls it: something that the limit doesn't give, or
   a trait that doesn't exist. So does each call with a type that doesn't have the trait, or only one of two, or a struct with such a type in it.
   And so does the function without its `from`, or with a `&` for a `&mut`.
+- Between the function with a limit and the trait's function, there can be one to four functions without a limit, also in a circle. A mistake
+  in one of them is an error in the function with the limit. limitfuzz.py has more such programs.
 - With one mistake in the signature of the trait, each `impl` needs an error of its own: another number of parameters, another type, another
-  kind of `self`, another error, a function too many or too few, or a second `impl` for the same type.
+  kind of `self`, another error, other names or swapped names of parameters, a function too many or too few, or a second `impl` for the same type.
 
 Usage: traitfuzz.py <kraken> <out> <seed> <count> [-v] [-m]. With `-v`, it says which versions had another answer. With `-m`, the functions
 become methods of their type instead, without a trait."""
@@ -130,7 +132,7 @@ class Version:
             for k in range(r.choice([0, 0, 1, 2])): f.rest.insert(r.randint(0, len(f.rest)), f'zp{k}: ' + r.choice(['int', '&[int]', '&mut [int]', '&str', '&mut str', '[char]', '&mut int']))
         # A `&str` is a type of its own and not a pointer to a `str`, so it doesn't fit in a `&T`.
         self.limited = {self.moved[f.name][1:]: f for f in fs if r.random() < limits and f.type != 'str'} if limits and not methods else {}
-        self.lost = [] if lost else None; self.never = False; self.depths = collections.Counter(); self.extra = []; types = {}; self.own = set(); self.wrapped = set(); more = limits and not methods and not wrong and not lost and shared is None
+        self.lost = [] if lost else None; self.never = False; self.extra = []; types = {}; self.own = set(); self.wrapped = set(); more = limits and not methods and not wrong and not lost and shared is None
         for f in fs: types.setdefault(self.moved[f.name][1], set()).add(f.type)
         for f in fs if more else []:
             zt, name = self.moved[f.name][1:]
@@ -284,7 +286,7 @@ class Version:
         for k in range(depth):
             text = call(k - 1) if k else (f'if zo_never() {{ {call(depth - 1)}{"" if ret else "; return"} }} ' if circle else '') + body
             texts.append(f'fn zu{k}_{name}{head} {{ {how + "; " if how and k == at else ""}{text} }}\n')
-        r.shuffle(texts); self.put(''.join(texts), src); self.depths[depth, circle] += 1; return call(depth - 1)
+        r.shuffle(texts); self.put(''.join(texts), src); return call(depth - 1)
 
     def gap(self, zt):
         mine = {self.moved[g.name][2] for g in self.groups[zt]}; others = sorted({n for _, z, n in self.moved.values() if z != zt} - mine)
@@ -363,7 +365,7 @@ def plain(message, names):
     """Without the names of functions, traits and `self`, which are others in each version, and without the kind of use: a `&mut` in front of
     the point isn't written. A second borrow in the same call has a text of its own."""
     message = re.sub(r'^cannot borrow (`.*?`) more than once in the same call when one borrow is `&mut`$', r'cannot use \1 while it is borrowed', message)
-    message = re.sub(r'^cannot (?:use|move|mutate|borrow|mutably borrow) (`.*?`) while it is (?:mutably )?borrowed$', r'cannot use \1 while it is borrowed', message)
+    message = re.sub(r'^cannot (?:use|move|mutate|reassign|borrow|mutably borrow) (`.*?`) while it is (?:mutably )?borrowed$', r'cannot use \1 while it is borrowed', message)
     return re.sub(r'`(?:Zt\d+\.)?(\w+)(\(\))?`', lambda m: '`_`' if m[1] in names else m[0], re.sub(r'\b(?:self|zme)\b', '_', message))
 
 

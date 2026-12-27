@@ -131,6 +131,7 @@ USUAL = {
     "letfuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
+    "limitfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
@@ -415,6 +416,18 @@ def check_traits(out):
     all_, refused, moved, together, limited, wrapped, own, lost, wrong, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
     if refused > all_ * 0.8 or moved < all_ * 0.5 or not together or not all([limited, wrapped, own]) or lost < all_ * 0.08 or wrong < all_ * 0.08 or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_limits(out):
+    """For limitfuzz.py. About two of five functions are wrong, and those that are right run in every fourth program."""
+    m = re.search(r"^\d+ of (\d+) programs have the right errors: (\d+) of (\d+) functions with a limit refused, (\d+) ran; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    tried, refused, all_, ran, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if tried >= ENOUGH and not (all_ * 0.2 < refused < all_ * 0.6 and ran > all_ * 0.08) or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -736,6 +749,11 @@ def main():
             "traitfuzz",
             [py, os.path.join(FUZZ_DIR, "traitfuzz.py"), kraken, os.path.join(tmp, "trait"), str(seed), str(cnt(1, 1))],
             check_traits,
+        ),
+        (
+            "limitfuzz",
+            [py, os.path.join(FUZZ_DIR, "limitfuzz.py"), kraken, os.path.join(tmp, "limit"), str(seed), str(cnt(400, 100))],
+            check_limits,
         ),
         (
             "armfuzz",
