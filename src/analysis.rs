@@ -7539,7 +7539,9 @@ pub(crate) mod tests {
             in_maps.contains(&s.span) && matches!(ty, Ty::Ref { .. }) && *ty != Ty::view()
         };
         let mut out = Vec::new();
-        for lowered in module.functions.iter().filter(|f| f.closure.is_none()) {
+        // A closure that uses nothing from outside is lowered like any other function.
+        let has_name = |f: &&ir::IrFunction| f.closure.is_none() && !f.name.starts_with("closure ");
+        for lowered in module.functions.iter().filter(has_name) {
             let (name, args) = split_name(&lowered.name);
             let full_name = |f: &&&FnDecl| match &f.owner {
                 Some(owner) if owner == SELF => name.ends_with(&format!(".{}", f.name.name)),

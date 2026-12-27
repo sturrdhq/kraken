@@ -1,0 +1,25 @@
+=== gives_what_it_owns_through_a_function
+import "std/sync"
+
+fn first(s: &str) -> &str { return s[0..1] }
+
+fn main() {
+    let title = f"Notes {1}"
+    let f: fn() -> &str = || first(&title)
+    print(sync.spawn(f).wait())
+}
+//> this closure can't give a pointer to what it owns
+//> give a text of its own: `str(..)`
+
+=== gives_what_it_owns_through_a_field
+import "std/sync"
+
+struct Page { title: str, get: fn(&Page) -> &str }
+
+fn main() {
+    let page = Page(title: f"Notes {1}", get: |p| &p.title)
+    let f: fn() -> &str = || page.get(&page)
+    print(sync.spawn(f).wait())
+}
+//> this closure can't give a pointer to what it owns
+//> give a text of its own: `str(..)`

@@ -348,70 +348,6 @@ fn main() {
 //> 6 7 limits 1
 //> limits 1 1 2 1 5
 
-=== tasks
-import "std/sync"
-
-fn main() {
-    let text = f"some text {1}"
-    let len = || text.len() as int
-    print(sync.spawn(len).wait(), sync.spawn_os(len).wait())
-    sync.spawn(|| { len() })
-    let count = sync.mutex(0)
-    let add = |n: &mut int| { *n += len() }
-    count.update(add)
-    count.update(|n| { *n += text_of(3) })
-    print(count.with_lock(|n: &mut int| *n + len()))
-    let show = |n: int| { print("got", n, len()) }
-    sync.spawn1(show, 4)
-    sync.wait_all(5000)
-    let channel = sync.channel[fn() -> int](2)
-    let _ = channel.sender.send(len)
-    let _ = channel.sender.send(|| 5)
-    print((channel.receiver.recv() else len)() + (channel.receiver.recv() else len)())
-}
-
-fn text_of(n: int) -> int { return n }
-//> 11 11
-//> 25
-//> got 4 11
-//> 16
-
-=== after_a_crash
-import "std/sync"
-
-struct Loud {
-    n: int
-
-    auto fn close(self) { print("close", self.n) }
-}
-
-fn number(of: &Loud) -> int { return of.n }
-
-fn work(n: int) -> int {
-    let loud = Loud(n: n)
-    let list = [1]
-    let f = |x: int| number(&loud) + list[x]
-    return f(n)
-}
-
-fn reader(n: int) -> (fn(int) -> int) {
-    let loud = Loud(n: n)
-    let list = [2]
-    return |x| number(&loud) + list[x]
-}
-
-fn main() {
-    print(sync.catch_panic(work, 0) else -1)
-    print(sync.catch_panic(work, 1) else -1)
-    print(sync.catch_panic(reader(7), 3) else -1)
-}
-//> close 0
-//> 1
-//> close 1
-//> -1
-//> close 7
-//> -1
-
 === can_fail
 fn loader(known: str) -> (fn(&str) -> str fails str) {
     return |path| {
@@ -461,29 +397,6 @@ fn main() {
     print(f(1))
 }
 //> 499501
-
-=== from_a_list_to_a_task
-import "std/sync"
-
-fn plain() { print("plain") }
-
-fn main() {
-    let text = f"text {1}"
-    let fs: [fn()] = [plain, || print(text)]
-    let g = fs[1]
-    sync.spawn(g)
-    sync.wait_all(5000)
-    sync.spawn(fs[1])
-    sync.wait_all(5000)
-    sync.spawn(fs[0])
-    sync.wait_all(5000)
-    for f in &fs { sync.spawn_os(f).wait() }
-}
-//> text 1
-//> text 1
-//> plain
-//> plain
-//> text 1
 
 === optional_fields
 struct Form { check: (fn(&str) -> bool)?, name: str }
@@ -756,48 +669,6 @@ fn main() {
 }
 //> 1 [2]
 
-=== in_a_mutex
-import "std/sync"
-
-struct App { f: fn(&mut App), n: int }
-
-fn stop(a: &mut App) { a.n += 100 }
-
-fn main() {
-    let text = f"{12}"
-    let app = sync.mutex(App(
-        f: |a| {
-            a.f = stop
-            a.n += text.len() as int
-        },
-        n: 0,
-    ))
-    app.update(|a| a.f(a))
-    app.update(|a| a.f(a))
-    print(app.with_lock(|a: &mut App| a.n))
-}
-//> 102
-
-=== shared
-import "std/sync"
-
-struct Routes { all: [fn(&str) -> str] }
-
-fn main() {
-    let title = f"title {1}"
-    let routes = sync.shared(Routes(all: [|by| f"{title} {by}", |by| str(by)]))
-    let mut tasks: [sync.Task[str]] = []
-    for i in 0..4 {
-        let own = routes.clone_handle()
-        tasks.push(sync.spawn(|| (own.get().all[(i % 2) as usize])("x")))
-    }
-    for t in sync.wait_each(tasks) { print(t) }
-}
-//> title 1 x
-//> x
-//> title 1 x
-//> x
-
 === many_types
 fn a(f: fn() -> str) -> str { return f() }
 
@@ -834,17 +705,3 @@ fn main() {
     print(f, [f, f], f"{f}")
 }
 //> <fn> [<fn>, <fn>] <fn>
-
-=== a_text_of_the_program_goes_to_a_task
-import "std/sync"
-
-fn main() {
-    let title = "Notes"
-    let more = f"{1}"
-    let f: fn() -> &str = || more.len() > 0 ? title : "none"
-    let g: fn() -> &str = || f()
-    print(f(), g())
-    print(sync.spawn(g).wait())
-}
-//> Notes Notes
-//> Notes

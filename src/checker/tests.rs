@@ -91,9 +91,7 @@ fn missing_and_wrong_values_are_refused() {
 #[test]
 fn closures_are_checked() {
     let mut all = programs(include_str!("../../tests/programs/closures_refused.txt"));
-    // The programs with an import are only in the test that builds them.
-    let kept = programs(include_str!("../../tests/programs/stored_closures_refused.txt"));
-    all.extend(kept.into_iter().filter(|(_, src, _)| !src.contains("import ")));
+    all.extend(programs(include_str!("../../tests/programs/stored_closures_refused.txt")));
     assert!(all.len() > 76, "{}", all.len());
     for (name, src, want) in all {
         let errs = refused(&src);
