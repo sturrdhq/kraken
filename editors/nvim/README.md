@@ -6,6 +6,9 @@ Needs Neovim 0.11 or newer, and `kraken` on your `PATH`. Add this folder to your
 vim.opt.runtimepath:append("/path/to/kraken/editors/nvim")
 ```
 
+After `kraken` was installed again, the editor uses the new version by itself a few seconds later, also
+for files that aren't saved. If that isn't possible, a message says so. Then restart Neovim.
+
 New lines are indented the same way as `kraken fmt` does it, and `gg=G` indents a whole file.
 
 To format on save:

@@ -10,8 +10,8 @@ and in the middle of an expression. The branches can jump out, as in jumpfuzz.py
 
 Rust gets the same program, as in jumpfuzz.py: it decides whether the program is right, what it prints, and which values close. A value that
 closes twice or never is a difference.
-Two things are right in Rust, and refused by Kraken: after `let x = o else { .. }`, `o` is gone in the `else` too, and after `when w { One(a) { .. }
-Not { .. } }`, `w` is gone in the arm of `Not` too. Only a new value for the whole variable is right there. So this is rare here.
+In the `else` of `let x = o else { .. }`, `o` is still there, and in `when w { One(a) { .. } Not { .. } }`, `w` is still there in the arm of
+`Not`, because nothing was taken out. After the `when`, both count as gone, if one of the ways took something out.
 
 Usage: letfuzz.py <kraken> <out> <seed> <count> [-v], with 60 programs for each of `count`. It needs `rustc`."""
 import re
@@ -181,8 +181,8 @@ class Program(jumpfuzz.Program):
             if r.random() < .4: arms[r.randrange(1, 3):] = [('_', '_', [])]
         self.line(f'when {k} {{', f'match {s} {{'); self.depth += 1; before = set(self.gone); ends = []
         for k, s, new in arms:
-            # Rust only moves in the branches with a new variable, and Kraken in all of them. So all of them give it a new value first.
-            self.gone = before | (back if kind == 'own' and (new or arms[0][0] != 'none') and (new or r.random() < .97) else set()); old = list(self.notes), list(self.muts), set(self.fixed), list(self.ways); self.point(new, kind, back if new else ()); self.fixed |= set(new)
+            # The value only moves in the branches with a new variable. Some of the others give it a new value anyway.
+            self.gone = before | (back if kind == 'own' and (new or arms[0][0] != 'none') and (new or r.random() < .3) else set()); old = list(self.notes), list(self.muts), set(self.fixed), list(self.ways); self.point(new, kind, back if new else ()); self.fixed |= set(new)
             self.body(f'{k} {{', f'{s} => {{', d, [v for v in sorted(back) if v in self.ways + self.opts and r.random() < .8], r.choice(new) if new and kind == 'own' else None); self.line('}', '}'); self.notes, self.muts, self.fixed, self.ways = old; ends.append(self.gone - set(new))
         self.depth -= 1; self.line('}', '}'); self.gone = set().union(*ends); self.after(sorted(back))
 
@@ -191,7 +191,7 @@ class Program(jumpfuzz.Program):
         # In Rust, the variable is still there in this `else`, as it is after an `if let` in Kraken. Kraken only lets it get a new value here.
         r = self.r; k, s, new, back = self.look_at(d)
         while k[:3] == 'at(': k, s, new, back = self.look_at(d)   # that value is gone after this statement
-        gone = self.gone; self.gone = gone - back if r.random() < .03 else set(gone); ks, ss = [], []
+        gone = self.gone; self.gone = gone - back if r.random() < .7 else set(gone); ks, ss = [], []
         for _ in range(self.r.choice([0, 1, 1, 2])): a, b = self.change(d, *(back if self.r.random() < .6 else ())); ks.append(a); ss.append(b)
         a, b = self.jump(); self.line(f'let {new[0]} = {k} else {{ {"; ".join(ks + [a[2:]])}', f'let Some({new[0]}) = ({s}) else {{ {" ".join(ss + [b[2:]])};'); self.gone = gone; v = new[0].split()[-1]; self.notes.append(v)
         if 'mut' not in new[0]: self.fixed.add(v)

@@ -824,6 +824,41 @@ fn main() { print(plus(2), open(2)) }
 //> main.kr:11:44 `plus` uses `+`, which `Shape` doesn't have
 //> main.kr:13:48 `even` uses `>`, which `Shape` doesn't have
 
+=== two_ways_into_a_circle
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct Box1[V] { v: V }
+
+fn p[U](x: U, n: int) -> int {
+    if n == 0 { return x.area() }
+    return q(x, n)
+}
+
+fn q[U](x: U, n: int) -> int { return p(Box1(v: x), n - 1) }
+
+fn first[T: Shape](x: T) -> int { return p(x, 1) }
+
+fn second[T: Shape](x: T) -> int { return q(x, 1) }
+
+fn swap[A, B](a: &A, b: &B, n: int) -> int {
+    if n == 0 { return 0 }
+    let _ = *b + *b
+    return swap(b, a, n - 1)
+}
+
+fn third[T: Shape](x: &T) -> int { return swap(x, &1, 1) }
+
+fn fourth[T: Shape](x: &T) -> int { return swap(&1, x, 1) }
+
+fn main() {}
+//> main.kr:14:42 `p` uses `area`, which `Shape` doesn't have
+//> main.kr:16:43 `q` uses `area`, which `Shape` doesn't have
+//> main.kr:24:43 `swap` uses `+`, which `Shape` doesn't have
+//> main.kr:26:44 `swap` uses `+`, which `Shape` doesn't have
+
 === given_to_the_library
 --- main.kr
 import { BTreeMap, Deque, Set, binary_search, is_sorted, sort, sort_by } from "std/collections"
@@ -957,3 +992,93 @@ fn main() {}
 //> main.kr:19:43 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:22:19 type mismatch: expected `&[T]`, found `[T]`
 //> main.kr:26:43 type mismatch: expected `&i64`, found `i64`
+
+=== functions_without_an_end
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct A[V] { v: V }
+
+struct B[V] { v: V }
+
+struct C[V] { v: V }
+
+// This calls itself with longer types, in three ways. That is only an error for somebody who calls it.
+fn nest[U](x: &U, n: int) {
+    if n == 0 { return }
+    nest(&A(v: n), n - 1)
+    nest(&B(v: x), n - 1)
+    nest(&C(v: x), n - 1)
+    print(n)
+}
+
+fn grow[U](x: &U, n: int) {
+    if n == 0 { return }
+    grow(&A(v: x), n - 1)
+    grow(&B(v: x), n - 1)
+    print(x.size())
+}
+
+fn right[T: Shape](x: &T) { nest(x, 1) }
+
+fn wrong[T: Shape](x: &T) { grow(x, 1) }
+
+fn main() {}
+//> main.kr:29:29 `grow` uses `size`, which `Shape` doesn't have
+
+=== a_deep_type_that_is_the_last_one
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct B[V] { v: V }
+
+// Goes to one deep type and stays there, so it has an end.
+fn two[U, V, K](x: &U, y: &V, k: &K, n: int) {
+    if n == 0 { return }
+    two(x, &B(v: B(v: B(v: B(v: B(v: B(v: B(v: B(v: B(v: k))))))))), k, n - 1)
+    plus(x)
+}
+
+fn plus[V](y: &V) { print(y.size()) }
+
+// This is right as long as nobody calls it: `plus` gets an int here.
+fn first[T: Shape](x: &T) { two(&1, x, x, 2) }
+
+fn second[T: Shape](x: &T) { two(x, &1, &1, 2) }
+
+fn main() {}
+//> main.kr:19:30 `two` uses `size`, which `Shape` doesn't have
+
+=== a_circle_without_an_end_from_both_sides
+--- main.kr
+trait Shape {
+    fn area(&self) -> int
+}
+
+struct Box1[V] { v: V }
+
+fn a[U](x: &U, n: int) {
+    if n == 0 { return }
+    b(&Box1(v: x), n - 1)
+}
+
+// `f` starts at the other function of this circle, and `g` starts here.
+fn b[U](x: &U, n: int) {
+    if n == 0 { return }
+    a(x, n - 1)
+    last(&Box1(v: x))
+}
+
+fn last[U](x: &U) { print(x.size()) }
+
+fn f[T: Shape](x: &T) { a(x, 3) }
+
+fn g[T: Shape](x: &T) { b(x, 3) }
+
+fn main() {}
+//> main.kr:21:25 `a` uses `size`, which `Shape` doesn't have
+//> main.kr:23:25 `b` uses `size`, which `Shape` doesn't have
