@@ -915,7 +915,7 @@ trait Shape {
 
 enum Color {
     Red
-    Blue
+    Mixed(fn(int) -> int)
 }
 
 struct Cell {

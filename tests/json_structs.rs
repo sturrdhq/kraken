@@ -48,11 +48,7 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
             "`Twice` can't be read from JSON because of its field `x` | a `i64??` has two kinds of `none`, and JSON only has `null`",
             "`Twice` can't be written as JSON because of its field `x` | a `i64??` has two kinds of `none`, and JSON only has `null`",
         ),
-        (
-            "Painted",
-            "`Painted` can't be read from JSON because of its field `c` | the enum `Color` has no JSON yet | help: write an `impl Codable` for it with `encode` and `decode`",
-            "`Painted` can't be written as JSON because of its field `c` | the enum `Color` has no JSON yet | help: write an `impl Codable` for it with `encode` and `decode`",
-        ),
+        ("Painted", "", ""),
         (
             "Long",
             "`Long` can't be read from JSON because of its field `a` | an array of more than 32 `str` can't be filled while it is read | help: use a list",
@@ -69,7 +65,7 @@ struct Small { a: [str; 32], b: [int; 100], m: [u8: [str: bool?]]? }
             "`Locked` can't be written as JSON because of its field `l` | a `std/sync.Mutex[i64]` has no JSON | help: write only the values from it that you need",
         ),
         ("Small", "", ""),
-        ("Color", "the enum `Color` has no JSON yet, so it can't be read from JSON | help: write an `impl Codable` for it with `encode` and `decode`", "the enum `Color` has no JSON yet, so it can't be written as JSON | help: write an `impl Codable` for it with `encode` and `decode`"),
+        ("Color", "", ""),
         ("&str", "a `&str` only points at a value, so it can't be read from JSON | help: use `str`", ""),
     ];
     let read = |ty: &str, i: usize| format!("fn f{i}() {{\n    let x: {ty} = json.parse(\"\") else {{ return }}\n    print(1)\n}}\n");
@@ -264,8 +260,8 @@ enum Light { Red, Green }
 impl Codable for Light { fn fields() -> [&str: [Field]] { return [:] } }
 impl Codable for int { fn fields() -> [&str: [Field]] { return [:] } }
 fn main() {}\n";
-    let want = |name: &str| format!("`{name}` has no fields that `fields` could say something about | help: only a struct can have an `impl Codable` with `fields`");
-    assert_eq!(Folder::new(&[("main.kr", main)]).errors(), [want("Light"), want("int")]);
+    let want = |name: &str| format!("`{name}` has no fields that `fields` could say something about | help: only a struct or an enum can have an `impl Codable` with `fields`");
+    assert_eq!(Folder::new(&[("main.kr", main)]).errors(), [want("int")]);
 }
 
 /// A name in `fields()` opens a private field for JSON in every module. And the function itself is only in the program

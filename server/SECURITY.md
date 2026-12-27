@@ -35,6 +35,7 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 
 - **Many addresses together can still take all places**: 10 for the programs, and 100 for the shared ones. The pages still work then. An office or a school behind one address counts as one visitor.
 - **Who a visitor is** comes from `X-Forwarded-For` (`KRAKEN_VISITOR_HEADER`). The proxy of Pier replaces what a visitor sends in it; this was tried on 27 December 2026. Another app on the same machine could get around the proxy if it reaches the container directly.
+- **With IPv6, one visitor usually has a whole network of addresses**, and each one would count as a visitor of its own. The website has no IPv6 address today. If it gets one, the first 64 bits have to count as the visitor.
 - **Searches wait for each other.** Hundreds at once make the search slow, but not the pages.
 - **A server that is ended hard leaves the folder of a running job behind** until the next version of the website.
 - **All jobs share the kernel of the server.** A hole in Linux itself could let a job out into the container, which runs as root, next to other apps on the same machine. A virtual machine for each job would be stronger, but Pier has none.
