@@ -47,7 +47,7 @@ pub(crate) use generics::replace_self;
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
-use quoted::{Quoted, only_read, quoted_fits};
+use quoted::{Quoted, known_so_far, only_read, quoted_fits};
 use temporary::CHANGED_TEMPORARY;
 pub(crate) use quoted::has_only_quoted;
 pub(crate) use traits::is_name_of;
