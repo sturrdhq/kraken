@@ -77,12 +77,12 @@ impl PartialOrd for Version {
     }
 }
 
-/// Where a library comes from: `github.com/ada/colors`.
+/// Where a library comes from: `example.com/ada/colors`.
 #[derive(Debug, Clone)]
 pub struct Address {
     /// The host in small letters, and then the path.
     name: String,
-    /// `ssh://git@github.com/ada/colors`, for one that isn't public. `git` is the user there.
+    /// `ssh://git@example.com/ada/colors`, for one that isn't public. `git` is the user there.
     pub ssh_user: Option<String>,
 }
 
@@ -99,11 +99,11 @@ impl Address {
     /// Reads what `git = ".."` says. Only a few signs are possible, so nothing here can be an option or another way to
     /// get files for git.
     pub fn parse(text: &str) -> Result<Address, String> {
-        let wrong = |why: &str| Err(format!("{why}, write it as `github.com/ada/colors`"));
+        let wrong = |why: &str| Err(format!("{why}, write it as `example.com/ada/colors`"));
         let (ssh_user, rest) = match text.strip_prefix("ssh://") {
             Some(rest) => match rest.split_once('@') {
                 Some((user, rest)) => (Some(user.to_string()), rest),
-                None => return Err("an address with `ssh://` needs a user: `ssh://git@github.com/ada/colors`".to_string()),
+                None => return Err("an address with `ssh://` needs a user: `ssh://git@example.com/ada/colors`".to_string()),
             },
             None => (None, text),
         };
@@ -146,8 +146,8 @@ impl Address {
         Ok(Address { name: format!("{host}{port}/{path}"), ssh_user })
     }
 
-    /// Reads what somebody gives to `kraken add`: also `https://github.com/ada/colors.git` and
-    /// `git@github.com:ada/colors.git`, as servers show it.
+    /// Reads what somebody gives to `kraken add`: also `https://example.com/ada/colors.git` and
+    /// `git@example.com:ada/colors.git`, as servers show it.
     pub fn typed(text: &str) -> Result<Address, String> {
         let text = text.strip_suffix('/').unwrap_or(text);
         let text = text.strip_suffix(".git").unwrap_or(text);
@@ -236,7 +236,7 @@ pub fn choose<E>(first: &[Release], mut needs: impl FnMut(&[Release]) -> Result<
     Ok(chosen)
 }
 
-/// Splits `github.com/ada/colors@1.4.0`. What comes after the `@` is only there if it could be a version.
+/// Splits `example.com/ada/colors@1.4.0`. What comes after the `@` is only there if it could be a version.
 pub fn split(text: &str) -> (&str, Option<&str>) {
     match text.rsplit_once('@') {
         Some((address, version)) if address.contains('/') && !version.contains(['/', ':']) => (address, Some(version)),

@@ -147,7 +147,7 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
-  kraken add [library]             add a library, such as github.com/ada/colors, or write `kraken.lock` after a change
+  kraken add [library]             add a library, such as example.com/ada/colors, or write `kraken.lock` after a change
   kraken remove <library>          remove a library
   kraken update [library]          take the newest version of a library, or show what is new
   kraken lsp                       start the language server (editors run this)

@@ -999,8 +999,8 @@ fn add_that_does_not_work() {
     computer.write("next/kraken.toml", &next);
     let (toml, lock) = (computer.read("shop/kraken.toml"), computer.lock());
     for (args, message) in [
-        ("add colors", "this address has no path, write it as `github.com/ada/colors`"),
-        ("add http://github.com/ada/names", "write it as `github.com/ada/colors`"),
+        ("add colors", "this address has no path, write it as `example.com/ada/colors`"),
+        ("add http://github.com/ada/names", "write it as `example.com/ada/colors`"),
         ("add github.com/ada/names@latest", "`latest` is not a version"),
         ("add github.com/ada/names@1.0", "`1.0` is not a version"),
         ("add github.com/ada/names@5.0.0", "github.com/ada/names has no version 5.0.0"),

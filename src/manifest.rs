@@ -633,7 +633,7 @@ impl<'a> Reader<'a> {
         found
     }
 
-    /// `{ git = "github.com/ada/colors", version = "1.4.0" }`.
+    /// `{ git = "example.com/ada/colors", version = "1.4.0" }`.
     fn git_library(&mut self, library: &'a Table, entry: &Entry) -> Option<Dependency> {
         let name = &entry.name;
         self.check_keys(library, &format!("dependencies.{name}"), &["git", "version", "path"]);
@@ -641,7 +641,7 @@ impl<'a> Reader<'a> {
             self.wrong("wrong-value", format!("`{name}` can have `path` or `git`, but not both"), path.key);
             return None;
         }
-        for (key, example) in [("git", "github.com/ada/colors"), ("version", "1.4.0")] {
+        for (key, example) in [("git", "example.com/ada/colors"), ("version", "1.4.0")] {
             if library.get(key).is_none() {
                 let mistake = Diagnostic::error(format!("missing `{key}` in `{name}`"), entry.key).with_code("missing-key");
                 self.mistakes.push(mistake.with_help(format!("add `{key} = \"{example}\"`")));
