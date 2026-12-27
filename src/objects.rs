@@ -676,7 +676,8 @@ impl<'a> Open<'a> {
             let place = row.map_or((0, 0, 0), |row| (row.file, row.line, row.col));
             let around = inside.last().map(|(_, number)| *number);
             let mut maybe = Vec::new();
-            if callee.is_some() && place.1 == 0 {
+            // Then it has no line, or only that of the function around it. A real call always has a column.
+            if callee.is_some() && place.2 == 0 {
                 // Each one comes after the one that it is in.
                 let mut within: HashSet<usize> = around.into_iter().collect();
                 for (number, one) in self.inlined.iter().enumerate().skip(around.map_or(0, |number| number + 1)) {
@@ -809,6 +810,10 @@ int alone(int x) { return x + 1; }
         data
     }
 
+    fn described() -> Vec<&'static str> {
+        [&["-O3"][..], &crate::calls::DESCRIBE].concat()
+    }
+
     fn function<'a, 'b>(all: &'b [Function<'a>], name: &str) -> &'b Function<'a> {
         all.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name} in {all:#?}"))
     }
@@ -823,7 +828,7 @@ int alone(int x) { return x + 1; }
         let col = |line: usize, mark: &str| CODE.lines().nth(line - 1).unwrap().find(mark).unwrap() as u32 + 6;
         let (a, b, c) = (col(5, "/*a*/"), col(4, "/*b*/"), col(3, "/*c*/"));
         for system in SYSTEMS {
-            let flags = ["-O3", "-gdwarf-4", "-gline-tables-only", "-ffunction-sections"];
+            let flags = [&described()[..], &["-ffunction-sections"]].concat();
             let binary = Binary::read(compile(system, &flags, CODE)).unwrap();
             let all = binary.functions().unwrap();
             let first = function(&all, "first");
@@ -852,29 +857,28 @@ int alone(int x) { return x + 1; }
         }
     }
 
-    /// clang can make one call out of both here, because the program ends there anyway. For macOS on ARM it does.
+    /// clang makes one call out of two that are the same, and then it doesn't say how `check` was called.
     #[test]
-    fn calls_that_are_put_together_name_every_function() {
-        let code = "_Noreturn extern void kr_panic_it(const int*, int, int, int, int);
+    fn a_call_that_was_two_names_every_function() {
+        let code = "_Noreturn extern void kr_panic_it(const int*);
 extern int kr_ask(int);
 extern const int places[];
-static inline int left(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[0], 10, 20, 30, 40); return y; }
-static inline int right(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[9], 10, 20, 30, 40); return y; }
+static inline int check(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[3]); return y; }
+static inline int left(int x) { return check(x) + 1; }
+static inline int right(int x) { return check(x) * 3; }
 int both(int x) { return left(x) + right(x + 1); }
 ";
         for system in SYSTEMS {
-            let binary = Binary::read(compile(system, &["-O3", "-gdwarf-4", "-gline-tables-only"], code)).unwrap();
+            let binary = Binary::read(compile(system, &described(), code)).unwrap();
             let all = binary.functions().unwrap();
-            let both = function(&all, "both");
-            let ends: Vec<_> = both.pieces.iter().filter(|piece| piece.callee == Some("kr_panic_it")).collect();
-            if let [one] = ends[..] {
-                assert_eq!(short(one)[0].0, "both", "{system}");
-                let maybe: Vec<_> = one.maybe.iter().map(|places| places[0].function).collect();
-                assert!(maybe.contains(&"left") && maybe.contains(&"right"), "{system}: {maybe:?}");
-            } else {
-                assert_ne!(system, "arm64-apple-macosx");
-                let functions: Vec<_> = ends.iter().map(|piece| short(piece)[0].0).collect();
-                assert_eq!(functions, ["left", "right"], "{system}");
+            let pieces = &function(&all, "both").pieces;
+            let ends: Vec<_> = pieces.iter().filter(|piece| piece.callee == Some("kr_panic_it")).collect();
+            let [one] = ends[..] else { panic!("{system}: {pieces:#?}") };
+            assert_eq!(one.places.last().unwrap().function, "both", "{system}");
+            let maybe: Vec<Vec<_>> =
+                one.maybe.iter().map(|places| places.iter().map(|place| place.function).collect()).collect();
+            for wanted in [["check", "left", "both"], ["check", "right", "both"]] {
+                assert!(maybe.iter().any(|functions| *functions == wanted), "{system}: {maybe:?}");
             }
         }
     }
@@ -887,7 +891,7 @@ int both(int x) { return left(x) + right(x + 1); }
             (next >> 33) as usize % below
         };
         for system in SYSTEMS {
-            let right = compile(system, &["-O3", "-gdwarf-4", "-gline-tables-only"], CODE);
+            let right = compile(system, &described(), CODE);
             for _ in 0..3000 {
                 let mut data = right.clone();
                 for _ in 0..=random(4) {

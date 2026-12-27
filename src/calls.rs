@@ -27,8 +27,9 @@ use crate::parallel_build::Sha256;
 use crate::span::{SourceFile, Span};
 
 /// clang's flags for a release build. They change nothing in the machine code. The order counts: `-gdwarf-4` alone
-/// asks for much more.
-pub const DESCRIBE: [&str; 2] = ["-gdwarf-4", "-gline-tables-only"];
+/// asks for much more. On Linux, clang leaves out each function without another one inside it if the last one is
+/// missing.
+pub const DESCRIBE: [&str; 3] = ["-gdwarf-4", "-gline-tables-only", "-fdebug-info-for-profiling"];
 
 /// A function of the program.
 pub struct Caller {
