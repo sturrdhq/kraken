@@ -159,6 +159,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Db.open_readonly`](std-sqlite.md#dbopen_readonly) | `std/sqlite` · Opens an existing SQLite database at `path` in read-only mode. |
 | [`Db.prepare`](std-sqlite.md#dbprepare) | `std/sqlite` · Prepares a single SQL statement for parameter binding and row iteration. |
 | [`Db.rollback`](std-sqlite.md#dbrollback) | `std/sqlite` · Rolls back the current transaction (no-op if no transaction is active). |
+| [`Debug`](ref-traits.md#debug) | The trait Debug says how a type is shown. |
 | [`Decodable`](std-json.md#decodable) | `std/json` · The other half: a type that is read with its own `decode`, and that is never written. |
 | [`decode_base64`](std-encoding.md#decode_base64) | `std/encoding` · Returns the bytes that a text from `encode_base64` stands for. |
 | [`decode_base64_url`](std-encoding.md#decode_base64_url) | `std/encoding` · Returns the bytes that a text from `encode_base64_url` stands for. |

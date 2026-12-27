@@ -10,6 +10,18 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. Before, many safe programs got `cannot store a borrow of x into x itself`.
 
+### Repaired
+
+- A wrong program with pointers in a struct is refused now.
+
+## 0.2.1
+
+- `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
+
+### Repaired
+
+- A function or a C pointer alone in formatted text, such as `f"{handler}"`, crashed the compiler. It shows `<fn>` now, as `print` does.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.

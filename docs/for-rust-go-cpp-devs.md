@@ -17,6 +17,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `match` | `when` |
 | `.clone()` | `.copy()` |
 | `Box<Node>` | Nothing: `next: Node?` just works |
+| `impl Display` and `impl Debug` | One trait for both: [`impl Debug`](ref-traits.md#debug) with `fn string(&self) -> str` |
 | `trait` and `impl Shape for Circle` | The same, also with `Self` and functions with code. See [Traits](ref-traits.md) |
 | `fn total<T: Shape>(x: &[T])` | `fn total[T: Shape](x: &[T])` |
 | `#[derive(Serialize, Deserialize)]` | Nothing: [JSON](std-json.md) works with every struct |
@@ -65,6 +66,7 @@ fn main() {
 | `json.Marshal`, `json.Unmarshal` | `json.stringify`, `json.parse`, see [`std/json`](std-json.md) |
 | `` `json:"user_id,omitempty"` `` | [`Field.Name("user_id")`, `Field.OmitEmpty`](std-json.md#other-names-and-fields-that-arent-always-written) |
 | `MarshalJSON`, `UnmarshalJSON` | `encode` and `decode` in an [`impl Codable`](std-json.md#a-form-of-its-own) |
+| `func (p Point) String() string` | [`impl Debug`](ref-traits.md#debug) |
 | Interfaces | [Traits](ref-traits.md), with an `impl` for each type. A trait is not a type, so for a list of different types use an [enum](ref-enums.md) |
 
 **No garbage collector.** Every value has one owner, and is freed with it. Passing a value to a function gives it away. To lend it, write `&x`, or `&mut x` if the function should change it.
@@ -107,6 +109,7 @@ fn main() {
 | `throw` and `catch` | `fail`, `try` and `else` |
 | `template <typename T>` | `fn name[T]` |
 | `template <Shape T>` with a concept | `fn name[T: Shape]` with a [trait](ref-traits.md#in-generic-code) |
+| `operator<<` for a type | [`impl Debug`](ref-traits.md#debug) |
 | A class with virtual functions | A [trait](ref-traits.md), or an [enum](ref-enums.md) for different types in one list |
 | `static_cast<int>(x)` | `x as int` |
 

@@ -2606,7 +2606,7 @@ impl<'a> FnChecker<'a> {
 
                     if let Some(p) = &deref_place {
                         self.check_still_free(p, &[&item.borrowed_vars], false, args[0].span);
-                        self.record_place_write(p, &item, args[0].span, "push");
+                        self.record_place_write(p, &elem_ty, &item, args[0].span, "push");
                     }
                     ExprInfo::void()
                 }

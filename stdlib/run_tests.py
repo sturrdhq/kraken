@@ -303,8 +303,9 @@ def map_steps(rng, kind):
     def entries(chosen):
         return [f"{show(n)}={show_value(values[n])}" for n in chosen]
 
-    # Grow, stay as large, and get small again. Some runs add or remove the keys in order.
-    in_order = rng.random() < 0.3
+    # Grow, stay as large, and get small again. Some runs add or remove the keys in order, or from the last one down.
+    in_order = rng.random() < 0.4
+    falling = rng.random() < 0.5
     phases = [("iiiiiiiir", size), ("iirrgmea", size // 2), ("rrrrrrrri", size)]
     if rng.random() < 0.3:
         phases = [phases[0], ("x", 1), *phases]
@@ -312,7 +313,9 @@ def map_steps(rng, kind):
         for turn in range(count):
             # Large maps are shown less often, because that takes long.
             code = rng.choice("azlhepq") if rng.random() < 4 / (size + 40) else rng.choice(codes)
-            n = turn if in_order and code in "ir" else rng.randrange(size)
+            n = rng.randrange(size)
+            if in_order and code in "ir":
+                n = size - 1 - turn if falling else turn
             if code == "r" and values and not in_order and rng.random() < 0.8:
                 n = rng.choice(keys)
             value = len(steps) % 1000

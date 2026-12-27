@@ -355,3 +355,52 @@ fn main() {
     r.read()
 }
 //> a bc 3
+
+=== a_pair_given_by_value_can_keep_its_view
+struct Store { views: [&[int]], nums: [int] }
+
+struct Pair { views: &mut [&[int]], nums: &mut [int] }
+
+
+// The caller gives the pair away, so it knows that `nums` can end up in `views`.
+fn keep(p: Pair) { p.views.push(p.nums) }
+
+fn keep_part(views: &mut [&[int]] from nums, nums: &mut [int]) { views.push(nums) }
+
+fn main() {
+    let mut nums = [1, 2, 3]
+    let mut more = [4, 5]
+    let mut views: [&[int]] = []
+    let mut pairs = [Pair(views: &mut views, nums: &mut nums)]
+    let p = pairs.pop() else { return }
+    keep(p)
+    keep_part(&mut views, &mut more)
+    print(views)
+}
+//> [[1, 2, 3], [4, 5]]
+
+=== the_pointers_of_a_pair_that_was_taken_out
+struct Store { nums: [usize], count: usize }
+
+struct Pair { nums: &mut [usize], count: &mut usize }
+
+fn pair(s: &mut Store) -> Pair { return Pair(nums: &mut s.nums, count: &mut s.count) }
+
+fn change(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.nums.push(p.nums.len())
+    *p.count += p.nums.len()
+    pairs.push(p)
+}
+
+fn main() {
+    let mut s = Store(nums: [1, 2, 3], count: 1)
+    if true {
+        let mut pairs = [pair(&mut s)]
+        change(&mut pairs)
+        change(&mut pairs)
+    }
+    s.nums.push(9)
+    print(s.nums, s.count)
+}
+//> [1, 2, 3, 3, 4, 9] 10

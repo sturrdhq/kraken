@@ -1363,10 +1363,13 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Enforces lifetime, self-borrow, and borrow/depth propagation when storing `val` into `place`.
+    /// Enforces lifetime, self-borrow, and borrow/depth propagation when storing `val` into `place`, which keeps it as a
+    /// `kept`. That can be another type than the one of `val`: a `&mut [int]` that is stored as a `&[int]` is a new view
+    /// of data that can still change, and not a pointer that only moves.
     pub(super) fn record_place_write(
         &mut self,
         place: &PlaceInfo,
+        kept: &Type,
         val: &ExprInfo,
         span: Span,
         verb: &str,
@@ -1389,7 +1392,7 @@ impl<'a> FnChecker<'a> {
 
         // Rejects self-referential stores too (`r.a = &r.b`, `xs.push(&xs[0])`, `m[k] = &m`).
         for t in &targets {
-            let holders = std::slice::from_ref(&val.ty);
+            let holders = std::slice::from_ref(kept);
             self.store_borrows_in(t, holders, val.value_depth, &val.borrowed_vars, true, span);
         }
         if min_write_depth == 0 {

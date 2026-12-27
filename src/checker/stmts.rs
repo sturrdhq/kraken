@@ -392,8 +392,8 @@ impl<'a> FnChecker<'a> {
                 self.check_still_free(&place, &moving, false, index.span.merge(value.span));
                 self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
-                self.record_place_write(&place, &k_info, index.span, "assign");
-                self.record_place_write(&place, &v_info, value.span, "assign");
+                self.record_place_write(&place, &k_ty, &k_info, index.span, "assign");
+                self.record_place_write(&place, &v_ty, &v_info, value.span, "assign");
                 return v_info.diverges;
             }
             // Fall through for list/array index assignment — re-check via standard path below.
@@ -566,7 +566,7 @@ impl<'a> FnChecker<'a> {
                     self.vars[root].holds_borrows = new_borrows;
                 }
             } else {
-                self.record_place_write(&place, &val_info, value.span, "assign");
+                self.record_place_write(&place, &target_info.ty, &val_info, value.span, "assign");
             }
         } else {
             self.unlock_to(lock_start);
