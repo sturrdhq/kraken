@@ -1547,17 +1547,17 @@ static void begins_and_waits(void* args) {
     CHECK(kr_channel_take(news_wait, &n, -1) == KR_CHANNEL_CLOSED, "it waits for the end");
 }
 
-static _Atomic int64_t quiet_began;
-
-static void begins_when_quiet(void* args) {
+static void ends_at_once(void* args) {
     (void)args;
-    atomic_store(&quiet_began, kr_time_timer_ns());
+    atomic_fetch_add(&news_begun, 1);
 }
 
 /* These pairs always have a task that is ready, and never end on their own. New ones begin all the same, also
  * if none of them ends. Returns how many us that took for each. When the pairs have ended and nothing is left to
- * do, five more begin, one after the other. `quiet` is how many us the slowest of them took. */
-static int crowd_with_hogs(int n, int* quiet) {
+ * do, five more begin, one after the other. `waits` is how often the worker thought that it was too early for
+ * one of those. How long they take says little: on a busy computer, a thread that has worked hard can wait for
+ * more than 10 ms until it runs again. */
+static int crowd_with_hogs(int n, int* waits) {
     enum { HOGS = 32 };
     KrChannel* c[HOGS][2];
     atomic_store(&hogs_stop, false);
@@ -1573,15 +1573,12 @@ static int crowd_with_hogs(int n, int* quiet) {
     atomic_store(&hogs_stop, true);
     while (atomic_load(&begun_now) > 0) kr_time_sleep_ms(1);
     kr_time_sleep_ms(1);
-    *quiet = 0;
-    for (int i = 0; i < 5; i++) {
-        atomic_store(&quiet_began, 0);
-        start = kr_time_timer_ns();
-        kr_spawn(begins_when_quiet, NULL, 0);
-        while (atomic_load(&quiet_began) == 0) kr_time_sleep_ms(1);
-        int us = (int)((atomic_load(&quiet_began) - start) / 1000);
-        if (us > *quiet) *quiet = us;
+    int before = atomic_load(&naps);
+    for (int i = 1; i <= 5; i++) {
+        kr_spawn(ends_at_once, NULL, 0);
+        while (atomic_load(&news_begun) < n + i) kr_time_sleep_ms(1);
     }
+    *waits = atomic_load(&naps) - before;
     kr_channel_close(news_wait);
     CHECK(kr_tasks_wait(60000), "all of them end");
     for (int i = 0; i < HOGS * 2; i++) channel_free(c[i / 2][i % 2]);
@@ -1637,11 +1634,6 @@ static Took crowd_that_stays(int n) {
     return took;
 }
 
-static void ends_at_once(void* args) {
-    (void)args;
-    atomic_fetch_add(&news_begun, 1);
-}
-
 /* The same, but each ends at once. Returns the us for all. */
 static int crowd_that_ends(int n) {
     int64_t start = kr_time_timer_ns();
@@ -1653,6 +1645,12 @@ static int crowd_that_ends(int n) {
 static void calculates_and_ends(void* args) {
     (void)args;
     spin_us(100);
+    atomic_fetch_add(&news_begun, 1);
+}
+
+static void calculates_little(void* args) {
+    (void)args;
+    spin_us(5);
     atomic_fetch_add(&news_begun, 1);
 }
 
@@ -1678,6 +1676,21 @@ static int crowd_that_yields_to(Yielder y) {
     kr_spawn(yields_often, &y, sizeof(y));
     CHECK(kr_tasks_wait(60000), "all of them end");
     return news_before;
+}
+
+/* Calculates, starts ten small ones, and lets them go first. Its own time does not count as theirs. */
+static void starts_ten_each_turn(void* args) {
+    (void)args;
+    atomic_store(&news_begun, 0);
+    news_before = 0;
+    for (int i = 0; i < 20; i++) {
+        spin_us(100);
+        int before = atomic_load(&news_begun);
+        for (int k = 0; k < 10; k++) kr_spawn(ends_at_once, NULL, 0);
+        kr_task_yield();
+        int ended = atomic_load(&news_begun) - before;
+        news_before += ended < 10 ? ended : 10; /* those that are left over come later, and do not count */
+    }
 }
 
 static atomic_int late_news;
@@ -1902,26 +1915,34 @@ static void crowd_begins_later(bool one, bool show) {
 #endif
     if (one) {
         int small = 0;
-        int large = INT_MAX;
-        int late = INT_MAX;
-        for (int round = 0; round < rounds && (small < 1500 || large > 160 || late > 45); round++) {
+        for (int round = 0; round < rounds && small < 1500; round++) {
             int n = crowd_that_yields_to((Yielder){ends_at_once, 5000, 10});
             if (n > small) small = n;
-            n = crowd_that_yields_to((Yielder){calculates_and_ends, 1000, 5});
-            if (n < large) large = n;
-            n = crowd_yields_late();
-            if (n < late) late = n;
         }
+        int ten = 0;
+        for (int round = 0; round < rounds && ten < 150; round++) {
+            kr_spawn(starts_ten_each_turn, NULL, 0);
+            CHECK(kr_tasks_wait(60000), "all of them end");
+            if (news_before > ten) ten = news_before;
+        }
+        /* These do not depend on how busy the computer is: a new one calculates for at least 5 or 100 us. */
+        int brief = crowd_that_yields_to((Yielder){calculates_little, 4000, 5});
+        int large = crowd_that_yields_to((Yielder){calculates_and_ends, 100, 5});
+        int late = crowd_yields_late();
         /* By chance, that can also happen in one of 40 rounds without such a rule. */
         int help = 0;
         for (int round = 0; round < 12 && help < 3; round++) help += crowd_helps_in_turn() >= 5;
-        if (show) printf("new ones that ended: %d small in 10 yields, %d large in 5\n", small, large);
-        if (show) printf("%d large before those who come later, help in %d rounds\n", late, help);
+        if (show) printf("new ones that ended: %d small in 10 yields, %d of 5 us in 5, ", small, brief);
+        if (show) printf("%d large in 5\n", large);
+        if (show) printf("%d large before those who come later, help in %d rounds, ", late, help);
+        if (show) printf("%d of 10 in 20 yields\n", ten);
 #if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
         CHECK(small >= 1500, "a task that yields lets new ones that end at once go first");
-        CHECK(large <= 160, "but only for some time");
-        CHECK(late <= 45, "also if they were quick before");
+        CHECK(ten >= 150, "also if it has calculated before");
 #endif
+        CHECK(brief <= 550, "but only for some time");
+        CHECK(large <= 6, "after a large one, somebody in turn is next");
+        CHECK(late <= 6, "also if they were quick before");
         CHECK(help >= 3, "a worker with new ones helps another one with those in turn");
         CHECK(large >= 5, "after a yield, a new one goes first");
         atomic_store(&news_begun, 0);
@@ -1929,17 +1950,15 @@ static void crowd_begins_later(bool one, bool show) {
         crowd_woken_from_outside();
         /* A worker that seems to be stuck gets help after some ms. Here it has to do this on its own. */
         bool helps = crowd_no_help();
-        int quiet = INT_MAX;
-        for (int round = 0; round < rounds && quiet > 2000; round++) {
-            int us;
-            (void)crowd_with_hogs(1000, &us);
-            if (us < quiet) quiet = us;
+        int waits = 0;
+        for (int round = 0; round < rounds; round++) {
+            int more;
+            (void)crowd_with_hogs(1000, &more);
+            waits += more;
         }
         atomic_store(&kr_tasks.look_helps, helps);
-        if (show) printf("after a busy time, a new one begins in %d us\n", quiet);
-#if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
-        CHECK(quiet <= 2000, "after a busy time, the next new one begins at once");
-#endif
+        if (show) printf("after a busy time, the worker waits %d times before the next new ones\n", waits);
+        CHECK(waits == 0, "after a busy time, the next new ones begin without waiting");
         atomic_store(&hogs_stop, false);
         atomic_store(&other_waits, false);
         atomic_store(&thread_has_started_one, false);
@@ -1954,16 +1973,16 @@ static void crowd_begins_later(bool one, bool show) {
     int quick = INT_MAX;
     int hogs = INT_MAX;
     int many = INT_MAX;
-    int quiet = 0;
+    int waits;
     for (int round = 0; round < rounds; round++) {
         if (pairs <= PAIRS / 2 && quick <= 1000 && hogs <= 10000 && many <= 100) break;
         int n = crowd_of_pairs();
         if (n < pairs) pairs = n;
         n = crowd_at_quick_lock();
         if (n < quick) quick = n;
-        n = crowd_with_hogs(50, &quiet);
+        n = crowd_with_hogs(50, &waits);
         if (n < hogs) hogs = n;
-        n = crowd_with_hogs(1000, &quiet);
+        n = crowd_with_hogs(1000, &waits);
         if (n < many) many = n;
     }
     if (show) printf("begun together: %d in pairs, %d at a quick lock\n", pairs, quick);

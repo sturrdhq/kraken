@@ -224,8 +224,9 @@ typedef enum KrTaskStop {
  * needs a hundred turns until it ends, and a new one begins after every eighth, there are more and more.
  *
  * If nobody is in KR_FIRST, new ones and those in turn take turns. But if a new one ends at once, the next new
- * one can follow, for about KR_NEW_FOLLOW_NS. So whoever starts many small ones and then yields lets them go
- * first, and large ones do not hold up a server. */
+ * one can follow, for about KR_NEW_FOLLOW_US. So whoever starts many small ones and then yields lets them go
+ * first. After a large one, which needs KR_NEW_LARGE_US, somebody in turn is next. So many large ones do not
+ * hold up a server, or a lock that others want. */
 typedef enum KrKind {
     KR_FIRST,
     KR_IN_TURN, /* those that waited for a connection or a time, or that let others go first */
@@ -279,9 +280,12 @@ typedef struct KrWorker {
     bool went_first; /* its last task was one of KR_FIRST */
     bool new_next;   /* the last one of the others was not a new one */
     bool took_new;   /* its last task was a new one, and nobody was in KR_FIRST */
-    unsigned ended_at_once; /* so many new ones in a row have not stopped before their end */
-    int64_t ended_since;    /* when some of them had done so */
-    bool new_had_time;      /* they have followed each other for long enough */
+    bool new_follows;  /* it has just done a new one, which was small and ended at once */
+    bool new_had_time; /* new ones have followed each other for long enough, or the last one was large */
+    int64_t new_since; /* when the first of them began, in ticks */
+    int64_t new_from;  /* when the last one ended, or the first one began */
+    int64_t new_large; /* a new one that needs so many ticks is large */
+    int64_t new_long;  /* for so many ticks, they may follow each other */
     bool new_may;    /* a new one may begin, because one has ended */
     unsigned news;   /* so many new ones have begun here */
     int64_t began;   /* when the last one did that had to wait for this moment */
@@ -1293,22 +1297,42 @@ KR_UNUSED KR_NOINLINE static void kr_worker_not_stuck(KrWorker* w) {
 #define KR_BEGIN_NS 10000
 #endif
 #define KR_BEGIN_AT_ONCE 8
-#define KR_NEW_FOLLOW_NS 500000
+#define KR_NEW_FOLLOW_US 500
+#define KR_NEW_LARGE_US 50
 #define KR_NAP_NS 50000
 
+/* The time in ticks, for how long something took. On ARM, reading it costs nearly nothing: the system has one
+ * counter, which grows evenly and is the same for all processors, and a register says how fast it grows. x86-64
+ * has one for each processor, and Linux only uses it while its own checks find that they agree. A program can't
+ * know that, so there and everywhere else this is the clock. */
+KR_UNUSED static int64_t kr_ticks(void) {
+#if defined(__aarch64__)
+    int64_t n;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(n));
+    return n;
+#else
+    return kr_time_timer_ns();
+#endif
+}
+
+KR_UNUSED static int64_t kr_ticks_in_us(int64_t us) {
+#if defined(__aarch64__)
+    int64_t in_second;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(in_second));
+    return in_second * us / 1000000;
+#else
+    return us * 1000;
+#endif
+}
+
 /* A new task has ended without stopping before. Whether the next new one can follow, although others may be in
- * turn. Reading the clock is not cheap for a small task, so this only does it after 2 and 4 of them, and then
- * after each 8. If all are large, those in turn wait for 4 of them. If large ones come after quick ones, that can
- * be 8. When the time is over, it counts from the start again. */
+ * turn: only if this one was small, and if they have not done so for long. */
 KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
-    unsigned n = ++w->ended_at_once;
-    if (n % 8u != 0 && n != 2u && n != 4u) return true;
-    int64_t now = kr_time_timer_ns();
-    if (n == 2u) w->ended_since = now;
-    if (now - w->ended_since < KR_NEW_FOLLOW_NS) return true;
-    w->ended_at_once = 0;
-    w->new_had_time = true;
-    return false;
+    int64_t now = kr_ticks();
+    w->new_follows = now - w->new_from < w->new_large && now - w->new_since < w->new_long;
+    w->new_from = now;
+    if (!w->new_follows) w->new_had_time = true;
+    return w->new_follows;
 }
 
 KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
@@ -1437,8 +1461,11 @@ KR_UNUSED static void kr_worker_takes(KrWorker* w, KrKind kind) {
     w->went_first = kind == KR_FIRST;
     if (kind == KR_FIRST) return;
     w->new_next = kind != KR_NEW;
-    if (kind == KR_NEW) w->more++;
-    else w->ended_at_once = 0;
+    if (kind == KR_NEW) {
+        w->more++;
+        if (!w->new_follows) w->new_since = w->new_from = kr_ticks();
+    }
+    w->new_follows = false;
 }
 
 KR_UNUSED static KrTask* kr_worker_next_of(KrWorker* w, KrKind kind) {
@@ -1609,6 +1636,7 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
                 if (w->searching) kr_worker_stop_searching(w);
                 return t;
             }
+            w->new_follows = false; /* the time until the next one is not its own */
             if (early && kr_tasks_ready() > 0) {
                 kr_worker_nap(w);
                 continue;
@@ -1624,6 +1652,8 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
     kr_stack_guard_start();
     kr_stack_guard_own(&w->low, &w->high);
     w->random = (uint32_t)(w - kr_workers) + 1u;
+    w->new_large = kr_ticks_in_us(KR_NEW_LARGE_US);
+    w->new_long = kr_ticks_in_us(KR_NEW_FOLLOW_US);
 #if defined(KR_TASKS_TSAN)
     w->fiber = __tsan_get_current_fiber();
     kr_order_give(&w->fiber);
