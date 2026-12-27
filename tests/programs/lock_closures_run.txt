@@ -484,3 +484,65 @@ fn main() {
 //> close b
 //> close z
 //> end
+
+=== lists_with_closures_in_a_lock
+import "std/sync"
+
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn main() {
+    let numbers = sync.mutex([3, 1, 2])
+    let least = 1
+    numbers.update(|xs| xs.sort_by(|a, b| a < b))
+    print(numbers.with_lock(|xs| xs.filter(|x| x > least).len()))
+    numbers.update(|xs| xs.retain(|x| x > least))
+    print(numbers.with_lock(|xs| xs.map(|x| x * 10)))
+    let all = sync.mutex([make(3), make(1), make(2)])
+    all.update(|fs| {
+        fs.sort_by(|a, b| a(1) < b(1))
+        fs.retain(|f| f(1) != 2)
+    })
+    let out = all.with_lock(|fs| fs.map(|f| f))
+    all.update(|fs| fs.clear())
+    print(out.map(|f| f(5)))
+    let first = make(7)
+    all.update(|fs| fs.push(first))
+    print(all.with_lock(|fs| fs.map(|f| f(1))), first(2))
+}
+//> 2
+//> [20, 30]
+//> [5, 15]
+//> [7] 14
+
+=== given_away_next_to_a_list_function
+import "std/sync"
+
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn main() {
+    let kept: [Loud] = []
+    let m = sync.mutex(kept)
+    let words = [str("a"), str("bc")]
+    let one = Loud(n: 1)
+    m.update(|all| {
+        let n = words.filter(|w| w.len() > 1).len()
+        if n == 1 { all.push(one) }
+    })
+    print("in", words.len(), m.with_lock(|all| all.len()))
+    let two = Loud(n: 2)
+    m.update(|all| {
+        if all.any(|l| l.n == 9) { all.push(two) }
+    })
+    print("end")
+}
+//> in 2 1
+//> close 2
+//> end
+//> close 1
