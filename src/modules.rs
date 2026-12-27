@@ -162,7 +162,9 @@ impl Project {
     pub fn import_path(&self, from: usize, to: usize) -> Option<String> {
         let (from, to) = (self.modules[from].library, &self.modules[to]);
         let Some(library) = to.library else {
-            return (from.is_none() || to.path.starts_with("std/")).then(|| to.path.clone());
+            let first = to.path.split('/').next().unwrap_or_default();
+            let is_possible = from.is_none() && !self.words.contains_key(first);
+            return (is_possible || to.path.starts_with("std/")).then(|| to.path.clone());
         };
         let rest = to.path[self.libraries[library].path.len()..].trim_start_matches('/');
         let own = &self.libraries[library].own_name;
@@ -361,6 +363,8 @@ struct Loader<'a> {
     project: Project,
     /// This is only done when a file imports something that isn't in the standard library.
     looked_for_libraries: bool,
+    /// What an example or a test calls the library that it belongs to.
+    own_word: Option<String>,
     /// The project, if it is known already.
     manifest: Option<&'a Manifest>,
     /// The places of `project.modules`.
@@ -405,6 +409,7 @@ impl<'a> Loader<'a> {
             unsaved,
             project: Project::default(),
             looked_for_libraries: false,
+            own_word: None,
             manifest: None,
             places: Vec::new(),
             by_path: HashMap::new(),
@@ -749,6 +754,7 @@ impl Loader<'_> {
             }
         };
         let Some(manifest) = known.or(read.as_ref()) else { return };
+        self.own_word = manifest.own_word();
         match libraries::of(manifest) {
             Ok((words, libraries)) => (self.project.words, self.project.libraries) = (words, libraries),
             Err((_, problem)) => {
@@ -804,11 +810,13 @@ impl Loader<'_> {
         let source = format!("{first}.kr");
         let top = self.top_of(from);
         let is_library = self.is_library(from);
+        // The first test of the library `colors` is often `tests/colors.kr`, and nothing else has to import that.
+        let is_own = from == Home::Project && self.own_word.as_deref() == Some(first);
         let mut names = self.names_in(&top).iter();
         let same = |(name, is_folder): &(&String, &bool)| {
             if **is_folder { name.eq_ignore_ascii_case(first) } else { !is_library && name.eq_ignore_ascii_case(&source) }
         };
-        if let Some((found, _)) = names.find(same) {
+        if let Some((found, _)) = names.find(same).filter(|_| !is_own) {
             return Err(Why::AlsoLibrary { library: first.to_string(), found: shown(&top.join(found)) });
         }
         if self.project.library_problem.is_some() {

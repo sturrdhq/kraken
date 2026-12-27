@@ -203,7 +203,7 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
             let shown = project.modules[found].shown();
             let is_same = |m: &Module| m.path != module && m.shown() == shown && m.files.iter().any(is_item);
             Some(match way_to(module) {
-                Some(way) if project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
+                Some(way) if way != shown && project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
                 _ => format!("{shown}.{name}"),
             })
         });

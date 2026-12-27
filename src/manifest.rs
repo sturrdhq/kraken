@@ -50,6 +50,12 @@ impl Manifest {
         word_of(&self.name)
     }
 
+    /// The word for the project itself, if this is for a file that uses it as a library.
+    pub fn own_word(&self) -> Option<String> {
+        let is_used = self.entry.as_ref().is_some_and(|entry| entry.as_os_str().is_empty());
+        is_used.then(|| self.word())
+    }
+
     /// The project for a file that is in the folder of a library, but not in `src`, such as `examples/show.kr`. It uses the
     /// library as every program does, by its name. For all other files, it is this project itself.
     pub fn for_file(mut self, is_in_library: bool) -> Manifest {

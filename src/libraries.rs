@@ -97,15 +97,15 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
     // First the folders, because they can need more libraries from git.
     let folders = folders(project)?;
     let found = if folders.from_git.is_empty() { None } else { Some(releases::locked(project, &folders.from_git)?) };
-    Ok(join(folders, found))
+    Ok(join(folders, found, project.own_word()))
 }
 
 /// The same with these ones from git, for a `kraken.lock` that isn't written yet.
 pub fn with(project: &Manifest, found: Found) -> Result<(Words, Vec<Library>), (String, Problem)> {
-    Ok(join(folders(project)?, Some(found)))
+    Ok(join(folders(project)?, Some(found), project.own_word()))
 }
 
-fn join(folders: Folders, found: Option<Found>) -> (Words, Vec<Library>) {
+fn join(folders: Folders, found: Option<Found>, own_word: Option<String>) -> (Words, Vec<Library>) {
     let Folders { own, mut opened, first, .. } = folders;
     let mut chosen = Chosen::default();
     let mut uses: HashMap<Release, Vec<reach::Kind>> = HashMap::new();
@@ -137,6 +137,12 @@ fn join(folders: Folders, found: Option<Found>) -> (Words, Vec<Library>) {
             None => {
                 let Some(Opened { manifest, texts, needs }) = opened.remove(&id) else { continue };
                 let new = Some(libraries.len());
+                let path = match by {
+                    Some(by) => format!("{}/0{word}", libraries[by].path),
+                    // `tests/colors.kr` in the library `colors` is another module than that.
+                    None if own_word.as_ref() == Some(&word) => format!("{word}/0{word}"),
+                    None => word.clone(),
+                };
                 left.extend(needs.into_iter().map(|(word, id)| (new, word, id)));
                 known.insert(id.clone(), new);
                 libraries.push(Library {
@@ -144,7 +150,7 @@ fn join(folders: Folders, found: Option<Found>) -> (Words, Vec<Library>) {
                     name: word.clone(),
                     version: manifest.version,
                     kraken: manifest.kraken.unwrap_or_default(),
-                    path: by.map_or(word.clone(), |by| format!("{}/0{word}", libraries[by].path)),
+                    path,
                     folder: manifest.root,
                     words: Words::new(),
                     uses: if let Id::Git(release) = &id { uses.remove(release) } else { None },
