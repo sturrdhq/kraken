@@ -1072,10 +1072,11 @@ fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
     let (same, others): (Vec<_>, Vec<_>) = functions.into_iter().partition(IrFunction::is_called_by_c);
     let mut ways: HashMap<String, IrFunction> = HashMap::new();
     for way in same {
-        let is_kept = way.is_kept_by_c();
+        let Some(IrStart { way: IrWay::FromC { is_kept, frees }, .. }) = way.starts else { unreachable!() };
         let known = ways.entry(way.name.clone()).or_insert(way);
-        if let Some(IrStart { way: IrWay::FromC { is_kept: known, .. }, .. }) = &mut known.starts {
-            *known |= is_kept;
+        if let Some(IrStart { way: IrWay::FromC { is_kept: also_kept, frees: also_frees }, .. }) = &mut known.starts {
+            *also_kept |= is_kept;
+            *also_frees |= frees;
         }
     }
     let mut all = Vec::with_capacity(ways.len() + others.len());
@@ -6682,7 +6683,7 @@ impl<'a> FnLowerer<'a> {
             // It is the only one that gets this closure.
             Some((function, true)) => format!("{function}{FOR_C}"),
             Some((function, false)) => format!("{function}{FOR_C} with {data}"),
-            None => format!("{ty}{FOR_C} with {data}{}", if frees { " and free" } else { "" }),
+            None => format!("{ty}{FOR_C} with {data}"),
         };
         let names = param_names(arg, own.params.len());
         let mut params: Vec<(String, Type)> = names.into_iter().zip(own.params.iter().cloned()).collect();

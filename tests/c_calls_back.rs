@@ -47,6 +47,14 @@ extern "C" from "calls.h" {
     fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
     fn stays_with(f: &mut fn(f.data), f.data) -> bool
     fn stays_until_freed(f: fn(f.data), f.data, f.free) -> bool
+    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
+    fn is_event(f: fn(f.data, i32) -> i32, f.data) -> bool
+    fn event(n: i32) -> i32
+    fn no_event()
+    fn a_thread_frees()
+    fn tell()
+    fn is_freed() -> i32
+    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
 }
 "#;
 
@@ -123,6 +131,130 @@ fn c_can_keep_closures_and_free_them() {
     for mode in ["--debug", "--release"] {
         assert_eq!(project.kraken(&["run", mode]), (Some(0), KEPT_OUT.to_string(), String::new()), "{mode}");
     }
+}
+
+/// Another thread frees the closure as soon as it knows that it may. The closure is only gone when it is done.
+#[test]
+fn a_closure_stays_until_it_is_done() {
+    let ways = [
+        // Another task, which learns it from a lock.
+        "let step = sync.mutex(0)
+    let seen = step.clone_handle()
+    on_event(|n| {
+        seen.update(|at| { *at = 1 })
+        while seen.with_lock(|at| *at) != 2 { sync.yield_now() }
+        return n + name.len() as i32
+    })
+    let other = sync.spawn(|| {
+        while step.with_lock(|at| *at) != 1 { sync.yield_now() }
+        no_event()
+        step.update(|at| { *at = 2 })
+    })
+    let got = event(5)
+    other.wait()",
+        // A task that it starts itself.
+        "on_event(|n| {
+        sync.spawn(|| no_event()).wait()
+        return n + name.len() as i32
+    })
+    let got = event(5)",
+        // A thread of C, in a program without tasks.
+        "on_event(|n| {
+        tell()
+        while is_freed() == 0 {}
+        return n + name.len() as i32
+    })
+    a_thread_frees()
+    let got = event(5)",
+    ];
+    thread::scope(|scope| {
+        for way in ways {
+            let end = "print(got == 43 ? \"done\" : \"wrong\")";
+            let main = format!(
+                "\nfn main() {{\n    let name = f\"{{5}} is long enough for a block of memory\"\n    {way}\n    {end}\n}}\n"
+            );
+            scope.spawn(move || check_with("address", &main));
+        }
+    });
+}
+
+/// For that, it has one more owner from the start. A closure that only computes doesn't need it: nobody can see how far it is.
+#[test]
+fn only_a_closure_that_others_can_see_has_one_more_owner() {
+    let start = "import \"std/exec\"\nimport \"std/fs\"\nimport \"std/os\"\n";
+    let calls = [
+        ("print(n)", true),
+        ("let mut all = [n]; all.push(3)", false),
+        ("let twice = double(n)", false),
+        ("says(&name)", true),
+        ("os.eprint(&name)", true),
+        ("total.update(|x| { *x += 1 })", true),
+        ("sender.send(1)", true),
+        ("sync.yield_now()", true),
+        ("sync.sleep_ms(1)", true),
+        ("sync.spawn(|| 1).wait()", true),
+        ("fs.exists(&name)", true),
+        ("exec.run(&name, &[str(\"x\")], 100) else { return 1 }", true),
+        ("event(1)", true),
+        ("call_now(nothing_at_all)", true),
+    ];
+    thread::scope(|scope| {
+        for (call, has_owner) in calls {
+            scope.spawn(move || {
+                let main = format!(
+                    "{start}{DECLARED}
+fn double(n: i32) -> i32 {{ return n * 2 }}
+
+fn nothing_at_all() {{}}
+
+fn says(text: &str) {{ print(text) }}
+
+fn main() {{
+    let name = str(\"name\")
+    let total = sync.mutex(0)
+    let messages = sync.channel[int](9)
+    let sender = messages.sender
+    on_event(|n| {{
+        {call}
+        return n + name.len() as i32
+    }})
+}}
+"
+                );
+                let (code, made, wrong) = Project::new(&main).kraken(&["emit-c", "src/main.kr"]);
+                assert_eq!(code, Some(0), "{call}: {wrong}");
+                assert_eq!(made.contains("    kr_closure_copy((uintptr_t)v"), has_owner, "{call}");
+            });
+        }
+    });
+}
+
+/// C finds a function again by both of its addresses, also if only one of the declarations has a `.free`. C owns the closure
+/// once more each time that it gets it.
+#[test]
+fn c_finds_a_closure_again() {
+    let main = "
+struct Mine {
+    name: str
+
+    auto fn close(self) { print(\"closed\", self.name) }
+}
+
+fn naming(name: &str) -> fn(i32) -> i32 {
+    let mine = Mine(name: str(name))
+    return |n| n + mine.name.len() as i32
+}
+
+fn main() {
+    let first = naming(\"first\")
+    on_event(first)
+    print(is_event(first), is_event(naming(\"other\")), event(1))
+    on_event(naming(\"second\"))
+    print(is_event(first), event(1))
+    no_event()
+}
+";
+    must_print(main, "true false 6\nfalse 7\nclosed second\n");
 }
 
 /// While it runs, nothing else can change what it changes. So C can't call it a second time.
@@ -644,6 +776,9 @@ typedef void with_data(void*);
 void kr_g_____c0_K_Kon__event(void* f, void* data, void* done) { on_event((int (*)(void*, int))f, data, (with_data*)done); }
 int32_t kr_g_____c0_K_Kevent(int32_t n) { return event(n); }
 void kr_g_____c0_K_Kno__event(void) { no_event(); }
+void kr_g_____c0_K_Ka__thread__frees(void) { a_thread_frees(); }
+void kr_g_____c0_K_Ktell(void) { tell(); }
+int32_t kr_g_____c0_K_Kis__freed(void) { return is_freed(); }
 void kr_g_____c0_K_Kthreads__keep(void* done, int32_t n, void* f, void* data) {
     threads_keep((with_data*)done, n, (with_data*)f, data);
 }
@@ -753,13 +888,6 @@ fn main() {
 #[test]
 fn threads_of_c_and_tasks_work_together() {
     let main = "
-extern \"C\" from \"calls.h\" {
-    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
-    fn event(n: i32) -> i32
-    fn no_event()
-    fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
-}
-
 /// C frees each closure after its last call, on any thread, or while it runs.
 fn keeps() -> int {
     let names = [str(\"a text that is long enough for a block of memory\"), str(\"b\")]
