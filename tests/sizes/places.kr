@@ -1,0 +1,122 @@
+import "std/encoding"
+import "std/os"
+import "std/sync"
+
+// Every place where a `T?` is made, with a type that closes itself. A `none` that turns into "some" prints a `close 0`
+// or another line too much. The right output is in places.txt.
+struct Gate {
+    name: str
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+struct Room { gate: Gate?, n: int }
+
+struct Knot { gate: Gate?, next: Knot?, more: [Knot] }
+
+struct Leaf { text: str?, more: [Leaf], next: Leaf? }
+
+enum Door { Shut, Open(Gate), Two(int, Gate?) }
+
+fn gate(n: int) -> Gate { return Gate(name: str("g"), n: n) }
+
+fn pick(n: int) -> Gate? {
+    if n == 1 { return gate(1) }
+    return none
+}
+
+fn early(n: int) -> int fails str {
+    let g = pick(n)
+    if n == 3 { fail str("bad") }
+    let r = Room(gate: pick(n), n: n)
+    let d = Door.Two(n, pick(n))
+    if n == 2 { return r.n }
+    if let x = g { print("got", x.n) }
+    return 0
+}
+
+fn crash(n: int) -> Gate {
+    let list = [1]
+    if list[n] == 0 { return gate(0) }
+    return gate(n)
+}
+
+fn say(what: &str, x: &(Gate?)) {
+    if let g = x { print(what, "some", g.n) } else { print(what, "none") }
+}
+
+fn empty_text(slot: &mut (str?)) {
+    let s = &mut *slot else { return }
+    *s = str("")
+}
+
+fn main() {
+    for i in 1..4 {
+        let k = early(i) else err {
+            print(err)
+            continue
+        }
+        print(k)
+    }
+    let mut m = [1: gate(7)]
+    say("remove 5", &m.remove(5))
+    say("remove 1", &m.remove(1))
+    let mut list: [Gate] = []
+    say("pop", &list.pop())
+    list.push(gate(8))
+    say("pop", &list.pop())
+    let mut r = Room(gate: none, n: 1)
+    say("take", &r.gate.take())
+    r.gate = gate(9)
+    say("take", &r.gate.take())
+    say("taken", &r.gate)
+    r.gate = gate(10)
+    r.gate = none
+    print("texts")
+    let texts = [str("a"), str("")]
+    for i in 0..3 { if let t = texts.get(i) { print("get", i, t.len()) } else { print("get", i, "none") } }
+    let fixed = [str("b"), str("")]
+    let arr: [str; 2] = [str("c"), str("")]
+    for i in 0..3 { if let t = arr.get(i) { print("arr", i, t.len()) } else { print("arr", i, "none") } }
+    let nums: [&str; 2] = ["d", ""]
+    for i in 0..3 { if let t = nums.get(i) { print("views", i, t.len()) } else { print("views", i, "none") } }
+    if let t = "abc".slice(3, 3) { print("slice", t.len()) } else { print("slice none") }
+    if let t = "abc".slice(3, 4) { print("slice", t.len()) } else { print("slice none") }
+    if let t = fixed.slice(2, 2) { print("part", t.len()) } else { print("part none") }
+    if let t = fixed.slice(2, 3) { print("part", t.len()) } else { print("part none") }
+    if let c = char.from(65) { print("char", c) } else { print("char none") }
+    if let c = char.from(0) { print("char", c as u32) } else { print("char none") }
+    if let c = char.from(0xD800) { print("char", c) } else { print("char none") }
+    if let e = os.env("KR_NOT_THERE") { print("env", e.len()) } else { print("env none") }
+    if let e = os.env("PATH") { print("env", e.len() > 0) } else { print("env none") }
+    if let b = encoding.decode_hex("") { print("hex", b.len()) } else { print("hex none") }
+    if let b = encoding.decode_hex("4g") { print("hex", b.len()) } else { print("hex none") }
+    let mut slot: str? = str("long")
+    empty_text(&mut slot)
+    if let s = &slot { print("slot", s.len()) } else { print("slot none") }
+    let flags: [bool?] = [true, none, false]
+    for f in flags { if let b = f { print("flag", b) } else { print("flag none") } }
+    let two: [bool??] = [none]
+    print("same", flags == [true, none, false], flags == [true, false, false], two.len())
+    let line = os.read_line() else err { return }
+    print("line", line.is_some())
+    print("tasks")
+    let ends = sync.channel[Gate](2)
+    say("try", &ends.receiver.try_recv())
+    let _ = ends.sender.send(gate(11))
+    say("try", &ends.receiver.try_recv())
+    say("wait", &ends.receiver.recv_timeout(1))
+    say("panic", &sync.catch_panic(crash, 5))
+    say("panic", &sync.catch_panic(crash, 0))
+    print("knots")
+    let k = Knot(gate: none, next: Knot(gate: gate(13), next: none, more: []), more: [Knot(gate: none, next: none, more: [])])
+    say("knot", &k.gate)
+    if let x = &k.next { say("next", &x.gate) }
+    let leaf = Leaf(text: none, more: [Leaf(text: str(""), more: [], next: none), Leaf(text: none, more: [], next: none)], next: Leaf(text: none, more: [], next: none))
+    let twin = leaf.copy()
+    print("leaf", twin.text.is_some(), twin.more[0].text.is_some(), twin.more[1].text.is_some(), twin == leaf)
+    if let x = &twin.next { print("leaf", x.text.is_some(), x.next.is_some()) }
+    print(twin)
+    print("end")
+}
