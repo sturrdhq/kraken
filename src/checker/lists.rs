@@ -61,11 +61,11 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut value, &arg.value);
             self.check_assignable_type(ty, &mut value, arg.value.span);
             self.consume_value(&value, arg.value.span);
-            stored = Some((value, arg.span));
+            stored = Some((ty, value, arg.span));
         }
         self.unlock_to(locks);
         if let Some(p) = &place {
-            let moving: Vec<&[BorrowEntry]> = stored.iter().map(|(value, _)| &value.borrowed_vars[..]).collect();
+            let moving: Vec<&[BorrowEntry]> = stored.iter().map(|(_, value, _)| &value.borrowed_vars[..]).collect();
             self.check_still_free(p, &moving, false, all_args(args));
         }
 
@@ -75,8 +75,8 @@ impl<'a> FnChecker<'a> {
         let Some(place) = place else {
             return ExprInfo::void();
         };
-        if let Some((value, at)) = stored {
-            self.record_place_write(&place, &value, at, name);
+        if let Some((ty, value, at)) = stored {
+            self.record_place_write(&place, ty, &value, at, name);
         }
         if matches!(op, ListOp::Truncate | ListOp::Clear) {
             let own = (place.kind == PlaceKind::DirectVar && !place.through_ref).then_some(place.root).flatten();
