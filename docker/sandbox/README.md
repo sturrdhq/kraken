@@ -135,4 +135,4 @@ through in one form:
 
 All threads of a job share its limits for memory and CPU time, and a job has the lowest
 priority, so many threads don't take the processor from the server. On the real server, a
-program could have 1,444 waiting tasks at once before its memory was full.
+program could have between 839 and 1,642 waiting tasks at once before its memory was full.
