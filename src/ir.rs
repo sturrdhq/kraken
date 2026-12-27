@@ -796,6 +796,7 @@ pub enum IrInst {
         dst: Option<LocalId>,
         callee: IrCallee,
         args: Vec<LocalId>,
+        at: Span,
     },
     Print {
         args: Vec<(LocalId, Type)>,
@@ -1357,7 +1358,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*flag, "drop_flag", &mut errors);
                         }
                     }
-                    IrInst::Call { dst, args, callee } => {
+                    IrInst::Call { dst, args, callee, .. } => {
                         if let IrCallee::Value(f) | IrCallee::Closure { closure: f, .. } = callee {
                             check_local(*f, "callee", &mut errors);
                         }
@@ -1781,6 +1782,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             callee,
             args,
+            ..
         } => {
             let parts: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
             let callee = match callee {
@@ -4064,7 +4066,7 @@ impl<'a> FnLowerer<'a> {
         let insts = &mut self.blocks[self.cur_bb].insts;
         let at = insts.len().checked_sub(2)?;
         let (dst, text, separator) = match &insts[at] {
-            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args } => (*dst, args[0], Some(args[1])),
+            IrInst::Call { dst: Some(dst), callee: IrCallee::Text(TextOp::Split), args, .. } => (*dst, args[0], Some(args[1])),
             IrInst::StrLines { dst, s, .. } => (*dst, *s, None),
             _ => return None,
         };
@@ -4429,6 +4431,16 @@ impl<'a> FnLowerer<'a> {
                 if t_term && e_term {
                     self.switch_to(merge_bb);
                     self.terminate(IrTerm::Unreachable);
+                    return None;
+                }
+
+                // Two calls without a result.
+                if t_val.is_none() && e_val.is_none() {
+                    for (end, _) in [(t_end_bb, t_term), (e_end_bb, e_term)].iter().filter(|(_, term)| !term) {
+                        self.switch_to(*end);
+                        self.terminate(IrTerm::Jump(merge_bb));
+                    }
+                    self.switch_to(merge_bb);
                     return None;
                 }
 
@@ -5915,7 +5927,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 value = behind;
             }
-            return self.lower_call_of(IrCallee::Value(value), &sig, None, args);
+            return self.lower_call_of(IrCallee::Value(value), &sig, None, args, callee.span);
         }
 
         // 1. Enum variant constructor `Shape.Circle(3.0)`
@@ -5955,7 +5967,7 @@ impl<'a> FnLowerer<'a> {
                 .get(&format!("{tname}.{}", field.name))
                 .cloned()
         {
-            return self.lower_user_call(&sig, None, args);
+            return self.lower_user_call(&sig, None, args, callee.span);
         }
 
         // 3. `char.from(n)` and `str.from_utf8(bytes)`
@@ -5964,7 +5976,7 @@ impl<'a> FnLowerer<'a> {
             && let Some(op) = TextOp::of_type(name)
             && self.lookup_var(name).is_none()
         {
-            return self.lower_text_op(op, None, args);
+            return self.lower_text_op(op, None, args, callee.span);
         }
 
         // 4. Method call `receiver.method(args...)`
@@ -6077,7 +6089,7 @@ impl<'a> FnLowerer<'a> {
             if self.registry.c_functions.contains(fname) {
                 return self.lower_c_call(&sig, args, callee.span);
             }
-            return self.lower_user_call(&sig, None, args);
+            return self.lower_user_call(&sig, None, args, callee.span);
         }
 
         if fname == "assert" {
@@ -6134,8 +6146,9 @@ impl<'a> FnLowerer<'a> {
         sig: &FnSig,
         receiver: Option<LocalId>,
         args: &[CallArg],
+        at: Span,
     ) -> Option<LocalId> {
-        self.lower_call_of(IrCallee::Function(sig.name.clone()), sig, receiver, args)
+        self.lower_call_of(IrCallee::Function(sig.name.clone()), sig, receiver, args, at)
     }
 
     fn lower_call_of(
@@ -6144,6 +6157,7 @@ impl<'a> FnLowerer<'a> {
         sig: &FnSig,
         receiver: Option<LocalId>,
         args: &[CallArg],
+        at: Span,
     ) -> Option<LocalId> {
         let self_count = usize::from(receiver.is_some());
         let mut call_args: Vec<LocalId> = receiver.into_iter().collect();
@@ -6171,6 +6185,7 @@ impl<'a> FnLowerer<'a> {
             dst,
             callee,
             args: call_args,
+            at,
         });
         if let Some(d) = dst {
             self.register_temp(d);
@@ -6196,19 +6211,19 @@ impl<'a> FnLowerer<'a> {
         let callee = IrCallee::Function(sig.name.clone());
         let pointer = match &sig.return_type {
             Type::Void => {
-                self.emit(IrInst::Call { dst: None, callee, args });
+                self.emit(IrInst::Call { dst: None, callee, args, at });
                 return None;
             }
             pointer @ Type::CPtr { .. } => pointer.clone(),
             ty => {
                 let dst = self.new_local("_c", ty.clone());
-                self.emit(IrInst::Call { dst: Some(dst), callee, args });
+                self.emit(IrInst::Call { dst: Some(dst), callee, args, at });
                 return Some(dst);
             }
         };
         let opt_ty = Type::Optional(Box::new(pointer.clone()));
         let given = self.new_local("_c", opt_ty.clone());
-        self.emit(IrInst::Call { dst: Some(given), callee, args });
+        self.emit(IrInst::Call { dst: Some(given), callee, args, at });
         let cond = self.new_local("_c_some", Type::Bool);
         self.emit(IrInst::IsSome { dst: cond, opt: given, opt_ty: opt_ty.clone() });
         let (some_bb, none_bb) = (self.new_block(), self.new_block());
@@ -6333,7 +6348,7 @@ impl<'a> FnLowerer<'a> {
         }
         let result = inside.fn_result_type();
         let dst = (result != Type::Void).then(|| inside.new_local("_call", result));
-        inside.emit(IrInst::Call { dst, callee, args });
+        inside.emit(IrInst::Call { dst, callee, args, at: Span::default() });
         inside.terminate(IrTerm::Return(dst));
         self.make_closure(inside, &captured, Type::make_ref(false, Type::Fn(Box::new(f.clone()))))
     }
@@ -6378,7 +6393,7 @@ impl<'a> FnLowerer<'a> {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
             let sig = self.registry.method(&ty, &method.name).cloned()?;
             let receiver = self.lower_receiver(&sig, object, place, ty)?;
-            return self.lower_user_call(&sig, Some(receiver), args);
+            return self.lower_user_call(&sig, Some(receiver), args, method.span);
         }
         // `text.split(",")`
         if let Some(op) = TextOp::method(&method.name)
@@ -6386,7 +6401,7 @@ impl<'a> FnLowerer<'a> {
         {
             let (place, ty, _) = self.lower_place_with_ty(object)?;
             let text = self.lower_text(op.changes(), place, ty);
-            return self.lower_text_op(op, Some(text), args);
+            return self.lower_text_op(op, Some(text), args, method.span);
         }
         if (!is_place_expr(object) || self.is_value_of_type(object)) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
@@ -6395,11 +6410,11 @@ impl<'a> FnLowerer<'a> {
                 && ty.behind_pointers().is_text()
             {
                 let text = self.lower_text(op.changes(), IrPlace::Local(value), ty);
-                return self.lower_text_op(op, Some(text), args);
+                return self.lower_text_op(op, Some(text), args, method.span);
             }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
                 let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
-                return self.lower_user_call(&sig, Some(receiver), args);
+                return self.lower_user_call(&sig, Some(receiver), args, method.span);
             }
             return self.lower_builtin_method(object, Some(value), method, args);
         }
@@ -6423,7 +6438,7 @@ impl<'a> FnLowerer<'a> {
         TextOp::method(name).is_some() || self.registry.has_method_named(name)
     }
 
-    fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
+    fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg], at: Span) -> Option<LocalId> {
         // `out.push_str(f"{x}")` needs no text of its own for `f"{x}"`.
         if let (TextOp::PushStr, Some(out), [CallArg { value, .. }]) = (op, text, args)
             && let ExprKind::Format(parts) = &value.kind
@@ -6434,14 +6449,14 @@ impl<'a> FnLowerer<'a> {
                 let made = self.lower_steps(parts, Printed::No);
                 let view = self.new_local("_sview", Type::StrView);
                 self.emit(IrInst::StrAsView { dst: view, str_val: made, is_ref: false });
-                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view] });
+                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view], at });
                 self.drop_temp_now(made);
                 return None;
             }
             self.emit(IrInst::AddFormat { text: out, parts, printed: Printed::No });
             return None;
         }
-        self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
+        self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args, at)
     }
 
     /// The text at `place` or behind its pointers, as a `&str`, or as a `&mut str` for something that `changes` it.
@@ -10175,6 +10190,10 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
+        TypeKind::Fails { ok, err } => Type::Fallible {
+            ok: Box::new(resolve_type_for_ir(registry, ok, _diags)),
+            err: Box::new(resolve_type_for_ir(registry, err, _diags)),
+        },
         TypeKind::Fn(f) => {
             let mut part = |ty: &TypeExpr| resolve_type_for_ir(registry, ty, _diags);
             let params = f.params.iter().map(|p| part(&p.ty)).collect();

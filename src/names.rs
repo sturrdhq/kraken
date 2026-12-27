@@ -1011,7 +1011,7 @@ impl Names<'_> {
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
             | TypeKind::Optional(inner) => return self.check_shown(inner, place),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.check_shown(k, place);
                 return self.check_shown(v, place);
             }
@@ -1101,7 +1101,7 @@ impl Names<'_> {
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => self.type_expr(inner),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.type_expr(k);
                 self.type_expr(v);
             }

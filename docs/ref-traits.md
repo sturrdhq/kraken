@@ -536,5 +536,5 @@ fn main() {
 
 ## Not there yet
 
-- Type parameters for a trait itself, such as `trait From[T]`
+- Type parameters for a trait of your own, such as `trait Into[T]`. Only [`From`](ref-errors.md#to-another-type-of-error) of the library has one
 - Traits that change `==`, `<`, the keys of a map, and loops. For `==` and loops, there are [`equals`](ref-methods.md#equals) and [`next`](ref-iterators.md)

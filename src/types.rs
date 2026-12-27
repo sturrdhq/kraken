@@ -229,6 +229,9 @@ pub enum Type {
     Error,
 }
 
+/// The type of a started task. It is the only one that can stand for `void`, and for something that fails.
+pub const TASK: &str = "std/sync::Task";
+
 /// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
 /// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.
 pub fn is_view(ty: &Type) -> bool {
@@ -300,6 +303,15 @@ impl Type {
             ty = inner;
         }
         ty
+    }
+
+    /// The values that something with this result gives: `int` and `str` for `int fails str`, and nothing for `void`.
+    pub fn results(&self) -> impl Iterator<Item = &Type> {
+        let (ok, err) = match self {
+            Type::Fallible { ok, err } => (&**ok, Some(&**err)),
+            ty => (ty, None),
+        };
+        std::iter::once(ok).chain(err).filter(|ty| **ty != Type::Void)
     }
 
     /// True for `&(T?)`, also through several pointers.
@@ -2888,6 +2900,38 @@ impl TypeRegistry {
     }
 
     /// The name of the struct or enum `ty`, looking through pointers.
+    /// What a task gives: `int` for `sync.Task[int]`. None if this is no task.
+    pub fn result_of_task(&self, ty: &Type) -> Option<&Type> {
+        let Type::Struct(name) = ty else {
+            return None;
+        };
+        let (template, args) = self.instances.get(name)?;
+        (template == TASK).then(|| &args[0])
+    }
+
+    /// The error that a task in a value of the type `ty` can fail with. It gets lost with the value.
+    pub fn error_of_task_in<'t>(&'t self, ty: &'t Type) -> Option<&'t Type> {
+        let mut seen = HashSet::new();
+        let mut parts = vec![ty];
+        while let Some(ty) = parts.pop() {
+            match (ty, self.result_of_task(ty)) {
+                (_, Some(Type::Fallible { err, .. })) => return Some(err),
+                (_, Some(result)) => parts.push(result),
+                (Type::List(item) | Type::Array(item, _) | Type::Optional(item), _) => parts.push(item),
+                (Type::Map(key, value), _) => parts.extend([&**key, &**value]),
+                (Type::Struct(name), _) if seen.insert(name) => {
+                    parts.extend(self.structs.get(name).into_iter().flat_map(|def| &def.fields).map(|(_, ty, _)| ty));
+                }
+                (Type::Enum(name), _) if seen.insert(name) => {
+                    let variants = self.enums.get(name).into_iter().flat_map(|def| &def.variants);
+                    parts.extend(variants.flat_map(|variant| &variant.fields).map(|(_, ty, _)| ty));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn named(ty: &Type) -> Option<&str> {
         let mut base = ty;
         while let Type::Ref { inner, .. } = base {

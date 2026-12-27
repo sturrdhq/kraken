@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache;
+use crate::calls::{self, Caller, Known, Pieces, Table};
+use crate::clang::clang;
 use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
@@ -116,23 +118,21 @@ pub fn emit_c_with_overflow(
     registry: &TypeRegistry,
     check_overflow: bool,
 ) -> String {
-    let slots = OnceCell::new();
-    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, false);
-    cg.generate();
-    cg.out
+    emit_program(module, registry, check_overflow, false).0
 }
 
-/// Emits a self-contained C11 test-runner translation unit that dispatches `module.tests` by index
-/// passed as `argv[1]`, ignoring any user `fn main()`.
-pub fn emit_c_tests(
+/// Emits a program in one file and says which functions it has. With `test_mode`, it runs the test with the number
+/// in `argv[1]` instead of `fn main()`.
+pub(crate) fn emit_program(
     module: &IrModule,
     registry: &TypeRegistry,
     check_overflow: bool,
-) -> String {
+    test_mode: bool,
+) -> (String, Vec<Caller>) {
     let slots = OnceCell::new();
-    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, true);
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.generate();
-    cg.out
+    (cg.out, cg.callers)
 }
 
 /// At the start of a program where a crash closes what its task owned. Without `-fexceptions`, a crash would close
@@ -151,6 +151,7 @@ pub(crate) struct ShardedC {
     pub user_shards: Vec<String>,
     /// Where each check is in the source. It is on its own, because it changes with every new line.
     pub checks_shard: String,
+    pub callers: Vec<Caller>,
     pub uses_tasks: bool,
     /// A crash ends only its task, and closes what the task owned.
     pub cleans_up: bool,
@@ -209,7 +210,7 @@ fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
 pub(crate) fn clang_version_string() -> Result<&'static str, String> {
     static VERSION: OnceLock<Result<String, String>> = OnceLock::new();
     let res = VERSION.get_or_init(|| {
-        let out = Command::new("clang")
+        let out = clang()
             .arg("--version")
             .output()
             .map_err(|e| format!("failed to invoke `clang --version`: {e}"))?;
@@ -271,7 +272,7 @@ pub(crate) fn cached_sqlite_object(
         )
     })?;
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(crate::runtime::sqlite::FLAGS);
     if !release {
         cmd.arg("-g");
@@ -325,7 +326,8 @@ pub(crate) fn c_flags(werror: bool) -> Vec<&'static str> {
     flags
 }
 
-/// Compiles generated C11 source into a native executable using `clang`.
+/// Compiles generated C11 source into a native executable using `clang`. With `known`, a crash of the program can say
+/// which functions led to it.
 pub fn compile_c(
     c_source: &str,
     out_bin: &Path,
@@ -333,6 +335,7 @@ pub fn compile_c(
     werror: bool,
     c_parts: &CParts,
     cpu: &Cpu,
+    known: Option<Known>,
 ) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
@@ -359,17 +362,27 @@ pub fn compile_c(
         .unwrap_or(0);
     // Two threads can read the same time, so the count keeps their files apart.
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}.c"));
+    let temporary = |end: &str| std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}.{end}"));
+    let c_path = temporary("c");
     fs::write(&c_path, c_source)
         .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
+    struct Cleanup(Vec<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let mut files = Cleanup(vec![c_path.clone()]);
 
-    let mut cmd = Command::new("clang");
+    let mut cmd = clang();
     cmd.args(c_flags(werror));
     if release {
         cmd.args(parallel_build::FAST);
         cmd.args(cpu.flags());
     } else {
-        cmd.arg("-O0").arg("-g");
+        cmd.arg("-O0").arg(parallel_build::DEBUG);
     }
     if c_source.contains(CLEANS_UP) {
         cmd.args(parallel_build::CLEANS_UP_FLAGS);
@@ -379,10 +392,33 @@ pub fn compile_c(
     // thread's data. On macOS clang always checks.
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
+    let mut table = None;
+    // Without a cache folder, the program still works.
+    let calls_object = known.and_then(|_| parallel_build::cached_calls_object(&cache::folder().ok()?, c_source.contains(CLEANS_UP)).ok());
+    if let (Some(known), Some(calls_object)) = (known, &calls_object) {
+        // What the table needs is only in the object file.
+        let object = temporary("o");
+        files.0.push(object.clone());
+        if release {
+            cmd.args(calls::DESCRIBE);
+        }
+        run_clang(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
+        // With `-O3`, the linker on macOS would put equal functions together, and the list could show the name of the
+        // wrong one.
+        cmd = clang();
+        if let Some(pieces) = Pieces::read(&object, c_source) {
+            let file = temporary("calls");
+            files.0.push(file.clone());
+            table = Table::new(&[pieces], known).link(&file, &mut cmd);
+        }
+        cmd.arg(&object).arg(calls_object);
+    } else {
+        cmd.arg(&c_path);
+    }
     if release {
         cmd.args(parallel_build::release_link_flags(c_parts));
     }
-    cmd.arg("-o").arg(out_bin).arg(&c_path);
+    cmd.arg("-o").arg(out_bin);
     if let Some(obj) = &sqlite_obj {
         cmd.arg(obj);
     }
@@ -407,10 +443,19 @@ pub fn compile_c(
         }
     }
 
-    let output = cmd.output();
-    let _ = fs::remove_file(&c_path);
+    run_clang(&mut cmd)?;
+    if let Some(table) = table {
+        table.finish(out_bin);
+    }
+    // clang does this itself if it makes the program from the C code in one step.
+    if cfg!(target_os = "macos") && !release && calls_object.is_some() {
+        parallel_build::keep_debug_info(out_bin)?;
+    }
+    Ok(())
+}
 
-    let output = output.map_err(|e| format!("failed to invoke `clang`: {e}"))?;
+fn run_clang(clang: &mut Command) -> Result<(), String> {
+    let output = clang.output().map_err(|e| format!("failed to invoke `clang`: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("`clang` failed:\n{stderr}"));
@@ -527,6 +572,9 @@ struct CGenerator<'a> {
     checks_of: String,
     /// The checks of the functions that are done.
     all_checks: Vec<(String, Vec<Span>)>,
+    /// The calls in the function that is being written, and the functions that are done, with theirs.
+    calls: RefCell<Vec<Span>>,
+    callers: Vec<Caller>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// If the C code goes into several files, the functions that only one of them uses.
@@ -697,6 +745,8 @@ impl<'a> CGenerator<'a> {
             checks: RefCell::default(),
             checks_of: String::new(),
             all_checks: Vec::new(),
+            calls: RefCell::default(),
+            callers: Vec::new(),
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
@@ -1039,6 +1089,7 @@ impl<'a> CGenerator<'a> {
             std_main_shard,
             user_shards,
             checks_shard,
+            callers: std::mem::take(&mut self.callers),
             uses_tasks: uses_sync,
             cleans_up: self.crashes.is_some(),
             uses_net,
@@ -1746,12 +1797,19 @@ impl<'a> CGenerator<'a> {
             let Some((template, args)) = self.registry.instances.get(&s.name) else {
                 continue;
             };
-            if template != "std/sync::Mutex" {
-                continue;
-            }
             let Some(elem_ty) = args.first() else {
                 continue;
             };
+            if template == "std/sync::Task" {
+                let m = self.mangle(elem_ty);
+                let result = if *elem_ty == Type::Void { String::new() } else { format!(" {} result;", self.c_type(elem_ty)) };
+                writeln!(self.out, "typedef struct KrTaskOf_{m} {{ KrJoin join;{result} }} KrTaskOf_{m};").unwrap();
+                emitted.insert(format!("task {m}"));
+                continue;
+            }
+            if template != "std/sync::Mutex" {
+                continue;
+            }
             let m = self.mangle(elem_ty);
             if !emitted.insert(m.clone()) {
                 continue;
@@ -6394,6 +6452,15 @@ impl<'a> CGenerator<'a> {
         format!("&kr_at_{}[{number}]", self.checks_of)
     }
 
+    /// Goes in front of a call, for the list of functions that a crash shows. `calls.rs` reads it.
+    ///
+    /// It is only a number for the same reason as in `at`.
+    fn call_at(&self, at: Span) -> String {
+        let mut calls = self.calls.borrow_mut();
+        calls.push(at);
+        calls::mark(calls.len())
+    }
+
     /// The tables with the places of all checks.
     fn emit_checks(&mut self) {
         let sources = &self.module.sources;
@@ -7235,7 +7302,10 @@ impl<'a> CGenerator<'a> {
         self.addr_taken.clear();
         self.const_ints.clear();
 
+        let test = f.name.strip_prefix("test#").and_then(|number| self.module.tests.get(number.parse::<usize>().ok()?));
+        let name = test.map_or_else(|| calls::shown_name(&f.name), |test| format!("test \"{}\"", test.name));
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
+        self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take() });
         if !checks.is_empty() {
             checks.sort_by_key(|(_, number)| *number);
             self.all_checks.push((cname, checks.into_iter().map(|(at, _)| at).collect()));
@@ -8703,8 +8773,8 @@ impl<'a> CGenerator<'a> {
                 let at = self.at(*at);
                 writeln!(self.out, "    kr_panic_at(\"{message}\", {at});").unwrap();
             }
-            IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
-            IrInst::Call { dst, callee, args } => {
+            IrInst::Call { dst, callee: IrCallee::Text(op), args, .. } => self.emit_text_op(*dst, *op, args),
+            IrInst::Call { dst, callee, args, at } => {
                 let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
@@ -8729,10 +8799,10 @@ impl<'a> CGenerator<'a> {
                     if let Some(d) = dst.filter(|d| self.declared_later.contains(d)) {
                         writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
                     }
-                    writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}code(v{value}{parts}); }}").unwrap();
+                    writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}{}code(v{value}{parts}); }}", self.call_at(*at)).unwrap();
                     return;
                 }
-                let call = format!("{callee}({})", parts.join(", "));
+                let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
                 match dst {
                     Some(d) if self.declared_later.contains(d) => {
                         writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
@@ -9719,11 +9789,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         // Spawn helpers need a file-scope args struct and trampoline emitted right before the function.
         if matches!(
             template,
-            "std/sync::spawn"
+            "std/sync::spawn_only"
                 | "std/sync::spawn1"
                 | "std/sync::spawn2"
                 | "std/sync::spawn3"
-                | "std/sync::spawn_os"
+                | "std/sync::spawn_os_only"
                 | "std/sync::spawn_os1"
                 | "std/sync::spawn_os2"
                 | "std/sync::spawn_os3"
@@ -9765,6 +9835,40 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                  }}\n",
                 self.fn_sig_string(f),
                 init_vals.join(", ")
+            )
+            .unwrap();
+            return true;
+        }
+
+        // The result goes into a block that the task and whoever waits for it share.
+        if matches!(template, "std/sync::spawn" | "std/sync::spawn_os") {
+            let elem_ty = self.sync_owner_elem_type(f, true).expect("the result of a task");
+            let (cname, m) = (c_fn_name(&f.name), self.mangle(&elem_ty));
+            let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
+            let fn_ct = self.c_type(&f.params[0].2);
+            let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
+            let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            writeln!(
+                self.out,
+                "typedef struct _KrSpawnArgs_{cname} {{ KrTaskOf_{m}* join; {fn_ct} fn; }} _KrSpawnArgs_{cname};
+KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
+    _KrSpawnArgs_{cname} a;
+    memcpy(&a, _raw, sizeof(a));
+    __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
+    {result}a.fn();
+    here.join = NULL;
+    if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
+{}        kr_free(a.join, sizeof(*a.join));
+    }}
+}}
+{} {{
+    _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
+    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a));
+    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
+}}\n",
+                drop_result.unwrap_or_default(),
+                self.fn_sig_string(f),
+                p(0),
             )
             .unwrap();
             return true;
@@ -11351,6 +11455,41 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
 {drop_val}        kr_mutex_drop(&_b->lock);
         kr_shared_free(_b, sizeof(KrMBox_{m}));
     }}",
+                    p(0)
+                )
+            }
+
+            "std/sync::Task.wait" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Task[T].wait elem type");
+                let m = self.mangle(&elem_ty);
+                let (declare, take, give) = match &elem_ty {
+                    Type::Void => (String::new(), "", ""),
+                    ty => (format!("    {} _res;\n", self.c_type(ty)), "    if (_done) _res = _t->result;\n", "\n    return _res;"),
+                };
+                format!(
+                    "\
+    KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{}.f_raw;
+{declare}    bool _done = kr_join_wait(&_t->join);
+{take}    kr_free(_t, sizeof(*_t));
+    if (!_done) kr_panic(\"the task that this waits for has crashed\");{give}",
+                    p(0)
+                )
+            }
+            "std/sync::Task.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Task[T].close elem type");
+                let m = self.mangle(&elem_ty);
+                let drop_result = self
+                    .emit_drop_call(&elem_ty, "&_t->result")
+                    .map(|d| format!("    if (_before == KR_JOIN_DONE) {d};\n"))
+                    .unwrap_or_default();
+                format!(
+                    "\
+    KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_t == NULL) return;
+    uintptr_t _before = kr_join_leave(&_t->join);
+    if (_before == KR_JOIN_RUNS) return;
+{drop_result}    kr_free(_t, sizeof(*_t));",
                     p(0)
                 )
             }
@@ -13266,7 +13405,7 @@ fn classify_inst_for_hoist(
                 disq!(*m);
             }
         }
-        IrInst::Call { dst, callee, args } => {
+        IrInst::Call { dst, callee, args, .. } => {
             if let Some(d) = dst {
                 disq!(*d);
             }
@@ -15232,7 +15371,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
             "kraken_test_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, true, true, &CParts::default(), &Cpu::default())
+        compile_c(&c_src, &bin, true, true, &CParts::default(), &Cpu::default(), None)
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let mut cmd = Command::new(&bin);
@@ -17331,7 +17470,7 @@ beta-long-str gamma-long-str alpha-long-str\n\
             "kraken_ovf_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, release, true, &CParts::default(), &Cpu::default())
+        compile_c(&c_src, &bin, release, true, &CParts::default(), &Cpu::default(), None)
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let out = Command::new(&bin).output().expect("failed to execute native Kraken binary");
