@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
+use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
 use crate::codegen_c::{
     self, PRINT_QUOTED_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
@@ -24,6 +25,7 @@ use crate::codegen_c::{
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::span::SourceFile;
 use crate::types::TypeRegistry;
 
 /// Minimum non-runtime function count before engaging sharded parallel compilation.
@@ -128,12 +130,9 @@ fn build_native_with_stats(
     cache_root_override: Option<&Path>,
 ) -> Result<BuildStats, String> {
     if !should_shard(module) {
-        let c_src = if test_mode {
-            codegen_c::emit_c_tests(module, registry, check_overflow)
-        } else {
-            codegen_c::emit_c_with_overflow(module, registry, check_overflow)
-        };
-        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts)?;
+        let (c_src, callers) = codegen_c::emit_program(module, registry, check_overflow, test_mode);
+        let known = Known { callers: &callers, sources: &module.sources };
+        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts, Some(known))?;
         return Ok(BuildStats {
             sharded: false,
             total_shards: 1,
@@ -159,7 +158,7 @@ fn build_native_with_stats(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, out_bin, release, werror, c_parts, &cache_root)
+    compile_sharded(&sharded, &module.sources, out_bin, release, werror, c_parts, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -270,6 +269,9 @@ fn make_tls_library_once(
 const DROP_UNUSED: &str =
     if cfg!(target_os = "macos") { "-Wl,-dead_strip" } else { "-Wl,--gc-sections" };
 
+/// Leaves out what `calls::DESCRIBE` is for.
+const NO_DEBUG_INFO: &str = "-Wl,-S";
+
 /// On macOS, a program has a list of the names of all its functions for others, as a library has. Linux only does
 /// that when asked. This leaves the list empty. `-no_exported_symbols` does the same, but only since Xcode 14.
 const NO_NAMES: &[&str] =
@@ -279,7 +281,7 @@ const NO_NAMES: &[&str] =
 /// for functions of the program by their names. So a program with C parts keeps the list.
 pub(crate) fn release_link_flags(c_parts: &CParts) -> Vec<&'static str> {
     let no_names = if c_parts.is_empty() { NO_NAMES } else { &[] };
-    [&[DROP_UNUSED], no_names].concat()
+    [&[DROP_UNUSED, NO_DEBUG_INFO], no_names].concat()
 }
 
 /// For each file, so that the linker can drop single functions. On macOS it always can.
@@ -293,6 +295,18 @@ pub(crate) const APART: &[&str] =
 /// also out of loops, and each round then has two jumps more. Without that, the code of most programs changes by less
 /// than 1%. In small ones it can be 4% bigger.
 pub(crate) const FAST: [&str; 3] = ["-O3", "-fno-math-errno", "-mno-outline"];
+
+/// For a debugger, in a debug build. `calls.rs` reads version 4 too.
+pub(crate) const DEBUG: &str = "-gdwarf-4";
+
+/// On macOS, what a debugger needs stays in the object files. This puts it next to the program.
+pub(crate) fn keep_debug_info(program: &Path) -> Result<(), String> {
+    let mut to = program.as_os_str().to_owned();
+    to.push(".dSYM");
+    let out = Command::new("dsymutil").arg(program).arg("-o").arg(to).output();
+    let out = out.map_err(|err| format!("could not run `dsymutil`: {}", why(&err)))?;
+    if out.status.success() { Ok(()) } else { Err(format!("`dsymutil` failed:\n{}", String::from_utf8_lossy(&out.stderr))) }
+}
 
 /// For a program where a crash closes what its task owned.
 pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
@@ -308,9 +322,10 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
     if release {
         flags.extend(FAST);
         flags.extend(APART);
+        flags.extend(calls::DESCRIBE);
     } else {
         flags.push("-O0");
-        flags.push("-g");
+        flags.push(DEBUG);
     }
     if cleans_up {
         flags.extend(CLEANS_UP_FLAGS);
@@ -328,7 +343,7 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'
     } else {
         // Keep the shared runtime fast while retaining debug symbols in debug builds.
         flags.push("-O2");
-        flags.push("-g");
+        flags.push(DEBUG);
     }
     if cleans_up {
         flags.extend(CLEANS_UP_FLAGS);
@@ -673,8 +688,22 @@ fn is_separate(label: &str) -> bool {
     matches!(label, "std_main" | "checks")
 }
 
+/// The pieces of machine code in an object file of the cache. They are in the cache too.
+fn cached_pieces(object: &Path, c: &str) -> Option<Pieces> {
+    let kept = object.with_extension("calls");
+    if cache::has(&kept)
+        && let Some(pieces) = fs::read_to_string(&kept).ok().and_then(|text| Pieces::from_text(&text))
+    {
+        return Some(pieces);
+    }
+    let pieces = Pieces::read(object, c)?;
+    let _ = fs::write(&kept, pieces.to_text());
+    Some(pieces)
+}
+
 fn compile_sharded(
     sharded: &codegen_c::ShardedC,
+    sources: &[(SourceFile, usize)],
     out_bin: &Path,
     release: bool,
     werror: bool,
@@ -988,6 +1017,11 @@ fn compile_sharded(
 
     // Final link step: invoke clang once over all cached/compiled `.o` files.
     let mut link = Command::new("clang");
+    let pieces: Vec<Pieces> =
+        shard_obj_paths.iter().zip(&shard_sources).filter_map(|(object, (_, c))| cached_pieces(object, c)).collect();
+    let known = Known { callers: &sharded.callers, sources };
+    let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let calls = Table::new(&pieces, known).link(&table, &mut link);
     if release {
         link.args(release_link_flags(c_parts));
     }
@@ -1019,10 +1053,15 @@ fn compile_sharded(
 
     let out = link
         .output()
-        .map_err(|e| clang_not_run(&e))?;
+        .map_err(|e| clang_not_run(&e));
+    let _ = fs::remove_file(&table);
+    let out = out?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`clang` failed:\n{stderr}"));
+    }
+    if let Some(calls) = calls {
+        calls.finish(out_bin);
     }
 
     Ok(BuildStats {
@@ -1843,7 +1882,7 @@ impl Sha256 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -2325,7 +2364,7 @@ fn main() {
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &CParts::default(), &root).unwrap();
+            compile_sharded(&sharded, &module.sources, &large, release, true, &CParts::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);
