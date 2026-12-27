@@ -64,8 +64,8 @@ struct Name {
 }
 
 fn main() {
-    let a = Name(text: str("Ada"))
-    let b = Name(text: str("ADA"))
+    let a = Name(text: "Ada")
+    let b = Name(text: "ADA")
     print(a == b, a != b, [a.copy()] == [b.copy()])
 }
 //> true false true

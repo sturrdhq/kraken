@@ -17,6 +17,7 @@ for name in ["Ada", "Grace"] {
 | `for i in 0..n` | The next number, up to `n - 1` |
 | `for x in &list`, `for x in list` | A `&T`, or a copy for small values such as `int` |
 | `for x in &mut list` | A `&mut T` |
+| [`for i, x in list`](#count-the-items) | The number of the item, from 0, and the item |
 | `for key in &map` | The key |
 | `for key, value in &map` | The key and the value |
 | `for key, value in &mut map` | The key, and a `&mut V` |
@@ -34,14 +35,40 @@ let mut sum = 0
 for i in 1..5 { sum += i }
 print(sum)
 
-let xs = ["a", "b"]
-for i in 0..xs.len() { print(i, xs[i]) }
+for i in 0..3 { print(i) }
 //> 10
-//> 0 a
-//> 1 b
+//> 0
+//> 1
+//> 2
 ```
 
 There is no form for other steps or for going down. Use `while`, or calculate inside the loop: `let i = n - 1 - k`.
+
+## Count the items
+
+With two names, the first one is the number of the item. It starts at 0:
+
+```kraken body
+let names = ["Ada", "Alan"]
+for i, name in names { print(i, name) }
+
+let mut points = [5, 5, 5]
+for i, p in &mut points { *p += i as int }
+print(points)
+
+for i, line in "one\ntwo".lines() { print(i + 1, line) }
+//> 0 Ada
+//> 1 Alan
+//> [5, 6, 7]
+//> 1 one
+//> 2 two
+```
+
+- It works for lists, arrays, [parts of a list](ref-list-parts.md), the parts of a text from `lines` and `split`, and [iterators](ref-iterators.md).
+- `i` is a `usize`, as `len()` is. For an `int`, write `i as int`.
+- It counts every item, also after a `continue`. It costs nothing.
+- For a map, the first name is the key.
+- A loop over the characters of a text can't count, because it could mean the character or the byte. The same goes for `tree.iter()` of a `BTreeMap`, where the first name could mean the key. Use a variable of your own there.
 
 ## Collections
 

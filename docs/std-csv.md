@@ -12,7 +12,7 @@ fn main() {
         print(err.to_text())
         return
     }
-    table.add([str("Grace"), str("said \"hi\"")]) else _ { return }
+    table.add(["Grace", "said \"hi\""]) else _ { return }
 
     print(table.rows().len(), table.get(0, "note") else "", table.get(1, "name") else "")
     print(table.to_text_with(Delimiter.Semicolon).trim())

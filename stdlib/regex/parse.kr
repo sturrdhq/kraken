@@ -3,7 +3,11 @@ pub struct ParseError {
     pub message: str
     pub column: int
 
-    pub fn to_text(&self) -> str { return f"column {self.column}: {self.message}" }
+    pub fn to_text(&self) -> str { return self.string() }
+}
+
+impl Debug for ParseError {
+    fn string(&self) -> str { return f"column {self.column}: {self.message}" }
 }
 
 /// How often something can be repeated with a count such as `{2,5}`.

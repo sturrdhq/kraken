@@ -115,7 +115,7 @@ fn shout(place: &mut (User?)) {
 }
 
 fn main() {
-    let mut guest: User? = User(name: str("Ada"))
+    let mut guest: User? = User(name: "Ada")
     shout(&mut guest)
     print(length(&guest))
 }
@@ -162,7 +162,7 @@ A function can have both: `fn load(id: int) -> User? fails str`. The [error](ref
 
 ```kraken
 fn load(id: int) -> int? fails str {
-    if id < 0 { fail str("a negative id") }
+    if id < 0 { fail "a negative id" }
     return id == 0 ? none : id * 10
 }
 

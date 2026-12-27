@@ -6,7 +6,7 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES,
+    Closing, Conversion, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES,
     REPLACE, StructDef, TextOp, Type, TypeRegistry, VariantDef, has_unknown_ty, is_view, item_expected,
     pointee_expected,
 };
@@ -44,7 +44,7 @@ use decls::wrong_map_key;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
-pub(crate) use generics::replace_self;
+pub(crate) use generics::{replace_self, type_to_expr};
 pub(crate) use json::{has_halves, is_codable};
 pub(crate) use json_own::functions_of as json_functions_of;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
@@ -738,6 +738,7 @@ struct RemainingScope<'a> {
     loop_stmts: Option<&'a [Stmt]>,
     loop_cond: Option<&'a Expr>,
     /// True for the body of a closure. A `return` in it ends one round, and what comes after the closure still runs.
+    /// So whoever follows a `Jump::Return` from the inner scopes to the outer ones has to stop here.
     is_closure: bool,
 }
 
