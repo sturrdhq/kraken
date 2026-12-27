@@ -35,10 +35,19 @@ const RULES: &[&str] = &[
 /// What clang calls the check that a function has no result.
 pub const NO_RESULT: &str = "kraken-no-result";
 
+/// What helps with a function that Kraken can't call.
+const OWN_FUNCTION: &str =
+    "write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names";
+
+/// What clang calls the check that a header says which parameters a function has.
+const NO_PARAMETERS: &str = "kraken-no-parameters";
+
 /// The C blocks of one Kraken file.
 pub struct CFile<'a> {
     /// The folder of the Kraken file.
     folder: PathBuf,
+    /// The `extern` blocks as they are written.
+    written: Vec<&'a str>,
     headers: Vec<&'a Ident>,
     structs: Vec<&'a StructDecl>,
     functions: Vec<Function<'a>>,
@@ -116,6 +125,10 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
         let blocks: Vec<&ExternDecl> = blocks_of(&file.program.items).collect();
         let mut found = CFile {
             folder: file.path.parent().unwrap_or(&file.path).to_path_buf(),
+            written: blocks
+                .iter()
+                .map(|b| &file.source.src[b.span.start - file.start..b.span.end - file.start])
+                .collect(),
             headers: blocks.iter().map(|block| &block.header).collect(),
             structs: Vec::new(),
             functions: Vec::new(),
@@ -164,7 +177,7 @@ impl CFile<'_> {
         flags.extend(["-O2", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics"].map(str::to_string));
         let mut guesses = Guesses::default();
         let mut lines = self.lines(&guesses);
-        let object = Object::new(&flags, &lines.text)?;
+        let object = Object::new(&flags, &self.key(&lines.text))?;
         if let Some(path) = object.find() {
             return Ok(path);
         }
@@ -185,6 +198,18 @@ impl CFile<'_> {
             }
             lines = self.lines(&guesses);
         }
+    }
+
+    /// Everything in the project that decides what the object is. `text` is the C file with the first guesses. That isn't
+    /// enough, because a guess can stand for several types in Kraken. So the whole declarations belong to it, as they are
+    /// written, and the types that the names in them mean. And another version of Kraken may check more.
+    fn key(&self, text: &str) -> String {
+        let mut key = format!("{}\n{text}\n{}", env!("CARGO_PKG_VERSION"), self.written.join("\n"));
+        for sig in self.functions.iter().map(|f| f.sig) {
+            let params = sig.params.iter().map(|(_, ty, _)| ty);
+            params.chain([&sig.return_type]).for_each(|ty| write!(key, "\n{ty:?}").unwrap());
+        }
+        key
     }
 
     fn include(&self, lines: &mut Lines) {
@@ -434,8 +459,30 @@ impl Function<'_> {
         lines.add(Some(Place::Function(i)), ");");
         lines.add(None, &if has_result { format!("return ({result})r; }}") } else { "}".to_string() });
         for (k, callback) in self.callbacks.iter().enumerate() {
-            if let (Some(callback), Some(c)) = (callback, guesses.called.get(&(i, k))) {
-                callback.add_checks(lines, i, k, c, guesses);
+            match (callback, guesses.called.get(&(i, k))) {
+                (Some(callback), Some(c)) => callback.add_checks(lines, i, k, c, guesses),
+                (Some(_), None) => {
+                    // C can take a pointer as a `void *` or a `bool`, and clang says nothing. But a struct only fits a `...`,
+                    // which has no type to compare with. An old `int f();` takes a struct as well, and that is the only
+                    // kind of function that has the type of one with this parameter.
+                    let of_struct = format!("__typeof__({name}), __typeof__({name}(");
+                    let (start, end) = match guesses.macros.contains(&i) {
+                        true => (format!("(void){name}("), ");".to_string()),
+                        false => (
+                            format!("_Static_assert(!__builtin_types_compatible_p({of_struct}"),
+                            format!("))(struct kr_unknown)), \"{NO_PARAMETERS}\");"),
+                        ),
+                    };
+                    lines.add(None, &format!("__attribute__((unused)) static void kr_takes_{i}_{k}({params}) {{"));
+                    lines.add(None, "struct kr_unknown { int i; } any = {0}; (void)any;");
+                    lines.add(Some(Place::Function(i)), &start);
+                    for (j, arg) in args.iter().enumerate() {
+                        let comma = if j + 1 < args.len() { "," } else { "" };
+                        lines.add(Some(Place::Param(i, j)), &format!("{}{comma}", if j == k { "any" } else { arg }));
+                    }
+                    lines.add(Some(Place::Function(i)), &format!("{end} }}"));
+                }
+                (None, _) => {}
             }
         }
     }
@@ -469,6 +516,17 @@ impl Function<'_> {
         }
         let title = format!("`{}` is different in \"{}\"", name.name, self.header.name);
         let start = |span: Span| Diagnostic::error(title.clone(), span).with_code("c-declaration");
+        // An old `int f();`, or a macro that takes anything.
+        let is_macro = guesses.macros.contains(&i);
+        let is_unknown =
+            |error: &&CError| error.message.contains(NO_PARAMETERS) || is_macro && error.message.contains("kr_unknown");
+        if errors.iter().any(is_unknown) {
+            let title = format!("\"{}\" doesn't say which parameters `{}` has", self.header.name, name.name);
+            return Diagnostic::error(title, name.span)
+                .with_code("c-declaration")
+                .with_note("one of them is a function that C calls, so its type has to be compared")
+                .with_help(OWN_FUNCTION);
+        }
         let c = c.and_then(|[written, plain]| Some((CSignature::read(written)?, CSignature::read(plain)?)));
         let Some((written, plain)) = c else {
             return start(name.span).with_note(format!("clang: {message}"));
@@ -537,8 +595,7 @@ impl Function<'_> {
                 found.with_help(format!("write `{line}`{and}"))
             }
             Err(ty) => {
-                let help = "write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names";
-                found.with_note(format!("Kraken can't use it yet, because of the type `{ty}`")).with_help(help)
+                found.with_note(format!("Kraken can't use it yet, because of the type `{ty}`")).with_help(OWN_FUNCTION)
             }
         }
     }

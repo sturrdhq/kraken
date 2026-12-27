@@ -14,6 +14,10 @@ extern "C" from "calls.h" {
     fn rooms(f: &fn(*u8, *room) -> *room) -> *mut room
     fn two(f: &mut fn(&mut i64, &mut i32), same: bool) -> i32
     fn nothing(f: &fn(&i32?)) -> i32
+    fn takes_any(f: fn()) -> i32
+    fn takes_flag(f: &fn()) -> i32
+    fn takes_old(f: fn()) -> i32
+    fn takes_macro(f: fn()) -> bool
 }
 
 fn main() {}

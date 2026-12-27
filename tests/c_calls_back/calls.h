@@ -22,6 +22,13 @@ int changes(void (*f)(int *place));
 int two(void (*f)(int *a, const int *b), bool same);
 int nothing(int (*f)(const int *place));
 
+// Places where C doesn't say that it wants a function.
+int takes_any(void *any);
+int takes_flag(bool flag);
+int takes_rest(int count, ...);
+int takes_old();
+#define takes_macro(any) ((any) != 0)
+
 // Finds a function by its address, as libraries do that can forget one.
 void keep(plain f);
 bool forget(plain f);

@@ -90,3 +90,35 @@ error: `nothing` is different in "calls.h"
    = note: in C: `int nothing(int (*)(const int *))`
    = help: write `fn nothing(f: &fn(&i32?) -> i32) -> i32`
 
+error: `takes_any` is different in "calls.h"
+  --> src/main.kr:17:21
+   |
+17 |     fn takes_any(f: fn()) -> i32
+   |                     ^^^^ C has `void *`
+   = note: in C: `int takes_any(void *)`
+   = help: write `fn takes_any(f: *mut u8) -> i32`
+
+error: `takes_flag` is different in "calls.h"
+  --> src/main.kr:18:22
+   |
+18 |     fn takes_flag(f: &fn()) -> i32
+   |                      ^^^^^ C has `bool`
+   = note: in C: `int takes_flag(bool)`
+   = help: write `fn takes_flag(f: bool) -> i32`
+
+error: "calls.h" doesn't say which parameters `takes_old` has
+  --> src/main.kr:19:8
+   |
+19 |     fn takes_old(f: fn()) -> i32
+   |        ^^^^^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: "calls.h" doesn't say which parameters `takes_macro` has
+  --> src/main.kr:20:8
+   |
+20 |     fn takes_macro(f: fn()) -> bool
+   |        ^^^^^^^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+

@@ -444,14 +444,14 @@ KR_HANDOVER static KrTask* kr_task_here(void) {
 }
 
 /* The task that has called C, if C has called this code, or NULL. See callbacks.h. */
-KR_UNUSED static inline KrTask* kr_task_below(void) {
 #if defined(KR_CALLED_BY_C)
+KR_HANDOVER static KrTask* kr_task_below(void) {
     KrWorker* w = *kr_worker_place();
     return w == NULL ? NULL : w->below;
-#else
-    return NULL;
-#endif
 }
+#else
+KR_UNUSED static inline KrTask* kr_task_below(void) { return NULL; }
+#endif
 
 #if defined(KR_CLEANS_UP)
 static _Thread_local KrCrashes kr_thread_crashes;
