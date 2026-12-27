@@ -374,7 +374,11 @@ fn main() {
     print(xs)
     xs.retain(|x| x % 2 == 1)
     print(xs)
-    let mut users = [User(name: "Cy", age: 41), User(name: "Ada", age: 36), User(name: "Bo", age: 41)]
+    let mut users = [
+        User(name: "Cy", age: 41),
+        User(name: "Ada", age: 36),
+        User(name: "Bo", age: 41),
+    ]
     users.sort_by(|a, b| a.age < b.age)
     for u in &users { print(u.name, u.age) }
     users.retain(|u| u.name != "Ada")
@@ -549,7 +553,10 @@ fn main() {
 struct Team { name: str, members: [str] }
 
 fn main() {
-    let mut teams = [Team(name: "red", members: ["Cy", "Bo"]), Team(name: "blue", members: ["Di", "Al", "Ed"])]
+    let mut teams = [
+        Team(name: "red", members: ["Cy", "Bo"]),
+        Team(name: "blue", members: ["Di", "Al", "Ed"]),
+    ]
     for team in &mut teams { team.members.sort_by(|a, b| a < b) }
     teams.sort_by(|a, b| a.members.len() > b.members.len())
     teams[1].members.retain(|m| m == "Bo")
@@ -558,7 +565,11 @@ fn main() {
     by_name["x"].sort_by(|a, b| a < b)
     by_name.get_or_insert("x", []).retain(|x| x != 2)
     print(by_name["x"])
-    teams.sort_by(|a, b| a.members.len() != b.members.len() ? a.members.len() < b.members.len() : a.name < b.name)
+    teams.sort_by(
+        |a, b| a.members.len() != b.members.len() ?
+            a.members.len() < b.members.len() :
+            a.name < b.name,
+    )
     print(teams[0].name)
     let mut found = [some_of(3), none, some_of(1)]
     found.retain(|x| x != none)
