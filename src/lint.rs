@@ -224,7 +224,7 @@ fn circles(project: &Project) -> Vec<Lint> {
     let imports = file.program.imports.iter().zip(&file.imports);
     let circles = imports.filter(|(_, module)| module.is_some_and(|m| leads_back(project, m)));
     let lint = |path: &str, span: Span| {
-        let own = &project.modules[0].path;
+        let own = project.modules[0].shown();
         let message = format!("import cycle: \"{path}\" leads back to \"{own}\"");
         Lint::error(
             "import",
@@ -332,10 +332,8 @@ fn blocked_by(project: &Project, broken: &LoadedFile) -> Lint {
     let import = imports.find(|(_, module)| **module == Some(broken.module));
     let error = &broken.errors[0];
     let (line, _) = broken.source.line_col(error.span.start - broken.start);
-    let path = broken
-        .path
-        .strip_prefix(&project.top)
-        .unwrap_or(&broken.path);
+    let path = project.in_library(broken);
+    let path = path.unwrap_or_else(|| broken.path.strip_prefix(&project.top).unwrap_or(&broken.path).to_path_buf());
     let message = format!("this can't be checked until `{}` is fixed", path.display());
     let span = import.map_or(Span::new(0, 0), |(import, _)| import.path.span);
     let mut blocked =
@@ -859,6 +857,8 @@ pub struct Report {
     /// How many of these `--fix` can fix, and how many it did fix.
     pub fixable: usize,
     pub fixed: usize,
+    /// A library of the project can't be used, so every file has this same report.
+    pub is_for_project: bool,
 }
 
 impl Report {
@@ -894,6 +894,14 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
         Ok(project) => project,
         Err(err) => return Report::failed(&Failure::unreadable(path, &err)),
     };
+    // Nothing in the project can be built, so this counts for every file, also for one that uses no library.
+    if let Some(problem) = &project.library_problem {
+        report.text = format!("{}\n", problem.render(style).trim_end());
+        report.json = problem.to_json();
+        report.errors = 1;
+        report.is_for_project = true;
+        return report;
+    }
     let lints_of = |project: &Project| {
         let file = &project.files[0];
         let analysis = Analysis::of_project(project, &file.program, |f| f.module == 0);

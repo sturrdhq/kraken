@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
+use crate::closure_versions::names_in;
 use crate::ir::{
     BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId,
 };
@@ -73,7 +74,7 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
             || template.starts_with("std/sync::catch_panic")
             || in_net && [".park", ".park_with", ".park_writing_with"].iter().any(|end| template.ends_with(end))
     };
-    if module.functions.iter().any(|f| f.starts.is_some()) {
+    if module.functions.iter().any(IrFunction::starts_task) {
         return true;
     }
     let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
@@ -92,6 +93,50 @@ fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
 pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
     let module = module_of(template_of(registry, name)).strip_prefix("std/");
     module.is_some_and(|module| IN_C.contains(&module))
+}
+
+/// The functions that C calls and that can wait, each with whether C keeps it.
+pub fn called_by_c_that_wait<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashMap<&'m str, bool> {
+    let called = module.functions.iter().filter(|f| f.is_called_by_c());
+    called.filter(|f| can_wait(module, registry, f)).map(|f| (&f.name[..], f.is_kept_by_c())).collect()
+}
+
+/// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
+fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
+    let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut open = vec![f];
+    while let Some(f) = open.pop() {
+        let calls = f.blocks.iter().flat_map(|block| &block.insts).filter_map(|inst| match inst {
+            IrInst::Call { callee: IrCallee::Text(_), .. } => None,
+            IrInst::Call { callee, .. } => Some(callee),
+            _ => None,
+        });
+        if f.starts_task() || calls.into_iter().any(|callee| callee.function().is_none()) {
+            return true;
+        }
+        let mut called: Vec<String> = names_in(f).map(str::to_string).collect();
+        // Closing or showing a value can run a function of its type. Only the types tell where that is.
+        for local in &f.locals {
+            if registry.compares_by_equals(&local.ty) {
+                return true;
+            }
+            called.extend(registry.closers(&local.ty).iter().map(|owner| format!("{owner}.close")));
+            let shown = registry.shown(&local.ty);
+            called.extend(
+                shown.iter().map(|owner| format!("{owner}.{}", registry.own_string(owner).unwrap_or_default())),
+            );
+        }
+        for name in called {
+            if is_in_c(registry, &name) {
+                return true;
+            }
+            if let Some(f) = functions.get(&name[..]).filter(|_| seen.insert(name.clone())) {
+                open.push(f);
+            }
+        }
+    }
+    false
 }
 
 impl<'a> Crashes<'a> {

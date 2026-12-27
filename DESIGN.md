@@ -1347,7 +1347,31 @@ frameworks = ["CoreGraphics"]  # frameworks of macOS
 
 A `.m` file is Objective-C. It is built with ARC and with clang's modules, so clang writes into the object file which frameworks it imports, and the linker takes them from there. `frameworks` is only needed for what a `.c` file or an `extern "C"` block uses. The header that Kraken reads has to be C: Objective-C in it goes between `#ifdef __OBJC__` and `#endif`. `main` always runs in the first thread of the program, also after it has waited for a task, as windows need it. On Linux, building a project with a `.m` file or a framework is an error, and `kraken check` works. C++ and Objective-C++ (`.mm`) aren't supported.
 
-A header can also be in the folder of the Kraken file. Callbacks from C, structs with fields and constants of C aren't there yet. A small C file in `sources` can cover them.
+A header can also be in the folder of the Kraken file. Structs with fields and constants of C aren't there yet. A small C file in `sources` can cover them.
+
+**C can call functions of Kraken.** The parameter gets the type of a function, and clang compares it with the header like everything else:
+
+```rust
+extern "C" from "stdlib.h" {
+    fn atexit(f: fn()) -> i32
+    fn qsort(items: *mut i32, count: usize, size: usize, compare: &fn(&i32, &i32) -> i32)
+}
+
+fn bye() { print("bye") }
+
+fn main() {
+    atexit(bye)
+    let mut xs: [i32] = [3, 1, 2]
+    qsort(&mut xs, 3, 4, |a, b| *a - *b)
+}
+```
+
+- **`&fn(..)`** is for a function that C only calls during this call, and on the same thread. **`fn(..)`** is for one that C can keep, and call later or from another thread. The header doesn't say which one it is, so this has to come from the documentation of the C library.
+- **What C can get:** the name of a function, or a closure that uses nothing from outside. C only gets an address, and it is always the same one for the same function, so functions such as `SDL_RemoveEventWatch` find it.
+- **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
+- **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
+- **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. If 256 tasks do that at the same time, the others have to wait, and the program says so.
+- **What Kraken can't check here:** that C really calls a `&fn` only during the call, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
 
 **How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed.
 
