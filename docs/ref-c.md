@@ -1,6 +1,6 @@
 # Calling C
 
-`extern "C"` declares functions and constants of a C library, so that a program can use them.
+`extern "C"` declares functions, [structs](ref-c-structs.md) and constants of a C library, so that a program can use them.
 
 ## Syntax
 
@@ -45,10 +45,11 @@ fn main() {
 | `sqlite3 *` | `*mut sqlite3`, after `struct sqlite3` in the block |
 | a pointer that can be null | with a `?`: `*mut sqlite3?` |
 | `sqlite3 **` | `*mut (*mut sqlite3?)` |
+| `struct timespec` with its fields | [A struct with fields](ref-c-structs.md) |
 | `void` as the result | nothing, so no `->` |
 
 - **Not sure about a type?** Write `*u8?` for it and run `kraken build`. If that is wrong, the message shows the right one. Only for a `bool` there is no message, because C takes a pointer there too.
-- `struct sqlite3` has no fields. Only C knows what is in it, so there can only be pointers to it.
+- `struct sqlite3` is declared without fields. Only C knows what is in it, so there can only be pointers to it.
 - If C gives null for a type without a `?`, that is a [panic](ref-panics.md).
 
 ## Constants
@@ -233,7 +234,3 @@ fn right() {
 ```
 
 A value with a C pointer in it can't go to another [task](concurrency.md), because many C libraries don't allow that.
-
-## Not there yet
-
-Structs with fields. A small C file in `sources` can cover them.

@@ -2948,7 +2948,7 @@ error: the value of `PATH_MAX` is in a C header, so it isn't known yet here
 
 ### c-struct-value
 
-A struct of C can only be used through a pointer.
+A struct of C that is declared without its fields can only be used through a pointer.
 
 ```kraken error
 extern "C" from "stdio.h" {
@@ -2964,7 +2964,7 @@ error: `FILE` is a struct of C, so only a pointer to it can be used
   = help: write `*mut FILE`, or `*FILE` if C only reads it
 ```
 
-**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it.
+**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it. If you need what is in it, declare [its fields](ref-c-structs.md).
 
 ### c-pointer-read
 

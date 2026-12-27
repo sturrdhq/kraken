@@ -10,7 +10,7 @@ Kraken is at version 0.3. The [changelog](changelog.md) says what is new. The la
 | Library | The [modules](std-overview.md) of `std` |
 | Tools | [Building, testing, formatting, checking](tool-overview.md) and [editors](tool-editors.md) |
 | Systems | macOS and Linux |
-| C | [Functions and constants of C](ref-c.md), [functions that C calls](ref-c-callbacks.md), and C and Objective-C files in a project |
+| C | [Functions and constants of C](ref-c.md), [structs with fields](ref-c-structs.md), [functions that C calls](ref-c-callbacks.md), and C and Objective-C files in a project |
 | Libraries | [Code that several programs share](libraries.md), in a folder |
 | Memory safety | Checked by the compiler, with [proven rules](safety-and-proofs.md) |
 
@@ -21,7 +21,7 @@ Kraken is at version 0.3. The [changelog](changelog.md) says what is new. The la
 ## Not there yet
 
 - Downloading [libraries](libraries.md) of other people.
-- Structs of C with fields.
+- A [`union` of C](ref-c-structs.md#not-there-yet), and structs of C without a pointer.
 - `select`, to wait for several channels at once.
 - Windows.
 
