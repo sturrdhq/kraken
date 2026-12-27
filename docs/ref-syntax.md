@@ -1,0 +1,97 @@
+# Syntax
+
+How the text of a program is put together: comments, statements, line breaks and names.
+
+## A program
+
+A program is a file that ends in `.kr` and has a function `main`. At the top level there can be imports, constants, structs, enums, functions, tests and `extern "C"` blocks, in any order. Only imports have to come first.
+
+```kraken
+import "std/clock"
+
+const LIMIT = 3
+
+fn main() {
+    print(LIMIT, clock.now_ms() > 0)
+}
+//> 3 true
+```
+
+A function or type can be used before the line that declares it.
+
+## Comments
+
+| Form | Meaning |
+| :--- | :--- |
+| `// text` | A comment up to the end of the line |
+| `/* text */` | A comment over any number of lines. One can be inside another |
+| `/// text` | Describes the function, type, field or method below it. Editors show it |
+
+```kraken
+/// Adds the tax to a price.
+fn with_tax(price: float) -> float {
+    return price * 1.2 // 20 percent
+}
+
+/* This is a comment. /* So is this. */ And this. */
+fn main() {
+    print(with_tax(10.0))
+}
+//> 12
+```
+
+## Statements
+
+A statement ends at the end of its line. A `;` also ends one, which is only needed to put two on the same line.
+
+```kraken body
+let a = 1; let b = 2
+print(a + b)
+//> 3
+```
+
+## Line breaks
+
+A statement can go on in the next line in these places:
+
+- inside `( )` and `[ ]`
+- after an operator such as `+` or `&&`
+- before a `.`, so that a chain of calls can have one call on each line
+
+```kraken body
+let total = 1 +
+    2
+let name = "  Ada Lovelace  "
+    .trim()
+    .to_upper()
+print(total, name)
+//> 3 ADA LOVELACE
+```
+
+## Blocks
+
+Code between `{` and `}` is a block. A variable exists until the end of the block it is in, and then its value is [freed](ref-ownership.md).
+
+```kraken body
+{
+    let inside = 1
+    print(inside)
+}
+//> 1
+```
+
+## Names
+
+A name starts with a letter from `a` to `z` or `A` to `Z`, or with `_`. After that it can also have digits. A [keyword](ref-keywords.md) can't be a name.
+
+| Kind | Style |
+| :--- | :--- |
+| Variables, functions, methods, fields, modules | `snake_case` |
+| Structs, enums and variants | `PascalCase` |
+| Constants | `UPPER_CASE` |
+
+The compiler accepts other styles, and [`kraken lint`](tool-lint.md#naming) points them out. A name that starts with `_` is for something that isn't used, so there is no warning for it. `_` alone is not a name: `let _ = f()` says that the result isn't needed.
+
+## Invisible characters
+
+A character that nobody can see, such as a no-break space, is an error outside comments and texts. Marks that turn the direction of text, such as U+202E, are an error there too, because the code could look different from what it does. In a text, write `\u{202E}`. `kraken lint --fix` repairs both.

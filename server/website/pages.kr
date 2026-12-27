@@ -75,6 +75,7 @@ fn simple_page(to_top: &str, title: &str, words: &str, body: &str) -> str {
         "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
         "  <title>{{title}} · Kraken</title>",
         "  <link rel=\"icon\" href=\"{{top}}img/mark.svg\" type=\"image/svg+xml\">",
+        "  <script src=\"{{top}}js/theme.js\"></script>",
         "  <link rel=\"stylesheet\" href=\"{{top}}css/site.css\">",
         "  <link rel=\"stylesheet\" href=\"{{top}}css/docs.css\">",
         "  <script src=\"{{top}}js/site.js\" defer></script>", "</head>", "<body class=\"docs\">",

@@ -1,0 +1,2840 @@
+# Compiler Errors
+
+What each error means, an example that gives it, and how to fix it. To find one, press `/` and type a few words of its message.
+
+The short names are the `code` of an error in [`kraken check --error-format=json`](tool-cli.md#errors-as-json). They never change, also if a message gets better words. To see all mistakes of a program with advice, run [`kraken lint`](tool-lint.md).
+
+## Names
+
+### unknown-variable
+
+There is no variable with this name here. It can be misspelled, or its block has already ended.
+
+```kraken body error
+print(total)
+```
+
+```text
+error: cannot find variable `total`
+```
+
+**Fix:** Check the spelling, or declare it with `let` in a block around this one.
+
+### unknown-function
+
+There is no function with this name.
+
+```kraken body error
+save(1)
+```
+
+```text
+error: cannot find function `save`
+```
+
+**Fix:** Check the spelling, or [import](ref-modules.md#imports) it.
+
+### unknown-type
+
+There is no type with this name.
+
+```kraken error
+fn show(user: User) {}
+
+fn main() {}
+```
+
+```text
+error: cannot find type `User`
+```
+
+**Fix:** Check the spelling, or [import](ref-modules.md#imports) it. [`Self`](ref-traits.md#self) only works in a trait and an `impl`.
+
+### no-such-member
+
+The type has no field, method or constant with this name.
+
+```kraken error
+struct User { name: str }
+
+fn main() {
+    let user = User(name: str("Ada"))
+    print(user.nmae)
+}
+```
+
+```text
+error: `User` has no field `nmae`
+  = help: did you mean `name`?
+```
+
+**Fix:** The message shows a similar name if there is one.
+
+### duplicate-declaration
+
+Two things in a module have the same name.
+
+```kraken error
+fn save() {}
+fn save() {}
+
+fn main() { save() }
+```
+
+```text
+error: duplicate function `save`
+```
+
+**Fix:** Rename one.
+
+### duplicate
+
+The same name or value is there twice, where each can only be there once.
+
+```kraken body error
+let n = 1
+when n {
+    1 { print("one") }
+    1 { print("again") }
+    _ {}
+}
+```
+
+```text
+error: duplicate `when` arm for `1`
+```
+
+**Fix:** Remove one.
+
+### type-parameter-name
+
+A type parameter has the name of a type.
+
+```kraken error
+struct User { name: str }
+
+fn show[User](x: &User) {}
+
+fn main() {}
+```
+
+```text
+error: type parameter `User` has the same name as a type
+```
+
+**Fix:** Use another name, such as `T`.
+
+### type-parameter-twice
+
+A method declares a type parameter that its type already has.
+
+```kraken error
+struct Box[T] {
+    value: T
+
+    fn swap[T](&self) {}
+}
+
+fn main() {}
+```
+
+```text
+error: type parameter `T` is already declared on the enclosing type
+```
+
+**Fix:** Remove it, or use another name.
+
+### method-named-copy
+
+Every type already has a built-in `.copy()`.
+
+```kraken error
+struct User {
+    name: str
+
+    fn copy(&self) -> str { return self.name.copy() }
+}
+
+fn main() {}
+```
+
+```text
+error: cannot define a method named `copy`
+```
+
+**Fix:** Use another name for the method.
+
+### loop-names
+
+The loop has more names than each round has values, or the same name twice.
+
+```kraken body error
+for a, b in [1, 2] { print(a) }
+```
+
+```text
+error: only a map loop can take two variables, found `[i64]`
+```
+
+**Fix:** Only a [map](ref-loops.md#for) gives two.
+
+## Types
+
+### type-mismatch
+
+A value has another type than the place where it goes.
+
+```kraken body error
+let age: int = "36"
+```
+
+```text
+error: type mismatch: expected `i64`, found `&str`
+```
+
+**Fix:** Change one of the two, or [convert](ref-conversions.md) the value.
+
+### cannot-apply
+
+The operator doesn't work for these types. Two number types never mix by themselves.
+
+```kraken body error
+let a: u8 = 1
+let b: int = 2
+print(a + b)
+```
+
+```text
+error: cannot apply `+` to `u8` and `i64`
+  = help: convert one side explicitly with `as`
+```
+
+**Fix:** Convert one side with [`as`](ref-conversions.md).
+
+### cannot-compare
+
+These two values can't be compared.
+
+```kraken error
+struct Point { x: int }
+
+fn main() { print(Point(x: 1) < Point(x: 2)) }
+```
+
+```text
+error: cannot compare `Point` and `Point` with `<`
+```
+
+**Fix:** Compare a field, or give the type an [`equals`](ref-methods.md#equals).
+
+### cannot-cast
+
+`as` only converts numbers, characters and `bool`.
+
+```kraken body error
+print("5" as int)
+```
+
+```text
+error: cannot cast `&str` to `i64`
+```
+
+**Fix:** See [Conversions](ref-conversions.md#conversions-that-can-fail) for text.
+
+### cannot-infer
+
+The compiler can't see the type of an empty list, an empty map or `none`.
+
+```kraken body error
+let xs = []
+print(xs.len())
+```
+
+```text
+error: cannot infer element type of `[]`
+  = help: add a type annotation, such as `let xs: [int] = []`
+```
+
+**Fix:** Write the type.
+
+### condition-type
+
+A condition has to be a `bool`.
+
+```kraken body error
+let n = 1
+if n { print("yes") }
+```
+
+```text
+error: `if` condition must be `bool`, found `i64`
+```
+
+**Fix:** Compare with something: `if n != 0`.
+
+### branch-types
+
+The two sides give different types.
+
+```kraken body error
+let n = 1
+print(n > 0 ? "yes" : 0)
+```
+
+```text
+error: branch types do not match: `&str` vs `i64`
+```
+
+**Fix:** Make them the same.
+
+### no-value
+
+This gives nothing, but a value is needed.
+
+```kraken error
+fn log() { print("log") }
+
+fn main() { let x = log() }
+```
+
+```text
+error: `log` does not return a value
+```
+
+**Fix:** Call it on a line of its own.
+
+### range-value
+
+A range only works in a `for` loop and as an index.
+
+```kraken body error
+let r = 0..3
+```
+
+```text
+error: a range is not a value
+  = help: use it in a `for` loop, or as an index like `xs[0..3]`
+```
+
+**Fix:** Write it there.
+
+### not-a-value
+
+This can only be called and not stored.
+
+```kraken body error
+let f = print
+```
+
+```text
+error: `print` is built in, so it can only be called
+```
+
+**Fix:** Write a function around it, and use that one.
+
+### cannot-format
+
+Formatted text can't show this type.
+
+```kraken body error
+print(f"{[1, 2]}")
+```
+
+```text
+error: cannot format `[i64]` in formatted text
+  = help: only numbers, `bool`, `char` and text can go there
+```
+
+**Fix:** Show a field, or use [`print`](ref-built-in-functions.md#print).
+
+### map-key-type
+
+Only integers, `bool`, `char` and text can be keys of a map.
+
+```kraken body error
+let prices = [1.5: "low"]
+```
+
+```text
+error: `f64` cannot be used as a map key
+  = help: map keys must be an integer, `bool`, `char`, `str`, or `&str`
+```
+
+**Fix:** Use one of these, for example a number that belongs to the value.
+
+### array-length
+
+The length of a fixed array has to be known when the program is built.
+
+```kraken body error
+let n = 3
+let xs = [0; n]
+```
+
+```text
+error: the length of an array must be a constant, but `n` is a variable
+  = help: use a list such as `[int]`, or make `n` a `const` outside the function
+```
+
+**Fix:** Use a number or a [constant](ref-variables.md#const), or a [list](ref-lists.md).
+
+### constant-overflow
+
+The result of a constant doesn't fit in its type.
+
+```kraken error
+const LIMIT: u8 = 200 + 100
+
+fn main() { print(LIMIT) }
+```
+
+```text
+error: integer overflow in a constant: `200 + 100` does not fit in `u8`
+```
+
+**Fix:** Use a larger type.
+
+### changed-constant
+
+A constant can't change.
+
+```kraken error
+const LIMIT = 5
+
+fn main() { LIMIT = 6 }
+```
+
+```text
+error: cannot assign to constant `LIMIT`
+```
+
+**Fix:** Use a `let mut` variable.
+
+### type-size
+
+A fixed array is too large for the stack.
+
+```kraken body error
+let big = [0u8; 10000000]
+print(big.len())
+```
+
+```text
+error: fixed array `[u8; 10000000]` is too large for the stack (10000000 bytes, limit is 2097152)
+  = help: use a dynamic list `[u8]` instead
+```
+
+**Fix:** Use a [list](ref-lists.md).
+
+### recursive-type
+
+A struct contains itself directly, so it would have no end.
+
+```kraken error
+struct Node { next: Node }
+
+fn main() {}
+```
+
+```text
+error: recursive struct `Node` has infinite size
+  = help: break the cycle with `Node?`, `[Node]`, or an `enum`
+```
+
+**Fix:** Use [`Node?` or `[Node]`](ref-structs.md#a-struct-in-itself).
+
+### no-next
+
+A `for` loop can only go over your own type if it has a method `next`.
+
+```kraken error
+struct Team { names: [str] }
+
+fn main() {
+    let team = Team(names: [str("Ada")])
+    for name in &team { print(name) }
+}
+```
+
+```text
+error: cannot iterate over `&Team`
+```
+
+**Fix:** Go over a field, as in `&team.names`, or write [`next`](ref-iterators.md).
+
+### iterate-over-pointer
+
+The loop gets a pointer to a pointer.
+
+```kraken body error
+let numbers = [1, 2]
+let all = &numbers
+for n in &all { print(n) }
+```
+
+```text
+error: cannot iterate over `&&[i64]`
+```
+
+**Fix:** Leave out one `&`.
+
+## Calls
+
+### argument-count
+
+The call has too many or too few arguments.
+
+```kraken error
+fn add(a: int, b: int) -> int { return a + b }
+
+fn main() { print(add(1)) }
+```
+
+```text
+error: `add` takes 2 arguments, found 1
+```
+
+**Fix:** Compare it with the signature.
+
+### missing-field
+
+A struct needs a value for every field.
+
+```kraken error
+struct User { name: str, age: int }
+
+fn main() { print(User(name: str("Ada"))) }
+```
+
+```text
+error: missing field `age` in `User` constructor
+```
+
+**Fix:** Add it.
+
+### variant-arguments
+
+The variant needs values.
+
+```kraken error
+enum Shape { Circle(r: float) }
+
+fn main() { print(Shape.Circle) }
+```
+
+```text
+error: `Shape.Circle` takes 1 argument, found 0
+```
+
+**Fix:** Write them in parentheses.
+
+### not-callable
+
+This isn't a function.
+
+```kraken body error
+let n = 1
+print(n())
+```
+
+```text
+error: `n` has type `i64` and cannot be called
+```
+
+**Fix:** Remove the parentheses.
+
+### takes-self
+
+This is a method, and it needs a value.
+
+```kraken error
+struct User {
+    name: str
+
+    fn greet(&self) { print(self.name) }
+}
+
+fn main() { User.greet() }
+```
+
+```text
+error: `greet` takes `self`
+  = help: call it on a value: `value.greet(...)`
+```
+
+**Fix:** Call it on a value: `user.greet()`.
+
+### takes-no-self
+
+This function belongs to the type and not to a value.
+
+```kraken error
+struct User {
+    name: str
+
+    fn new() -> User { return User(name: str("Ada")) }
+}
+
+fn main() {
+    let user = User.new()
+    print(user.new())
+}
+```
+
+```text
+error: `new` does not take `self`
+  = help: call it as `User.new(...)`
+```
+
+**Fix:** Call it on the type: `User.new()`.
+
+### self-by-value
+
+The method takes the value, but here is only a pointer to it.
+
+```kraken error
+struct Job {
+    id: int
+
+    fn finish(self) { print(self.id) }
+}
+
+fn end(job: &Job) { job.finish() }
+
+fn main() { end(&Job(id: 1)) }
+```
+
+```text
+error: `.finish()` takes `self` by value, not a borrow
+  = help: copy it first with `.copy()`
+```
+
+**Fix:** Call it on a value you own, or on a copy.
+
+### missing-return
+
+A path through the function has no `return`.
+
+```kraken error
+fn sign(n: int) -> int {
+    if n > 0 { return 1 }
+}
+
+fn main() { print(sign(1)) }
+```
+
+```text
+error: `sign` does not return a value on every path
+```
+
+**Fix:** Add one at the end.
+
+### missing-return-value
+
+The function needs a result, but the `return` has none.
+
+```kraken error
+fn one() -> int { return }
+
+fn main() { print(one()) }
+```
+
+```text
+error: missing return value: expected `i64`
+```
+
+**Fix:** Return a value.
+
+### assign-to-function
+
+A function can't get a new value.
+
+```kraken error
+fn save() {}
+
+fn main() { save = 1 }
+```
+
+```text
+error: `save` is a function, so nothing can be assigned to it
+```
+
+**Fix:** Use a variable with a [function type](ref-function-types.md).
+
+### return-in-void
+
+The function has no result, but the `return` gives one.
+
+```kraken error
+fn save() { return 1 }
+
+fn main() { save() }
+```
+
+```text
+error: `save` returns nothing, so `return` cannot take a value
+```
+
+**Fix:** Add `-> int` to the signature, or remove the value.
+
+### cannot-iterate
+
+A `for` loop can't go over this value.
+
+```kraken body error
+for x in 5 { print(x) }
+```
+
+```text
+error: cannot iterate over `i64`
+```
+
+**Fix:** See [what a loop can go over](ref-loops.md#for).
+
+### outside-loop
+
+`break` and `continue` only work in a loop.
+
+```kraken body error
+break
+```
+
+```text
+error: `break` can only be used inside a loop
+```
+
+**Fix:** Use `return` to leave a function.
+
+## Enums and when
+
+### missing-variants
+
+The `when` doesn't handle every variant.
+
+```kraken error
+enum Light { Red, Green }
+
+fn main() {
+    when Light.Red {
+        Red { print("stop") }
+    }
+}
+```
+
+```text
+error: `when` does not cover every variant of `Light`
+  = help: add an arm for `Green`, or add a `_` arm to match the rest
+```
+
+**Fix:** Add an arm for each missing one, or a `_`.
+
+### missing-cases
+
+The `when` doesn't handle every value.
+
+```kraken body error
+when 5 {
+    1 { print("one") }
+}
+```
+
+```text
+error: `when` on `i64` is not exhaustive
+  = help: add a `_` arm to match the rest
+```
+
+**Fix:** Add a `_` arm for all others.
+
+### pattern-type
+
+The pattern doesn't fit the value.
+
+```kraken body error
+when 5 {
+    Red { print("red") }
+    _ {}
+}
+```
+
+```text
+error: variant pattern `Red` cannot match non-enum type `i64`
+```
+
+**Fix:** Use a value of the same type, or a variant of the enum.
+
+### pattern-names
+
+In an arm with `|`, every side has to name the same values.
+
+```kraken error
+enum Event { Open(id: int), Close(id: int) }
+
+fn main() {
+    when Event.Open(1) {
+        Open(a) | Close(b) { print("x") }
+    }
+}
+```
+
+```text
+error: `a` is missing from this side of the `|`
+  = help: use the same names on every side, or `_` for a value that you don't need
+```
+
+**Fix:** Use the same names, or `_`.
+
+### field-count
+
+The pattern has too many or too few names for the variant.
+
+```kraken error
+enum Shape { Rect(w: int, h: int) }
+
+fn main() {
+    when Shape.Rect(1, 2) {
+        Rect(w) { print(w) }
+    }
+}
+```
+
+```text
+error: `Shape.Rect` has 2 fields, found 1
+error: cannot find variable `w`
+```
+
+**Fix:** Use `_` for a value that you don't need.
+
+## Optionals and errors
+
+### optional-value
+
+An [optional](ref-optionals.md) is used as if it always had a value.
+
+```kraken error
+struct User { name: str }
+
+fn main() {
+    let user: User? = none
+    print(user.name)
+}
+```
+
+```text
+error: cannot access `.name` on optional value `user`
+  = help: handle `none` with `else`, such as `let user = ... else { return }`
+```
+
+**Fix:** Get the value with `else` or `if let` first.
+
+### always-none
+
+This is `none` in every case.
+
+```kraken body error
+let x = none else 5
+```
+
+```text
+error: this is always `none`
+  = help: use only the part after `else`
+```
+
+**Fix:** Remove the check, or give it a value that can be there.
+
+### wrong-else
+
+`else` is used on a value that is always there, or its block doesn't leave.
+
+```kraken body error
+let n = 5 else 0
+print(n)
+```
+
+```text
+error: `else` requires an optional (`T?`) or `fails` expression, found `i64`
+```
+
+**Fix:** Remove the `else`, or end the block with `return`, `fail`, `break` or `continue`.
+
+### ambiguous-else
+
+The call can give an error and `none`, and one `else` can't say which one is meant.
+
+```kraken error
+fn load() -> int? fails str { return none }
+
+fn main() { print(load() else 0) }
+```
+
+```text
+error: ambiguous `else` on `i64? fails str`
+  = help: handle the error first with `else err { ... }`
+```
+
+**Fix:** Handle the error first, then the [optional](ref-optionals.md#an-optional-and-an-error).
+
+### unhandled-error
+
+The call can fail, and nothing handles the error.
+
+```kraken error
+fn save() fails str { fail str("disk full") }
+
+fn main() { save() }
+```
+
+```text
+error: unhandled error from `save`
+  = help: handle the error with `else err { ... }`
+```
+
+**Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
+
+### wrong-fail
+
+`fail` stands in a function that has no `fails`.
+
+```kraken error
+fn save() { fail str("no") }
+
+fn main() {}
+```
+
+```text
+error: cannot use `fail` in `save` because it does not declare `fails`
+  = help: add `fails str` to `save`
+```
+
+**Fix:** Add `fails str` after the result.
+
+### optional-has-no-error
+
+For an optional there is no error to name.
+
+```kraken body error
+let n = "x".parse_int() else err { return }
+print(n)
+```
+
+```text
+error: optional `else` cannot bind an error variable
+  = help: use `else { ... }` without a name
+```
+
+**Fix:** Write `else { ... }` without a name.
+
+### wrong-try
+
+`try` is used on something that can't fail, or the errors have different types.
+
+```kraken error
+fn read() -> int fails str { return 1 }
+fn load() -> int fails int { return try read() }
+
+fn main() {}
+```
+
+```text
+error: `try` error type `str` does not match `load`'s `fails i64`
+```
+
+**Fix:** See [To another type of error](ref-errors.md#to-another-type-of-error).
+
+### main-error-type
+
+`main` can only fail with a `str`.
+
+```kraken error
+fn main() fails int { fail 1 }
+```
+
+```text
+error: `main` can only fail with `str`, found `i64`
+  = help: write `fails str`, and turn other errors into text
+```
+
+**Fix:** Change it to `fn main() fails str`.
+
+## Changing values
+
+### not-mutable
+
+The variable was declared without `mut`.
+
+```kraken body error
+let n = 1
+n = 2
+```
+
+```text
+error: cannot assign to `n` because it is not mutable
+```
+
+**Fix:** Write `let mut`.
+
+### read-only-borrow
+
+The value is behind a `&`, or in a variable without `mut`.
+
+```kraken error
+fn add(xs: &[int]) { xs.push(1) }
+
+fn main() { add(&[1]) }
+```
+
+```text
+error: cannot call `.push()` through a read-only `&` borrow
+```
+
+**Fix:** Take a `&mut`, or write `let mut`.
+
+### read-only-text
+
+A `&str` can't change.
+
+```kraken body error
+let mut name = "Ada"
+name.push('!')
+```
+
+```text
+error: cannot call `.push()` on `&str`
+  = help: make an owned `str` first with `str(...)`
+```
+
+**Fix:** Make a [`str`](ref-text.md#str-and-str) with `str(text)`.
+
+### read-only-part
+
+A [part of a list](ref-list-parts.md) can only be read.
+
+```kraken body error
+let mut xs = [1, 2, 3]
+let part = &mut xs[0..2]
+```
+
+```text
+error: this part is a `&[i64]`, so it can only be read
+  = help: change the items through the list itself
+```
+
+**Fix:** Change the list itself: `xs[i] = value`.
+
+### borrowed-temporary
+
+A pointer leads to a new value that is gone after its statement.
+
+```kraken error
+fn names() -> [str] { return [str("Ada")] }
+
+fn main() {
+    let first = names().get(0) else { return }
+    print(first)
+}
+```
+
+```text
+error: this value is gone after this statement, but `first` still needs it
+  = help: keep the value in a variable first:
+          let list = names()
+          let first = list.get(0) else { .. }
+```
+
+**Fix:** Keep the value in a variable first, or [copy](ref-ownership.md#values-without-a-name) the part you need.
+
+### take-from-fixed
+
+`.take()` changes the optional, so the variable has to be `mut`.
+
+```kraken body error
+let name: str? = str("Ada")
+print(name.take())
+```
+
+```text
+error: cannot call `.take()` on `name` because it is not mutable
+```
+
+**Fix:** Write `let mut`.
+
+### text-index
+
+`text[i]` doesn't exist, because a character can have several bytes.
+
+```kraken body error
+let name = "Ada"
+print(name[0])
+```
+
+```text
+error: cannot index `&str` with `i64`
+  = help: slice strings with a range like `0..5`, or use `.byte(i)` for a byte
+```
+
+**Fix:** Use [`byte`](ref-text.md#byte), a [range](ref-text.md#parts-of-a-text) or a loop.
+
+### cannot-index
+
+Only lists, arrays and maps have an index.
+
+```kraken body error
+let n = 5
+print(n[0])
+```
+
+```text
+error: cannot index value of type `i64`
+```
+
+**Fix:** Use a field or a method.
+
+### extra-ref
+
+A range already gives a pointer.
+
+```kraken body error
+let xs = [1, 2, 3]
+let part: &[int] = &xs[0..2]
+```
+
+```text
+error: this part is already a `&[i64]`
+  = help: leave out the `&`
+```
+
+**Fix:** Remove the `&`.
+
+### changed-temporary
+
+The value has no variable, so nobody could see the change.
+
+```kraken error
+fn numbers() -> [int] { return [1, 2] }
+
+fn main() { numbers()[0] = 5 }
+```
+
+```text
+error: cannot assign to a temporary value
+  = help: write `let mut list = numbers()` first, and then assign to `list[0]`
+```
+
+**Fix:** Store it in a `let mut` first.
+
+### loop-item-change
+
+A loop over a `&mut` map can change the values, and not the keys. The characters of a text can't be changed in a loop either.
+
+```kraken body error
+let mut ages = [1: 30]
+for key in &mut ages { print(key) }
+```
+
+```text
+error: the keys of a map cannot be changed: write `for key, value in` to change the values, or loop over a `&`
+```
+
+**Fix:** Write `for key, value in &mut ages`, or go over a `&`.
+
+## Moves
+
+### use-after-move
+
+The value moved somewhere else, so this name has nothing any more.
+
+```kraken error
+fn save(name: str) {}
+
+fn main() {
+    let name = str("Ada")
+    save(name)
+    print(name)
+}
+```
+
+```text
+error: `name` was already moved
+  = help: borrow it with `&name`, or copy it with `name.copy()`
+```
+
+**Fix:** Pass `&name`, or a copy. See [Ownership](ref-ownership.md#moves).
+
+### use-after-conditional-move
+
+The value moves in one branch or in an earlier round of the loop.
+
+```kraken error
+fn save(name: str) {}
+
+fn main() {
+    let name = str("Ada")
+    if name.len() > 2 { save(name) }
+    print(name)
+}
+```
+
+```text
+error: `name` may have already been moved
+  = help: borrow it with `&name`, or copy it with `name.copy()`
+```
+
+**Fix:** Pass `&name` or a copy, or give the variable a new value.
+
+### use-partially-moved
+
+One field moved out, so the whole struct can't be used.
+
+```kraken error
+struct User { name: str, city: str }
+
+fn main() {
+    let user = User(name: str("Ada"), city: str("London"))
+    let name = user.name
+    print(name, user)
+}
+```
+
+```text
+error: cannot use `user` because `user.name` was moved out of it
+  = help: borrow `user.name` with `&`, or copy it with `.copy()` instead
+```
+
+**Fix:** Give the field a new value first, or use the other fields.
+
+### assign-in-moved
+
+The struct has moved, so its fields can't get new values.
+
+```kraken error
+struct User { name: str }
+struct App { user: User }
+
+fn main() {
+    let mut app = App(user: User(name: str("Ada")))
+    let user = app.user
+    app.user.name = str("Grace")
+    print(user)
+}
+```
+
+```text
+error: cannot assign to `app.user.name` because `app.user` was moved
+  = help: assign a new value to `app.user` first
+```
+
+**Fix:** Give the whole variable a new value.
+
+### move-out-of-container
+
+A value can't leave a list or map like this, because a hole would be left.
+
+```kraken body error
+let names = [str("Ada")]
+let first = names[0]
+```
+
+```text
+error: cannot move `str` out of a container
+  = help: borrow it with `&`, copy it with `.copy()`, or use `.pop()`, `.remove(...)`, or `replace(...)`
+```
+
+**Fix:** Borrow it with `&`, copy it, or use [`pop`](ref-lists.md#pop), [`remove`](ref-lists.md#remove) or [`replace`](ref-built-in-functions.md#replace).
+
+### move-through-pointer
+
+A value can't be moved out of what a pointer leads to.
+
+```kraken error
+struct User { name: str }
+
+fn name_of(user: &User) -> str { return user.name }
+
+fn main() {}
+```
+
+```text
+error: cannot move `str` through a pointer
+  = help: borrow it through the pointer, or copy it with `.copy()`
+```
+
+**Fix:** Copy it, or use [`replace`](ref-built-in-functions.md#replace) or [`take`](ref-optionals.md#take).
+
+### move-out-of-closing
+
+A struct that [closes itself](ref-closing.md) keeps all of its fields.
+
+```kraken error
+struct File {
+    path: str
+
+    auto fn close(self) { print("close") }
+}
+
+fn main() {
+    let file = File(path: str("a"))
+    let path = file.path
+}
+```
+
+```text
+error: cannot move a field out of `File` because it has `auto fn close(self)`
+  = help: borrow it with `&`, copy it with `.copy()`, or use `replace(...)`
+```
+
+**Fix:** Use `replace`, or an optional field with `take`.
+
+### move-while-closing
+
+`close` can use its value but not give it away.
+
+```kraken error
+struct File {
+    path: str
+
+    auto fn close(self) { keep(self) }
+}
+
+fn keep(file: File) {}
+
+fn main() {}
+```
+
+```text
+error: cannot move `self` inside `auto fn close(self)`
+```
+
+**Fix:** Pass `&self`, or a field.
+
+### cannot-copy
+
+A `&mut` and a type that closes itself can't be copied.
+
+```kraken error
+struct File {
+    path: str
+
+    auto fn close(self) { print("close") }
+}
+
+fn main() {
+    let file = File(path: str("a"))
+    let second = file.copy()
+}
+```
+
+```text
+error: cannot copy `File`
+```
+
+**Fix:** Move the value, or pass a pointer.
+
+## Borrows
+
+### borrow-conflict
+
+The value changes while a pointer to it is still in use, or it is borrowed twice at once.
+
+```kraken body error
+let mut xs = [1, 2, 3]
+let first = &xs[0]
+xs.push(4)
+print(first)
+```
+
+```text
+error: cannot push into `xs` while it is borrowed
+  = help: finish using `first` before calling `xs.push`, or copy the element with `let first = xs[0]`
+```
+
+**Fix:** Use the pointer before the change, or keep a copy. See [Solve a borrow error](ref-borrowing.md#solve-a-borrow-error).
+
+### receiver-borrow
+
+An argument points into the value that the method changes.
+
+```kraken body error
+let mut name = str("Ada")
+name.push_str(&name)
+```
+
+```text
+error: cannot borrow `name` while `.push_str()` mutably borrows it
+```
+
+**Fix:** Take a copy for the argument.
+
+### return-local-borrow
+
+The function returns a pointer to its own variable, which is gone afterwards.
+
+```kraken error
+fn name() -> &str {
+    let name = str("Ada")
+    return &name
+}
+
+fn main() { print(name()) }
+```
+
+```text
+error: cannot return a borrow of local variable `name`
+  = help: return an owned `str` instead: change the return type to `-> str` and write `return name`
+```
+
+**Fix:** Return the value itself.
+
+### return-formatted
+
+[Formatted text](ref-formatted-text.md) is new text, and as a `&str` nobody would own it.
+
+```kraken error
+fn hello(name: &str) -> &str { return f"hello {name}" }
+
+fn main() { print(hello("Ada")) }
+```
+
+```text
+error: cannot return formatted text as `&str`
+  = help: change the return type to `-> str`
+```
+
+**Fix:** Return a `str`.
+
+### text-in-view
+
+Formatted text can't be kept as a `&str`.
+
+```kraken body error
+let line: &str = f"{1 + 1}"
+```
+
+```text
+error: cannot bind formatted text to `&str`
+  = help: remove the `&str` annotation so `let` owns the `str`
+```
+
+**Fix:** Remove the `&str`.
+
+### fail-borrows-local
+
+The error points to a variable of the function.
+
+```kraken error
+fn load() fails &str {
+    let text = str("no file")
+    fail &text
+}
+
+fn main() {}
+```
+
+```text
+error: cannot `fail` with a borrow of local variable `text`
+```
+
+**Fix:** Fail with a `str`.
+
+### block-borrows-local
+
+The block gives a pointer to its own variable.
+
+```kraken body error
+let name = if true {
+    let text = str("Ada")
+    text.trim()
+} else { "" }
+print(name)
+```
+
+```text
+error: block result borrows data that is dropped at the end of this block
+error: cannot borrow a temporary value
+  = help: bind the value to a variable with `let` first
+```
+
+**Fix:** Declare the variable before the block.
+
+### short-lived-store
+
+A pointer is stored where it lives longer than its value.
+
+```kraken body error
+let mut longest = ""
+if true {
+    let name = str("Ada")
+    longest = &name
+}
+print(longest)
+```
+
+```text
+error: cannot assign a shorter-lived borrow into `longest`
+  = help: store owned data in `longest` instead of borrows
+```
+
+**Fix:** Store a copy, or declare the value earlier.
+
+### self-borrow
+
+A value can't hold a pointer to itself, because it could move.
+
+```kraken error
+struct Text { all: str, first: &str }
+
+fn main() {
+    let mut text = Text(all: str("one two"), first: "")
+    text.first = text.all[0..3]
+}
+```
+
+```text
+error: cannot store a borrow of `text` into `text` itself
+```
+
+**Fix:** Store a position, or keep the two parts in separate variables.
+
+### try-borrows-local
+
+The error of the call points to a variable of this function.
+
+```kraken error
+fn check(text: &str) fails &str { fail text }
+
+fn load() fails &str {
+    let text = str("abc")
+    try check(&text)
+}
+
+fn main() {}
+```
+
+```text
+error: cannot propagate error with `try` because it may borrow a local variable
+  = help: handle the error here with `else err { ... }` instead
+```
+
+**Fix:** Handle it here with `else err { ... }`.
+
+### closing-order
+
+A value that closes itself still points to something that is gone by then.
+
+```kraken error
+struct Log {
+    line: &str
+
+    auto fn close(self) { print(self.line) }
+}
+
+fn main() {
+    let mut log: Log? = none
+    let text = str("hello")
+    log = Log(line: &text)
+}
+```
+
+```text
+error: `log` closes after `text` is already dropped
+  = help: declare `text` before `log`
+```
+
+**Fix:** Declare what it points at before it.
+
+### new-pointer
+
+One statement makes a borrow of a value, and then replaces that value.
+
+```kraken body error
+let zero = 0
+let mut numbers = [1, 2, 3]
+let mut first = &zero
+numbers = if zero == 0 { first = &numbers[0]; [4] } else { [5] }
+print(*first)
+```
+
+```text
+error: cannot modify `numbers` while `first` keeps a borrow of it from the same statement
+```
+
+**Fix:** Split it into two statements.
+
+### pinned-pointer
+
+One statement uses what a pointer points to, and also makes it point somewhere else.
+
+```kraken error
+struct Slot { value: &int }
+
+fn main() {
+    let a = 1
+    let b = 2
+    let mut one = Slot(value: &a)
+    let mut two = Slot(value: &a)
+    let mut slot = &mut one
+    slot.value = if a == 1 { slot = &mut two; &b } else { &a }
+    print(*one.value, *two.value)
+}
+```
+
+```text
+error: cannot modify `slot` while this statement still uses what it points to
+```
+
+**Fix:** Work out the new value first, and store it in a variable.
+
+### loop-too-complex
+
+A loop passes borrows on through so many variables that the compiler stops checking.
+
+```text
+error: this loop passes borrows through too many variables to check
+```
+
+**Fix:** Move a part of the loop into a function, or store copies.
+
+## From
+
+### missing-result-from
+
+The result can point into a parameter that the signature doesn't name.
+
+```kraken error
+fn longer(a: &str, b: &str) -> &str from a {
+    return a.len() > b.len() ? a : b
+}
+
+fn main() {}
+```
+
+```text
+error: `longer` can return a borrow from `b`
+  = help: update the signature to `-> &str from a, b`
+```
+
+**Fix:** Add it to the [`from`](ref-from.md).
+
+### missing-param-from
+
+The function stores a pointer in one of its parameters, and the signature doesn't say so.
+
+```kraken error
+fn add(out: &mut [&str], text: &str) { out.push(text) }
+
+fn main() {}
+```
+
+```text
+error: `add` stores a borrow from `text` in `out`
+  = help: update the parameter to `out: &mut [&str] from text`
+```
+
+**Fix:** Add the [`from`](ref-from.md#store-a-pointer) of the message.
+
+### from-unknown-parameter
+
+There is no parameter with this name.
+
+```kraken error
+fn first(text: &str) -> &str from txt { return text }
+
+fn main() {}
+```
+
+```text
+error: `first` has no parameter `txt`
+  = help: did you mean `text`?
+```
+
+**Fix:** Check the spelling.
+
+### from-twice
+
+The same source is there twice.
+
+```kraken error
+fn first(a: &str, b: &str) -> &str from a, a { return a }
+
+fn main() {}
+```
+
+```text
+error: `a` is listed twice in `from`
+```
+
+**Fix:** Remove one.
+
+### from-cannot-hold
+
+The type can't have such a pointer in it.
+
+```kraken error
+fn size(text: &str) -> int from text { return 1 }
+
+fn main() {}
+```
+
+```text
+error: a returned `i64` cannot hold a borrow from `text`
+```
+
+**Fix:** Remove the `from`.
+
+### from-not-mutable
+
+Only a `&mut` parameter can store something.
+
+```kraken error
+fn show(xs: &[&str] from text, text: &str) {}
+
+fn main() {}
+```
+
+```text
+error: `xs` is not `&mut`, so it cannot use `from`
+  = help: remove this `from`
+```
+
+**Fix:** Remove the `from`, or make it a `&mut`.
+
+### from-own-borrow
+
+A parameter always keeps its own pointers.
+
+```kraken error
+fn add(xs: &mut [&str] from xs) {}
+
+fn main() {}
+```
+
+```text
+error: `xs` already keeps its own borrows
+  = help: remove `xs` from this `from`
+```
+
+**Fix:** Remove it from its own `from`.
+
+### from-through-pointer
+
+`from` names a field that is behind a second pointer. The caller can't see what is there.
+
+```kraken error
+struct Doc { title: str }
+struct View { doc: &Doc }
+
+fn title(view: &View) -> &str from view.doc.title { return &view.doc.title }
+
+fn main() {}
+```
+
+```text
+error: `from` cannot look through pointer `view.doc`
+  = help: write `from view.doc`
+```
+
+**Fix:** Name the pointer itself, here `view.doc`.
+
+### points-into-moved
+
+A function takes something out of a `&mut`, but the result still points into it.
+
+```kraken error
+struct Pair { view: &str, owned: str }
+
+fn make(items: &mut [Pair]) -> Pair {
+    return Pair(view: &items[0].owned, owned: str("z"))
+}
+
+fn main() {}
+```
+
+```text
+error: `make` returns a borrow of `items` instead of moving out of `items`
+  = help: copy that data instead, or take `items` as a `&` borrow
+```
+
+**Fix:** Copy that data, or take a `&`.
+
+## Methods with a special meaning
+
+### equals-signature
+
+`equals` has to have one exact [signature](ref-methods.md#equals).
+
+```kraken error
+struct Point {
+    x: int
+
+    fn equals(&self, x: int) -> bool { return self.x == x }
+}
+
+fn main() { print(Point(x: 1) == Point(x: 1)) }
+```
+
+```text
+error: `equals` has the wrong signature for `==`
+  = help: write `fn equals(&self, other: &Point) -> bool`
+```
+
+**Fix:** Write `fn equals(&self, other: &Type) -> bool`.
+
+### endless-equals
+
+`equals` compares the two whole values, which calls it again.
+
+```kraken error
+struct Point {
+    x: int
+
+    fn equals(&self, other: &Point) -> bool { return *self == *other }
+}
+
+fn main() { print(Point(x: 1) == Point(x: 1)) }
+```
+
+```text
+error: `equals` calls itself directly, which would loop forever
+  = help: compare the fields directly instead
+```
+
+**Fix:** Compare the fields.
+
+### next-signature
+
+`next` has to be `fn next(&mut self) -> T?` for a [`for` loop](ref-iterators.md).
+
+```kraken error
+struct Walk {
+    n: int
+
+    fn next(&mut self) -> int { return self.n }
+}
+
+fn main() { for x in Walk(n: 1) { print(x) } }
+```
+
+```text
+error: cannot iterate over `Walk` because its `next` has the wrong signature
+  = help: change `next` to `fn next(&mut self) -> T?`
+```
+
+**Fix:** Change the signature.
+
+### next-needs-mut
+
+The loop changes the iterator, but here is only a `&`.
+
+```kraken error
+struct Walk {
+    n: int
+
+    fn next(&mut self) -> int? { return none }
+}
+
+fn main() {
+    let walk = Walk(n: 1)
+    for x in &walk { print(x) }
+}
+```
+
+```text
+error: cannot iterate over read-only `&Walk`
+  = help: borrow it mutably with `&mut` because `next` modifies the iterator
+```
+
+**Fix:** Write `for x in walk` or `for x in &mut walk`.
+
+### auto-close-signature
+
+`auto fn close` only takes `self`.
+
+```kraken error
+struct File {
+    id: int
+
+    auto fn close(self, now: bool) {}
+}
+
+fn main() {}
+```
+
+```text
+error: `auto fn close(self)` cannot take other parameters or return a value
+```
+
+**Fix:** Remove the other parameters and the result.
+
+### caller-holds-closed
+
+A parameter closes when the function ends, but the caller gets a pointer that goes through it.
+
+```kraken error
+struct Batch {
+    items: &mut [int]
+
+    auto fn close(self) { *self.items = [] }
+}
+
+fn first(batch: Batch, out: &mut [&int] from batch) { out.push(&batch.items[0]) }
+
+fn main() {}
+```
+
+```text
+error: caller can still use this pointer after `batch` closes
+```
+
+**Fix:** Take the parameter as a `&mut`, so that it closes later.
+
+### closes-own-data
+
+A value has a pointer to its own data. Its `close` could change that data and then use the pointer.
+
+```kraken error
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) { self.slot.list.push(self.items[0]) }
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut batch = Batch(slot: &mut slot, items: [7])
+    batch.slot.list = &mut batch.items
+}
+```
+
+```text
+error: `batch` still holds a pointer to its own data when it closes
+  = help: point to data outside `batch` instead
+```
+
+**Fix:** Let the pointer lead to another value.
+
+## Traits
+
+### unknown-trait
+
+There is no [trait](ref-traits.md) with this name.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+struct Circle { r: float }
+
+impl Shapes for Circle {
+    fn area(&self) -> float { return 3.0 * self.r * self.r }
+}
+
+fn main() {}
+```
+
+```text
+error: cannot find trait `Shapes`
+  = help: did you mean `Shape`?
+```
+
+**Fix:** Correct the name, or [import](ref-modules.md#imports) the trait. The trait goes before `for`, and the type after it.
+
+### impl-type
+
+This type can't have an `impl`.
+
+```kraken error
+trait Total { fn total(&self) -> int }
+
+impl Total for [int] {
+    fn total(&self) -> int { return 0 }
+}
+
+fn main() {}
+```
+
+```text
+error: an `impl` can't be for `[i64]`
+  = help: it can be for a struct, an enum, a number, `bool`, `char` or `str`
+```
+
+**Fix:** Put the list in a struct, and write the `impl` for that. For a generic type, write it for all versions: `Pair[T]`.
+
+### duplicate-impl
+
+A type has the same trait twice. That is an error wherever the two are in the program.
+
+```kraken error
+trait Size { fn size(&self) -> int }
+
+impl Size for int { fn size(&self) -> int { return 1 } }
+
+impl Size for i64 { fn size(&self) -> int { return 2 } }
+
+fn main() { print(5.size()) }
+```
+
+```text
+error: there are two `impl Size for i64`
+```
+
+**Fix:** Remove one. `int` and `i64` are the same type, and so are `float` and `f64`.
+
+### missing-in-impl
+
+An `impl` doesn't have all functions of the trait.
+
+```kraken error
+trait Shape {
+    fn area(&self) -> float
+    fn name(&self) -> str
+}
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return 3.0 * self.r * self.r }
+}
+
+fn main() { print(Circle(r: 1.0).area()) }
+```
+
+```text
+error: `name` of the trait `Shape` is missing in this `impl`
+  = help: write `fn name(&self) -> str { ... }` in it
+```
+
+**Fix:** Write the missing function.
+
+### not-in-trait
+
+An `impl` has a function that the trait doesn't have.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+struct Circle { r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return 3.0 * self.r * self.r }
+
+    fn radius(&self) -> float { return self.r }
+}
+
+fn main() { print(Circle(r: 1.0).area()) }
+```
+
+```text
+error: the trait `Shape` has no function `radius`
+```
+
+**Fix:** Put the function in the type itself, or add it to the trait.
+
+### impl-signature
+
+A function in an `impl` is different from the one in the trait.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+struct Square { side: int }
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.side * self.side }
+}
+
+fn main() { print(Square(side: 2).area()) }
+```
+
+```text
+error: `area` doesn't fit the trait `Shape`: it gives `i64`, but the trait says `f64`
+```
+
+**Fix:** Use the signature of the trait. This also counts for `self`, `fails`, [`from`](ref-traits.md#the-signature-has-to-fit) and the names of the parameters.
+
+### trait-as-value
+
+A trait is used like a type or a value.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+fn main() { print(Shape) }
+```
+
+```text
+error: `Shape` is a trait, so there is no value of it
+```
+
+**Fix:** Name a type, or write [generic](ref-traits.md#in-generic-code) code. For values of different types, use an [enum](ref-traits.md#different-types-in-one-list).
+
+### lacks-trait
+
+The type has no `impl` for this trait.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+struct Circle { r: float }
+
+fn main() { print(Shape.area(&Circle(r: 1.0))) }
+```
+
+```text
+error: `Circle` doesn't have the trait `Shape`
+```
+
+**Fix:** Write an `impl Shape for Circle`. For a [limit](ref-traits.md#in-generic-code) such as `[T: Shape]`, the `T` in the call needs it. A pointer doesn't have the traits of its value.
+
+### beyond-limits
+
+Generic code gives a `T` to a function that needs more than the [limit](ref-traits.md#in-generic-code) says.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+fn double[U](u: U) -> U { return u + u }
+
+fn twice[T: Shape](shape: T) -> T { return double(shape) }
+
+fn main() {}
+```
+
+```text
+error: `double` uses `+`, which `Shape` doesn't have
+```
+
+**Fix:** Add the function that you need to the trait, or leave out the limit.
+
+### cannot-construct
+
+Generic code can't make a value of a `T` that has a limit, because nobody knows its fields.
+
+```kraken error
+trait Shape { fn area(&self) -> float }
+
+fn unit[T: Shape]() -> T { return T(side: 1.0) }
+
+fn main() {}
+```
+
+```text
+error: a `T` can't be made here
+```
+
+**Fix:** Add a function without `self` to the trait, such as `fn unit() -> int`, or take the value as an argument.
+
+### ambiguous-method
+
+Two traits give the type a function with this name.
+
+```kraken error
+trait Short { fn text(&self) -> str }
+
+trait Long { fn text(&self) -> str }
+
+impl Short for int { fn text(&self) -> str { return f"{*self}" } }
+
+impl Long for int { fn text(&self) -> str { return f"number {*self}" } }
+
+fn main() { print(5.text()) }
+```
+
+```text
+error: two traits give `i64` a function `text`
+  = help: say which one: `Short.text(&value)`
+```
+
+**Fix:** Say which one: `Short.text(&5)`.
+
+### own-name
+
+A type has its own function with this name, and one from a trait. Generic code without a limit would use the wrong one.
+
+```kraken error
+trait Named { fn name(&self) -> str }
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+fn show[T](x: &T) { print(x.name()) }
+
+fn greet[T: Named](x: &T) { show(x) }
+
+fn main() { greet(&Dog(n: 7)) }
+```
+
+```text
+error: `show` uses the own `name` of `Dog`, not the one of `Named`
+  = help: give `show` the limit `T: Named`, or write `Named.name(..)` in it
+```
+
+**Fix:** Give the function the same limit, here `fn show[T: Named]`.
+
+### trait-not-imported
+
+The function belongs to a trait that this file doesn't know.
+
+```kraken project-error
+// file: main.kr
+import Circle from "shapes"
+
+fn main() { print(Circle(r: 1.0).area()) }
+// file: shapes.kr
+pub trait Shape { fn area(&self) -> float }
+
+pub struct Circle { pub r: float }
+
+impl Shape for Circle {
+    fn area(&self) -> float { return 3.0 * self.r * self.r }
+}
+```
+
+```text
+error: `area` is a function of the trait `Shape`, which isn't imported in this file
+  = help: add `import Shape from "shapes"`
+```
+
+**Fix:** Import the trait too.
+
+## Generics
+
+### needs-type-arguments
+
+A generic type needs its types.
+
+```kraken error
+struct Stack[T] { items: [T] }
+
+fn show(stack: &Stack) {}
+
+fn main() {}
+```
+
+```text
+error: `Stack` is generic and requires type arguments
+  = help: specify them in brackets: `Stack[...]`
+```
+
+**Fix:** Write them: `Stack[int]`.
+
+### type-argument-count
+
+The number of types in the brackets is wrong.
+
+```kraken error
+struct Pair[A, B] { a: A, b: B }
+
+fn show(pair: &Pair[int]) {}
+
+fn main() {}
+```
+
+```text
+error: `Pair` takes 2 type arguments, found 1
+```
+
+**Fix:** Compare it with the declaration.
+
+### unknown-type-argument
+
+Nothing says which type `T` is.
+
+```kraken error
+fn make[T]() -> [T] { return [] }
+
+fn main() { let xs = make() }
+```
+
+```text
+error: cannot infer type parameter `T` for `make`
+  = help: specify it in brackets: `make[...]`
+```
+
+**Fix:** Write it: `make[int]()`.
+
+### not-generic
+
+The type has no type parameters.
+
+```kraken error
+struct User { name: str }
+
+fn show(user: &User[int]) {}
+
+fn main() {}
+```
+
+```text
+error: `User` is not generic and takes no type arguments
+```
+
+**Fix:** Remove the brackets.
+
+### endless-versions
+
+The function needs a new version of itself forever.
+
+```kraken error
+fn grow[T](x: T, n: int) {
+    if n > 0 { grow([x], n - 1) }
+}
+
+fn main() { grow(1, 3) }
+```
+
+```text
+error: `grow` requires infinitely many generic versions
+```
+
+**Fix:** Make the call with the same type.
+
+### type-parameter-default
+
+The default of a type parameter uses another one.
+
+```kraken error
+fn both[T, U = [T]](x: T) -> T { return x }
+
+fn main() {}
+```
+
+```text
+error: a default can't use a type parameter
+```
+
+**Fix:** Write a type such as `int`, or leave the default out.
+
+## JSON
+
+### no-json
+
+The type can't be written or read as [JSON](std-json.md#which-types).
+
+```kraken error
+import "std/json"
+
+struct Job { name: str, run: fn() -> int }
+
+fn five() -> int { return 5 }
+
+fn main() { print(json.stringify(&Job(name: str("n"), run: five))) }
+```
+
+```text
+error: `Job` can't be written as JSON because of its field `run`
+```
+
+**Fix:** Leave the field out with [`Field.Omit`](std-json.md#other-names-and-fields-that-arent-always-written), or use a struct that has only the data. An enum needs an [`impl Codable`](std-json.md#a-form-of-its-own) with `encode` and `decode`. In generic code with limits, add `Codable`: `[T: Shape + Codable]`.
+
+### json-fields
+
+Something is wrong in the list of `fields()`.
+
+```kraken error
+import { Codable, Field } from "std/json"
+import "std/json"
+
+struct User { id: int }
+
+impl Codable for User {
+    fn fields() -> [&str: [Field]] { return ["id": [Field.OmitEmpty]] }
+}
+
+fn main() { print(json.stringify(&User(id: 1))) }
+```
+
+```text
+error: this `OmitEmpty` does nothing
+```
+
+**Fix:** The names have to be fields of the struct, each flag needs an effect, and the list is written out in one `return`.
+
+### codable-without-impl
+
+Generic code calls `fields()` on a `T: Codable`. A type also has `Codable` without an `impl`, and then it has no such function.
+
+```kraken error
+import Codable from "std/json"
+
+fn count[T: Codable]() -> usize { return T.fields().len() }
+
+fn main() {}
+```
+
+```text
+error: `fields` can't be called on a `T`
+```
+
+**Fix:** Call it on a type that has an `impl Codable`, such as `User.fields()`.
+
+### own-json
+
+Something about [`encode` and `decode`](std-json.md#a-form-of-its-own) can't work together.
+
+```kraken error
+import { Codable, Field } from "std/json"
+
+struct Level { n: int }
+
+impl Codable for Level {
+    fn fields() -> [&str: [Field]] { return ["n": [Field.Name("level")]] }
+
+    fn encode(&self) -> int { return self.n }
+
+    fn decode(n: int) -> Level { return Level(n: n) }
+}
+
+fn main() {}
+```
+
+```text
+error: `fields` does nothing next to `encode` and `decode`
+```
+
+**Fix:** Keep one of them. The error also comes if two `impl`s say the same about a type, or if the type has its own JSON already, such as `int`.
+
+### private-field-in-json
+
+The struct has a private field, and this is another module.
+
+```kraken project-error
+// file: main.kr
+import User from "users"
+import "std/json"
+
+fn main() { print(json.stringify(&User.new("Ada"))) }
+// file: users.kr
+pub struct User {
+    name: str
+
+    pub fn new(name: &str) -> User { return User(name: str(name)) }
+}
+```
+
+```text
+error: `users.User` can't be written as JSON here
+```
+
+**Fix:** Name the field in [`fields()`](std-json.md#private-fields), or write the JSON in the module of the struct.
+
+## Tasks
+
+### borrow-in-task
+
+A [task](concurrency.md) can run longer than the value that a pointer leads to.
+
+```kraken error
+import "std/sync"
+
+fn show(text: &str) { print(text) }
+
+fn main() {
+    let name = str("Ada")
+    sync.spawn1(show, &name)
+}
+```
+
+```text
+error: cannot send `&str` across tasks
+  = help: send owned data without borrows instead
+```
+
+**Fix:** Send the value itself, a copy, or a [`Shared`](std-sync.md#shared).
+
+### borrow-out-of-lock
+
+A pointer into a [`Mutex`](std-sync.md#mutex) can't leave the lock.
+
+```kraken error
+import "std/sync"
+
+fn first(names: &mut [str]) -> &str { return &names[0] }
+
+fn main() {
+    let names = sync.mutex([str("Ada")])
+    print(names.with_lock(first))
+}
+```
+
+```text
+error: cannot return `&str` from a mutex lock
+  = help: return owned data without borrows instead
+```
+
+**Fix:** Return a copy.
+
+### borrow-in-catch
+
+What is behind a `&mut` could be half changed after a panic.
+
+```kraken error
+import "std/sync"
+
+fn add(xs: &mut [int]) -> int { return 1 }
+
+fn main() {
+    let mut xs = [1]
+    print(sync.catch_panic(add, &mut xs))
+}
+```
+
+```text
+error: `&mut [i64]` can't be changed inside `catch_panic`
+  = help: move the value into the function, and return it together with the result
+```
+
+**Fix:** Pass the value itself.
+
+### fails-in-catch
+
+[`catch_panic`](std-sync.md#catch_panic) takes a function without `fails`.
+
+```kraken error
+import "std/sync"
+
+fn load(n: int) -> int fails str { return n }
+
+fn main() { print(sync.catch_panic(load, 1)) }
+```
+
+```text
+error: `catch_panic` can't take a function that can fail
+  = help: call it in another function that handles the failure, and catch the panics of that one
+```
+
+**Fix:** Write a function around it that handles the error.
+
+## Modules
+
+### unknown-module
+
+There is no file or folder for this path.
+
+```kraken error
+import "shapes"
+
+fn main() {}
+```
+
+```text
+error: cannot find module "shapes"
+```
+
+**Fix:** The path starts at the folder of the main file. See [Modules](ref-modules.md).
+
+### private-field
+
+The field of a type from another module has no `pub`.
+
+```text
+error: field `name` of `tool.User` is private
+  = help: make it public with `pub` where `name` is declared
+```
+
+**Fix:** Use a method of the type, or write `pub` before the field.
+
+### private-method
+
+The method of a type from another module has no `pub`.
+
+```text
+error: method `hide` of `tool.User` is private
+  = help: make it public with `pub` where `hide` is declared
+```
+
+**Fix:** Use another method, or write `pub` before this one.
+
+### private-field-in-constructor
+
+A value can only be made with its fields if you can see all of them.
+
+```kraken error
+import Values from "std/template"
+
+fn main() { let values = Values(items: [:]) }
+```
+
+```text
+error: cannot construct `std/template.Values` here because field `items` is private
+  = help: use `std/template.Values.new(...)` instead
+```
+
+**Fix:** Use the function that makes one, usually `new`.
+
+### private-item
+
+Something in another module has no `pub`.
+
+```text
+error: function `parse` is private to "tool"
+  = help: make it public in "tool" with `pub fn parse`
+```
+
+**Fix:** Write `pub` before it.
+
+### private-type-in-public
+
+A public function or field has a type that others can't name.
+
+```kraken error
+struct Secret { code: int }
+
+pub fn open(secret: Secret) {}
+
+fn main() {}
+```
+
+```text
+error: `open` is `pub`, but the struct `Secret` in it is private
+  = help: make `Secret` public with `pub struct Secret`, or remove `pub` from `open`
+```
+
+**Fix:** Make the type `pub`, or the function not.
+
+### self-import
+
+A module imports itself.
+
+```text
+error: module "tool" cannot import itself
+```
+
+**Fix:** Leave out the import. Files in one folder see each other without it.
+
+### import-cycle
+
+Two modules import each other, directly or through others.
+
+```text
+error: import cycle: "a" leads back to "b"
+```
+
+**Fix:** Move what both need into a third module.
+
+### ambiguous-module
+
+There is a file and a folder with this name.
+
+```text
+error: ambiguous module "tool": both `tool.kr` and `tool/` exist
+  = help: rename one of them, or move `tool.kr` into `tool/`
+```
+
+**Fix:** Rename one, or move the file into the folder.
+
+### empty-module
+
+The folder has no Kraken files.
+
+```text
+error: folder `tool` has no `.kr` files
+```
+
+**Fix:** Add one, or import a folder inside it.
+
+### not-a-module
+
+`std` has modules in it, but isn't one.
+
+```kraken error
+import "std"
+
+fn main() {}
+```
+
+```text
+error: `std` is the standard library, not a module
+  = help: import a module inside it instead, such as `import "std/c"`
+```
+
+**Fix:** Name the [module](std-overview.md) that you need.
+
+### module-path
+
+The text after `import` can't be the path of a module.
+
+```kraken error
+import "tools.kr"
+
+fn main() {}
+```
+
+```text
+error: module path cannot end with `.kr`
+```
+
+**Fix:** Write it without `.kr`, and starting from the folder of the program. See [Imports](ref-modules.md#imports).
+
+### unreadable-file
+
+The file can't be read, or isn't text.
+
+```text
+error: could not read `main.kr`: file is not valid UTF-8 text
+```
+
+**Fix:** Check its rights, and store it as UTF-8.
+
+## C
+
+Mistakes in an [`extern "C"`](ref-c.md) block. `c-header` and `c-declaration` come from a comparison with the real header, so only `kraken build`, `run` and `test` show them.
+
+### c-type
+
+C doesn't have this type.
+
+```kraken error
+extern "C" from "string.h" {
+    fn strlen(text: str) -> usize
+}
+
+fn main() {}
+```
+
+```text
+error: C doesn't know the type `str`
+  = help: write `*u8`, and pass a text that `c.text(...)` of "std/c" made
+```
+
+**Fix:** Write the type that C uses. See [Types](ref-c.md#types).
+
+### c-struct-value
+
+A struct of C can only be used through a pointer.
+
+```kraken error
+extern "C" from "stdio.h" {
+    struct FILE
+    fn fclose(file: FILE) -> i32
+}
+
+fn main() {}
+```
+
+```text
+error: `FILE` is a struct of C, so only a pointer to it can be used
+  = help: write `*mut FILE`, or `*FILE` if C only reads it
+```
+
+**Fix:** Write `*mut FILE`, or `*FILE` if C only reads it.
+
+### c-pointer-read
+
+Kraken can't look at what a C pointer points to.
+
+```kraken error
+extern "C" from "stdio.h" {
+    struct FILE
+    fn tmpfile() -> *mut FILE
+}
+
+fn main() { let file = *tmpfile() }
+```
+
+```text
+error: only C can read what `*mut FILE` points to
+  = help: pass it to a C function that gives the value
+```
+
+**Fix:** Pass the pointer to a C function that gives the value.
+
+### c-pointer-in-task
+
+A C pointer goes to another task. Many C libraries can't work with that.
+
+```kraken error
+import "std/sync"
+
+extern "C" from "stdio.h" {
+    struct FILE
+    fn tmpfile() -> *mut FILE
+}
+
+fn work(_file: *mut FILE) {}
+
+fn main() { sync.spawn1(work, tmpfile()) }
+```
+
+```text
+error: cannot send `*mut FILE` across tasks
+  = help: make the value in the task that uses it
+```
+
+**Fix:** Make the value in the task that uses it.
+
+### c-pointer-in-public
+
+Something public has a C pointer in its type.
+
+```kraken error
+pub fn length(_text: *u8) -> int { return 0 }
+
+fn main() {}
+```
+
+```text
+error: `length` is `pub`, but it has a C pointer in it
+  = help: put the pointer in a private field of a struct, and make the struct `pub`
+```
+
+**Fix:** Put the pointer in a private field of a struct, and make the struct `pub`.
+
+### c-in-another-file
+
+A C function or struct is used in a file that doesn't declare it.
+
+```text
+error: the C function `sqrt` can only be used in the file that declares it
+  = help: call it from a Kraken function in that file, and use that function here
+```
+
+**Fix:** Call it from a Kraken function in that file, and use this function everywhere else.
+
+### c-header
+
+The header isn't there, or has a mistake.
+
+```text
+error: the C header "nothing.h" wasn't found
+  = help: install the library that it belongs to, or add its folder to `include` in `[c]` inside `kraken.toml`
+```
+
+**Fix:** Install the library, or add its folder to [`include`](tool-project.md#c).
+
+### c-declaration
+
+What the block says about a function or struct is different in the header.
+
+```text
+error: C has no function `squareroot` in "math.h"
+  = help: check its name, and which header the C documentation names for it
+```
+
+**Fix:** Correct the name or the types.
+
+## The project file
+
+Mistakes in [`kraken.toml`](tool-project.md).
+
+| Name | Message | Fix |
+| :--- | :--- | :--- |
+| `invalid-toml` | ``expected a value after `=` `` | Correct the TOML at this place |
+| `missing-table` | ``missing `[package]` table`` | Add `[package]` with `name` and `version` |
+| `missing-key` | ``missing `version` in `[package]` `` | Add it |
+| `unknown-key` | ``unknown key `entri` in `[package]` `` | Check the spelling, or remove it |
+| `duplicate-key` | ``duplicate key `name` `` | Remove one |
+| `invalid-version` | ``invalid package version `1`: expected `major.minor.patch` `` | Write three numbers, such as `0.1.0` |
+| `entry-file` | ``entry file `start.kr` does not exist`` | Name a `.kr` file inside the project |
+| `wrong-value` | `` `link` needs only the name of a library`` | Write `"z"`, and not `"libz.so"` |
+
+## More errors
+
+A mistake in the syntax, such as a missing `)`, has no short name. Its message says what was expected, and [Grammar](ref-grammar.md) shows all forms.

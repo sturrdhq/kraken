@@ -1,0 +1,134 @@
+# Maps
+
+`[K: V]` finds a value by its key. Each key is there once.
+
+## Make a map
+
+```kraken body
+let mut ages = ["Ada": 36, "Alan": 41]
+let mut empty: [str: int] = [:]
+ages["Grace"] = 85
+empty[str("one")] = 1
+print(ages.len(), ages["Grace"], empty)
+//> 3 85 {"one": 1}
+```
+
+An empty map is `[:]`. A variable with one needs a type.
+
+**Keys** can be integers, `bool`, `char`, `str` and `&str`. Nothing else can be a key.
+
+## Read and write an entry
+
+| Form | What it does |
+| :--- | :--- |
+| `m[key]` | The value. A key that isn't there is a [panic](ref-panics.md) |
+| `m[key] = v` | Adds an entry, or gives it a new value |
+| `m[key] += 1` | Changes a value that is already there |
+| [`m.get(key)`](#get) | The value, or `none` |
+
+```kraken body
+let mut count: [&str: int] = [:]
+for word in ["a", "b", "a"] {
+    let old = count.get(word).copy() else 0
+    count[word] = old + 1
+}
+print(count["a"], count["b"])
+//> 2 1
+```
+
+A map with `str` keys can be searched with a `&str`, which needs no copy. Only adding a new key takes a `str`.
+
+## Go over a map
+
+```kraken body
+let ages = ["Ada": 36, "Alan": 41]
+let mut total = 0
+for name, age in &ages {
+    total += age
+}
+print(total)
+//> 77
+```
+
+`for name in &ages` gives only the keys, and `for _, age in &mut ages` gives a `&mut` to each value.
+
+**The order is random** and changes from run to run. For entries in the order of their keys, use [`BTreeMap`](std-collections.md#btreemap).
+
+## Methods
+
+### len
+
+```api
+fn len(&self) -> usize
+```
+
+How many entries there are.
+
+### is_empty
+
+```api
+fn is_empty(&self) -> bool
+```
+
+Whether there are no entries.
+
+### contains
+
+```api
+fn contains(&self, key: &K) -> bool
+```
+
+Whether there is an entry with this key.
+
+### get
+
+```api
+fn get(&self, key: &K) -> &V?
+```
+
+A pointer to the value, or `none` if the key isn't there. For the value itself, write `m.get(key).copy()`.
+
+### remove
+
+```api
+fn remove(&mut self, key: &K) -> V?
+```
+
+Takes an entry out and gives its value, or `none`.
+
+### reserve
+
+```api
+fn reserve(&mut self, more: usize)
+```
+
+Gets memory for `more` entries at once. This is only for speed.
+
+### copy
+
+```api
+fn copy(&self) -> [K: V]
+```
+
+A second map with a copy of every entry.
+
+### next_key
+
+```api
+fn next_key(&self, at: &mut usize) -> &K?
+```
+
+The keys one by one, for an [iterator](ref-iterators.md) over a map of your own. `at` starts at 0 and says how far it got. If the map changes in between, keys can come twice or not at all.
+
+```kraken body
+let mut stock = ["pen": 3, "cup": 1]
+print(stock.contains("pen"), stock.get("hat"))
+let pens = stock.remove("pen") else 0
+print(pens, stock)
+//> true none
+//> 3 {"cup": 1}
+```
+
+## Safety
+
+The place of each key depends on a random number that every run gets from the system. So nobody can send keys that make a map slow on purpose.

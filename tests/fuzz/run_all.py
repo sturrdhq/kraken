@@ -132,6 +132,7 @@ USUAL = {
     "shiftfuzz": (SOME, 480, 0.3),
     "traitfuzz": (SOME, 440, 0.2),
     "limitfuzz": (SOME, 1, 1),
+    "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
@@ -386,7 +387,8 @@ def check_shifted(out):
 
 
 def check_arms(out):
-    """For armfuzz.py. Half of its programs have an error, and it writes more new arms than there are programs."""
+    """For armfuzz.py. Half of its programs have an error, and it writes more new arms than there are programs.
+    In 80 seeds, such an arm took something out at least 7 times for 100 programs."""
     m = re.search(
         r"^\d+ of (\d+) programs run the same with arms that never run, (\d+) have the same errors; (\d+) such arms, "
         r"(\d+) times they take something out; (\d+) problems$",
@@ -397,7 +399,7 @@ def check_arms(out):
         return ["missing summary line"]
     all_, refused, arms, take, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if refused > all_ * 0.8 or arms < all_ or take < all_ * 0.1 or bad and not problems:
+    if refused > all_ * 0.8 or arms < all_ or take < all_ * 0.04 or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -428,6 +430,18 @@ def check_limits(out):
     tried, refused, all_, ran, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
     if tried >= ENOUGH and not (all_ * 0.2 < refused < all_ * 0.6 and ran > all_ * 0.05) or bad and not problems:
+        problems.append(m.group(0))
+    return problems
+
+
+def check_own(out):
+    """For ownfuzz.py. About one of eight programs has a helper that is wrong."""
+    m = re.search(r"^\d+ of (\d+) programs have the right errors: (\d+) helpers refused, (\d+) programs ran; (\d+) problems$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    tried, refused, ran, bad = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
+    if tried >= ENOUGH and not (refused > tried * 0.04 and ran > tried * 0.4) or bad and not problems:
         problems.append(m.group(0))
     return problems
 
@@ -754,6 +768,11 @@ def main():
             "limitfuzz",
             [py, os.path.join(FUZZ_DIR, "limitfuzz.py"), kraken, os.path.join(tmp, "limit"), str(seed), str(cnt(400, 100))],
             check_limits,
+        ),
+        (
+            "ownfuzz",
+            [py, os.path.join(FUZZ_DIR, "ownfuzz.py"), kraken, os.path.join(tmp, "own"), str(seed), str(cnt(200, 60))],
+            check_own,
         ),
         (
             "armfuzz",
