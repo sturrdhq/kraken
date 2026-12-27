@@ -500,7 +500,7 @@ def one(K, D, seed, source, methods):
     if good:
         v = Version(t2, r, methods, limits=.6); g = f'{f}_run.kr'; open(g, 'w').write(t2); want, wrong = build_and_run(K, g); h = f'{f}_run_trait.kr'
         errors, _ = answer(K, h, v.text, v.names)
-        if errors and not without_gap(v, errors): v = Version(t2, r, methods); open(h, 'w').write(v.text)
+        if errors and not without_gap(v, errors): v = Version(t2, r, methods, bad=set(owners(t2).values())); open(h, 'w').write(v.text)
         n['limited'] += len(v.limited); n['wrapped'] += len(v.wrapped); n['own'] += len(v.own); got, wrong2 = build_and_run(K, h)
         if wrong: bad.append(f'{seed} {wrong} in {g}')
         elif wrong2 or got != want and (source != 'for' or not same_some_time(K, g, h, want, got)):
