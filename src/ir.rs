@@ -1880,6 +1880,34 @@ struct TextParts {
     separator: Option<LocalId>,
 }
 
+/// A loop that counts up, as in `for i in 0..n`.
+struct Counted<'a> {
+    binding: &'a Ident,
+    /// The variable for `binding`. It has the first number already.
+    idx_var: LocalId,
+    start_id: LocalId,
+    end_id: LocalId,
+    /// The first number, if it is known.
+    start: Option<u128>,
+    rules: Vec<SafeIndexRule>,
+    /// The second variable in `for i, x in list`.
+    item: Option<ListItem<'a>>,
+}
+
+/// The variable of a loop that is an item of a list or an array.
+struct ListItem<'a> {
+    name: &'a Ident,
+    list: LocalId,
+    /// True if `list` is a pointer to it.
+    is_ref: bool,
+    is_mut_ref: bool,
+    elem_ty: Type,
+    /// The length of an array.
+    arr_len: Option<usize>,
+    /// Where the checker decided whether the item is copied.
+    site: Span,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LoopTargets {
     continue_bb: BlockId,
@@ -2926,176 +2954,15 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            let is_innermost = !block_has_loops(body);
-            let version_plan = if is_innermost
-                && !binding_shadowed
-                && block_stmt_count(body) <= 32
-            {
-                self.plan_loop_versioning(
-                    body,
-                    &binding.name,
-                    idx_var,
-                    int_t,
-                    start_const_nonneg,
-                    &static_rules,
-                )
-            } else {
-                None
-            };
-
-            if let Some(plan) = version_plan {
-                let exit_bb = self.new_block();
-                let guard_bb = self.new_block();
-                let slow_body_bb = self.new_block();
-                let slow_step_bb = self.new_block();
-
-                let enter_cmp = self.new_local("_enter", Type::Bool);
-                self.emit(IrInst::Binary {
-                    dst: enter_cmp,
-                    op: BinaryOp::Lt,
-                    left: idx_var,
-                    right: end_id,                    at: Span::default(),
-                });
-                self.terminate(IrTerm::Branch {
-                    cond: enter_cmp,
-                    then_bb: guard_bb,
-                    else_bb: exit_bb,
-                });
-
-                self.switch_to(guard_bb);
-                self.emit_loop_version_guards(
-                    &plan,
-                    start_id,
-                    end_id,
-                    int_t,
-                    start_const_nonneg,
-                    slow_body_bb,
-                );
-
-                let fast_preheader_bb = self.new_block();
-                self.terminate(IrTerm::Jump(fast_preheader_bb));
-
-                let fast_blocks_start = self.blocks.len();
-                let fast_body_bb = self.new_block();
-                let fast_step_bb = self.new_block();
-
-                self.switch_to(fast_preheader_bb);
-                self.terminate(IrTerm::Jump(fast_body_bb));
-
-                self.switch_to(fast_body_bb);
-                let mut fast_rules = static_rules.clone();
-                fast_rules.extend(plan.fast_rules.iter().copied());
-                self.lower_range_loop_body(
-                    binding,
-                    idx_var,
-                    fast_step_bb,
-                    exit_bb,
-                    &fast_rules,
-                    body,
-                );
-
-                self.switch_to(fast_step_bb);
-                self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, fast_body_bb, exit_bb);
-                let fast_blocks_end = self.blocks.len();
-                self.loop_regions.push(IrLoopRegion {
-                    preheader: fast_preheader_bb,
-                    body_blocks: (fast_blocks_start..fast_blocks_end).collect(),
-                    body_entry: fast_body_bb,
-                    step_bb: fast_step_bb,
-                    exit_bb,
-                    idx_local: idx_var,
-                });
-
-                self.switch_to(slow_body_bb);
-                self.lower_range_loop_body(
-                    binding,
-                    idx_var,
-                    slow_step_bb,
-                    exit_bb,
-                    &static_rules,
-                    body,
-                );
-
-                self.switch_to(slow_step_bb);
-                self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, slow_body_bb, exit_bb);
-
-                self.switch_to(exit_bb);
-                self.pop_scope();
-                return;
-            }
-
-            let exit_bb = self.new_block();
-            let preheader_bb = if is_innermost {
-                Some(self.new_block())
-            } else {
-                None
-            };
-            if let Some(ph) = preheader_bb {
-                self.terminate(IrTerm::Jump(ph));
-                self.switch_to(ph);
-            }
-
-            let loop_blocks_start = self.blocks.len();
-            let cond_bb = self.new_block();
-            let body_bb = self.new_block();
-            let step_bb = self.new_block();
-
-            self.terminate(IrTerm::Jump(cond_bb));
-
-            self.switch_to(cond_bb);
-            let cmp = self.new_local("_cmp", Type::Bool);
-            self.emit(IrInst::Binary {
-                dst: cmp,
-                op: BinaryOp::Lt,
-                left: idx_var,
-                right: end_id,                at: Span::default(),
-            });
-            self.terminate(IrTerm::Branch {
-                cond: cmp,
-                then_bb: body_bb,
-                else_bb: exit_bb,
-            });
-
-            self.switch_to(body_bb);
-            self.lower_range_loop_body(binding, idx_var, step_bb, exit_bb, &static_rules, body);
-
-            self.switch_to(step_bb);
-            let one = self.new_local("_one", idx_ty.clone());
-            self.emit(IrInst::Const {
-                dst: one,
-                value: IrConst::Int(1, false, int_t),
-            });
-            let next = self.new_local("_next", idx_ty);
-            self.emit(IrInst::Binary {
-                dst: next,
-                op: BinaryOp::Add,
-                left: idx_var,
-                right: one,                at: Span::default(),
-            });
-            self.emit(IrInst::CopyLocal {
-                dst: idx_var,
-                src: next,
-            });
-            self.terminate(IrTerm::Jump(cond_bb));
-            let loop_blocks_end = self.blocks.len();
-            if let Some(ph) = preheader_bb {
-                self.loop_regions.push(IrLoopRegion {
-                    preheader: ph,
-                    body_blocks: (loop_blocks_start..loop_blocks_end).collect(),
-                    body_entry: body_bb,
-                    step_bb,
-                    exit_bb,
-                    idx_local: idx_var,
-                });
-            }
-
-            self.switch_to(exit_bb);
+            let counted = Counted { binding, idx_var, start_id, end_id, start: start_const_nonneg, rules: static_rules, item: None };
+            self.lower_counted_loop(counted, body);
             self.pop_scope();
             return;
         }
 
+        let names: Vec<&Ident> = std::iter::once(binding).chain(value).collect();
         if let Some(parts) = self.parts_in_variable(iter) {
-            self.lower_parts_loop(binding, parts, body);
+            self.lower_parts_loop(&names, parts, body);
             self.pop_scope();
             return;
         }
@@ -3131,7 +2998,7 @@ impl<'a> FnLowerer<'a> {
                 return;
             };
             if let Some(parts) = self.take_back_parts(id, true) {
-                self.lower_parts_loop(binding, parts, body);
+                self.lower_parts_loop(&names, parts, body);
                 self.pop_scope();
                 return;
             }
@@ -3147,7 +3014,6 @@ impl<'a> FnLowerer<'a> {
             ty => ty,
         };
         if matches!(inside, Type::Map(..) | Type::Str | Type::StrView) {
-            let names: Vec<&Ident> = std::iter::once(binding).chain(value).collect();
             match inside {
                 Type::Map(..) => self.lower_map_loop(&names, iter_id, &iter_ty, body),
                 _ => self.lower_text_loop(binding, iter_id, body),
@@ -3186,6 +3052,20 @@ impl<'a> FnLowerer<'a> {
                 elem_ty: elem_ty.clone(),
                 is_ref,
             });
+        }
+
+        let mut item = ListItem { name: binding, list: iter_id, is_ref, is_mut_ref, elem_ty, arr_len, site: iter.span };
+        if let Some(value) = value {
+            item.name = value;
+            let start_id = self.zero("_start");
+            let idx_var = self.new_local(&binding.name, Type::Int(IntType::Usize));
+            self.emit(IrInst::CopyLocal { dst: idx_var, src: start_id });
+            let rules = self.rule_for_whole_list(iter, &names, idx_var, body);
+            let counted =
+                Counted { binding, idx_var, start_id, end_id: len_local, start: Some(0), rules, item: Some(item) };
+            self.lower_counted_loop(counted, body);
+            self.pop_scope();
+            return;
         }
 
         let idx_local = self.new_local("_idx", Type::Int(IntType::Usize));
@@ -3230,61 +3110,7 @@ impl<'a> FnLowerer<'a> {
         let scope_idx = self.scopes.len();
         self.push_scope();
 
-        let item_is_copy = !is_mut_ref && self.registry.copies_item(&elem_ty, iter.span);
-        let container_ty = match arr_len {
-            Some(n) => Type::Array(Box::new(elem_ty.clone()), n),
-            None => Type::List(Box::new(elem_ty.clone())),
-        };
-        let elem_place = IrPlace::Index {
-            base: Box::new(IrPlace::Local(iter_id)),
-            index: idx_local,
-            elem_ty: elem_ty.clone(),
-            container_ty,
-            auto_deref_count: usize::from(is_ref),
-            bounds_elided: arr_len != Some(0),
-            at: Span::default(),
-        };
-        let bind_ty = if item_is_copy {
-            elem_ty.clone()
-        } else {
-            Type::make_ref(is_mut_ref, elem_ty.clone())
-        };
-        let bind_local = self.new_local(&binding.name, bind_ty.clone());
-        if item_is_copy {
-            self.emit(IrInst::LoadPlace {
-                dst: bind_local,
-                place: elem_place,
-            });
-        } else if bind_ty == Type::StrView && elem_ty == Type::Str {
-            let tmp_ptr = self.new_local(
-                "_str_ptr",
-                Type::Ref {
-                    mutable: false,
-                    inner: Box::new(Type::Str),
-                },
-            );
-            self.emit(IrInst::AddrOf {
-                dst: tmp_ptr,
-                place: elem_place,
-                mutable: false,
-            });
-            self.emit(IrInst::StrAsView {
-                dst: bind_local,
-                str_val: tmp_ptr,
-                is_ref: true,
-            });
-        } else {
-            self.emit(IrInst::AddrOf {
-                dst: bind_local,
-                place: elem_place,
-                mutable: is_mut_ref,
-            });
-        }
-        self.scopes
-            .last_mut()
-            .unwrap()
-            .vars
-            .insert(binding.name.clone(), (bind_local, None));
+        self.bind_item(&item, idx_local);
 
         self.loops.push(LoopTargets {
             continue_bb: step_bb,
@@ -3331,6 +3157,234 @@ impl<'a> FnLowerer<'a> {
 
         self.switch_to(exit_bb);
         self.pop_scope();
+    }
+
+    /// Makes the variable for the item at the place `idx`, which is always inside of the list.
+    fn bind_item(&mut self, item: &ListItem, idx: LocalId) {
+        let item_is_copy = !item.is_mut_ref && self.registry.copies_item(&item.elem_ty, item.site);
+        let container_ty = match item.arr_len {
+            Some(n) => Type::Array(Box::new(item.elem_ty.clone()), n),
+            None => Type::List(Box::new(item.elem_ty.clone())),
+        };
+        let elem_place = IrPlace::Index {
+            base: Box::new(IrPlace::Local(item.list)),
+            index: idx,
+            elem_ty: item.elem_ty.clone(),
+            container_ty,
+            auto_deref_count: usize::from(item.is_ref),
+            bounds_elided: item.arr_len != Some(0),
+            at: Span::default(),
+        };
+        let bind_ty = if item_is_copy {
+            item.elem_ty.clone()
+        } else {
+            Type::make_ref(item.is_mut_ref, item.elem_ty.clone())
+        };
+        let bind_local = self.new_local(&item.name.name, bind_ty.clone());
+        if item_is_copy {
+            self.emit(IrInst::LoadPlace {
+                dst: bind_local,
+                place: elem_place,
+            });
+        } else if bind_ty == Type::StrView && item.elem_ty == Type::Str {
+            let tmp_ptr = self.new_local(
+                "_str_ptr",
+                Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::Str),
+                },
+            );
+            self.emit(IrInst::AddrOf {
+                dst: tmp_ptr,
+                place: elem_place,
+                mutable: false,
+            });
+            self.emit(IrInst::StrAsView {
+                dst: bind_local,
+                str_val: tmp_ptr,
+                is_ref: true,
+            });
+        } else {
+            self.emit(IrInst::AddrOf {
+                dst: bind_local,
+                place: elem_place,
+                mutable: item.is_mut_ref,
+            });
+        }
+        self.name_local(item.name, bind_local);
+    }
+
+    /// `list[i]` needs no check in `for i, x in list`: the list stays the same until the loop ends.
+    fn rule_for_whole_list(&self, iter: &Expr, names: &[&Ident], idx_var: LocalId, body: &Block) -> Vec<SafeIndexRule> {
+        let ExprKind::Ident(name) = &behind_borrow(iter).kind else { return Vec::new() };
+        let Some((list, _)) = self.lookup_var(name) else { return Vec::new() };
+        // A variable with a pointer to the list can get another list.
+        let is_same = match &self.locals[list].ty {
+            Type::List(_) | Type::Array(..) => true,
+            ty => match ty.behind_pointers() {
+                Type::Array(..) => true,
+                Type::List(_) => !block_may_mutate_var(body, name),
+                _ => false,
+            },
+        };
+        let is_hidden = names.iter().any(|other| other.name == *name) || block_shadows_var(body, name);
+        if !is_same || is_hidden || block_shadows_var(body, &names[0].name) {
+            return Vec::new();
+        }
+        vec![SafeIndexRule { idx_var, list_local: list, kind: SafeIndexKind::Direct { max_sub: 0 } }]
+    }
+
+    /// Lowers a loop that counts from `start_id` up to `end_id`.
+    fn lower_counted_loop(&mut self, counted: Counted, body: &Block) {
+        let Counted { binding, idx_var, start_id, end_id, start, .. } = counted;
+        let idx_ty = self.locals[idx_var].ty.clone();
+        let int_t = match idx_ty {
+            Type::Int(it) => it,
+            _ => IntType::I64,
+        };
+        let binding_shadowed = block_shadows_var(body, &binding.name);
+        let is_innermost = !block_has_loops(body);
+        let version_plan = if is_innermost
+            && !binding_shadowed
+            && block_stmt_count(body) <= 32
+        {
+            self.plan_loop_versioning(&counted, int_t, body)
+        } else {
+            None
+        };
+
+        if let Some(plan) = version_plan {
+            let exit_bb = self.new_block();
+            let guard_bb = self.new_block();
+            let slow_body_bb = self.new_block();
+            let slow_step_bb = self.new_block();
+
+            let enter_cmp = self.new_local("_enter", Type::Bool);
+            self.emit(IrInst::Binary {
+                dst: enter_cmp,
+                op: BinaryOp::Lt,
+                left: idx_var,
+                right: end_id,                    at: Span::default(),
+            });
+            self.terminate(IrTerm::Branch {
+                cond: enter_cmp,
+                then_bb: guard_bb,
+                else_bb: exit_bb,
+            });
+
+            self.switch_to(guard_bb);
+            self.emit_loop_version_guards(
+                &plan,
+                start_id,
+                end_id,
+                int_t,
+                start,
+                slow_body_bb,
+            );
+
+            let fast_preheader_bb = self.new_block();
+            self.terminate(IrTerm::Jump(fast_preheader_bb));
+
+            let fast_blocks_start = self.blocks.len();
+            let fast_body_bb = self.new_block();
+            let fast_step_bb = self.new_block();
+
+            self.switch_to(fast_preheader_bb);
+            self.terminate(IrTerm::Jump(fast_body_bb));
+
+            self.switch_to(fast_body_bb);
+            let mut fast_rules = counted.rules.clone();
+            fast_rules.extend(plan.fast_rules.iter().copied());
+            self.lower_range_loop_body(&counted, &fast_rules, fast_step_bb, exit_bb, body);
+
+            self.switch_to(fast_step_bb);
+            self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, fast_body_bb, exit_bb);
+            let fast_blocks_end = self.blocks.len();
+            self.loop_regions.push(IrLoopRegion {
+                preheader: fast_preheader_bb,
+                body_blocks: (fast_blocks_start..fast_blocks_end).collect(),
+                body_entry: fast_body_bb,
+                step_bb: fast_step_bb,
+                exit_bb,
+                idx_local: idx_var,
+            });
+
+            self.switch_to(slow_body_bb);
+            self.lower_range_loop_body(&counted, &counted.rules, slow_step_bb, exit_bb, body);
+
+            self.switch_to(slow_step_bb);
+            self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, slow_body_bb, exit_bb);
+
+            self.switch_to(exit_bb);
+            return;
+        }
+
+        let exit_bb = self.new_block();
+        let preheader_bb = if is_innermost {
+            Some(self.new_block())
+        } else {
+            None
+        };
+        if let Some(ph) = preheader_bb {
+            self.terminate(IrTerm::Jump(ph));
+            self.switch_to(ph);
+        }
+
+        let loop_blocks_start = self.blocks.len();
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let step_bb = self.new_block();
+
+        self.terminate(IrTerm::Jump(cond_bb));
+
+        self.switch_to(cond_bb);
+        let cmp = self.new_local("_cmp", Type::Bool);
+        self.emit(IrInst::Binary {
+            dst: cmp,
+            op: BinaryOp::Lt,
+            left: idx_var,
+            right: end_id,                at: Span::default(),
+        });
+        self.terminate(IrTerm::Branch {
+            cond: cmp,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(body_bb);
+        self.lower_range_loop_body(&counted, &counted.rules, step_bb, exit_bb, body);
+
+        self.switch_to(step_bb);
+        let one = self.new_local("_one", idx_ty.clone());
+        self.emit(IrInst::Const {
+            dst: one,
+            value: IrConst::Int(1, false, int_t),
+        });
+        let next = self.new_local("_next", idx_ty);
+        self.emit(IrInst::Binary {
+            dst: next,
+            op: BinaryOp::Add,
+            left: idx_var,
+            right: one,                at: Span::default(),
+        });
+        self.emit(IrInst::CopyLocal {
+            dst: idx_var,
+            src: next,
+        });
+        self.terminate(IrTerm::Jump(cond_bb));
+        let loop_blocks_end = self.blocks.len();
+        if let Some(ph) = preheader_bb {
+            self.loop_regions.push(IrLoopRegion {
+                preheader: ph,
+                body_blocks: (loop_blocks_start..loop_blocks_end).collect(),
+                body_entry: body_bb,
+                step_bb,
+                exit_bb,
+                idx_local: idx_var,
+            });
+        }
+
+        self.switch_to(exit_bb);
     }
 
     fn resolve_len_expr(&self, expr: &Expr) -> Option<(String, LocalId)> {
@@ -3380,19 +3434,16 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    fn plan_loop_versioning(
-        &self,
-        body: &Block,
-        binding_name: &str,
-        idx_var: LocalId,
-        int_t: IntType,
-        start_const_nonneg: Option<u128>,
-        static_rules: &[SafeIndexRule],
-    ) -> Option<LoopVersionPlan> {
+    fn plan_loop_versioning(&self, counted: &Counted, int_t: IntType, body: &Block) -> Option<LoopVersionPlan> {
+        let Counted { idx_var, start: start_const_nonneg, rules: static_rules, .. } = counted;
+        let (idx_var, start_const_nonneg) = (*idx_var, *start_const_nonneg);
+        let item_name = counted.item.as_ref().map(|item| item.name.name.as_str());
         let int_max = int_type_max_u128(int_t)?;
         let idx_ty = Type::Int(int_t);
         let mut raw_accesses = Vec::new();
-        collect_loop_index_accesses(body, binding_name, &mut raw_accesses);
+        collect_loop_index_accesses(body, &counted.binding.name, &mut raw_accesses);
+        // In the body, this name is the item and not what it was before the loop.
+        raw_accesses.retain(|access| item_name != Some(access.var_name.as_str()));
         if raw_accesses.is_empty() {
             return None;
         }
@@ -3803,18 +3854,20 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_range_loop_body(
         &mut self,
-        binding: &Ident,
-        idx_var: LocalId,
+        counted: &Counted,
+        rules: &[SafeIndexRule],
         step_bb: BlockId,
         exit_bb: BlockId,
-        rules: &[SafeIndexRule],
         body: &Block,
     ) {
         let scope_idx = self.scopes.len();
         self.push_scope();
         let top = self.scopes.last_mut().unwrap();
-        top.vars.insert(binding.name.clone(), (idx_var, None));
+        top.vars.insert(counted.binding.name.clone(), (counted.idx_var, None));
         top.safe_indices.extend(rules.iter().copied());
+        if let Some(item) = &counted.item {
+            self.bind_item(item, counted.idx_var);
+        }
         self.loops.push(LoopTargets {
             continue_bb: step_bb,
             break_bb: exit_bb,
@@ -3969,9 +4022,12 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers `for part in text.split(",")` and `for line in text.lines()`, which need no list.
-    fn lower_parts_loop(&mut self, binding: &Ident, parts: TextParts, body: &Block) {
+    /// With two names, the first one is the number of the part.
+    fn lower_parts_loop(&mut self, names: &[&Ident], parts: TextParts, body: &Block) {
         let pos = self.zero("_pos");
-        let part = self.new_local(&binding.name, Type::StrView);
+        let count = (names.len() > 1).then(|| self.zero("_count"));
+        let name = names[names.len() - 1];
+        let part = self.new_local(&name.name, Type::StrView);
         let next = |me: &mut Self| {
             let found = me.new_local("_found", Type::Bool);
             me.emit(match parts {
@@ -3980,7 +4036,12 @@ impl<'a> FnLowerer<'a> {
             });
             found
         };
-        self.lower_loop(body, next, |me| me.name_local(binding, part));
+        self.lower_loop(body, next, |me| {
+            if let Some(count) = count {
+                me.name_number(names[0], count);
+            }
+            me.name_local(name, part);
+        });
     }
 
     /// The parts that the variable in `for part in words` or `for part in &words` stands for.
@@ -4047,6 +4108,18 @@ impl<'a> FnLowerer<'a> {
             self.terminate(IrTerm::Jump(next_bb));
         }
         self.switch_to(exit_bb);
+    }
+
+    /// Makes a variable with the number of this round, and counts it.
+    fn name_number(&mut self, name: &Ident, count: LocalId) {
+        let number = self.new_local(&name.name, Type::Int(IntType::Usize));
+        self.emit(IrInst::CopyLocal { dst: number, src: count });
+        self.name_local(name, number);
+        let one = self.new_local("_one", Type::Int(IntType::Usize));
+        self.emit(IrInst::Const { dst: one, value: IrConst::Int(1, false, IntType::Usize) });
+        let next = self.new_local("_next", Type::Int(IntType::Usize));
+        self.emit(IrInst::Binary { dst: next, op: BinaryOp::Add, left: count, right: one, at: Span::default() });
+        self.emit(IrInst::CopyLocal { dst: count, src: next });
     }
 
     /// Makes `local` the variable that `name` stands for in this scope.

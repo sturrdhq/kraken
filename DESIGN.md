@@ -1397,6 +1397,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for i in 0..n` | the next number |
 | `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
 | `for x in &mut list` | a `&mut T` |
+| `for i, x in list` | the number of the item, from 0, and the item |
 | `for k in &map` | the key: a `&K`, a `&str` for `str` keys, or a copy |
 | `for k, v in &map` | the key and the value |
 | `for k, v in &mut map` | the key, and a `&mut V` |
@@ -1408,6 +1409,21 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 - **Map entries come in random order,** see Section 3.
 - **Keys can't be changed,** so `for k in &mut map` is an error. So is `for c in &mut text`, because characters take up different amounts of space.
 - **`_` leaves a name out:** `for _, v in &map`.
+- **With two names, the first one is the number of the item**, except for a map, where it is the key. That goes for lists, parts of lists, arrays, `text.lines()`, `text.split(",")` and your own iterators, also with `&` and `&mut`:
+
+  ```kraken
+  fn main() {
+      let names = [str("Ada"), str("Bo")]
+      let points = [7, 9]
+      for i, name in names { print(i + 1, name, points[i]) }
+  }
+  ```
+
+  - `i` is a `usize`, as in `for i in 0..names.len()`, because that is what `len()` gives. So `i < names.len()` and `points[i]` work as they are. For an `int`, write `i as int`.
+  - It counts every item, also the ones that `continue` skips.
+  - It costs nothing: it is the number that the loop has anyway. `names[i]` isn't checked again, and for other lists, one check in front of the loop is mostly enough.
+  - Text has one name, the character. A number could be the number of the character or its place in bytes, and those are different as soon as there is an `é`.
+  - An iterator whose items have a `key` and a `value`, such as `tree.iter()` of a `BTreeMap`, has one name too: `for entry in tree.iter()`, and then `entry.key`. Everybody would take the first of two names for the key.
 
 **Your own iterators.** Any type with a `fn next(&mut self) -> T?` works in a `for` loop:
 

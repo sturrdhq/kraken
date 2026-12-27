@@ -10,6 +10,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
 - Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
+- `for i, x in list` gives the number of each item too. It works for lists, arrays, slices, lines and parts of a text, and types with their own `next`.
 
 ### Repaired
 

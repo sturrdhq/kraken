@@ -1503,6 +1503,8 @@ pub struct Analysis {
     /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
     /// same items one by one.
     pub lists: Vec<(Span, &'static str)>,
+    /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
+    pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1589,6 +1591,7 @@ impl Analysis {
             filled: walker.filled,
             json_fields: walker.json_fields,
             lists: walker.lists,
+            numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2056,7 +2059,7 @@ type Place = (SymbolId, Vec<String>);
 /// What a function does with positions in a text, to find the slices that can cut a character in half.
 #[derive(Default)]
 struct Positions {
-    /// What moves by a fixed number of bytes: the `i` in `i += 1`, or in `for i in 0..n`.
+    /// What moves by a fixed number of bytes: the `i` in `i += 1`, in `for i in 0..n` or in `for i, b in text.bytes()`.
     steps: HashSet<Place>,
     /// What each call so far was given, and for `text.byte(i + 1)`, how far after `i` it looked. A call
     /// that gets the text and the position can look at the character there, so what comes after it can
@@ -2305,6 +2308,8 @@ struct Walker {
     held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
+    /// See `Analysis`.
+    numbers: HashMap<SymbolId, Span>,
     /// The `x` in `for x in &mut list`. The compiler doesn't let such a pointer move to another variable.
     cannot_move: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
@@ -3953,6 +3958,7 @@ impl Walker {
             Ty::Ref { mutable, inner } => (*mutable, &**inner),
             other => (false, other),
         };
+        let has_number = value.is_some() && !matches!(inside, Ty::Map(..) | Ty::Range(_) | Ty::Unknown);
         let (item, value_ty) = match inside {
             Ty::Range(item) => ((**item).clone(), Ty::Unknown),
             Ty::List(item) | Ty::Array(item, _) => {
@@ -3965,6 +3971,8 @@ impl Walker {
             Ty::Named(name) if name == "str" => (Ty::named("char"), Ty::Unknown),
             _ => (self.own_item(inside, iter), Ty::Unknown),
         };
+        // The first of two names is a number, except for a map.
+        let (item, value_ty) = if has_number { (Ty::named("usize"), item) } else { (item, value_ty) };
         // While the loop reads a list, the list has to stay the same.
         let mut source = iter;
         loop {
@@ -4001,7 +4009,10 @@ impl Walker {
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
         self.needed.insert(id);
-        if matches!(inside, Ty::Range(_)) {
+        if let Some(value) = value.filter(|_| has_number) {
+            self.numbers.insert(id, Span::new(binding.span.start, value.span.start));
+        }
+        if has_number || matches!(inside, Ty::Range(_)) {
             self.positions.steps.insert((id, Vec::new()));
         }
         let is_ascii = self.is_ascii(iter);
@@ -4009,6 +4020,10 @@ impl Walker {
         if let Some(value) = value {
             last = self.declare_local(value, Kind::Binding, value.span, value_ty);
             self.symbols[last].visible = body.span;
+            if has_number {
+                // Without it, the number would be the item.
+                self.needed.insert(last);
+            }
         }
         if is_ascii {
             self.ascii.extend([id, last]);
@@ -6593,6 +6608,11 @@ impl Walker {
                 };
                 self.warn(rule, message, s.span);
                 self.mark_unused();
+                if let Some(&number) = self.numbers.get(&id) {
+                    self.help("leave it out, and the loop only gives the items");
+                    self.fix(format!("Remove `{}`", s.name), true, vec![(number, String::new())]);
+                    continue;
+                }
                 // A trait says which parameters the functions of its `impl`s have.
                 let is_asked_for = s.kind == Kind::Param
                     && s.parent.is_some_and(|id| {
@@ -7744,25 +7764,23 @@ pub(crate) mod tests {
         assert!(inserts.changes);
     }
 
-    /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a
-    /// second name to see which ones have a type for it.
+    /// The names of every loop over a map.
     fn names_in_map_loops(src: &str) -> Vec<Span> {
-        let loops = loops_in(src);
-        let (mut wide, mut copied) = (String::new(), 0);
-        for (names, _) in loops.iter().filter(|(names, _)| names.len() == 1) {
-            wide.push_str(&src[copied..names[0].end]);
-            wide.push_str(", _value");
-            copied = names[0].end;
-        }
-        wide.push_str(&src[copied..]);
-        let analysis = Analysis::new(&parsed(&wide));
-        let is_map = |names: &[Span]| {
-            let mut symbols = analysis.symbols.iter();
-            symbols.any(|s| s.span == names[1] && s.ty != Ty::Unknown)
+        let tokens = lexer::lex(src).expect("lexes");
+        let analysis = Analysis::new(&parsed(src));
+        let is_map = |(names, body): &(Vec<Span>, usize)| {
+            let last = names.last().expect("a loop has a name");
+            // What comes after the `in`, up to the `{`.
+            let mut inside = tokens.iter().filter(|t| last.end <= t.span.start && t.span.end < *body).skip(1);
+            let first = inside.next().expect("a loop goes over something").span;
+            let goes_over = inside.last().map_or(first, |last| first.merge(last.span));
+            let mut ty = analysis.values.iter().rfind(|(span, _)| *span == goes_over).map_or(Ty::Unknown, |(_, ty)| ty.clone());
+            while let Ty::Ref { inner, .. } = &ty {
+                ty = (**inner).clone();
+            }
+            matches!(ty, Ty::Map(..))
         };
-        let all = loops.into_iter().zip(loops_in(&wide));
-        let maps = all.filter(|(_, (names, _))| is_map(names));
-        maps.flat_map(|((names, _), _)| names).collect()
+        loops_in(src).into_iter().filter(is_map).flat_map(|(names, _)| names).collect()
     }
 
     /// Two variables with one name. The compiler has no name for the first one, unless it is a view.
