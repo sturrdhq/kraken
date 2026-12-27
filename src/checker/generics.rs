@@ -11,7 +11,6 @@ use super::*;
 use super::library::{InVersion, number};
 use super::stmts::is_assignable;
 use super::traits::type_named;
-use super::*;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::types::{ImplDef, NOTHING, version_name};
 use std::collections::BTreeSet;
