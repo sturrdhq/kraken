@@ -3,7 +3,7 @@
 /// Not for passwords, keys and tokens: somebody who knows a few of these numbers can work out the next ones. Use
 /// `os.random_bytes` for those.
 ///
-///     let dice = random.int(1, 6)
+///     let roll = random.int(1, 6)
 ///     if random.float() < 0.3 { print("this happens in 3 of 10 runs") }
 ///     random.shuffle(&mut cards)
 ///     let word = random.pick(&words) else { return }
@@ -31,7 +31,7 @@ pub struct Random {
         return Random(state: first.next())
     }
 
-    /// A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a dice.
+    /// A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a die.
     ///
     /// It works with every type of whole numbers. If `low` is above `high`, that is a panic.
     pub fn int[T](&mut self, low: T, high: T) -> T from low, high {
@@ -60,7 +60,7 @@ pub struct Random {
     pub fn pick[T](&mut self, items: &[T]) -> &T? from items { return pick_from(self, items) }
 }
 
-/// A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a dice.
+/// A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a die.
 ///
 /// It works with every type of whole numbers. If `low` is above `high`, that is a panic.
 pub fn int[T](low: T, high: T) -> T {

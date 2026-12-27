@@ -8,8 +8,8 @@ Random numbers for games, tests and simulations.
 import "std/random"
 
 fn main() {
-    let dice = random.int(1, 6)
-    print(dice >= 1 && dice <= 6)
+    let roll = random.int(1, 6)
+    print(roll >= 1 && roll <= 6)
 
     let mut cards = [1, 2, 3, 4, 5]
     random.shuffle(&mut cards)
@@ -24,7 +24,7 @@ fn main() {
 //> true
 ```
 
-- Both ends of [`int`](#int) can come up, so `random.int(1, 6)` is a dice.
+- Both ends of [`int`](#int) can come up, so `random.int(1, 6)` is a die.
 - [`float`](#float) gives a number from 0 up to 1. So `if random.float() < 0.3` is true in about 3 of 10 cases.
 - [`pick`](#pick) gives `none` for an empty list.
 
@@ -73,7 +73,7 @@ Everything in `std/random`:
 fn int[T](low: T, high: T) -> T
 ```
 
-A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a dice.
+A whole number from `low` to `high`. Both can come up, so `random.int(1, 6)` is a die.
 
 It works with every type of whole numbers. If `low` is above `high`, that is a panic.
 
@@ -149,7 +149,7 @@ Two with the same seed give the same numbers, on every computer. A new version o
 fn int[T](&mut self, low: T, high: T) -> T from low, high
 ```
 
-A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a dice.
+A whole number from `low` to `high`. Both can come up, so `int(1, 6)` is a die.
 
 It works with every type of whole numbers. If `low` is above `high`, that is a panic.
 
