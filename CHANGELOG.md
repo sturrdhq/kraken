@@ -10,10 +10,14 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
 - **Closures that are kept**: a `fn(int) -> int` without a `&` can also be a closure, in a variable, a field, a list or a map, and a function can give one back: `fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }`. It owns what it uses, and its copies share that, so it can only read it. Functions without such closures cost nothing more.
-- `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
 - A task can run a closure: `sync.spawn(|| count(&text))`. It owns what it uses, so `text` moves into the task, and numbers are copied. `spawn1`, `spawn2` and `spawn3` still work.
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
+
+## 0.2.5
+
+- After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
+- `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
 
 ### Repaired
 
@@ -41,7 +45,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update. <!-- later -->
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update.
 
 ## 0.2.2
 

@@ -1113,3 +1113,23 @@ fn main() {
 //> a failed
 //> code 1
 //> 4
+
+=== a_return_and_then_a_break
+import "std/sync"
+
+fn eat(_s: str) {}
+
+fn main() {
+    let s = str("a")
+    while true {
+        sync
+            .spawn(|| {
+                eat(s)
+                return
+            })
+            .wait()
+        break
+    }
+    print("end")
+}
+//> end

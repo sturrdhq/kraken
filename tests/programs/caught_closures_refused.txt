@@ -251,3 +251,58 @@ fn main() {
 }
 //> a closure can use this value where it is
 //> write only `sync.catch_panic(|| ..)`
+
+=== a_return_does_not_end_the_loop_around_it
+import "std/sync"
+
+fn eat_all(_s: [str]) {}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    for w in words {
+        sync.catch_panic(|| {
+            eat_all(words)
+            return
+        })
+        print(w)
+    }
+}
+//> cannot move `words` while it is borrowed
+
+=== given_away_in_each_round
+import "std/sync"
+
+fn eat_all(_s: [str]) {}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    for i in 0..3 {
+        sync.catch_panic(|| {
+            eat_all(words)
+            return
+        })
+        if i > 5 { return }
+    }
+}
+//> `words` may have already been moved
+//> borrow it with `&words`, or copy it with `words.copy()`
+
+=== given_away_before_a_return
+import "std/sync"
+
+fn eat(_s: str) {}
+
+fn main() {
+    let k = 1
+    let s = str("a")
+    sync.catch_panic(|| {
+        if k == 1 {
+            eat(s)
+            return
+        }
+        print(k)
+    })
+    print(s)
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
