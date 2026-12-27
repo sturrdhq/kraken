@@ -203,6 +203,7 @@ They are right in both versions, so the compiler can't say anything about them.
   }
   ```
 
+- **Some values of the library look different in `print`** (27 December). A `Mutex`, `Sender`, `Receiver` or `Db` shows `Mutex(..)`, without its address in memory. A `Shared` shows the value in it. A `Set` shows `{1, 2}`, a `Deque` `[1, 2]` and a `BTreeMap` `{1: "a"}`, where all their fields were before.
 - **`trim` removes all white space of Unicode** (26 December), as in Rust. `"a\u{a0}".trim()` had 3 bytes and has 1 now.
 - **Shifting by too many bits stops a debug build** (26 December). `1 << n` with an `n` of 70 was 64, and still is in a release build.
 - **`print` shows what is in a value** (25 December). `print([1, 2])` printed `<[i64]>` and prints `[1, 2]` now.
@@ -214,6 +215,8 @@ Some unsafe programs were accepted by mistake, for example one that changes a te
 **27 December**
 
 - Traits can be limits: `fn show[T: Shape](shape: &T)`. They can use `Self`, and their functions can have a body.
+- With `impl Debug`, a type has a text of its own for `print` and `f"{x}"`, and every value can stand in formatted text.
+- `when` takes a `str` as well as a `&str`, and `s.strip_prefix("a")` and `s.strip_suffix("a")` give the rest of a text.
 - JSON for your own structs without extra code: `let user: User = json.parse(text) else err { ... }` and `json.stringify(&user)`. With `impl Codable`, fields get other names or are left out, or a type gets a form of its own.
 - Structs, enums and optionals are as small as in Rust, and lists need less memory.
 - After an install, the server for the editor goes on as the new version. No restart is needed.

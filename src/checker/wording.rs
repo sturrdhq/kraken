@@ -66,8 +66,13 @@ pub(super) fn listed(names: &[&str]) -> String {
 
 /// How to make two values fit together, if their types are different.
 pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
-    if a != b && a.behind_pointers() == b.behind_pointers() && a.behind_pointers().is_numeric() {
-        return Some("read the value behind the pointer with `*`");
+    if a.behind_pointers() == b.behind_pointers() && a.behind_pointers().is_numeric() {
+        let is_pointer = |ty: &Type| matches!(ty, Type::Ref { .. });
+        return match (is_pointer(a), is_pointer(b)) {
+            (true, true) => Some("read the values behind the pointers with `*`"),
+            (false, false) => None,
+            _ => Some("read the value behind the pointer with `*`"),
+        };
     }
     (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
 }
@@ -566,21 +571,37 @@ impl<'a> FnChecker<'a> {
     /// The same as `form_since_change`, for a value that had the right type before the change.
     fn type_since_change(&self, expected: &Type, actual: &Type, value: Option<&Expr>) -> Option<String> {
         let declared = |ty| TypeRegistry::named(ty).map(|name| self.registry.declared_name(name));
-        let is_bytes = |ty: &Type| *ty.behind_pointers() == Type::List(Box::new(Type::Int(IntType::U8)));
-        let place = value.map(|value| value.behind_ref().unwrap_or(value)).and_then(simple_place);
-        let place = place.unwrap_or_else(|| "...".to_string());
-        match (declared(expected), declared(actual)) {
+        let bytes = Type::List(Box::new(Type::Int(IntType::U8)));
+        let part = Type::make_ref(false, bytes.clone());
+        let text = value.and_then(|value| value.behind_ref().unwrap_or(value).text_before_dot());
+        let shared = "many responses can share a body now";
+        Some(match (declared(expected), declared(actual)) {
             (Some("std/sync::Channel"), Some("std/sync::Sender" | "std/sync::Receiver")) => {
-                Some(format!("a channel has two ends now: the function can take `{actual}`"))
+                format!("a channel has two ends now: the function can take `{actual}`")
             }
-            (Some("std/http::Body"), None) if is_bytes(actual) => {
-                Some(format!("many responses can share a body now: `Body.Bytes(content: {place})`"))
+            (Some(end @ ("std/sync::Sender" | "std/sync::Receiver")), Some("std/sync::Channel")) => {
+                let end = if end.ends_with("Sender") { "sender" } else { "receiver" };
+                let and = if matches!(expected, Type::Ref { .. }) { "&" } else { "" };
+                let form = text.map_or(format!("take the `{end}` of it"), |text| format!("`{and}{text}.{end}`"));
+                format!("a channel has two ends now: {form}")
             }
-            (None, Some("std/http::Body")) if is_bytes(expected) => {
-                Some(format!("many responses can share a body now: `{place}.bytes()`"))
+            (Some("std/http::Body"), None) if *actual == bytes => {
+                let text = text.unwrap_or_else(|| "...".to_string());
+                format!("{shared}: `http.Body.Bytes(content: {text})`")
             }
-            _ => None,
-        }
+            (Some("std/http::Body"), None) if *actual == part => match text {
+                Some(text) => format!("{shared}: `http.Body.Bytes(content: {text}.copy())`"),
+                None => format!("{shared}: `http.Body.Bytes(content: ...)` with a `.copy()` of the bytes"),
+            },
+            (None, Some("std/http::Body")) if *expected == part || *expected == bytes => {
+                let form = if *expected == part { ".bytes()" } else { ".bytes().copy()" };
+                match text {
+                    Some(text) => format!("{shared}: `{text}{form}`"),
+                    None => format!("{shared}, and `{form}` gives what is in it"),
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// How to turn a value into one of the type that is expected, if there is a short way.
