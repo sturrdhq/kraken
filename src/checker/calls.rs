@@ -13,17 +13,9 @@ pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
 }
 
 /// None if formatted text can show a value of this type. Otherwise, what to do instead.
-fn not_text(mut ty: &Type) -> Option<&'static str> {
-    while let Type::Ref { inner, .. } = ty {
-        ty = inner;
-    }
-    match ty {
-        Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::Str | Type::StrView => None,
-        // These have been reported.
-        Type::Error | Type::Never | Type::Fallible { .. } => None,
-        Type::Optional(_) => Some("it can be `none`: write `{x else ...}`, or handle the `none` first"),
-        _ => None,
-    }
+fn not_text(ty: &Type) -> Option<&'static str> {
+    let is_optional = matches!(ty.behind_pointers(), Type::Optional(_));
+    is_optional.then_some("it can be `none`: write `{x else ...}`, or handle the `none` first")
 }
 
 /// The name that a built-in type has in `TypeRegistry::impls`: `i64` for `int`.

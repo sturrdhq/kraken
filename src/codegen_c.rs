@@ -14657,6 +14657,22 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
     }
 
+    /// An own `string` of a type gives back all memory that it takes, also after a crash.
+    #[test]
+    fn own_strings_give_back_their_memory() {
+        let all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
+        let run = |(name, src, want): &(&str, String, String)| {
+            let (program, registry, errors) = crate::modules::tests::project_in(src).check();
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            run_in_all_modes(&program, &registry, &format!("{want}\n"), true);
+        };
+        std::thread::scope(|s| {
+            for part in all.chunks(all.len().div_ceil(4)) {
+                s.spawn(move || part.iter().for_each(run));
+            }
+        });
+    }
+
     /// The text of a large value is printed in pieces. None of them can be lost or come twice.
     #[test]
     fn large_values_are_printed_whole() {
@@ -15709,9 +15725,13 @@ ok-value-long
         let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
         let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
         let reg = checker::check(&prog).unwrap_or_else(|e| panic!("check failed: {e:?}"));
-        let module = ir::lower(&prog, &reg);
+        run_in_all_modes(&prog, &reg, expected, run_asan);
+    }
+
+    fn run_in_all_modes(prog: &Program, reg: &TypeRegistry, expected: &str, run_asan: bool) {
+        let module = ir::lower(prog, reg);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
-        let c_src = emit_c(&module, &reg);
+        let c_src = emit_c(&module, reg);
 
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let c_path = std::env::temp_dir().join(format!("kraken_rec_{}_{id}.c", std::process::id()));
@@ -15782,7 +15802,7 @@ ok-value-long
             let bin_plain = std::env::temp_dir().join(format!("kraken_rec_plain_{}_{id}", std::process::id()));
             fs::write(&h_path, LEAK_TRACKER).unwrap();
             let cc3 = Command::new("clang")
-                .args(["-std=c11", "-include"])
+                .args(["-std=c11", "-fexceptions", "-include"])
                 .arg(&h_path)
                 .args([
                     "-DKR_PLAIN_MALLOC",

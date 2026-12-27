@@ -232,3 +232,65 @@ fn main() {
     print(log.text)
 }
 //> abc[abc][abc[abc]][abc[abc][abc[abc]]]
+
+=== a_string_that_crashes
+--- main.kr
+import "std/sync"
+
+struct Bad { n: int, name: str }
+
+impl Debug for Bad {
+    fn string(&self) -> str {
+        let half = f"half of {self.name}"
+        return f"{self.name}: {half} {100 / self.n}"
+    }
+}
+
+struct Slow { n: int, name: str }
+
+impl Debug for Slow {
+    fn string(&self) -> str {
+        let mut out = str("a text of its own ")
+        out.push_str(f"{100 / self.n}")
+        return out
+    }
+}
+
+struct Pair { a: Bad, b: Slow }
+
+fn bad(n: int) -> Bad { return Bad(n: n, name: str("a long enough name")) }
+
+fn slow(n: int) -> Slow { return Slow(n: n, name: str("another long enough name")) }
+
+fn in_print(_n: int) -> int { print(f"first {1}", [bad(5), bad(0)], "after"); return 1 }
+
+fn in_text(_n: int) -> int {
+    let text = f"text {bad(4)} {[slow(0)]}"
+    print(text)
+    return 1
+}
+
+fn in_push(_n: int) -> int {
+    let mut out = str("start")
+    out.push_str(f"{Pair(a: bad(2), b: slow(0))}")
+    print(out)
+    return 1
+}
+
+fn by_hand(_n: int) -> int { print(slow(0).string().len()); return 1 }
+
+fn in_map(_n: int) -> int { print(["key": bad(0)]); return 1 }
+
+fn main() {
+    for job in [in_print, in_text, in_push, by_hand, in_map] {
+        let found = sync.catch_panic(job, 1)
+        print(found.is_some())
+    }
+    print(bad(1), slow(1))
+}
+//> false
+//> false
+//> false
+//> false
+//> false
+//> a long enough name: half of a long enough name 100 a text of its own 100
