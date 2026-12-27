@@ -117,7 +117,10 @@ pub(super) fn c_help(ty: &Type) -> String {
         }
         Type::List(item) | Type::Array(item, _) => format!("write `*{item}`, which takes a `&{ty}`"),
         Type::Char => "write `u32`".to_string(),
-        Type::Optional(_) => "only a pointer can be `none` in C".to_string(),
+        Type::Optional(inner) => match inner.as_closure() {
+            Some((_, f)) => format!("leave out the `&`: `({})?`", Type::Fn(Box::new(f.clone()))),
+            None => "only a pointer or a function can be `none` in C".to_string(),
+        },
         Type::Void => "leave out the `->`".to_string(),
         Type::Fn(_) => "C can't give a function to Kraken yet".to_string(),
         Type::Struct(_) | Type::Enum(_) => {

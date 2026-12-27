@@ -67,13 +67,19 @@ impl ProgramChecker<'_> {
             found.push(Diagnostic::error(message, at).with_code("c-type").with_help(help));
         };
         let function = |name: &str| f.params.iter().find(|p| p.name.name == name && !p.ty.is_c_part());
+        let has_part = |function: &Ident, wanted: &str| {
+            let is_own = |of: &Ident, part: &Ident| of.name == function.name && part.name == wanted;
+            f.params.iter().any(|p| matches!(&p.ty.kind, TypeKind::CPart { of, part } if is_own(of, part)))
+        };
         for param in &f.params {
             if let TypeKind::CPart { of, part } = &param.ty.kind {
                 let own = function(&of.name).map(|p| written_function(&p.ty));
                 match own {
-                    _ if part.name != DATA && part.name != FREE => add(no_part(of, part), part.span, about_data(of)),
+                    _ if part.name != DATA && part.name != FREE => add(no_part(of, part), part.span, about_parts(of)),
                     None => add(format!("there is no parameter `{}` here", of.name), of.span, about_data(of)),
                     Some(None) => add(format!("`{}` is no function", of.name), of.span, about_data(of)),
+                    // Said once is enough.
+                    Some(Some((own, _))) if data_in(own).is_none() && part.name == FREE && has_part(of, DATA) => {}
                     Some(Some((own, _))) if data_in(own).is_none() => {
                         let help =
                             format!("write `{0}.data` in its type too, where C gives it back: `fn({0}.data)`", of.name);
@@ -93,15 +99,16 @@ impl ProgramChecker<'_> {
                 _ => None,
             });
             for (i, (of, part, at)) in parts.enumerate() {
-                let is_own = |of: &Ident, part: &Ident| of.name == name.name && part.name == DATA;
-                let takes = |p: &Param| matches!(&p.ty.kind, TypeKind::CPart { of, part } if is_own(of, part));
                 if of.name != name.name {
                     add(format!("this belongs to `{}`, and not to `{}`", of.name, name.name), at, about_data(name));
+                } else if part.name == FREE {
+                    let help = format!("write it as a parameter of `{}`, where C takes the function that frees `{}.data`", f.name.name, of.name);
+                    add(format!("C doesn't give `{}.free` back", of.name), at, help);
                 } else if part.name != DATA {
-                    add(no_part(of, part), part.span, about_data(of));
+                    add(no_part(of, part), part.span, about_parts(of));
                 } else if i > 0 {
                     add(format!("`{}` gets its `data` twice", name.name), at, "C only gives it back once".to_string());
-                } else if !f.params.iter().any(takes) {
+                } else if !has_part(name, DATA) {
                     let help =
                         format!("write `{0}.data` as a parameter too, where C takes the `void *` for `{0}`", name.name);
                     add(format!("C doesn't get `{}.data`", name.name), at, help);
@@ -134,7 +141,7 @@ impl ProgramChecker<'_> {
             self.report(found);
         }
         for (written, ty) in parts.params.iter().zip(&f.params) {
-            if !ty.is_error() && !is_known_to_c(ty) {
+            if !ty.is_error() && !written.ty.is_c_part() && !is_known_to_c(ty) {
                 self.report(unknown_to_c(ty, written.ty.span));
             }
         }
@@ -178,6 +185,11 @@ const FREE: &str = "free";
 
 fn no_part(of: &Ident, part: &Ident) -> String {
     format!("`{}` has no `{}`", of.name, part.name)
+}
+
+fn about_parts(of: &Ident) -> String {
+    let data = format!("`{}.data`, the `void *` that belongs to it", of.name);
+    format!("a function for C can have {data}, and `{}.free`, the function that frees that", of.name)
 }
 
 fn about_data(of: &Ident) -> String {

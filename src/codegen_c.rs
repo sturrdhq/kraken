@@ -1697,6 +1697,7 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => format!("kr_c_items(({value}).data)"),
             Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
             Type::Ref { .. } | Type::Fn(_) => format!("(void*)({value})"),
+            Type::Optional(inner) if inner.as_fn().is_some() => format!("(void*)({value}.val)"),
             _ => value,
         }
     }
@@ -6706,12 +6707,12 @@ impl<'a> CGenerator<'a> {
         }
         for sig in names.into_iter().filter_map(|name| self.registry.functions.get(name)) {
             // The small function knows the real type of a function pointer.
-            let c_type = |ty: &Type| if ty.as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
+            let c_type = |ty: &Type| if ty.in_sum().as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| c_type(ty)).collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
             let result = self.c_type(&sig.return_type);
             // A function that C calls can crash, and the list then names who called C.
-            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.as_fn().is_some());
+            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.in_sum().as_fn().is_some());
             let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
             writeln!(self.out, "{keeps_caller}KR_CALM {result} {}({types});", c_fn_name(&sig.name)).unwrap();
         }
@@ -10341,7 +10342,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     /// Whether `arg` is a function that C only calls during the call that gets it, and that can wait. Then the task keeps
     /// its thread from before the call, and not each time that C calls the function.
     fn waits_during_call(&self, f: &IrFunction, arg: LocalId) -> bool {
-        if self.waits_in_c.is_empty() || self.local_type(arg).as_fn().is_none() {
+        if self.waits_in_c.is_empty() || self.local_type(arg).in_sum().as_fn().is_none() {
             return false;
         }
         let name = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
@@ -10377,6 +10378,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 return;
             }
         };
+        // The function value that C has kept. One without variables of its own isn't needed for the call.
+        let has_value = !matches!(callee, IrCallee::Function(_));
+        let kept = f.params.iter().find(|(_, _, ty)| has_value && ty.as_fn().is_some());
         let shown = match callee.function() {
             Some(name) => calls::shown_name(name, |test| self.module.tests.get(test).map(|test| &test.name[..])),
             None => "a closure".to_string(),
@@ -10385,7 +10389,9 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         let never_null: Vec<(LocalId, &str)> = f
             .params
             .iter()
-            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. } | Type::Fn(_)))
+            .filter(|(id, _, ty)| {
+                matches!(ty, Type::Ref { .. } | Type::CPtr { .. }) || kept.is_some_and(|(kept, _, _)| kept == id)
+            })
             .map(|(id, name, _)| (*id, &name[..]))
             .collect();
         if !never_null.is_empty() {
@@ -10419,7 +10425,6 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             }
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
-        let kept = f.params.iter().find(|(_, _, ty)| ty.as_fn().is_some());
         let closure = f.params.iter().find(|(_, _, ty)| ty.as_closure().is_some());
         let given = closure.iter().map(|(id, _, _)| id).chain(args).map(|id| format!("v{id}"));
         let given: Vec<String> = given.collect();
@@ -10472,7 +10477,11 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 let end = if is_freed { format!("    kr_closure_drop({value});\n") } else { String::new() };
                 (call, own, end)
             }
-            None => (format!("{put}{call};"), String::new(), String::new()),
+            None => {
+                let unused = f.params.iter().find(|(_, _, ty)| ty.as_fn().is_some());
+                let unused = unused.map_or(String::new(), |(id, _, _)| format!("    (void)v{id};\n"));
+                (format!("{put}{call};"), unused, String::new())
+            }
         };
         let result = match kept.is_some() && !put.is_empty() {
             true => format!("    {};\n", put.trim_end().trim_end_matches('=').trim_end()),

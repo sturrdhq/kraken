@@ -129,11 +129,17 @@ pub fn is_any(c: &str) -> bool {
 
 /// Whether a `clicked.data` or `clicked.free` can stand where C has the type `c`.
 pub fn fits_part(part: &TypeExpr, c: &str) -> bool {
-    let frees = || CSignature::behind_pointer(c).is_some_and(|c| c.result == "void" && c.params.len() == 1 && is_any(&c.params[0]));
-    match &part.kind {
-        TypeKind::CPart { part, .. } if part.name == "free" => frees(),
-        _ => is_any(c),
-    }
+    if is_any_part(part) { is_any(c) } else { is_free(c) }
+}
+
+/// Whether it is a `clicked.data`, and not a `clicked.free`.
+pub fn is_any_part(part: &TypeExpr) -> bool {
+    matches!(&part.kind, TypeKind::CPart { part, .. } if part.name != "free")
+}
+
+/// Whether C has a function there that can free a `clicked.data`.
+pub fn is_free(c: &str) -> bool {
+    CSignature::behind_pointer(c).is_some_and(|c| c.result == "void" && c.params.len() == 1 && is_any(&c.params[0]))
 }
 
 /// `*i32` as a `&i32`, or with a `?`, if it was written like that before. With `is_any`, what was written behind the pointer

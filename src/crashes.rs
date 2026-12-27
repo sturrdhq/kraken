@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::closure_versions::names_in;
 use crate::ir::{
-    BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId,
+    BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, IrWay, LocalId,
 };
 use crate::names::module_of;
 use crate::types::{ListOp, Type, TypeRegistry};

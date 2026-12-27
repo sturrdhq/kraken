@@ -12,7 +12,7 @@ use std::process::Command;
 
 use super::callbacks::{self, Callback};
 use super::{Object, Problem, Settings, Temporary, flags, folder_with};
-use crate::ast::{ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, fmt_type};
+use crate::ast::{ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
@@ -422,7 +422,7 @@ impl Function<'_> {
             false => format!("({})", self.decl.name.name),
         };
         let plain = |ty: &Type| {
-            if ty.is_c_pointer() || ty.as_fn().is_some() { "void *".to_string() } else { guesses.c_type(ty, 0) }
+            if ty.is_c_pointer() || ty.in_sum().as_fn().is_some() { "void *".to_string() } else { guesses.c_type(ty, 0) }
         };
         let params: Vec<String> =
             self.sig.params.iter().enumerate().map(|(i, (_, ty, _))| format!("{} a{i}", plain(ty))).collect();
@@ -547,7 +547,13 @@ impl Function<'_> {
             parts.push((name.span, format!("C has {count}")));
         }
         for (k, param) in self.decl.params.iter().enumerate() {
-            let is_wrong = errors.iter().any(|error| error.place == Some(Place::Param(i, k)) && !error.message.starts_with("too "));
+            let is_part = param.ty.is_c_part();
+            let is_wrong = errors.iter().any(|error| match error.place {
+                Some(Place::Param(_, at)) => at == k && !error.message.starts_with("too "),
+                // Nobody has written what a `clicked.free` gets.
+                Some(Place::Given(_, at, _) | Place::Gives(_, at)) => at == k && is_part,
+                _ => false,
+            });
             // The name of a type says nothing about a function.
             let of_function = plain.params.get(k).and_then(|ty| CSignature::behind_pointer(ty));
             let of_function = of_function.map(|c| format!("{} (*)({})", c.result, c.shown_params()));
@@ -601,6 +607,17 @@ impl Function<'_> {
         }
     }
 
+    /// The name of a parameter that C keeps with its `data`, if the declaration says nothing about how C frees that.
+    fn without_free(&self) -> Option<&str> {
+        let params = &self.decl.params;
+        let keeps = |param: &&Param| {
+            let parts = callbacks::written_parts(&param.ty);
+            parts.is_some_and(|(before, f, _)| !before.starts_with('&') && f.params.iter().any(|p| p.ty.is_c_part()))
+        };
+        let mut all = params.iter().filter(keeps).map(|param| &param.name.name[..]);
+        all.find(|name| !params.iter().any(|param| param.name.name == format!("{name}.free")))
+    }
+
     /// How this function has to be declared, with the names of the structs in it. Or the C type that has no form
     /// in Kraken.
     fn in_kraken(
@@ -645,13 +662,21 @@ impl Function<'_> {
                 let is_there = part(order[*m]).is_some_and(|own| callbacks::fits_part(own, &plain.params[*m]));
                 callbacks::fits_part(own, &plain.params[*m]) && !is_there
             };
-            if let Some(m) = (0..order.len()).find(fits) {
+            // Best a place where something else is wrong too. A function with a `void *` can also be `clicked` itself.
+            let is_wrong = |m: &usize| errors.iter().any(|error| error.place == Some(Place::Param(i, *m)));
+            let place = (0..order.len()).filter(fits).find(is_wrong);
+            let other = || (0..order.len()).find(fits).filter(|_| callbacks::is_any_part(own));
+            if let Some(m) = place.or_else(other) {
                 order.swap(k, m);
             }
         }
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
             let own = self.decl.params.get(order[k]);
             line += if k > 0 { ", " } else { "" };
+            if let (None, Some(function)) = (own, self.without_free().filter(|_| callbacks::is_free(plain))) {
+                write!(line, "{function}.free").unwrap();
+                continue;
+            }
             if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::fits_part(&param.ty, plain)) {
                 line += &part.name.name;
                 continue;

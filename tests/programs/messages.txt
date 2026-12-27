@@ -1542,7 +1542,7 @@ fn main() {}
 //>   |
 //> 5 |     fn d(f: fn(i32) -> i32, n: i32?, m: i128)
 //>   |                                ^^^^
-//>   = help: only a pointer can be `none` in C
+//>   = help: only a pointer or a function can be `none` in C
 //>
 //> error: C doesn't know the type `i128`
 //>  --> main.kr:5:41
