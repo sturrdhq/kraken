@@ -40,13 +40,13 @@ impl ProgramChecker<'_> {
             _ if is_plain(ty) || self.registry.is_c_value(ty) => None,
             Type::Array(_, 0) => Some((
                 "an array in a struct of C has at least one item".to_string(),
-                "C knows how many there are behind an array without a length, so read them with a small C function".to_string(),
+                "C knows how many there are behind an array without a length, so read them with a small C function"
+                    .to_string(),
             )),
             Type::Array(item, _) => self.wrong_c_field(item, true),
-            Type::CPtr { .. } => Some((
-                format!("C could put null into this `{ty}`"),
-                format!("write `{ty}?`, where null is `none`"),
-            )),
+            Type::CPtr { .. } => {
+                Some((format!("C could put null into this `{ty}`"), format!("write `{ty}?`, where null is `none`")))
+            }
             Type::Optional(inner) if matches!(**inner, Type::CPtr { .. }) => None,
             Type::Optional(_) => unknown("only a pointer can be `none` in C"),
             Type::Ref { .. } | Type::List(_) => {
@@ -66,7 +66,9 @@ impl ProgramChecker<'_> {
             Type::Char => unknown("write `u8` for `char`, or `u32`"),
             Type::Enum(_) => unknown("write `i32` for an `enum` of C"),
             Type::Fn(_) => unknown("a function in a struct of C isn't possible here yet, so use a small C function"),
-            Type::Struct(_) => unknown("it can only have other structs of C in it, from an `extern` block of this file"),
+            Type::Struct(_) => {
+                unknown("it can only have other structs of C in it, from an `extern` block of this file")
+            }
             _ => unknown("it can be a number, a `bool`, a C pointer with `?`, an array or another struct of C"),
         }
     }

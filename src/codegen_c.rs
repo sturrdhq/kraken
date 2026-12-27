@@ -2741,8 +2741,8 @@ impl<'a> CGenerator<'a> {
 
     /// Whether this is a `bool` in a struct of C, where it can be any number.
     fn is_c_bool(&self, struct_name: &str, field: &str) -> bool {
-        self.registry.c_layouts.contains_key(struct_name)
-            && self.structs_by_name.get(struct_name).is_some_and(|s| s.fields.contains(&(field.to_string(), Type::Bool)))
+        let is_bool = |s: &&IrStruct| s.fields.iter().any(|(name, ty)| name == field && *ty == Type::Bool);
+        self.registry.c_layouts.contains_key(struct_name) && self.structs_by_name.get(struct_name).is_some_and(is_bool)
     }
 
     // -------------------------------------------------------------------------

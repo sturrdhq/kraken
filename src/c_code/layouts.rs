@@ -137,13 +137,7 @@ impl OneStruct<'_> {
     }
 
     /// The layout in the answer, or everything that is wrong. `i` is the number of the struct in the file.
-    pub fn read(
-        &self,
-        i: usize,
-        answer: &[u8],
-        texts: &Texts,
-        all: &[OneStruct],
-    ) -> Result<CLayout, Vec<Diagnostic>> {
+    pub fn read(&self, i: usize, answer: &[u8], texts: &Texts, all: &[OneStruct]) -> Result<CLayout, Vec<Diagnostic>> {
         let number = |at: usize| {
             answer.get(at * 8..at * 8 + 8).map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()) as usize)
         };
@@ -190,7 +184,9 @@ impl OneStruct<'_> {
         let types = text.and_then(|[written, plain]| Some((Written::read(written)?, Written::read(plain)?)));
         let Some((written, plain)) = types else {
             return match text {
-                Some([written, _]) => found.with_note(format!("in C, a pointer to it is a `{written}`")).with_help(BY_HAND),
+                Some([written, _]) => {
+                    found.with_note(format!("in C, a pointer to it is a `{written}`")).with_help(BY_HAND)
+                }
                 None => found.with_help(BY_HAND),
             };
         };
@@ -206,10 +202,13 @@ impl OneStruct<'_> {
         let item = if written.sizes == plain.sizes { &written.item } else { &plain.item };
         let struct_name = ["struct ", "union "].iter().find_map(|word| plain.item.strip_prefix(word));
         let by_itself = is_struct && plain.sizes.is_empty();
-        let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*')) {
+        let mut ty = if let (Some(name), false) = (struct_name.or(by_itself.then_some(item)), plain.item.contains('*'))
+        {
             let name = if is_name(item) { item } else { name };
             if !all.iter().any(|s| s.decl.name.name == *name) {
-                return found.with_help(format!("add `struct {name}` with its fields to the block, and write `{name}: {name}`"));
+                return found.with_help(format!(
+                    "add `struct {name}` with its fields to the block, and write `{name}: {name}`"
+                ));
             }
             name.to_string()
         } else {
@@ -251,7 +250,10 @@ impl OneStruct<'_> {
         let what = if !missing.is_empty() {
             missing.join(" and ")
         } else if after.len() >= self.fields.len() {
-            format!("one before `{}`", self.fields.iter().find(|(own, ..)| *own == *after[0]).map_or("", |(own, ..)| own))
+            format!(
+                "one before `{}`",
+                self.fields.iter().find(|(own, ..)| *own == *after[0]).map_or("", |(own, ..)| own)
+            )
         } else if texts.open.contains(&i) {
             "an array without a length at its end".to_string()
         } else {
@@ -285,7 +287,8 @@ impl OneStruct<'_> {
         }
         let (k, _) = order.into_iter().find(|(_, place)| place.at % place.align != 0 || place.align > layout.align)?;
         let field = &self.decl.fields[k].name.name;
-        let mut found = start(format!("`{field}` can be in an odd place in memory, because `{}` is packed in C", name.name), k);
+        let mut found =
+            start(format!("`{field}` can be in an odd place in memory, because `{}` is packed in C", name.name), k);
         found.notes.push("a number has to start at a multiple of its size".to_string());
         Some(found)
     }
