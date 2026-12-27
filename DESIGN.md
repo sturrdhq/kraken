@@ -849,6 +849,8 @@ fn main() {
 
 A `fn(int) -> int` always has 8 bytes. The compiler sees the whole program, so it knows which function types a closure with variables goes into. Values of these types say in their top bit whether they are a function or a closure: a call looks at that bit first, which is one instruction. No address of a program has this bit, because x86-64 and arm64 keep the upper half of all addresses for the kernel. All other function types are plain addresses, and cost nothing more.
 
+A closure that never leaves its function has no block and no counter. In `let large = |u: &User| u.age > least; users.filter(large)`, `large` is only passed to something that calls it, so it costs the same as `users.filter(|u| u.age > least)`, as in Rust. It gets a block if it goes into a list, a field, a result, a task or a parameter `fn(..)`, if its variable gets another value, or if it owns two or more values that have to be closed. And where a function always gives the same closure, as `adder` does, `add(1)` calls it directly.
+
 While a closure runs, something else could take it out of its place: `app.handler(&mut app)` can put another function into `app.handler`. Where an argument makes that possible, the call is an owner of its own, so the closure is there until it ends.
 
 ### Lists with closures (`filter`, `map`, `find`, `any`, `all`, `count`, `retain`, `sort_by`)

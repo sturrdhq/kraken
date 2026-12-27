@@ -8988,7 +8988,12 @@ impl<'a> CGenerator<'a> {
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Closure { function, closure } => {
-                        parts.insert(0, format!("v{closure}"));
+                        let ty = self.local_type(*closure);
+                        let value = match ty.as_closure() {
+                            Some(_) => format!("v{closure}"),
+                            None => format!("({} const*)kr_closure_of((uintptr_t)v{closure})", self.closure_type(ty)),
+                        };
+                        parts.insert(0, value);
                         c_fn_name(function)
                     }
                     IrCallee::Value(f) => format!("v{f}"),
@@ -15656,6 +15661,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
     pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
         let mut module = ir::lower(prog, reg);
+        crate::closures_here::keep_here(&mut module, reg);
         crate::closure_versions::write_out(&mut module);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
@@ -15683,6 +15689,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         let out = build_and_run_module(&module, reg, cwd);
         // The same program, where each function has a version for the closures that it gets.
         if module.functions.iter().any(|f| f.closure.is_some()) {
+            crate::closures_here::keep_here(&mut module, reg);
             crate::closure_versions::write_out(&mut module);
             let versions = build_and_run_module(&module, reg, cwd);
             let shown = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();

@@ -3,11 +3,14 @@
 //! In `each(&xs, |x| total += x)`, `each` calls the closure through a pointer to its code. The C compiler only sees
 //! where that goes if it puts all of `each` into its caller, and it doesn't do that with a large function. So `each` is
 //! written out once more here, with a direct call. Rust does the same for every `impl Fn`.
+//!
+//! A closure that is kept, as in `let f = older(17)`, is called directly too, if `older` always gives the same one.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::codegen_c::visit_inst_defs;
-use crate::ir::{IrCallee, IrConst, IrFunction, IrInst, IrModule, IrPlace, LocalId};
+use crate::ir::{IrCallee, IrConst, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId};
+use crate::types::Type;
 
 /// A version can hold closures that go into the next version. A function that puts its closure into a new one, and calls
 /// itself with that, would never end.
@@ -28,6 +31,8 @@ struct Versions {
     sizes: HashMap<String, usize>,
     /// How many versions there are around the function of a closure.
     depths: HashMap<String, usize>,
+    /// The closure that a function gives, if it is always the same one.
+    gives: HashMap<String, String>,
 }
 
 pub fn write_out(module: &mut IrModule) {
@@ -40,10 +45,13 @@ pub fn write_out(module: &mut IrModule) {
         made: HashMap::new(),
         sizes: HashMap::new(),
         depths: HashMap::new(),
+        gives: HashMap::new(),
     };
+    let mut outside = versions.find_kept(module);
     let mut functions = Vec::with_capacity(module.functions.len());
     for f in std::mem::take(&mut module.functions) {
-        versions.write(f, Known::new(), 0, &mut functions);
+        let known = outside.remove(&f.name).unwrap_or_default();
+        versions.write(f, known, 0, &mut functions);
     }
     for test in &mut module.tests {
         versions.write(test.func.clone(), Known::new(), 0, &mut functions);
@@ -64,6 +72,48 @@ pub fn write_out(module: &mut IrModule) {
 }
 
 impl Versions {
+    /// Finds out which functions always give the same closure that is kept. Gives the locals of each closure that are such a
+    /// closure outside of it.
+    fn find_kept(&mut self, module: &IrModule) -> HashMap<String, Known> {
+        let mut outside: HashMap<String, Known> = HashMap::new();
+        let is_closure = |ty: &Type| is_value(ty) || ty.as_closure().is_some();
+        let has_one = |f: &IrFunction| f.captured().iter().any(|id| is_closure(&f.locals[*id].ty));
+        let is_kept = |f: &IrFunction| f.closure.as_ref().is_some_and(|closure| closure.owns);
+        if !module.functions.iter().any(|f| is_kept(f) || has_one(f)) {
+            return outside;
+        }
+        let all = || module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
+        loop {
+            let mut found = false;
+            for f in all() {
+                let known = self.closures_in(f, outside.get(&f.name).cloned().unwrap_or_default());
+                let mut given = f.blocks.iter().filter_map(|block| match &block.term {
+                    IrTerm::Return(value) => Some(value.and_then(|id| known.get(&id))),
+                    _ => None,
+                });
+                if let Some(Some(first)) = given.next()
+                    && is_value(&f.return_type)
+                    && given.all(|other| other == Some(first))
+                {
+                    found |= self.gives.insert(f.name.clone(), first.clone()).is_none();
+                }
+                for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+                    let IrInst::MakeClosure { function, captured, .. } = inst else { continue };
+                    let Some(inside) = self.first.get(function) else { continue };
+                    for (id, pointer) in inside.captured().iter().zip(captured) {
+                        if let Some(name) = pointed_at(f, *pointer).and_then(|local| known.get(&local)) {
+                            let known = outside.entry(function.clone()).or_default();
+                            found |= known.insert(*id, name.clone()).is_none();
+                        }
+                    }
+                }
+            }
+            if !found {
+                return outside;
+            }
+        }
+    }
+
     /// Adds `f` to `out`, after all versions that it calls. `known` are the closures that it gets, and `depth` is how
     /// many versions there are around it.
     fn write(&mut self, mut f: IrFunction, known: Known, depth: usize, out: &mut Vec<IrFunction>) {
@@ -103,8 +153,10 @@ impl Versions {
                         }
                     }
                     IrCallee::Function(name) => {
+                        let is_closure = |id: LocalId| f.locals[id].ty.as_closure().is_some();
+                        let given = args.iter().enumerate().filter(|(_, id)| is_closure(**id));
                         let given: Vec<(usize, String)> =
-                            args.iter().enumerate().filter_map(|(i, id)| Some((i, known.get(id)?.clone()))).collect();
+                            given.filter_map(|(i, id)| Some((i, known.get(id)?.clone()))).collect();
                         if let Some(version) = self.version(name, given, out) {
                             *name = version;
                         }
@@ -158,15 +210,21 @@ impl Versions {
             let before = known.len();
             for inst in insts() {
                 let (dst, function) = match inst {
-                    IrInst::MakeClosure { dst, function, .. } => (dst, Some(function)),
+                    IrInst::MakeClosure { dst, function, .. } | IrInst::KeepClosure { dst, function, .. } => {
+                        (dst, Some(function))
+                    }
+                    IrInst::Call { dst: Some(dst), callee: IrCallee::Function(name), .. } => {
+                        (dst, self.gives.get(name))
+                    }
                     IrInst::CopyLocal { dst, src: from }
+                    | IrInst::CloneVal { dst, src: from, .. }
                     | IrInst::LoadPlace { dst, place: IrPlace::Local(from) }
                     | IrInst::AddrOf { dst, place: IrPlace::Deref(from), .. } => (dst, known.get(from)),
                     _ => continue,
                 };
                 if let Some(function) = function.cloned()
                     && defs[*dst] == 1
-                    && f.locals[*dst].ty.as_closure().is_some()
+                    && (f.locals[*dst].ty.as_closure().is_some() || is_value(&f.locals[*dst].ty))
                     && !self.changes_behind(f, *dst)
                 {
                     known.insert(*dst, function);
@@ -199,6 +257,11 @@ impl Versions {
             _ => false,
         })
     }
+}
+
+/// True for the type of a closure that can be kept.
+fn is_value(ty: &Type) -> bool {
+    matches!(ty, Type::Fn(f) if !f.is_closure)
 }
 
 fn takes_closure(f: &IrFunction) -> bool {

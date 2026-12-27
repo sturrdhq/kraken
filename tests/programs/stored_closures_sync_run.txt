@@ -318,3 +318,115 @@ fn main() {
 //> close 5
 //> close 7
 //> true
+
+=== many_tasks_share_lists_of_closures
+import "std/sync"
+
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int
+}
+
+fn work(fs: [fn(int) -> int], number: int) -> int {
+    let mut mine = fs.copy()
+    let least = number % 3
+    let large = |f: fn(int) -> int| f(1) > 6 + least
+    mine.sort_by(|a, b| a(1) > b(1))
+    let first = mine[0](1)
+    let some = mine.filter(large)
+    let values = some.map(|f| f(10))
+    mine.retain(large)
+    return first * 1000 +
+        mine.len() as int * 100 +
+        values.len() as int * 10 +
+        mine.count(|f| f(1) > 6 + least) as int
+}
+
+fn main() {
+    let fs = [make(3), make(1), make(4), make(2), make(5)]
+    let mut tasks: [sync.Task[int]] = []
+    for number in 0..40 {
+        let own = fs.copy()
+        tasks.push(sync.spawn(|| work(own, number)))
+    }
+    let results = sync.wait_each(tasks)
+    print(results.len(), results[0], results[1], results[2])
+    print(results.all(|r| r == results[0] || r == results[1] || r == results[2]))
+    print(fs.map(|f| f(0)))
+}
+//> 40 11555 11444 11333
+//> true
+//> [6, 6, 6, 6, 6]
+
+=== a_crash_near_closures_that_stay_here
+import "std/sync"
+
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn one(at: int) -> int {
+    let xs: [int; 3] = [1, 2, 3]
+    let before = Loud(n: 1)
+    let inside = Loud(n: 2)
+    let f = |x: int| xs[x] + look(&inside)
+    let after = Loud(n: 3)
+    let sum = f(0) + f(at)
+    return sum + look(&before) + look(&after)
+}
+
+fn two(at: int) -> int {
+    let xs = [1, 2, 3]
+    let before = Loud(n: 4)
+    let first = Loud(n: 5)
+    let second = Loud(n: 6)
+    let f = |x: int| x + look(&first) + look(&second)
+    let after = Loud(n: 7)
+    let all = xs.map(f)
+    return xs[at] + all[0] + look(&before) + look(&after)
+}
+
+fn in_a_loop(at: int) -> int {
+    let xs: [int; 3] = [1, 2, 3]
+    let mut sum = 0
+    for n in 10..13 {
+        let own = Loud(n: n)
+        let f = |x: int| xs[x] + look(&own)
+        let other = Loud(n: n * 10)
+        sum += [0, at].map(f).len() as int + look(&other)
+    }
+    return sum
+}
+
+fn main() {
+    print(sync.catch_panic(one, 1).is_some())
+    print(sync.catch_panic(one, 5).is_some())
+    print(sync.catch_panic(two, 1).is_some())
+    print(sync.catch_panic(two, 5).is_some())
+    print(sync.catch_panic(in_a_loop, 5).is_some())
+}
+//> close 3
+//> close 2
+//> close 1
+//> true
+//> close 3
+//> close 2
+//> close 1
+//> false
+//> close 7
+//> close 5
+//> close 6
+//> close 4
+//> true
+//> close 7
+//> close 5
+//> close 6
+//> close 4
+//> false
+//> close 100
+//> close 10
+//> false
