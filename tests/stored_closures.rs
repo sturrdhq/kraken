@@ -5,13 +5,13 @@ mod common;
 use common::{blocks_left, must_be_refused, must_run, programs, wrong_ones};
 
 const RUN: &str = include_str!("programs/stored_closures_run.txt");
-/// The ones in tasks, locks and channels.
+/// The ones that need the library: tasks, locks, channels and traits of the language.
 const RUN_SYNC: &str = include_str!("programs/stored_closures_sync_run.txt");
 
 #[test]
 fn a_closure_can_be_kept() {
     must_run(RUN, 31);
-    must_run(RUN_SYNC, 5);
+    must_run(RUN_SYNC, 6);
 }
 
 #[test]
