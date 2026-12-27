@@ -927,7 +927,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn uses_std_clock(&self) -> bool {
-        self.uses_std_module("std/clock::")
+        self.uses_std_module("std/clock::") || self.uses_std_module("std/uuid::next_time")
     }
 
     fn uses_std_fs(&self) -> bool {
@@ -10908,6 +10908,12 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 place = p(0),
                 len = p(1)
             ),
+
+            "std/uuid::random_bits" => "    kr_u128 bits;
+    kr_random_bytes((uint8_t*)&bits, sizeof(bits));
+    return bits;"
+                .to_string(),
+            "std/uuid::next_time" => "    return kr_time_never_twice();".to_string(),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),

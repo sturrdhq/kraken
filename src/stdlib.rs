@@ -1982,6 +1982,7 @@ mod tests {
             "template",
             "tls",
             "toml",
+            "uuid",
         ] {
             assert!(has_module(expected), "missing bundled module {expected}");
             assert!(
