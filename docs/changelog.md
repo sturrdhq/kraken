@@ -9,6 +9,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 - A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
 - `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
 
+### Repaired
+
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update.
+
 ## 0.2.2
 
 ### New

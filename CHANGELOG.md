@@ -30,7 +30,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update. <!-- later -->
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update.
 
 ## 0.2.2
 
