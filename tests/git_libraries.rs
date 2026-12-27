@@ -276,7 +276,7 @@ fn addresses_that_git_never_gets() {
     for address in ["--upload-pack=touch x", "ext::sh -c touch% x/a", "file:///tmp/a", "http://github.com/a/b", "github.com/a/../b", "ada:secret@github.com/a"] {
         computer.asks(&format!("colors = {{ git = \"{address}\", version = \"1.4.0\" }}\n"));
         for command in ["add", "build", "check"] {
-            computer.kraken(command).says(&["in this address", "github.com/ada/colors"][1..]);
+            computer.kraken(command).says(&["write it as `example.com/ada/colors`"]);
         }
     }
     for (line, message) in [
