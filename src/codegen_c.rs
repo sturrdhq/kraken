@@ -3220,7 +3220,7 @@ impl<'a> CGenerator<'a> {
     /// says before that everything is closed.
     fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
         let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
-        let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.gone().into_iter().chain([guard.flag])).collect();
+        let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.flags()).collect();
         let values: BTreeSet<LocalId> = guards.iter().map(|guard| guard.local).collect();
         let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
         let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
@@ -7246,7 +7246,7 @@ impl<'a> CGenerator<'a> {
         };
 
         // Eliminate dead pure drop flags across non-outlined blocks.
-        let guarded = guards.iter().map(|guard| guard.flag).collect();
+        let guarded = guards.iter().flat_map(Guard::flags).collect();
         let (drop_actions, dead_drop_flags) =
             analyze_pure_drop_flags(f, &targeted_bbs, &param_ids, &self.addr_taken, &loop_outlines, &guarded);
         self.active_drop_actions = drop_actions;
@@ -7338,6 +7338,9 @@ impl<'a> CGenerator<'a> {
                 visit_inst_reads(inst, &mut |id| live_locals[id] = true);
             }
             visit_term_reads(&bb.term, &mut |id| live_locals[id] = true);
+        }
+        for guard in &guards {
+            guard.flags().chain([guard.local]).for_each(|id| live_locals[id] = true);
         }
         for lh in &loop_hoists {
             for h in &lh.entries {

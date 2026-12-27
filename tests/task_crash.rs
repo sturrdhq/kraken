@@ -654,6 +654,281 @@ fn rounds(bad: int, name: str) -> int {
     }
 }
 
+/// Without this, the receiver waits forever for the next value of a task that has crashed.
+#[test]
+fn a_crash_in_a_loop_without_an_end_closes_the_sender() {
+    let src = r#"import "std/os"
+import "std/sync"
+
+fn producer(sender: sync.Sender[int]) {
+    let list = [1, 2]
+    let mut i = 0
+    while true {
+        sender.send(list[i])
+        i += 1
+    }
+}
+
+fn give_up() {
+    sync.sleep_ms(20000)
+    os.exit(7)
+}
+
+fn main() {
+    let channel = sync.channel[int](4)
+    let receiver = channel.receiver
+    sync.spawn1(producer, channel.sender)
+    sync.spawn(give_up)
+    while true {
+        let n = receiver.recv() else { break }
+        print("got", n)
+    }
+    print("end")
+    os.exit(0)
+}
+"#;
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = TempDir::new("sender").run(src, mode);
+        assert_eq!(
+            (code, out.as_str()),
+            (Some(0), "got 1\ngot 2\nend\n"),
+            "{mode}\n{err}"
+        );
+    }
+}
+
+/// Functions that never return. `LOOP` is `while true`, or the same with a limit that is never reached. `step` crashes
+/// when `i` is `bad`.
+const ENDLESS: &[(&str, &str)] = &[
+    (
+        "values_before",
+        r#"let a = note("before")
+    LOOP { step(i, bad)
+        i += 1 }"#,
+    ),
+    (
+        "values_inside",
+        r#"LOOP {
+        let a = note(f"in {i}")
+        let list = [note("x"), note("y")]
+        step(i, bad)
+        i += 1
+    }"#,
+    ),
+    (
+        "loop_in_a_loop",
+        r#"LOOP {
+        let a = note(f"outer {i}")
+        LOOP {
+            let b = note(f"inner {i}")
+            step(i, bad)
+            i += 1
+        }
+    }"#,
+    ),
+    (
+        "both_branches",
+        r#"if bad > 0 {
+        let a = note("one branch")
+        LOOP { step(i, bad)
+            i += 1 }
+    } else {
+        let b = note("other branch")
+        LOOP { step(i, 3)
+            i += 1 }
+    }"#,
+    ),
+    (
+        "one_branch",
+        r#"if bad == 2 {
+        let a = note("only branch")
+        LOOP { step(i, bad)
+            i += 1 }
+    }
+    let after = note("after")"#,
+    ),
+    (
+        "cases",
+        r#"let thing = bad == 1 ? Thing.One(note("one")) : Thing.Two(note("two a"), note("two b"))
+    when thing {
+        Thing.One(a) { LOOP { step(i, bad)
+            print(a.name)
+            i += 1 } }
+        Thing.Two(a, b) { LOOP { step(i, bad)
+            print(b.name)
+            i += 1 } }
+        Thing.Empty { os.exit(4) }
+    }"#,
+    ),
+    (
+        "part_moved",
+        r#"let pair = Pair(left: note("left"), right: note("right"))
+    eat(pair.left)
+    LOOP { step(i, bad)
+        i += 1 }"#,
+    ),
+    (
+        "part_moved_sometimes",
+        r#"let pair = Pair(left: note("left"), right: note("right"))
+    if bad == 2 { eat(pair.right) }
+    LOOP { step(i, bad)
+        i += 1 }"#,
+    ),
+    (
+        "moved_sometimes",
+        r#"let a = note("moved")
+    let b = note("stays")
+    if bad == 2 { eat(a) }
+    LOOP { step(i, bad)
+        i += 1 }"#,
+    ),
+    (
+        "set_again",
+        r#"let mut a = note("first")
+    LOOP { a = note(f"new {i}")
+        step(i, bad)
+        i += 1 }"#,
+    ),
+    (
+        "without_a_name",
+        r#"LOOP { look(&note(f"passed on {i}"), step(i, bad))
+        i += 1 }"#,
+    ),
+    (
+        "after_an_error",
+        r#"let a = refuse() else err {
+        let c = note(f"{err.name} seen")
+        LOOP { step(i, bad)
+            i += 1 }
+        return
+    }"#,
+    ),
+    (
+        "starts_again",
+        r#"LOOP {
+        let a = note(f"round {i}")
+        i += 1
+        if i == 1 { continue }
+        step(i - 2, bad)
+    }"#,
+    ),
+    (
+        "over_a_list",
+        r#"let list = [note("p"), note("q")]
+    LOOP { for x in &list { step(i, bad)
+            print(x.name) }
+        i += 1 }"#,
+    ),
+    (
+        "in_a_closure",
+        r#"let out = note("outside")
+    each(3, |x| {
+        let a = note(f"closure {out.name}")
+        let mut i = x
+        LOOP { step(i, bad)
+            i += 1 }
+    })"#,
+    ),
+    (
+        "in_a_task",
+        r#"let own = note("own")
+    let task = sync.spawn(|| {
+        let a = note(f"task {own.name}")
+        let mut i = 0
+        LOOP { step(i, bad)
+            i += 1 }
+    })
+    print(sync.catch_panic(|| task.wait()))"#,
+    ),
+    (
+        "calls_one",
+        r#"let a = note("around")
+    values_before(bad)"#,
+    ),
+    (
+        "calls_itself",
+        r#"let a = note(f"level {bad}")
+    step(bad, 5)
+    calls_itself(bad + 1)"#,
+    ),
+    (
+        "ends_the_program",
+        r#"let a = note("before exit")
+    step(bad, bad)
+    os.exit(3)"#,
+    ),
+];
+
+/// Such a function has no place where it closes its values. `before` are more values at its start.
+fn check_endless(mode: &str, before: &str) {
+    let run = |head: &str| {
+        let mut src = START.replace(
+            "    return Note(name: str(name))",
+            "    print(\"made\", name)\n    return Note(name: str(name))",
+        );
+        src += r#"
+fn step(i: int, bad: int) -> int { return [i][i == bad ? 1 : 0] }
+fn look(n: &Note, x: int) { print("look", n.name, x) }
+fn refuse() -> int fails Note { fail note("error") }
+fn each(n: int, f: &mut fn(int)) { for i in 0..n { f(i) } }
+
+"#;
+        for (name, body) in ENDLESS {
+            src += &format!(
+                "fn {name}(bad: int) {{\n{before}    let mut i = 0\n    {}\n}}\n\n",
+                body.replace("LOOP", head)
+            );
+        }
+        src += "fn main() {\n    for bad in 0..3 {\n";
+        for (name, _) in ENDLESS {
+            src += &format!(
+                "        print(\"-- {name}\", bad)\n        print(sync.catch_panic({name}, bad))\n"
+            );
+        }
+        src += "    }\n}\n";
+        TempDir::new("endless").run(&src, mode)
+    };
+    let (_, out, err) = run("while true");
+    // Three more, because the crash of a task ends its `wait` too, and two less, because `one_branch` crashes only once.
+    let crashes = 3 * ENDLESS.len() + 1;
+    assert_eq!(
+        err.matches("kraken panic: ").count(),
+        crashes,
+        "{mode}\n{out}{err}"
+    );
+    for part in out.split("-- ").skip(1) {
+        let names = |start: &str| {
+            let mut names: Vec<&str> = part
+                .lines()
+                .filter_map(|line| line.strip_prefix(start))
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert!(!names("made ").is_empty(), "{mode}: {part}");
+        assert_eq!(names("made "), names("closed "), "{mode}: {part}");
+    }
+    // The order is the same as in a function that can end.
+    let (_, with_limit, _) = run("while i < 1000000");
+    assert_eq!(out, with_limit, "{mode}");
+}
+
+#[test]
+fn a_crash_closes_the_values_of_a_function_that_never_returns() {
+    check_endless("--debug", "");
+    check_endless("--release", "");
+}
+
+/// So many values have one guard together.
+#[test]
+fn a_crash_closes_many_values_of_a_function_that_never_returns() {
+    let many: String = (0..20)
+        .map(|i| format!("    let m{i} = note(\"m{i}\")\n"))
+        .collect();
+    check_endless("--debug", &many);
+    check_endless("--release", &many);
+}
+
 /// The compiler makes a function of its own out of such a loop.
 #[test]
 fn many_values_in_a_loop_close_in_each_round() {

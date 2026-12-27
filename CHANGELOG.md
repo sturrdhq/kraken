@@ -27,6 +27,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
+- A crash in a function that never returns, such as a worker with `while true` and no `break`, now closes the values of this function. Before, they stayed open, and a receiver could wait forever for a task that had crashed.
 - In release, a crash in `task.wait()` or `sync.wait_all(..)` named the wrong line, or none, if the call was the last thing in its function.
 - `kraken lint` no longer says that a task on a line by itself, as in `sync.spawn(work)`, closes right away. It runs to its end.
 

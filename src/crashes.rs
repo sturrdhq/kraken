@@ -30,6 +30,11 @@ impl Guard {
     pub fn gone(&self) -> BTreeSet<LocalId> {
         self.parts.iter().flatten().flat_map(|part| &part.unless).copied().collect()
     }
+
+    /// The flags that it reads after a crash. In a function that never ends, no other code may read them.
+    pub fn flags(&self) -> impl Iterator<Item = LocalId> {
+        self.gone().into_iter().chain([self.flag])
+    }
 }
 
 /// The values in `f` that change in place, like a list that grows. All others are only set as a whole.
