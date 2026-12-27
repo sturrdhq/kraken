@@ -52,6 +52,26 @@ for n in [0, 2, 9] {
 //> many
 ```
 
+Text works in the same way, also a `str` in a variable or a list. `when` only reads it, so there is no `&` to write, and you can use the text afterwards:
+
+```kraken
+fn answer(method: str) -> str {
+    let code = when method {
+        "GET" | "HEAD" { 200 }
+        "POST" { 201 }
+        _ { 405 }
+    }
+    return f"{method}: {code}"
+}
+
+fn main() {
+    print(answer(str("GET")))
+    print(answer(str("PUT")))
+}
+//> GET: 200
+//> PUT: 405
+```
+
 If several variants stand in one arm, each side needs the same names with the same types: `Opened(n) | Closed(n) { n }`.
 
 ## Nothing can be missing
