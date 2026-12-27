@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+## 0.2.4
+
 ### New
 
 - `try` turns an error into the one of the function. With `fails str`, it takes a `&str` and every error with an `impl Debug`: `fn load(text: &str) -> [int] fails str { return try json.parse(text) }`. For an own error type, write the way once: `impl From[json.ParseError] for AppError { fn from(error: json.ParseError) -> Self { return AppError.Json(error) } }`.
