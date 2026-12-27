@@ -121,6 +121,12 @@ impl<'a> FnChecker<'a> {
                 .with_note(format!("formatted text creates a new owned `str` that is dropped when {name} returns"))
                 .with_help("change the return type to `-> str`");
         }
+        if let ExprKind::Unary { op: UnaryOp::Ref, expr: part } = &expr.kind
+            && part.is_part()
+            && matches!(&info.ty, Type::Ref { inner, .. } if **inner == Type::StrView)
+        {
+            return extra_ref(&Type::StrView, false, expr.span);
+        }
         let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
         let Some(id) = self.short_lived_source(&info.borrowed_vars, self.result_depth()) else {
             return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
@@ -503,9 +509,8 @@ impl<'a> FnChecker<'a> {
         // A closure has a pointer to it, so it has to be there when the closure is made.
         if let Some(root) = place.root
             && self.is_outside(root)
-            && self.check_var_available(root, target.span)
         {
-            self.check_parts_available(&target_info, target.span);
+            self.check_still_there(root, &place.fields, target.span);
         }
 
         // Check target isn't currently borrowed.

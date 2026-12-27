@@ -5,6 +5,7 @@
 //! those places, so that all rules for pointers go for it as well: nothing else can change what it reads as long as it is
 //! in use, and afterwards everything is free again.
 
+use super::borrows::place_name;
 use super::generics::is_known;
 use super::*;
 use crate::types::SigPlaces;
@@ -31,6 +32,8 @@ pub(super) struct Around {
     gives: Option<Type>,
     fails: Option<Type>,
     leads_to: Gives,
+    /// The variables outside that were given away before, and get a new value in here, which is reported.
+    refilled: Vec<VarId>,
 }
 
 /// What the values lead to that a closure gives, or that it fails with: only what is outside of it.
@@ -126,10 +129,16 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(head) = refused {
             let name = &self.vars[root].name;
+            // `when camera` takes the `&mut` itself.
+            let is_pointer = place.fields.is_empty() && matches!(self.vars[root].ty, Type::Ref { mutable: true, .. });
+            let help = match is_pointer {
+                true => format!("write `*{name}` to only read it: a closure can change something only for a `&mut fn(..)`"),
+                false => "only a function that takes a `&mut fn(..)` lets a closure change something".to_string(),
+            };
             let found = Diagnostic::error(format!("this closure can't change `{name}`"), span)
                 .with_code("closure-changes")
                 .with_label(head, "goes to a `&fn`, which may only read what is outside")
-                .with_help("only a function that takes a `&mut fn(..)` lets a closure change something");
+                .with_help(help);
             self.report(found);
         }
     }
@@ -216,21 +225,35 @@ impl<'a> FnChecker<'a> {
             used: Vec::new(),
             named: Vec::new(),
             result: match closure.body.stmts.last() {
+                // An `if` alone gives nothing.
+                Some(Stmt { kind: StmtKind::Expr { expr, .. }, .. })
+                    if matches!(expr.kind, ExprKind::If { else_branch: None, .. }) =>
+                {
+                    None
+                }
                 Some(Stmt { kind: StmtKind::Expr { has_semi: false, .. }, span, .. }) => Some(*span),
                 _ => None,
             },
             gives: None,
             fails: None,
             leads_to: Gives::default(),
+            refilled: Vec::new(),
         });
 
         self.check_closure_rounds(closure, &wanted);
 
-        let Around { mut used, named, gives, fails, leads_to, .. } = self.closures.pop().unwrap();
+        let Around { mut used, named, gives, fails, leads_to, refilled, .. } = self.closures.pop().unwrap();
         // Whatever is only named still has to stay as it is.
         for (id, at) in named {
             if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
                 used.extend(self.variable(id).place.map(|place| (place, false, at)));
+            }
+        }
+        // One error for each of them is enough.
+        for id in refilled {
+            self.is_there_again(id);
+            if let Some(closure) = self.closures.last_mut().filter(|c| id < c.first_var) {
+                closure.refilled.push(id);
             }
         }
         self.leave_closure(outside);
@@ -334,9 +357,12 @@ impl<'a> FnChecker<'a> {
             let (_, diverges) = self.check_block(body, None, false);
             if !diverges {
                 if wanted.return_type != Type::Void {
-                    let ty = &wanted.return_type;
+                    let message = match &wanted.return_type {
+                        Type::Unknown => "this closure has to give a value".to_string(),
+                        ty => format!("this closure has to give a `{ty}`"),
+                    };
                     let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
-                    let found = Diagnostic::error(format!("this closure has to give a `{ty}`"), at)
+                    let found = Diagnostic::error(message, at)
                         .with_code("missing-return")
                         .with_help("end it with the value, or with `return` and the value");
                     self.report(found);
@@ -407,6 +433,40 @@ impl<'a> FnChecker<'a> {
     /// Whether the variable `id` is outside of a closure that is checked.
     pub(super) fn is_outside(&self, id: VarId) -> bool {
         self.closures.last().is_some_and(|c| id < c.first_var)
+    }
+
+    /// After an error about the variable `id`, nothing more is said about what was moved out of it.
+    fn is_there_again(&mut self, id: VarId) {
+        self.vars[id].move_state = MoveState::Available;
+        self.vars[id].moved_parts.clear();
+    }
+
+    /// Checks that `path` in the variable `root` outside is still there when a closure gives it a new value.
+    pub(super) fn check_still_there(&mut self, root: VarId, path: &[String], span: Span) {
+        let var = &self.vars[root];
+        let related = |part: &&MovedPart| part.path.starts_with(path) || path.starts_with(&part.path);
+        let (gone, state) = match var.move_state {
+            MoveState::Available => match var.moved_parts.iter().find(related) {
+                Some(part) => (place_name(&var.name, &part.path), part.state),
+                None => return,
+            },
+            state => (var.name.clone(), state),
+        };
+        let (was, moved, at) = match state {
+            MoveState::ConditionallyMoved(at) => ("may have already been", "may be moved here", at),
+            MoveState::Moved(at) => ("was already", "moved here", at),
+            MoveState::Available => return,
+        };
+        let head = self.closures.last().unwrap().head;
+        let found = Diagnostic::error(format!("`{gone}` {was} moved"), span)
+            .with_code("use-after-move")
+            .with_primary_label("gets a new value here")
+            .with_label(at, moved)
+            .with_label(head, "needs everything outside that it names")
+            .with_help(format!("give `{gone}` a new value before the closure"));
+        self.report_moved(&gone, found);
+        self.is_there_again(root);
+        self.closures.last_mut().unwrap().refilled.push(root);
     }
 
     /// The same for the error it fails with.

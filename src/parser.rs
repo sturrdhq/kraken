@@ -1991,6 +1991,15 @@ impl<'a> Parser<'a> {
             }
             self.expect(&TokenKind::Pipe, "`,` or `|`")?;
         }
+        let arrow = self.peek().span;
+        if self.eat(&TokenKind::Arrow) {
+            let result = self.parse_type()?;
+            self.error_with_help(
+                "a closure has no written result",
+                arrow.merge(result.span),
+                "leave it out, because the body says what the closure gives",
+            );
+        }
         let is_block = matches!(self.peek_kind(), TokenKind::LBrace);
         let body = if is_block {
             self.parse_block()?

@@ -1,0 +1,424 @@
+// Programs with closures, each with what it prints after `//>`.
+
+=== a_closure_in_a_call
+fn apply(f: &fn(int) -> int, x: int) -> int { return f(x) }
+
+fn double(x: int) -> int { return x * 2 }
+
+fn main() {
+    let n = 5
+    print(apply(|x| x + n, 1), apply(|x| { return x * n }, 2))
+    print(apply(double, 4), apply(|x| double(x) + double(n), 1))
+    let g = double
+    print(apply(g, 5), apply(&g, 6))
+    print(apply(|x: int| x > 3 ? x : -x, 3))
+}
+//> 6 10
+//> 8 12
+//> 10 12
+//> -3
+
+=== it_changes_what_is_outside
+struct Totals { count: int, names: [str] }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn main() {
+    let mut total = 0
+    let mut t = Totals(count: 0, names: [])
+    let mut last: str? = none
+    each(&[1, 2, 3], |x| {
+        total += x
+        if x == 2 { return }
+        t.count += 1
+        t.names.push(f"n{x}")
+        last = f"last {x}"
+    })
+    print(total, t.count, t.names, last)
+}
+//> 6 2 ["n1", "n3"] "last 3"
+
+=== closures_in_closures
+fn call(f: &fn()) { f() }
+
+fn change(f: &mut fn()) {
+    f()
+    f()
+}
+
+fn main() {
+    let name = str("Ada")
+    call(|| call(|| call(|| print(name))))
+    let mut n = 1
+    change(|| {
+        let step = n
+        change(|| n += step)
+        print("now", n)
+    })
+    print(n)
+}
+//> Ada
+//> now 3
+//> now 9
+//> 9
+
+=== the_same_name_inside_and_outside
+fn apply(f: &fn(int) -> int, x: int) -> int { return f(x) }
+
+fn main() {
+    let x = 10
+    let y = 20
+    print(apply(|x| x + y, 1), x)
+    print(
+        apply(
+            |y| {
+                let x = y * 2
+                return x + y
+            },
+            3,
+        ),
+        x,
+        y,
+    )
+    let r = apply(
+        |a| {
+            let x = x + a
+            return apply(|a| a + x, 100)
+        },
+        7,
+    )
+    print(r, x)
+}
+//> 21 10
+//> 9 10 20
+//> 117 10
+
+=== loops_inside_a_closure_and_around_it
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn main() {
+    let mut out: [int] = []
+    for i in 0..4 {
+        if i == 2 { continue }
+        each(&[1, 2, 3, 4], |x| {
+            for k in 0..10 {
+                if k == x { break }
+                if k % 2 == 0 { continue }
+                out.push(i * 100 + x * 10 + k)
+            }
+        })
+        if out.len() > 8 { break }
+    }
+    print(out)
+}
+//> [21, 31, 41, 43, 121, 131, 141, 143, 321, 331, 341, 343]
+
+=== types_come_from_the_function
+fn conv[T, R](xs: &[T], f: &fn(&T) -> R) -> [R] {
+    let mut out: [R] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn fold[T, A](xs: &[T], start: A, f: &fn(A, &T) -> A) -> A {
+    let mut a = start
+    for x in xs { a = f(a, x) }
+    return a
+}
+
+fn twice[A, B, C](g: &fn(B) -> C, f: &fn(A) -> B, x: A) -> C { return g(f(x)) }
+
+fn main() {
+    let words = [str("one"), str("three"), str("five")]
+    print(conv(&words, |w| w.len()))
+    print(conv(&words, |w| f"<{w}>"))
+    let views = conv(&words, |w| w[..2])
+    print(views)
+    print(fold(&words, 0, |n, w| n + w.len() as int))
+    print(fold(&words, str(""), |all, w| f"{all}[{w}]"))
+    print(twice(|y| f"<{y}>", |x| x + 1, 4))
+    let nested = conv(&conv(&words, |w| w.len()), |n| *n * 2)
+    print(nested)
+}
+//> [3, 5, 4]
+//> ["<one>", "<three>", "<five>"]
+//> ["on", "th", "fi"]
+//> 12
+//> [one][three][five]
+//> <5>
+//> [6, 10, 8]
+
+=== a_closure_in_a_generic_function_and_in_a_trait
+trait Shape {
+    fn area(&self) -> int
+    fn scaled(&self, by: int) -> int
+}
+
+struct Square { side: int }
+
+struct Boxes { all: [int], extra: int }
+
+fn sum_of(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut n = 0
+    for x in xs { n += f(x) }
+    return n
+}
+
+impl Shape for Square {
+    fn area(&self) -> int { return self.side * self.side }
+
+    fn scaled(&self, by: int) -> int { return sum_of(&[1, 2], |x| x * by * self.area()) }
+}
+
+impl Shape for Boxes {
+    fn area(&self) -> int { return sum_of(&self.all, |x| x + self.extra) }
+
+    fn scaled(&self, by: int) -> int { return sum_of(&self.all, |x| x * by) }
+}
+
+fn both[T: Shape](s: &T, n: int) -> int { return sum_of(&[n, n + 1], |x| x + s.scaled(x)) }
+
+fn main() {
+    print(both(&Square(side: 3), 1), both(&Boxes(all: [1, 2, 3], extra: 10), 5))
+    print(Boxes(all: [1, 2, 3], extra: 10).area())
+}
+//> 84 77
+//> 36
+
+=== a_method_with_a_closure
+struct Counter {
+    n: int
+    seen: [int]
+
+    fn each(&self, f: &mut fn(&int)) { for x in &self.seen { f(&x) } }
+
+    fn add(&mut self, xs: &[int]) {
+        let all = xs
+        go(all, |x| {
+            self.n += x
+            self.seen.push(x)
+        })
+    }
+}
+
+fn go(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn main() {
+    let mut c = Counter(n: 0, seen: [])
+    c.add(&[4, 5, 6])
+    let mut most = 0
+    c.each(|x| if *x > most { most = *x })
+    print(c.n, c.seen, most)
+}
+//> 15 [4, 5, 6] 6
+
+=== what_a_closure_gives_can_point_outside
+fn give(f: &fn() -> &str) -> &str { return f() }
+
+fn pick(f: &mut fn() -> &mut int) -> &mut int { return f() }
+
+fn name(event: int) -> &str { return give(|| event == 1 ? "arrived" : "left") }
+
+fn main() {
+    let names = [str("a"), str("b")]
+    let at = 1
+    let r = give(|| &names[at])
+    print(r, name(1), name(2))
+    let mut limit = 1
+    let size = give(|| limit > 2 ? "big" : "small")
+    limit += 1
+    print(size, limit)
+    let mut n = 1
+    *pick(|| &mut n) += 5
+    print(n)
+}
+//> b arrived left
+//> small 2
+//> 6
+
+=== a_closure_that_can_fail
+fn load(name: &str, f: &fn(&str) -> int fails str) -> int fails str {
+    let n = try f(name)
+    return n + 1
+}
+
+fn size(name: &str) -> int fails str {
+    if name.len() == 0 { fail str("no name") }
+    return name.len() as int
+}
+
+fn main() {
+    let more = 10
+    print(load("abc", |n| try size(n) + more) else -1)
+    let r = load("x", |n| {
+        if more > 5 { fail f"{n}: too much" }
+        return 1
+    }) else -2
+    print(r)
+    load("", |n| try size(n) + more) else err {
+        print(err)
+        return
+    }
+}
+//> 14
+//> -2
+//> no name
+
+=== values_in_a_closure_close
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn twice(f: &fn(int) -> int) -> int { return f(1) + f(2) }
+
+fn swap(f: &mut fn()) { f() }
+
+fn main() {
+    let outside = Noisy(name: str("outside"))
+    let n = twice(|x| {
+        let inside = Noisy(name: f"inside {x}")
+        if x == 1 { return 5 }
+        print(inside.name, outside.name)
+        return 6
+    })
+    print(n)
+    let mut held = Noisy(name: str("first"))
+    swap(|| held = Noisy(name: str("second")))
+    print(held.name)
+}
+//> close inside 1
+//> inside 2 outside
+//> close inside 2
+//> 11
+//> close first
+//> second
+//> close second
+//> close outside
+
+=== an_enum_from_outside
+enum Color { Rgb(int, int, int), Named(str), Nothing }
+
+fn give(f: &fn() -> int) -> int { return f() }
+
+fn change(f: &mut fn()) { f() }
+
+fn red(c: &Color) -> int {
+    return give(
+        || when c {
+            Rgb(r, _, b) { r * 10 + b }
+            Named(n) { n.len() as int }
+            Nothing { 0 }
+        },
+    )
+}
+
+fn main() {
+    let mut c = Color.Rgb(1, 2, 3)
+    change(
+        || when &mut c {
+            Rgb(r, _, _) { *r += 5 }
+            _ {}
+        },
+    )
+    print(red(&c), red(&Color.Named(str("blue"))), red(&Color.Nothing))
+}
+//> 63 4 0
+
+=== a_function_that_calls_itself_with_a_closure
+fn walk(n: int, f: &mut fn(int)) {
+    f(n)
+    if n > 0 { walk(n - 1, f) }
+}
+
+fn nest(n: int, f: &fn(int) -> int) -> int {
+    if n == 0 { return f(0) }
+    return nest(n - 1, |x| f(x) + n)
+}
+
+fn main() {
+    let mut all: [int] = []
+    walk(4, |n| all.push(n * n))
+    print(all)
+    print(nest(10, |x| x + 1000))
+}
+//> [16, 9, 4, 1, 0]
+//> 1055
+
+=== a_large_function_with_different_closures
+fn choose(
+    xs: &[int],
+    wanted: &fn(int) -> bool,
+    change: &fn(int) -> int,
+    seen: &mut fn(int),
+) -> int {
+    let mut sum = 0
+    let mut skipped = 0
+    for x in xs {
+        if !wanted(x) {
+            skipped += 1
+            if skipped > 100 { return -1 }
+            continue
+        }
+        let y = change(x)
+        if y > 1000 { break }
+        if y % 7 == 0 { seen(y) }
+        sum += y
+    }
+    if skipped > 2 { sum += skipped * 1000 }
+    return sum
+}
+
+fn main() {
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8]
+    let k = 7
+    let mut sevens: [int] = []
+    print(choose(&xs, |x| x % 2 == 0, |x| x * k, |y| sevens.push(y)))
+    print(choose(&xs, |x| x > k - 5, |x| x + 1, |_| {}))
+    print(choose(&xs, |_| true, |x| x, |y| sevens.push(-y)))
+    print(sevens)
+}
+//> 4140
+//> 39
+//> 36
+//> [14, 28, 42, 56, -7]
+
+=== order_of_the_arguments
+fn show(n: int) -> int {
+    print("arg", n)
+    return n
+}
+
+fn use(a: int, f: &fn() -> int, b: int) -> int {
+    print("in")
+    return a + f() + b
+}
+
+fn main() {
+    let n = 3
+    print(use(show(1), || show(n), show(2)))
+}
+//> arg 1
+//> arg 2
+//> in
+//> arg 3
+//> 6
+
+=== a_function_pointer_behind_a_pointer
+fn double(x: int) -> int { return x * 2 }
+
+fn half(x: int) -> int { return x / 2 }
+
+fn swap(f: &mut (fn(int) -> int)) { *f = half }
+
+fn use(f: &(fn(int) -> int)) -> int { return f(10) }
+
+fn main() {
+    let mut f = double
+    print(use(&f))
+    swap(&mut f)
+    print(use(&f), f(8))
+}
+//> 20
+//> 5 4

@@ -1082,7 +1082,7 @@ impl<'a> FnChecker<'a> {
 
     /// Reports that `name` moved away, but only once for each place. In a loop, one round can know that it did, and the
     /// next one only that it may have.
-    fn report_moved(&mut self, name: &str, found: Diagnostic) {
+    pub(super) fn report_moved(&mut self, name: &str, found: Diagnostic) {
         let ways = [format!("`{name}` was already moved"), format!("`{name}` may have already been moved")];
         if !ways.iter().any(|way| *way != found.message && self.same_error(way, found.span).is_some()) {
             self.report(found);
@@ -1427,7 +1427,7 @@ pub(super) struct ActiveLock {
 }
 
 /// `p.a.b` for the variable `p` and the fields `a` and `b`.
-fn place_name(root: &str, fields: &[String]) -> String {
+pub(super) fn place_name(root: &str, fields: &[String]) -> String {
     [&[root.to_string()], fields].concat().join(".")
 }
 
