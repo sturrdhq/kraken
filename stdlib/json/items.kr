@@ -1,0 +1,118 @@
+// What an own `encode` and `decode` can use for a type with many values, such as a queue or a tree. The values go
+// from the text into the type one after the other, and back, so there is no list of all of them in between.
+
+/// What `encode` gives for a type that is a list in JSON: everything that a loop over `values` gives.
+///
+/// ```
+/// impl Codable for Queue[T] {
+///     fn encode(&self) -> ListOf[QueueIter[T]] { return ListOf(self.iter()) }
+///
+///     fn decode(items: Items[T]) -> Queue[T] {
+///         let mut queue: Queue[T] = Queue.new()
+///         for item in items { queue.push(item) }
+///         return queue
+///     }
+/// }
+/// ```
+///
+/// `values` is a type with a `next`, a pointer to a list, or a pointer to a map. For a map, only the keys are written.
+pub struct ListOf[I] {
+    pub values: I
+}
+
+/// The same for a type that is an object in JSON. `values` is a pointer to a map, or a type whose `next` gives a struct
+/// with a `key` and a `value`.
+pub struct ObjectOf[I] {
+    pub values: I
+}
+
+/// The items of a list in JSON, for a `decode` that puts them into its type one after the other. See `ListOf`.
+///
+/// If one of them is wrong, the loop ends, and so does `json.parse`: what `decode` returns isn't used then.
+pub struct Items[T] {
+    parser: &mut Parser
+    // How many arrays and objects are around an item.
+    level: int
+    // `FIRST`, `LATER` or `DONE`. The code that calls `decode` reads it afterwards.
+    state: &mut u8
+
+    pub fn next(&mut self) -> T? {
+        if *self.state == DONE { return none }
+        let is_first = *self.state == FIRST
+        *self.state = DONE
+        // Also after a mistake, this was the last one.
+        let is_there = self.parser.more(is_first) else { return none }
+        if !is_there { return none }
+        let item = read_value[T](self.parser, self.level) else { return none }
+        *self.state = LATER
+        return item
+    }
+}
+
+/// The members of an object in JSON, for a `decode` that puts them into its type one after the other. See `Items`.
+pub struct Members[K, V] {
+    parser: &mut Parser
+    level: int
+    state: &mut u8
+    // Where the last name is. 0 before the first one.
+    name_at: usize
+
+    pub fn next(&mut self) -> KeyValue[K, V]? {
+        if *self.state == DONE { return none }
+        let is_first = *self.state == FIRST
+        *self.state = DONE
+        let key = read_name[K](self.parser, is_first) else { return none }
+        self.name_at = self.parser.name_at
+        let value = read_value[V](self.parser, self.level) else { return none }
+        *self.state = LATER
+        return KeyValue(key: key, value: value)
+    }
+
+    /// Refuses the text, because the last name was there before. The loop ends after it.
+    pub fn refuse_twice(&mut self) {
+        if self.name_at == 0 || self.parser.err_code != 0u8 { return }
+        self.parser.wrong(self.name_at, 23u8, "")
+        *self.state = DONE
+    }
+}
+
+/// One of the `Members` of an object.
+pub struct KeyValue[K, V] {
+    pub key: K
+    pub value: V
+}
+
+const FIRST: u8 = 0u8
+const LATER: u8 = 1u8
+const DONE: u8 = 2u8
+
+/// Reads the next name of an object as the key of a map, and goes to its value. `none` after the last one, or after a
+/// mistake.
+// lint: allow(unused-function, unused-parameter)
+fn read_name[K](parser: &mut Parser, is_first: bool) -> K? {
+    // The compiler writes this for each type.
+    return none
+}
+
+/// Goes over the items that a `decode` left. They still have to be JSON.
+// lint: allow(unused-function)
+fn skip_items(parser: &mut Parser, state: u8, level: int) -> bool {
+    let mut is_first = state == FIRST
+    while parser.more(is_first) else { return false } {
+        if !parser.skip(level) { return false }
+        is_first = false
+    }
+    return true
+}
+
+/// The same for the members of an object.
+// lint: allow(unused-function)
+fn skip_members(parser: &mut Parser, state: u8, level: int) -> bool {
+    let mut is_first = state == FIRST
+    while true {
+        if parser.name(is_first).is_none() { break }
+        if !parser.skip(level) { return false }
+        is_first = false
+    }
+    return parser.err_code == 0u8
+}

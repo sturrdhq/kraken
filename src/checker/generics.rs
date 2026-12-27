@@ -184,7 +184,7 @@ pub(super) trait Rewrite {
     fn stmt(&mut self, _stmt: &mut Stmt) {}
 }
 
-fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
+pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     match &mut ty.kind {
         TypeKind::Named(_) => {}
         TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| walk_type(a, r)),
@@ -321,7 +321,7 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
 }
 
 /// Writes the actual types in place of the type parameters.
-struct Substitute<'a>(&'a HashMap<String, Type>);
+pub(super) struct Substitute<'a>(pub(super) &'a HashMap<String, Type>);
 
 impl Rewrite for Substitute<'_> {
     fn type_expr(&mut self, ty: &mut TypeExpr) {
@@ -1301,6 +1301,7 @@ impl<'p> ProgramChecker<'p> {
     /// Writes the body of a function of the library that is different for each type.
     fn make_body(&mut self, made: Made, decl: &mut FnDecl, env: &mut HashMap<String, Type>) {
         let ty = env.values().next().expect("it has one type parameter").clone();
+        self.write_out_json_types(&ty, made.way());
         let start = MADE_CODE + self.made_code;
         let Some((mut body, types, len)) = json::body(&self.registry, made, &ty, start) else {
             return;
@@ -1309,6 +1310,19 @@ impl<'p> ProgramChecker<'p> {
         walk_block(&mut body, &mut OfLibrary);
         decl.body = body;
         env.extend(types);
+    }
+
+    /// Writes out the types that `encode` gives and `decode` takes. Nothing else may mention them yet.
+    fn write_out_json_types(&mut self, ty: &Type, way: Way) {
+        let mut before = Vec::new();
+        loop {
+            let unknown = json::unknown_types(&self.registry, ty, way);
+            if unknown == before {
+                return;
+            }
+            unknown.iter().for_each(|ty| self.write_out_types_in(ty));
+            before = unknown;
+        }
     }
 
     fn write_out(&mut self, need: Need) {
@@ -2758,12 +2772,14 @@ impl<'a> FnChecker<'a> {
 
     /// Rejects a type that JSON has nothing for, and one with a field that is private here.
     fn check_json(&mut self, way: Way, ty: &Type, call: Span) {
+        let before = self.needs.len();
+        json::unknown_types(self.registry, ty, way).iter().for_each(|ty| self.need_types_in(ty));
+        if self.needs.len() > before {
+            // This function is checked again when they are known.
+            return;
+        }
         if let Some(problem) = json::problem(self.registry, ty, way, self.limits) {
-            let mut found = Diagnostic::error(problem.message, call).with_code("no-json").with_some_help(problem.help);
-            if let Some((place, label)) = problem.label {
-                found = found.with_label(place, label);
-            }
-            self.report(found);
+            self.report(problem.error(call));
             return;
         }
         for (owner, field) in json::private_fields(self.registry, ty, way) {

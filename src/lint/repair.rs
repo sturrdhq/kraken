@@ -1130,7 +1130,7 @@ fn drops_in(expr: &Expr, at: Span) -> bool {
 }
 
 /// The variable that a place starts with: `a` in `a.b[1].c` or `*a`.
-fn root_of(place: &Expr) -> Option<(Span, &str)> {
+pub fn root_of(place: &Expr) -> Option<(Span, &str)> {
     match &place.kind {
         ExprKind::Ident(name) => Some((place.span, name)),
         ExprKind::Field { object, .. }
@@ -1145,12 +1145,12 @@ fn root_of(place: &Expr) -> Option<(Span, &str)> {
 
 /// A statement or an expression in a function.
 #[derive(Clone, Copy)]
-enum Node<'a> {
+pub enum Node<'a> {
     Stmt(&'a Stmt),
     Expr(&'a Expr),
 }
 
-fn in_block<'a>(block: &'a Block, look: &mut dyn FnMut(Node<'a>)) {
+pub fn in_block<'a>(block: &'a Block, look: &mut dyn FnMut(Node<'a>)) {
     for stmt in &block.stmts {
         look(Node::Stmt(stmt));
         match &stmt.kind {

@@ -283,6 +283,7 @@ let at = "a=1".find("=") else 0           // 1
 ```
 
 - **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
+- **`split` and `lines` only make a list if somebody needs it.** `for part in s.split(",")`, `s.split(",").len()`, `s.split(",")[1]` and a variable that is only used in one `for` go from part to part and take no memory. For `parts[1]` and `parts[2]`, keep the list in a variable: each `s.split(",")[i]` starts at the front.
 - **Bytes point into the text:** `s.bytes()` keeps `s` locked, like any other pointer to it. So wherever a rule asks what a `&[u8]` or a `&u8` can point at, the answer includes text: `fn tail(s: &str) -> &[u8]` borrows from `s`.
 - **Text can't be added to itself:** `out.push_str(&out)` and `out.push_str(out[0..3])` are errors, because `out` can move to a larger place in memory while it grows. Write `out.push_str(&out.copy())`.
 - **Empty text is found at once:** `"abc".contains("")` is `true`, and `"abc".find("")` is 0. `split("")` gives the whole text as one part, and `replace("", x)` changes nothing.
@@ -784,12 +785,12 @@ fn main() {
 }
 ```
 
-- **Which types.** Structs, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers, `T??`, and for now other enums, `BTreeMap`, `Set` and `Deque`. A `&str` or another pointer can be written, but not read.
+- **Which types.** Structs, lists, maps, arrays, optionals, text, `char`, `bool`, every number and `Json`, in any combination, and `Set`, `Deque` and `BTreeMap` from `std/collections`. The key of a map is a `str` or a whole number. A type that has no JSON is an error when compiling, and the error names the field: functions, `Mutex`, C pointers, `T??`, and for now an enum without its own `encode` and `decode`. A `&str` or another pointer can be written, but not read.
 - **Without a type**, as in `let value = json.parse(text) else { return }`, the result is a `Json`, which can hold everything.
 - **`none` for any mistake.** In a function that gives a `User?`, that is `return json.parse(text) else { return none }`. A plain `else` never comes after an optional of a call that can fail, so the type here is `User`, and `null` is a mistake too. After `try` or `else err`, the type is `User?`, and `null` gives `none`. That is also so for a `Json?`; it used to be a `Json` with `null` in it.
 - **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
 - **A mistake** gives a `ParseError` with the place: `users[3].age: expected a number, found "x" (line 1, column 84)`. What a stranger wrote is cut after 40 characters, and control characters are shown as `\u000a`.
-- **Writing** puts the fields in the order of the struct. An empty optional is `null`, and so are `nan` and infinite numbers. The members of a map can come in another order in each run. Sorting them would cost two to three times the work. A `BTreeMap` will be the way to a fixed order, as soon as it has JSON. `json.pretty` writes the same over several lines.
+- **Writing** puts the fields in the order of the struct. An empty optional is `null`, and so are `nan` and infinite numbers. The members of a map can come in another order in each run. Sorting them would cost two to three times the work. A `BTreeMap` is the way to a fixed order: its members are written in the order of the keys. `json.pretty` writes the same over several lines.
 - **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
 - **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
 - **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
@@ -820,13 +821,82 @@ A new `Member` with a password, but without a nick and tags, is written as `{"us
 | `Name("user_id")` | The name in JSON | The same name, and not the one of the field |
 | `Omit` | Never written | As every other field |
 | `OmitNone` | Left out if it is `none` | As every other field |
-| `OmitEmpty` | Left out if it is `none`, or an empty text, list or map | If it is missing, it is empty |
+| `OmitEmpty` | Left out if it is `none`, or an empty text, list, map, `Set`, `Deque` or `BTreeMap` | If it is missing, it is empty |
 
 - **The compiler reads the list**, so it has to be written out in one `return`, without variables and function calls. The program never looks into it: it is as fast as without a list, and `fields()` itself is only in the program if something calls it.
-- **0 and `false` are always written.** `OmitEmpty` on a number, a `bool`, an array or another struct is an error, because it would do nothing. So is every other flag without an effect, such as `OmitNone` for a field that isn't optional. Only a `Name` can be the name that the field has already: then the name in JSON stays when somebody renames the field. For a `Json`, `null`, `""`, `[]` and `{}` are empty.
+- **0 and `false` are always written.** `OmitEmpty` on a number, a `bool`, an array or another struct is an error, because it would do nothing. So is every other flag without an effect, such as `OmitNone` for a field that isn't optional. Only a `Name` can be the name that the field has already: then the name in JSON stays when somebody renames the field. For a `Json`, `null`, `""`, `[]` and `{}` are empty. A struct of your own can be empty if it has `fn new()` without parameters, which makes an empty one, and `fn is_empty(&self) -> bool`. For a struct of another module, both have to be `pub`.
 - **A field with `Omit` can be read**, for example a password that comes from a form. If it isn't optional, it has to be there, so a program can't read its own text again without it. When its value is wrong, the message only says what kind of value was there, never the value: `password: expected text, found a number`.
 - **Names.** Two fields can't have the same name in JSON, but they can swap their names. In the editor, a name in the list is the field: renaming the field changes it too, and the name in JSON only changes if there is no `Name`.
 - **Private fields.** `fields()` opens the private fields that it names for JSON in every module. `"email": []` is enough for that. A private field that it doesn't name is an error in other modules, so a new field can't get into JSON by accident. Only an `impl` in the module of the struct can name its private fields.
+
+**A type that is something else in JSON** has `encode` and `decode` instead of `fields`. This date is a text such as `"2026-12-26"`:
+
+```kraken
+import { Codable } from "std/json"
+
+struct Date { year: int, month: int, day: int }
+
+impl Codable for Date {
+    fn encode(&self) -> str { return f"{self.year}-{self.month:02}-{self.day:02}" }
+
+    fn decode(text: &str) -> Date fails str {
+        let parts = text.split("-")
+        if parts.len() != 3 { fail f"expected a date such as 2026-12-26, found `{text}`" }
+        let year = parts[0].parse_int() else { fail str("the year is no number") }
+        let month = parts[1].parse_int() else { fail str("the month is no number") }
+        let day = parts[2].parse_int() else { fail str("the day is no number") }
+        return Date(year: year, month: month, day: day)
+    }
+}
+```
+
+- **They count everywhere**: in a field, a list, a map or an optional. `null` for a `Date?` is `none`, and `decode` isn't called.
+- **What `encode` gives** can be anything that has JSON: a text, a number, a list, another struct or a `Json`. It can be a pointer to something in the value, so nothing has to be copied. `decode` takes the value itself, or a `&str` for a text.
+- **When `decode` fails**, `json.parse` fails with the place in front: `users[3].born: expected a date such as 2026-12-26, found `soon` (line 1, column 84)`. A `decode` that can't go wrong has no `fails str`. For a field with `Omit`, the message of `decode` isn't shown, because it could have the value in it.
+- **Only one direction.** `impl Encodable for Row` with only `encode` is for a type that is never read, and `impl Decodable for Row` with only `decode` for one that is never written. `Codable` is both. As a limit, `T: Encodable` is enough for `json.stringify`, and `T: Decodable` for `json.parse`.
+- **A missing field** is only right if the type of the field is a `T?`, also if `decode` could take `none`.
+- **No circles.** A type can't be encoded as itself, or as a type that is encoded as the first one or always has one inside, in an array or in a field. Such a text would have no end. A tree whose `encode` gives a list of trees works.
+- **Private fields.** An `encode` can give other types of its module with private fields, and JSON writes them in every module. That is only for the types that the module names itself: with `fn encode(&self) -> &T`, the private fields of the type that stands for `T` stay private.
+- **`none` in a type that can be `null`.** JSON has one `null`. If `Maybe` gives an `int?`, a `Maybe?` with `none` and one with a `Maybe` of `none` are both `null`, and both are read as `none`.
+- **What it costs** is the call of the function, and what the function does. There is no value of a general type in between.
+
+**A type with many values** doesn't need a list only for JSON. `encode` can give a `ListOf` anything that a loop can go over, and `decode` can take `Items`, and put each one in its place as soon as it is read:
+
+```kraken
+import { Codable, Items, ListOf } from "std/json"
+
+/// Many words in one text, so they need little memory.
+struct Words { text: str, ends: [usize] }
+
+struct WordsIter {
+    words: &Words
+    at: usize
+
+    fn next(&mut self) -> &str? {
+        let end = self.words.ends.get(self.at) else { return none }
+        let start = self.at == 0 ? 0usize : self.words.ends[self.at - 1]
+        self.at += 1
+        return self.words.text[start..*end]
+    }
+}
+
+impl Codable for Words {
+    fn encode(&self) -> ListOf[WordsIter] { return ListOf(WordsIter(words: self, at: 0)) }
+
+    fn decode(items: Items[str]) -> Words {
+        let mut words = Words(text: str(""), ends: [])
+        for word in items {
+            words.text.push_str(&word)
+            words.ends.push(words.text.len())
+        }
+        return words
+    }
+}
+```
+
+- **For an object**, `encode` gives an `ObjectOf` a map, or of something whose `next` gives a struct with a `key` and a `value`. `decode` takes `Members[K, V]`, and each member has a `key` and a `value` too. `members.refuse_twice()` is for a type in which the last name was there before. The key is a text, a whole number, or a type that is a text in JSON, such as the `Date` above.
+- **After a mistake in the text**, the loop ends, and `json.parse` fails. What `decode` returns then isn't used. A `decode` that ends before the loop does is right too: the rest of the values only has to be right JSON.
+- `Set`, `Deque` and `BTreeMap` do it in the same way. A value that is there twice counts once in a `Set`. The same name twice in a `BTreeMap` is an error, as in every map.
 
 ### Channels (`std/sync`)
 
