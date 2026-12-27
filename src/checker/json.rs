@@ -18,7 +18,7 @@ use crate::types::{FloatType, IntType, Type, TypeRegistry};
 
 const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 14] = [
+const OF_LIBRARY: [&str; 16] = [
     "Json",
     "reader",
     "read_value",
@@ -27,6 +27,8 @@ const OF_LIBRARY: [&str; 14] = [
     "write_compact",
     "write_pretty",
     "line_of",
+    "near_line_of",
+    "add_far",
     "write_num",
     "write_num32",
     "write_text",
@@ -253,6 +255,13 @@ fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
     found
 }
 
+/// True if there can be any number of levels in a value of the type `ty`.
+fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
+    let mut found = false;
+    each_struct(registry, ty, &mut HashSet::new(), &mut |name| found |= contains_itself(registry, name));
+    found
+}
+
 /// The body that `made` has for the type `ty`, and what the names of types in it stand for. Its places start
 /// at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
 pub(super) fn body(
@@ -265,7 +274,8 @@ pub(super) fn body(
     if problem(registry, ty, way).is_some() {
         return None;
     }
-    let mut code = Code { fail: "return none", is_pretty: made == Made::WritePretty, ..Code::new(registry) };
+    let is_pretty = made == Made::WritePretty;
+    let mut code = Code { fail: "return none", is_pretty, is_deep: is_pretty && has_no_end(registry, ty), ..Code::new(registry) };
     match made {
         Made::Parse => {
             // A text for a `Json` can't have the wrong types, so it doesn't need the messages about them.
@@ -390,11 +400,13 @@ struct Code<'r> {
     fail: &'static str,
     /// Every value in an array or object gets its own line.
     is_pretty: bool,
+    /// The type contains itself, so there can be thousands of levels.
+    is_deep: bool,
 }
 
 impl<'r> Code<'r> {
     fn new(registry: &'r TypeRegistry) -> Self {
-        Self { registry, out: String::new(), types: Vec::new(), names: 0, text: String::new(), has_values: false, fail: "", is_pretty: false }
+        Self { registry, out: String::new(), types: Vec::new(), names: 0, text: String::new(), has_values: false, fail: "", is_pretty: false, is_deep: false }
     }
 
     fn line(&mut self, line: &str) {
@@ -426,7 +438,7 @@ impl<'r> Code<'r> {
             let (name, of) = (self.new_name(), self.ty(ty));
             self.line(&format!("let mut {name}: {of} = none"));
             self.line("if parser.next_byte() == 110u8 {");
-            self.line(&format!("if !parser.word4(117u8, 108u8, 108u8, 10u8) {{ {fail} }}"));
+            self.line(&format!("if !parser.word4(117u8, 108u8, 108u8, 2u8) {{ {fail} }}"));
             self.line("} else {");
             let value = self.read(inner, depth);
             self.line(&format!("{name} = {value}\n}}"));
@@ -678,9 +690,20 @@ impl<'r> Code<'r> {
     /// Names what goes before a value if each one has its own line: `first` before the first one, `line` with a comma
     /// before the others, and `last` before the bracket at the end.
     fn name_lines(&mut self) {
-        if self.is_pretty {
+        if self.is_deep {
+            self.line("let line = near_line_of(level + 1)\nlet first = line[1..]\nlet last = near_line_of(level)[1..]");
+        } else if self.is_pretty {
             self.line("let mut far = str(\"\")\nlet line = line_of(&mut far, level + 1)");
             self.line("let first = line[1..]\nlet last = line[1..line.len() - 2]");
+        }
+    }
+
+    /// Writes the rest of the spaces after `name`, which is one of those.
+    fn far(&mut self, name: &str) {
+        if self.is_deep {
+            self.flush();
+            let level = if name == "last" { "level" } else { "level + 1" };
+            self.line(&format!("if level >= 32 {{ add_far(out, {level}) }}"));
         }
     }
 
@@ -688,6 +711,7 @@ impl<'r> Code<'r> {
     fn between(&mut self, name: &str) {
         if self.is_pretty {
             self.add_value(name);
+            self.far(name);
         } else if name == "line" {
             self.add(",");
         }
@@ -741,6 +765,7 @@ impl<'r> Code<'r> {
                 self.line("for key, item in value {");
                 let line = if self.is_pretty { "out.push_str(is_first ? first : line)" } else { "if !is_first { out.push(',') }" };
                 self.line(line);
+                self.far("line");
                 self.line("is_first = false");
                 match &**key {
                     Type::Str => self.line("write_text(out, key)"),

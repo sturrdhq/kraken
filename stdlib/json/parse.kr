@@ -681,7 +681,8 @@ struct Parser {
                 }
             }
         }
-        self.record_error(self.at, err)
+        // An optional can also have another value there.
+        self.record_error(err == 2u8 ? i : self.at, err)
         return false
     }
 
