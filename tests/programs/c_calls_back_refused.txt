@@ -169,3 +169,34 @@ fn main() {
     print(last)
 }
 //> this closure can't use `last`
+
+=== a_struct_that_only_c_knows
+extern "C" from "calls.h" {
+    struct sqlite3
+    fn each(f: &fn(&mut sqlite3))
+}
+
+fn main() {}
+//> C doesn't know the type `&mut sqlite3`
+//> only C knows what is in it, so write `*mut sqlite3`
+
+=== a_struct_itself
+extern "C" from "calls.h" {
+    struct spot { x: f32, y: f32 }
+    fn each(f: &fn(spot))
+}
+
+fn main() {}
+//> C doesn't know the type `spot`
+//> a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&spot`
+
+=== a_struct_of_kraken
+extern "C" from "calls.h" {
+    fn each(f: &fn(&Spot))
+}
+
+struct Spot { x: f32, y: f32 }
+
+fn main() {}
+//> C doesn't know the type `&Spot`
+//> declare the struct in the `extern` block, and use a pointer to it

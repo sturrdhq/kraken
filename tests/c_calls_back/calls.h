@@ -54,6 +54,16 @@ void each_word(void (*f)(const char *word), void *user);
 void keep_names(void (*f)(void *user, const char *name), void *user, void (*done)(char *user));
 void keep_text(void (*f)(const char *name), const char *text, void (*done)(const char *text));
 void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, void *data), void *data);
+// Structs of C, which C gives with a pointer.
+typedef struct { float x, y; } spot;
+typedef struct { int kind; spot at; bool down; char key[8]; long when; } input;
+int send_inputs(bool (*f)(void *user, const input *one), void *user);
+float move_input(void (*f)(input *one, int *count));
+int ask_input(int (*f)(const input *one), bool has_one);
+int same_input(void (*f)(input *one, float *x));
+void watch(bool (*f)(void *user, input *one), void *user, void (*done)(void *user));
+bool send(int kind);
+
 // `once_more` calls the function that `again` has, while that still runs.
 int again(int (*f)(int depth, void *data), void *data);
 int once_more(int depth);

@@ -49,8 +49,10 @@ pub(super) fn c_params(f: &FnDecl) -> Option<Vec<CParam>> {
 }
 
 /// What C can give to a function, or get from it.
-fn is_known_to_c(ty: &Type) -> bool {
-    let is_reference = |ty: &Type| matches!(ty, Type::Ref { inner, .. } if is_plain(inner));
+fn is_known_to_c(registry: &TypeRegistry, ty: &Type) -> bool {
+    // A struct of C has the same fields at the same places in Kraken, so this needs no copy.
+    let is_reference =
+        |ty: &Type| matches!(ty, Type::Ref { inner, .. } if is_plain(inner) || registry.is_c_value(inner));
     match ty {
         ty if is_plain(ty) || c_pointer(ty).is_some() || is_reference(ty) => true,
         Type::Optional(inner) => is_reference(inner),
@@ -145,8 +147,8 @@ impl ProgramChecker<'_> {
             self.report(found);
         }
         for (written, ty) in parts.params.iter().zip(&f.params) {
-            if !ty.is_error() && !written.ty.is_c_part() && !is_known_to_c(ty) {
-                self.report(unknown_to_c(ty, written.ty.span));
+            if !ty.is_error() && !written.ty.is_c_part() && !is_known_to_c(&self.registry, ty) {
+                self.report(unknown_to_c(&self.registry, ty, written.ty.span));
             }
         }
         if let Some(written) = &parts.return_type
@@ -154,7 +156,7 @@ impl ProgramChecker<'_> {
             && !is_plain(&f.return_type)
             && c_pointer(&f.return_type).is_none()
         {
-            self.report(unknown_to_c(&f.return_type, written.span));
+            self.report(unknown_to_c(&self.registry, &f.return_type, written.span));
         }
         true
     }
@@ -167,7 +169,7 @@ fn behind_pointer(written: &TypeExpr) -> &TypeExpr {
     }
 }
 
-fn unknown_to_c(ty: &Type, span: Span) -> Diagnostic {
+fn unknown_to_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
     let help = match ty {
         Type::Ref { inner, .. } | Type::Optional(inner) if inner.as_fn().is_some() => {
             "a function that C calls can't get another function yet".to_string()
@@ -177,9 +179,19 @@ fn unknown_to_c(ty: &Type, span: Span) -> Diagnostic {
                 let sign = if *mutable { "*mut " } else { "*" };
                 format!("C doesn't say how many there are, so write `{sign}{item}`")
             }
-            _ => c_help(ty),
+            Type::Struct(name) if registry.c_structs.contains(name) => {
+                let sign = if *mutable { "*mut " } else { "*" };
+                format!("only C knows what is in it, so write `{sign}{inner}`")
+            }
+            Type::Struct(_) | Type::Enum(_) => c_help(registry, inner),
+            _ => c_help(registry, ty),
         },
-        _ => c_help(ty),
+        ty if registry.is_c_value(ty) => {
+            format!(
+                "a function that C calls can't take or give the struct itself yet. If C gives a pointer to it, write `&{ty}`"
+            )
+        }
+        _ => c_help(registry, ty),
     };
     Diagnostic::error(format!("C doesn't know the type `{ty}`"), span).with_code("c-type").with_help(help)
 }

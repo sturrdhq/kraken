@@ -1470,3 +1470,413 @@ impl From[json.ParseError] for AppError {
       (block
         (return
           (identifier))))))
+
+================================================================================
+Blocks of C
+================================================================================
+
+extern "C" from "SDL3/SDL.h" {
+    const SDL_INIT_VIDEO: u32
+    struct SDL_Renderer
+    struct SDL_KeyboardEvent { key: u32, in: bool, .. }
+    union SDL_Event {
+        type: u32
+        key: SDL_KeyboardEvent
+        ..
+    }
+
+    fn SDL_PollEvent(event: *mut SDL_Event) -> bool
+    fn next(name: *u8?, list: *mut (*mut node?)); fn done()
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (extern
+    (string
+      (string_content))
+    (string
+      (string_content))
+    (constant
+      (identifier)
+      (named_type
+        (identifier)))
+    (struct
+      (identifier))
+    (struct
+      (identifier)
+      (field
+        (identifier)
+        (named_type
+          (identifier)))
+      (field
+        (identifier)
+        (named_type
+          (identifier))))
+    (union
+      (identifier)
+      (field
+        (identifier)
+        (named_type
+          (identifier)))
+      (field
+        (identifier)
+        (named_type
+          (identifier))))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (pointer_type
+            (named_type
+              (identifier)))))
+      (named_type
+        (identifier)))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (optional_type
+            (pointer_type
+              (named_type
+                (identifier)))))
+        (parameter
+          (identifier)
+          (pointer_type
+            (parenthesized_type
+              (optional_type
+                (pointer_type
+                  (named_type
+                    (identifier)))))))))
+    (function
+      (identifier)
+      (parameters))))
+
+================================================================================
+Functions that C calls
+================================================================================
+
+extern "C" from "window.h" {
+    fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)
+    fn keep(f: (fn(f.data) -> i32)?, f.data, f.free,) -> i32
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (extern
+    (string
+      (string_content))
+    (string
+      (string_content))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (reference_type
+            (function_type
+              (parameter
+                (named_type
+                  (identifier)
+                  (identifier)))
+              (parameter
+                (named_type
+                  (identifier))))))
+        (function_part
+          (identifier)
+          (identifier))))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (optional_type
+            (parenthesized_type
+              (function_type
+                (parameter
+                  (named_type
+                    (identifier)
+                    (identifier)))
+                (named_type
+                  (identifier))))))
+        (function_part
+          (identifier)
+          (identifier))
+        (function_part
+          (identifier)
+          (identifier)))
+      (named_type
+        (identifier)))))
+
+================================================================================
+The words of C are names everywhere else
+================================================================================
+
+fn main() {
+    let extern = 1
+    let union = extern
+    for union in rows { extern(union) }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (number))
+      (let
+        (identifier)
+        (identifier))
+      (for
+        (identifier)
+        (identifier)
+        (block
+          (expression_statement
+            (call
+              (identifier)
+              (arguments
+                (identifier)))))))))
+
+================================================================================
+Values of C structs, and words of the language as names
+================================================================================
+
+fn main() {
+    let event = SDL_Event(..)
+    let a = wide(in: 1, when: 2, fn: 3, none: none, ..)
+    let b = a.fn ? a.when : [none: true]
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (call
+          (identifier)
+          (arguments)))
+      (let
+        (identifier)
+        (call
+          (identifier)
+          (arguments
+            (named_argument
+              (identifier)
+              (number))
+            (named_argument
+              (identifier)
+              (number))
+            (named_argument
+              (identifier)
+              (number))
+            (named_argument
+              (identifier)
+              (none)))))
+      (let
+        (identifier)
+        (ternary_expression
+          (member
+            (identifier)
+            (identifier))
+          (member
+            (identifier)
+            (identifier))
+          (map
+            (entry
+              (none)
+              (boolean))))))))
+
+================================================================================
+Constants as patterns
+================================================================================
+
+fn f(n: int) -> int {
+    return when n {
+        ESCAPE | keys.LEFT { 1 }
+        _ { 2 }
+    }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (named_type
+          (identifier))))
+    (named_type
+      (identifier))
+    (block
+      (return
+        (when
+          (identifier)
+          (arm
+            (variant_pattern
+              (identifier))
+            (variant_pattern
+              (identifier)
+              (identifier))
+            (block
+              (expression_statement
+                (number))))
+          (arm
+            (variant_pattern
+              (identifier))
+            (block
+              (expression_statement
+                (number)))))))))
+
+================================================================================
+Closures
+================================================================================
+
+fn main() {
+    sum(&xs, |x| x * k + 1)
+    each(|| count += 1)
+    let add = |a: int, b,| { return a || b }
+    fold(0, |a, b| a | b, true)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (unary_expression
+              (identifier))
+            (closure
+              (parameter
+                (identifier))
+              (binary_expression
+                (binary_expression
+                  (identifier)
+                  (identifier))
+                (number))))))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (closure
+              (assignment
+                (identifier)
+                (number))))))
+      (let
+        (identifier)
+        (closure
+          (parameter
+            (identifier)
+            (named_type
+              (identifier)))
+          (parameter
+            (identifier))
+          (block
+            (return
+              (binary_expression
+                (identifier)
+                (identifier))))))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (number)
+            (closure
+              (parameter
+                (identifier))
+              (parameter
+                (identifier))
+              (binary_expression
+                (identifier)
+                (identifier)))
+            (boolean)))))))
+
+================================================================================
+A type that can fail in brackets
+================================================================================
+
+fn f[T, E](task: sync.Task[T fails E]) {
+    spawn[int fails str](get)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (type_parameters
+      (identifier)
+      (identifier))
+    (parameters
+      (parameter
+        (identifier)
+        (named_type
+          (identifier)
+          (identifier)
+          (type_arguments
+            (fallible_type
+              (named_type
+                (identifier))
+              (named_type
+                (identifier)))))))
+    (block
+      (expression_statement
+        (call
+          (index
+            (identifier)
+            (fallible_type
+              (identifier)
+              (identifier)))
+          (arguments
+            (identifier)))))))
+
+================================================================================
+Text without its second quote ends with the line
+================================================================================
+
+fn main() {
+    let name = "Ada
+    let line = f"for {name}
+    print(line)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (string
+          (string_content)))
+      (let
+        (identifier)
+        (format_string
+          (string_content)
+          (format_value
+            (identifier))))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (identifier)))))))

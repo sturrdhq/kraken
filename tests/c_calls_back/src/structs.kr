@@ -1,0 +1,60 @@
+import "std/sync"
+
+extern "C" from "calls.h" {
+    struct spot { x: f32, y: f32 }
+    struct input { kind: i32, at: spot, down: bool, key: [u8; 8], .. }
+
+    fn send_inputs(f: &mut fn(f.data, &input) -> bool, f.data) -> i32
+    fn move_input(f: &fn(&mut input, &mut i32)) -> f32
+    fn ask_input(f: &fn(&input?) -> i32, has_one: bool) -> i32
+    fn watch(f: (fn(f.data, &mut input) -> bool)?, f.data, f.free)
+    fn send(kind: i32) -> bool
+}
+
+extern "C" from "stdlib.h" {
+    fn qsort(items: *mut spot, count: usize, size: usize, f: &fn(&spot, &spot) -> i32)
+}
+
+struct Seen {
+    all: [spot]
+    down: int
+}
+
+fn is_far(one: &input) -> bool { return one.at.x > 4.0 }
+
+fn main() {
+    let mut seen = Seen(all: [], down: 0)
+    let far = send_inputs(|one| {
+        seen.all.push(one.at)
+        if one.down { seen.down += 1 }
+        return is_far(one)
+    })
+    print(far, seen.down, seen.all.len(), seen.all[3].x, seen.all[3].y)
+
+    print(move_input(|one, count| {
+        one.at.x += 1.0
+        one.at = spot(x: one.at.y, y: one.at.x)
+        one.down = !one.down
+        *count = one.key.len() as i32
+    }))
+    print(ask_input(|one| {
+        let one = one else { return -1 }
+        return one.kind + one.key[0] as i32
+    }, true), ask_input(|one| if one == none { -1 } else { 1 }, false))
+
+    let taken = sync.mutex(0)
+    let name = str("kinds")
+    watch(|one| {
+        taken.update(|n| *n += one.kind as int)
+        print(name, taken.with_lock(|n| *n))
+        one.kind = 0
+        return true
+    })
+    print(send(5), send(6))
+    watch(none)
+    print(send(1))
+
+    let mut spots = [spot(x: 3.0, y: 1.0), spot(x: 1.0, y: 2.0), spot(x: 2.0, y: 3.0)]
+    qsort(&mut spots, 3, 8, |a, b| if a.x < b.x { -1 } else if a.x > b.x { 1 } else { 0 })
+    for one in &spots { print(one.x, one.y) }
+}

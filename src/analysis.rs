@@ -1467,6 +1467,10 @@ pub struct Symbol {
     pub is_auto: bool,
     /// True for the `encode` and `decode` that JSON calls because of an `impl`.
     pub is_for_json: bool,
+    /// Its name is from a C header.
+    pub is_c: bool,
+    /// A `union` of C.
+    pub is_union: bool,
     /// The trait that a function is declared in, or that the `impl` around it is about.
     pub of_trait: Option<SymbolId>,
     /// The functions of traits that this one stands for. A function that is written in the type itself can
@@ -2108,6 +2112,7 @@ impl Analysis {
             _ => format!("{word}{}: {}", s.name, s.ty),
         };
         match s.kind {
+            Kind::Struct if self.symbols[id].is_union => format!("union {}", self.full_name(id)),
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
             Kind::Trait => format!("{public}trait {}", self.full_name(id)),
@@ -2577,6 +2582,8 @@ impl Walker {
             is_pub: false,
             is_auto: false,
             is_for_json: false,
+            is_c: false,
+            is_union: false,
             of_trait: None,
             stands_for: Vec::new(),
             limits: Vec::new(),
@@ -2936,10 +2943,13 @@ impl Walker {
         let is_c = match item {
             Item::Struct(s) => s.c.is_some(),
             Item::Fn(f) => f.is_c,
+            Item::Const(c) => c.value.is_none(),
             _ => false,
         };
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
+        self.symbols[id].is_c = is_c;
+        self.symbols[id].is_union = matches!(item, Item::Struct(s) if s.c.as_ref().is_some_and(|c| c.is_union));
         let items = &mut self.modules[self.module];
         items.entry(name.name.clone()).or_insert(id);
         if kind != Kind::Const && !is_c {
@@ -3582,7 +3592,10 @@ impl Walker {
         let id = self.add(name, kind, full, ty);
         self.symbols[id].parent = Some(parent);
         self.symbols[parent].children.push(id);
-        self.check_case(id, kind == Kind::Variant);
+        self.symbols[id].is_c = self.symbols[parent].is_c;
+        if !self.symbols[id].is_c {
+            self.check_case(id, kind == Kind::Variant);
+        }
         id
     }
 
@@ -5709,7 +5722,7 @@ impl Walker {
             expr: object,
         } = &place.kind
         {
-            let on = self.expr(object);
+            let on = self.before_dot(object);
             if matches!(on, Ty::TypeName(..) | Ty::Module(_)) {
                 // `Side.Left` makes a new value.
                 break;
@@ -5731,8 +5744,21 @@ impl Walker {
 
     /// The type of `object.field`, with the types in brackets after it.
     fn field_with(&mut self, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         self.field_of(ty, object, field, given)
+    }
+
+    /// The type of what stands before a dot. `int.max` belongs to the type, also in a file with a function `int`.
+    fn before_dot(&mut self, object: &Expr) -> Ty {
+        if let ExprKind::Ident(name) = &object.kind
+            && PRIMITIVES.contains(&name.as_str())
+            && self.item_named(object).is_some_and(|id| self.symbols[id].kind == Kind::Fn)
+        {
+            let ty = Ty::TypeName(name.clone(), Vec::new());
+            self.remember(object.span, &ty);
+            return ty;
+        }
+        self.expr(object)
     }
 
     /// The field of `object`, which has this type.
@@ -5884,7 +5910,7 @@ impl Walker {
         if self.item_named(owner).is_some_and(is_item) || self.item_named(inner).is_some() {
             return None;
         }
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         if self.are_types(&ty, &field.name, callee) {
             types.iter().for_each(|ty| self.type_expr(ty));
             let given = types.iter().map(|ty| self.ty(ty)).collect();
@@ -6017,7 +6043,7 @@ impl Walker {
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
-                    let ty = self.expr(object);
+                    let ty = self.before_dot(object);
                     return self.method((whole, callee), ty, object, field, given, args);
                 };
                 if field.name == PROBE {
@@ -6332,6 +6358,9 @@ impl Walker {
     fn check_struct_args(&mut self, id: SymbolId, span: Span, args: &[CallArg]) {
         let owner = self.symbols[id].name.clone();
         let fields = self.members(id);
+        // The rest is zero, in a struct of C. What such a struct needs otherwise is for the checker to say.
+        let has_rest = args.last().is_some_and(CallArg::is_rest);
+        let args = &args[..args.len() - usize::from(has_rest)];
         if args.iter().any(|a| a.name.is_none()) {
             if args.len() != fields.len() {
                 self.error(
@@ -6366,7 +6395,8 @@ impl Walker {
             .map(|&f| self.symbols[f].name.clone())
             .filter(|f| !seen.contains(&f.as_str()))
             .collect();
-        if !missing.is_empty() {
+        let is_union = self.symbols[id].is_union;
+        if !missing.is_empty() && !has_rest && !is_union {
             self.error(
                 "wrong-arguments",
                 format!("this `{owner}` is missing {}", list_names(&missing, "and")),

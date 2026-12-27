@@ -125,6 +125,33 @@ fn c_can_keep_closures_and_free_them() {
     }
 }
 
+/// C gives a pointer to its own struct, and Kraken uses that without a copy.
+#[test]
+fn c_can_give_its_structs() {
+    let project = Project::new(include_str!("c_calls_back/src/structs.kr"));
+    let wanted = include_str!("c_calls_back/structs.txt");
+    for mode in ["--debug", "--release"] {
+        assert_eq!(project.kraken(&["run", mode]), (Some(0), wanted.to_string(), String::new()), "{mode}");
+    }
+    // The second pointer leads into the struct.
+    let main = r#"extern "C" from "calls.h" {
+    struct spot { x: f32, y: f32 }
+    struct input { kind: i32, at: spot, .. }
+    fn same_input(f: &fn(&mut input, &mut f32)) -> i32
+}
+
+fn main() {
+    print(same_input(|one, y| {
+        one.at.y = 1.0
+        *y = 2.0
+    }))
+}
+"#;
+    let (code, printed, wrong) = Project::new(main).kraken(&["run"]);
+    assert!(code != Some(0) && printed.is_empty(), "{printed}");
+    assert!(wrong.starts_with("kraken panic: "), "{wrong}");
+}
+
 /// While it runs, nothing else can change what it changes. So C can't call it a second time.
 #[test]
 fn a_closure_that_changes_something_runs_once_at_a_time() {

@@ -12,6 +12,7 @@ use crate::ast::{Ident, Import, Item, Program};
 use crate::diagnostics::{self, ColorMode, suggest_similar, why_unreadable};
 use crate::lint::Style;
 use crate::libraries::{self, Library, Words};
+use crate::manifest::Manifest;
 use crate::{checker, lexer, manifest, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
@@ -187,6 +188,14 @@ pub fn load(path: &Path, unsaved: &Unsaved) -> io::Result<Project> {
     Ok(start(path, unsaved)?.finish())
 }
 
+/// The same for a program. If its `kraken.toml` was read just now, it isn't read again.
+pub fn load_program(path: &Path, manifest: Option<&Manifest>) -> io::Result<Project> {
+    let unsaved = Unsaved::new();
+    let mut loader = start(path, &unsaved)?;
+    loader.manifest = manifest;
+    Ok(loader.finish())
+}
+
 /// Reads the same files as `load`, and then every other `.kr` file below the top folder. A folder
 /// with its own `main.kr` is another program, so it is left out.
 #[allow(dead_code)]
@@ -202,6 +211,7 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
         unsaved,
         project: Project::default(),
         looked_for_libraries: false,
+        manifest: None,
         places: Vec::new(),
         by_path: HashMap::new(),
         bundled: HashSet::new(),
@@ -295,6 +305,8 @@ struct Loader<'a> {
     project: Project,
     /// This is only done when a file imports something that isn't in the standard library.
     looked_for_libraries: bool,
+    /// The project, if it is known already.
+    manifest: Option<&'a Manifest>,
     /// The places of `project.modules`.
     places: Vec<Place>,
     by_path: HashMap<String, usize>,
@@ -347,10 +359,22 @@ impl Loader<'_> {
     // --- files and folders ---
 
     fn read(&self, path: &Path) -> io::Result<String> {
+        if let Some((library, inside)) = self.in_library(path)
+            && let Some(text) = library.texts.get(inside)
+            && (library.release.is_some() || !self.unsaved.contains_key(path))
+        {
+            return Ok(text.clone());
+        }
         match self.unsaved.get(path) {
             Some(text) => Ok(text.clone()),
             None => fs::read_to_string(path),
         }
+    }
+
+    /// The library that a file or folder is in, and its path below the `src` there.
+    fn in_library<'b>(&self, path: &'b Path) -> Option<(&Library, &'b Path)> {
+        let inside = |library: &Library| path.strip_prefix(library.folder.join(manifest::SOURCES)).ok();
+        self.project.libraries.iter().find_map(|library| Some((library, inside(library)?)))
     }
 
     /// What is in a folder. Empty if it isn't there or can't be read.
@@ -358,16 +382,29 @@ impl Loader<'_> {
     /// Names are compared with this list. A Mac opens `HTTP/a.kr` for `http/a.kr`, but Linux doesn't,
     /// and a program has to mean the same on both.
     fn names_in(&mut self, folder: &Path) -> &Names {
-        let unsaved = self.unsaved;
-        self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
+        let mut unsaved = Some(self.unsaved);
+        // The files of a library were checked, and one that wasn't there at that time doesn't count.
+        let checked = self.in_library(folder).filter(|_| !self.folders.contains_key(folder)).map(|(library, inside)| {
+            unsaved = unsaved.filter(|_| library.release.is_none());
             let mut names = Names::new();
-            for entry in fs::read_dir(on_disk(folder)).into_iter().flatten().flatten() {
+            for rest in library.texts.keys().filter_map(|path| path.strip_prefix(inside).ok()) {
+                let mut parts = rest.components();
+                if let Some(Component::Normal(name)) = parts.next() {
+                    names.insert(name.to_string_lossy().into_owned(), parts.next().is_some());
+                }
+            }
+            names
+        });
+        self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
+            let is_checked = checked.is_some();
+            let mut names = checked.unwrap_or_default();
+            for entry in fs::read_dir(on_disk(folder)).into_iter().filter(|_| !is_checked).flatten().flatten() {
                 if let Ok(name) = entry.file_name().into_string() {
                     let is_folder = entry.path().is_dir();
                     names.insert(name, is_folder);
                 }
             }
-            for path in unsaved.keys() {
+            for path in unsaved.into_iter().flat_map(|unsaved| unsaved.keys()) {
                 if path.starts_with("<std>") {
                     continue;
                 }
@@ -418,7 +455,7 @@ impl Loader<'_> {
                             _ => None,
                         })
                         .collect();
-                    let own_name = manifest.entry.is_none().then_some(manifest.name);
+                    let own_name = manifest.entry.is_none().then(|| manifest.word());
                     return Some(Above { top: manifest.top, module: prefix.join("/"), own_name });
                 }
             }
@@ -576,7 +613,10 @@ impl Loader<'_> {
     fn module_for(&mut self, import: &Import, own: usize) -> Result<usize, Box<Diagnostic>> {
         let path = &import.path;
         let name = &path.name;
-        if let Some(problem) = wrong_path(path) {
+        if let Some(mut problem) = wrong_path(path) {
+            if let Some(help) = self.help_with_library(name, own) {
+                problem.help = Some(help);
+            }
             return Err(Box::new(match name.strip_suffix(".kr") {
                 Some(module) => self.without_kr(problem, module, own),
                 None => problem,
@@ -624,23 +664,44 @@ impl Loader<'_> {
                 return;
             }
         }
-        let manifest = match manifest::load(folder.clone()) {
-            Ok(manifest) => manifest,
+        let known = self.manifest.filter(|known| known.root == folder);
+        let read = match known.is_none().then(|| manifest::load(folder.clone())).transpose() {
+            Ok(read) => read.map(|read| read.for_file(self.project.own_name.is_some())),
             // Without libraries, one file of a project can still be checked by itself.
             Err(problem) => {
                 let text = fs::read_to_string(folder.join(manifest::FILE)).unwrap_or_default();
-                let has_libraries = text.lines().any(|line| line.trim_start().starts_with("[dependencies"));
-                self.project.library_problem = has_libraries.then(|| Box::new(problem));
+                self.project.library_problem = manifest::has_libraries(&text).then(|| Box::new(problem));
                 return;
             }
         };
-        match libraries::of(&manifest) {
+        let Some(manifest) = known.or(read.as_ref()) else { return };
+        match libraries::of(manifest) {
             Ok((words, libraries)) => (self.project.words, self.project.libraries) = (words, libraries),
             Err((_, problem)) => {
-                self.project.words = manifest.dependencies.into_iter().map(|one| (one.name, None)).collect();
+                self.project.words = manifest.dependencies.iter().map(|one| (one.name.clone(), None)).collect();
                 self.project.library_problem = Some(Box::new(problem));
             }
         }
+    }
+
+    /// What to write for a library whose name can't be used like this.
+    fn help_with_library(&mut self, name: &str, own: usize) -> Option<String> {
+        let home = self.places[own].home;
+        if home == Home::Std {
+            return None;
+        }
+        self.look_for_libraries();
+        let words = match home {
+            Home::Library(library) => &self.project.libraries[library].words,
+            _ => &self.project.words,
+        };
+        let word = manifest::word_of(name);
+        if !words.contains_key(&word) {
+            return None;
+        }
+        // Only the own library of an example can have a name that is no word, such as `fn`.
+        let is_possible = manifest::wrong_word(&word).is_none();
+        Some(if is_possible { format!("write `\"{word}\"`") } else { format!("change `name` in `{}` to `{}`", manifest::FILE, manifest::possible_word(name)) })
     }
 
     /// The place that `path` leads to if it is imported in this home. There may be nothing.

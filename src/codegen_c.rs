@@ -30,13 +30,13 @@ use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
-    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    CLayout, CPlace, ConstVal, FloatType, FnType, IntType, ItemsOp, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
     is_shown_in_steps, is_view,
 };
 
@@ -71,6 +71,22 @@ fn head_type(align: usize, width: usize) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// A pointer to a `bool` in a struct of C, where C can have written any number. Another task can read it at the same time.
+const C_BOOL: &str = "#ifndef KR_C_BOOL
+#define KR_C_BOOL
+KR_UNUSED static inline bool* kr_c_bool(const uint8_t* at) {
+    uint8_t* p = (uint8_t*)(uintptr_t)at;
+    if (__atomic_load_n(p, __ATOMIC_RELAXED) > 1) __atomic_store_n(p, 1, __ATOMIC_RELAXED);
+    return (bool*)p;
+}
+static const uint8_t kr_c_true = 1;
+// The same for a pointer that only reads. In a union, that number can also be a part of something else, so it stays.
+KR_UNUSED static inline bool const* kr_c_bool_read(const uint8_t* at) {
+    return (bool const*)(__atomic_load_n(at, __ATOMIC_RELAXED) > 1 ? &kr_c_true : at);
+}
+#endif
+";
 
 /// In C, that the first byte of `head` is the lowest one.
 const HEAD_ORDER: &str =
@@ -651,6 +667,8 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// If the C code goes into several files, the functions that only one of them uses.
     in_one_file: HashSet<String>,
+    /// The structs of C that are a part of a union.
+    in_unions: HashSet<String>,
     /// The functions that C calls and that can wait, in a program with tasks. True for one that C keeps.
     waits_in_c: HashMap<&'a str, bool>,
     /// The functions that C calls with a closure that it could call again before the closure is done.
@@ -837,6 +855,7 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
+            in_unions: registry.structs_in_unions(),
             called_again_by_c: crashes::called_again_by_c(module, registry, &waits_in_c),
             freed_while_it_runs: crashes::freed_while_it_runs(module, registry, &waits_in_c),
             waits_in_c,
@@ -957,6 +976,18 @@ impl<'a> CGenerator<'a> {
         if !self.freed_while_it_runs.is_empty() && !self.registry.counted.is_empty() {
             self.out.push_str("#define KR_CLOSURE_C_FREES 1\n");
         }
+    }
+
+    /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
+    fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
+        if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
+            return;
+        }
+        self.out.push_str(before);
+        if has_tasks {
+            self.out.push_str("#define KR_RANDOM_TASKS 1\n");
+        }
+        self.out.push_str(KRAKEN_RANDOM_H);
     }
 
     /// The part of the runtime for closures that are kept, if the program has any.
@@ -1122,6 +1153,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
         self.emit_kept_runtime(uses_sync);
+        self.emit_random_runtime("#define KR_RANDOM_PARTS 1\n", uses_sync);
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
@@ -1213,6 +1245,7 @@ impl<'a> CGenerator<'a> {
         // 3. Globals + non-inline helpers shard (+ radix sort helpers if used)
         self.out
             .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+        self.emit_random_runtime("#define KR_RANDOM_HERE 1\n", false);
         self.emit_consts();
         self.emit_sharded_non_inline_helper_defs();
         if !radix_sort_fns.is_empty() {
@@ -1374,6 +1407,7 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(KRAKEN_BYTES_H);
         }
         self.emit_kept_runtime(uses_sync);
+        self.emit_random_runtime("", uses_sync);
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -2148,8 +2182,10 @@ impl<'a> CGenerator<'a> {
                 }
                 let layout = match ty {
                     Type::Enum(name) => self.layout_of_enum(name),
-                    Type::Struct(name) => match self.structs_by_name.get(name) {
-                        Some(s) if !s.fields.is_empty() => {
+                    Type::Struct(name) => match (self.registry.c_layouts.get(name), self.structs_by_name.get(name)) {
+                        // C can write any bytes into it, so none of its values is free.
+                        (Some(c), _) => Layout::full(c.size, c.align),
+                        (None, Some(s)) if !s.fields.is_empty() => {
                             self.layout_of_fields(&s.fields, None, 0, &|i| format!(".f_{}", s.fields[i].0))
                         }
                         _ => number(1),
@@ -2572,8 +2608,12 @@ impl<'a> CGenerator<'a> {
         match key {
             ValueDefKey::Struct(n) => {
                 if let Some(&s) = self.structs_by_name.get(n) {
-                    writeln!(self.out, "struct {} {{", c_type_name("KrS", &s.name)).unwrap();
-                    if s.fields.is_empty() {
+                    // clang then also knows that a field of a struct can be in the same place as something else.
+                    let in_union = if self.in_unions.contains(n) { "__attribute__((may_alias)) " } else { "" };
+                    writeln!(self.out, "struct {in_union}{} {{", c_type_name("KrS", &s.name)).unwrap();
+                    if let Some(layout) = self.registry.c_layouts.get(n) {
+                        self.emit_c_fields(s, layout);
+                    } else if s.fields.is_empty() {
                         writeln!(self.out, "    uint8_t _dummy;").unwrap();
                     } else {
                         for (_, (fname, fty)) in self.order_in_memory(&s.fields, None) {
@@ -2581,6 +2621,9 @@ impl<'a> CGenerator<'a> {
                         }
                     }
                     writeln!(self.out, "}};").unwrap();
+                    if let Some(layout) = self.registry.c_layouts.get(n) {
+                        self.emit_c_places(s, layout);
+                    }
                 }
             }
             ValueDefKey::Enum(n) => {
@@ -2714,6 +2757,69 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         }
+    }
+
+    /// The fields of a struct of C, in the places that they have there.
+    fn emit_c_fields(&mut self, s: &IrStruct, layout: &CLayout) {
+        if layout.is_union {
+            // The first one is as large as the union, so that `{0}` and a copy are about all of it.
+            writeln!(self.out, "    union {{\n        _Alignas({}) uint8_t all[{}];", layout.align, layout.size).unwrap();
+            for ((name, ty), CPlace { at, .. }) in s.fields.iter().zip(&layout.fields) {
+                let ty = if *ty == Type::Bool { "uint8_t".to_string() } else { self.c_type(ty) };
+                // A field of a part without a name can be further back.
+                match at {
+                    0 => writeln!(self.out, "        {ty} f_{name};"),
+                    at => writeln!(self.out, "        struct {{ uint8_t gap_{name}[{at}]; {ty} f_{name}; }};"),
+                }
+                .unwrap();
+            }
+            self.out.push_str("    };\n");
+            return;
+        }
+        let mut order: Vec<_> = s.fields.iter().zip(&layout.fields).collect();
+        order.sort_by_key(|(_, place)| place.at);
+        let mut align = match order.iter().all(|(_, place)| place.align < layout.align) {
+            true => format!("_Alignas({}) ", layout.align),
+            false => String::new(),
+        };
+        let mut end = 0usize;
+        for (i, ((name, ty), place)) in order.into_iter().enumerate() {
+            // The room between two fields is no field that the program should know about, unless it wrote `..`.
+            let after = if layout.has_more { end } else { end.next_multiple_of(place.align) };
+            if after < place.at {
+                writeln!(self.out, "    {align}uint8_t gap{i}[{}];", place.at - end).unwrap();
+                align.clear();
+            }
+            // C can write any number there. Reading it into a `bool` makes that 0 or 1.
+            let ty = if *ty == Type::Bool { "uint8_t".to_string() } else { self.c_type(ty) };
+            writeln!(self.out, "    {align}{ty} f_{name};").unwrap();
+            align.clear();
+            end = place.at + place.size;
+        }
+        let after = if layout.has_more { end } else { end.next_multiple_of(layout.align) };
+        if after < layout.size {
+            writeln!(self.out, "    {align}uint8_t gap[{}];", layout.size - end).unwrap();
+        }
+    }
+
+    /// Stops clang if a struct isn't as C has it.
+    fn emit_c_places(&mut self, s: &IrStruct, layout: &CLayout) {
+        let name = c_type_name("KrS", &s.name);
+        write!(self.out, "_Static_assert(sizeof(struct {name}) == {}", layout.size).unwrap();
+        write!(self.out, " && _Alignof(struct {name}) == {}", layout.align).unwrap();
+        for ((field, _), place) in s.fields.iter().zip(&layout.fields) {
+            write!(self.out, " && offsetof(struct {name}, f_{field}) == {}", place.at).unwrap();
+        }
+        writeln!(self.out, ", \"the same places as in C\");").unwrap();
+        if s.fields.iter().any(|(_, ty)| *ty == Type::Bool) {
+            self.out.push_str(C_BOOL);
+        }
+    }
+
+    /// Whether this is a `bool` in a struct of C, where it can be any number.
+    fn is_c_bool(&self, struct_name: &str, field: &str) -> bool {
+        let is_bool = |s: &&IrStruct| s.fields.iter().any(|(name, ty)| name == field && *ty == Type::Bool);
+        self.registry.c_layouts.contains_key(struct_name) && self.structs_by_name.get(struct_name).is_some_and(is_bool)
     }
 
     // -------------------------------------------------------------------------
@@ -6505,11 +6611,12 @@ impl<'a> CGenerator<'a> {
                         writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
                     } else {
                         for (fname, fty) in &s.fields {
-                            let eq = self.emit_eq_expr(
-                                fty,
-                                &format!("{a}.f_{fname}"),
-                                &format!("{b}.f_{fname}"),
-                            );
+                            let is_c_bool = self.is_c_bool(name, fname);
+                            let of = |value: &str| match is_c_bool {
+                                true => format!("({value}.f_{fname} != 0)"),
+                                false => format!("{value}.f_{fname}"),
+                            };
+                            let eq = self.emit_eq_expr(fty, &of(a), &of(b));
                             writeln!(self.out, "    if (!({eq})) return false;").unwrap();
                         }
                         writeln!(self.out, "    return true;").unwrap();
@@ -7889,6 +7996,27 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// If `place` is in a union of C, clang has to forget what it knows about the memory of the union. It expects that
+    /// pointers to two types never lead to the same place, but all fields of a union are in one place. This has no
+    /// instruction. Reading and writing a number as a field of the union needs no such line.
+    fn emit_union_seen(&mut self, place: &IrPlace) {
+        let mut at = place;
+        let mut whole = None;
+        while let IrPlace::Field { base, .. } | IrPlace::Index { base, .. } = at {
+            if let IrPlace::Field { struct_name, auto_deref_count, .. } = at
+                && self.registry.is_c_union(struct_name)
+            {
+                whole = Some((base, struct_name, auto_deref_count));
+            }
+            at = base;
+        }
+        if let Some((base, name, derefs)) = whole {
+            let (ty, stars) = (self.c_type(&Type::Struct(name.clone())), "*".repeat(*derefs));
+            let place = self.emit_place(base, false);
+            writeln!(self.out, "    __asm__(\"\" : \"+m\"(*({ty}*)&({stars}({place}))));").unwrap();
+        }
+    }
+
     fn emit_place(&self, place: &IrPlace, mutable: bool) -> String {
         match place {
             IrPlace::Local(id) => format!("v{id}"),
@@ -8239,12 +8367,17 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{dst} = &{};", sr.elem_var).unwrap();
                     return;
                 }
+                self.emit_union_seen(place);
                 let p = match (self.local_type(*dst), place) {
                     (view, IrPlace::Deref(id)) if is_view(view) && is_view(self.local_type(*id)) => format!("v{id}"),
                     (view, _) if is_view(view) => self.ref_to(behind_refs(view), &self.emit_place(place, *mutable)),
                     // A `&mut` parameter is `restrict` in C, and a pointer to it isn't.
                     (to, IrPlace::Local(id)) if matches!(self.local_type(*id), Type::Ref { mutable: true, .. }) => {
                         format!("({})&({})", self.c_type(to), self.emit_place(place, *mutable))
+                    }
+                    (_, IrPlace::Field { struct_name, field_name, .. }) if self.is_c_bool(struct_name, field_name) => {
+                        let read = if *mutable { "" } else { "_read" };
+                        format!("kr_c_bool{read}(&({}))", self.emit_place(place, *mutable))
                     }
                     _ => format!("&({})", self.emit_place(place, *mutable)),
                 };
@@ -8253,6 +8386,9 @@ impl<'a> CGenerator<'a> {
             IrInst::LoadPlace { dst, place } => {
                 if matches!(place, IrPlace::Local(_)) && self.skipped_alias_defs.contains(dst) {
                     return;
+                }
+                if matches!(self.local_type(*dst), Type::Array(..)) {
+                    self.emit_union_seen(place);
                 }
                 let p = self.emit_place(place, false);
                 writeln!(self.out, "    v{dst} = {p};").unwrap();
@@ -8271,6 +8407,20 @@ impl<'a> CGenerator<'a> {
                 dst,
                 struct_name,
                 fields,
+                only: Some(only),
+            } => {
+                writeln!(self.out, "    __builtin_memset(&v{dst}, 0, sizeof(v{dst}));").unwrap();
+                if let Some(&s) = self.structs_by_name.get(struct_name) {
+                    for (&i, id) in only.iter().zip(fields) {
+                        writeln!(self.out, "    v{dst}.f_{} = {};", s.fields[i].0, self.val_expr(*id)).unwrap();
+                    }
+                }
+            }
+            IrInst::MakeStruct {
+                dst,
+                struct_name,
+                fields,
+                only: None,
             } => {
                 if let Some(&s) = self.structs_by_name.get(struct_name) {
                     if s.fields.is_empty() {
@@ -9881,7 +10031,9 @@ impl<'a> CGenerator<'a> {
             }
             Type::Struct(name) => {
                 let shown = display_type_name(name);
-                if let Some(&s) = self.structs_by_name.get(name) {
+                if self.registry.is_c_union(name) {
+                    self.emit_show_text(&format!("{shown}(..)"));
+                } else if let Some(&s) = self.structs_by_name.get(name) {
                     let fields = s.fields.clone();
                     let mut before = format!("{shown}(");
                     for (fname, fty) in &fields {
@@ -9889,8 +10041,9 @@ impl<'a> CGenerator<'a> {
                         self.emit_show_expr(&format!("v->f_{fname}"), fty, true);
                         before = ", ".to_string();
                     }
-                    self.emit_show_text(if fields.is_empty() { &before } else { "" });
-                    self.emit_show_text(")");
+                    let has_more = self.registry.has_unknown_parts(name);
+                    self.emit_show_text(if fields.is_empty() || has_more { &before } else { "" });
+                    self.emit_show_text(if has_more { "..)" } else { ")" });
                 } else {
                     self.emit_show_text(&format!("<{shown}>"));
                 }
@@ -10576,7 +10729,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        ["std/collections::", "std/json::"].iter().any(|module| self.template_of(f).starts_with(module))
+        ["std/collections::", "std/json::", RANDOM_STEP].iter().any(|module| self.template_of(f).starts_with(module))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -10873,6 +11026,8 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 p(0),
                 p(1)
             ),
+
+            RANDOM_STEP => "    return kr_random_step();".to_string(),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -12366,6 +12521,9 @@ fn escape(name: &str) -> String {
     }
     out
 }
+
+/// The function of the library that `kr_random_step` stands for.
+const RANDOM_STEP: &str = "std/random::step";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
@@ -16610,6 +16768,25 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
                 s.spawn(move || part.iter().for_each(try_all));
             }
         });
+    }
+
+    /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_place` looks it up again
+    /// after each wait: otherwise a task that goes on in another thread changes the state of the old thread.
+    #[test]
+    fn random_numbers_of_a_thread_are_looked_up_after_each_wait() {
+        let c_of = |modules: &[&str], body: &str| {
+            let imports: String = modules.iter().map(|module| format!("import \"std/{module}\"\n")).collect();
+            let src = format!("--- main.kr\n{imports}fn main() {{\n {body}\n}}\n");
+            let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
+            assert!(errors.is_empty(), "{errors:?}");
+            emit_c(&ir::lower(&program, &registry), &registry)
+        };
+        assert!(!c_of(&[], "print(1)").contains("kr_random_step"));
+        let alone = c_of(&["random"], "print(random.int(1, 6))");
+        assert!(alone.contains("return kr_random_step();") && !alone.contains("#define KR_RANDOM_TASKS 1"));
+        let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
+        assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
+        assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`
