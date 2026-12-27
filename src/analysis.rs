@@ -2269,10 +2269,11 @@ impl GenericCall {
             return self.solve(&self.known, expected);
         };
         let is_complete = |types: &Types| self.params.iter().all(|p| types.contains_key(p));
-        let fits = |types: &Types| match self.fill(self.value(), types) {
-            Ty::Opt(inner) if before != Before::Nothing => expected.takes(&inner),
-            ty => expected.takes(&ty),
+        let result = |types: &Types| match self.fill(self.value(), types) {
+            Ty::Opt(inner) if before != Before::Nothing => *inner,
+            ty => ty,
         };
+        let fits = |types: &Types| expected.accepts(&result(types));
         if before != Before::Nothing {
             let alone = self.solve(&self.known, None);
             if is_complete(&alone.0) && fits(&alone.0) {
@@ -2297,12 +2298,20 @@ impl GenericCall {
         let filled = self.inside_optional(expected);
         self.value().fit(filled, &self.params, &mut other);
         let other = self.solve(&other, None);
+        if !is_complete(&other.0) || !fits(&other.0) {
+            return first;
+        }
+        let mut has_copies = false;
         let args_fit = self.args.iter().all(|a| {
             let wanted = self.fill(&a.written, &other.0);
             let is_own = || wanted.accepts(&a.actual.map(&|ty| (*ty == Ty::view()).then(|| Ty::named("str"))));
-            a.literal || wanted.takes(&a.actual) || a.quoted && is_own()
+            if a.literal || wanted.accepts(&a.actual) || a.quoted && is_own() {
+                return true;
+            }
+            has_copies = true;
+            wanted.takes(&a.actual)
         });
-        if args_fit && is_complete(&other.0) && fits(&other.0) {
+        if args_fit && !(has_copies && expected.takes(&result(&first.0))) {
             other
         } else {
             first

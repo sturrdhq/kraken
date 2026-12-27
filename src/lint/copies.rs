@@ -13,9 +13,20 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
     if analysis.text_copies.is_empty() && analysis.text_args.iter().all(|arg| arg.given != GivenText::View) {
         return Vec::new();
     }
+    let mut args: HashMap<Span, Vec<&TextArg>> = HashMap::new();
+    for arg in &analysis.text_args {
+        let function = &analysis.symbols[arg.function];
+        if function.file == 0 {
+            args.entry(function.span).or_default().push(arg);
+        }
+    }
+    let own = analysis.symbols.iter().filter(|s| s.file == 0 && s.kind.is_local() && s.ty == Ty::named("str"));
     let mut code = Code {
         analysis,
+        args,
+        texts: own.flat_map(|symbol| uses_in(symbol).map(move |at| (at, symbol))).collect(),
         copies: analysis.text_copies.iter().copied().collect(),
+        copied: Vec::new(),
         read: HashSet::new(),
         borrows: HashMap::new(),
         calls: HashMap::new(),
@@ -39,16 +50,22 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
             lints.extend(code.of_function(function, &mut better));
         }
     }
-    let copies = analysis.text_copies.iter().filter(|at| better.insert(**at));
-    lints.extend(copies.filter_map(|&at| code.last_use(at)));
+    let copies = code.copied.iter().filter(|(at, _)| better.insert(*at));
+    lints.extend(copies.filter_map(|(at, used)| code.last_use(*at, *used)));
     lints
 }
 
 /// What the opened file does with its texts.
 struct Code<'a> {
     analysis: &'a Analysis,
+    /// What the calls give to the functions of this file, by where the name of the function is written.
+    args: HashMap<Span, Vec<&'a TextArg>>,
+    /// Each use of a variable with a `str`.
+    texts: HashMap<Span, &'a Symbol>,
     /// Each `&name` that is copied.
     copies: HashSet<Span>,
+    /// The same, with the place of the name.
+    copied: Vec<(Span, Span)>,
     /// The values that something looks at without keeping a part of them.
     read: HashSet<Span>,
     /// Each `&name`, by where the name is.
@@ -78,6 +95,9 @@ impl<'a> Code<'a> {
         match &expr.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr: name } if matches!(name.kind, ExprKind::Ident(_)) => {
                 self.borrows.insert(name.span, expr.span);
+                if self.copies.contains(&expr.span) {
+                    self.copied.push((expr.span, name.span));
+                }
             }
             ExprKind::Call { callee, args } => {
                 self.calls.extend(args.iter().map(|arg| (arg.value.span, (&**callee, &args[..]))));
@@ -88,25 +108,21 @@ impl<'a> Code<'a> {
 
     /// Advice for each parameter of a function that takes a `str` and only reads it, if a call copies a text for it.
     fn of_function(&self, function: &FnDecl, better: &mut HashSet<Span>) -> Vec<Lint> {
+        let Some(all) = self.args.get(&function.name.span) else { return Vec::new() };
         let symbols = &self.analysis.symbols;
-        let Some(id) = symbols.iter().position(|s| s.file == 0 && s.span == function.name.span) else {
-            return Vec::new();
-        };
-        let mut calls: HashMap<usize, Vec<&TextArg>> = HashMap::new();
-        for arg in self.analysis.text_args.iter().filter(|arg| arg.function == id) {
-            calls.entry(arg.index).or_default().push(arg);
-        }
-        if function.is_c || !symbols[id].stands_for.is_empty() {
+        let called = &symbols[all[0].function];
+        if function.is_c || !called.stands_for.is_empty() {
             return Vec::new();
         }
         let mut lints = Vec::new();
         let params = function.params.iter().skip(usize::from(function.has_self));
         for (i, param) in params.enumerate() {
-            let Some(args) = calls.get(&i).filter(|args| args.iter().any(|arg| arg.given == GivenText::View)) else {
+            let args: Vec<_> = all.iter().filter(|arg| arg.index == i).collect();
+            if args.iter().all(|arg| arg.given != GivenText::View) {
                 continue;
-            };
+            }
             // Otherwise another file calls it, or it is used as a value. A new thread needs its own text, for example.
-            if symbols[id].uses.len() != args.len() {
+            if called.uses.len() != args.len() {
                 continue;
             }
             let Some(symbol) = symbols.iter().find(|s| s.file == 0 && s.span == param.name.span) else { continue };
@@ -184,10 +200,8 @@ impl<'a> Code<'a> {
     }
 
     /// Advice for a `&name` that is copied, although nothing uses `name` afterwards.
-    fn last_use(&self, at: Span) -> Option<Lint> {
-        let mut symbols = self.analysis.symbols.iter().filter(|s| s.file == 0 && s.ty == Ty::named("str"));
-        let is_name = |used: &Span| self.borrows.get(used) == Some(&at);
-        let symbol = symbols.find(|s| s.uses.iter().any(is_name))?;
+    fn last_use(&self, at: Span, used: Span) -> Option<Lint> {
+        let symbol = self.texts.get(&used)?;
         if !matches!(symbol.kind, Kind::Param | Kind::Let { .. }) {
             return None;
         }
@@ -202,7 +216,6 @@ impl<'a> Code<'a> {
             return None;
         }
         let name = &symbol.name;
-        let used = symbol.uses.iter().find(|used| is_name(used))?;
         Some(Lint {
             help: Some(format!("give the text away: `{name}`")),
             fix: Some(Fix {

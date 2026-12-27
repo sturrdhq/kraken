@@ -335,6 +335,8 @@ fn reason(line: &str) -> str {
 
 fn id[T](x: T) -> T { return x }
 
+fn first[T](a: T, _b: T) -> T { return a }
+
 fn main() {
     let line = str("Ada Bo")
     let view: &str = &line
@@ -359,9 +361,11 @@ fn main() {
     let cities: [str: str] = ["Ada": CITY]
     print(ages[view], ages["Ada"], cities)
     let pair: Pair[str, int] = Pair(a: view, b: 1)
-    let same: str = id(view)
+    let same: str = id(first(view, "z"))
+    let one: str = first("b", view)
+    let two: [str] = [first(view, view), first("c", "d")]
     let old = replace(&mut user.name, view)
-    print(pair.a, same, old, user.name)
+    print(pair.a, same, old, user.name, one, two)
 }
 //> Ada Bo "Ada" ["Ada Bo", "x", "Ada", "Bo"]
 //> Lagos "Ada Bo" ["Ada Bo", "Bo", "Ada", "Bo"] Ada Bo
@@ -369,7 +373,7 @@ fn main() {
 //> Named("Ada Bo") Box(2, "Lagos")
 //> ["Ada Bo", "Bo", "Ada", "Bo", "Ada Bo", "Bo", "Ada", "Bo", "v", "w"] a
 //> 1 2 {"Ada": "Lagos"}
-//> Ada Bo Ada Bo Lagos Ada Bo
+//> Ada Bo Ada Bo Lagos Ada Bo b ["Ada Bo", "c"]
 
 === a text that is made of itself
 struct User { name: str, nick: str?, tags: [str] }

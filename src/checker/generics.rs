@@ -2218,17 +2218,18 @@ impl<'a> FnChecker<'a> {
             self.solve(params, found, args, result, expected);
             return;
         };
-        let fits = |me: &Self, found: &HashMap<String, Type>| {
+        // With `copied`, a `&str` fits a `str` too.
+        let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
             let ty = match me.filled_in(result, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || becomes_str(expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && becomes_str(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
             self.solve(params, found, args, None, None);
-            if params.iter().all(|p| found.contains_key(p)) && fits(self, found) {
+            if params.iter().all(|p| found.contains_key(p)) && fits(self, found, false) {
                 return;
             }
             self.guessed = guessed;
@@ -2242,23 +2243,31 @@ impl<'a> FnChecker<'a> {
             expected = inner;
         }
         self.solve(params, found, args, Some(result), Some(expected));
-        if fits(self, found) {
+        if fits(self, found, false) {
             return;
         }
         let mut other = known;
         self.fit(result, inside_optional(result, expected), params, &mut other);
         self.solve(params, &mut other, args, None, None);
+        if !fits(self, &other, false) || !params.iter().all(|p| other.contains_key(p)) {
+            return;
+        }
+        let mut has_copies = false;
         let args_fit = args.iter().all(|(written, arg)| {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in(written, &other);
                 wanted.is_none_or(|wanted| {
-                    let fits = is_assignable(self.registry, &wanted, &actual);
-                    fits || quoted_fits(arg, &wanted) || becomes_str(&wanted, &actual)
+                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) {
+                        return true;
+                    }
+                    has_copies = true;
+                    becomes_str(&wanted, &actual)
                 })
             }
         });
-        if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {
+        // In `let one: str = first(&name, &other)`, only the text that comes back is copied, not both before.
+        if args_fit && !(has_copies && fits(self, found, true)) {
             *found = other;
         }
     }
