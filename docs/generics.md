@@ -1,156 +1,123 @@
-# Generics (`[T]`)
+# Generics
 
-Kraken uses square brackets `[T]` for generic structs, enums, functions, and methods — the same brackets used for lists (`[int]`) and maps (`[str: int]`), so you never have to squint at nested angle brackets `<<<>>>`.
+Write a function or a type once, and use it with any type. The name in `[ ]` stands for that type.
 
----
+## A function for any type
 
-## Generic structs, enums, functions, and methods
+```kraken
+fn largest[T](items: &[T]) -> &T? {
+    if items.is_empty() { return none }
+    let mut top = &items[0]
+    for item in items {
+        if *item > *top { top = item }
+    }
+    return top
+}
 
-Put type parameters right after the name. Methods on a generic type automatically have access to the type's parameters and can add their own (like `fn with[U](...)`):
+fn main() {
+    print(largest(&[3, 9, 4]))
+    print(largest(&[2.5, 1.5]))
+}
+//> 9
+//> 2.5
+```
+
+The compiler sees from the call that `T` is `int` or `float`. It makes a fast version for each of them.
+
+## A type for any type
 
 ```kraken
 struct Stack[T] {
     items: [T]
 
-    fn new() -> Stack[T] {
-        return Stack(items: [])
-    }
-
-    fn push(&mut self from v, v: T) {
-        self.items.push(v)
-    }
-
-    fn top(&self) -> &T? {
-        if self.items.is_empty() { return none }
-        return &self.items[self.items.len() - 1]
-    }
+    fn new() -> Stack[T] { return Stack(items: []) }
+    fn push(&mut self from item, item: T) { self.items.push(item) }
+    fn pop(&mut self) -> T? { return self.items.pop() }
 }
 
-fn count[T](xs: &[T], wanted: &T) -> int {
+fn main() {
+    let mut numbers = Stack[int].new()
+    numbers.push(1)
+    numbers.push(2)
+    print(numbers.pop(), numbers.pop(), numbers.pop())
+}
+//> 2 1 none
+```
+
+`Stack.new()` alone doesn't show which type it is for. So write `Stack[int].new()`, or give the variable a type.
+
+Why the `from item`? `T` could also be a borrow, such as `&str`. Then the stack points to what was pushed. For an `int`, it changes nothing. See [Where Borrows Come From](from-clauses.md).
+
+## What can T do?
+
+You don't have to write down what `T` needs. If the function uses `>`, it works with every type that has `>`. For any other type, the compiler shows the line that doesn't work, and the call:
+
+```kraken error
+struct User { name: str }
+
+fn bigger[T](a: &T, b: &T) -> bool { return *a > *b }
+
+fn main() {
+    print(bigger(&User(name: str("a")), &User(name: str("b"))))
+}
+```
+
+```text
+error: cannot compare `User` and `User` with `>`
+ --> main.kr:3:45
+  |
+3 | fn bigger[T](a: &T, b: &T) -> bool { return *a > *b }
+  |                                             ^^^^^^^
+...
+6 |     print(bigger(&User(name: str("a")), &User(name: str("b"))))
+  |           ------ called here
+  = note: in `bigger[User]` (`T` is `User`)
+```
+
+To call a function of your own, such as `area` for circles and squares, use a [trait](ref-traits.md). `[T: Shape]` says that `T` must have it:
+
+```kraken
+trait Shape { fn area(&self) -> float }
+
+struct Square { side: float }
+
+impl Shape for Square {
+    fn area(&self) -> float { return self.side * self.side }
+}
+
+fn total[T: Shape](shapes: &[T]) -> float {
+    let mut sum = 0.0
+    for shape in shapes { sum += shape.area() }
+    return sum
+}
+
+fn main() { print(total(&[Square(side: 1.0), Square(side: 2.0)])) }
+//> 5
+```
+
+Now a wrong type is an error at the call of `total`, and not inside of it.
+
+## Read a value
+
+In generic code, a loop gives you a borrow of each item, also if `T` is a number. Write `*item` to compare or calculate with it. To keep one, use `item.copy()`:
+
+```kraken
+fn count[T](items: &[T], wanted: &T) -> int {
     let mut n = 0
-    for x in xs {
-        if *x == *wanted { n += 1 }
+    for item in items {
+        if *item == *wanted { n += 1 }
     }
     return n
 }
 
 fn main() {
-    let mut names = Stack[str].new()
-    names.push(str("Ada"))
-    names.push(str("Alan"))
-
-    let top = names.top() else { return }
-    print(top, count(&[1, 2, 1], &1))
+    print(count(&[1, 2, 1], &1), count(&["a", "b"], &"b"))
 }
-//> Alan 2
+//> 2 1
 ```
 
----
+All details: [Generics](ref-generics.md)
 
-## Type inference vs. explicit `[T]`
+## Next
 
-Kraken infers type arguments in order from:
-
-1. Call arguments (`Stack(items: [1, 2])`, `count(&[1, 2, 1], &1)`)
-2. The expected result type (`let s: Stack[str] = Stack.new()`)
-3. Literal defaults (`int` for untyped integers, `float` for untyped floats)
-
-When none of those fix the type, write it explicitly in brackets:
-
-- `Stack[int].new()`
-- `make[int]()`
-- `box.with[str](x)`
-- `Tree[int].Empty`
-
-Type parameter names can't shadow an existing type name or repeat a type parameter from an enclosing struct/enum.
-
----
-
-## No trait bounds to write
-
-In v0.1, you don't write constraint syntax on `T`. Just use whatever operations your generic body needs (`<`, `+`, `==`, `T.max`, `.copy()`, fields, or methods), and the compiler checks every concrete instantiation:
-
-```kraken
-fn max_of[T](a: &T, b: &T) -> &T {
-    return *a < *b ? b : a
-}
-
-fn main() {
-    let x = 10
-    let y = 25
-    let s1 = str("ada")
-    let s2 = str("grace")
-    print(max_of(&x, &y), max_of(&s1, &s2))
-}
-//> 25 grace
-```
-
-If someone calls `max_of` with a type that doesn't support `<`, the compiler reports the exact line inside `max_of` along with the concrete type and the call site that triggered it.
-
-Even unused generic functions and structs are checked on their own, so mistakes that are wrong for *every* type show up right away instead of hiding until someone calls them.
-
----
-
-## Two rules that keep generic code consistent
-
-### 1. Write `from` as if `T` could be a borrow
-
-Because a caller might instantiate `Stack[&str]`, any generic function or method that stores or returns a `T` needs the same `from` clause as one working with `&str` (like `fn push(&mut self from v, v: T)` above).
-
-For non-borrow types like `int` or `str`, that `from` has zero effect — pushing an `int` doesn't lock anything.
-
-### 2. Borrowed items in generic code come as `&T`
-
-Outside generic code, `for x in &[1, 2, 3]` gives you `int` directly. Inside generic code, a `for` loop, `when`, or `else` reading borrowed data always gives `&T` whenever the item's type depends on a type parameter — even if `T` happens to be `int`. Write `*x` to read the value:
-
-```kraken
-fn contains[T](xs: &[T], wanted: &T) -> bool {
-    for x in xs {
-        if *x == *wanted { return true }
-    }
-    return false
-}
-
-fn main() {
-    let nums = [1, 2, 3]
-    let words = [str("ada"), str("grace")]
-    print(contains(&nums, &2), contains(&words, &str("grace")))
-}
-//> true true
-```
-
-`*x` also works on `&str` (reading it as text), so `*a == *b` and `*a < *b` work identically whether `T` is `int`, `str`, or `&str`. When you need a value of type `T` from a borrowed or owned `T` inside generic code, write `x.copy()` — for owned types like `str` it clones the value, and for auto-copy or borrowed types like `int` or `&str` it produces that same `T` (keeping whatever borrows it holds, so functions returning `xs[i].copy()` still carry `from xs`):
-
-```kraken
-fn from_list[T](xs: &[T], i: usize) -> T from xs {
-    return xs[i].copy()
-}
-
-fn main() {
-    print(from_list(&["a", "b"], 1), from_list(&[str("c")], 0), from_list(&[1.5], 0))
-}
-//> b c 1.5
-```
-
----
-
-## Performance and safety guarantees
-
-- **Monomorphization:** Each concrete instantiation (`Stack[int]`, `Stack[str]`) compiles to specialized native C11 code with zero boxing and zero virtual-dispatch overhead.
-- **Full per-version checking:** `Stack[&str]` goes through the exact same move, borrow, `.copy()`, and block-depth lifetime checks as hand-written code.
-- **Copy propagation:** A generic struct supports `.copy()` if all of its fields do (so `Stack[int]` can `.copy()`, while `Stack[&mut int]` cannot).
-- **No infinite expansion:** Recursive generic instantiations that would expand forever — like `fn grow[T](x: T) { grow([x]) }` — are rejected at compile time (caps: 48 nested type layers and 2,000 instantiations per declaration):
-
-```kraken error
-fn grow[T](x: T) {
-    grow([x])
-}
-
-fn main() {
-    grow(1)
-}
-```
-
-```text
-error: `grow` would need endless versions, because each one uses another one with a new type
-```
+[Function Values](function-values.md): passing functions around.

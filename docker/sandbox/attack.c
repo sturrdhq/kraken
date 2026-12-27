@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -53,7 +54,33 @@ static int can_list(const char* path) {
     return d != NULL;
 }
 
+/* The limits also count for a thread. The numbers in `arg` say what it could do. */
 static void* thread(void* arg) {
+    int* got = arg;
+    got[0] = can_open("/etc/passwd", O_RDONLY) || can_open("/srv/secret.txt", O_RDONLY);
+    got[1] = socket(AF_INET, SOCK_STREAM, 0) >= 0;
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    got[2] = p > 0;
+    execve(JOB "/main", (char*[]){"main", NULL}, environ);
+    got[3] = errno != EPERM;
+    return arg;
+}
+
+/* True if the sandbox lets `clone` through with these flags, also if Linux then refuses it. */
+#define NEW_THREAD                                                                      \
+    (unsigned long)(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |  \
+                    CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID)
+static int raw_clone(unsigned long flags) {
+    static char stack[4096] __attribute__((aligned(16)));
+    void* top = (flags & CLONE_VM) ? stack + sizeof(stack) : NULL;
+    long p = syscall(SYS_clone, flags, top, 0, 0, 0);
+    if (p == 0) _exit(0);
+    return p > 0 || errno != EPERM;
+}
+
+static void* wait_forever(void* arg) {
+    for (;;) sleep(1000); /* `pause` is refused, so that would be a busy loop */
     return arg;
 }
 
@@ -138,20 +165,53 @@ int main(void) {
     struct rlimit more = {RLIM_INFINITY, RLIM_INFINITY};
     refused("raise the memory limit", setrlimit(RLIMIT_AS, &more) == 0);
     refused("raise the CPU limit", setrlimit(RLIMIT_CPU, &more) == 0);
+    refused("get more of the processor", setpriority(PRIO_PROCESS, 0, 0) == 0 || getpriority(PRIO_PROCESS, 0) == 0);
 
     /* Things the server left open or set. */
     for (int fd = 3; fd < 200; fd++) refused("inherited file", fcntl(fd, F_GETFD) >= 0);
     for (char** e = environ; *e != NULL; e++) refused("server variable", strstr(*e, "SECRET") != NULL);
 
 #ifdef RUN_STAGE
-    refused("a variable is set", environ[0] != NULL);
+    refused("a variable is set that the sandbox doesn't set",
+            environ[0] == NULL || strcmp(environ[0], "MALLOC_ARENA_MAX=1") != 0 || environ[1] != NULL);
     refused("local socket pair", socketpair(AF_UNIX, SOCK_STREAM, 0, (int[2]){0}) == 0);
     pid_t p = fork();
     if (p == 0) _exit(0);
     refused("start a process", p > 0);
-    refused("start a process (clone3)", syscall(SYS_clone3, params, 64) >= 0);
+    refused("start a process (clone3)", syscall(SYS_clone3, params, 64) >= 0 || errno != ENOSYS);
+    p = vfork();
+    if (p == 0) _exit(0);
+    refused("start a process (vfork)", p > 0);
+    /* The sandbox has to say no itself, which is EPERM. Linux would say EINVAL for some of these. */
+    refused("start a process (clone)", raw_clone(SIGCHLD));
+    refused("start a process with a user namespace", raw_clone(SIGCHLD | CLONE_NEWUSER));
+    refused("use the upper half of the flags", raw_clone(NEW_THREAD | 1ul << 32));
+    for (int bit = 0; bit < 32; bit++) {
+        char what[60];
+        snprintf(what, sizeof(what), "clone with flag %d changed", bit);
+        refused(what, raw_clone(NEW_THREAD ^ 1ul << bit));
+    }
+    /* It may start threads, but not many, and they can do no more than it can. */
+    int got[4] = {1, 1, 1, 1};
     pthread_t t;
-    refused("start a thread", pthread_create(&t, NULL, thread, NULL) == 0);
+    refused("have no threads", pthread_create(&t, NULL, thread, got) != 0 || pthread_join(t, NULL) != 0);
+    refused("read a file in a thread", got[0]);
+    refused("internet socket in a thread", got[1]);
+    refused("start a process in a thread", got[2]);
+    refused("start itself again in a thread", got[3]);
+    execve(JOB "/main", (char*[]){"main", NULL}, environ);
+    refused("start itself again", errno != EPERM);
+    int word = 0;
+    for (int op = 0; op < 16; op++) {
+        if (op == FUTEX_WAIT || op == FUTEX_WAKE || op == FUTEX_WAIT_BITSET || op == FUTEX_WAKE_BITSET) continue;
+        refused("another kind of futex", syscall(SYS_futex, &word, op | FUTEX_PRIVATE_FLAG, 1, NULL, &word, 0) >= 0 || errno != EPERM);
+    }
+    int threads = 0;
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 64 << 10);
+    while (threads < 1000 && pthread_create(&t, &small, wait_forever, NULL) == 0) threads++;
+    refused("start hundreds of threads", threads > 64);
     refused("read clang", can_open("/usr/bin/clang", O_RDONLY));
     refused("read the compiler", can_open("/usr/local/bin/kraken", O_RDONLY));
     refused("read a header", can_open("/usr/include/stdio.h", O_RDONLY));

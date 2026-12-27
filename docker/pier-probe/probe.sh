@@ -19,6 +19,7 @@ perl -MIO::Socket::INET -e '
 
 facts() {
     echo "== the server"
+    echo "sandbox.c: $(sha256sum /opt/sandbox/sandbox.c | cut -d' ' -f1)"
     echo "processor: $(uname -m), $(nproc) cores,$(sed -n 's/^model name[^:]*://p' /proc/cpuinfo | head -n 1)"
     echo "linux: $(uname -r)"
     awk '/^(MemTotal|MemAvailable):/ { printf "%s %d MB\n", $1, $2 / 1024 }' /proc/meminfo
@@ -54,20 +55,47 @@ functions() {
 
 speed() {
     echo "== speed"
-    local dir=/speed uid=29000 n start built code ran
-    install -d -m 700 -o $uid -g $uid $dir
+    local uid=29000 dir n start built code ran
     for n in 1 1 1 1 1 200 1000; do
-        functions $n >$dir/main.kr
-        chown $uid:$uid $dir/main.kr
+        # As in the server: a new folder of root in /tmp for each job, with only main.kr in it.
+        uid=$((uid + 1))
+        dir=$(mktemp -d)
+        functions $n >"$dir/main.kr"
+        chmod 644 "$dir/main.kr"
         start=$(date +%s%N)
-        sandbox compile $dir $uid >/tmp/out 2>&1 || { echo "compile failed: $(head -c 300 /tmp/out)"; return; }
+        sandbox compile "$dir" $uid >/tmp/out 2>&1 || { echo "compile failed: $(head -c 300 /tmp/out)"; return; }
         built=$(ms "$start")
         start=$(date +%s%N)
-        sandbox run $dir $uid >/dev/null 2>&1
+        sandbox run "$dir" $uid >/dev/null 2>&1
         code=$?
         ran=$(ms "$start")
-        echo "$n functions, $(wc -c <$dir/main.kr) bytes: compile $built ms, run $ran ms, exit $code"
+        echo "$n functions, $(wc -c <"$dir/main.kr") bytes: compile $built ms, run $ran ms, exit $code"
+        rm -r "$dir"
     done
+}
+
+# The priority of a job. The tests below run with the lowest one, so they can't show it.
+priority() {
+    local dir s
+    dir=$(mktemp -d)
+    printf '#include <unistd.h>\nint main(void) { for (;;) sleep(9); }' | clang -x c -w -o "$dir/main" -
+    chown -R 29000:29000 "$dir"
+    sandbox run "$dir" 29000 >/dev/null 2>&1 &
+    s=$!
+    sleep 1
+    echo "nice value: $(ps -o ni= -p $$ 2>/dev/null || cut -d' ' -f19 /proc/$$/stat) here, $(for p in $(find /proc -maxdepth 1 -user 29000 2>/dev/null); do cut -d' ' -f19 "$p/stat"; done) in a job"
+    kill $s
+    wait $s 2>/dev/null
+    rm -r "$dir"
+    dir=$(mktemp -d)
+    functions 1000 >"$dir/main.kr"
+    chmod 644 "$dir/main.kr"
+    sandbox compile "$dir" 29001 >/dev/null 2>&1 &
+    s=$!
+    sleep 1
+    echo "nice value while compiling: $(for p in $(find /proc -maxdepth 1 -user 29001 2>/dev/null); do cut -d' ' -f19 "$p/stat"; done 2>/dev/null | sort | uniq -c | tr '\n' ' ')(processes, value)"
+    wait $s
+    rm -r "$dir"
 }
 
 suite() {
@@ -85,6 +113,7 @@ suite() {
 }
 
 if mkdir /var/probe-started 2>/dev/null; then
+    priority
     renice -n 19 $$ >/dev/null
     facts
     speed
