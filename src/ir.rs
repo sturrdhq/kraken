@@ -6481,7 +6481,8 @@ impl<'a> FnLowerer<'a> {
             inside.closure.as_mut()?.captured.push(local);
             captured.push(id);
         }
-        let names = closure.params.iter().map(|p| &p.name.name).chain(closure.taken.iter().map(|taken| &taken.name));
+        let taken = closure.taken.iter().rev().map(|taken| &taken.name);
+        let names = closure.params.iter().map(|p| &p.name.name).chain(taken);
         for (name, ty) in names.zip(&f.params) {
             let id = inside.new_local(name, ty.clone());
             inside.params.push((id, name.clone(), ty.clone()));
@@ -6573,12 +6574,13 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Lowers `sync.catch_panic(|| ..)`. What the closure gives away goes to it as parameters, so that it closes there, also
-    /// after a crash. Everything else is behind a pointer.
+    /// after a crash. Everything else is behind a pointer. The last parameter closes first, so they are in the opposite
+    /// order: what a closure took closes from the first to the last.
     fn lower_caught_closure(&mut self, callee: &Expr, closure: &Closure, at: Span) -> Option<LocalId> {
         let known = self.registry.expr_types.get(&self.key)?;
         let (_, f) = known.get(&at)?.as_closure()?;
         let (mut f, caught) = (f.clone(), known.get(&callee.span)?.clone());
-        for taken in &closure.taken {
+        for taken in closure.taken.iter().rev() {
             f.params.push(self.place_type(&taken.place)?);
             f.param_from.push(Vec::new());
         }
@@ -6607,13 +6609,15 @@ impl<'a> FnLowerer<'a> {
         let given: Vec<CallArg> = closure
             .taken
             .iter()
+            .rev()
             .map(|taken| CallArg { name: None, value: taken.place.clone(), span: taken.place.span })
             .collect();
         self.lower_call_of(IrCallee::Function(name), &sig, Some(value), &given, callee.span)
     }
 
     /// Lowers `sync.spawn(|| ..)`. The body becomes a function that gets what the closure took as its parameters. So that
-    /// closes like the parameters of any function, and also after a crash.
+    /// closes like the parameters of any function, and also after a crash. They are in the opposite order, as for
+    /// `sync.catch_panic`.
     fn lower_spawned_closure(&mut self, callee: &Expr, closure: &Closure, at: Span) -> Option<LocalId> {
         let known = self.registry.expr_types.get(&self.key)?;
         let (f, task) = (known.get(&at)?.as_fn()?.clone(), known.get(&callee.span)?.clone());
@@ -6624,7 +6628,7 @@ impl<'a> FnLowerer<'a> {
         let mut inside = Self::empty(self.registry, self.key.clone(), name.clone(), &f.return_type, &f.error_type);
         let mut start = Self::empty(self.registry, self.key.clone(), format!("start of {name}"), &task, &None);
         let mut given = Vec::new();
-        for taken in &closure.taken {
+        for taken in closure.taken.iter().rev() {
             let ty = self.place_type(&taken.place)?;
             for lowerer in [&mut inside, &mut start] {
                 let id = lowerer.new_local(&taken.name, ty.clone());

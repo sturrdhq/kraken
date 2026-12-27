@@ -251,3 +251,70 @@ fn main() {
 }
 //> 4 9
 //> -1094
+
+=== closed_in_the_order_of_the_body
+import "std/sync"
+
+struct Door {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+struct House { front: Door, back: Door, rooms: int }
+
+fn eat(d: Door) -> int { return d.n }
+
+fn eat_house(h: House) -> int { return h.rooms }
+
+fn pick(xs: &[int], i: int) -> int { return xs[i] }
+
+fn caught(give: bool) {
+    let a = Door(n: 61)
+    let b = Door(n: 62)
+    let c = Door(n: 63)
+    let house = House(front: Door(n: 64), back: Door(n: 65), rooms: 3)
+    let sum = sync.catch_panic(|| {
+        let own = Door(n: 66)
+        if give { return eat(b) + eat(a) + eat_house(house) + eat(c) }
+        own.n
+    })
+    print(sum else -1)
+}
+
+fn caught_crash() {
+    let a = Door(n: 71)
+    let b = Door(n: 72)
+    let sum = sync.catch_panic(|| {
+        let own = Door(n: 73)
+        let there = pick(&[1, 2], own.n)
+        there + eat(a) + eat(b)
+    })
+    print(sum else -1)
+}
+
+fn main() {
+    caught(false)
+    caught(true)
+    caught_crash()
+    print("end")
+}
+//> close 66
+//> close 62
+//> close 61
+//> close 64
+//> close 65
+//> close 63
+//> 66
+//> close 62
+//> close 61
+//> close 64
+//> close 65
+//> close 63
+//> close 66
+//> 189
+//> close 73
+//> close 71
+//> close 72
+//> -1
+//> end
