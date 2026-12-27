@@ -1297,12 +1297,12 @@ KR_UNUSED KR_NOINLINE static void kr_worker_not_stuck(KrWorker* w) {
 #define KR_NAP_NS 50000
 
 /* A new task has ended without stopping before. Whether the next new one can follow, although others may be in
- * turn. Reading the clock takes longer than a small task, so this only does it after 2, 4, 8 and 16 of them, and
- * then after each 32. If they are large, those in turn wait for 4 of them. When the time is over, it counts from
- * the start again. Otherwise somebody who comes in turn later could wait for 32 large ones. */
+ * turn. Reading the clock is not cheap for a small task, so this only does it after 2 and 4 of them, and then
+ * after each 8. If all are large, those in turn wait for 4 of them. If large ones come after quick ones, that can
+ * be 8. When the time is over, it counts from the start again. */
 KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
     unsigned n = ++w->ended_at_once;
-    if (n % 32u != 0 && n != 2u && n != 4u && n != 8u && n != 16u) return true;
+    if (n % 8u != 0 && n != 2u && n != 4u) return true;
     int64_t now = kr_time_timer_ns();
     if (n == 2u) w->ended_since = now;
     if (now - w->ended_since < KR_NEW_FOLLOW_NS) return true;

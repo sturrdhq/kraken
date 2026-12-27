@@ -1692,14 +1692,15 @@ static void yields_once(void* args) {
 static void starts_large_ones(void* args) {
     (void)args;
     kr_task_yield(); /* so the worker begins to count here */
-    for (int i = 0; i < 4; i++) {
-        for (int k = 0; k < (i % 3 == 0 ? 33 : 66); k++) kr_spawn(calculates_and_ends, NULL, 0);
-        if (i < 3) kr_spawn(yields_once, NULL, 0);
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < 33; k++) kr_spawn(ends_at_once, NULL, 0);
+        kr_spawn(yields_once, NULL, 0);
+        for (int k = 0; k < 40; k++) kr_spawn(calculates_and_ends, NULL, 0);
     }
 }
 
-/* With one worker. Nobody is in turn while 33 large ones follow each other. Then somebody is. Returns how many
- * more of them ended before its turn, for three such tasks together. */
+/* With one worker. Nobody is in turn while 33 quick ones follow each other. Then somebody is, and from then on
+ * the new ones are large. Returns how many of those ended before its turn, for three such tasks together. */
 static int crowd_yields_late(void) {
     bool helps = crowd_no_help();
     atomic_store(&late_news, 0);
@@ -1919,7 +1920,7 @@ static void crowd_begins_later(bool one, bool show) {
 #if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
         CHECK(small >= 1500, "a task that yields lets new ones that end at once go first");
         CHECK(large <= 160, "but only for some time");
-        CHECK(late <= 45, "also if nobody was in turn before");
+        CHECK(late <= 45, "also if they were quick before");
 #endif
         CHECK(help >= 3, "a worker with new ones helps another one with those in turn");
         CHECK(large >= 5, "after a yield, a new one goes first");
