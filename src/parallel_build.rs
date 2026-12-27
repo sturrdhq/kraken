@@ -562,6 +562,10 @@ fn ensure_cached_pch(
 /// The largest function that other files get a copy of, with the static functions it calls. See `size_of_code`.
 const MAX_SHARED_FN: usize = 800;
 
+/// The most calls in one. Clang counts 25 for a call and only puts a function into another one up to 250, so a copy with
+/// more calls would nearly always be for nothing.
+const MAX_SHARED_CALLS: usize = 8;
+
 /// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
 /// true doesn't count, and neither do the marks in front of calls. A long name counts like a short one: the ones of the
 /// library often have more than 40 bytes.
@@ -596,8 +600,15 @@ fn size_of_code(function: &str) -> usize {
     function.lines().skip(1).map(size_of_line).sum()
 }
 
-/// The names in a function, each with whether it is in a loop: between the start of a block and a jump back to it.
-fn names_and_loops(function: &str) -> impl Iterator<Item = (&str, bool)> {
+/// How often a function calls a generated one.
+fn number_of_calls(function: &str) -> usize {
+    let body = function.split_once('\n').map_or("", |(_, body)| body);
+    let word_before = |at: usize| body[..at].rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').next();
+    body.match_indices('(').filter(|(at, _)| word_before(*at).is_some_and(|word| word.starts_with("kr_"))).count()
+}
+
+/// The names in the loops of a function: between the start of a block and a jump back to it.
+fn names_in_loops(function: &str) -> impl Iterator<Item = &str> {
     let lines: Vec<&str> = function.lines().collect();
     let mut blocks: HashMap<&str, usize> = HashMap::new();
     // How many loops start at each line, minus how many ended just before it.
@@ -614,10 +625,11 @@ fn names_and_loops(function: &str) -> impl Iterator<Item = (&str, bool)> {
         }
     }
     let mut loops = 0;
-    lines.into_iter().zip(changes).flat_map(move |(line, change)| {
+    let in_loops = lines.into_iter().zip(changes).filter(move |(_, change)| {
         loops += change;
-        generated_names(line).map(move |name| (name, loops > 0))
-    })
+        loops > 0
+    });
+    in_loops.flat_map(|(line, _)| generated_names(line))
 }
 
 /// A function in one of the generated files.
@@ -714,8 +726,9 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         names.sort_unstable_by_key(|name| statics[&(first.file, *name)].at);
         Some(names)
     };
+    let with_few_calls = shared.iter().filter(|(_, function)| number_of_calls(function.text) <= MAX_SHARED_CALLS);
     let small: HashMap<&str, Vec<&str>> =
-        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
+        with_few_calls.filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
 
     let with_copies = |(file, c): (usize, &&str)| {
         // After the line that includes the header, or nowhere if the file has none.
@@ -728,9 +741,9 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         has.extend(statics.keys().filter(|(home, _)| *home == file).map(|(home, name)| (*name, *home)));
         // A copy only pays off where a call is most of the work: in a loop, or in a function that is small itself. Anywhere
         // else, it would only make the build longer.
-        let calls_of = |function: &CFn<'a>| {
+        let calls_of = |function: &CFn<'a>| -> Vec<&'a str> {
             let is_small = function.size <= MAX_SHARED_FN;
-            names_and_loops(function.text).filter(move |(_, in_loop)| is_small || *in_loop).map(|(name, _)| name)
+            if is_small { generated_names(function.text).collect() } else { names_in_loops(function.text).collect() }
         };
         let mut calls: Vec<&str> = found[file].iter().flat_map(|(_, function)| calls_of(function)).collect();
         // A copy can call another small function, so this looks three calls deep.
@@ -2600,6 +2613,23 @@ fn main() {
         assert_eq!(size_with(&format!("kr_{}", "1234567890".repeat(9))), size_of_code(short) + 12);
         // More code does.
         assert!(size_of_code(&short.replace("kr_g(v0)", "kr_g(v0) * 2")) > size_of_code(short));
+    }
+
+    #[test]
+    fn a_function_with_many_calls_is_not_copied() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let header = "extern int kr_fn_few(int v0);\nextern int kr_fn_many(int v0);\nextern int kr_fn_caller(int v0);\n";
+        let function = |name: &str, calls: usize| {
+            let mark = calls::mark(1);
+            format!("int kr_fn_{name}(int v0) {{\n    (void)(v0);\n{}    return v0;\n}}\n", format!("    v0 = {mark}kr_g(v0);\n").repeat(calls))
+        };
+        assert_eq!(number_of_calls(&function("few", MAX_SHARED_CALLS)), MAX_SHARED_CALLS);
+        let first = [start, &function("few", MAX_SHARED_CALLS), &function("many", MAX_SHARED_CALLS + 1)].concat();
+        let caller = format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_few(v0) + kr_fn_many(v0);\n}}\n");
+        let files = with_copies_to_inline(header, &[&first, &caller]);
+        assert_eq!(files[0], first);
+        assert!(files[1].contains("extern inline __attribute__((gnu_inline)) int kr_fn_few(int v0) {"), "{}", files[1]);
+        assert!(!files[1].contains("int kr_fn_many(int v0) {"), "{}", files[1]);
     }
 
     #[test]
