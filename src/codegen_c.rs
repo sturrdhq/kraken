@@ -8849,14 +8849,16 @@ impl<'a> CGenerator<'a> {
                     IrCallee::Value(f) => format!("v{f}"),
                     IrCallee::Text(_) => unreachable!("written out above"),
                 };
+                if (closure.is_some() || kept.is_some())
+                    && let Some(d) = dst.filter(|d| self.declared_later.contains(d))
+                {
+                    writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
+                }
                 // The code of the closure is read first, so that the C compiler can see where the call goes.
                 if let Some(value) = closure {
                     let ty = self.c_type(self.local_type(value).behind_pointers());
                     let parts: String = parts.iter().map(|part| format!(", {part}")).collect();
                     let to = dst.map_or(String::new(), |d| format!("v{d} = "));
-                    if let Some(d) = dst.filter(|d| self.declared_later.contains(d)) {
-                        writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
-                    }
                     writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}code(v{value}{parts}); }}").unwrap();
                     return;
                 }
