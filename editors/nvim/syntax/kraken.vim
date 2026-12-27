@@ -25,11 +25,11 @@ syntax match krakenStructure /\<union\ze\s\+\%(\%(as\|in\|else\)\>\)\@!\h\w*\s*\
 syntax match krakenStructure /\%(^\s*\%(pub\s\+\)\?\)\@<=\<trait\ze\s\+\h\w*\s*\%([[{]\|$\)/
 syntax match krakenStructure /^\s*\zs\<impl\ze\s\+\h[^:=(]*\<for\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
-syntax match krakenUserType /\%(\<\%(struct\|union\|enum\)\s\+\)\@<=\h\w*/
+syntax match krakenUserType /\%(\<\%(struct\|union\|enum\)\s\+\)\@20<=\<\h\w*/
 syntax match krakenConstantName /\%(\<\%(struct\|union\|enum\|trait\)\s\+\)\@<!\<[A-Z][A-Z_][A-Z0-9_]*\>\%(\s*(\)\@!/
 syntax match krakenConstantName /\%(\<const\s\+\)\@<=\h\w*\ze\s*\%(:\|==\@!\)/
 syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
-syntax match krakenFunction /\%(\<fn\s\+\)\@<=\h\w*/
+syntax match krakenFunction /\%(\<fn\s\+\)\@20<=\<\h\w*/
 " C can use words of the language as names: `event.in` and `wide(in: 1)`. A keyword comes before a match that starts
 " at the same place, so these start one character earlier.
 syntax match krakenName /[0-9A-Za-z_)\]]\@1<=\.\%(as\|else\|enum\|fail\|fails\|fn\|for\|if\|import\|in\|let\|mut\|pub\|struct\|try\|when\|while\|break\|continue\|false\|none\|return\|true\)\>/
