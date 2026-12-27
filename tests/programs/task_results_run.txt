@@ -8,14 +8,23 @@ struct User {
 }
 
 fn number() -> int { return 42 }
+
 fn text() -> str { return f"text {number()}" }
+
 fn user() -> User { return User(name: str("Ada"), age: 36) }
+
 fn maybe() -> int? { return none }
+
 fn list() -> [str] { return [str("a"), str("b")] }
+
 fn nothing() { print("nothing runs") }
+
 fn good() -> int fails str { return 7 }
+
 fn bad() -> int fails str { fail str("bad is bad") }
+
 fn only_fails() fails str { fail str("only fails") }
+
 fn slow() -> str {
     sync.sleep_ms(20)
     return str("slow")
@@ -47,10 +56,12 @@ fn main() {
     let task = sync.spawn(only_fails)
     task.wait() else err {
         print(err)
-        print(passes_on() else err {
-            print("failed:", err)
-            return
-        })
+        print(
+            passes_on() else err {
+                print("failed:", err)
+                return
+            },
+        )
         return
     }
 }
@@ -67,13 +78,18 @@ fn main() {
 import "std/sync"
 
 fn number() -> int { return 6 }
+
 fn good() -> str fails str {
     sync.sleep_ms(3)
     return str("good")
 }
+
 fn bad() -> str fails str { fail str("bad") }
+
 fn worse() -> str fails str { fail str("worse") }
+
 fn quiet() { sync.sleep_ms(2) }
+
 fn quiet_bad() fails str { fail str("quiet bad") }
 
 fn three() -> str? {
@@ -86,7 +102,10 @@ fn three() -> str? {
 
 fn main() {
     print(sync.wait_each([sync.spawn(number), sync.spawn(number)]))
-    let words = sync.wait_each([sync.spawn(good), sync.spawn(good)]) else err { print("error:", err); return }
+    let words = sync.wait_each([sync.spawn(good), sync.spawn(good)]) else err {
+        print("error:", err)
+        return
+    }
     print(words)
     print(three() else str("three tasks gave nothing"))
     sync.wait_each([sync.spawn(quiet), sync.spawn(quiet)])
@@ -112,10 +131,12 @@ struct Note {
 }
 
 fn quick() -> Note { return Note(name: str("quick")) }
+
 fn slow() -> Note {
     sync.sleep_ms(30)
     return Note(name: str("slow"))
 }
+
 fn no_note() -> Note fails Note { fail Note(name: str("error")) }
 
 fn main() {
@@ -164,11 +185,15 @@ struct Box[T] {
 }
 
 fn start[T](f: fn() -> T) -> sync.Task[T] { return sync.spawn(f) }
+
 fn wait_for[T](task: sync.Task[T]) -> T { return task.wait() }
+
 fn or_fail[T, E](task: sync.Task[T fails E]) -> T fails E { return try task.wait() }
 
 fn one() -> int { return 1 }
+
 fn two() -> str fails str { return str("two") }
+
 fn quiet() {}
 
 fn main() fails str {
@@ -198,6 +223,7 @@ struct Note {
 }
 
 fn note(name: &str) -> Note { return Note(name: str(name)) }
+
 fn item(n: usize) -> int {
     let list = [1, 2, 3]
     return list[n]
@@ -263,7 +289,9 @@ fn main() {
 import "std/sync"
 
 fn deep() -> int { return 1 }
+
 fn less_deep() -> int { return sync.spawn(deep).wait() + sync.spawn(deep).wait() }
+
 fn top() -> int {
     let tasks = [sync.spawn(less_deep), sync.spawn(less_deep), sync.spawn(less_deep)]
     let mut sum = 0
@@ -280,3 +308,150 @@ fn main() {
 }
 //> 1200
 //> []
+
+=== spawn_as_a_value
+import "std/sync"
+
+struct Pool { start: fn(fn()), name: str }
+
+fn work() { print("work") }
+
+fn number() -> int { return 7 }
+
+fn run_with(how: fn(fn())) {
+    how(work)
+    sync.wait_all(-1)
+}
+
+fn ask(how: fn(fn() -> int) -> sync.Task[int]) -> int { return how(number).wait() }
+
+fn pick(b: bool) {
+    b ? sync.spawn(work) : work()
+    sync.wait_all(-1)
+    b ? work() : b ? work() : sync.spawn_os(work)
+    sync.wait_all(-1)
+}
+
+fn main() {
+    let f = sync.spawn
+    f(work)
+    sync.wait_all(-1)
+    run_with(sync.spawn)
+    run_with(sync.spawn_os)
+    for how in [sync.spawn, sync.spawn_os] { run_with(how) }
+    let maybe: (fn(fn()))? = sync.spawn
+    if let how = maybe { run_with(how) }
+    let pool = Pool(start: sync.spawn_os, name: str("threads"))
+    (pool.start)(work)
+    sync.wait_all(-1)
+    print(ask(sync.spawn), ask(sync.spawn_os))
+    pick(true)
+    pick(false)
+}
+//> work
+//> work
+//> work
+//> work
+//> work
+//> work
+//> work
+//> 7 7
+//> work
+//> work
+//> work
+//> work
+
+=== written_result
+import "std/sync"
+
+fn work() { print("work") }
+
+fn number() -> int { return 7 }
+
+fn get() -> int fails str { return 8 }
+
+fn save() fails str { fail str("full") }
+
+fn all() fails str {
+    sync.spawn[void](work).wait()
+    print(try sync.spawn[int fails str](get).wait(), sync.spawn_os[int](number).wait())
+    let start = sync.spawn[int]
+    print(start(number).wait())
+    let quiet = sync.spawn[void]
+    quiet(work).wait()
+    sync.wait_each[void]([sync.spawn(work)])
+    print(sync.wait_each[int]([sync.spawn(number), sync.spawn(number)]))
+    print(try sync.wait_each[int fails str]([sync.spawn(get)]))
+    sync.spawn[void](work)
+    sync.wait_all(-1)
+    try sync.spawn[void fails str](save).wait()
+}
+
+fn main() {
+    all() else err {
+        print("error:", err)
+        return
+    }
+}
+//> work
+//> 8 7
+//> 7
+//> work
+//> work
+//> [7, 7]
+//> [8]
+//> work
+//> error: full
+
+=== a_task_as_text
+import "std/sync"
+
+struct Job { id: int, task: sync.Task[int] }
+
+fn number() -> int { return 7 }
+
+fn work() {}
+
+fn main() {
+    let task = sync.spawn(number)
+    print(task)
+    print(f"{task}")
+    let job = Job(id: 1, task: task)
+    print(job)
+    print([sync.spawn(work)])
+    print(job.task.wait())
+}
+//> Task(..)
+//> Task(..)
+//> Job(id: 1, task: Task(..))
+//> [Task(..)]
+//> 7
+
+=== spawn_with_a_written_type
+import "std/sync"
+
+fn work() { print("work") }
+
+fn number() -> int { return 7 }
+
+fn save() fails str { fail str("full") }
+
+fn get() -> int fails str { return 8 }
+
+fn main() {
+    let f: fn(fn()) -> sync.Task[void] = sync.spawn
+    f(work).wait()
+    let g: (fn(fn() -> int) -> sync.Task[int])? = sync.spawn_os
+    if let g = g { print(g(number).wait()) }
+    let k: fn(fn() -> int fails str) -> sync.Task[int fails str] = sync.spawn
+    print(k(get).wait() else 0)
+    let h: fn(fn() fails str) -> sync.Task[void fails str] = sync.spawn
+    h(save).wait() else e {
+        print(e)
+        return
+    }
+}
+//> work
+//> 7
+//> 8
+//> full

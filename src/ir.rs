@@ -4456,6 +4456,16 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
 
+                // Two calls without a result.
+                if t_val.is_none() && e_val.is_none() {
+                    for (end, _) in [(t_end_bb, t_term), (e_end_bb, e_term)].iter().filter(|(_, term)| !term) {
+                        self.switch_to(*end);
+                        self.terminate(IrTerm::Jump(merge_bb));
+                    }
+                    self.switch_to(merge_bb);
+                    return None;
+                }
+
                 let dst = self.new_local("_tern", res_ty.clone());
                 if !t_term {
                     self.switch_to(t_end_bb);

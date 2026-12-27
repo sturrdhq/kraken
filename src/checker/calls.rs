@@ -291,9 +291,21 @@ impl<'a> FnChecker<'a> {
                 return self.check_spawned_closure(closure, arg.value.span, gives, span, callee.span);
             }
             let name = Ident::new(fname, callee.span);
-            if let ("std/sync::spawn" | "std/sync::spawn_os", None, [function]) = (fname, &types, args) {
+            // What stands in the brackets has to be what the function or the tasks give.
+            let written = match types.as_deref() {
+                Some(written) if generics::starts_task(fname) || fname == generics::WAIT_EACH => {
+                    self.written_types_of(written, true)
+                }
+                _ => None,
+            };
+            let fits = |result: &Type| types.is_none() || written.as_deref() == Some(std::slice::from_ref(result));
+            if let (true, [function]) = (generics::starts_task(fname), args) {
                 match self.type_of(&function.value).0 {
-                    Type::Fn(f) if f.params.is_empty() => return self.check_spawn(&f, args, span, &name),
+                    Type::Fn(f) if f.params.is_empty() => {
+                        if fits(&results(&f)) {
+                            return self.check_spawn(&f, args, span, &name);
+                        }
+                    }
                     ty if ty.is_error() => {}
                     ty => {
                         self.report(cannot_start(fname, &ty, &function.value));
@@ -301,10 +313,11 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
-            if let ("std/sync::wait_each", None, [tasks]) = (fname, &types, args)
+            if let (generics::WAIT_EACH, [tasks]) = (fname, args)
                 && let Type::List(task) = self.type_of(&tasks.value).0
-                && let Some(gives) = self.registry.result_of_task(&task).map(|gives| (gives.results().count(), gives))
+                && let Some(gives) = self.registry.result_of_task(&task).filter(|gives| fits(gives))
             {
+                let gives = (gives.results().count(), gives);
                 let form = match gives {
                     (0, _) => "_only",
                     (1, Type::Fallible { .. }) => "_only_or_fail",
@@ -347,10 +360,7 @@ impl<'a> FnChecker<'a> {
     /// Checks `sync.spawn(f)` and `sync.spawn_os(f)`. Its result is a task with the result of `f`. As a statement, nobody
     /// can wait for it, so if `f` gives nothing, there is no need for a place to put a result.
     fn check_spawn(&mut self, f: &FnType, args: &'a [CallArg], span: Span, name: &Ident) -> ExprInfo {
-        let result = match &f.error_type {
-            Some(err) => Type::Fallible { ok: Box::new(f.return_type.clone()), err: Box::new(err.clone()) },
-            None => f.return_type.clone(),
-        };
+        let result = results(f);
         let sig = if result == Type::Void && self.statement == Some(span) {
             Some(self.hidden_form(&format!("{}_only", name.name), name.span))
         } else {
@@ -367,7 +377,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Calls the function `key` of the library instead of the one that is written at `call`.
-    fn hidden_form(&mut self, key: &str, call: Span) -> FnSig {
+    pub(super) fn hidden_form(&mut self, key: &str, call: Span) -> FnSig {
         self.findings.calls.insert(call, key.to_string());
         self.findings.names.insert(call, key.to_string());
         self.registry.functions[key].clone()
@@ -3091,6 +3101,14 @@ fn with_closure(mut sig: FnSig, closure: Type) -> FnSig {
 }
 
 const CLOSURE_PARAM: &str = "the closure";
+
+/// All that a function of this type gives, as the type in `sync.Task[..]`.
+pub(super) fn results(f: &FnType) -> Type {
+    match &f.error_type {
+        Some(err) => Type::Fallible { ok: Box::new(f.return_type.clone()), err: Box::new(err.clone()) },
+        None => f.return_type.clone(),
+    }
+}
 
 /// The error for giving `value`, which has the type `ty`, to `sync.spawn` or `sync.spawn_os`.
 fn cannot_start(spawn: &str, ty: &Type, value: &Expr) -> Diagnostic {
