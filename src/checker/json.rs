@@ -575,13 +575,14 @@ impl Search<'_> {
     }
 }
 
-/// True for a type whose `encode` gives a text, or whose `decode` takes one, and for an enum that is only names.
+/// True for a type whose `encode` gives a text, or whose `decode` takes one, and for an enum that is only names. Also for
+/// one with a mistake that is reported already.
 fn is_text(registry: &TypeRegistry, name: &str, way: Way) -> bool {
     match own(registry, name, way) {
         Some(Own::By(_, Shape::Value(ty))) => matches!(ty.behind_pointers(), Type::Str | Type::StrView),
         Some(Own::Wrong) => true,
         Some(_) => false,
-        None => is_only_names(registry, name),
+        None => is_only_names(registry, name) || is_wrong_enum(registry, name),
     }
 }
 
@@ -795,11 +796,23 @@ fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
 
 /// True if a type in `ty` has a mistake that is reported at the type, or at the `impl` that says how it is read or written.
 fn has_mistake(registry: &TypeRegistry, ty: &Type, way: Way) -> bool {
-    let mut found = false;
+    let mut found = has_wrong_key(registry, ty);
     each_type(registry, ty, way, &mut |name| {
         found |= matches!(own(registry, name, way), Some(Own::Wrong)) || is_wrong_enum(registry, name);
+        found |= inside(registry, name, way).iter().any(|ty| has_wrong_key(registry, ty));
     });
     found
+}
+
+/// True if `ty` has a map in it whose keys are such an enum.
+fn has_wrong_key(registry: &TypeRegistry, ty: &Type) -> bool {
+    match ty {
+        Type::Ref { inner, .. } | Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => has_wrong_key(registry, inner),
+        Type::Map(key, value) => {
+            matches!(key.behind_pointers(), Type::Enum(name) if is_wrong_enum(registry, name)) || has_wrong_key(registry, value)
+        }
+        _ => false,
+    }
 }
 
 /// True for an enum without variants, or with a name that is there twice.
@@ -1200,6 +1213,7 @@ impl<'r> Code<'r> {
                 self.line("let key = (*name).copy()");
                 Some("key".to_string())
             }
+            Type::Enum(name) if is_wrong_enum(self.registry, name) => None,
             Type::Enum(name) if own(self.registry, name, Way::Read).is_none() && is_only_names(self.registry, name) => {
                 self.line("let mut next = 0");
                 self.find_variant(&variants(self.registry, name));

@@ -42,22 +42,27 @@ enum Deep { One(Plan) }";
 /// The enum has its own error, and JSON adds none.
 #[test]
 fn enums_with_a_mistake() {
-    let empty = "recursive enum `Shape` has no base case";
+    let empty = |name: &str| format!("recursive enum `{name}` has no base case");
     let twice = |what: &str| format!("duplicate {what} | ^");
+    // Also without JSON.
+    let no_key = "`Inner` cannot be used as a map key | help: map keys must be an integer, `bool`, `char`, `str`, or `&str`";
     for (types, wanted) in [
-        ("enum Shape {}", empty.to_string()),
-        ("enum Inner {}\nstruct Shape { a: Inner? }", empty.replace("Shape", "Inner")),
-        ("enum Shape { A(x: int, x: int), B }", twice("field `x` in `Shape.A`")),
-        ("enum Shape { A(int), B, B }", twice("variant `B` in `Shape`")),
-        ("enum Shape { A, B, B }", twice("variant `B` in `Shape`")),
+        ("enum Shape {}", vec![empty("Shape")]),
+        ("enum Inner {}\nstruct Shape { a: Inner? }", vec![empty("Inner")]),
+        ("enum Inner {}\nstruct Shape { a: [Inner: int] }", vec![no_key.to_string(), empty("Inner")]),
+        ("enum Inner {}\nstruct Shape { a: [[str: [Inner: int]?]] }", vec![no_key.to_string(), empty("Inner")]),
+        ("enum Inner { B, B }\nstruct Shape { a: [Inner: int] }", vec![twice("variant `B` in `Inner`"), no_key.to_string()]),
+        ("enum Shape { A(x: int, x: int), B }", vec![twice("field `x` in `Shape.A`")]),
+        ("enum Shape { A(int), B, B }", vec![twice("variant `B` in `Shape`")]),
+        ("enum Shape { A, B, B }", vec![twice("variant `B` in `Shape`")]),
     ] {
-        let read = "let s: Shape = json.parse(\"\") else { return }\nlook(&s)".to_string();
+        let read = "let s: Shape = json.parse(\"\") else { return }\nlook(&s)";
         for (types, main) in [
-            (format!("{types}\nfn look(s: &Shape) {{}}"), read.as_str()),
+            (format!("{types}\nfn look(s: &Shape) {{}}"), read),
             (format!("{types}\nfn write(s: &Shape) -> str {{ return json.stringify(s) }}"), ""),
             (format!("{types}\nfn write(s: &Shape) -> str {{ return json.pretty(s) }}"), ""),
         ] {
-            assert_eq!(errors(&types, main), [wanted.as_str()], "{types} {main}");
+            assert_eq!(errors(&types, main), wanted, "{types} {main}");
         }
     }
 }
