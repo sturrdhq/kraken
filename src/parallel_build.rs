@@ -793,8 +793,8 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
             if is_small { generated_names(function.text).collect() } else { names_in_loops(function.text).collect() }
         };
         let mut calls: Vec<&str> = found[file].iter().flat_map(|(_, function)| calls_of(function)).collect();
-        // A copy can call another small function, so this looks three calls deep.
-        for _ in 0..3 {
+        // A copy can call another small function, so this looks five calls deep. `random.pick` needs that many.
+        for _ in 0..5 {
             let mut names = std::mem::take(&mut calls);
             names.retain(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name));
             // Always in the same order, or the cache would never have the file.
@@ -2185,7 +2185,7 @@ mod tests {
     use super::*;
     use crate::runtime::{
         KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H,
-        KRAKEN_OS_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
+        KRAKEN_OS_H, KRAKEN_RANDOM_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TLS_H,
     };
 
     #[test]
@@ -2303,7 +2303,7 @@ mod tests {
         ];
         let std = [
             KRAKEN_MAP_H, KRAKEN_BYTES_H, KRAKEN_SYS_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_CLOCK_H, KRAKEN_EXEC_H,
-            KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H,
+            KRAKEN_SYNC_H, KRAKEN_NET_H, KRAKEN_TLS_H, KRAKEN_SQLITE_H, KRAKEN_COMPRESS_H, KRAKEN_RANDOM_H,
         ];
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
@@ -2842,6 +2842,21 @@ fn main() {
         assert_eq!(files[0], first);
         assert!(files[1].contains("extern inline __attribute__((gnu_inline)) int kr_fn_few(int v0) {"), "{}", files[1]);
         assert!(!files[1].contains("int kr_fn_many(int v0) {"), "{}", files[1]);
+    }
+
+    #[test]
+    fn copies_are_five_calls_deep() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let functions = |names: std::ops::RangeInclusive<usize>, make: fn(usize) -> String| names.map(make).collect::<String>();
+        let header = functions(0..=7, |n| format!("extern int kr_fn_call{n}(int v0);\n"));
+        let chain = functions(1..=7, |n| {
+            let body = if n == 7 { "v0".to_string() } else { format!("kr_fn_call{}(v0)", n + 1) };
+            format!("int kr_fn_call{n}(int v0) {{\n    return {body};\n}}\n")
+        });
+        let caller = format!("{start}int kr_fn_call0(int v0) {{\n    return kr_fn_call1(v0);\n}}\n");
+        let files = with_copies_to_inline(&header, &[&format!("{start}{chain}"), &caller]);
+        let is_copied = |n: &usize| files[1].contains(&format!("gnu_inline)) int kr_fn_call{n}(int v0) {{"));
+        assert_eq!((1..=7).filter(is_copied).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 
     #[test]
