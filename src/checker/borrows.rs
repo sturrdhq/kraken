@@ -281,16 +281,32 @@ impl<'a> FnChecker<'a> {
     /// True if storing `from` at `to` could leave data pointing into itself. For a parameter's data
     /// the caller would never find out: it only knows that the data was passed in. So nothing that
     /// can still change through the parameter may be stored in the same parameter.
-    pub(super) fn points_into_itself(
+    fn points_into_itself(
         &self,
         from: &BorrowEntry,
         to: &BorrowEntry,
         holders: &[Type],
         new: bool,
     ) -> bool {
-        if from.target != to.target {
-            return false;
-        }
+        from.target == to.target && self.could_point_back(from, holders, new) && !self.are_apart(from, to)
+    }
+
+    /// The path to the pointer that leads to `b`, if it is one that a parameter passed by value came with. Each of these
+    /// has an entry of its own.
+    pub(super) fn own_pointer<'b>(&self, b: &'b BorrowEntry) -> Option<&'b [String]> {
+        let is_value = self.stand_in_param(b.target).is_some_and(|p| !matches!(self.param_ty(p), Type::Ref { .. }));
+        let last_hop = b.fields.iter().position(|step| step == HOP)?;
+        (is_value && hops(&b.fields) == 1).then(|| &b.fields[..=last_hop])
+    }
+
+    /// The pointers in a parameter passed by value are separate borrows, and the caller locks each of them. Anything
+    /// further in, it can still reach another way.
+    pub(super) fn are_apart(&self, from: &BorrowEntry, to: &BorrowEntry) -> bool {
+        self.own_pointer(from).is_some_and(|pointer| !paths_overlap(pointer, &to.fields))
+    }
+
+    /// The part of `points_into_itself` that is the same for every place with the types `holders`.
+    pub(super) fn could_point_back(&self, from: &BorrowEntry, holders: &[Type], new: bool) -> bool {
         let Some(param) = self.stand_in_param(from.target) else {
             return true;
         };
@@ -316,11 +332,7 @@ impl<'a> FnChecker<'a> {
                 return false;
             }
         }
-        // The pointers in a parameter passed by value are separate borrows, and the caller locks
-        // each of them. Anything further in, it can still reach another way.
-        matches!(ty, Type::Ref { .. })
-            || hops(&from.fields) > 1
-            || paths_overlap(&from.fields[..=last_hop], &to.fields)
+        true
     }
 
     pub(super) fn report_points_into_itself(&mut self, id: VarId, span: Span) {
@@ -973,10 +985,9 @@ impl<'a> FnChecker<'a> {
             };
             let mut out = vec![from_caller];
             let holders = self.types_at_borrow(b);
-            for Stored { at, entry } in &self.vars[b.target].stored {
-                if paths_overlap(at, &b.fields)
-                    && let Some(kept) = holders.iter().find_map(|h| self.borrow_or_lock(h, entry))
-                {
+            let stored = self.vars[b.target].stored.places.iter().filter(|(at, _)| paths_overlap(at, &b.fields));
+            for entry in stored.flat_map(|(_, entries)| entries) {
+                if let Some(kept) = holders.iter().find_map(|h| self.borrow_or_lock(h, entry)) {
                     push_borrow_unique(&mut out, kept);
                 }
             }

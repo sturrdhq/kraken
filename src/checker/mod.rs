@@ -556,7 +556,7 @@ struct VarInfo {
     holds_borrows: Vec<BorrowEntry>,
     /// For a parameter's stand-in: what this function stored in the caller's data, and where. It
     /// never shrinks, because the caller can still see it after the function returns.
-    stored: Vec<Stored>,
+    stored: Stored,
     /// True if this variable has been shadowed or its branch scope ended.
     shadowed: bool,
     /// True once the block it is in has ended.
@@ -581,7 +581,7 @@ impl VarInfo {
             moved_parts: Vec::new(),
             ended_locks: Vec::new(),
             holds_borrows: Vec::new(),
-            stored: Vec::new(),
+            stored: Stored::default(),
             shadowed: false,
             gone: false,
             closing: Closing::Nothing,
@@ -596,7 +596,7 @@ impl VarInfo {
     /// Changes whenever something is added to the pointers in this variable, or to what is known about
     /// them. Nothing is ever taken away while a call is checked, so equal counts mean equal pointers.
     fn known_pointers(&self) -> (usize, usize, usize, usize, usize) {
-        let entries = || self.holds_borrows.iter().chain(self.stored.iter().map(|s| &s.entry));
+        let entries = || self.holds_borrows.iter().chain(self.stored.entries());
         let several = entries().filter(|b| b.several).count();
         let mixed = entries().filter(|b| b.came_in.is_none()).count();
         let placed: usize = entries().filter_map(|b| b.held_in.as_ref()).map(|held| held.path.len()).sum();
@@ -670,22 +670,58 @@ enum Way {
     Out,
 }
 
-/// A borrow that a function stored in the data behind one of its parameters.
-#[derive(Debug, Clone)]
+/// The borrows that a function stored in the data behind one of its parameters.
+#[derive(Debug, Clone, Default)]
 struct Stored {
-    /// The path to the data it was stored in, like `BorrowEntry::fields`.
-    at: Vec<String>,
-    entry: BorrowEntry,
+    /// Each path is there once, with at least one borrow. A path to the data they were stored in is like
+    /// `BorrowEntry::fields`.
+    places: Vec<(Vec<String>, Vec<BorrowEntry>)>,
 }
 
-fn same_stored(a: &Stored, b: &Stored) -> bool {
-    a.at == b.at && same_borrow_entry(&a.entry, &b.entry)
-}
+impl Stored {
+    fn entries(&self) -> impl Iterator<Item = &BorrowEntry> {
+        self.places.iter().flat_map(|(_, entries)| entries)
+    }
 
-fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
-    match list.iter_mut().find(|old| same_stored(old, new)) {
-        Some(old) => old.entry.add_pointers(&new.entry),
-        None => list.push(new.clone()),
+    fn at(&self, path: &[String]) -> &[BorrowEntry] {
+        self.places.iter().find(|(at, _)| at == path).map_or(&[], |(_, entries)| entries)
+    }
+
+    /// The borrows at `path`, for adding one there.
+    fn place(&mut self, path: &[String]) -> &mut Vec<BorrowEntry> {
+        let known = self.places.iter().position(|(at, _)| at == path);
+        let at = known.unwrap_or_else(|| {
+            self.places.push((path.to_vec(), Vec::new()));
+            self.places.len() - 1
+        });
+        &mut self.places[at].1
+    }
+
+    /// Adds those of `other` that point at a variable below `end`.
+    fn add_all(&mut self, other: &Self, end: VarId) {
+        for (at, entries) in &other.places {
+            let mut entries = entries.iter().filter(|b| b.target < end).peekable();
+            if entries.peek().is_some() {
+                let place = self.place(at);
+                entries.for_each(|b| push_borrow_unique(place, b.clone()));
+            }
+        }
+    }
+
+    fn keep_below(&mut self, end: VarId) {
+        self.places.iter_mut().for_each(|(_, entries)| entries.retain(|b| b.target < end));
+        self.places.retain(|(_, entries)| !entries.is_empty());
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        let has = |list: &[BorrowEntry], b: &BorrowEntry| {
+            list.iter().any(|e| same_borrow_entry(e, b) && same_pointers(e, b))
+        };
+        let same_place = |(at, entries): &(Vec<String>, Vec<BorrowEntry>)| {
+            let own = self.at(at);
+            own.len() == entries.len() && entries.iter().all(|b| has(own, b))
+        };
+        self.places.len() == other.places.len() && other.places.iter().all(same_place)
     }
 }
 
@@ -955,7 +991,7 @@ impl<'a> FnChecker<'a> {
                 moved_parts: Vec::new(),
                 ended_locks: Vec::new(),
                 holds_borrows,
-                stored: Vec::new(),
+                stored: Stored::default(),
                 shadowed: false,
             });
             checker.scopes[0].insert(p.name.name.clone(), id);
@@ -1071,7 +1107,7 @@ impl<'a> FnChecker<'a> {
             moved_parts: Vec::new(),
             ended_locks: Vec::new(),
             holds_borrows,
-            stored: Vec::new(),
+            stored: Stored::default(),
             shadowed: false,
         });
         self.scopes.last_mut().unwrap().insert(name, id);
@@ -1114,6 +1150,18 @@ struct Reached {
     /// True if this function put the pointer there, and the value leads to it. The others were already
     /// in the caller's data, or are next to a pointer that the value was made from.
     is_new: bool,
+}
+
+/// Something that a call can store in data of some type.
+struct Moved {
+    /// Where it is in the list of everything the call can reach.
+    from: usize,
+    entry: BorrowEntry,
+    is_new: bool,
+    /// True if only what is behind it can be stored, so that it only locks the way to that.
+    only_lock: bool,
+    /// See `could_point_back`. Most of them are never asked.
+    points_back: OnceCell<bool>,
 }
 
 /// An argument of a call, or the field `path` of it, that something in the call can borrow from.
@@ -1184,9 +1232,7 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
         for b in src[i].holds_borrows.iter().filter(|b| b.target < n) {
             push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
         }
-        for new in src[i].stored.iter().filter(|s| s.entry.target < n) {
-            push_stored_unique(&mut dst[i].stored, new);
-        }
+        dst[i].stored.add_all(&src[i].stored, n);
     }
 }
 
@@ -1200,14 +1246,9 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             || a[i].value_depth != b[i].value_depth
             || a[i].write_depth != b[i].write_depth
             || a[i].holds_borrows.len() != b[i].holds_borrows.len()
-            || a[i].stored.len() != b[i].stored.len()
+            || !a[i].stored.is_same(&b[i].stored)
         {
             return false;
-        }
-        for x in &b[i].stored {
-            if !a[i].stored.iter().any(|y| same_stored(y, x) && same_pointers(&y.entry, &x.entry)) {
-                return false;
-            }
         }
         for x in &b[i].holds_borrows {
             if !a[i]
