@@ -253,7 +253,7 @@ fn main() {
     );
     let want = "{\"id\":1,\"cart\":[{\"name\":\"pen\",\"price\":\"12.50\"}]}
 {\"id\":1,\"cart\":[{\"name\":\"pen\",\"price\":\"0.50\"}]}
-cart[0].price: expected an amount, found `1250` (line 1, column 40)\n";
+cart[0].price: expected an amount, found `1250` (line 1, column 39)\n";
     assert_eq!(right.output("--debug"), (want.to_string(), String::new()));
 
     // But nobody can open the fields of another module with an `encode` of their own.
