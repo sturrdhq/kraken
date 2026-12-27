@@ -1382,7 +1382,11 @@ fn the_list_of_calls_reads_only_its_table() {
     // On Linux, what finds the way back is only for programs that clean up after a crash.
     let quiet = "-Wno-unused-function";
     std::thread::scope(|s| {
-        for (name, flags) in [("fast", &["-O3"][..]), ("small", &["-Oz"]), ("checked", SANITIZE)] {
+        for (name, flags) in [
+            ("fast", &["-O3"][..]),
+            ("small", &["-Oz"]),
+            ("checked", SANITIZE),
+        ] {
             s.spawn(move || {
                 let bin = &dir.build(name, CALLS_TEST, &[flags, &[quiet]].concat());
                 let (code, out, errors) = outcome(&mut Command::new(bin), b"");
