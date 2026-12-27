@@ -975,14 +975,6 @@ impl<'a> CGenerator<'a> {
         )
     }
 
-    /// The same call, with its result in the new variable `_res` of the C type `ret_ct`.
-    fn result_of_value(&self, ty: &Type, f: &str, args: &[String], ret_ct: &str) -> String {
-        match self.is_counted(ty) {
-            true => format!("{ret_ct} _res;\n    {}", self.call_of_value(ty, f, args, "_res = ")),
-            false => self.call_of_value(ty, f, args, &format!("{ret_ct} _res = ")),
-        }
-    }
-
     /// C code for a block that owns the function value `f` of the type `ty`: it is closed at the end, also after a crash.
     fn own_value(&self, ty: &Type, f: &str) -> String {
         if self.is_counted(ty) { format!("    KR_OWN_CLOSURE({f});\n") } else { String::new() }
@@ -11836,77 +11828,22 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                     p(0)
                 )
             }
-            "std/sync::Mutex.update" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].update elem type");
+            "std/sync::Mutex.enter" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].enter elem type");
                 let m = self.mangle(&elem_ty);
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    {2}
-    kr_mutex_unlock(_b->lock);",
+    return &_b->val;",
                     p(0),
-                    self.own_value(&f.params[1].2, &format!("v{}", p(1))),
-                    self.call_of_value(&f.params[1].2, &format!("v{}", p(1)), &["&_b->val".to_string()], ""),
                 )
             }
-            "std/sync::Mutex.update_with" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].update_with elem type");
+            "std/sync::Mutex.leave" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].leave elem type");
                 let m = self.mangle(&elem_ty);
-                format!(
-                    "\
-    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
-    kr_mutex_lock(_b->lock);
-    {2}
-    kr_mutex_unlock(_b->lock);",
-                    p(0),
-                    self.own_value(&f.params[2].2, &format!("v{}", p(2))),
-                    self.call_of_value(
-                        &f.params[2].2,
-                        &format!("v{}", p(2)),
-                        &["&_b->val".to_string(), format!("v{}", p(1))],
-                        "",
-                    ),
-                )
-            }
-            "std/sync::Mutex.with_lock" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].with_lock elem type");
-                let m = self.mangle(&elem_ty);
-                format!(
-                    "\
-    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
-    kr_mutex_lock(_b->lock);
-    {2}
-    kr_mutex_unlock(_b->lock);
-    return _res;",
-                    p(0),
-                    self.own_value(&f.params[1].2, &format!("v{}", p(1))),
-                    self.result_of_value(&f.params[1].2, &format!("v{}", p(1)), &["&_b->val".to_string()], &ret_ct),
-                )
-            }
-            "std/sync::Mutex.with_lock_with" => {
-                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].with_lock_with elem type");
-                let m = self.mangle(&elem_ty);
-                format!(
-                    "\
-    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
-    kr_mutex_lock(_b->lock);
-    {2}
-    kr_mutex_unlock(_b->lock);
-    return _res;",
-                    p(0),
-                    self.own_value(&f.params[2].2, &format!("v{}", p(2))),
-                    self.result_of_value(
-                        &f.params[2].2,
-                        &format!("v{}", p(2)),
-                        &["&_b->val".to_string(), format!("v{}", p(1))],
-                        &ret_ct,
-                    ),
-                )
+                format!("    kr_mutex_unlock(((KrMBox_{m}*)(uintptr_t)v{}->f_raw)->lock);", p(0))
             }
             "std/sync::Mutex.set" => {
                 let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].set elem type");

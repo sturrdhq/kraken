@@ -2342,6 +2342,11 @@ impl<'a> FnChecker<'a> {
                 self.check_args(args);
                 return ExprInfo::error();
             }
+            if generics::RUNS_ONCE.contains(&&template[..])
+                && let Some(ExprKind::Closure(closure)) = args.last().map(|arg| &arg.value.kind)
+            {
+                self.runs_once.insert(closure.body.span);
+            }
             let sig =
                 self.function_version(&template, Some(&owner), types.as_deref(), true, args, expected, method);
             let Some(sig) = sig else {

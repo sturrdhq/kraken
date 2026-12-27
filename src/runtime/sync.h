@@ -109,19 +109,24 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
     }
 }
 
+/* Takes the lock if it is free. All that matters here is `holder`, and that whoever has the lock sees what the
+ * last one did with it. So this only has to be an "acquire", and the unlock a "release". The full order of
+ * `atomic_compare_exchange_strong` costs half as much again on ARM. */
+KR_UNUSED static bool kr_mutex_take(KrLock* l, uintptr_t me) {
+    uintptr_t nobody = 0;
+    return atomic_compare_exchange_strong_explicit(&l->holder, &nobody, me, memory_order_acquire,
+                                                   memory_order_relaxed);
+}
+
 KR_UNUSED static void kr_mutex_lock(KrMutex m) {
     uintptr_t me = kr_lock_me();
-    uintptr_t nobody = 0;
-    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, me)) {
-        kr_mutex_lock_slow(m.lock, me);
-    }
+    if (!kr_mutex_take(m.lock, me)) kr_mutex_lock_slow(m.lock, me);
     kr_crash_off(); /* the value could be half changed */
 }
 
 /* Returns false if somebody else has it. */
 KR_UNUSED static bool kr_mutex_try(KrMutex m) {
-    uintptr_t nobody = 0;
-    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, kr_lock_me())) return false;
+    if (!kr_mutex_take(m.lock, kr_lock_me())) return false;
     kr_crash_off();
     return true;
 }
@@ -158,7 +163,10 @@ KR_UNUSED static void kr_mutex_unlock(KrMutex m) {
     kr_crash_on();
     uintptr_t me = kr_lock_me();
     uintptr_t holder = me;
-    if (atomic_compare_exchange_strong(&m.lock->holder, &holder, 0)) return;
+    if (atomic_compare_exchange_strong_explicit(&m.lock->holder, &holder, 0, memory_order_release,
+                                                memory_order_relaxed)) {
+        return;
+    }
     if (holder != (me | KR_LOCK_WAITED)) kr_fatal("could not unlock");
     kr_mutex_unlock_slow(m.lock);
 }

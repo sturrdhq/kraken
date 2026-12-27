@@ -45,6 +45,13 @@ const VERSION_SIZE: usize = 500;
 pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
 
 pub(super) const WAIT_EACH: &str = "std/sync::wait_each";
+/// The methods that always call the function that they get, once, as their last argument.
+pub(super) const RUNS_ONCE: [&str; 4] = [
+    "std/sync::Mutex.update",
+    "std/sync::Mutex.update_with",
+    "std/sync::Mutex.with_lock",
+    "std/sync::Mutex.with_lock_with",
+];
 
 /// `sync.spawn` and `sync.spawn_os`, whose type parameter is all that a function gives.
 pub(super) fn starts_task(template: &str) -> bool {
@@ -2939,7 +2946,10 @@ impl<'a> FnChecker<'a> {
     fn solve_from_type(&self, decl: &FnDecl, params: &[String], expected: Option<&Type>) -> HashMap<String, Type> {
         let mut found = HashMap::new();
         let written = fn_type_of(decl);
-        if let Some(expected) = expected {
+        // A parameter `&mut fn(&mut T)` also takes a function with a name.
+        let closure = expected.and_then(Type::as_closure);
+        let function = closure.map(|(_, f)| Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() })));
+        if let Some(expected) = function.as_ref().or(expected) {
             self.fit(&written, inside_optional(&written, expected), params, &mut found);
         }
         found

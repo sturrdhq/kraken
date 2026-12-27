@@ -1225,21 +1225,40 @@ pub struct Mutex[T] {
         while true {}
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks.
-    pub fn update(&self, f: fn(&mut T)) {}
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
+    pub fn update(&self, f: &mut fn(&mut T)) {
+        f(self.enter())
+        self.leave()
+    }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
-    pub fn update_with[A](&self, arg: A, f: fn(&mut T, A)) {}
+    pub fn update_with[A](&self, arg: A, f: &mut fn(&mut T, A)) {
+        f(self.enter(), arg)
+        self.leave()
+    }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result.
-    pub fn with_lock[R](&self, f: fn(&mut T) -> R) -> R {
-        while true {}
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
+    /// `users.with_lock(|all| all.len())`. The result can't point into the value.
+    pub fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self {
+        let result = f(self.enter())
+        self.leave()
+        return result
     }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.
-    pub fn with_lock_with[A, R](&self, arg: A, f: fn(&mut T, A) -> R) -> R {
+    pub fn with_lock_with[A, R](&self, arg: A, f: &mut fn(&mut T, A) -> R) -> R from f, arg, self {
+        let result = f(self.enter(), arg)
+        self.leave()
+        return result
+    }
+
+    /// Waits for the lock, and gives the value that it guards.
+    fn enter(&self) -> &mut T {
         while true {}
     }
+
+    /// Gives the lock back.
+    fn leave(&self) {}
 
     /// Replaces the guarded value with `val` and drops the previous value after unlocking.
     pub fn set(&self, val: T) {}

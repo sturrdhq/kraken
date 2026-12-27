@@ -13,6 +13,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Lists**: `users.filter(|u| u.age > 17)`, and `map`, `find`, `any`, `all` and `count`. `filter` and `find` point into the list, and numbers are copied. A chain such as `users.filter(..).map(..)` makes one list, and none with a `for` loop or `.len()` after it. `users.sort_by(|a, b| a.age < b.age)` sorts the list, and `users.retain(|u| u.age > 17)` removes the others from it.
 - A task can run a closure: `sync.spawn(|| count(&text))`. It owns what it uses, so `text` moves into the task, and numbers are copied. `spawn1`, `spawn2` and `spawn3` still work.
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.
+- `update` and `with_lock` of a `Mutex` take a closure, too, and it can use, change and give away what is around it: `users.update(|all| all.push(user))`. `update_with` and `with_lock_with` still work, but are hardly needed any more.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
 - A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works.
@@ -22,6 +23,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
+- A `Mutex` that nobody else is using at the moment costs a third less on ARM (Apple computers and ARM servers), as much as in Rust.
 - Programs with 60 and more functions can run faster: a loop over a `Deque` takes a third of the time there, the same as in a small program. A second build of a large program after a small change takes much less time.
 - In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
 

@@ -6519,6 +6519,28 @@ impl<'a> FnLowerer<'a> {
             let flag = inside.closes_param(name, id);
             inside.scopes[0].vars.insert(name.clone(), (id, flag));
         }
+        // What it gives away is no parameter if someone else calls it. That runs it once, right after this, so nothing
+        // here closes these values any more, and the closure takes them from where they are.
+        if f.params.len() == closure.params.len() {
+            let mut owns = Vec::new();
+            for Taken { name, place } in &closure.taken {
+                let ty = self.place_type(place)?;
+                let value = self.lower_expr_move(place, None)?;
+                let value = self.coerce_if_needed(value, &ty);
+                self.consume_temp(value);
+                captured.push(value);
+                let outside = inside.new_local(name, ty.clone());
+                inside.closure.as_mut()?.captured.push(outside);
+                let own = inside.new_local(name, ty);
+                inside.emit(IrInst::CopyLocal { dst: own, src: outside });
+                owns.push((name, own));
+            }
+            // The first one closes first, as in a closure that is kept.
+            for (name, own) in owns.into_iter().rev() {
+                let flag = inside.closes_param(name, own);
+                inside.scopes[0].vars.insert(name.clone(), (own, flag));
+            }
+        }
         inside.lower_closure_body(&closure.body);
         Some(self.make_closure(inside, &captured, ty.clone()))
     }
