@@ -39,6 +39,7 @@ module.exports = grammar({
     $._format_content,
     $._long_content,
     $._long_format_content,
+    $._missing_quote,
   ],
 
   extras: ($) => [/\s/, $._line_goes_on, $.line_comment, $.block_comment],
@@ -634,7 +635,11 @@ module.exports = grammar({
     // `"text"`, or text over several lines between two `"""`.
     string: ($) =>
       choice(
-        seq('"', repeat(choice($.string_content, $.escape_sequence)), token.immediate('"')),
+        seq(
+          '"',
+          repeat(choice($.string_content, $.escape_sequence)),
+          choice(token.immediate('"'), $._missing_quote),
+        ),
         seq(
           '"""',
           repeat(choice(alias($._long_content, $.string_content), $.escape_sequence)),
@@ -648,7 +653,7 @@ module.exports = grammar({
         seq(
           'f"',
           repeat(choice(alias($._format_content, $.string_content), $._format_part)),
-          token.immediate('"'),
+          choice(token.immediate('"'), $._missing_quote),
         ),
         seq(
           'f"""',

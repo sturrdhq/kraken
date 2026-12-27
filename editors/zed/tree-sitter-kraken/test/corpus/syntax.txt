@@ -1847,3 +1847,36 @@ fn f[T, E](task: sync.Task[T fails E]) {
               (identifier)))
           (arguments
             (identifier)))))))
+
+================================================================================
+Text without its second quote ends with the line
+================================================================================
+
+fn main() {
+    let name = "Ada
+    let line = f"for {name}
+    print(line)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (string
+          (string_content)))
+      (let
+        (identifier)
+        (format_string
+          (string_content)
+          (format_value
+            (identifier))))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (identifier)))))))
