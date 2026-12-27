@@ -1,3 +1,4 @@
+{"b":2,"a":1,"last":7} 10
 true 0 true event(..)
 key 42 true false key_event(type: 3, key: 42, down: true, repeat: false, ..)
 text typed 2

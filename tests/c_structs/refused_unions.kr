@@ -1,3 +1,4 @@
+import "std/json"
 import "std/sync"
 
 extern "C" from "unions.h" {
@@ -40,4 +41,7 @@ fn main() {
     let own = Own(a: 1, inside: n)
     let _t = sync.spawn(|| own.copy().a)
     let _c = sync.channel[partly](1)
+    print(json.stringify(&Own(a: 1, inside: number(..))))
+    let read = json.parse[number]("{}") else { return }
+    print(read)
 }

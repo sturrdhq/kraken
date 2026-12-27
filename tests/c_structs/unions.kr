@@ -1,4 +1,5 @@
 import "std/c"
+import "std/json"
 
 extern "C" from "unions.h" {
     const KEY: u32
@@ -110,7 +111,14 @@ fn numbers() {
     print(w.value.i, w)
 }
 
+fn texts() {
+    let text = json.stringify(&partly(a: 1, b: 2, last: 7, ..))
+    let read = json.parse[partly](&text) else { return }
+    print(text, sum(&read))
+}
+
 fn main() {
+    texts()
     events()
     parts()
     numbers()
