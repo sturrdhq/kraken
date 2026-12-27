@@ -22,7 +22,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::names::without_impls;
-use crate::objects::{Binary, Place};
+use crate::objects::{self, Binary};
 use crate::parallel_build::Sha256;
 use crate::span::{SourceFile, Span};
 
@@ -37,8 +37,6 @@ pub struct Caller {
     pub name: String,
     /// Where its calls are. The first one has the number 1.
     pub calls: Vec<Span>,
-    /// It has a table with the places of its checks, `kr_at_` and the C name.
-    pub has_checks: bool,
 }
 
 /// What the compiler knows about the program.
@@ -91,16 +89,14 @@ struct Function {
     pieces: Vec<Piece>,
 }
 
-/// The calls that led somewhere, the innermost first: the function that has the call, and its number.
+/// The calls that led somewhere, the innermost first: the function that has the call, and its number. A function without
+/// a name stands for others that nobody knows.
 type Calls = Vec<(usize, u32)>;
 
 #[derive(Debug, PartialEq)]
 struct Piece {
     end: u32,
     calls: Calls,
-    /// For a call of a function that says why the program crashes: the other functions that the crash can be in. The
-    /// check that failed knows which one it is.
-    maybe: Vec<Calls>,
 }
 
 /// Many calls are of these, and a crash never comes out of them. If the stack ends there, the list has the name of the
@@ -118,10 +114,19 @@ impl Pieces {
         let lines: Vec<&str> = c.split('\n').collect();
         let mut out = Self::default();
         let mut numbers: HashMap<String, usize> = HashMap::new();
-        let mut calls_of = |places: &[Place], names: &mut Vec<String>| {
+        let mut calls_of = |piece: &objects::Piece, names: &mut Vec<String>| -> Calls {
             let mut calls = Calls::new();
-            for place in places {
+            for (i, place) in piece.places.iter().enumerate() {
                 let Some(name) = kraken_function(place.function) else { continue };
+                // clang has made one call out of several, and only knows a function that all of them are in. The line
+                // can also be that of the function, and then the column is 0. The column can also be one from before.
+                if i == 0 && (place.line == 0 || (place.col == 0 && piece.callee.is_some())) {
+                    let gap = *numbers.entry(String::new()).or_insert_with(|| {
+                        names.push(String::new());
+                        names.len() - 1
+                    });
+                    calls.push((gap, 0));
+                }
                 let line = lines.get((place.line as usize).wrapping_sub(1)).copied().unwrap_or("");
                 let number = number_before(line, place.col);
                 let name = match numbers.get(name) {
@@ -149,25 +154,18 @@ impl Pieces {
                 // clang can move code that seldom runs into a function like `kr_fn_run.cold.1`, and call that. Then the
                 // places are in that function already.
                 let is_moved = piece.callee.is_some_and(|name| name.contains(".cold"));
-                let calls = calls_of(if is_moved { &[] } else { &piece.places }, &mut out.names);
-                let mut maybe: Vec<Calls> = Vec::new();
-                if piece.callee.is_some_and(|name| name.starts_with("kr_panic") || name.starts_with("kr_rt_panic")) {
-                    let is_kraken = |places: &&Vec<Place>| kraken_function(places[0].function).is_some();
-                    maybe.extend(piece.maybe.iter().filter(is_kraken).map(|places| calls_of(places, &mut out.names)));
-                    maybe.sort_unstable();
-                    maybe.dedup();
-                }
+                let calls = if is_moved { Calls::new() } else { calls_of(piece, &mut out.names) };
                 // Without a piece, the list has the name of the function anyway.
                 let says_nothing = match calls[..] {
                     [] => own.is_none(),
-                    [(name, 0)] => Some(out.names[name].as_str()) == own && maybe.is_empty(),
+                    [(name, 0)] => Some(out.names[name].as_str()) == own,
                     _ => false,
                 };
                 let end = u32::try_from(piece.end).ok()?;
                 match pieces.last_mut() {
                     Some(last) if !function.is_exact && last.calls == calls => last.end = end,
                     _ if function.is_exact && says_nothing => {}
-                    _ => pieces.push(Piece { end, calls, maybe }),
+                    _ => pieces.push(Piece { end, calls }),
                 }
             }
             if own.is_some() || pieces.iter().any(|piece| !piece.calls.is_empty()) {
@@ -191,11 +189,8 @@ impl Pieces {
             out += &format!("f {} {} {is_exact} {}\n", function.name, function.size, function.first_call);
             for piece in &function.pieces {
                 out += &piece.end.to_string();
-                for (i, calls) in std::iter::once(&piece.calls).chain(&piece.maybe).enumerate() {
-                    out += if i > 0 { " |" } else { "" };
-                    for (name, number) in calls {
-                        out += &format!(" {name}:{number}");
-                    }
+                for (name, number) in &piece.calls {
+                    out += &format!(" {name}:{number}");
                 }
                 out.push('\n');
             }
@@ -219,21 +214,19 @@ impl Pieces {
                     let (name, number) = word.split_once(':')?;
                     Some((name.parse().ok()?, number.parse().ok()?))
                 };
-                let calls = |part: &str| part.split_whitespace().map(call).collect::<Option<Calls>>();
-                let mut all = rest.split('|').map(calls).collect::<Option<Vec<Calls>>>()?;
-                let piece = Piece { end: end.parse().ok()?, calls: all.remove(0), maybe: all };
+                let calls = rest.split_whitespace().map(call).collect::<Option<Calls>>()?;
+                let piece = Piece { end: end.parse().ok()?, calls };
                 out.functions.last_mut()?.pieces.push(piece);
             }
         }
-        let is_known = |calls: &Calls| calls.iter().all(|(name, _)| *name < out.names.len());
-        let is_right = |piece: &Piece| is_known(&piece.calls) && piece.maybe.iter().all(is_known);
+        let is_right = |piece: &Piece| piece.calls.iter().all(|(name, _)| *name < out.names.len());
         out.functions.iter().all(|f| f.name < out.names.len() && f.pieces.iter().all(is_right)).then_some(out)
     }
 }
 
 /// In front of the table. The runtime looks for it.
 const START: &[u8; 8] = b"krcalls1";
-const HEAD: usize = START.len() + 8;
+const HEAD: usize = START.len() + 4;
 /// Each instruction starts at a multiple of this, so the table counts in steps of it.
 const STEP: usize = if cfg!(target_arch = "aarch64") { 4 } else { 1 };
 /// The section of the program with the table.
@@ -242,26 +235,21 @@ const SECTION_ON_LINUX: &str = "kr_calls";
 
 /// What goes into the program:
 ///
-/// - `START`, the count of functions and the count of functions with checks, in 4 bytes each.
+/// - `START`, and the count of functions in 4 bytes.
 /// - For each function 8 bytes, in the order of their addresses: where it starts, counted from the start of the table,
 ///   and where its pieces are in the table.
-/// - For each function with checks the same: where the places of its checks start, and where its name is. If each crash
-///   knows its function without that, there are none.
 /// - The names, the calls and the pieces. Everything here is a list of small numbers, each with seven bits in a byte.
 ///   To keep them small, a place is the distance back to it, or 0 if there is none.
 ///   - A name: the place of the name of its file, and the text with a 0 at the end.
-///   - A call: the place of the name, the line, the column, and the place of the call that is next.
+///   - A call: the place of the name, the line, the column, and the place of the call that is next. Without a name, it
+///     says that functions are missing here.
 ///   - The pieces of a function: its size, the place of its name, and 0 if they are not exact. If they are, 1 more than
-///     the end of its first call. Then for each piece, how much further it ends, and twice what `call_after` says about
-///     its innermost call, or 0. If the crash can be in several functions, it is 1 more, and after it come their count
-///     and the place of the innermost call for each. If one of them is there twice, nobody knows how it was called, so
-///     the calls that are the same for all come after a call without a name. A 0 is at the end.
+///     the end of its first call. Then for each piece, how much further it ends, and what `call_after` says about its
+///     innermost call. A 0 is at the end.
 pub struct Table {
     bytes: Vec<u8>,
     /// The names for the linker, each with the place of its pieces.
     functions: Vec<(String, u32)>,
-    /// The same for the places of the checks, each with the place of the name.
-    checks: Vec<(String, u32)>,
 }
 
 fn put(out: &mut Vec<u8>, mut n: usize) {
@@ -331,9 +319,13 @@ impl Writer<'_> {
     }
 
     /// The place of the last one, which is the innermost.
-    fn calls(&mut self, calls: &[(&Caller, usize, u32)]) -> usize {
+    fn calls(&mut self, calls: &[(Option<(&Caller, usize)>, u32)]) -> usize {
         let mut next = 0;
-        for (caller, number, call) in calls.iter().rev() {
+        for (function, call) in calls.iter().rev() {
+            let Some((caller, number)) = function else {
+                next = self.call(0, 0, 0, next);
+                continue;
+            };
             let place = (*call as usize).checked_sub(1).and_then(|i| self.place(*caller.calls.get(i)?));
             let (_, line, col) = place.unwrap_or((0, 0, 0));
             let name = self.name(caller, *number);
@@ -354,13 +346,6 @@ impl Writer<'_> {
         self.calls.insert((name, line, col, next), at);
         at
     }
-
-    /// One of several functions that a crash can be in. `after` are the calls that all of them have.
-    fn unclear(&mut self, (caller, number): (&Caller, usize), after: usize) -> usize {
-        let gap = self.call(0, 0, 0, after);
-        let name = self.name(caller, number);
-        self.call(name, 0, 0, gap)
-    }
 }
 
 /// The name of a function as a reader knows it: `json.decode` for `json::decode`.
@@ -373,15 +358,9 @@ impl Table {
         let Known { callers, sources } = known;
         let numbers: HashMap<&str, usize> = callers.iter().enumerate().map(|(i, caller)| (caller.c_name.as_str(), i)).collect();
         let count: usize = objects.iter().map(|object| object.functions.len()).sum();
-        let is_unclear = |function: &Function| function.pieces.iter().any(|piece| !piece.maybe.is_empty());
-        let has_unclear = objects.iter().flat_map(|object| &object.functions).any(is_unclear);
-        let with_checks: Vec<usize> =
-            (0..callers.len()).filter(|i| has_unclear && callers[*i].has_checks).collect();
         let mut out = START.to_vec();
-        out.resize(HEAD + (count + with_checks.len()) * 8, 0);
+        out.resize(HEAD + count * 8, 0);
         let mut writer = Writer { out, sources, files: HashMap::new(), names: HashMap::new(), calls: HashMap::new() };
-        let name = |i: usize| (format!("kr_at_{}", callers[i].c_name), writer.name(&callers[i], i) as u32);
-        let checks = with_checks.into_iter().map(name).collect();
         let mut functions = Vec::with_capacity(count);
         for object in objects {
             let known: Vec<Option<usize>> = object.names.iter().map(|name| numbers.get(name.as_str()).copied()).collect();
@@ -390,23 +369,15 @@ impl Table {
                 let own = own.map_or(0, |i| writer.name(&callers[*i], *i));
                 let mut pieces = Vec::new();
                 for piece in &function.pieces {
-                    let known_ones = |calls: &Calls| -> Vec<(&Caller, usize, u32)> {
-                        calls.iter().filter_map(|(name, call)| known[*name].map(|i| (&callers[i], i, *call))).collect()
-                    };
-                    let calls = writer.calls(&known_ones(&piece.calls));
+                    let calls = piece.calls.iter().filter_map(|(name, call)| match known[*name] {
+                        Some(i) => Some((Some((&callers[i], i)), *call)),
+                        None => object.names[*name].is_empty().then_some((None, 0)),
+                    });
+                    let calls = writer.calls(&calls.collect::<Vec<_>>());
                     if calls == 0 && function.is_exact && own == 0 {
                         continue;
                     }
-                    let mut maybe: Vec<(usize, usize)> = Vec::new();
-                    for one in &piece.maybe {
-                        let one = known_ones(one);
-                        let Some((caller, number, _)) = one.first() else { continue };
-                        match maybe.iter_mut().find(|(other, _)| other == number) {
-                            Some((_, place)) => *place = writer.unclear((caller, *number), calls),
-                            None => maybe.push((*number, writer.calls(&one))),
-                        }
-                    }
-                    pieces.push((piece.end as usize / STEP, calls, maybe));
+                    pieces.push((piece.end as usize / STEP, calls));
                 }
                 let (at, out) = (writer.out.len(), &mut writer.out);
                 functions.push((object.names[function.name].clone(), at as u32));
@@ -414,31 +385,27 @@ impl Table {
                 put(out, if own > 0 { at - own } else { 0 });
                 put(out, if function.is_exact { function.first_call as usize / STEP + 1 } else { 0 });
                 let (mut last_end, mut last_call) = (0, at);
-                for (end, calls, maybe) in pieces {
+                for (end, calls) in pieces {
                     put(out, end - last_end);
-                    put(out, call_after(last_call, calls) * 2 + usize::from(!maybe.is_empty()));
+                    put(out, call_after(last_call, calls));
                     last_end = end;
                     last_call = if calls > 0 { calls } else { last_call };
-                    if !maybe.is_empty() {
-                        put(out, maybe.len());
-                        for (_, place) in maybe {
-                            put(out, at - place);
-                        }
-                    }
                 }
                 out.push(0);
             }
         }
-        Self { bytes: writer.out, functions, checks }
+        Self { bytes: writer.out, functions }
     }
 
     /// Gives the table to the linker, which needs a file for that.
     pub fn link(self, file: &Path, command: &mut Command) -> Option<Self> {
         if cfg!(target_os = "macos") {
             fs::write(file, &self.bytes).ok()?;
-            let mut arg = std::ffi::OsString::from(format!("-Wl,-sectcreate,__TEXT,{SECTION},"));
-            arg.push(file);
-            command.arg(arg);
+            // `-Wl,` would split a path with a comma in it.
+            for word in ["-sectcreate", "__TEXT", SECTION] {
+                command.args(["-Xlinker", word]);
+            }
+            command.arg("-Xlinker").arg(file);
         } else {
             fs::write(file, elf_with(&self.bytes)).ok()?;
             command.arg(file);
@@ -456,22 +423,18 @@ impl Table {
         let (place, table) = binary.section(section)?;
         let addresses = binary.addresses();
         // What isn't used is not in the program.
-        let sorted = |all: &[(String, u32)]| -> Option<Vec<(i32, u32)>> {
-            let found = all.iter().filter_map(|(name, place)| Some((addresses.get(name.as_str())?, *place)));
-            let start = |addr: &u64| i32::try_from(addr.wrapping_sub(table) as i64).ok();
-            let mut found = found.map(|(addr, place)| Some((start(addr)?, place))).collect::<Option<Vec<_>>>()?;
-            found.sort_unstable();
-            Some(found)
-        };
-        let (functions, checks) = (sorted(&self.functions)?, sorted(&self.checks)?);
-        let mut new: Vec<u8> = [functions.len(), checks.len()].iter().flat_map(|n| (*n as u32).to_le_bytes()).collect();
-        for (start, place) in functions.iter().chain(&checks) {
+        let found = self.functions.iter().filter_map(|(name, place)| Some((addresses.get(name.as_str())?, *place)));
+        let start = |addr: &u64| i32::try_from(addr.wrapping_sub(table) as i64).ok();
+        let mut functions = found.map(|(addr, place)| Some((start(addr)?, place))).collect::<Option<Vec<_>>>()?;
+        functions.sort_unstable();
+        let mut new = (functions.len() as u32).to_le_bytes().to_vec();
+        for (start, place) in functions {
             new.extend(start.to_le_bytes());
             new.extend(place.to_le_bytes());
         }
         let at = place.start + START.len();
         let mut data = binary.into_data();
-        if place.len() < HEAD + (self.functions.len() + self.checks.len()) * 8 || data.get(place.start..at)? != START {
+        if place.len() < HEAD + self.functions.len() * 8 || data.get(place.start..at)? != START {
             return None;
         }
         data[at..at + new.len()].copy_from_slice(&new);
@@ -615,7 +578,7 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         let caller = |name: &str, call: &str| {
             let at = SOURCE.find(call).unwrap();
             let calls = vec![Span::new(at, at + 1)];
-            Caller { c_name: format!("kr_fn_{name}"), name: name.to_string(), calls, has_checks: false }
+            Caller { c_name: format!("kr_fn_{name}"), name: name.to_string(), calls }
         };
         vec![caller("ask", "ask"), caller("third", "ask"), caller("second", "third() }"),
             caller("first", "second() }"), caller("by_value", "first")]
@@ -650,11 +613,12 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         let folder = Folder::new("text");
         for system in ["arm64-apple-macosx", "x86_64-linux-gnu"] {
             let mut pieces = Pieces::read(&folder.compile(system), CODE).unwrap();
-            pieces.functions[0].pieces.push(Piece { end: 900, calls: vec![], maybe: vec![vec![(0, 1), (1, 0)], vec![]] });
+            pieces.functions[0].pieces.push(Piece { end: 900, calls: vec![(0, 1), (1, 0)] });
+            pieces.functions[0].pieces.push(Piece { end: 910, calls: vec![] });
             let text = pieces.to_text();
             assert_eq!(Pieces::from_text(&text).unwrap(), pieces, "{system}");
             for wrong in [&text[..text.len() - 1], &text[..text.len() / 2], "", "4 0:0\nend\n", "f 0 9 1 0\nend\n",
-                "n a\nf 0 9 1\nend\n", "n a\nf 0 9 1 0\n4 1:0\nend\n", "n a\nf 0 9 1 0\n4 0:0 | 1:0\nend\n"]
+                "n a\nf 0 9 1\nend\n", "n a\nf 0 9 1 0\n4 1:0\nend\n"]
             {
                 assert_eq!(Pieces::from_text(wrong), None, "{wrong}");
             }
@@ -692,8 +656,7 @@ int helper(int x) { return kr_fn_first(x) + 1; }
             }
             end += more * STEP;
             let what = next(&mut at);
-            assert_eq!(what % 2, 0);
-            call = if what % 4 > 0 { call + what / 4 } else { call - what / 4 };
+            call = if what % 2 > 0 { call + what / 2 } else { call - what / 2 };
             let is_here = if first > 0 { end as i64 == from - function + 1 } else { end as i64 > from - function };
             if is_here {
                 break;

@@ -44,6 +44,9 @@ extern const uint8_t kr_calls_end[] __attribute__((weak, visibility("hidden")));
 #endif
 #endif
 
+/* In front of the functions in the table. */
+#define KR_CALLS_HEAD 12u
+
 /* So many are shown from the start of the list, and from its end. The rest is only counted. */
 #define KR_CALLS_SHOWN 16u
 
@@ -58,7 +61,7 @@ typedef struct KrCallList {
     const uint8_t* table;
     uint32_t size;
     size_t shown;
-    const void* at;              /* the place of the check that failed, or NULL if the message has none */
+    bool has_place;              /* the message says where the crash is */
     KrCall now;                  /* the last one, until another one comes */
     KrCall last[KR_CALLS_SHOWN]; /* the last ones that aren't shown yet, in a circle */
     size_t waiting;
@@ -135,7 +138,7 @@ static void kr_calls_line(KrCallList* l, const KrCall* c) {
         return;
     }
     bool is_first = l->shown++ == 0;
-    if (is_first && c->line > 0 && l->at == NULL) {
+    if (is_first && c->line > 0 && !l->has_place) {
         kr_calls_text(l, "  --> ");
         kr_calls_place(l, c);
         kr_calls_byte(l, '\n');
@@ -179,26 +182,15 @@ static void kr_calls_add(KrCallList* l, KrCall c) {
     now->times = 1;
 }
 
-/* The last of `count` addresses in the table that is not after `address`, or `count`. `first` is where they start. */
-static uint32_t kr_calls_find(const KrCallList* l, uint32_t first, uint32_t count, int64_t address) {
+/* The last of the `count` functions in the table that doesn't start after `address`, or `count`. */
+static uint32_t kr_calls_find(const KrCallList* l, uint32_t count, int64_t address) {
     uint32_t low = 0, high = count;
     while (low < high) {
         uint32_t middle = low + (high - low) / 2u;
-        if ((int32_t)kr_calls_u32(l, first + 8u * (uint64_t)middle) <= address) low = middle + 1u;
+        if ((int32_t)kr_calls_u32(l, KR_CALLS_HEAD + 8u * (uint64_t)middle) <= address) low = middle + 1u;
         else high = middle;
     }
     return low > 0 ? low - 1u : count;
-}
-
-#define KR_CALLS_HEAD 16u
-
-/* The name of the function with the check that failed, or 0. */
-static uint32_t kr_calls_name_of_check(const KrCallList* l) {
-    uint32_t functions = kr_calls_u32(l, 8), checks = kr_calls_u32(l, 12);
-    if (l->at == NULL || functions > l->size / 8u) return 0;
-    uint32_t first = KR_CALLS_HEAD + functions * 8u;
-    uint32_t i = kr_calls_find(l, first, checks, (int64_t)(uintptr_t)l->at - (int64_t)(uintptr_t)l->table);
-    return i < checks ? kr_calls_u32(l, first + 8u * (uint64_t)i + 4u) : 0;
 }
 
 static void kr_calls_chain(KrCallList* l, uint32_t call) {
@@ -213,27 +205,6 @@ static void kr_calls_chain(KrCallList* l, uint32_t call) {
     }
 }
 
-/* clang has put equal calls from several functions together, and `call` is what they have in common. The others are
- * at `at`, in the pieces from `pieces` on. The check that failed says which one it is. */
-static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at, uint32_t pieces) {
-    uint32_t name = l->now.times == 0 ? kr_calls_name_of_check(l) : 0, peek = call;
-    if (name == 0 || kr_calls_back(l, &peek, call) == name) {
-        kr_calls_chain(l, call);
-        return;
-    }
-    for (uint32_t left = kr_calls_next(l, &at); left > 0 && at < l->size; left--) {
-        uint32_t one = kr_calls_back(l, &at, pieces);
-        peek = one;
-        if (kr_calls_back(l, &peek, one) == name) {
-            kr_calls_chain(l, one);
-            return;
-        }
-    }
-    kr_calls_add(l, (KrCall){.name = name});
-    kr_calls_add(l, (KrCall){.name = 0});
-    kr_calls_chain(l, call);
-}
-
 /* The table counts in instructions, or in bytes if those can start anywhere. */
 #if defined(__aarch64__)
 #define KR_CALLS_STEP 4u
@@ -246,11 +217,11 @@ static void kr_calls_unclear(KrCallList* l, uint32_t call, uint32_t at, uint32_t
 #define KR_HAS_CALLED (UINT32_MAX - 1u)
 
 /* Adds the functions for the machine code at `pc`: the one that it was written in, and those that clang put that
- * one into. After a call, `pc` is the place where the function goes on. Returns how far `pc` is from the start of the
- * function, or one of the two above. */
+ * one into. After a call, `pc` is the place where the function goes on. Returns how far `pc` is from the start of
+ * the function, or one of the two above. */
 static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
     int64_t from = (int64_t)(pc - (is_after_call ? 1u : 0u)) - (int64_t)(uintptr_t)l->table;
-    uint32_t count = kr_calls_u32(l, 8), i = kr_calls_find(l, KR_CALLS_HEAD, count, from);
+    uint32_t count = kr_calls_u32(l, 8), i = kr_calls_find(l, count, from);
     if (i >= count) return KR_UNKNOWN;
     uint64_t entry = KR_CALLS_HEAD + 8u * (uint64_t)i;
     uint64_t far = (uint64_t)(from - (int32_t)kr_calls_u32(l, entry));
@@ -261,27 +232,20 @@ static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
     if (far >= size) return KR_UNKNOWN;
     /* A piece ends after its last byte. */
     uint32_t offset = (uint32_t)(far / KR_CALLS_STEP), end = 0, call = 0, last = pieces;
-    bool is_unclear = false, has_passed = false;
+    bool has_passed = false;
     for (uint32_t more; (more = kr_calls_next(l, &at)) > 0; has_passed = true) {
         uint32_t what = kr_calls_next(l, &at);
-        is_unclear = what & 1u;
         /* How far this call is from the one before, and in which direction. */
-        uint32_t move = what / 4u;
-        call = what < 2u ? 0 : what & 2u ? last + move : last - move;
+        uint32_t move = what / 2u;
+        call = what == 0 ? 0 : what & 1u ? last + move : last - move;
         if (call > 0) last = call;
         end += more;
         if (end > offset) break;
-        for (uint32_t left = is_unclear ? kr_calls_next(l, &at) : 0; left > 0 && at < l->size; left--) {
-            (void)kr_calls_next(l, &at);
-        }
         call = 0;
-        is_unclear = false;
     }
     /* If no call ends here, this is where the stack was full. */
     if (first > 0 && !(is_after_call && end == offset + 1u)) {
         if (name > 0) kr_calls_add(l, (KrCall){.name = name});
-    } else if (is_unclear) {
-        kr_calls_unclear(l, call, at, pieces);
     } else {
         kr_calls_chain(l, call);
     }
@@ -289,13 +253,13 @@ static uint32_t kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
     return has_called ? KR_HAS_CALLED : (uint32_t)far;
 }
 
-static bool kr_calls_begin(KrCallList* l, const void* at) {
+static bool kr_calls_begin(KrCallList* l, bool has_place) {
     /* As numbers, because clang takes two arrays for different places. */
     uintptr_t size = (uintptr_t)kr_calls_end - (uintptr_t)kr_calls_start;
     if (size < KR_CALLS_HEAD || size > INT32_MAX || memcmp(kr_calls_start, "krcalls1", 8) != 0) return false;
     l->table = kr_calls_start;
     l->size = (uint32_t)size;
-    l->at = at;
+    l->has_place = has_place;
     l->now.times = 0;
     l->shown = l->waiting = l->used = 0;
     return true;
@@ -333,9 +297,9 @@ static void kr_calls_walk(KrCallList* l, uintptr_t frame, uintptr_t stack_end) {
     }
 }
 
-KR_LISTS void kr_calls_list(const void* at, uintptr_t stack_end) {
+KR_LISTS void kr_calls_list(bool has_place, uintptr_t stack_end) {
     KrCallList l;
-    if (!kr_calls_begin(&l, at)) return;
+    if (!kr_calls_begin(&l, has_place)) return;
     kr_calls_walk(&l, (uintptr_t)__builtin_frame_address(0), stack_end);
     kr_calls_finish(&l);
 }
@@ -343,7 +307,7 @@ KR_LISTS void kr_calls_list(const void* at, uintptr_t stack_end) {
 /* The stack is full, and `context` says where. */
 KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
     KrCallList l;
-    if (!kr_calls_begin(&l, NULL)) return;
+    if (!kr_calls_begin(&l, false)) return;
     const ucontext_t* c = (const ucontext_t*)context;
 #if defined(__aarch64__)
     uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(c->uc_mcontext->__ss);
@@ -381,10 +345,10 @@ static _Unwind_Reason_Code kr_calls_step(struct _Unwind_Context* at, void* list)
 }
 #endif
 
-KR_LISTS void kr_calls_list(const void* at, uintptr_t stack_end) {
+KR_LISTS void kr_calls_list(bool has_place, uintptr_t stack_end) {
     (void)stack_end;
     KrCallList l;
-    if (!kr_calls_begin(&l, at)) return;
+    if (!kr_calls_begin(&l, has_place)) return;
 #if defined(KR_CLEANS_UP)
     _Unwind_Backtrace(kr_calls_step, &l);
 #elif defined(__GLIBC__)
@@ -414,7 +378,7 @@ KR_LISTS void kr_calls_list_overflow(const void* context, uintptr_t stack_end) {
     if (pc < (uintptr_t)__executable_start || pc >= (uintptr_t)__etext) return;
 #endif
     (void)context;
-    kr_calls_list(NULL, stack_end);
+    kr_calls_list(false, stack_end);
 }
 
 #endif

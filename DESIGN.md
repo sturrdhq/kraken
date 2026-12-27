@@ -54,7 +54,7 @@ let ratio: f64 = 0.5
   - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
   - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
-  - **String literals**: `"hello"` always has type `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). To allocate an owned, mutable `str`, write `str("hello")` (or `"hello".copy()`).
+  - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [Text in quotes as a `str`](#text-in-quotes-as-a-str).
 - **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
@@ -144,6 +144,7 @@ when args[1] {
 ```
 
 - It works for numbers, text, characters, `bool` and enums, also with a line break around the `|`.
+- **Pointers and optionals make no difference to the arms.** They are compared with the value itself, so `5 { .. }` works for an `int`, a `&int`, an `int?` and a `&int?`, and `"Ada" { .. }` for a `str?`. `none { .. }` is there if the value is `none`. `true`, `false` and `none` are all there is for a `bool?`.
 - If one side names a field, every side needs the same names with the same types.
 - The same value can't be there twice, and `_` stands alone, because it matches everything.
 
@@ -231,6 +232,12 @@ struct Tree {
   let mut scores: [&str: int] = [:]
   ```
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
+  - `map.get_or_insert(key, value) -> &mut V` borrows the value of a key, and puts `value` in first if the map doesn't have the key. It searches only once:
+    ```kraken
+    *counts.get_or_insert(word, 0) += 1
+    groups.get_or_insert(name, []).push(user)
+    ```
+    With `str` keys, it takes a `&str` or a `str` that you keep, and the text is only copied if the key is new. `value` is always worked out, and it is dropped if the map has the key already. As with every `&mut`, the map can't change while the result is in use.
   - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
   - A loop goes over a map with `for key, value in &map` (Section 6). It reads the hash table from start to end, so **the order is random and changes from run to run**. For entries in order of their keys, use `BTreeMap` from `std/collections`.
   - `map.next_key(&mut at) -> &K?` gives the keys one by one, for an iterator over a map of your own. `at` is a `usize` that starts at 0 and says how far it got. The map is only locked by the keys that are still in use, but if it changes in between, keys can come twice or not at all.
@@ -245,6 +252,36 @@ struct Tree {
 - **`str`**: Owns its UTF-8 bytes and frees them automatically when the owning variable's block ends. Borrows cleanly as `&str` via `&s`.
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
+
+### Text in Quotes as a `str`
+A text in quotes works wherever a `str` is needed. There, `"Ada"` means `str("Ada")`:
+
+```kraken
+struct User { name: str, nick: str?, tags: [str] }
+
+fn title(user: &User) -> str {
+    if user.tags.is_empty() { return "guest" }
+    return user.tags[0].copy()
+}
+
+fn main() {
+    let mut user = User(name: "Ada", nick: "A", tags: ["admin"])
+    user.tags.push("editor")
+    user.name = "Ada Lovelace"
+    let shown = user.nick else "no nickname"
+    let ages: [str: int] = ["Ada": 36]
+    print(user.name, user.tags, shown, ages) // Ada Lovelace ["admin", "editor"] A {"Ada": 36}
+    print(title(&User(name: "Bo", nick: none, tags: []))) // guest
+}
+```
+
+- **Where:** arguments, fields, enum values, `let x: str = ..` and other assignments, `return`, `fail`, `push`, the items of a list, the keys and values of a map, the value after `else`, and every branch of `? :`, `if` and `when`. A `str?` and a `T!E` work too, and so does text over several lines (`"""`).
+- **Only for a text written in quotes in that place.** A variable or a constant with a `&str` still needs `str(name)`. That makes a copy, and a copy of a text always shows in the code.
+- **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
+- **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
+- **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is in the program. Only `names == ["Ada"]` makes the list first.
+- **A `&&str` works too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
+- `str("Ada")` still works everywhere, and gives the same program.
 
 ### Text Over Several Lines (`"""`)
 ```kraken
@@ -802,7 +839,8 @@ kraken panic: list index out of bounds: index 5, len 2
   - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way.
   - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
   - The list needs no memory, so it also works if there is none left or if the stack is full.
-  - While nothing panics, it costs no time: the machine code is the same with and without it. The program has a table with the places of the calls and about 3.5 KB of code to read it.
+  - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
+  - While nothing panics, it costs no time. The program has a table with the places of the calls and about 3 KB of code to read it.
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
 - **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task and of `catch_panic`, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
@@ -1338,7 +1376,7 @@ Every Kraken allocation has a statically known byte size at `free` and `realloc`
 - Small allocations up to 512 bytes are served in 16-byte-aligned size classes from 256 KiB thread-local slabs and free lists with zero per-object header overhead.
 - Allocations above 512 bytes go directly to the system allocator.
 - **Memory retention note**: Freed small blocks go on the current thread's size-class free lists for immediate reuse rather than back to the operating system.
-- **Threads**: A block can be freed on any thread. Each thread keeps at most two batches of free blocks per size (a batch is up to 256 blocks or 16 KiB) and moves older ones to lists that all threads share. Threads take blocks from the shared lists before they use new memory, so memory stays flat when one thread allocates and another frees. A lock is only needed when a batch moves. A thread that ends gives everything it holds to the shared lists.
+- **Threads**: A block can be freed on any thread. Each thread keeps at most two batches of free blocks per size (a batch is up to 256 blocks or 16 KiB) and moves older ones to a place of its own. There are 32 places, and with more threads than that, some share one. When a thread has no free block of a size left, it takes a batch from its own place, the newest one first. After that come the blocks of ended threads, then the oldest batch in the place of another thread, and only then new memory. So threads get back the blocks that are still in the cache of their processor, and memory stays flat when one thread allocates and another frees. A lock is only needed when a batch moves. A thread that ends gives the blocks it holds to a list for all threads. The batches in its place stay there, for other threads and for the next one that gets the place.
 - **Diagnostic build modes**:
   - `-DKR_PLAIN_MALLOC` (also enabled automatically under the address, thread, memory and leak sanitizers): forwards every allocation directly to system `malloc`/`calloc`/`realloc`/`free` for external leak checkers and sanitizers.
   - `-DKR_CHECK_ALLOC_SIZE`: wraps every allocation with a checked header and aborts immediately if any `free` or `realloc` passes a mismatched size.
@@ -1399,6 +1437,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for i in 0..n` | the next number |
 | `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
 | `for x in &mut list` | a `&mut T` |
+| `for i, x in list` | the number of the item, from 0, and the item |
 | `for k in &map` | the key: a `&K`, a `&str` for `str` keys, or a copy |
 | `for k, v in &map` | the key and the value |
 | `for k, v in &mut map` | the key, and a `&mut V` |
@@ -1410,6 +1449,21 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 - **Map entries come in random order,** see Section 3.
 - **Keys can't be changed,** so `for k in &mut map` is an error. So is `for c in &mut text`, because characters take up different amounts of space.
 - **`_` leaves a name out:** `for _, v in &map`.
+- **With two names, the first one is the number of the item**, except for a map, where it is the key. That goes for lists, parts of lists, arrays, `text.lines()`, `text.split(",")` and your own iterators, also with `&` and `&mut`:
+
+  ```kraken
+  fn main() {
+      let names = [str("Ada"), str("Bo")]
+      let points = [7, 9]
+      for i, name in names { print(i + 1, name, points[i]) }
+  }
+  ```
+
+  - `i` is a `usize`, as in `for i in 0..names.len()`, because that is what `len()` gives. So `i < names.len()` and `points[i]` work as they are. For an `int`, write `i as int`.
+  - It counts every item, also the ones that `continue` skips.
+  - It costs nothing: it is the number that the loop has anyway. `names[i]` isn't checked again, and for other lists, one check in front of the loop is mostly enough.
+  - Text has one name, the character. A number could be the number of the character or its place in bytes, and those are different as soon as there is an `é`.
+  - An iterator whose items have a `key` and a `value`, such as `tree.iter()` of a `BTreeMap`, has one name too: `for entry in tree.iter()`, and then `entry.key`. Everybody would take the first of two names for the key.
 
 **Your own iterators.** Any type with a `fn next(&mut self) -> T?` works in a `for` loop:
 
@@ -1577,7 +1631,7 @@ fn main() {
       +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
 
-**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
+**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That makes the code of most programs less than 0.3 % larger, and 0.6 % in a very large one. They run no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. The notes themselves don't go into the program.
 
 ### Version Numbers
 
@@ -1592,6 +1646,15 @@ fn main() {
 3. **Fast headerless size-class runtime allocator**: Sized frees avoid per-block headers and recycle small objects on thread-local free lists in O(1), matching arena throughput on allocation-heavy workloads with zero special syntax.
 4. **Compact value layouts & bounds-check elimination**: Stack values by default, 24-byte `str`/`[T]` headers, null-pointer-optimized `&T?` and boxed recursive `T?`, stack tagged unions for `enum` and `fails`, and elided bounds checks on provably safe ranges (`0..list.len()`).
 5. **Planned Struct-of-Arrays (`soa [T]`)**: Cache-packed field arrays for SIMD loops.
+
+### A program for one processor (`--cpu`)
+
+`kraken build` makes a program that runs on every processor of its kind, so it can't use what only newer ones have. `kraken build --cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3` or `znver4`. The names are those of clang, and `clang --print-supported-cpus` lists them. It is the same as `-C target-cpu` in Rust.
+
+- **Never on its own**: Such a program doesn't start on an older processor, or stops there in the middle with "illegal instruction". `kraken run` then says that the processor was the reason.
+- **The same results**: `a * b + c` is still rounded twice, although newer processors can do it in one step. Only the speed changes, mostly in loops over many numbers.
+- **What it is for**: the code of the program, of the library and of the runtime. SQLite, AWS-LC and libdeflate stay as they are. The last two find out what the processor has while they run. C files of the user stay as they are too, because clang would round in another way there.
+- **Only in a release build**. `kraken test` and `kraken.toml` don't have it.
 
 ---
 

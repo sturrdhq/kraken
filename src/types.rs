@@ -324,6 +324,15 @@ impl Type {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
 
+    /// What the arms of a `when` over a value of this type are compared with, unless it is an enum: the `int` in
+    /// `int?`, `&int` and `&int?`.
+    pub fn compared_in_when(&self) -> &Type {
+        match self.behind_pointers() {
+            Type::Optional(inner) => inner.behind_pointers(),
+            ty => ty,
+        }
+    }
+
     /// True if the type, or a type inside it, couldn't be worked out. That was reported.
     pub fn is_error(&self) -> bool {
         match self {
@@ -662,6 +671,7 @@ impl ListOp {
 pub const REPLACE: &str = "::replace";
 /// The name of `xs.extend(&items)` in its signature.
 const EXTEND: &str = "list.extend";
+pub const GET_OR_INSERT: &str = "map.get_or_insert";
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
@@ -744,6 +754,19 @@ impl FnSig {
         let map = Type::make_ref(false, Type::Map(Box::new(key), Box::new(value)));
         let at = Type::make_ref(true, Type::Int(IntType::Usize));
         Self::built_in("map.next_key", [("self", map), ("at", at)], result)
+    }
+
+    /// `fn get_or_insert(&mut self from key, value, key: K, value: V) -> &mut V` of a map. With `str` keys, `key` is a
+    /// `&str`: the map only copies the text if it doesn't have the key yet.
+    pub fn get_or_insert(key: Type, value: Type, keeps: [bool; 2]) -> Self {
+        let map = Type::make_ref(true, Type::Map(Box::new(key.clone()), Box::new(value.clone())));
+        let is_copied = key == Type::Str;
+        let key = if is_copied { Type::StrView } else { key };
+        let params = [("self", map), ("key", key), ("value", value.clone())];
+        let mut sig = Self::built_in(GET_OR_INSERT, params, Type::make_ref(true, value));
+        let kept = [keeps[0] && !is_copied, keeps[1]].into_iter().zip(1..).filter(|(keeps, _)| *keeps);
+        sig.param_from[0].extend(kept.map(|(_, param)| FromSource { param, fields: Vec::new() }));
+        sig
     }
 
     /// `fn replace(place: &mut T from value, value: T) -> T from place`. Its result was in the place

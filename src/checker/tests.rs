@@ -111,6 +111,17 @@ fn values_moved_out_are_checked() {
     }
 }
 
+/// A struct with pointers can't store one behind the other after a function moved it to another place either.
+#[test]
+fn moved_structs_are_checked() {
+    let all = programs(include_str!("../../tests/programs/moved_refused.txt"));
+    assert!(all.len() > 15);
+    for (name, src, want) in all {
+        // Each call that could store it has an error of its own.
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 /// A call that gets two pointers into separate parts of one value can't store one part in the other.
 #[test]
 fn pointers_to_parts_of_one_value_are_checked() {
@@ -162,6 +173,17 @@ fn parts_that_run_sometimes_or_later_are_checked() {
     assert!(all.len() > 109);
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+#[test]
+fn only_a_text_in_quotes_becomes_a_str() {
+    let all = programs(include_str!("../../tests/programs/quoted_refused.txt"));
+    assert!(all.len() > 10);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
     }
 }
 
@@ -346,6 +368,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
+        include_str!("../../tests/programs/moved_refused.txt"),
     ];
     let fine = [
         include_str!("../../tests/programs/closing_run.txt"),
@@ -359,6 +382,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/parts_run.txt"),
         include_str!("../../tests/programs/pointer_fields_run.txt"),
         include_str!("../../tests/programs/taken_run.txt"),
+        include_str!("../../tests/programs/moved_run.txt"),
     ];
     let translated = |files: &[&'static str]| -> Vec<_> {
         let all = files.iter().flat_map(|file| programs(file)).filter(|(_, src, _)| src.contains("&str"));
@@ -385,6 +409,25 @@ fn loops_are_checked() {
         let errs = refused(&src);
         assert_eq!(errs[0].message, want, "{name}:\n{src}");
         assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+/// These have no error with other names for the fields, so they aren't among the programs where a test gives everything
+/// another name.
+#[test]
+fn an_iterator_with_keys_has_no_numbers() {
+    let entry = "struct Entry { key: str, value: int }\nstruct Count { i: int\n fn next(&mut self) -> Entry? { return none } }";
+    let of_any = "struct Entry[K, V] { key: K, value: V }\nstruct Count[K, V] { all: [Entry[K, V]]\n fn next(&mut self) -> &Entry[K, V]? { return self.all.get(0) } }";
+    for (src, item) in [
+        (format!("{entry}\nfn main() {{ for k, v in Count(i: 0) {{ print(k, v) }} }}"), "Entry"),
+        (
+            format!("{of_any}\nfn show[K, V](all: Count[K, V]) {{ for k, v in all {{}} }}\nfn main() {{ show(Count(all: [Entry(key: 1, value: 2)])) }}"),
+            "&Entry[K, V]",
+        ),
+    ] {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, format!("each round gives one `{item}`, with a `key` and a `value`"));
+        assert_eq!(errs.len(), 1, "{errs:?}");
     }
 }
 
@@ -1665,9 +1708,10 @@ fn main() {
 }
 "#,
     );
-    // Inserting with `m["c"] = 3` still requires owned `str`.
+    // Inserting needs a `str`, and only a text in quotes becomes one by itself.
+    check_ok("fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }");
     check_any_err(
-        "fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }",
+        "fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3 }",
         "map_str_insert_requires_owned",
     );
     // Removing with a `&str` borrowed from the same map must still be rejected while locked.
