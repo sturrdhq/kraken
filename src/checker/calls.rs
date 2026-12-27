@@ -1316,14 +1316,14 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// A call can move the pointers in the data at `targets`, but only within that data.
+    /// A call or a `close` can move the pointers in the data at `targets`, but only within that data.
     pub(super) fn can_be_moved_in(&mut self, targets: &[BorrowEntry]) {
         for to in targets {
             if self.stand_in_param(to.target).is_some() {
                 continue;
             }
             let var = &mut self.vars[to.target];
-            let path: &[String] = if to.through || to.new_value.is_some() { &[] } else { &to.fields };
+            let path = to.path_in_target();
             for b in &mut var.holds_borrows {
                 match &b.held_in {
                     // With another type, it can be anywhere, and not only in the part at `path`.
@@ -1377,13 +1377,11 @@ impl<'a> FnChecker<'a> {
         }
         let var = &mut self.vars[to.target];
         var.value_depth = var.value_depth.max(depth);
-        let path: &[String] = if to.through || to.new_value.is_some() { &[] } else { &to.fields };
-        let part = match holders {
-            [one] if !to.deep && !to.through && to.new_value.is_none() => one,
-            _ => &Type::Error,
-        };
-        let ty = var.ty.clone();
-        let kept: Vec<BorrowEntry> = borrows.iter().map(|b| b.kept().put_in(&ty, path, part)).collect();
+        // Only then the whole new value is at `to`, with its own fields.
+        let is_there = !to.deep && !to.through && to.new_value.is_none();
+        let part = holders.first().filter(|_| is_there && holders.len() == 1).unwrap_or(&Type::Error);
+        let put_there = |b: &BorrowEntry| b.kept().put_in(&var.ty, to.path_in_target(), part);
+        let kept: Vec<BorrowEntry> = borrows.iter().map(put_there).collect();
         if is_new && self.registry.keeps_several_pointers(&var.ty) {
             combine_borrows(&mut var.holds_borrows, kept);
         } else {
@@ -1526,8 +1524,7 @@ impl<'a> FnChecker<'a> {
 
     /// The borrows of a value that becomes the field `field` of a new value of the type `made`.
     fn pointers_of_field(&self, info: ExprInfo, made: &Type, field: &str) -> Vec<BorrowEntry> {
-        let part = info.ty.clone();
-        let path = [field.to_string()];
+        let (part, path) = (info.ty.clone(), [field.to_string()]);
         self.pointers_in(info).into_iter().map(|b| b.put_in(made, &path, &part)).collect()
     }
 

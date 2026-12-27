@@ -962,9 +962,7 @@ impl<'a> FnChecker<'a> {
             return out;
         }
         let var = &self.vars[b.target];
-        // The path only leads through the variable itself if the data isn't behind a pointer there.
-        let path: &[String] = if b.through || b.new_value.is_some() { &[] } else { &b.fields };
-        let is_there = |e: &&BorrowEntry| paths_overlap(e.path_in(&var.ty), path);
+        let is_there = |e: &&BorrowEntry| paths_overlap(e.path_in(&var.ty), b.path_in_target());
         // Nothing can be changed through a `&`, whatever pointers are kept behind it.
         let held = var.holds_borrows.iter().filter(is_there);
         let seen = held.map(|e| BorrowEntry { held_in: None, mutable: e.mutable && b.mutable, ..e.kept() });

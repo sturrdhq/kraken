@@ -149,6 +149,10 @@ struct BorrowEntry {
 
 /// Where a pointer lies in a value of the type `ty`: somewhere in the field at `path`. Without it, or in a value of
 /// another type, the pointer can be anywhere in the value.
+///
+/// The type alone doesn't make this right: a pointer can move within a value, and the type of a struct can be inside
+/// itself. So a store always writes the type of the whole variable (`store_borrows_in`), whatever can move pointers makes
+/// their paths shorter first (`can_be_moved_in`), and nothing gives a path to a pointer that can be anywhere.
 #[derive(Debug, PartialEq, Eq)]
 struct HeldIn {
     ty: Type,
@@ -161,14 +165,14 @@ impl HeldIn {
         (!path.is_empty()).then(|| Rc::new(Self { ty: ty.clone(), path }))
     }
 
-    /// The part that both are in.
+    /// The field that both are in.
     fn common(a: Option<&Rc<Self>>, b: Option<&Rc<Self>>) -> Option<Rc<Self>> {
         let (a, b) = (a?, b?);
         if a == b {
             return Some(Rc::clone(a));
         }
         let same = a.path.iter().zip(&b.path).take_while(|(x, y)| x == y).count();
-        if a.ty == b.ty { Self::new(&a.ty, a.path[..same].to_vec()) } else { None }
+        (a.ty == b.ty).then(|| Self::new(&a.ty, a.path[..same].to_vec())).flatten()
     }
 }
 
@@ -266,6 +270,11 @@ impl BorrowEntry {
             mutable: self.mutable && mutable,
             span,
         }
+    }
+
+    /// The fields that lead from the variable `target` to this data. Empty for data that isn't in the variable itself.
+    fn path_in_target(&self) -> &[String] {
+        if self.through || self.new_value.is_some() { &[] } else { &self.fields }
     }
 
     /// Where in a value of the type `ty` this pointer lies. Empty if it can be anywhere.

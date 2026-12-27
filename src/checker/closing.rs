@@ -214,6 +214,7 @@ impl<'a> FnChecker<'a> {
                 ..ExprInfo::error()
             };
             let targets = self.reachable_mut_targets(&info);
+            self.can_be_moved_in(&targets);
             self.share_borrows_between("", ty, &info, &targets, Span::default());
         }
         self.closing_now = outer;
