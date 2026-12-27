@@ -1,12 +1,10 @@
-# A 5-Minute Tour
+# Tour
 
-If you already know Python, TypeScript, Go, Rust, or C, this page gives you the whole vibe of Kraken in five minutes. Every example below is real, runnable Kraken.
+The whole language in a few minutes. In each example, you can click a word to read about it, or press Run to change the code and try it.
 
----
+## Variables
 
-## 1. Variables, formatted text, and zero magic casts
-
-`let` bindings are immutable by default. Add `mut` when you want to reassign or mutate a value. Semicolons are optional, and `f"..."` builds an owned formatted `str`:
+`let` makes a variable that keeps its value. With `mut`, it can change. The type is only needed if it isn't clear.
 
 ```kraken
 fn main() {
@@ -20,13 +18,35 @@ fn main() {
 //> kraken: 3 items (0.75)
 ```
 
-Notice `count as float`: Kraken never silently mixes integers and floats (or different integer widths). If a conversion happens, you can see it right there.
+Numbers of different types never mix by themselves. `count as float` converts.
 
----
+More: [Variables](ref-variables.md), [Conversions](ref-conversions.md), [Formatted Text](ref-formatted-text.md)
 
-## 2. Structs, methods, and borrows
+## Lists, maps and loops
 
-Methods go right inside the `struct` or `enum` — there is no separate `impl` block. You borrow with `&` (read-only) and `&mut` (mutable), and pass by value to move ownership:
+```kraken
+fn main() {
+    let mut names = ["Ada", "Grace"]
+    names.push("Alan")
+    for name in &names { print(name) }
+
+    let mut ages = ["Ada": 36, "Grace": 85]
+    ages["Alan"] = 41
+    let mut total = 0
+    for _, age in &ages { total += age }
+    print(total, ages.contains("Bob"))
+}
+//> Ada
+//> Grace
+//> Alan
+//> 162 false
+```
+
+More: [Lists](ref-lists.md), [Maps](ref-maps.md), [Loops](ref-loops.md)
+
+## Structs and methods
+
+A struct keeps values together. Its functions stand inside it.
 
 ```kraken
 struct Counter {
@@ -37,31 +57,51 @@ struct Counter {
         return Counter(label: label.copy(), value: 0)
     }
 
-    fn add(&mut self, n: int) {
-        self.value += n
-    }
-
-    fn summary(&self) -> str {
-        return f"{self.label}: {self.value}"
-    }
+    fn add(&mut self, n: int) { self.value += n }
 }
 
 fn main() {
     let mut hits = Counter.new("requests")
     hits.add(4)
     hits.add(6)
-    print(hits.summary())
+    print(hits)
 }
-//> requests: 10
+//> Counter(label: "requests", value: 10)
 ```
 
-When `main` ends, `hits` and its `label` string are freed automatically — no garbage collector, no `free()` calls.
+More: [Structs](ref-structs.md), [Methods](ref-methods.md), and [Traits](ref-traits.md) for the same function in different types
 
----
+## Enums and when
 
-## 3. Optionals instead of `null`
+An enum is one of several things, and each can have values of its own. `when` looks which one it is. If you forget one, the program doesn't compile.
 
-There is no global `null`. Anything that can be empty puts a `?` on its type (`int?`, `User?`). You unwrap it with `else` before touching the value:
+```kraken
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+    Times(Expr, Expr)
+}
+
+fn eval(e: &Expr) -> int {
+    return when e {
+        Num(n) { n }
+        Add(a, b) { eval(a) + eval(b) }
+        Times(a, b) { eval(a) * eval(b) }
+    }
+}
+
+fn main() {
+    let sum = Expr.Add(Expr.Num(3), Expr.Num(4))
+    print(eval(&Expr.Times(Expr.Num(2), sum)))
+}
+//> 14
+```
+
+More: [Enums](ref-enums.md), [When](ref-when.md)
+
+## Values that can be missing
+
+There is no `null`. A type with a `?` can also be `none`, and then you have to say what happens in that case.
 
 ```kraken
 fn largest(nums: &[int]) -> int? {
@@ -74,104 +114,74 @@ fn largest(nums: &[int]) -> int? {
 }
 
 fn main() {
-    let nums = [3, 9, 4]
-    let top = largest(&nums) else { return }
-    let empty_top = largest(&[]) else 0
-    print(top, empty_top)
+    let top = largest(&[3, 9, 4]) else { return }
+    print(top, largest(&[]) else 0)
 }
 //> 9 0
 ```
 
----
+More: [Optionals](ref-optionals.md)
 
-## 4. Errors right in the signature
+## Errors
 
-Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper), error paths use `fail`, and callers handle errors with `else` or propagate them with `try`:
+A function that can fail says so with `fails`. `try` passes the error on, and `else` handles it.
 
 ```kraken
-fn divide(a: float, b: float) -> float fails &str {
-    if b == 0.0 {
-        fail "cannot divide by zero"
-    }
+fn divide(a: float, b: float) -> float fails str {
+    if b == 0.0 { fail str("can't divide by zero") }
     return a / b
 }
 
-fn ratio_percent(a: float, b: float) -> float fails &str {
-    let r = try divide(a, b)
-    return r * 100.0
+fn percent(a: float, b: float) -> float fails str {
+    return try divide(a, b) * 100.0
 }
 
 fn main() {
-    let ok = ratio_percent(3.0, 4.0) else 0.0
-    let bad = ratio_percent(1.0, 0.0) else err {
+    print(percent(3.0, 4.0) else 0.0)
+    let bad = percent(1.0, 0.0) else err {
         print("failed:", err)
         return
     }
-    print(ok, bad)
+    print(bad)
 }
-//> failed: cannot divide by zero
+//> 75
+//> failed: can't divide by zero
 ```
 
----
+More: [Errors](ref-errors.md)
 
-## 5. Enums, `when`, and recursive types without `Box`
+## Ownership
 
-Tagged enums hold typed data on each variant, and `when` makes sure at compile time that you didn't forget a case. Best part: recursive types work directly with no `Box` wrapper, and they drop iteratively so deep trees never blow the call stack:
+Every value has one owner. When the owner goes away, the value is freed. So there is no garbage collector, and no `free`.
+
+- `x` gives the value away.
+- `&x` lets others read it.
+- `&mut x` lets others change it.
 
 ```kraken
-enum Expr {
-    Num(int)
-    Add(Expr, Expr)
-    Times(Expr, Expr)
-}
+struct User { name: str }
 
-fn eval(e: &Expr) -> int {
-    when e {
-        Num(n) { return n }
-        Add(a, b) { return eval(a) + eval(b) }
-        Times(a, b) { return eval(a) * eval(b) }
-    }
-}
+fn read(user: &User) { print("reading", user.name) }
+fn rename(user: &mut User) { user.name.push_str("!") }
+fn keep(user: User) { print("keeping", user.name) }
 
 fn main() {
-    let sum = Expr.Add(Expr.Num(3), Expr.Num(4))
-    let tree = Expr.Times(Expr.Num(2), sum)
-    print(&tree, "=", eval(&tree))
+    let mut user = User(name: str("Ada"))
+    read(&user)
+    rename(&mut user)
+    keep(user)
 }
-//> Times(Num(2), Add(Num(3), Num(4))) = 14
+//> reading Ada
+//> keeping Ada!
 ```
 
----
+After `keep(user)`, the variable `user` can't be used any more. The compiler checks this, so a program never reads memory that is already freed.
 
-## 6. Collections and loops
+More: [Ownership and Borrowing](ownership-and-borrowing.md)
 
-Lists are `[T]`, fixed stack arrays are `[T; N]`, and hash maps are `[K: V]`. You can loop over ranges, lists, maps (`for k, v in &map`), text (`for c in &text`), and your own iterators:
+## Next
 
-```kraken
-fn main() {
-    let mut scores = ["ada": 10, "grace": 12]
-    scores["alan"] = 15
-
-    let mut total = 0
-    for _, score in &scores {
-        total += score
-    }
-
-    let mut letters = 0
-    for c in "kraken" {
-        if c != ' ' { letters += 1 }
-    }
-
-    print(total, letters)
-}
-//> 37 6
-```
-
----
-
-## Ready to dig deeper?
-
-- [For Rust, Go, and C++ Devs](for-rust-go-cpp-devs.md) & [Cheat Sheet](cheat-sheet.md) — fast mental-model map and one-page syntax lookup.
-- [Types, Text, and Collections](types-and-collections.md) — every primitive, `f"..."` specifiers, arrays, maps, and loop forms.
-- [Ownership and Borrowing](ownership-and-borrowing.md) & [Where Borrows Come From (`from`)](from-clauses.md) — memory safety with no GC and no `'a`.
-- [Standard Library](standard-library.md), [Concurrency Guide](concurrency.md), [Testing](testing.md), [Performance](performance.md), and [Safety and Proofs](safety-and-proofs.md).
+- Learn it step by step, from [Types and Collections](types-and-collections.md) on.
+- Keep the [Cheat Sheet](cheat-sheet.md) open.
+- See what the [Library](std-overview.md) has.
+- Copy from the [Cookbook](cookbook.md).
