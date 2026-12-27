@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header. A function that C can keep and that can wait, for example for a lock, costs about 5 processor cycles more for each call, because it has to find its task first.
 - A closure that uses variables can go to C if C has a `void *` for it. In the declaration, that is `clicked.data`: `fn window_run(clicked: &mut fn(clicked.data, i32), clicked.data)`. The call is just `window_run(|id| { count += 1 })`.
 

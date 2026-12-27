@@ -10943,6 +10943,17 @@ test \"second\" {
             shop(&[])
         );
 
+        // Parts that only a Mac can build are no mistake, on every computer.
+        write("shop/mac/window.m", "");
+        let c = "[c]\nsources = [\"mac/window.m\"]\nframeworks = [\"Metal\"";
+        write("shop/kraken.toml", &format!("{good}{c}]\n"));
+        assert_eq!(on_the_disk(server), []);
+        write("shop/kraken.toml", &format!("{good}{c}, \"Cocoa.framework\"]\n"));
+        let wrong = "6 `frameworks` needs only the name of a framework\nhelp: write `\"Cocoa\"`";
+        assert_eq!(on_the_disk(server), shop(&[wrong]));
+        write("shop/kraken.toml", good);
+        assert_eq!(on_the_disk(server), shop(&[]));
+
         // Something that isn't about a place in the file.
         fs::remove_file(folder.0.join("shop/src/main.kr")).expect("removed");
         let missing = "1 cannot find default entry file `src/main.kr`\nhelp: create `src/main.kr`, or set `entry` in `[package]` inside `kraken.toml`";
