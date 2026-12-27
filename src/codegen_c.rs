@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache;
-use crate::calls::{self, Caller, Known, Pieces, Table};
+use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
 use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
@@ -392,6 +392,7 @@ pub fn compile_c(
     // thread's data. On macOS clang always checks.
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
+    let pieces;
     let mut table = None;
     // Without a cache folder, the program still works.
     let calls_object = known.and_then(|_| parallel_build::cached_calls_object(&cache::folder().ok()?, c_source.contains(CLEANS_UP)).ok());
@@ -406,10 +407,11 @@ pub fn compile_c(
         // With `-O3`, the linker on macOS would put equal functions together, and the list could show the name of the
         // wrong one.
         cmd = clang();
-        if let Some(pieces) = Pieces::read(&object, c_source) {
+        pieces = Pieces::read(&object, c_source);
+        if let Some(pieces) = &pieces {
             let file = temporary("calls");
             files.0.push(file.clone());
-            table = Table::new(&[pieces], known).link(&file, &mut cmd);
+            table = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
         }
         cmd.arg(&object).arg(calls_object);
     } else {
@@ -575,6 +577,8 @@ struct CGenerator<'a> {
     /// The calls in the function that is being written, and the functions that are done, with theirs.
     calls: RefCell<Vec<Span>>,
     callers: Vec<Caller>,
+    /// The functions in the C code that belongs to no function of the program.
+    used: HashSet<String>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// The structs and enums that `layout_of` knows already.
@@ -745,6 +749,7 @@ impl<'a> CGenerator<'a> {
             all_checks: Vec::new(),
             calls: RefCell::default(),
             callers: Vec::new(),
+            used: HashSet::new(),
             structs_by_name,
             enums_by_name,
             layouts: RefCell::default(),
@@ -908,8 +913,12 @@ impl<'a> CGenerator<'a> {
         self.emit_value_type_defs_topo();
         self.emit_const_extern_decls();
         self.emit_helper_decls();
+        self.used.extend(functions_in(&self.out));
+        // Here every function is named, so this says nothing about which ones are used.
         self.emit_fn_decls();
+        let after = self.out.len();
         self.emit_sharded_inline_container_helpers();
+        self.used.extend(functions_in(&self.out[after..]));
         self.out.push_str("#endif /* KR_SHARED_H */\n");
         let shared_header = std::mem::take(&mut self.out);
 
@@ -966,6 +975,7 @@ impl<'a> CGenerator<'a> {
                 }
             }
             self.emit_c_main_if_present();
+            self.used.extend(functions_in(&self.out));
             Some(std::mem::take(&mut self.out))
         } else {
             user_fns.extend(all_fns);
@@ -998,6 +1008,7 @@ impl<'a> CGenerator<'a> {
         if !needs_std_shard {
             self.emit_c_main_if_present();
         }
+        self.used.extend(functions_in(&self.out));
         let helpers_shard = std::mem::take(&mut self.out);
 
         // 4. Partition user functions into deterministic contiguous shards.
@@ -1047,7 +1058,7 @@ impl<'a> CGenerator<'a> {
             std_main_shard,
             user_shards,
             checks_shard,
-            callers: std::mem::take(&mut self.callers),
+            callers: only_used(std::mem::take(&mut self.callers), std::mem::take(&mut self.used)),
             uses_tasks: uses_sync,
             cleans_up: self.crashes.is_some(),
             uses_net,
@@ -6656,7 +6667,18 @@ impl<'a> CGenerator<'a> {
         self.hoisted_bufs = saved_hoisted;
     }
 
+    /// Writes a function, and remembers which others are in its code.
     fn emit_fn(&mut self, f: &'a IrFunction) {
+        let (start, before) = (self.out.len(), self.callers.len());
+        self.emit_code_of(f);
+        let uses = functions_in(&self.out[start..]);
+        match self.callers.get_mut(before) {
+            Some(caller) => caller.uses = uses,
+            None => self.used.extend(uses),
+        }
+    }
+
+    fn emit_code_of(&mut self, f: &'a IrFunction) {
         self.locals = &f.locals;
         self.map_loops = map_loops(f);
         self.kept_branches = kept_branches(f);
@@ -7201,7 +7223,7 @@ impl<'a> CGenerator<'a> {
         let test = f.name.strip_prefix("test#").and_then(|number| self.module.tests.get(number.parse::<usize>().ok()?));
         let name = test.map_or_else(|| calls::shown_name(&f.name), |test| format!("test \"{}\"", test.name));
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
-        self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take() });
+        self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), uses: HashSet::new() });
         if !checks.is_empty() {
             checks.sort_by_key(|(_, number)| *number);
             self.all_checks.push((cname, checks.into_iter().map(|(at, _)| at).collect()));

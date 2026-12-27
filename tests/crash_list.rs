@@ -396,6 +396,72 @@ fn a_large_program_has_a_list_also_from_the_cache() {
     }
 }
 
+/// The linker leaves out what nobody uses, and then the list doesn't have its name either. Some functions are only used
+/// where the program doesn't say it: to close a value, to show one or to compare two.
+#[test]
+fn only_functions_that_are_used_have_a_name() {
+    let mut program = r#"import "std/sync"
+
+struct Point { x: int }
+struct Shown { x: int }
+impl Debug for Shown {
+    fn string(&self) -> str { return f"{@string@get(self.x)}" }
+}
+struct Same {
+    x: int
+    fn equals(&self, other: &Same) -> bool { return @equals@get(self.x) == other.x }
+}
+struct File {
+    x: int
+    auto fn close(self) { print(@close@get(self.x)) }
+}
+
+fn get(i: int) -> int { return [1, 2][@get@i] }
+fn by_value(i: int) -> int { return @by_value@get(i) + 1 }
+fn call(f: fn(int) -> int, i: int) -> int { return @call@f(i) }
+fn values(n: int) { print(@values@call(by_value, n + 1)) }
+fn show(n: int) { print(Shown(x: n + 2)) }
+fn compare(n: int) { print(Same(x: n + 3) == Same(x: 4)) }
+fn close(n: int) { let file = File(x: n + 4) }
+fn main() {
+    @main_values@sync.catch_panic(values, 1)
+    @main_show@sync.catch_panic(show, 1)
+    @main_compare@sync.catch_panic(compare, 1)
+    @main_close@sync.catch_panic(close, 1)
+    print(SUM)
+}
+"#
+    .to_string();
+    let steps: Vec<String> = (0..60).map(|i| format!("step_{i}(1)")).collect();
+    program = program.replace("SUM", &steps.join(" + "));
+    for i in 0..60 {
+        program += &format!("fn step_{i}(x: int) -> int {{ return x + {i} }}\n");
+        // They only use each other.
+        program += &format!("fn idle_{i}(p: &Point) -> int {{ return idle_{}(p) + p.x }}\n", (i + 1) % 60);
+    }
+    let lists = [
+        "by_value at @by_value@, call at @call@, values at @values@, main at @main_values@",
+        "Shown.string$show at @string@, show, main at @main_show@",
+        "Same.equals at @equals@, compare, main at @main_compare@",
+        "File.close at @close@, close, main at @main_close@",
+    ];
+    let wanted: String = (2..)
+        .zip(lists)
+        .map(|(i, list)| {
+            let calls: String = list.split(", ").map(|call| format!("     called by {call}\n")).collect();
+            format!("kraken panic: list index out of bounds: index {i}, len 2\n  --> @get@\n     in get\n{calls}")
+        })
+        .collect();
+    check(&program, &wanted);
+
+    let folder = Folder::new();
+    folder.write("main.kr", &with_places(&program, &wanted).0);
+    let (_, err) = folder.kraken(&folder.0.join("cache"), &["build", "--release", "main.kr", "-o", "program"]);
+    let program = fs::read(folder.0.join("program")).expect(&err);
+    let has = |name: &str| program.windows(name.len()).any(|part| part == name.as_bytes());
+    assert!(has("by_value") && !has("idle_"), "the names in the program");
+}
+
 /// The compiler needs the cache for the list. Without it, a program works as before.
 #[test]
 fn without_a_cache_the_place_is_still_there() {
