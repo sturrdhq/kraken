@@ -121,7 +121,7 @@ def run_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     try:
         out, err = p.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)    # also what the command has started
+        os.killpg(p.pid, signal.SIGKILL)    # also the program that `kraken run` has started, but not what that one started itself
         p.communicate()
         raise TooSlow(f"it didn't end after {seconds} seconds") from None
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)

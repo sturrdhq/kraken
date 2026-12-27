@@ -926,7 +926,7 @@ error: optional `else` cannot bind an error variable
 
 ### wrong-try
 
-`try` is used on something that can't fail, or the errors have different types.
+`try` is used on something that can't fail, or the error can't become the one of this function.
 
 ```kraken error
 fn read() -> int fails str { return 1 }
@@ -939,7 +939,7 @@ fn main() {}
 error: `try` error type `str` does not match `load`'s `fails i64`
 ```
 
-**Fix:** See [To another type of error](ref-errors.md#to-another-type-of-error).
+**Fix:** An error becomes a `str` if its type has an `impl Debug`, and an own type with an `impl From`. See [To another type of error](ref-errors.md#to-another-type-of-error).
 
 ### main-error-type
 

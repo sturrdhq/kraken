@@ -196,7 +196,7 @@ fn main() {
     )
 
     let next = reader.read() else err {
-        print(err.to_text())
+        print(err)
         return
     }
     let req = next else { return }
@@ -214,7 +214,7 @@ fn main() {
     let mut bad = RequestReader.new(Limits.standard())
     bad.input = to_bytes("GET / HTTP/1.1\r\n\r\n")
     let _ = bad.read() else err {
-        print(err.to_text())
+        print(err)
         let reply = to_text(&err.answer()) else ""
         print(reply.lines()[0])
         return

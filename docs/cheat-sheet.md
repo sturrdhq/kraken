@@ -66,7 +66,7 @@ The language on one page. Every part links to its details.
 | `let v = x else { return }` | Leave if there is no value | [Optionals](ref-optionals.md#else) |
 | `-> int fails str` | Can fail, with a `str` | [Errors](ref-errors.md) |
 | `fail "why"` | End with an error | [Errors](ref-errors.md#fail) |
-| `try f()` | Pass the error on | [Errors](ref-errors.md#try) |
+| `try f()` | Pass the error on, also [as another type](ref-errors.md#to-another-type-of-error) | [Errors](ref-errors.md#try) |
 | `f() else err { ... }` | Handle the error | [Errors](ref-errors.md#else) |
 | `assert(a, "why")` | Stop the program if `a` is false | [assert](ref-built-in-functions.md#assert) |
 

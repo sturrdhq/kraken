@@ -82,6 +82,7 @@ struct Outside {
     condition_at: Option<usize>,
     let_else: Option<(Span, usize)>,
     call_before_else: Option<(Span, bool)>,
+    statement: Option<Span>,
 }
 
 /// How messages call a closure.
@@ -381,6 +382,7 @@ impl<'a> FnChecker<'a> {
             condition_at: self.condition_at.take(),
             let_else: self.let_else.take(),
             call_before_else: self.call_before_else.take(),
+            statement: self.statement.take(),
         };
         // The parameters of the function around it stay what they are. A result can point at anything outside.
         {
@@ -411,6 +413,7 @@ impl<'a> FnChecker<'a> {
         self.condition_at = outside.condition_at;
         self.let_else = outside.let_else;
         self.call_before_else = outside.call_before_else;
+        self.statement = outside.statement;
     }
 
     /// Checks the body again and again, until another round adds nothing. That is what happens to a loop, too. One that

@@ -972,3 +972,22 @@ fn load() -> str { return sync.spawn(number) }
 
 fn main() {}
 //> type mismatch: expected `str`, found `std/sync.Task[i64]`
+
+=== a_return_does_not_end_the_loop_around_it
+import "std/sync"
+
+fn eat_all(_s: [str]) {}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    for w in words {
+        sync
+            .spawn(|| {
+                eat_all(words)
+                return
+            })
+            .wait()
+        print(w)
+    }
+}
+//> cannot move `words` while it is borrowed

@@ -141,3 +141,32 @@ test "a wrong one" { assert(sum(&[1, 2], |x| x) == 4) }
     let out = kraken(&["test"], source);
     assert!(stdout(&out).contains("1 passed, 1 failed"), "{}", stdout(&out));
 }
+
+/// The list of functions after a crash goes through closures, in debug and in release. Here, only the places count.
+#[test]
+fn a_crash_in_a_closure_shows_the_whole_way() {
+    let source = "\
+fn call(f: &fn(int) -> int, n: int) -> int {
+    let got = f(n)
+    return got + 1
+}
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+fn part(xs: &[int], n: int) -> int { return xs[n as usize] }
+fn main() {
+    let xs = [1, 2, 3]
+    let mut total = 0
+    each(&xs, |x| {
+        total += call(|n| part(&xs, n + x), 1)
+        print(total)
+    })
+}
+";
+    for mode in ["--debug", "--release"] {
+        let out = kraken(&["run", mode], source);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stdout(&out), "4\n", "{mode}: {err}");
+        let places: Vec<&str> = err.lines().filter_map(|line| line.split_once("main.kr:").map(|(_, at)| at)).collect();
+        assert_eq!(places, ["6:48", "11:27", "2:15", "11:18", "5:54", "10:5"], "{mode}: {err}");
+        assert!(err.contains("index 3, len 3") && err.contains("called by main at "), "{mode}: {err}");
+    }
+}
