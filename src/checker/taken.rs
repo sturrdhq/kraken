@@ -80,9 +80,14 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         let wanted = open_type(gives.unwrap_or(Type::Unknown));
+        let before = self.diagnostics.len();
         let Some((f, around)) = self.check_owning_closure(closure, at, Runs::Once, wanted) else {
             return ExprInfo::error();
         };
+        if self.diagnostics.len() > before {
+            // What it gives could be wrong because of the same mistake.
+            return ExprInfo::error();
+        }
         let mut is_right = true;
         let is_fixed_text = |ty: &Type| std::ptr::eq(ty, &f.return_type) && *ty == Type::StrView && !around.gives_pointer;
         for ty in f.types().filter(|ty| **ty != Type::Void && !is_fixed_text(ty)) {
