@@ -20,7 +20,7 @@ use crate::cache;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
-    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm, IrVariant, LocalId, Printed, SHOW,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, LocalId, Printed, SHOW,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build;
@@ -9334,12 +9334,69 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
     }
 
+    /// Writes a function that starts a task with its parameters. They wait in a struct until the task runs. If it gives a
+    /// task, the result goes into a block that the task and whoever waits for it share.
+    fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
+        let cname = c_fn_name(&f.name);
+        let kr_spawn = if start.on_thread { "kr_spawn_os" } else { "kr_spawn" };
+        let result = (f.return_type != Type::Void).then(|| self.sync_owner_elem_type(f, true).expect("the result of a task"));
+        let mut fields: Vec<String> =
+            f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
+        let given: Vec<String> = (0..f.params.len()).map(|i| format!("a.a{i}")).collect();
+        let call = format!("{}({})", c_fn_name(&start.function), given.join(", "));
+        let mut values: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
+        let (mut runs, mut gives) = (format!("    {call};\n"), String::new());
+        if let Some(ty) = &result {
+            let block = format!("KrTaskOf_{}", self.mangle(ty));
+            fields.insert(0, format!("{block}* join;"));
+            values.insert(0, format!("({block}*)kr_join_new(sizeof({block}))"));
+            let put = if *ty == Type::Void { "" } else { "a.join->result = " };
+            let drop_result = self.emit_drop_call(ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            runs = format!(
+                "    __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
+    {put}{call};
+    here.join = NULL;
+    if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
+{}        kr_free(a.join, sizeof(*a.join));
+    }}
+",
+                drop_result.unwrap_or_default()
+            );
+            gives = format!("    return ({}){{ .f_raw = (size_t)(uintptr_t)a.join }};\n", self.c_type(&f.return_type));
+        }
+        let sig = self.fn_sig_string(f);
+        if fields.is_empty() {
+            let run = format!("KR_UNUSED static void _kr_run_{cname}(void* _raw) {{\n    (void)_raw;\n{runs}}}");
+            writeln!(self.out, "{run}\n{sig} {{\n    {kr_spawn}(_kr_run_{cname}, NULL, 0);\n}}\n").unwrap();
+            return;
+        }
+        writeln!(
+            self.out,
+            "typedef struct {{ {} }} _KrStart_{cname};
+KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
+    _KrStart_{cname} a;
+    memcpy(&a, _raw, sizeof(a));
+{runs}}}
+{sig} {{
+    _KrStart_{cname} a = {{ {} }};
+    {kr_spawn}(_kr_run_{cname}, &a, sizeof(a));
+{gives}}}\n",
+            fields.join(" "),
+            values.join(", "),
+        )
+        .unwrap();
+    }
+
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
     /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
         let ret_ty = Self::fn_ret_type(f);
         let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
+        if let Some(start) = &f.starts {
+            self.emit_start(f, start);
+            return true;
+        }
         let template = self.template_of(f);
 
         if let Some(call) = in_text_h(template) {

@@ -89,6 +89,17 @@ pub struct IrFunction {
     pub loop_regions: Vec<IrLoopRegion>,
     /// Set if this is the body of a closure.
     pub closure: Option<IrClosure>,
+    /// Set if this starts a task that runs another function with the same parameters.
+    pub starts: Option<IrStart>,
+}
+
+/// What a function does that starts the task of `sync.spawn(|| ..)`. If it gives a task, the result of the function goes
+/// there.
+#[derive(Debug, Clone)]
+pub struct IrStart {
+    pub function: String,
+    /// Whether it gets a thread of its own.
+    pub on_thread: bool,
 }
 
 /// What the function of a closure gets besides its parameters.
@@ -1956,6 +1967,7 @@ struct FnLowerer<'a> {
     /// The functions of the closures in this function, and how many there are directly in it.
     closures: Vec<IrFunction>,
     closure_count: usize,
+    task_count: usize,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -2032,6 +2044,7 @@ impl<'a> FnLowerer<'a> {
             closure: None,
             closures: Vec::new(),
             closure_count: 0,
+            task_count: 0,
         };
 
         let entry = lowerer.new_block();
@@ -2161,6 +2174,7 @@ impl<'a> FnLowerer<'a> {
             blocks: self.blocks,
             loop_regions: self.loop_regions,
             closure: self.closure,
+            starts: None,
         };
         reassociate_loop_carried_minmax(&mut f);
         f
@@ -5815,6 +5829,12 @@ impl<'a> FnLowerer<'a> {
             return self.lower_call_of(IrCallee::Value(value), &sig, None, args);
         }
 
+        if let [CallArg { value: Expr { kind: ExprKind::Closure(closure), span: at }, .. }] = args
+            && matches!(&callee.kind, ExprKind::Ident(name) if name == "std/sync::spawn" || name == "std/sync::spawn_os")
+        {
+            return self.lower_spawned_closure(callee, closure, *at);
+        }
+
         // 1. Enum variant constructor `Shape.Circle(3.0)`
         if let ExprKind::Field { object, field } = &callee.kind
             && let ExprKind::Ident(ename) = &object.kind
@@ -6199,6 +6219,48 @@ impl<'a> FnLowerer<'a> {
             last.kind = StmtKind::Return(Some(expr.clone()));
         }
         self.lower_body(&body);
+    }
+
+    /// Lowers `sync.spawn(|| ..)`. The body becomes a function that gets what the closure took as its parameters. So that
+    /// closes like the parameters of any function, and also after a crash.
+    fn lower_spawned_closure(&mut self, callee: &Expr, closure: &Closure, at: Span) -> Option<LocalId> {
+        let known = self.registry.expr_types.get(&self.key)?;
+        let (f, task) = (known.get(&at)?.as_fn()?.clone(), known.get(&callee.span)?.clone());
+        let ExprKind::Ident(spawn) = &callee.kind else { return None };
+        self.task_count += 1;
+        let name = format!("task {} in {}", self.task_count, self.name);
+        let mut inside = Self::empty(self.registry, self.key.clone(), name.clone(), &f.return_type, &f.error_type);
+        let mut start = Self::empty(self.registry, self.key.clone(), format!("start of {name}"), &task, &None);
+        let mut given = Vec::new();
+        for taken in &closure.taken {
+            let ty = self.place_type(&taken.place)?;
+            for lowerer in [&mut inside, &mut start] {
+                let id = lowerer.new_local(&taken.name, ty.clone());
+                lowerer.params.push((id, taken.name.clone(), ty.clone()));
+            }
+            let id = inside.params.last().unwrap().0;
+            let flag = inside.closes_param(&taken.name, id);
+            inside.scopes[0].vars.insert(taken.name.clone(), (id, flag));
+            given.push(CallArg { name: None, value: taken.place.clone(), span: taken.place.span });
+        }
+        inside.lower_closure_body(&closure.body);
+
+        // The code of this one is written out by hand. What it calls is only for those who look at all calls.
+        let args = start.params.iter().map(|(id, _, _)| *id).collect();
+        let result = inside.fn_result_type();
+        let dst = (result != Type::Void).then(|| start.new_local("_result", result));
+        start.emit(IrInst::Call { dst, callee: IrCallee::Function(name.clone()), args });
+        start.terminate(IrTerm::Unreachable);
+        let mut start = start.finish();
+        start.starts = Some(IrStart { function: name, on_thread: spawn.ends_with("spawn_os") });
+
+        let types = start.params.iter().map(|(_, _, ty)| ty.clone()).collect();
+        let sig = FnType { params: types, return_type: task, error_type: None, ..f }.to_sig("");
+        let callee = IrCallee::Function(start.name.clone());
+        self.closures.append(&mut inside.closures);
+        self.closures.push(inside.finish());
+        self.closures.push(start);
+        self.lower_call_of(callee, &sig, None, &given)
     }
 
     /// Makes a closure that only calls `function`, which is a function value or a pointer to one.

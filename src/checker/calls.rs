@@ -269,6 +269,15 @@ impl<'a> FnChecker<'a> {
                     (true, false) => {}
                 }
             }
+            if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                let gives = match types.as_ref().and_then(|types| types.first()) {
+                    Some(written) => Some(self.written_result(written, true)),
+                    None => expected.and_then(|ty| self.registry.result_of_task(ty.in_sum())).cloned(),
+                };
+                return self.check_spawned_closure(closure, arg.value.span, gives, span, callee.span);
+            }
             let name = Ident::new(fname, callee.span);
             if let ("std/sync::spawn" | "std/sync::spawn_os", None, [function]) = (fname, &types, args)
                 && let Type::Fn(f) = self.type_of(&function.value).0

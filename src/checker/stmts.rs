@@ -326,7 +326,9 @@ impl<'a> FnChecker<'a> {
     fn check_return(&mut self, value: Option<&'a Expr>, span: Span) {
         let expected = self.return_type.clone();
         let Some(expr) = value else {
-            if expected != Type::Void && !expected.is_error() {
+            if self.gives_nothing_yet() {
+                self.closures.last_mut().unwrap().gives.get_or_insert(Type::Void);
+            } else if expected != Type::Void && !expected.is_error() {
                 let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
                 let found = Diagnostic::error(format!("missing return value: expected `{expected}`"), span)
                     .with_code("missing-return-value")
@@ -338,6 +340,11 @@ impl<'a> FnChecker<'a> {
         };
         let mut info = self.check_expr(expr, Some(&expected));
         if info.diverges {
+            return;
+        }
+        if info.ty == Type::Void && self.gives_nothing_yet() {
+            self.closures.last_mut().unwrap().gives.get_or_insert(Type::Void);
+            self.leave_with(&[], span);
             return;
         }
         if expected == Type::Void {
@@ -435,6 +442,7 @@ impl<'a> FnChecker<'a> {
             && let ExprKind::Ident(name) = &target.kind
         {
             if let Some(id) = self.lookup_var(name) {
+                self.note_name(id, target.span);
                 let var = self.vars[id].clone();
                 ExprInfo {
                     ty: var.ty.clone(),
@@ -1181,11 +1189,7 @@ impl<'a> FnChecker<'a> {
     /// Reports a task that can fail, if nobody can ever see its error.
     fn reject_lost_task(&mut self, ty: &Type, span: Span) {
         if let Some(Type::Fallible { err, .. }) = self.registry.result_of_task(ty) {
-            let found = Diagnostic::error("nobody would see the error of this task", span)
-                .with_code("lost-task-error")
-                .with_note(format!("the task can fail with `{err}`, and only `wait()` gives that to somebody"))
-                .with_help("keep the task and write `try task.wait()`, or handle the error inside of the task");
-            self.report(found);
+            self.report(taken::lost_error(err, span));
         }
     }
 

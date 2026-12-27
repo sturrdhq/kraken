@@ -841,6 +841,17 @@ pub struct Closure {
     pub body: Block,
     /// Whether the body stands in `{ }`.
     pub is_block: bool,
+    /// What it takes along, if it owns what it uses from outside. The checker writes this. After that, the names in here
+    /// stand for these places in the body.
+    pub taken: Vec<Taken>,
+}
+
+/// A place outside of a closure that moves into it, or is copied into it: `user.name`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Taken {
+    /// `user.name`, too. No variable that somebody writes has a name with a dot.
+    pub name: String,
+    pub place: Expr,
 }
 
 #[derive(Debug, Clone, PartialEq)]

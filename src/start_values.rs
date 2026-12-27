@@ -94,6 +94,7 @@ mod tests {
             blocks,
             loop_regions: Vec::new(),
             closure: None,
+            starts: None,
         };
         written_before_read(&f, &all, &HashSet::from([0])).contains(&0)
     }

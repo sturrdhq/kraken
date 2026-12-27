@@ -2007,7 +2007,7 @@ impl<'a> Parser<'a> {
         self.expr_height += 1;
         self.check_expr_height(self.expr_height)?;
         let span = start.merge(body.span);
-        Ok(Expr { kind: ExprKind::Closure(Box::new(Closure { params, body, is_block })), span })
+        Ok(Expr { kind: ExprKind::Closure(Box::new(Closure { params, body, is_block, taken: Vec::new() })), span })
     }
 
     fn finish_stmt(&mut self, stmt: Stmt, already_saw_semi: bool) -> Result<Stmt, ()> {

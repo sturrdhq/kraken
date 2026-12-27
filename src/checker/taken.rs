@@ -1,0 +1,385 @@
+//! What a closure takes along, if it can run after the call that gets it: `sync.spawn(|| count(&text))`.
+//!
+//! Such a closure owns what it uses. The part of a variable that it uses moves into it, and what is copied everywhere
+//! else, such as a number, is copied into it. It can't take a pointer, because what that points at can be gone before the
+//! closure runs.
+//!
+//! The body is checked where it stands, so that its mistakes are the same as anywhere else. Then everything outside goes
+//! back to how it was, and each place that the body uses moves into the closure like an argument into a function.
+
+use super::closures::{Around, head_of};
+use super::generics::is_known;
+use super::*;
+use crate::ast::Taken;
+use crate::types::{SigPlaces, TASK};
+
+/// How often a closure can run that owns what it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Runs {
+    /// So what it took is its own, and it can give that away.
+    Once,
+    /// It can only read what it took. This is for closures that are kept.
+    #[allow(dead_code)]
+    Often,
+}
+
+/// What moves into a closure, and the name that each place has in its body after that.
+#[derive(Debug, Default, Clone)]
+pub(super) struct TakenAlong {
+    pub taken: Vec<Taken>,
+    pub names: HashMap<Span, String>,
+}
+
+/// A pointer that is followed on the way to a place.
+const POINTER: &str = "*";
+
+/// One use of a variable from outside: `user.name` in `user.name.len()`.
+struct Use<'a> {
+    root: VarId,
+    /// The fields from the variable on, with a `POINTER` where a pointer is followed.
+    path: Vec<String>,
+    /// The place, and everything on the way there. Each has the length of its path.
+    steps: Vec<(&'a Expr, usize)>,
+    ty: Type,
+}
+
+impl<'a> Use<'a> {
+    fn place(&self) -> &'a Expr {
+        self.steps.last().unwrap().0
+    }
+
+    fn is_behind_pointer(&self) -> bool {
+        self.path.iter().any(|step| step == POINTER)
+    }
+
+    /// Ends it after the step `last`, which leads to a value of the type `ty`.
+    fn end_at(&mut self, last: usize, ty: Type) {
+        self.steps.truncate(last + 1);
+        self.path.truncate(self.steps[last].1);
+        self.ty = ty;
+    }
+}
+
+impl<'a> FnChecker<'a> {
+    /// Checks `sync.spawn(|| ..)` and `sync.spawn_os(|| ..)`, where `at` is the closure. The result is a task with what
+    /// the closure gives. As a statement, nobody can wait for it, so there is no task then.
+    pub(super) fn check_spawned_closure(
+        &mut self,
+        closure: &'a Closure,
+        at: Span,
+        gives: Option<Type>,
+        call: Span,
+        callee: Span,
+    ) -> ExprInfo {
+        let is_kept = self.statement != Some(call);
+        if let (Some(first), Some(last)) = (closure.params.first(), closure.params.last()) {
+            let found = Diagnostic::error("the closure of a task has no parameters", first.name.span.merge(last.name.span))
+                .with_code("closure-params")
+                .with_help("write `|| ..`: it can use the variables around it");
+            self.report(found);
+            return ExprInfo::error();
+        }
+        let wanted = open_type(gives.unwrap_or(Type::Unknown));
+        let Some(f) = self.check_owning_closure(closure, at, Runs::Once, wanted) else {
+            return ExprInfo::error();
+        };
+        let mut is_right = true;
+        for ty in f.types().filter(|ty| **ty != Type::Void) {
+            if let Some(found) = self.cannot_give(ty, closure, at) {
+                self.report(found);
+                is_right = false;
+            }
+        }
+        if !is_right {
+            return ExprInfo::error();
+        }
+        let result = match &f.error_type {
+            Some(err) => Type::Fallible { ok: Box::new(f.return_type.clone()), err: Box::new(err.clone()) },
+            None => f.return_type.clone(),
+        };
+        let mut ty = Type::Void;
+        if is_kept {
+            let Some(name) = self.type_version(TASK, vec![result], callee) else {
+                return ExprInfo::error();
+            };
+            ty = Type::Struct(name);
+            self.findings.types_in_brackets.push(ty.clone());
+        } else if let Some(err) = &f.error_type {
+            self.report(lost_error(err, call));
+        }
+        self.findings.expr_types.insert(at, Type::Fn(Box::new(f)));
+        self.findings.expr_types.insert(callee, ty.clone());
+        ExprInfo { ty, ..ExprInfo::error() }
+    }
+
+    /// Checks a closure that owns what it uses, and moves that into it. Where `wanted` has unknown results, the body tells
+    /// what they are. Gives its type.
+    pub(super) fn check_owning_closure(
+        &mut self,
+        closure: &'a Closure,
+        at: Span,
+        runs: Runs,
+        wanted: FnType,
+    ) -> Option<FnType> {
+        let head = head_of(closure, at);
+        if !self.check_closure_params(closure, &wanted, head) {
+            return None;
+        }
+        let wanted = self.with_results(closure, at, runs, wanted, head);
+        if wanted.return_type != Type::Void && !is_known(&wanted.return_type) {
+            let ty = &wanted.return_type;
+            let found = Diagnostic::error("nothing says what type this closure gives", head)
+                .with_code("cannot-infer")
+                .with_note(format!("it gives a `{ty}`"))
+                .with_help("give the value a type first: `let items: [int] = []`");
+            self.report(found);
+            return None;
+        }
+        let (f, around) = self.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head);
+        self.take_along(closure, at, head, &around);
+        Some(f)
+    }
+
+    /// Fills in the results of `wanted` that are unknown, by looking at what the body gives.
+    fn with_results(&mut self, closure: &'a Closure, at: Span, runs: Runs, wanted: FnType, head: Span) -> FnType {
+        if wanted.return_type != Type::Unknown && wanted.error_type != Some(Type::Unknown) {
+            return wanted;
+        }
+        if let Some((Type::Fn(known), _)) = self.probed.get(&at) {
+            return (**known).clone();
+        }
+        let (mut f, _) = self.try_out(|me| {
+            let (f, around) = me.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head);
+            // Without any value, it gives nothing. If it never fails, it can't.
+            let return_type = if around.gives.is_none() { Type::Void } else { f.return_type };
+            let error_type = f.error_type.filter(|err| *err != Type::Unknown);
+            FnType { return_type, error_type, ..f }
+        });
+        if f.return_type.is_error() && f.return_type != Type::Unknown {
+            f.return_type = Type::Void;
+        }
+        self.probed.insert(at, (Type::Fn(Box::new(f.clone())), false));
+        f
+    }
+
+    /// Moves what the body of a closure uses into the closure.
+    fn take_along(&mut self, closure: &'a Closure, at: Span, head: Span, around: &Around) {
+        let uses = self.uses_outside(closure, around);
+        let mut along = TakenAlong::default();
+        let covers = |a: &Use, b: &Use| a.root == b.root && b.path.starts_with(&a.path);
+        for (i, one) in uses.iter().enumerate() {
+            let is_first = |(j, other): (usize, &Use)| i == j || !covers(other, one) || j > i && covers(one, other);
+            if !uses.iter().enumerate().all(is_first) {
+                continue;
+            }
+            let name = self.name_of(one);
+            for (step, _) in uses.iter().filter(|b| covers(one, b)).flat_map(|b| &b.steps).filter(|s| s.1 == one.path.len()) {
+                along.names.insert(step.span, name.clone());
+            }
+            if self.takes(one, &name, head, around) {
+                along.taken.push(Taken { name, place: one.place().clone() });
+            }
+        }
+        self.findings.taken.insert(at, along);
+    }
+
+    /// Moves or copies one place into a closure, if it can take that along.
+    fn takes(&mut self, one: &Use<'a>, name: &str, head: Span, around: &Around) -> bool {
+        let place = one.place();
+        let is_copied = self.registry.is_auto_copy(&one.ty);
+        // The place could have moved away before, or something else could be using it.
+        let info = self.check_expr(place, None);
+        if info.ty.is_error() {
+            return false;
+        }
+        let is_fixed_text = one.ty == Type::StrView && info.borrowed_vars.is_empty() && info.value_depth == 0;
+        let wrong = if is_fixed_text {
+            None
+        } else if is_copied && one.is_behind_pointer() || !one.is_behind_pointer() {
+            self.cannot_take(one, name, head)
+        } else {
+            Some(self.behind_pointer(one, name, head))
+        };
+        if let Some(found) = wrong {
+            self.report(found);
+            return false;
+        }
+        if is_copied && around.owns == Some(Runs::Once) {
+            let fields: Vec<&String> = one.path.iter().filter(|step| *step != POINTER).collect();
+            let is_same = |place: &PlaceInfo| {
+                let changed: Vec<&String> = place.fields.iter().filter(|step| *step != HOP).collect();
+                place.root == Some(one.root) && (changed.starts_with(&fields) || fields.starts_with(&changed))
+            };
+            if let Some((_, _, change)) = around.used.iter().find(|(place, changes, _)| *changes && is_same(place)) {
+                let found = Diagnostic::error(format!("this closure can't change `{name}`, because it has a copy of it"), *change)
+                    .with_code("closure-changes-copy")
+                    .with_label(head, format!("`{name}` is copied when this starts"))
+                    .with_help("give the new value back as the result of the closure");
+                self.report(found);
+                return false;
+            }
+        }
+        self.consume_value(&info, place.span);
+        true
+    }
+
+    /// Every place outside of a closure that its body uses.
+    fn uses_outside(&self, closure: &'a Closure, around: &Around) -> Vec<Use<'a>> {
+        let mut roots: HashMap<Span, VarId> = around.named.iter().map(|(id, at)| (*at, *id)).collect();
+        let mut called: HashSet<Span> = HashSet::new();
+        let mut uses = Vec::new();
+        // An expression comes before its parts, so the longest path to a variable is the first one here.
+        in_block(&closure.body, &mut |node| {
+            let Node::Expr(expr) = node else { return };
+            if let ExprKind::Call { callee, .. } = &expr.kind {
+                called.insert(callee.span);
+            }
+            let mut steps = vec![expr];
+            while let ExprKind::Field { object: inner, .. } | ExprKind::Unary { op: UnaryOp::Deref, expr: inner } =
+                &steps.last().unwrap().kind
+            {
+                steps.push(inner);
+            }
+            if let Some(root) = roots.remove(&steps.last().unwrap().span) {
+                steps.reverse();
+                uses.push(self.use_of(root, &steps, called.contains(&expr.span)));
+            }
+        });
+        assert!(roots.is_empty(), "a closure uses a variable from outside that isn't in its body");
+        uses
+    }
+
+    /// The part of `steps` that is a place: `user`, `user.name` and `user.name.len` lead to `user.name`.
+    fn use_of(&self, root: VarId, steps: &[&'a Expr], is_called: bool) -> Use<'a> {
+        let mut found = Use { root, path: Vec::new(), steps: vec![(steps[0], 0)], ty: self.vars[root].ty.clone() };
+        // The first value on the way that closes itself. Nothing can move out of that.
+        let mut closes: Option<(usize, Type)> = None;
+        for (i, step) in steps.iter().enumerate().skip(1) {
+            let mut ty = found.ty.clone();
+            let mut path = found.path.clone();
+            while let Type::Ref { inner, .. } = ty {
+                path.push(POINTER.to_string());
+                ty = *inner;
+                if matches!(step.kind, ExprKind::Unary { .. }) {
+                    break;
+                }
+            }
+            if let ExprKind::Field { field, .. } = &step.kind {
+                let Type::Struct(name) = &ty else { break };
+                if is_called && i + 1 == steps.len() && self.registry.method(&ty, &field.name).is_some() {
+                    break;
+                }
+                let fields = self.registry.structs.get(name).into_iter().flat_map(|def| &def.fields);
+                let Some((_, field_ty, _)) = fields.into_iter().find(|(known, ..)| *known == field.name) else { break };
+                if closes.is_none() && self.registry.closes_itself(name) {
+                    closes = Some((i - 1, found.ty.clone()));
+                }
+                path.push(field.name.clone());
+                ty = field_ty.clone();
+            }
+            found.steps.push((step, path.len()));
+            (found.path, found.ty) = (path, ty);
+        }
+        if let Some((last, ty)) = closes
+            && !self.registry.is_auto_copy(&found.ty)
+        {
+            found.end_at(last, ty);
+        }
+        found
+    }
+
+    /// `user.name`, or `*p` for what a pointer points at.
+    fn name_of(&self, one: &Use) -> String {
+        let star = if one.path.last().is_some_and(|step| step == POINTER) { "*" } else { "" };
+        let fields = one.path.iter().filter(|step| *step != POINTER);
+        fields.fold(format!("{star}{}", self.vars[one.root].name), |name, field| format!("{name}.{field}"))
+    }
+
+    /// The error for a value that a closure can't take along because of its type.
+    fn cannot_take(&self, one: &Use, name: &str, head: Span) -> Option<Diagnostic> {
+        let ty = &one.ty;
+        let what = self.unsafe_to_send(ty)?;
+        let found = Diagnostic::error(format!("this closure can't take `{name}` along"), one.place().span)
+            .with_code("borrow-in-task")
+            .with_primary_label(format!("this `{ty}` {what}"))
+            .with_label(head, "can run after this function has ended");
+        Some(found.with_help(match ty {
+            Type::StrView => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
+            _ if what == POINTS => "let it use a value without pointers, such as a copy".to_string(),
+            _ => "let it use a value without C pointers".to_string(),
+        }))
+    }
+
+    /// What is wrong with a value of the type `ty` in another task, if anything is.
+    fn unsafe_to_send(&self, ty: &Type) -> Option<&'static str> {
+        let found = generics::wrong_to_send(self.registry, std::slice::from_ref(ty), Span::default());
+        found.first().map(|_| if self.registry.contains_borrow(ty) { POINTS } else { "has a C pointer in it" })
+    }
+
+    /// The error for a place behind a pointer, which can't move into a closure.
+    fn behind_pointer(&self, one: &Use, name: &str, head: Span) -> Diagnostic {
+        let last = one.path.iter().rposition(|step| step == POINTER).unwrap_or(0);
+        let pointer = one.path[..last].iter().filter(|step| *step != POINTER);
+        let pointer = pointer.fold(self.vars[one.root].name.clone(), |name, field| format!("{name}.{field}"));
+        let found = Diagnostic::error(format!("this closure can't take `{name}` along"), one.place().span)
+            .with_code("move-through-pointer")
+            .with_primary_label(format!("`{pointer}` is only a pointer to it"))
+            .with_label(head, "can run after this function has ended");
+        let copy = last_name(name);
+        let is_whole = copy == pointer;
+        found.with_some_help(self.registry.can_explicit_copy(&one.ty).then(|| match is_whole {
+            true => format!("make a copy first: `let own = {pointer}.copy()`"),
+            false => format!("make a copy first: `let {copy} = {name}.copy()`"),
+        }))
+    }
+
+    /// The error for a task whose result has a pointer in it.
+    fn cannot_give(&self, ty: &Type, closure: &Closure, at: Span) -> Option<Diagnostic> {
+        let what = self.unsafe_to_send(ty)?;
+        let place = closure.body.stmts.last().map_or(at, |stmt| stmt.span);
+        let found = Diagnostic::error(format!("a task can't give a `{ty}`"), place)
+            .with_code("borrow-in-task")
+            .with_primary_label(format!("a `{ty}` {what}"));
+        Some(found.with_help(match ty {
+            Type::StrView => "give a text of its own: `str(..)`",
+            _ => "give a value without pointers, such as a copy",
+        }))
+    }
+}
+
+const POINTS: &str = "points at something that can be gone by then";
+
+/// The error for a task that can fail, if nobody can ever see its error.
+pub(super) fn lost_error(err: &Type, span: Span) -> Diagnostic {
+    Diagnostic::error("nobody would see the error of this task", span)
+        .with_code("lost-task-error")
+        .with_note(format!("the task can fail with `{err}`, and only `wait()` gives that to somebody"))
+        .with_help("keep the task and write `try task.wait()`, or handle the error inside of the task")
+}
+
+/// `name` for `user.name`.
+fn last_name(name: &str) -> &str {
+    name.rsplit(['.', '*']).next().unwrap_or(name)
+}
+
+/// The type of a closure without parameters that gives a `result`. Whether it can fail isn't known yet.
+fn open_type(result: Type) -> FnType {
+    let (return_type, error_type) = match result {
+        Type::Unknown => (Type::Unknown, Some(Type::Unknown)),
+        Type::Fallible { ok, err } => (*ok, Some(*err)),
+        result => (result, None),
+    };
+    FnType::new(&FnSig {
+        name: String::new(),
+        has_self: false,
+        params: Vec::new(),
+        param_from: Vec::new(),
+        return_type,
+        return_from: None,
+        error_type,
+        error_from: None,
+        gives_held: Vec::new(),
+        span: Span::default(),
+        places: SigPlaces::default(),
+    })
+}

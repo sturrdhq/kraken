@@ -6,6 +6,7 @@
 //! in use, and afterwards everything is free again.
 
 use super::generics::is_known;
+use super::taken::Runs;
 use super::*;
 use crate::types::SigPlaces;
 
@@ -19,17 +20,19 @@ pub(super) struct Around {
     round: usize,
     /// Whether it is given to a `&mut fn`, so that it may change what is outside.
     can_change: bool,
+    /// Set if it owns what it uses from outside, so that this moves into it.
+    pub(super) owns: Option<Runs>,
     /// Where the `|x|` is.
     head: Span,
     /// The places outside that it uses, and whether it changes them.
-    used: Vec<(PlaceInfo, bool, Span)>,
-    /// The variables outside that are named in it.
-    named: Vec<(VarId, Span)>,
+    pub(super) used: Vec<(PlaceInfo, bool, Span)>,
+    /// The variables outside that are named in it. If it owns them, this has every place where they are.
+    pub(super) named: Vec<(VarId, Span)>,
     /// Where the value at the end of its body is.
     result: Option<Span>,
     /// The types of what it gives, and of the error that it can fail with.
-    gives: Option<Type>,
-    fails: Option<Type>,
+    pub(super) gives: Option<Type>,
+    pub(super) fails: Option<Type>,
 }
 
 /// The parameters of a function, or of a closure in it: their variables, and right after those one hidden variable for
@@ -129,7 +132,7 @@ impl<'a> FnChecker<'a> {
     /// Writes down that a closure names the variable `id`.
     pub(super) fn note_name(&mut self, id: VarId, span: Span) {
         for closure in self.closures.iter_mut().filter(|c| id < c.first_var) {
-            if !closure.named.iter().any(|(old, _)| *old == id) {
+            if !closure.named.iter().any(|(old, at)| *old == id && (closure.owns.is_none() || *at == span)) {
                 closure.named.push((id, span));
             }
         }
@@ -143,6 +146,9 @@ impl<'a> FnChecker<'a> {
         let Some(closure) = self.closures.iter().rev().find(|c| root < c.first_var) else {
             return false;
         };
+        if closure.owns == Some(Runs::Once) {
+            return false;
+        }
         let copy = self.registry.can_explicit_copy(ty).then(|| "use a pointer to it, or a `.copy()`".to_string());
         let name = place.fields.iter().filter(|f| *f != HOP).fold(self.vars[root].name.clone(), |name, f| format!("{name}.{f}"));
         let found = Diagnostic::error(format!("this closure can't give `{name}` away"), span)
@@ -154,19 +160,35 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, span: Span) -> ExprInfo {
-        let head = Span { end: closure.body.span.start.max(span.start + 1), ..span };
+        let head = head_of(closure, span);
         let Some((can_change, wanted)) = expected.map(Type::in_sum).and_then(Type::as_closure) else {
             self.report(self.nobody_takes_it(expected, head));
             return ExprInfo::error();
         };
         let wanted = wanted.clone();
+        if !self.check_closure_params(closure, &wanted, head) {
+            return ExprInfo::error();
+        }
+        let (f, around) = self.check_closure_body(closure, wanted, can_change, None, head);
+        let Around { mut used, named, .. } = around;
+        // Whatever is only named still has to stay as it is.
+        for (id, at) in named {
+            if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
+                used.extend(self.variable(id).place.map(|place| (place, false, at)));
+            }
+        }
+        self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head)
+    }
+
+    /// Checks the parameters of a closure that has to fit `wanted`. False if there are too many or too few.
+    pub(super) fn check_closure_params(&mut self, closure: &'a Closure, wanted: &FnType, head: Span) -> bool {
         if closure.params.len() != wanted.params.len() {
             let takes = count(closure.params.len(), "parameter");
             let found = Diagnostic::error(format!("this closure has {takes}, but it gets {}", wanted.params.len()), head)
                 .with_code("closure-params")
                 .with_help(format!("it has to fit `{wanted}`"));
             self.report(found);
-            return ExprInfo::error();
+            return false;
         }
         for (param, ty) in closure.params.iter().zip(&wanted.params) {
             let Some(written) = &param.ty else {
@@ -180,7 +202,19 @@ impl<'a> FnChecker<'a> {
                 self.report(found);
             }
         }
+        true
+    }
 
+    /// Checks the body of a closure, and gives its type and what was found on the way. If it owns what it uses, nothing
+    /// has happened outside after this: whoever calls it still has to move those things into it.
+    pub(super) fn check_closure_body(
+        &mut self,
+        closure: &'a Closure,
+        wanted: FnType,
+        can_change: bool,
+        owns: Option<Runs>,
+        head: Span,
+    ) -> (FnType, Around) {
         let first_var = self.vars.len();
         // What the parameters point at lives longer than the parameters, but not longer than one call of the closure.
         self.push_scope();
@@ -204,6 +238,7 @@ impl<'a> FnChecker<'a> {
             data_depth,
             round: self.loop_frames.len(),
             can_change,
+            owns,
             head,
             used: Vec::new(),
             named: Vec::new(),
@@ -217,25 +252,19 @@ impl<'a> FnChecker<'a> {
 
         self.check_closure_rounds(closure, &wanted);
 
-        let Around { mut used, named, gives, fails, .. } = self.closures.pop().unwrap();
-        // Whatever is only named still has to stay as it is.
-        for (id, at) in named {
-            if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
-                used.extend(self.variable(id).place.map(|place| (place, false, at)));
-            }
-        }
+        let around = self.closures.pop().unwrap();
         self.leave_closure(outside);
         self.params.pop();
         self.pop_scope();
         self.pop_scope();
         let mut f = wanted;
         if f.return_type == Type::Unknown {
-            f.return_type = gives.unwrap_or(Type::Unknown);
+            f.return_type = around.gives.clone().unwrap_or(Type::Unknown);
         }
         if f.error_type == Some(Type::Unknown) {
-            f.error_type = fails.or(f.error_type);
+            f.error_type = around.fails.clone().or(f.error_type);
         }
-        self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head)
+        (f, around)
     }
 
     /// The pointers that a parameter of the type `ty` starts with: to the hidden variable `data`.
@@ -292,18 +321,21 @@ impl<'a> FnChecker<'a> {
         self.call_before_else = outside.call_before_else;
     }
 
-    /// Checks the body again and again, until another round adds nothing. That is what happens to a loop, too.
+    /// Checks the body again and again, until another round adds nothing. That is what happens to a loop, too. One that
+    /// runs once is checked once.
     fn check_closure_rounds(&mut self, closure: &'a Closure, wanted: &FnType) {
         let body = &closure.body;
+        let owns = self.closures.last().unwrap().owns;
+        let once = owns == Some(Runs::Once);
         let entry_len = self.vars.len();
         let own = self.closures.last().unwrap().first_var..entry_len;
         let entry_snap = self.snapshot_vars();
-        let mut iter_entry = self.loop_entry(&entry_snap, body.span);
+        let mut iter_entry = if once { entry_snap.clone() } else { self.loop_entry(&entry_snap, body.span) };
         self.remaining_scopes.push(RemainingScope {
             block_depth: self.block_depth,
             remaining: &[],
             loop_depth: Some(self.block_depth),
-            loop_stmts: Some(&body.stmts),
+            loop_stmts: (!once).then_some(&body.stmts),
             loop_cond: None,
             is_closure: true,
         });
@@ -334,6 +366,9 @@ impl<'a> FnChecker<'a> {
                 self.leave(own.start, &[], Way::End, body.span);
             }
             let mut frame = self.loop_frames.pop().unwrap();
+            if once {
+                break;
+            }
             let mut states = std::mem::take(&mut frame.continue_states);
             if !diverges {
                 states.push(self.snapshot_vars());
@@ -350,8 +385,12 @@ impl<'a> FnChecker<'a> {
                 break;
             }
         }
-        self.settled_loops.insert(body.span.start, iter_entry.clone());
         self.remaining_scopes.pop();
+        if owns.is_some() {
+            self.restore_vars(entry_snap);
+            return;
+        }
+        self.settled_loops.insert(body.span.start, iter_entry.clone());
 
         let mut post = entry_snap;
         merge_into_var_state(&mut post, &iter_entry);
@@ -364,11 +403,18 @@ impl<'a> FnChecker<'a> {
         self.closures.last().is_some_and(|c| c.result == Some(stmt.span)) && self.return_type != Type::Void
     }
 
+    /// True in the body of a closure that owns what it uses, as long as nothing says what it gives. Then that can be
+    /// nothing at all.
+    pub(super) fn gives_nothing_yet(&self) -> bool {
+        self.return_type == Type::Unknown && self.closures.last().is_some_and(|c| c.owns.is_some())
+    }
+
     /// Writes down the type of what a closure gives, for a generic function that works out its types from that.
     pub(super) fn closure_gives(&mut self, ty: &Type) {
         if let Some(closure) = self.closures.last_mut()
-            && closure.gives.is_none()
-            && is_known(ty)
+            && !closure.gives.as_ref().is_some_and(is_known)
+            // The type of `[]` is worth a message, if it stays like that.
+            && (is_known(ty) || closure.owns.is_some() && !ty.is_error() && !ty.is_never())
         {
             closure.gives = Some(ty.clone());
         }
@@ -462,6 +508,11 @@ impl<'a> FnChecker<'a> {
                 .with_help("put it right into the call that uses it, or write a function with a name"),
         }
     }
+}
+
+/// The `|x|` of a closure at `span`.
+pub(super) fn head_of(closure: &Closure, span: Span) -> Span {
+    Span { end: closure.body.span.start.max(span.start + 1), ..span }
 }
 
 /// True if there is a closure in `expr`.
