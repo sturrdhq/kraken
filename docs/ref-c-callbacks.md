@@ -122,6 +122,65 @@ fn main() {
 - **While it runs,** C can't call a closure that changes variables a second time. That is a [panic](ref-panics.md).
 - **During the call** is the only time when C can use it. For a function that C keeps, `.data` is an error, because the variables may be gone by then.
 
+### Buttons and other events
+
+A window usually has one C function that runs until somebody closes it, and calls back at every click. One closure is enough for all buttons. It can change plain variables, because C only calls it while `run` runs:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "score"
+version = "0.1.0"
+
+[c]
+sources = ["c/panel.c"]
+include = ["c"]
+
+// file: c/panel.h
+// Calls `pressed` with the number of the button at every press.
+void panel_run(void (*pressed)(void *data, int button), void *data);
+
+// file: c/panel.c
+#include "panel.h"
+
+// Stands for a real window: somebody presses 1, 1, 2 and 1.
+void panel_run(void (*pressed)(void *data, int button), void *data) {
+    int presses[] = {1, 1, 2, 1};
+    for (int i = 0; i < 4; i++) pressed(data, presses[i]);
+}
+
+// file: src/panel.kr
+extern "C" from "panel.h" {
+    fn panel_run(pressed: &mut fn(pressed.data, i32), pressed.data)
+}
+
+pub const PLUS: i32 = 1
+pub const RESET: i32 = 2
+
+/// Runs until the window is closed. `pressed` gets the number of the button.
+pub fn run(pressed: &mut fn(i32)) { panel_run(pressed) }
+
+// file: src/main.kr
+import "panel"
+
+fn main() {
+    let mut score = 0
+    panel.run(|button| {
+        if button == panel.PLUS { score += 1 }
+        if button == panel.RESET { score = 0 }
+        print("score:", score)
+    })
+    print("closed with", score)
+}
+//> score: 1
+//> score: 2
+//> score: 0
+//> score: 1
+//> closed with 1
+```
+
+`panel.kr` keeps everything about C in one file. Its `run` takes a normal closure and passes it on, so the rest of the program sees nothing of C.
+
 ## What C can give to it
 
 | C gives | Write |
