@@ -79,43 +79,101 @@ fn main() {
 }
 ";
 
+/// The state remembers the thread it belongs to, and each number asks whether that is the thread that runs now. The
+/// number is an input of the `asm`, so clang asks again for each one, and nothing else about the program changes.
+const THREAD_OF_A_STATE: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+__attribute__((unused)) static inline uint64_t kr_thread_of(uint64_t number) {
+    uint64_t here;
+#if defined(__APPLE__) && defined(__aarch64__)
+    __asm__("mrs %0, tpidrro_el0" : "=r"(here) : "r"(number));
+    here &= ~(uint64_t)7;
+#elif defined(__APPLE__)
+    __asm__("movq %%gs:0, %0" : "=r"(here) : "r"(number));
+#elif defined(__x86_64__)
+    __asm__("movq %%fs:0, %0" : "=r"(here) : "r"(number));
+#else
+    __asm__("mrs %0, tpidr_el0" : "=r"(here) : "r"(number));
+#endif
+    return here;
+}
+__attribute__((unused, noinline, cold, noreturn)) static void kr_wrong_thread(void) {
+    fputs("the state of another thread\n", stderr);
+    _exit(99);
+}
+__attribute__((unused)) static inline uint64_t kr_checked(uint64_t number, uint64_t owner) {
+    if (owner != kr_thread_of(number)) kr_wrong_thread();
+    return number;
+}
+"#;
+
+/// A folder with a `clang` that adds `THREAD_OF_A_STATE` to the runtime, and changes it with `more` for `sed`.
+fn clang_with_threads(folder: &Path, name: &str, more: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var("PATH").unwrap();
+    let clang = path.split(':').map(|part| Path::new(part).join("clang")).find(|file| file.is_file()).expect("clang");
+    let folder = folder.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("thread.h"), THREAD_OF_A_STATE).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+for a in "$@"; do case $a in *.c|*.h) for f in "$a" "$(dirname "$a")/kr_shared.h"; do
+if grep -q 'kr_random_place(kr_random_moved)' "$f" 2>/dev/null && ! grep -q kr_thread_of "$f"; then
+sed -e '/^#define KRAKEN_RANDOM_H$/a\
+#include "{folder}/thread.h"
+' -e 's/^    KrRandomState state;$/& uint64_t owner;/' \
+-e 's/^        kr_random.is_started = true;$/& kr_random.owner = kr_thread_of((uint64_t)kr_random.state);/' \
+-e 's/^    return \((uint64_t)(\*state += .*)\);$/    return kr_checked(\1, ((KrRandom*)state)->owner);/' \
+{more} "$f" > "$f.$$" && mv "$f.$$" "$f"
+fi; done;; esac; done
+exec '{clang}' "$@"
+"#,
+        folder = folder.display(),
+        clang = clang.display()
+    );
+    std::fs::write(folder.join("clang"), script).unwrap();
+    std::fs::set_permissions(folder.join("clang"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    folder
+}
+
 /// Each task has to use the state of the thread that it is on, see `kr_random_moved`. The second build has a runtime
-/// where clang may keep the old one. That has to show, or this test would find nothing.
+/// where clang may keep the old one. That has to show, or this test would find nothing. One number after a task has
+/// changed its thread is enough. If no task does that in one run, the program runs again.
 #[test]
 fn tasks_never_share_a_state() {
-    use std::os::unix::fs::PermissionsExt;
     if std::thread::available_parallelism().map_or(1, |n| n.get()) == 1 {
         return;
     }
     let folder = Folder::new("tasks");
-    let wrong = folder.0.join("wrong");
-    std::fs::create_dir_all(&wrong).unwrap();
-    let path = std::env::var("PATH").unwrap();
-    let clang = path.split(':').map(|part| Path::new(part).join("clang")).find(|file| file.is_file()).expect("clang");
-    let script = format!(
-        "#!/bin/sh\nfor a in \"$@\"; do case $a in *.c|*.h) for f in \"$a\" \"$(dirname \"$a\")/kr_shared.h\"; do\n\
-         if grep -q 'kr_random_place(kr_random_moved)' \"$f\" 2>/dev/null; then\n\
-         sed 's/kr_random_place(kr_random_moved)/kr_random_place(0)/' \"$f\" > \"$f.$$\" && mv \"$f.$$\" \"$f\"\n\
-         fi; done;; esac; done\nexec '{}' \"$@\"\n",
-        clang.display()
-    );
-    std::fs::write(wrong.join("clang"), script).unwrap();
-    std::fs::set_permissions(wrong.join("clang"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let right = clang_with_threads(&folder.0, "right", "");
+    let wrong = clang_with_threads(&folder.0, "wrong", "-e 's/kr_random_place(kr_random_moved)/kr_random_place(0)/'");
     let start = "import sort from \"std/collections\"\nimport \"std/random\"\nimport \"std/sync\"\n";
     let small = format!("{start}{NUMBERS_OF_TASKS}");
     let in_parts = small.replace("    print(twice)\n", "    print(twice + sum_of_all() - 3160)\n") + &many_functions();
     for (name, source) in [("small", small), ("in parts", in_parts)] {
-        let right = run(&folder.0, "--release", &source);
-        assert_eq!(String::from_utf8_lossy(&right.stdout), "0\n", "{name}: {}", String::from_utf8_lossy(&right.stderr));
-        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
-            .args(["run", "--release"])
-            .arg(folder.0.join("main.kr"))
-            .env("PATH", format!("{}:{path}", wrong.display()))
-            .env("XDG_CACHE_HOME", folder.0.join("cache"))
-            .output()
-            .unwrap();
-        let twice: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("a number");
-        assert!(twice > 0, "{name}: the wrong runtime isn't found");
+        let file = folder.0.join("main.kr");
+        std::fs::write(&file, source).unwrap();
+        let build = |clang: &Path| {
+            let program = clang.join("program");
+            let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
+                .args(["build", "--release"])
+                .arg(&file)
+                .arg("-o")
+                .arg(&program)
+                .env("PATH", format!("{}:{}", clang.display(), std::env::var("PATH").unwrap()))
+                .env("XDG_CACHE_HOME", clang.join("cache"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            program
+        };
+        let out = Command::new(build(&right)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n", "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let program = build(&wrong);
+        let is_found = |_| Command::new(&program).output().unwrap().status.code() == Some(99);
+        assert!((0..50).any(is_found), "{name}: the wrong runtime isn't found");
     }
 }
 
