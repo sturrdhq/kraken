@@ -54,6 +54,71 @@ fn programs_in_parts_have_random_numbers_with_and_without_tasks() {
     }
 }
 
+/// 100 tasks that go on in another thread again and again, and how many of their numbers came twice. `float` is small
+/// enough to be copied into the loop of a program in parts, and only there clang could keep the place of the state.
+const NUMBERS_OF_TASKS: &str = "
+fn draw() -> [u64] {
+    let mut all: [u64] = []
+    for _ in 0..1000 {
+        all.push((random.float() * 9007199254740992.0) as u64)
+        sync.yield_now()
+        all.push((random.float() * 9007199254740992.0) as u64)
+    }
+    return all
+}
+
+fn main() {
+    let mut tasks: [sync.Task[[u64]]] = []
+    for _ in 0..100 { tasks.push(sync.spawn(draw)) }
+    let mut all: [u64] = []
+    for some in sync.wait_each(tasks) { for n in some { all.push(n) } }
+    sort(&mut all)
+    let mut twice = 0
+    for i in 1..all.len() { if all[i] == all[i - 1] { twice += 1 } }
+    print(twice)
+}
+";
+
+/// Each task has to use the state of the thread that it is on, see `kr_random_moved`. The second build has a runtime
+/// where clang may keep the old one. That has to show, or this test would find nothing.
+#[test]
+fn tasks_never_share_a_state() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) == 1 {
+        return;
+    }
+    let folder = Folder::new("tasks");
+    let wrong = folder.0.join("wrong");
+    std::fs::create_dir_all(&wrong).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let clang = path.split(':').map(|part| Path::new(part).join("clang")).find(|file| file.is_file()).expect("clang");
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do case $a in *.c|*.h) for f in \"$a\" \"$(dirname \"$a\")/kr_shared.h\"; do\n\
+         if grep -q 'kr_random_place(kr_random_moved)' \"$f\" 2>/dev/null; then\n\
+         sed 's/kr_random_place(kr_random_moved)/kr_random_place(0)/' \"$f\" > \"$f.$$\" && mv \"$f.$$\" \"$f\"\n\
+         fi; done;; esac; done\nexec '{}' \"$@\"\n",
+        clang.display()
+    );
+    std::fs::write(wrong.join("clang"), script).unwrap();
+    std::fs::set_permissions(wrong.join("clang"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = "import sort from \"std/collections\"\nimport \"std/random\"\nimport \"std/sync\"\n";
+    let small = format!("{start}{NUMBERS_OF_TASKS}");
+    let in_parts = small.replace("    print(twice)\n", "    print(twice + sum_of_all() - 3160)\n") + &many_functions();
+    for (name, source) in [("small", small), ("in parts", in_parts)] {
+        let right = run(&folder.0, "--release", &source);
+        assert_eq!(String::from_utf8_lossy(&right.stdout), "0\n", "{name}: {}", String::from_utf8_lossy(&right.stderr));
+        let out = Command::new(env!("CARGO_BIN_EXE_kraken"))
+            .args(["run", "--release"])
+            .arg(folder.0.join("main.kr"))
+            .env("PATH", format!("{}:{path}", wrong.display()))
+            .env("XDG_CACHE_HOME", folder.0.join("cache"))
+            .output()
+            .unwrap();
+        let twice: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().expect("a number");
+        assert!(twice > 0, "{name}: the wrong runtime isn't found");
+    }
+}
+
 #[test]
 fn a_wrong_range_shows_the_line_of_the_program() {
     let folder = Folder::new("range");

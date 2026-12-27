@@ -147,7 +147,8 @@ fn int_from[S: Source, T](source: &mut S, low: T, high: T) -> T {
     assert(low <= high, "`low` is above `high` in `int(low, high)`")
     if T.max as u128 > u64.max as u128 { return wide_from(source, low, high) }
     let distance = (high as u64).wrapping_sub(low as u64)
-    if distance == u64.max { return source.next() as T }
+    // For all numbers of a type, the last bits are the number already.
+    if distance == (T.max as u64).wrapping_sub(T.min as u64) { return source.next() as T }
     return low.wrapping_add(below(source, distance + 1) as T)
 }
 

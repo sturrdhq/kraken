@@ -5674,7 +5674,7 @@ impl Walker {
             expr: object,
         } = &place.kind
         {
-            let on = self.expr(object);
+            let on = self.before_dot(object);
             if matches!(on, Ty::TypeName(..) | Ty::Module(_)) {
                 // `Side.Left` makes a new value.
                 break;
@@ -5696,8 +5696,21 @@ impl Walker {
 
     /// The type of `object.field`, with the types in brackets after it.
     fn field_with(&mut self, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         self.field_of(ty, object, field, given)
+    }
+
+    /// The type of what stands before a dot. `int.max` belongs to the type, also in a file with a function `int`.
+    fn before_dot(&mut self, object: &Expr) -> Ty {
+        if let ExprKind::Ident(name) = &object.kind
+            && PRIMITIVES.contains(&name.as_str())
+            && self.item_named(object).is_some_and(|id| self.symbols[id].kind == Kind::Fn)
+        {
+            let ty = Ty::TypeName(name.clone(), Vec::new());
+            self.remember(object.span, &ty);
+            return ty;
+        }
+        self.expr(object)
     }
 
     /// The field of `object`, which has this type.
@@ -5849,7 +5862,7 @@ impl Walker {
         if self.item_named(owner).is_some_and(is_item) || self.item_named(inner).is_some() {
             return None;
         }
-        let ty = self.expr(object);
+        let ty = self.before_dot(object);
         if self.are_types(&ty, &field.name, callee) {
             types.iter().for_each(|ty| self.type_expr(ty));
             let given = types.iter().map(|ty| self.ty(ty)).collect();
@@ -5982,7 +5995,7 @@ impl Walker {
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
-                    let ty = self.expr(object);
+                    let ty = self.before_dot(object);
                     return self.method((whole, callee), ty, object, field, given, args);
                 };
                 if field.name == PROBE {

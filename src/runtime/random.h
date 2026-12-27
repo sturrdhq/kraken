@@ -15,8 +15,16 @@
 #define KR_RANDOM_LINK KR_UNUSED static
 #endif
 
+/* No value of a program has this type, so clang knows that a list can't be at the same address. Then the state stays in a
+ * register while a loop fills or shuffles a list. */
+#if defined(__BITINT_MAXWIDTH__)
+typedef unsigned _BitInt(64) KrRandomState;
+#else
+typedef uint64_t KrRandomState;
+#endif
+
 typedef struct {
-    uint64_t state;
+    KrRandomState state;
     bool is_started;
 } KrRandom;
 
@@ -29,7 +37,7 @@ static _Thread_local KrRandom kr_random;
 KR_RANDOM_LINK KR_NOINLINE KR_COLD KR_CALM uint64_t kr_random_start(void);
 
 /* The state of this thread. A loop asks only once whether it is started, because clang knows that it is afterwards. */
-KR_UNUSED KR_CALM static inline uint64_t* kr_random_here(void) {
+KR_UNUSED KR_CALM static inline KrRandomState* kr_random_here(void) {
     if (KR_UNLIKELY(!kr_random.is_started)) {
         kr_random.state = kr_random_start();
         kr_random.is_started = true;
@@ -45,19 +53,22 @@ KR_UNUSED KR_CALM static inline uint64_t* kr_random_here(void) {
  * enough. The argument is a variable that nobody ever writes. clang can't know that, because every file could write it.
  * After each call that it can't look into, such as a wait, it reads the variable again, and then it also has to ask for
  * the place again. A loop without a wait asks once. It is a `short`, because hardly any program writes those in a loop,
- * and other types can't be at the same address. */
+ * and other types can't be at the same address.
+ *
+ * This would break with `-flto`, because clang would see that nobody writes the variable, and with `pure` or `const` at a
+ * function that waits. Two threads would then use one state, and the same numbers would come twice. */
 extern short kr_random_moved;
-KR_RANDOM_LINK KR_NOINLINE KR_CALM __attribute__((const)) uint64_t* kr_random_place(short moved);
+KR_RANDOM_LINK KR_NOINLINE KR_CALM __attribute__((const)) KrRandomState* kr_random_place(short moved);
 #endif
 
 /* The next state of this thread. The number to add is the one in `Random.next`. */
 KR_UNUSED KR_CALM static inline uint64_t kr_random_step(void) {
 #if defined(KR_RANDOM_TASKS)
-    uint64_t* state = kr_random_place(kr_random_moved);
+    KrRandomState* state = kr_random_place(kr_random_moved);
 #else
-    uint64_t* state = kr_random_here();
+    KrRandomState* state = kr_random_here();
 #endif
-    return *state += 0x2d358dccaa6c78a5ULL;
+    return (uint64_t)(*state += 0x2d358dccaa6c78a5ULL);
 }
 #endif
 
@@ -76,8 +87,8 @@ KR_RANDOM_LINK KR_NOINLINE KR_COLD KR_CALM uint64_t kr_random_start(void) {
 short kr_random_moved;
 
 /* The `asm` uses the argument. Otherwise clang could see that it makes no difference, and leave it out in the calls. */
-KR_RANDOM_LINK KR_NOINLINE KR_CALM __attribute__((const)) uint64_t* kr_random_place(short moved) {
-    uint64_t* state = kr_random_here();
+KR_RANDOM_LINK KR_NOINLINE KR_CALM __attribute__((const)) KrRandomState* kr_random_place(short moved) {
+    KrRandomState* state = kr_random_here();
     __asm__ volatile("" : "+r"(state) : "r"((int)moved));
     return state;
 }

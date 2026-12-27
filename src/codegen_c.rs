@@ -16329,7 +16329,7 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         assert!(alone.contains("return kr_random_step();") && !alone.contains("#define KR_RANDOM_TASKS 1"));
         let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
         assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
-        assert!(KRAKEN_RANDOM_H.contains("uint64_t* state = kr_random_place(kr_random_moved);"));
+        assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`
