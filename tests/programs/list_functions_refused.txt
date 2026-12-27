@@ -206,3 +206,229 @@ fn main() {
 === a_mistake_in_the_second_closure
 fn main() { print([1, 2].filter(|x| x > 1).map(|x| x.name)) }
 //> `i64` has no field `name`
+
+=== the_body_changes_what_the_closure_reads
+fn main() {
+    let xs = [1, 2, 3, 4]
+    let mut limit = 1
+    for x in xs.filter(|x| x > limit) {
+        print(x)
+        limit += 1
+        continue
+    }
+}
+//> cannot mutate `limit` while it is borrowed
+
+=== only_one_way_continues
+fn main() {
+    let xs = [1, 2, 3, 4]
+    let mut limit = 1
+    for x in xs.filter(|x| x > limit) {
+        if x > 2 {
+            limit += 1
+            continue
+        }
+        print(x)
+    }
+}
+//> cannot mutate `limit` while it is borrowed
+
+=== the_body_empties_what_the_closure_reads
+fn main() {
+    let xs = [1, 2, 3]
+    let mut words = [str("a"), str("b")]
+    for x in xs.filter(|x| words.len() as int > x) {
+        words.clear()
+        if x > 1 { continue }
+        print(x)
+    }
+}
+//> cannot clear `words` while it is borrowed
+
+=== a_pointer_into_what_the_closure_changes
+fn main() {
+    let xs = [1, 2, 3]
+    let mut words = [str("one"), str("two")]
+    let mut last: &str = ""
+    print(last)
+    for x in xs.filter(|x| {
+        words.push(f"number {x}")
+        x > 0
+    }) {
+        last = &words[0]
+        if x > 0 { continue }
+        print(x)
+    }
+}
+//> cannot borrow `words` while it is mutably borrowed
+
+=== continue_in_a_when
+enum Step { Up(int), Stop }
+
+fn main() {
+    let steps = [Step.Up(1), Step.Stop]
+    let mut limit = 0
+    for x in [1, 2].filter(|x| x > limit) {
+        when steps[x as usize - 1] {
+            Up(n) {
+                limit = n
+                continue
+            }
+            Stop {}
+        }
+        print(x)
+    }
+}
+//> cannot reassign `limit` while it is borrowed
+
+=== sort_reads_the_list
+fn main() {
+    let mut xs = [3, 1, 2]
+    xs.sort_by(|a, b| a < b && xs.len() > 2)
+}
+//> cannot borrow `xs` while `.sort_by()` mutably borrows it
+
+=== retain_reads_the_list
+fn main() {
+    let mut xs = [3, 1, 2]
+    xs.retain(|x| x > xs[0])
+}
+//> cannot borrow `xs` while `.retain()` mutably borrows it
+
+=== retain_keeps_an_item_outside
+fn main() {
+    let mut words = [str("a"), str("b")]
+    let mut first: &str = ""
+    words.retain(|w| {
+        first = w
+        true
+    })
+    print(first)
+}
+//> cannot assign a shorter-lived borrow into `first`
+
+=== sort_keeps_an_item_outside
+fn main() {
+    let mut words = [str("a"), str("b")]
+    let mut first: &str = ""
+    words.sort_by(|a, b| {
+        first = a
+        a < b
+    })
+    print(first)
+}
+//> cannot assign a shorter-lived borrow into `first`
+
+=== retain_changes_an_item
+fn main() {
+    let mut words = [str("a"), str("b")]
+    words.retain(|w| {
+        w.push_str("c")
+        true
+    })
+}
+//> cannot call `.push_str()` on `&str`
+
+=== sort_gives_an_item_away
+fn eat(w: str) -> bool { return w == "a" }
+
+fn main() {
+    let mut words = [str("a"), str("b")]
+    words.sort_by(|a, _b| eat(a))
+}
+//> type mismatch: expected `str`, found `&str`
+
+=== somebody_still_points_into_it
+fn main() {
+    let mut words = [str("a"), str("b")]
+    let first = &words[0]
+    words.retain(|w| w != "a")
+    print(first)
+}
+//> cannot mutably borrow `words` while it is borrowed
+
+=== somebody_still_points_into_it_while_sorting
+fn main() {
+    let mut words = [str("a"), str("b")]
+    let first = &words[0]
+    words.sort_by(|a, b| b < a)
+    print(first)
+}
+//> cannot mutably borrow `words` while it is borrowed
+
+=== retain_on_a_list_that_can_not_change
+fn main() {
+    let xs = [1, 2]
+    xs.retain(|x| x > 1)
+}
+//> cannot call `.retain()` on `xs` because it is not mutable
+
+=== sort_behind_a_reading_pointer
+fn sorted(xs: &[int]) { xs.sort_by(|a, b| a < b) }
+
+fn main() { sorted(&[2, 1]) }
+//> cannot call `.sort_by()` through a read-only `&` borrow
+
+=== retain_on_an_array
+fn main() {
+    let mut xs: [int; 3] = [1, 2, 3]
+    xs.retain(|x| x > 1)
+}
+//> `[i64; 3]` has no method `retain`
+
+=== sort_needs_two_parameters
+fn main() {
+    let mut xs = [1, 2]
+    xs.sort_by(|a| a > 1)
+}
+//> this closure has 1 parameter, but it gets 2
+
+=== sort_with_a_number
+fn main() {
+    let mut xs = [1, 2]
+    xs.sort_by(|a, b| a - b)
+}
+//> type mismatch: expected `bool`, found `i64`
+
+=== retain_without_a_closure
+fn main() {
+    let mut xs = [1, 2]
+    xs.retain()
+}
+//> `.retain(f)` expects 1 positional argument
+
+=== retain_with_a_value
+fn main() {
+    let mut xs = [1, 2]
+    xs.retain(1)
+}
+//> type mismatch: expected `&mut fn(i64) -> bool`, found `i64`
+
+=== retain_with_a_function_that_can_fail
+fn is_good(x: int) -> bool fails str {
+    if x == 0 { fail "zero" }
+    return x > 1
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    xs.retain(is_good)
+}
+//> type mismatch: expected `&mut fn(i64) -> bool`, found `fn(i64) -> bool fails str`
+
+=== retain_with_another_type
+fn is_long(w: &str) -> bool { return w.len() > 1 }
+
+fn main() {
+    let mut xs = [1, 2]
+    xs.retain(is_long)
+}
+//> type mismatch: expected `&mut fn(i64) -> bool`, found `fn(&str) -> bool`
+
+=== retain_gives_nothing
+fn main() {
+    let mut xs = [1, 2]
+    let left = xs.retain(|x| x > 1)
+    print(left)
+}
+//> `retain` does not return a value

@@ -131,14 +131,8 @@ impl<'a> FnChecker<'a> {
 
     /// Whether `f` is a function, not written here, that takes a `ty` first.
     fn takes(&mut self, f: &'a Expr, ty: &Type) -> bool {
-        if matches!(f.kind, ExprKind::Closure(_)) {
-            return false;
-        }
-        // The real check comes later, and reports what is wrong.
-        let before = self.diagnostics.len();
-        let info = self.check_expr(f, None);
-        self.diagnostics.truncate(before);
-        info.ty.as_fn().is_some_and(|f| f.params.first() == Some(ty))
+        let is_closure = matches!(f.kind, ExprKind::Closure(_));
+        !is_closure && self.type_of(f).0.as_fn().is_some_and(|f| f.params.first() == Some(ty))
     }
 
     /// Checks `xs.reserve(n)`, for a list, a `str` or a map. It adds nothing, but all items can move, as with `push`.

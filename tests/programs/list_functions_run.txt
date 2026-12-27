@@ -362,3 +362,217 @@ fn main() {
 //> 2
 //> ["aa", "bb"] 2 true
 //> 2 ["aa", "bb"]
+
+=== sort_and_retain
+struct User { name: str, age: int }
+
+fn main() {
+    let mut xs = [5, 3, 9, 1, 8, 2]
+    xs.sort_by(|a, b| a < b)
+    print(xs)
+    xs.sort_by(|a, b| b < a)
+    print(xs)
+    xs.retain(|x| x % 2 == 1)
+    print(xs)
+    let mut users = [User(name: "Cy", age: 41), User(name: "Ada", age: 36), User(name: "Bo", age: 41)]
+    users.sort_by(|a, b| a.age < b.age)
+    for u in &users { print(u.name, u.age) }
+    users.retain(|u| u.name != "Ada")
+    print(users.len(), users[0].name)
+    let mut words = [str("pear"), str("fig"), str("apple")]
+    words.sort_by(|a, b| a.len() < b.len())
+    print(words)
+    words.sort_by(|a, b| a < b)
+    print(words)
+    let mut four = [4, 1, 3, 2]
+    four.sort_by(|a, b| a < b)
+    print(four)
+    let mut none_left: [int] = []
+    none_left.sort_by(|a, b| a < b)
+    none_left.retain(|x| x > 0)
+    print(none_left)
+}
+//> [1, 2, 3, 5, 8, 9]
+//> [9, 8, 5, 3, 2, 1]
+//> [9, 5, 3, 1]
+//> Ada 36
+//> Cy 41
+//> Bo 41
+//> 2 Cy
+//> ["fig", "pear", "apple"]
+//> ["apple", "fig", "pear"]
+//> [1, 2, 3, 4]
+//> []
+
+=== equal_items_keep_their_order
+struct Card { value: int, at: int }
+
+fn is_right(n: int, values: int) -> bool {
+    let mut cards: [Card] = []
+    let mut x = 7
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        cards.push(Card(value: x / 1000 % values, at: i))
+    }
+    let mut compared = 0
+    cards.sort_by(|a, b| {
+        compared += 1
+        a.value < b.value
+    })
+    for i in 1..cards.len() {
+        let a = &cards[i - 1]
+        let b = &cards[i]
+        if a.value > b.value || a.value == b.value && a.at > b.at { return false }
+    }
+    return cards.len() as int == n && (compared > 0 || n < 2)
+}
+
+fn main() {
+    for n in [0, 1, 2, 3, 15, 20, 21, 33, 64, 65, 200, 3000] {
+        for values in [1, 2, 10, 1000000] {
+            if !is_right(n, values) { print("wrong", n, values) }
+        }
+    }
+    print("done")
+}
+//> done
+
+=== an_order_that_contradicts_itself
+fn main() {
+    let mut xs: [int] = []
+    for i in 0..1000 { xs.push(i * 7919 % 1000) }
+    let mut calls = 0
+    xs.sort_by(|_a, _b| {
+        calls += 1
+        calls % 3 == 0
+    })
+    xs.sort_by(|_a, _b| true)
+    // The order can be any, but each item is still there once.
+    let mut sum = 0
+    for x in &xs { sum += x }
+    print(xs.len(), sum)
+    xs.sort_by(|a, b| a < b)
+    print(xs[0], xs[999])
+}
+//> 1000 499500
+//> 0 999
+
+=== retain_closes_what_goes_at_once
+struct Note {
+    id: int
+
+    auto fn close(self) { print("closed", self.id) }
+}
+
+fn main() {
+    let mut notes: [Note] = []
+    for i in 1..5 { notes.push(Note(id: i)) }
+    let mut asked = 0
+    notes.retain(|n| {
+        asked += 1
+        print("asked", n.id)
+        n.id % 2 == 0
+    })
+    print("left", notes.len(), "of", asked)
+}
+//> asked 1
+//> closed 1
+//> asked 2
+//> asked 3
+//> closed 3
+//> asked 4
+//> left 2 of 4
+//> closed 2
+//> closed 4
+
+=== closures_from_elsewhere
+struct Shop {
+    prices: [int]
+
+    fn keep(&mut self, f: &fn(int) -> bool) { self.prices.retain(f) }
+
+    fn order(&mut self, before: &fn(int, int) -> bool) { self.prices.sort_by(before) }
+}
+
+fn is_odd(x: int) -> bool { return x % 2 == 1 }
+
+fn is_long(w: &str) -> bool { return w.len() > 3 }
+
+fn down(a: int, b: int) -> bool { return b < a }
+
+fn down_behind(a: &int, b: &int) -> bool { return *b < *a }
+
+fn shorter(a: &str, b: &str) -> bool { return a.len() < b.len() }
+
+fn sort[T](xs: &mut [T], before: &fn(&T, &T) -> bool) { xs.sort_by(before) }
+
+fn keep[T](xs: &mut [T], f: &fn(&T) -> bool) { xs.retain(f) }
+
+fn main() {
+    let mut shop = Shop(prices: [3, 8, 5, 1])
+    let limit = 2
+    shop.keep(|p| p > limit)
+    shop.order(|a, b| a < b)
+    print(shop.prices)
+    shop.prices.sort_by(down)
+    print(shop.prices)
+    shop.prices.sort_by(|a, b| a < b)
+    shop.prices.sort_by(down_behind)
+    print(shop.prices)
+    shop.prices.retain(is_odd)
+    print(shop.prices)
+    let order = down
+    let mut numbers = [1, 2, 3]
+    numbers.sort_by(order)
+    print(numbers)
+    let mut words = [str("pears"), str("fig"), str("kiwi")]
+    words.sort_by(shorter)
+    print(words)
+    words.retain(is_long)
+    print(words)
+    sort(&mut words, |a, b| a.len() > b.len())
+    print(words)
+    keep(&mut words, |w| w.len() > 4)
+    print(words)
+}
+//> [3, 5, 8]
+//> [8, 5, 3]
+//> [8, 5, 3]
+//> [5, 3]
+//> [3, 2, 1]
+//> ["fig", "kiwi", "pears"]
+//> ["kiwi", "pears"]
+//> ["pears", "kiwi"]
+//> ["pears"]
+
+=== lists_anywhere
+struct Team { name: str, members: [str] }
+
+fn main() {
+    let mut teams = [Team(name: "red", members: ["Cy", "Bo"]), Team(name: "blue", members: ["Di", "Al", "Ed"])]
+    for team in &mut teams { team.members.sort_by(|a, b| a < b) }
+    teams.sort_by(|a, b| a.members.len() > b.members.len())
+    teams[1].members.retain(|m| m == "Bo")
+    for team in &teams { print(team.name, team.members) }
+    let mut by_name = [str("x"): [3, 1, 2]]
+    by_name["x"].sort_by(|a, b| a < b)
+    by_name.get_or_insert("x", []).retain(|x| x != 2)
+    print(by_name["x"])
+    teams.sort_by(|a, b| a.members.len() != b.members.len() ? a.members.len() < b.members.len() : a.name < b.name)
+    print(teams[0].name)
+    let mut found = [some_of(3), none, some_of(1)]
+    found.retain(|x| x != none)
+    print(found)
+    let names = [str("one"), str("three"), str("two")]
+    let mut long = names.filter(|n| n.len() < 5)
+    long.sort_by(|a, b| b < a)
+    print(long, names.len())
+}
+
+fn some_of(x: int) -> int? { return x }
+//> blue ["Al", "Di", "Ed"]
+//> red ["Bo"]
+//> [1, 3]
+//> red
+//> [3, 1]
+//> ["two", "one"] 3
