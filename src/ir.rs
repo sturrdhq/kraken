@@ -3216,7 +3216,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Lowers a loop that counts from `start_id` up to `end_id`.
     fn lower_counted_loop(&mut self, counted: Counted, body: &Block) {
-        let Counted { binding, idx_var, start_id, end_id, start, rules, item } = counted;
+        let Counted { binding, idx_var, start_id, end_id, start, .. } = counted;
         let idx_ty = self.locals[idx_var].ty.clone();
         let int_t = match idx_ty {
             Type::Int(it) => it,
@@ -3228,15 +3228,7 @@ impl<'a> FnLowerer<'a> {
             && !binding_shadowed
             && block_stmt_count(body) <= 32
         {
-            self.plan_loop_versioning(
-                body,
-                &binding.name,
-                item.as_ref().map(|item| item.name.name.as_str()),
-                idx_var,
-                int_t,
-                start,
-                &rules,
-            )
+            self.plan_loop_versioning(&counted, int_t, body)
         } else {
             None
         };
@@ -3281,17 +3273,9 @@ impl<'a> FnLowerer<'a> {
             self.terminate(IrTerm::Jump(fast_body_bb));
 
             self.switch_to(fast_body_bb);
-            let mut fast_rules = rules.clone();
+            let mut fast_rules = counted.rules.clone();
             fast_rules.extend(plan.fast_rules.iter().copied());
-            self.lower_range_loop_body(
-                binding,
-                item.as_ref(),
-                idx_var,
-                fast_step_bb,
-                exit_bb,
-                &fast_rules,
-                body,
-            );
+            self.lower_range_loop_body(&counted, &fast_rules, fast_step_bb, exit_bb, body);
 
             self.switch_to(fast_step_bb);
             self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, fast_body_bb, exit_bb);
@@ -3306,15 +3290,7 @@ impl<'a> FnLowerer<'a> {
             });
 
             self.switch_to(slow_body_bb);
-            self.lower_range_loop_body(
-                binding,
-                item.as_ref(),
-                idx_var,
-                slow_step_bb,
-                exit_bb,
-                &rules,
-                body,
-            );
+            self.lower_range_loop_body(&counted, &counted.rules, slow_step_bb, exit_bb, body);
 
             self.switch_to(slow_step_bb);
             self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, slow_body_bb, exit_bb);
@@ -3356,7 +3332,7 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.switch_to(body_bb);
-        self.lower_range_loop_body(binding, item.as_ref(), idx_var, step_bb, exit_bb, &rules, body);
+        self.lower_range_loop_body(&counted, &counted.rules, step_bb, exit_bb, body);
 
         self.switch_to(step_bb);
         let one = self.new_local("_one", idx_ty.clone());
@@ -3438,20 +3414,14 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    fn plan_loop_versioning(
-        &self,
-        body: &Block,
-        binding_name: &str,
-        item_name: Option<&str>,
-        idx_var: LocalId,
-        int_t: IntType,
-        start_const_nonneg: Option<u128>,
-        static_rules: &[SafeIndexRule],
-    ) -> Option<LoopVersionPlan> {
+    fn plan_loop_versioning(&self, counted: &Counted, int_t: IntType, body: &Block) -> Option<LoopVersionPlan> {
+        let Counted { idx_var, start: start_const_nonneg, rules: static_rules, .. } = counted;
+        let (idx_var, start_const_nonneg) = (*idx_var, *start_const_nonneg);
+        let item_name = counted.item.as_ref().map(|item| item.name.name.as_str());
         let int_max = int_type_max_u128(int_t)?;
         let idx_ty = Type::Int(int_t);
         let mut raw_accesses = Vec::new();
-        collect_loop_index_accesses(body, binding_name, &mut raw_accesses);
+        collect_loop_index_accesses(body, &counted.binding.name, &mut raw_accesses);
         // In the body, this name is the item and not what it was before the loop.
         raw_accesses.retain(|access| item_name != Some(access.var_name.as_str()));
         if raw_accesses.is_empty() {
@@ -3864,21 +3834,19 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_range_loop_body(
         &mut self,
-        binding: &Ident,
-        item: Option<&ListItem>,
-        idx_var: LocalId,
+        counted: &Counted,
+        rules: &[SafeIndexRule],
         step_bb: BlockId,
         exit_bb: BlockId,
-        rules: &[SafeIndexRule],
         body: &Block,
     ) {
         let scope_idx = self.scopes.len();
         self.push_scope();
         let top = self.scopes.last_mut().unwrap();
-        top.vars.insert(binding.name.clone(), (idx_var, None));
+        top.vars.insert(counted.binding.name.clone(), (counted.idx_var, None));
         top.safe_indices.extend(rules.iter().copied());
-        if let Some(item) = item {
-            self.bind_item(item, idx_var);
+        if let Some(item) = &counted.item {
+            self.bind_item(item, counted.idx_var);
         }
         self.loops.push(LoopTargets {
             continue_bb: step_bb,
