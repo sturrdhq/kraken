@@ -99,7 +99,7 @@ pub fn run(args: &[String]) {
             continue;
         }
 
-        if let Err(problem) = c_code::ask(&project, &mut registry) {
+        if let Err(problem) = c_code::ask(&project, &mut registry, opts.release) {
             eprint!("{}", problem.render(&project, &err_style));
             compile_errors += 1;
             continue;

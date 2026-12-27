@@ -536,7 +536,7 @@ fn run_check(args: &[String]) {
 }
 
 fn run_ir(path: &str) {
-    let (module, ..) = compile_to_ir(path, ErrorFormat::Human);
+    let (module, ..) = compile_to_ir(path, true, ErrorFormat::Human);
     let mut out = io::stdout().lock();
     for line in module.format_ir().lines() {
         if !write_stdout_line(&mut out, line) {
@@ -545,9 +545,13 @@ fn run_ir(path: &str) {
     }
 }
 
-fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
+fn compile_to_ir(
+    path: &str,
+    release: bool,
+    format: ErrorFormat,
+) -> (ir::IrModule, types::TypeRegistry, modules::Project) {
     let (program, mut registry, project) = check_program(path, format);
-    c_code::ask(&project, &mut registry).unwrap_or_else(|problem| stop_at_c(&problem, &project, format));
+    c_code::ask(&project, &mut registry, release).unwrap_or_else(|problem| stop_at_c(&problem, &project, format));
     let mut module = ir::lower(&program, &registry);
     module.sources = project.shown_sources();
     if let Err(errs) = ir::verify(&module) {
@@ -587,7 +591,7 @@ fn stop_at_c(problem: &c_code::Problem, project: &modules::Project, format: Erro
 }
 
 fn run_emit_c(path: &str) {
-    let (module, registry, _) = compile_to_ir(path, ErrorFormat::Human);
+    let (module, registry, _) = compile_to_ir(path, true, ErrorFormat::Human);
     let c_src = codegen_c::emit_c(&module, &registry);
     let mut out = io::stdout().lock();
     let _ = out.write_all(c_src.as_bytes());
@@ -651,7 +655,7 @@ fn run_build(args: &[String]) {
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
-    let (module, registry, source) = compile_to_ir(&path, format);
+    let (module, registry, source) = compile_to_ir(&path, release, format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, no_main(&path));
     }
@@ -773,7 +777,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
         project.insert(open_project("run", ErrorFormat::Human)).entry.display().to_string()
     });
     let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
-    let (module, registry, source) = compile_to_ir(&path, ErrorFormat::Human);
+    let (module, registry, source) = compile_to_ir(&path, release, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         stop(no_main(&path));
     }

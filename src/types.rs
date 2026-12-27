@@ -1216,9 +1216,11 @@ impl ConstVal {
     pub fn as_literal(&self) -> Option<(bool, Literal)> {
         Some(match self {
             ConstVal::Int(value, neg, _) => (*neg, Literal::Int { value: *value, suffix: None }),
-            ConstVal::Float(value, _) => {
-                let size = value.abs();
-                (value.is_sign_negative(), Literal::Float { value: size, single: size as f32, suffix: None })
+            ConstVal::Float(value, ty) => {
+                let (size, single) = (value.abs(), value.abs() as f32);
+                // As it would be written: `0.1`, and not `0.10000000149011612`.
+                let short = if *ty == FloatType::F32 { single.to_string().parse().ok() } else { None };
+                (value.is_sign_negative(), Literal::Float { value: short.unwrap_or(size), single, suffix: None })
             }
             ConstVal::Char(c) => (false, Literal::Char(*c)),
             ConstVal::Bool(b) => (false, Literal::Bool(*b)),

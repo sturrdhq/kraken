@@ -12,6 +12,8 @@ extern "C" from "constants.h" {
     const M_PI: f32
     const POINTER: u64
     const EMPTY: i32
+    const SIZE: i32
+    const SEMICOLON: i32
     const TWICE: i32
     const SMALL: u8
     const BLUE: u32

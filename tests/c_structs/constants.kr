@@ -4,7 +4,9 @@ extern "C" from "constants.h" {
     const MOST: u64
     const LEAST: i64
     const LETTER: u8
+    const MARKED: &str
     const HELLO: &str
+    const PAIR: i32
     const NOTHING: &str
     const ZERO: i32
     const THREE: i32
@@ -57,7 +59,7 @@ fn text(t: str) -> int {
 }
 
 fn main() {
-    print(MOST, LEAST, LETTER, ZERO, SMALL, YES, FIXED)
+    print(MOST, LEAST, LETTER, ZERO, SMALL, YES, FIXED, PAIR, MARKED.len())
     print(HELLO, HELLO.len(), NOTHING.len())
     print(HALF, TENTH, NO_NUMBER, NEVER_ENDS, 1.0 / BELOW_ZERO)
     print(RED, GREEN, BLUE, EAGAIN > 0)
