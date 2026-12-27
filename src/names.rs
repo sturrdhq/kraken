@@ -104,7 +104,8 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>) -> (Prog
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
             let is_test = matches!(item, Item::Test(_));
-            if file_idx > 0 && is_test && noted.is_none() {
+            let is_left_out = file_idx > 0 && is_test;
+            if is_left_out && noted.is_none() {
                 continue;
             }
             // After this, C functions and structs are ordinary items with a name of their own.
@@ -122,7 +123,7 @@ fn join_and_note(project: &Project, mut noted: Option<&mut Vec<Named>>) -> (Prog
                     let has_code = matches!(part, Item::Fn(_)) || !part.functions().is_empty();
                     noted.push(Named { file: file_idx, item, is_test, has_code, names: std::mem::take(own) });
                 }
-                if !is_reported(&part) && !(file_idx > 0 && is_test) {
+                if !is_left_out && !is_reported(&part) {
                     program.items.push(part);
                 }
             }
