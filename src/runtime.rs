@@ -878,7 +878,7 @@ static uint64_t kr_last_used[KR_LAST / 64u]; /* one bit for each size */
 #define KR_RESTS 8u /* The loops over them stay loops: written out eight times, they make every program larger. */
 static KrLarge kr_rest[KR_RESTS];
 static size_t kr_rest_next;
-static size_t kr_kept_bytes; /* in both arrays */
+static size_t kr_kept_bytes; /* in all three */
 
 /* The lock is only held for a moment. A thread that sleeps until then loses far more time, so it tries again first. */
 KR_NOINLINE static void kr_kept_wait(void) {
@@ -1065,7 +1065,7 @@ KR_NOINLINE static bool kr_large_settle_all(void) {
 static void kr_large_keep(KrLarge b) {
     KrLarge away = b;
     kr_kept_wait();
-    if (b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size)) {
+    if (b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size || kr_kept_fit((uint32_t)(b.size >> 14)).best == UINT32_MAX)) {
         kr_kept_bytes += b.size;
         KrLarge* rest = kr_rest_find(b.ptr + b.size);
         if (rest != NULL) b.size += kr_rest_cut(rest, SIZE_MAX);
