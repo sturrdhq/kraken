@@ -56,6 +56,11 @@ static int test_unlinkat(int in, const char* name, int flags);
 #define EXEC_LONG_MS 300000
 #define EXEC_NOT_LONG_MS 250000
 
+/* Writes the text as it is, without an end of the line. */
+static void write_str(KrStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
+}
+
 static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
 
 static KrStrView lit(const char* s) { return kr_strview_lit(s, strlen(s)); }
@@ -1692,7 +1697,7 @@ int main(int argc, char** argv) {
         printf("%d", err);
         for (size_t i = 1; i < args.len; i++) {
             printf("[");
-            kr_print_str(args.data[i]);
+            write_str(args.data[i]);
             printf("]");
         }
         kr_strs_drop(&args);
@@ -1701,7 +1706,7 @@ int main(int argc, char** argv) {
         KrStr value;
         int err = kr_env_get(lit(argv[2]), &found, &value);
         printf("%d %d [", err, found);
-        kr_print_str(value);
+        write_str(value);
         printf("]");
         kr_str_drop(&value);
     } else if (strcmp(mode, "lines") == 0 && argc > 2) {
@@ -1710,7 +1715,7 @@ int main(int argc, char** argv) {
             KrStr line;
             int err = kr_os_read_line((size_t)atol(argv[2]), &got, &line);
             printf("%d %d [", err, got);
-            kr_print_str(line);
+            write_str(line);
             printf("]\n");
             kr_str_drop(&line);
         }
@@ -1727,11 +1732,11 @@ int main(int argc, char** argv) {
         bool got;
         KrStr line;
         CHECK(kr_os_read_line(100, &got, &line) == 0, "read a line");
-        kr_print_str(line);
+        write_str(line);
         kr_str_drop(&line);
         int err = kr_os_read_stdin_text((size_t)atol(argv[2]), &line);
         printf("|%d [", err);
-        kr_print_str(line);
+        write_str(line);
         printf("]");
         kr_str_drop(&line);
     } else if (strcmp(mode, "ask") == 0) {
@@ -1739,7 +1744,7 @@ int main(int argc, char** argv) {
         KrStr line;
         printf("Name? ");
         CHECK(kr_os_read_line(100, &got, &line) == 0, "read a line");
-        kr_print_str(line);
+        write_str(line);
         kr_str_drop(&line);
     } else if (strcmp(mode, "exit") == 0 && argc > 2) {
         printf("printed");
