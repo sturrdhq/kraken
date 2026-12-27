@@ -298,3 +298,98 @@ pub struct Set {
 }
 //> collections/set.kr:7:9 this can only be used in the `string` of an `impl Debug`
 //> collections/set.kr:8:16 this can only be used in the `string` of an `impl Debug`
+
+=== the_text_of_the_language_in_a_helper
+--- main.kr
+trait Named { fn string(&self) -> str }
+
+impl Named for int { fn string(&self) -> str { return str("a number") } }
+
+struct Dog { n: int }
+
+impl Named for Dog { fn string(&self) -> str { return str("a dog") } }
+
+struct Shut[T] {
+    v: T
+
+    auto fn close(self) { print("closing", self.v.string()) }
+}
+
+fn helper[T](x: &T) { print(x.string()) }
+
+fn all[T: Named](x: &T) { helper(x) }
+
+fn shown[T: Debug](x: &T) { helper(x) }
+
+fn closed[T: Named](x: T) { let _s = Shut(v: x) }
+
+fn main() {
+    all(&5)
+    closed(5)
+    shown(&Dog(n: 1))
+    // These two are the same function.
+    all(&Dog(n: 1))
+    shown(&5)
+}
+//> main.kr:24:5 `helper` uses the `string` of `Debug`, not the one of `Named`
+//> main.kr:25:5 `Shut.close` uses the `string` of `Debug`, not the one of `Named`
+//> main.kr:26:5 `helper` uses the `string` of `Named`, not the one of `Debug`
+
+=== another_trait_or_a_field_in_a_helper
+--- main.kr
+import "far"
+
+trait Mine {
+    fn name(&self) -> str
+    fn make() -> int
+}
+
+struct Dog { n: int }
+
+impl Mine for Dog {
+    fn name(&self) -> str { return str("mine") }
+
+    fn make() -> int { return 1 }
+}
+
+impl far.Other for Dog {
+    fn name(&self) -> str { return str("other") }
+
+    fn make() -> int { return 2 }
+}
+
+struct Cat { pub name: fn() -> str }
+
+fn field() -> str { return str("a field") }
+
+impl Mine for Cat {
+    fn name(&self) -> str { return str("mine") }
+
+    fn make() -> int { return 3 }
+}
+
+fn all[T: Mine](x: &T) { far.show(x) }
+
+fn make[T: Mine](_x: &T) -> int { return far.make[T]() }
+
+fn others[T: far.Other](x: &T) { far.show(x) }
+
+fn main() {
+    all(&Dog(n: 1))
+    print(make(&Dog(n: 1)))
+    all(&Cat(name: field))
+    // This one is right.
+    others(&Dog(n: 1))
+}
+--- far/far.kr
+pub trait Other {
+    fn name(&self) -> str
+    fn make() -> int
+}
+
+pub fn show[T](x: &T) { print(x.name()) }
+
+pub fn make[T]() -> int { return T.make() }
+//> main.kr:39:5 `show` uses the `name` of `Other`, not the one of `Mine`
+//> main.kr:40:11 `make` uses the `make` of `Other`, not the one of `Mine`
+//> main.kr:41:5 `show` uses the field `name` of `Cat`, not the one of `Mine`

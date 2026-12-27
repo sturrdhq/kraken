@@ -7,6 +7,7 @@
 use super::decls::resolve_type_with_registry;
 use super::generics::{Template, TemplateOrigin, rename_type_params, type_params_of, type_to_expr, wrong_count};
 use super::limits::{has_mistake, lacks_trait};
+use super::own_names::Used;
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, without_impls};
@@ -981,7 +982,7 @@ impl<'a> FnChecker<'a> {
         recv: &ExprInfo,
         args: &'a [CallArg],
         span: Span,
-        name: Span,
+        name: &Ident,
     ) -> Option<ExprInfo> {
         let registry = self.registry;
         let owner = TypeRegistry::named(&recv.ty);
@@ -993,7 +994,7 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         let is_limited = owner.is_some_and(|owner| registry.stand_ins.contains(owner));
-        let by_limit = registry.by_limit.get(&name).is_some_and(|of_trait| of_trait == DEBUG);
+        let by_limit = registry.by_limit.get(&name.span).is_some_and(|of_trait| of_trait == DEBUG);
         let has_own = owner.is_some_and(|owner| self.method_template(owner, STRING).is_some())
             || registry.method(&recv.ty, STRING).is_some();
         if has_own && !by_limit {
@@ -1001,7 +1002,7 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(owner) = owner.filter(|_| is_limited) {
             // Then this is the one of `Debug` in every version.
-            self.findings.by_limit.insert(name, (owner.to_string(), DEBUG.to_string()));
+            self.findings.by_limit.insert(name.span, (owner.to_string(), DEBUG.to_string()));
         }
         if !args.is_empty() {
             self.mistake("argument-form", "`.string()` takes no arguments", span);
@@ -1009,6 +1010,9 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(place) = &recv.place {
             self.check_place_not_locked(place, false, "use", object.span);
+        }
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
+            self.note_use(owner, name, Used::Text);
         }
         self.findings.shown.insert(span);
         self.use_strings(&recv.ty, span);
@@ -1058,9 +1062,10 @@ impl<'a> FnChecker<'a> {
 
     /// Notes which function of the type `owner` a use of `name` means: the one that `by_trait` found, or an own one.
     pub(super) fn use_function(&mut self, owner: &str, name: &Ident, by_trait: &Option<ByTrait>) {
-        match by_trait {
-            Some(found) => self.use_by_trait(owner, found),
-            None => self.note_own_name(owner, name),
+        let stored = by_trait.as_ref().map_or(&name.name, |found| &found.name.name);
+        self.note_use(owner, name, Used::Function(stored));
+        if let Some(found) = by_trait {
+            self.use_by_trait(owner, found);
         }
     }
 

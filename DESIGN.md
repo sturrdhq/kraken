@@ -517,7 +517,7 @@ impl Shape for Pair[T: Shape] {
 - **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. Such a `T` can't be the key of a map yet, because no trait says that.
 - **The limit goes along into functions without one.** `fn plus[U](u: U) -> U { return u + u }` can be called with a number. In `fn f[T: Shape](x: T) -> T`, the call `plus(x)` is an error, because `Shape` has no `+`. `area_of(x)` is right if `area_of` only uses `area`. So a `T: Shape` can go into a `Deque` and through `sort_by`, but not into a `Set` or through `sort`.
 - **`T: Codable`** is for every type that JSON can read and write, also without an `impl`. Only with this limit can `json.stringify` and `json.parse` be used for a `T` that has limits.
-- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it. If a type has its own `name` and another one from an `impl`, `x.name()` is the own one there. A function with `T: Named` can't lead such a type into it, because the same `x.name()` would mean two things then: that call is an error, and `Named.name(x)` or a limit in the helper says which one is meant.
+- **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it. If a type has its own `name` and another one from an `impl`, `x.name()` is the own one there. A function with `T: Named` can't lead such a type into it, because the same `x.name()` would mean two things then: that call is an error, and `Named.name(x)` or a limit in the helper says which one is meant. The same goes for a field `name` that holds a function, for a `name` of another trait, and for `string`, which every type has.
 - **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
 - **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
 - **As a function value,** `T.area` or `Circle.area` is the one of that type. `Shape.area` works too, where the type of the function is known: with `f: fn(&Circle) -> float`, `apply(Shape.area)` means the one of `Circle`. So both functions can be written if a type has its own `area` as well.
@@ -546,12 +546,12 @@ fn main() {
 ```
 
 - **It counts wherever the value is shown:** in a list, a map, an optional, a field of another type, and in generic code.
-- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text.
+- **No text is made in between.** The parts of `return f"..."` go right into the text that `print` or `f"..."` is making. This also works behind an `if`, `when`, or a ternary. If a `string` makes its text in another way, such as with `push_str`, that text is made first and then copied. Large values are printed in pieces, so a list with a million values is never in memory as a text. If a `string` crashes in the middle of a `print`, the pieces before it are shown, but not the last up to 4 KB. A line below that size isn't shown at all.
 - **Every type has `string()`,** also without an `impl`: `x.string()` is the same text as `f"{x}"`. An optional doesn't, like in `f"..."`. A function `string` that a type has without an `impl` has nothing to do with `print`.
 - **`T: Debug`** is for every type. A `T` with other limits can be printed too, as every value can.
 - **Numbers, `bool`, `char`, texts, lists and maps** can't have an own `impl Debug`: `` `int` already has the trait `Debug` ``.
 - **Showing `self` in its own `string` is an error,** because it would call itself forever. A tree that shows its kids is fine. One that is deeper than the stack ends with the message `stack overflow`, like every function that calls itself too often.
-- **`Set` shows `{1, 2}`,** `Deque` shows `[1, 2]`, and `BTreeMap` shows `{1: "a", 2: "b"}`.
+- **`Set` shows `{1, 2}`,** `Deque` shows `[1, 2]`, and `BTreeMap` shows `{1: "a", 2: "b"}`. A `Mutex` shows `Mutex(..)` and doesn't wait for its lock, and a `Shared` shows its value.
 
 Left for later: type parameters on a trait, and traits for `==`, `<`, map keys and loops.
 
