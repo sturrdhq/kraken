@@ -141,8 +141,12 @@ pub fn update(project: &Manifest, words: &[String]) -> Result<Said, Problem> {
 pub fn news(project: &Manifest) -> Result<Said, Problem> {
     let file = project.root.join(manifest::FILE);
     let store = Store::open().map_err(|why| problem("library-cache", &file, why))?;
-    let text = fs::read_to_string(project.root.join(lock::FILE)).unwrap_or_default();
-    let locked = if text.is_empty() { Vec::new() } else { lock::read(&text).unwrap_or_default() };
+    // Without a lock, only the libraries in `kraken.toml` are known.
+    let path = project.root.join(lock::FILE);
+    let locked = match fs::read_to_string(&path) {
+        Ok(text) => lock::read(&text).map_err(|mistake| manifest::in_file(project.root.clone(), path.clone(), &text, vec![*mistake]))?,
+        Err(_) => Vec::new(),
+    };
     let mut all: Vec<(Option<&str>, Address, Version)> = Vec::new();
     for one in &project.dependencies {
         if let From::Git(address, version) = &one.from {

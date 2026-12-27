@@ -965,6 +965,12 @@ fn add_that_does_not_work() {
         computer.kraken(args).says(&[message]);
         assert_eq!((computer.read("shop/kraken.toml"), computer.lock()), (toml.clone(), lock.clone()), "{args}");
     }
+    // After a merge that didn't work, every command says so.
+    computer.write("shop/kraken.lock", &format!("<<<<<<< HEAD\n{lock}"));
+    for args in ["update", "update colors", "add github.com/ada/names", "remove colors"] {
+        computer.kraken(args).says(&["kraken.lock:1:1"]);
+        assert_eq!(computer.read("shop/kraken.toml"), toml, "{args}");
+    }
     // The lock can't be written, so `kraken.toml` isn't changed either.
     let shop = computer.0.join("shop");
     fs::remove_file(shop.join("kraken.lock")).expect("is there");
