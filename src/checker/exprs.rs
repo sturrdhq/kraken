@@ -7,7 +7,7 @@ use crate::types::{ArmValue, ConstArm, ConstVal, literal_value};
 
 /// What the arms of a `when` are, unless it is about an enum.
 #[derive(Default)]
-struct Values {
+struct ConstArms {
     arms: Vec<ConstArm>,
     /// The first arm with each value that is known here.
     first: HashMap<String, Span>,
@@ -1331,7 +1331,7 @@ impl<'a> FnChecker<'a> {
 
         let mut covered_variants: HashMap<String, Span> = HashMap::new();
         let mut covered_bools = (false, false);
-        let mut values = Values::default();
+        let mut values = ConstArms::default();
         let mut has_wildcard = false;
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
@@ -1743,7 +1743,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Notes the value of an arm, and reports it if an earlier arm has the same one. `name` is there for a constant.
-    fn note_arm_value(&mut self, values: &mut Values, value: String, name: Option<&str>, span: Span) {
+    fn note_arm_value(&mut self, values: &mut ConstArms, value: String, name: Option<&str>, span: Span) {
         match values.first.entry(value) {
             Entry::Occupied(first) => {
                 let found = duplicate_arm(first.key(), name, span, *first.get());
@@ -1763,7 +1763,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks an arm with a constant in a `when` over a value of the type `ty`. Gives the value of a `bool`.
-    fn check_const_arm(&mut self, pattern: &Pattern, ty: &Type, values: &mut Values) -> Option<bool> {
+    fn check_const_arm(&mut self, pattern: &Pattern, ty: &Type, values: &mut ConstArms) -> Option<bool> {
         let (name, span) = (pattern.constant(), pattern.span());
         let Some(constant) = name.filter(|_| self.is_constant(pattern)).and_then(|name| self.registry.consts.get(name)).cloned() else {
             // One with a mistake in it was reported.
