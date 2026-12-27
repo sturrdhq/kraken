@@ -309,7 +309,7 @@ let json = f"{{\"port\": {port}}}"        // `{{` and `}}` are the braces themse
 log(f"listening on {port}")               // for a parameter that is a `&str`
 ```
 
-- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary needs parentheses, because of its `:`: `{(n == 1 ? "file" : "files")}`.
+- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary too: `{n == 1 ? "file" : "files"}`.
 - **Every value can be shown,** and a pointer to it, exactly as `print` writes it: `User(name: "Ada", age: 36)`, `[1, 2]`. Texts and characters have quotes when they are inside of something else. A type can have a text of its own (Section "An own text for a type"). Only an optional is an error, because it needs its `else` first: `{port else 80}`.
 - **The values are only read,** from left to right, so `name` still has its value afterwards. As in `print`, a later value can't change an earlier one: `f"{s} {change(&mut s)}"` is refused.
 - **As an argument for a `&str`,** `log(f"...")` is short for `log(&f"...")`. The text is freed at the end of the statement, so a function can't return it as a `&str`, and `let s: &str = f"..."` is an error. Write `let s = f"..."`.
@@ -1071,8 +1071,8 @@ pub struct User {
 - A `pub` item can't show a private type in its parameters, result, `fails`, `pub` fields or variants.
 - Generic code follows the rules of the module it is written in. If a library function reads `x.name` and `T` is your `User`, then `name` has to be `pub`.
 
-Two limits, until a `kraken.toml` can say which folder is the top folder:
-- In a library without a `main.kr` above it, every file you check is in the top folder, so it doesn't see the other files in its folder.
+**The top folder** is the nearest one above with a `main.kr`, or the folder of `entry` in the nearest `kraken.toml`. Two limits:
+- In a library with neither of them, every file you check is in the top folder, so it doesn't see the other files in its folder.
 - A file with its own `fn main` is always a program by itself, with its own folder as the top folder. In an imported module, `main` is an ordinary private function.
 
 ---
@@ -1343,7 +1343,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` and types that close themselves cannot be `.copy()`-ed. In generic code, `x.copy()` on a `T` gives a `T`: for `&str` that is the same `&str`, with everything it borrows.
 4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
 5. **The generic code is also checked by itself**, even if nobody uses it. `T` is replaced by a stand-in type that can be copied, once holding a borrow and once not. The first is the strictest case for `from`, so a missing `from` is reported before a caller runs into it. The second finds moves and borrows that are wrong for every type. A `from` that no type could need is refused here.
-6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
+6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other, and 2,000 bytes for the name of one version, such as `Stack[Pair[i64, str]]`. A program that does have an end can still be too large: 3,000 generic types that each have a field of the next one, or 200 MB of code for all versions together.
 
 ---
 
@@ -1566,8 +1566,15 @@ fn main() {
       |                  crash guards for tasks, fast size-class runtime allocator
       |                  --> clang -O3 --> Native binary
       |
-      +--> (Future v0.2: direct LLVM / Cranelift backend from Middle IR)
+      +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
+
+### Version Numbers
+
+`kraken --version` prints `kraken 0.2.0 (d9cdaff0, 2026-12-27)`: the version in `Cargo.toml`, the last commit that changed the compiler, and the day of that commit. `kraken doctor`, the log of the language server and its `serverInfo` show the same. `CHANGELOG.md` says when the number goes up.
+- **Which commit.** The last one on this branch that changed `src`, `stdlib`, `build.rs` or the files of cargo. With changes that are in no commit, it is `(d9cdaff0 with changes, 2026-12-27)`. `cargo build` doesn't compile again only because of a new commit, so a compiler that was built just before its commit keeps the words `with changes`.
+- **Without git**, in a copy without its git folder, and as a part of another project, it is only `kraken 0.2.0`.
+- **What it costs.** A small macro in `src/version` asks git, and cargo runs a macro only when it compiles the compiler anyway: about 0.1 seconds each time. With a build script, one of two things would be wrong: it runs only for some changes and shows an old commit, or it runs after each edit and all of `tests/` is compiled again too. Rust leaves the commit out of its own builds while somebody works on the compiler, for the same reason.
 
 ### Concrete Performance Levers
 1. **Native code via `clang -O3`**: Full LLVM optimizer pipeline (inlining, DCE, register allocation, SIMD auto-vectorization). A program that never starts a task has no code for cleaning up after a panic, because the panic ends it.
@@ -1608,7 +1615,7 @@ These features are agreed on and scheduled in implementation order:
 - Left for later: `kraken.toml`, the standard library as `import "std/..."`, `import *`, and passing an import on to other modules.
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
-- Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
+- Done: `f"{name} is {age}"` (Section 3), also with digits as in `{x:.2}`, with zeros in front as in `{n:05}`, and in hexadecimal as in `{n:x}`. Left for later: a width with spaces.
 - Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.

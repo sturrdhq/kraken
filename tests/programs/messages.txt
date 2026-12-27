@@ -1918,6 +1918,205 @@ fn main() {
 //>    |                              ^^^^^^^^^^^^
 //>    = help: a channel has two ends now: `all.jobs.receiver.recv_timeout(...)`
 
+=== the last step to a channel with two ends
+import { Channel, channel, spawn1 } from "std/sync"
+
+fn work(out: Channel[int]) { let _ = out.sender.send(1) }
+
+fn main() {
+    let c = channel[int](4)
+    spawn1(work, c.sender)
+}
+//> error: type mismatch: expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>  --> main.kr:7:18
+//>   |
+//> 7 |     spawn1(work, c.sender)
+//>   |                  ^^^^^^^^ expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>   |
+//>  ::: <std>/sync/sync.kr:9:28
+//>   |
+//> 9 | pub fn spawn1[A](f: fn(A), arg: A) {}
+//>   |                            ------ parameter takes `std/sync.Channel[i64]`
+//>   = help: a channel has two ends now: the function can take `std/sync.Sender[i64]`
+
+=== a body from before many responses could share one
+import { Response, Status, to_text } from "std/http"
+
+fn main() {
+    let mut r = Response.text(Status.Ok, "a")
+    let bytes = "b".bytes().copy()
+    print(to_text(&r.body).is_some())
+    r.body = bytes
+}
+//> error: type mismatch: expected `&[u8]`, found `&std/http.Body`
+//>  --> main.kr:6:19
+//>   |
+//> 6 |     print(to_text(&r.body).is_some())
+//>   |                   ^^^^^^^ expected `&[u8]`, found `&std/http.Body`
+//>   |
+//>  ::: <std>/http/bytes.kr:9:16
+//>   |
+//> 9 | pub fn to_text(bytes: &[u8]) -> str? { return str.from_utf8(bytes) }
+//>   |                ------------ parameter takes `&[u8]`
+//>   = help: many responses can share a body now: `r.body.bytes()`
+//>
+//> error: type mismatch: expected `std/http.Body`, found `[u8]`
+//>  --> main.kr:7:14
+//>   |
+//> 7 |     r.body = bytes
+//>   |              ^^^^^
+//>   = help: many responses can share a body now: `http.Body.Bytes(content: ...)`
+
+=== a body for a function that wants a list of its own
+import { Response, Status, to_text } from "std/http"
+
+fn make() -> Response { return Response.text(Status.Ok, "a") }
+
+fn size(bytes: [u8]) -> usize { return bytes.len() }
+
+fn main() {
+    let mut r = make()
+    print(to_text(&make().body).is_some(), size(make().body))
+    let old: [u8] = r.body
+    r.body = "b".bytes()
+}
+//> error: type mismatch: expected `&[u8]`, found `&std/http.Body`
+//>  --> main.kr:9:19
+//>   |
+//> 9 |     print(to_text(&make().body).is_some(), size(make().body))
+//>   |                   ^^^^^^^^^^^^ expected `&[u8]`, found `&std/http.Body`
+//>   |
+//>  ::: <std>/http/bytes.kr:9:16
+//>   |
+//> 9 | pub fn to_text(bytes: &[u8]) -> str? { return str.from_utf8(bytes) }
+//>   |                ------------ parameter takes `&[u8]`
+//>   = help: many responses can share a body now: `make().body.bytes()`
+//>
+//> error: type mismatch: expected `[u8]`, found `std/http.Body`
+//>  --> main.kr:9:49
+//>   |
+//> 5 | fn size(bytes: [u8]) -> usize { return bytes.len() }
+//>   |         ----------- parameter takes `[u8]`
+//> ...
+//> 9 |     print(to_text(&make().body).is_some(), size(make().body))
+//>   |                                                 ^^^^^^^^^^^ expected `[u8]`, found `std/http.Body`
+//>   = help: many responses can share a body now: `make().body.bytes().copy()`
+//>
+//> error: type mismatch: expected `[u8]`, found `std/http.Body`
+//>   --> main.kr:10:21
+//>    |
+//> 10 |     let old: [u8] = r.body
+//>    |                     ^^^^^^
+//>    = help: many responses can share a body now, and `.bytes().copy()` gives what is in it
+//>
+//> error: type mismatch: expected `std/http.Body`, found `&[u8]`
+//>   --> main.kr:11:14
+//>    |
+//> 11 |     r.body = "b".bytes()
+//>    |              ^^^^^^^^^^^
+//>    = help: many responses can share a body now: `http.Body.Bytes(content: ...)` with a `.copy()` of the bytes
+
+=== the whole channel for a function that wants one end
+import { Channel, Receiver, Sender, channel, spawn1 } from "std/sync"
+
+fn put(out: Sender[int]) { let _ = out.send(1) }
+
+fn read(all: Receiver[int]) { print(all.recv() else 0) }
+
+fn look(out: &Sender[int]) {}
+
+fn main() {
+    let c = channel[int](4)
+    spawn1(put, c)
+    read(c)
+    look(&c)
+    let out: Sender[int] = c
+}
+//> error: type mismatch: expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//>   --> main.kr:11:17
+//>    |
+//> 11 |     spawn1(put, c)
+//>    |                 ^ expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//>    |
+//>   ::: <std>/sync/sync.kr:9:28
+//>    |
+//>  9 | pub fn spawn1[A](f: fn(A), arg: A) {}
+//>    |                            ------ parameter takes `std/sync.Sender[i64]`
+//>    = help: a channel has two ends now: `c.sender`
+//>
+//> error: type mismatch: expected `std/sync.Receiver[i64]`, found `std/sync.Channel[i64]`
+//>   --> main.kr:12:10
+//>    |
+//>  5 | fn read(all: Receiver[int]) { print(all.recv() else 0) }
+//>    |         ------------------ parameter takes `std/sync.Receiver[i64]`
+//> ...
+//> 12 |     read(c)
+//>    |          ^ expected `std/sync.Receiver[i64]`, found `std/sync.Channel[i64]`
+//>    = help: a channel has two ends now: `c.receiver`
+//>
+//> error: type mismatch: expected `&std/sync.Sender[i64]`, found `&std/sync.Channel[i64]`
+//>   --> main.kr:13:10
+//>    |
+//>  7 | fn look(out: &Sender[int]) {}
+//>    |         ----------------- parameter takes `&std/sync.Sender[i64]`
+//> ...
+//> 13 |     look(&c)
+//>    |          ^^ expected `&std/sync.Sender[i64]`, found `&std/sync.Channel[i64]`
+//>    = help: a channel has two ends now: `&c.sender`
+//>
+//> error: type mismatch: expected `std/sync.Sender[i64]`, found `std/sync.Channel[i64]`
+//>   --> main.kr:14:28
+//>    |
+//> 14 |     let out: Sender[int] = c
+//>    |                            ^
+//>    = help: a channel has two ends now: take the `sender` of it
+
+=== two numbers behind pointers
+fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
+
+fn main() { print(more(&1, &2)) }
+//> error: cannot compare `&i64` and `&i64` with `>`
+//>  --> main.kr:1:44
+//>   |
+//> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
+//>   |                                            ^^^^^
+//>   = help: read the values behind the pointers with `*`
+//>
+//> error: cannot apply `+` to `&i64` and `&i64`
+//>  --> main.kr:1:53
+//>   |
+//> 1 | fn more(a: &int, b: &int) -> bool { return a > b || a + b == 3 || a == b }
+//>   |                                                     ^^^^^
+//>   = help: read the values behind the pointers with `*`
+
+=== numbers behind a pointer that changes them
+enum Step { Go(n: int, by: &int), Done }
+
+fn next(step: &mut Step, limit: int) -> bool {
+    when step {
+        Go(n, _) { return n > limit || n + 1 == limit }
+        Done { return false }
+    }
+}
+
+fn main() {
+    let mut step = Step.Done
+    print(next(&mut step, 3))
+}
+//> error: cannot compare `&mut i64` and `i64` with `>`
+//>  --> main.kr:5:27
+//>   |
+//> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
+//>   |                           ^^^^^^^^^
+//>   = help: read the value behind the pointer with `*`
+//>
+//> error: cannot apply `+` to `&mut i64` and `i64`
+//>  --> main.kr:5:40
+//>   |
+//> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
+//>   |                                        ^^^^^
+//>   = help: read the value behind the pointer with `*`
+
 === changing a new value
 struct Dice {
     seed: int
@@ -2061,6 +2260,29 @@ fn main() {
 //> 9 |     word(&mut "abc")
 //>   |          ^^^^^^^^^^
 //>   = help: write `let mut value = "abc"` first, and then `&mut value`, or let `word` take the value itself: `t: &str`
+
+=== changing a variant without values
+enum Step { Done, Next(int) }
+
+fn change(step: &mut Step) { *step = Step.Next(1) }
+
+fn main() {
+    change(&mut Step.Done)
+    change(&mut Step.Next(2))
+}
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:6:12
+//>   |
+//> 6 |     change(&mut Step.Done)
+//>   |            ^^^^^^^^^^^^^^
+//>   = help: write `let mut value = Step.Done` first, and then `&mut value`, or let `change` take the value itself: `step: Step`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:7:12
+//>   |
+//> 7 |     change(&mut Step.Next(2))
+//>   |            ^^^^^^^^^^^^^^^^^
+//>   = help: write `let mut value = Step.Next(2)` first, and then `&mut value`, or let `change` take the value itself: `step: Step`
 
 === a mistake in the library, through generic functions of the user
 import { sort } from "std/collections"

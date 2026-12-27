@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
+use crate::VERSION;
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, Method, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
     Types, in_brackets, list_names, methods_on, params_text, results_text,
@@ -180,8 +181,7 @@ fn log_line(text: &str) -> Json {
 fn continued(file: &Path) -> Option<(Server, Vec<Json>, Vec<u8>)> {
     let (state, unread) = lsp_update::read_handover(file).ok()?;
     let (server, mut sent) = Server::from_state(&Json::parse(&state).ok()?);
-    let text = concat!("Kraken was installed again. The language server goes on as kraken ", env!("CARGO_PKG_VERSION"), ".");
-    sent.push(log_line(text));
+    sent.push(log_line(&format!("Kraken was installed again. The language server goes on as kraken {VERSION}.")));
     Some((server, sent, unread))
 }
 
@@ -1208,7 +1208,7 @@ fn capabilities() -> Json {
     ]);
     let info = Json::obj([
         ("name", "kraken".into()),
-        ("version", env!("CARGO_PKG_VERSION").into()),
+        ("version", VERSION.into()),
     ]);
     Json::obj([("capabilities", can), ("serverInfo", info)])
 }
