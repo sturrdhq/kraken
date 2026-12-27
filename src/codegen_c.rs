@@ -362,19 +362,19 @@ pub fn compile_c(
         .unwrap_or(0);
     // Two threads can read the same time, so the count keeps their files apart.
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let folder = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}"));
-    // On Linux, the name of the C file is in the program. It is always the same, so the same code gives the same program.
-    let c_path = folder.join("program.c");
-    fs::create_dir(&folder)
-        .and_then(|()| fs::write(&c_path, c_source))
-        .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    let folder = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}"));
+    let failed = |path: &Path, e| format!("failed to write temporary C file `{}`: {e}", path.display());
+    fs::create_dir(&folder).map_err(|e| failed(&folder, e))?;
     let folder = Cleanup(folder);
+    // On Linux, the name of the C file is in the program. It is always the same, so the same code gives the same program.
+    let c_path = folder.0.join("program.c");
+    fs::write(&c_path, c_source).map_err(|e| failed(&c_path, e))?;
 
     let mut cmd = clang();
     cmd.args(c_flags(werror));
