@@ -1091,7 +1091,19 @@ KR_UNUSED static void kr_wait_end(KrWait* w) {
 typedef struct KrSpawnWait {
     KrWait wait;
     struct KrSpawnWait* next;
+#if defined(KR_CALLED_BY_C)
+    bool in_c; /* a task waits here, in a function that C has called. Then `wait` has no task */
+#endif
 } KrSpawnWait;
+
+KR_UNUSED static inline bool kr_spawn_in_c(const KrSpawnWait* w) {
+#if defined(KR_CALLED_BY_C)
+    return w->in_c;
+#else
+    (void)w;
+    return false;
+#endif
+}
 
 /* A test stops here, to change the limit in exactly this moment. */
 #ifndef KR_PLACE_PAUSE
@@ -1128,6 +1140,9 @@ KR_UNUSED static bool kr_place_try(void) {
 /* For when `kr_place_try` has found none. The caller holds the lock. Returns true if it has a place
  * after all. Otherwise `w` waits until `kr_spawn_admit` gives it one. */
 KR_UNUSED static bool kr_place_wait(KrSpawnWait* w) {
+#if defined(KR_CALLED_BY_C)
+    w->in_c = w->wait.task == NULL && kr_task_below() != NULL;
+#endif
     KrTasks* p = &kr_tasks;
     w->next = NULL;
     if (p->spawn_first != NULL) {
@@ -1155,7 +1170,7 @@ KR_UNUSED static KrSpawnWait* kr_spawn_admit(void) {
     while (p->spawn_first != NULL && kr_place_take() > 0) {
         last = p->spawn_first;
         p->spawn_first = last->next;
-        if (last->wait.task != NULL && last->wait.task->low != NULL) p->waiting--;
+        if (kr_spawn_in_c(last) || (last->wait.task != NULL && last->wait.task->low != NULL)) p->waiting--;
         kr_wait_win(&last->wait, 1);
     }
     if (p->spawn_first == NULL) atomic_store(&p->full, false);
@@ -2062,7 +2077,7 @@ KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t
         kr_wait_start(&w.wait);
         kr_sys_lock(&p->lock);
         bool has_place = kr_place_wait(&w);
-        if (!has_place && w.wait.task != NULL) {
+        if (!has_place && (kr_spawn_in_c(&w) || w.wait.task != NULL)) {
             p->waiting++;
             kr_spawn_check();
         }

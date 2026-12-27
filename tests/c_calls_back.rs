@@ -258,6 +258,42 @@ fn main() { sync.spawn(|| call_now(waits)).wait() }
     assert!(wrong.starts_with("kraken panic: a task cannot wait until every task has ended\n"), "{wrong}");
 }
 
+/// They count as waiting tasks, also in a function that C has called.
+#[test]
+fn tasks_that_all_wait_to_start_one_more_are_reported() {
+    let main = "
+fn starts() {
+    sync.sleep_ms(100)
+    sync.spawn(|| print(\"never here\"))
+}
+
+fn main() {
+    sync.set_task_limit(2)
+    for _ in 0..2 { sync.spawn(|| call_now(starts)) }
+    print(sync.wait_all(5000))
+}
+";
+    let (code, printed, wrong) = run(main);
+    assert!(code != Some(0) && printed.is_empty(), "{printed}");
+    assert!(wrong.starts_with("kraken panic: too many tasks: all of them wait to start another one\n"), "{wrong}");
+
+    // As soon as one of them ends, the others get its place.
+    let main = "
+fn starts() {
+    sync.sleep_ms(20)
+    sync.spawn(|| sync.sleep_ms(1))
+}
+
+fn main() {
+    sync.set_task_limit(3)
+    for _ in 0..2 { sync.spawn(|| call_now(starts)) }
+    for _ in 0..20 { sync.spawn(|| sync.sleep_ms(1)) }
+    print(sync.wait_all(5000))
+}
+";
+    must_print(main, "true\n");
+}
+
 /// Each of them keeps a thread, and a program can only have so many.
 #[test]
 fn too_many_waiting_functions_are_reported() {
