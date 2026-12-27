@@ -538,9 +538,8 @@ mod tests {
     /// What a function of the system, or of SQLite, stands for. Others are fine: they need something that one of
     /// these made, or reach nothing outside.
     fn by_system(function: &str) -> Option<Kind> {
-        // On the Mac `\01_open`, and `realpath$DARWIN_EXTSN`. On Linux also `open64`.
-        let name = function.trim_start_matches("\\01_").split('$').next().unwrap_or(function);
-        Some(match name.trim_end_matches("64") {
+        // On Linux also `open64`.
+        Some(match plain(function).trim_end_matches("64") {
             "open" | "openat" | "creat" | "fopen" | "freopen" | "stat" | "lstat" | "fstatat" | "statx" | "statfs" | "access"
             | "faccessat" | "opendir" | "fdopendir" | "readdir" | "scandir" | "glob" | "ftw" | "nftw" | "realpath" | "readlink"
             | "readlinkat" | "chmod" | "fchmod" | "chown" | "fchown" | "lchown" | "chdir" | "fchdir" | "chroot" | "flock"
@@ -600,6 +599,56 @@ mod tests {
         uses
     }
 
+    /// The other functions of the system that the runtime uses. They only work with something that is open already, or
+    /// with memory, threads, time and errors.
+    const HARMLESS: &str = "
+        __darwin_check_fd_set_overflow __error __gcc_personality_v0 __memcpy_chk __memmove_chk __memset_chk
+        __snprintf_chk __srget __stderrp __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort
+        arc4random_buf ASN1_STRING_get0_data ASN1_STRING_length BIO_clear_retry_flags BIO_free BIO_get_data
+        BIO_get_new_index BIO_meth_new BIO_meth_set_ctrl BIO_meth_set_read BIO_meth_set_write BIO_new BIO_new_mem_buf
+        BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt CFArrayAppendValue
+        CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
+        clock_gettime_nsec_np close closedir CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 ERR_clear_error ERR_get_error
+        ERR_peek_last_error EVP_PKEY_free exit fclose fcntl ferror fflush fgetc flockfile fprintf fread free
+        freeaddrinfo fseek fstat ftell funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getcwd
+        gethostname getpeername getpid getrlimit getsockname getsockopt hypot hypotf in6addr_any inet_ntop inet_pton
+        ioctl kCFTypeArrayCallBacks kevent kqueue lseek mach_task_self_ mach_vm_remap malloc memchr memcmp mmap
+        mprotect munmap nanosleep nextafter OPENSSL_sk_num OPENSSL_sk_value pause PEM_read_bio_PrivateKey
+        PEM_read_bio_X509 pipe poll posix_spawn_file_actions_addchdir_np posix_spawn_file_actions_adddup2
+        posix_spawn_file_actions_destroy posix_spawn_file_actions_init posix_spawnattr_destroy posix_spawnattr_init
+        posix_spawnattr_setflags posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask
+        qsort raise read realloc recv rewind sched_yield SecCertificateCreateWithData SecPolicyCreateSSL
+        SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetNetworkFetchAllowed send setrlimit
+        setsockopt setvbuf shutdown sigaction sigaltstack signal sqlite3_bind_blob64 sqlite3_bind_double
+        sqlite3_bind_int64 sqlite3_bind_null sqlite3_bind_parameter_count sqlite3_bind_parameter_index
+        sqlite3_bind_text64 sqlite3_busy_timeout sqlite3_changes64 sqlite3_clear_bindings sqlite3_close
+        sqlite3_column_blob sqlite3_column_bytes sqlite3_column_count sqlite3_column_double sqlite3_column_int64
+        sqlite3_column_name sqlite3_column_text sqlite3_column_type sqlite3_data_count sqlite3_db_config
+        sqlite3_db_mutex sqlite3_db_readonly sqlite3_errmsg sqlite3_errstr sqlite3_finalize sqlite3_get_autocommit
+        sqlite3_initialize sqlite3_last_insert_rowid sqlite3_mutex_enter sqlite3_mutex_leave sqlite3_reset
+        SSL_CTX_add0_chain_cert SSL_CTX_check_private_key SSL_CTX_free SSL_CTX_get0_certificate SSL_CTX_get0_param
+        SSL_CTX_get_cert_store SSL_CTX_new SSL_CTX_set_alpn_select_cb SSL_CTX_set_custom_verify
+        SSL_CTX_set_min_proto_version SSL_CTX_set_mode SSL_CTX_set_session_cache_mode
+        SSL_CTX_set_tlsext_servername_arg SSL_CTX_set_tlsext_servername_callback SSL_CTX_set_verify
+        SSL_CTX_use_certificate SSL_CTX_use_PrivateKey SSL_free SSL_get0_alpn_selected SSL_get0_param
+        SSL_get0_peer_certificates SSL_get_error SSL_get_rbio SSL_get_servername SSL_get_verify_result SSL_new
+        SSL_peek SSL_set1_host SSL_set_accept_state SSL_set_alpn_protos SSL_set_bio SSL_set_connect_state
+        SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown strchr strcmp strerror_r strlen strrchr sysconf
+        sysctlbyname TLS_client_method TLS_server_method waitid waitpid write X509_free X509_get_ext_d2i
+        X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags X509_VERIFY_PARAM_set_hostflags
+    ";
+
+    fn is_harmless(function: &str) -> bool {
+        let starts = ["llvm.", "pthread_", "libdeflate_", "_Unwind_", "__sinc"];
+        let name = plain(function);
+        starts.iter().any(|start| name.starts_with(start)) || HARMLESS.split_whitespace().any(|known| known == name)
+    }
+
+    /// The name without what a system adds to it: on the Mac `\01_open` and `realpath$DARWIN_EXTSN`.
+    fn plain(function: &str) -> &str {
+        function.trim_start_matches("\\01_").split('$').next().unwrap_or(function)
+    }
+
     /// What the runtime needs to know about the system. These functions only read files with a fixed name, and most of
     /// them only on Linux: how much memory and how many processors a container may use, how many stacks the system
     /// allows, random bytes from the system, and the list of certificates.
@@ -644,6 +693,11 @@ mod tests {
             in_c.entry(format!("{module}::{item}")).or_default().extend(kinds_in_c(&uses, &c_name));
         }
         assert!(in_c.len() > 300, "only {} functions and types were found", in_c.len());
+        // Somebody could use a new function in the runtime that reads files, and nobody would notice.
+        let called: BTreeSet<&str> = uses.values().flatten().map(String::as_str).filter(|name| !name.is_empty()).collect();
+        let is_unknown = |name: &&str| !uses.contains_key(*name) && by_system(name).is_none() && !is_harmless(name);
+        let unknown: Vec<&str> = called.into_iter().filter(is_unknown).collect();
+        assert!(unknown.is_empty(), "is one of these for files, the network or programs? {unknown:?}");
 
         let (_, items, errors) = names::join_with_names(&project, false);
         assert!(errors.is_empty(), "{errors:?}");
