@@ -4,6 +4,12 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.2.1
+
+### New
+
+- `kraken build --cpu=native` makes a program for the processor in this computer, which can be faster there, and `--cpu=<name>` one for another. The results stay the same. `kraken run` has it too.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.
