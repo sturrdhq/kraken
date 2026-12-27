@@ -7,6 +7,7 @@ Runs functions at the same time, and lets them work together. The [Concurrency G
 | Need | Use |
 | :--- | :--- |
 | Run something at the same time | [`spawn`](#spawn), or [`spawn1`](#spawn1) to [`spawn3`](#spawn3) to pass values |
+| Run a function and get its result later | [`spawn`](#spawn) and [`wait`](#wait-for-a-result) |
 | Send values from one task to another | [`channel`](#channel) |
 | Change one value from several tasks | [`mutex`](#mutex) |
 | Read one value from several tasks | [`shared`](#shared) |
@@ -43,6 +44,40 @@ fn main() {
 ```
 
 `results.sender.close()` closes the sender that `main` still has. When the last one is gone, `recv` gives `none`, and the loop ends.
+
+## Wait for a result
+
+`spawn` gives a task, and `wait` gives the result of its function:
+
+```kraken
+import "std/sync"
+
+fn squares() -> int {
+    let mut sum = 0
+    for n in 0..1000 { sum += n * n }
+    return sum
+}
+
+fn names() -> [str] fails str { return ["Ada", "Alan"] }
+
+fn main() fails str {
+    let sum = sync.spawn(squares)
+    let list = sync.spawn(names)
+    print(sum.wait(), try list.wait())
+
+    print(sync.wait_each([sync.spawn(squares), sync.spawn(squares)]))
+}
+//> 332833500 ["Ada", "Alan"]
+//> [332833500, 332833500]
+```
+
+- If the function can fail, so can `wait`. Use [`try` or `else`](ref-errors.md) as for a normal call.
+- `wait_each` waits for a list of tasks and gives the results in the same order. If one of them fails, it still waits for all, and then fails with the first error in the list.
+- If the task had a [panic](ref-panics.md), `wait` is a panic too.
+- Without `wait`, the task still runs to its end, and its result is dropped.
+- The type is `Task[int]`, or `Task[int fails str]` for a function that can fail, and `Task[void]` for one without a result.
+
+Only `spawn` and `spawn_os` give a task. A function that needs values, as with `spawn1`, sends its result through a [channel](#example).
 
 ## Change a value from several tasks
 
@@ -110,10 +145,12 @@ Everything in `std/sync`:
 | [`yield_now`](#yield_now) | Cooperatively yields the current task so other ready tasks can run. |
 | [`sleep_ms`](#sleep_ms) | Sleeps the current task for at least `ms` milliseconds without blocking a worker OS thread. |
 | [`wait_all`](#wait_all) | Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish. |
+| [`wait_each`](#wait_each) | Waits for all these tasks, and returns their results in the same order. |
 | [`set_task_limit`](#set_task_limit) | Sets the maximum number of concurrently live M:N tasks (`limit >= 1`). |
 | [`channel`](#channel) | Creates a channel with room for `room` values that nobody has taken yet (`room >= 1`). |
 | [`mutex`](#mutex) | Creates a new mutex guarding `val` (inferring `T` from `val`). |
 | [`shared`](#shared) | Creates a new shared immutable value (inferring `T` from `val`). |
+| [`Task`](#task) | A started task that gives a `T`. |
 | [`Channel`](#channel-1) | A queue between tasks with two ends: what one task sends into `sender`, another one takes out of `receiver`, in the same order. |
 | [`NotSent`](#notsent) | Why `try_send` or `send_timeout` could not send a value. |
 | [`Sender`](#sender) | The end of a channel that values go into. |
@@ -126,10 +163,17 @@ Everything in `std/sync`:
 ### spawn
 
 ```api
-fn spawn(f: fn())
+fn spawn[R](f: fn() -> R) -> Task[R]
 ```
 
-Runs `f` in a new lightweight M:N task on the worker pool.
+Runs `f` in a new lightweight M:N task on the worker pool. `wait` on the task gives its result:
+
+```api
+let task = sync.spawn(count_words)
+print(task.wait())
+```
+
+Without `wait`, the task still runs to its end.
 
 ### spawn1
 
@@ -158,10 +202,10 @@ Runs `f(a, b, c)` in a new lightweight M:N task, moving `a`, `b`, and `c` into t
 ### spawn_os
 
 ```api
-fn spawn_os(f: fn())
+fn spawn_os[R](f: fn() -> R) -> Task[R]
 ```
 
-Runs `f` on its own dedicated OS thread.
+Runs `f` on its own dedicated OS thread. Its result is a task, as with `spawn`.
 
 ### spawn_os1
 
@@ -225,6 +269,15 @@ fn wait_all(timeout_ms: int) -> bool
 Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish.
 Returns `true` if all tasks finished before the timeout.
 
+### wait_each
+
+```api
+fn wait_each[T](tasks: [Task[T]]) -> [T]
+```
+
+Waits for all these tasks, and returns their results in the same order. If some of them fail, this still waits for
+all, and then fails with the first error in the list. If one had a panic, this is a panic too.
+
 ### set_task_limit
 
 ```api
@@ -256,6 +309,33 @@ fn shared[T](val: T) -> Shared[T]
 ```
 
 Creates a new shared immutable value (inferring `T` from `val`).
+
+## Task
+
+```api
+struct Task[T]
+```
+
+A started task that gives a `T`. For a function without a result, that is `Task[void]`, and for one that can fail
+`Task[int fails str]`.
+
+### Task.wait
+
+```api
+fn wait(self) -> T
+```
+
+Waits until the task has ended, and returns its result. If the function of the task can fail, so does this:
+`try task.wait()`. If the task had a panic, there is no result, so this is a panic too.
+
+### Task.close
+
+```api
+auto fn close(self)
+```
+
+Stops caring about the result. The task still runs to its end. This also happens by itself when the task goes
+out of scope.
 
 ## Channel
 

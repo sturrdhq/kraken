@@ -738,6 +738,9 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`tan`](std-math.md#tan) | `std/math` · Computes the tangent of `x` (in radians). |
 | [`tan_f32`](std-math.md#tan_f32) | `std/math` · Computes the 32-bit tangent of `x` (in radians). |
 | [`tanh`](std-math.md#tanh) | `std/math` · Computes the hyperbolic tangent of `x`. |
+| [`Task`](std-sync.md#task) | `std/sync` · A started task that gives a `T`. |
+| [`Task.close`](std-sync.md#taskclose) | `std/sync` · Stops caring about the result. |
+| [`Task.wait`](std-sync.md#taskwait) | `std/sync` · Waits until the task has ended, and returns its result. |
 | [`TAU`](std-math.md#tau) | `std/math` · Full circle constant (2 * pi). |
 | [`TcpListener`](std-net.md#tcplistener) | `std/net` · A listening TCP socket. |
 | [`TcpListener.accept`](std-net.md#tcplisteneraccept) | `std/net` · Waits up to `timeout_ms` (negative for no limit) for the next incoming connection. |
@@ -865,6 +868,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | Name | What it is |
 | :--- | :--- |
 | [`wait_all`](std-sync.md#wait_all) | `std/sync` · Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish. |
+| [`wait_each`](std-sync.md#wait_each) | `std/sync` · Waits for all these tasks, and returns their results in the same order. |
 | [`WakeReason`](std-net.md#wakereason) | `std/net` · Why a parked connection resumed. |
 | [`when`](ref-when.md) | matching values. |
 | [`while`](ref-loops.md#while) | while true runs until a break or return. |

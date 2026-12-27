@@ -5,11 +5,27 @@ A panic stops the code when the program itself has a mistake, such as an index o
 ## What it looks like
 
 ```text
-kraken panic: list index out of bounds: index 5, len 2
-  --> src/main.kr:14:9
+kraken panic: list index out of bounds: index 2, len 2
+  --> src/main.kr:3:57
+     in price
+     called by total at src/main.kr:7:28
+     called by main at src/main.kr:13:11
 ```
 
-The place is the exact index, operator or method. The text goes to the error output, after everything that the program has printed. The exit code isn't 0.
+- **The first place** is the exact index, operator or method.
+- **The lines below** are the functions that led there, up to `main` or the first function of the [task](concurrency.md).
+- The text goes to the error output, after everything that the program has printed. The exit code isn't 0.
+
+You don't have to turn anything on for this. It works with `--debug` and `--release`, and costs no time while nothing panics.
+
+In a release build, the list can have gaps, because `clang` puts functions into each other and leaves calls out:
+
+| You see | Why |
+| :--- | :--- |
+| A function is missing | Its last step was the call, so nothing had to come back to it |
+| A line without a place, or `...` | Two calls that are the same became one |
+
+The first place is always right. For the whole list, run the program with `--debug`. A call that repeats itself is one line with `(500 times)`, and of more than 32 calls, the ones in the middle are only counted.
 
 ## What can panic
 
@@ -46,6 +62,6 @@ A server does this for you: [`std/http`](std-http.md) answers with `500` and goe
 
 ## In a task
 
-A panic in a [task](concurrency.md) ends only that task. What it owns closes, and the others go on.
+A panic in a [task](concurrency.md) ends only that task. What it owns closes, and the others go on. Only who [waits for its result](std-sync.md#wait-for-a-result) gets a panic too, because there is none.
 
 The whole program ends if the panic is in `main`, while the task holds a [`Mutex`](std-sync.md#mutex), or in a `close` that runs by itself.
