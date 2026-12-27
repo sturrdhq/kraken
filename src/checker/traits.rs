@@ -10,7 +10,7 @@ use super::limits::{has_mistake, lacks_trait};
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, without_impls};
-use crate::types::{HasTrait, ImplDef, Limit, TraitDef, TraitFn, version_name};
+use crate::types::{CODABLE, HasTrait, ImplDef, Limit, TraitDef, TraitFn, version_name};
 use std::sync::Arc;
 
 /// What a limit is, for something else after the `:`.
@@ -770,6 +770,12 @@ impl<'a> FnChecker<'a> {
         let (lacking, seen): (Vec<_>, Vec<&(&ImplDef, &TraitDef, &String)>) = seen.partition(|(i, ..)| lacks(i));
         match seen.as_slice() {
             [(i, ..)] if i.wrong.contains(&name.name) => Err(None),
+            [(i, ..)] if is_param && i.of_trait == CODABLE => {
+                let message = format!("`{}` can't be called on a `{owner}`", name.name);
+                let note = "a type also has `Codable` without an `impl`, and then it has no such function";
+                let found = Diagnostic::error(message, name.span).with_code("codable-without-impl").with_note(note);
+                Err(Some(Box::new(found)))
+            }
             [(i, _, stored)] => {
                 let of_limit = is_param.then(|| i.of_trait.clone());
                 Ok(Some(ByTrait { name: Ident::new(stored.as_str(), name.span), of_limit }))

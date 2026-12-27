@@ -6462,6 +6462,10 @@ impl Walker {
             if !s.kind.is_local() || s.name == "self" {
                 continue;
             }
+            // In a trait, a parameter is there for the `impl`s, which have to use the same name.
+            if s.kind == Kind::Param && s.parent.is_some_and(|id| self.with_body.contains(&id)) {
+                continue;
+            }
             // It can be there to stay open until the end of the block, as in `let guard = m.lock()`.
             if s.reads == 0 && !self.closes(&s.ty) {
                 let (rule, message) = match s.kind {

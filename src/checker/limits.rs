@@ -62,6 +62,7 @@ pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
 /// type that can be copied, a pointer, or one with another function of that name.
 const CERTAIN_WITH_LIMITS: &[&str] = &[
     "always-none",
+    "codable-without-impl",
     "no-json",
     "no-value",
     "not-callable",
