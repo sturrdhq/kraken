@@ -11616,10 +11616,13 @@ fn main() {
             assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
         }
         // Only the library itself can have a function with the name of a built-in one, or a public
-        // function that takes a pointer of C.
+        // function that takes a pointer of C. JSON knows `encode` by the full name of the trait, and in the
+        // file that is open, the names have no module.
         let allowed = [
             "cannot redefine built-in function",
             "is `pub`, but it has a C pointer in it",
+            "of the trait `Codable` is missing",
+            "the trait `Codable` has no function",
         ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();

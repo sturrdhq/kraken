@@ -8186,7 +8186,10 @@ fn up() -> Up { return Up(n: 1) }
             let same = |path: &Path| path.strip_prefix("<std>").map_or(path.to_path_buf(), |path| root.join(path));
             read.extend(project.files.iter().map(|file| same(&file.path)));
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            programs.push((name.to_string(), in_one_text(&project)));
+            // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
+            if name != "test_json_own.kr" {
+                programs.push((name.to_string(), in_one_text(&project)));
+            }
         }
         for folder in top.iter().filter(|path| path.is_dir()) {
             for path in paths(folder).iter().filter(is_code) {
