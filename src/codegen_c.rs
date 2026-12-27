@@ -2250,6 +2250,12 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// C code has no places. If it stops the program, the message has the place where it was called, so the function that
+    /// did that must not be gone.
+    fn keeps_caller(&self, f: &IrFunction) -> &'static str {
+        if f.starts.is_some() || crate::crashes::is_in_c(self.registry, &f.name) { "KR_KEEPS_CALLER " } else { "" }
+    }
+
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
     fn emit_slot_fn(&mut self, f: &IrFunction, name: &str) -> bool {
         let result = Self::fn_ret_type(f);
@@ -6495,7 +6501,7 @@ impl<'a> CGenerator<'a> {
             params.join(", ")
         };
         let linkage = self.linkage_of(f, self.linkage());
-        format!("{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), c_fn_name(&f.name))
+        format!("{}{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), self.keeps_caller(f), c_fn_name(&f.name))
     }
 
     /// The closure itself, as the first parameter of its code.
@@ -6516,7 +6522,7 @@ impl<'a> CGenerator<'a> {
             params.join(", ")
         };
         let linkage = self.linkage_of(f, self.decl_linkage());
-        format!("{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), c_fn_name(&f.name))
+        format!("{}{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), self.keeps_caller(f), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
