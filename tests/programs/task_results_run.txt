@@ -253,21 +253,22 @@ fn waits_in_catch(n: int) -> int {
 
 fn good() -> Note { return note("result") }
 
-fn slow() -> Note {
-    sync.sleep_ms(20)
-    return note("slow result")
-}
-
 fn main() {
     print(sync.catch_panic(waits_in_catch, 5) else -1)
     // Nobody waits: the result is closed by the one who comes last.
     let early = sync.spawn(good)
-    sync.sleep_ms(20)
+    sync.wait_all(-1)
     early.close()
     print("early is closed")
-    let late = sync.spawn(slow)
+    let c = sync.channel[bool](1)
+    let go = c.receiver
+    let late = sync.spawn(|| {
+        go.recv() else false
+        note("slow result")
+    })
     late.close()
     print("late is left alone")
+    c.sender.send(true)
     sync.wait_all(-1)
     let kept = sync.spawn(good)
     let n = kept.wait()

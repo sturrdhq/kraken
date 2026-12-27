@@ -388,7 +388,7 @@ fn wait_for(kind: int) -> int {
         sum += 1
         sum
     })
-    print(f"outside {two.b.path}")
+    if two.b.path != "b" { print("wrong") }
     return t.wait()
 }
 
@@ -399,7 +399,6 @@ fn main() {
     }
 }
 //> -- 0
-//> outside b
 //> own 2
 //> close own
 //> close a
@@ -407,7 +406,6 @@ fn main() {
 //> close b
 //> 2
 //> -- 1
-//> outside b
 //> eat one
 //> close one
 //> own 2
@@ -416,7 +414,6 @@ fn main() {
 //> close b
 //> 3
 //> -- 2
-//> outside b
 //> eat a
 //> close a
 //> own 2
@@ -425,7 +422,6 @@ fn main() {
 //> close b
 //> -1
 //> -- 3
-//> outside b
 //> own 2
 //> close own
 //> close a
