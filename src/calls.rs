@@ -11,11 +11,12 @@
 //!    turns that into functions and numbers. It stays in the cache next to the object file, because it is the same if
 //!    a function only moves to another line.
 //! 3. [`Table`] puts in the names and lines. That goes into the program as data.
-//! 4. Only the linker knows where each function is. [`Table::finish`] writes that into the finished program.
+//! 4. Only the linker knows which functions are in the program, and where. [`Table::finish`] writes the table again with
+//!    that.
 //!
 //! If something doesn't work, the program is still right. Then a crash shows no list, or a shorter one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
@@ -37,11 +38,36 @@ pub struct Caller {
     pub name: String,
     /// Where its calls are. The first one has the number 1.
     pub calls: Vec<Span>,
+    /// The C names of the functions in its code.
+    pub uses: HashSet<String>,
+}
+
+/// The C names of the Kraken functions in a piece of C code.
+pub fn functions_in(c: &str) -> HashSet<String> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let starts = c.match_indices("kr_").map(|(at, _)| at).filter(|at| !c[..*at].ends_with(is_word));
+    let words = starts.map(|at| c[at..].split(|c| !is_word(c)).next().unwrap_or(""));
+    words.filter_map(kraken_function).map(str::to_string).collect()
+}
+
+/// Leaves out the functions that the program can't get to from the ones in `used`. The linker leaves them out too.
+pub fn only_used(callers: Vec<Caller>, used: HashSet<String>) -> Vec<Caller> {
+    let places: HashMap<&str, usize> = callers.iter().enumerate().map(|(i, caller)| (caller.c_name.as_str(), i)).collect();
+    let mut is_used = vec![false; callers.len()];
+    let mut open: Vec<&String> = used.iter().collect();
+    while let Some(name) = open.pop() {
+        if let Some(i) = places.get(name.as_str()).copied().filter(|i| !is_used[*i]) {
+            is_used[i] = true;
+            open.extend(&callers[i].uses);
+        }
+    }
+    callers.into_iter().zip(is_used).filter(|(_, is_used)| *is_used).map(|(caller, _)| caller).collect()
 }
 
 /// What the compiler knows about the program.
 #[derive(Clone, Copy)]
 pub struct Known<'a> {
+    /// All functions of the program that are used.
     pub callers: &'a [Caller],
     /// The files, each with the position of its first byte.
     pub sources: &'a [(SourceFile, usize)],
@@ -246,10 +272,11 @@ const SECTION_ON_LINUX: &str = "kr_calls";
 ///   - The pieces of a function: its size, the place of its name, and 0 if they are not exact. If they are, 1 more than
 ///     the end of its first call. Then for each piece, how much further it ends, and what `call_after` says about its
 ///     innermost call. A 0 is at the end.
-pub struct Table {
+pub struct Table<'a> {
+    objects: &'a [Pieces],
+    known: Known<'a>,
+    /// As the linker gets it. It has room for every function that can be in the program.
     bytes: Vec<u8>,
-    /// The names for the linker, each with the place of its pieces.
-    functions: Vec<(String, u32)>,
 }
 
 fn put(out: &mut Vec<u8>, mut n: usize) {
@@ -353,18 +380,34 @@ pub fn shown_name(name: &str) -> String {
     without_impls(name).as_deref().unwrap_or(name).replace("::", ".")
 }
 
-impl Table {
-    pub fn new(objects: &[Pieces], known: Known) -> Self {
+impl<'a> Table<'a> {
+    pub fn new(objects: &'a [Pieces], known: Known<'a>) -> Self {
+        let mut bytes = Self::with(objects, known, |_| Some(0)).expect("no place is too far away");
+        // Until `finish`, no function has a place.
+        bytes[START.len()..HEAD].fill(0);
+        Self { objects, known, bytes }
+    }
+
+    /// The table with the functions that have a place, counted from the start of the table.
+    fn with(objects: &[Pieces], known: Known, place_of: impl Fn(&str) -> Option<i64>) -> Option<Vec<u8>> {
         let Known { callers, sources } = known;
         let numbers: HashMap<&str, usize> = callers.iter().enumerate().map(|(i, caller)| (caller.c_name.as_str(), i)).collect();
-        let count: usize = objects.iter().map(|object| object.functions.len()).sum();
+        let place_of = |object: &Pieces, function: &Function| {
+            let name = &object.names[function.name];
+            let is_used = kraken_function(name).is_none_or(|name| numbers.contains_key(name));
+            is_used.then(|| place_of(name)).flatten()
+        };
+        let count = |object: &Pieces| object.functions.iter().filter(|function| place_of(object, function).is_some()).count();
+        let count: usize = objects.iter().map(count).sum();
         let mut out = START.to_vec();
+        out.extend((count as u32).to_le_bytes());
         out.resize(HEAD + count * 8, 0);
         let mut writer = Writer { out, sources, files: HashMap::new(), names: HashMap::new(), calls: HashMap::new() };
         let mut functions = Vec::with_capacity(count);
         for object in objects {
             let known: Vec<Option<usize>> = object.names.iter().map(|name| numbers.get(name.as_str()).copied()).collect();
             for function in &object.functions {
+                let Some(start) = place_of(object, function) else { continue };
                 let own = kraken_function(&object.names[function.name]).and_then(|name| numbers.get(name));
                 let own = own.map_or(0, |i| writer.name(&callers[*i], *i));
                 let mut pieces = Vec::new();
@@ -380,7 +423,7 @@ impl Table {
                     pieces.push((piece.end as usize / STEP, calls));
                 }
                 let (at, out) = (writer.out.len(), &mut writer.out);
-                functions.push((object.names[function.name].clone(), at as u32));
+                functions.push((i32::try_from(start).ok()?, at as u32));
                 put(out, (function.size as usize).div_ceil(STEP));
                 put(out, if own > 0 { at - own } else { 0 });
                 put(out, if function.is_exact { function.first_call as usize / STEP + 1 } else { 0 });
@@ -394,7 +437,13 @@ impl Table {
                 out.push(0);
             }
         }
-        Self { bytes: writer.out, functions }
+        functions.sort_unstable();
+        let mut out = writer.out;
+        for (entry, (start, pieces)) in out[HEAD..].chunks_exact_mut(8).zip(functions) {
+            entry[..4].copy_from_slice(&start.to_le_bytes());
+            entry[4..].copy_from_slice(&pieces.to_le_bytes());
+        }
+        Some(out)
     }
 
     /// Gives the table to the linker, which needs a file for that.
@@ -413,7 +462,7 @@ impl Table {
         Some(self)
     }
 
-    /// Writes into the finished program where each function starts.
+    /// Writes the table into the finished program again, now with only the functions that are in it, and where they start.
     pub fn finish(&self, program: &Path) -> Option<()> {
         self.write_into(program, SECTION, cfg!(target_os = "macos"))
     }
@@ -422,28 +471,16 @@ impl Table {
         let binary = Binary::read(fs::read(program).ok()?)?;
         let (place, table) = binary.section(section)?;
         let addresses = binary.addresses();
-        // What isn't used is not in the program.
-        let found = self.functions.iter().filter_map(|(name, place)| Some((addresses.get(name.as_str())?, *place)));
-        let start = |addr: &u64| i32::try_from(addr.wrapping_sub(table) as i64).ok();
-        let mut functions = found.map(|(addr, place)| Some((start(addr)?, place))).collect::<Option<Vec<_>>>()?;
-        functions.sort_unstable();
-        let mut new = (functions.len() as u32).to_le_bytes().to_vec();
-        for (start, place) in functions {
-            new.extend(start.to_le_bytes());
-            new.extend(place.to_le_bytes());
-        }
-        let at = place.start + START.len();
+        let mut new = Self::with(self.objects, self.known, |name| Some(addresses.get(name)?.wrapping_sub(table) as i64))?;
         let mut data = binary.into_data();
-        if place.len() < HEAD + self.functions.len() * 8 || data.get(place.start..at)? != START {
+        if new.len() > place.len() || !data.get(place.clone())?.starts_with(START) {
             return None;
         }
-        data[at..at + new.len()].copy_from_slice(&new);
-        let mut changes = vec![(at, new)];
-        if is_signed {
-            changes.extend(new_hashes(&data, at, changes[0].1.len())?);
-        }
+        new.resize(place.len(), 0);
+        data[place.clone()].copy_from_slice(&new);
+        let hashes = if is_signed { new_hashes(&data, place.start, new.len())? } else { Vec::new() };
         let mut file = File::options().write(true).open(program).ok()?;
-        for (at, bytes) in changes {
+        for (at, bytes) in [(place.start, new)].into_iter().chain(hashes) {
             file.seek(SeekFrom::Start(at as u64)).ok()?;
             file.write_all(&bytes).ok()?;
         }
@@ -578,7 +615,7 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         let caller = |name: &str, call: &str| {
             let at = SOURCE.find(call).unwrap();
             let calls = vec![Span::new(at, at + 1)];
-            Caller { c_name: format!("kr_fn_{name}"), name: name.to_string(), calls }
+            Caller { c_name: format!("kr_fn_{name}"), name: name.to_string(), calls, uses: HashSet::new() }
         };
         vec![caller("ask", "ask"), caller("third", "ask"), caller("second", "third() }"),
             caller("first", "second() }"), caller("by_value", "first")]
@@ -691,7 +728,8 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         let object = folder.compile(if cfg!(target_arch = "aarch64") { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" });
         let (callers, sources) = (callers(), [(SourceFile::new("a.kr", SOURCE), 0)]);
         let known = Known { callers: &callers, sources: &sources };
-        let table = Table::new(&[Pieces::read(&object, CODE).unwrap()], known);
+        let pieces = [Pieces::read(&object, CODE).unwrap()];
+        let table = Table::new(&pieces, known);
         let (file, program) = (folder.0.join("table.o"), folder.0.join("program"));
         fs::write(&file, elf_with(&table.bytes)).unwrap();
         let mut link = Command::new(linker);
