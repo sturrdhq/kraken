@@ -93,8 +93,12 @@ impl<'a> Search<'a> {
         function.locals.iter().for_each(|local| self.ty(&local.ty));
         for inst in function.blocks.iter().flat_map(|block| &block.insts) {
             let values = match inst {
-                IrInst::Call { callee: IrCallee::Function(name), .. } => {
+                IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. } => {
                     self.function(name);
+                    continue;
+                }
+                IrInst::MakeClosure { function, .. } => {
+                    self.function(function);
                     continue;
                 }
                 IrInst::AddFormat { parts, .. } => {

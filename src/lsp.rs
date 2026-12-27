@@ -5851,6 +5851,7 @@ impl Around<'_> {
                 }
             }
             ExprKind::Block(block) => self.block(block),
+            ExprKind::Closure(closure) => self.block(&closure.body),
         }
     }
 }

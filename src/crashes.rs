@@ -41,6 +41,9 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
             || template.starts_with("std/sync::catch_panic")
             || in_net && [".park", ".park_with", ".park_writing_with"].iter().any(|end| template.ends_with(end))
     };
+    if module.functions.iter().any(|f| f.starts.is_some()) {
+        return true;
+    }
     let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
     functions.flat_map(|f| &f.blocks).flat_map(|block| &block.insts).any(|inst| match inst {
         IrInst::Call { callee: IrCallee::Function(name), .. } | IrInst::Const { value: IrConst::Function(name), .. } => starts(name),
@@ -60,7 +63,8 @@ fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
 
 impl<'a> Crashes<'a> {
     pub fn new(module: &'a IrModule, registry: &'a TypeRegistry, check_overflow: bool) -> Self {
-        let functions = module.functions.iter().filter(|f| !is_in_c(registry, &f.name));
+        // Starting a task is C code as well, and what crashes in the task doesn't crash here.
+        let functions = module.functions.iter().filter(|f| !is_in_c(registry, &f.name) && f.starts.is_none());
         // A mistake in a C function isn't a crash that anything could be done about.
         let in_c = registry.c_functions.iter().map(String::as_str);
         let calm = functions.map(|f| f.name.as_str()).chain(in_c).collect();
@@ -71,7 +75,9 @@ impl<'a> Crashes<'a> {
         for f in module.functions.iter().filter(|f| found.calm.contains(f.name.as_str())) {
             for inst in f.blocks.iter().flat_map(|block| &block.insts) {
                 match inst {
-                    IrInst::Call { callee: IrCallee::Function(name), .. } if found.calm.contains(name.as_str()) => {
+                    IrInst::Call { callee: IrCallee::Function(name) | IrCallee::Closure { function: name, .. }, .. }
+                        if found.calm.contains(name.as_str()) =>
+                    {
                         callers.entry(name).or_default().push(&f.name);
                     }
                     IrInst::AddFormat { parts, .. } => {
@@ -180,7 +186,7 @@ impl<'a> Crashes<'a> {
         let own_equals = |ty: &Type| self.registry.compares_by_equals(ty);
         match inst {
             IrInst::Call { callee, .. } => match callee {
-                IrCallee::Function(name) => !self.calm.contains(name.as_str()),
+                IrCallee::Function(name) | IrCallee::Closure { function: name, .. } => !self.calm.contains(name.as_str()),
                 IrCallee::Value(_) => true,
                 IrCallee::Text(_) => false,
             },
@@ -238,6 +244,7 @@ impl<'a> Crashes<'a> {
             | IrInst::UnwrapOk { .. }
             | IrInst::UnwrapErr { .. }
             | IrInst::ListNew { .. }
+            | IrInst::MakeClosure { .. }
             | IrInst::ListConst { .. }
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }

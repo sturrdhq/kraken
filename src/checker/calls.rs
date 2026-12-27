@@ -255,6 +255,18 @@ impl<'a> FnChecker<'a> {
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
             let mut fname = fname.as_str();
+            if let ("std/sync::catch_panic", None, [arg, more @ ..]) = (fname, &types, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let [value, ..] = more {
+                    let found = Diagnostic::error("a closure can use this value where it is", value.span)
+                        .with_code("argument-count")
+                        .with_help("write only `sync.catch_panic(|| ..)`");
+                    self.report(found);
+                    return ExprInfo::error();
+                }
+                return self.check_caught_closure(closure, arg.value.span, callee.span);
+            }
             if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
                 match self.results_of(&function.value) {
                     (_, true) => {
@@ -268,6 +280,19 @@ impl<'a> FnChecker<'a> {
                     (false, false) => fname = generics::CATCH_PANIC_ONLY,
                     (true, false) => {}
                 }
+            }
+            if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let Some(problem) = types.as_ref().and_then(|types| generics::wrong_count(fname, 1, types.len())) {
+                    self.report(Diagnostic::error(problem, callee.span).with_code("type-argument-count"));
+                    return ExprInfo::error();
+                }
+                let gives = match types.as_ref().and_then(|types| types.first()) {
+                    Some(written) => Some(self.written_result(written, true)),
+                    None => expected.and_then(|ty| self.registry.result_of_task(ty.in_sum())).cloned(),
+                };
+                return self.check_spawned_closure(closure, arg.value.span, gives, span, callee.span);
             }
             let name = Ident::new(fname, callee.span);
             // What stands in the brackets has to be what the function or the tasks give.
@@ -641,7 +666,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks a call of the function value that `callee` gives. The function type says as much about
     /// it as a signature does about a function.
-    fn check_value_call(&mut self, callee: &Expr, value: &ExprInfo, args: &'a [CallArg], span: Span) -> ExprInfo {
+    fn check_value_call(&mut self, callee: &'a Expr, value: &ExprInfo, args: &'a [CallArg], span: Span) -> ExprInfo {
         let ty = &value.ty;
         let name = value_name(callee);
         if !ty.is_error()
@@ -650,6 +675,10 @@ impl<'a> FnChecker<'a> {
             if args.iter().all(|a| a.name.is_none()) {
                 self.findings.expr_types.insert(callee.span, ty.clone());
                 let sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                if let Some((mutable, f)) = ty.behind_pointers_to_closure() {
+                    let sig = with_closure(sig, Type::make_ref(mutable, Type::Fn(Box::new(f.clone()))));
+                    return self.check_user_fn_call(&sig, Some((callee, value.clone())), args, span);
+                }
                 return self.check_user_fn_call(&sig, None, args, span);
             }
             self.mistake("argument-form", "the arguments of a function value have no names", span);
@@ -933,6 +962,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            gives: None,
             temp: None,
         }
     }
@@ -1132,6 +1162,12 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let Source { param_ty, path, info, is_taken, .. } = *source;
+        // The function can also give the closure itself back.
+        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder)) {
+            let several = self.registry.keeps_several_pointers(holder);
+            let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, ..b.clone() };
+            return Some((gives.depth, gives.borrows.iter().map(of).collect()));
+        }
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
             self.points_into(holder, t) || self.registry.output_can_borrow_from(holder, t)
@@ -1286,7 +1322,7 @@ impl<'a> FnChecker<'a> {
             let depth = self.vars[b.target].value_depth;
             let of_caller = self.stand_in_param(b.target);
             // What a parameter pointed at when the function was called. No other variable has this.
-            let from_caller = (b.target < self.stand_ins.start).then(|| self.stand_ins.start + b.target);
+            let from_caller = self.stand_in_of(b.target);
             let holders = self.types_at_borrow(&b);
             let leaves: Vec<Leaf> = holders.iter().flat_map(|t| self.leaves_of(t).to_vec()).collect();
             // The pointers in there that a value of type `param` leads to.
@@ -1380,7 +1416,7 @@ impl<'a> FnChecker<'a> {
         spans: &[Span],
         span: Span,
     ) {
-        let stores = self.registry.mut_ref_inner_types(&sig.params[param].1);
+        let stores = self.registry.stores_in(&sig.params[param].1);
         if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
             return;
         }
@@ -1583,7 +1619,7 @@ impl<'a> FnChecker<'a> {
         // The function was checked with a path for each pointer in its parameter. If two of those
         // pointers have the same path here, that check couldn't see that they belong together.
         let passed_on = info.place.as_ref().is_some_and(|p| {
-            p.kind == PlaceKind::DirectVar && p.root.is_some_and(|r| r < self.stand_ins.start)
+            p.kind == PlaceKind::DirectVar && p.root.is_some_and(|r| self.stand_in_of(r).is_some())
         });
         let told_apart = passed_on || self.registry.pointer_fields(param_ty) <= 1;
         let has_several = self.registry.keeps_several_pointers(param_ty);
@@ -2987,6 +3023,8 @@ impl<'a> FnChecker<'a> {
         match self.registry.closers(ty).first() {
             Some(name) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
                 .with_note(format!("`{name}` has `auto fn close(self)`, so copying it would close it twice")),
+            None if self.registry.holds_closure(shown) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
+                .with_note("a closure can't be copied, but `f` can be given on to another function"),
             None => Diagnostic::error(format!("cannot copy exclusive borrow `{shown}`"), span),
         }
         .with_code("cannot-copy")
@@ -3049,6 +3087,25 @@ fn are_apart(a: &[&str], b: &[&str]) -> bool {
     same > 0 && same < a.len().min(b.len())
 }
 
+/// The signature `sig` of a closure, with the closure itself as the first parameter. A call borrows it, and what it gives
+/// can point at anything that it holds.
+fn with_closure(mut sig: FnSig, closure: Type) -> FnSig {
+    let one_later = |sources: Vec<FromSource>| sources.into_iter().map(|s| FromSource { param: s.param + 1, ..s });
+    let itself = FromSource { param: 0, fields: Vec::new() };
+    let result = |written: Option<&[FromSource]>| {
+        Some(std::iter::once(itself.clone()).chain(one_later(sig.result_sources(written))).collect())
+    };
+    let (return_from, error_from) = (result(sig.return_from.as_deref()), result(sig.error_from.as_deref()));
+    let param_from = std::mem::take(&mut sig.param_from);
+    sig.param_from = std::iter::once(Vec::new()).chain(param_from.into_iter().map(|s| one_later(s).collect())).collect();
+    sig.params.insert(0, (CLOSURE_PARAM.to_string(), closure, Span::default()));
+    (sig.return_from, sig.error_from) = (return_from, error_from);
+    sig.has_self = true;
+    sig
+}
+
+const CLOSURE_PARAM: &str = "the closure";
+
 /// All that a function of this type gives, as the type in `sync.Task[..]`.
 pub(super) fn results(f: &FnType) -> Type {
     match &f.error_type {
@@ -3069,6 +3126,5 @@ fn cannot_start(spawn: &str, ty: &Type, value: &Expr) -> Diagnostic {
     let name = if let ExprKind::Ident(name) = &value.kind { name.rsplit("::").next().unwrap_or(name) } else { "f" };
     let found = Diagnostic::error(format!("`sync.{spawn}` starts a function without parameters, but this one has {takes}"), value.span)
         .with_code("function-parameters");
-    let gives_nothing = f.return_type == Type::Void && f.error_type.is_none();
-    found.with_some_help((count <= 3 && gives_nothing).then(|| format!("`sync.{spawn}{count}({name}, ..)` gives it what it needs")))
+    found.with_help(format!("write what it needs: `sync.{spawn}(|| {name}(..))`"))
 }

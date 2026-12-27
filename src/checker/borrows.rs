@@ -12,8 +12,12 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let live = self.live_vars(&[]);
-        for (v, live) in self.vars.iter_mut().zip(live) {
-            if !live && !v.holds_borrows.is_empty() {
+        // What a closure stores in a parameter is checked by what the parameter points at. That has to stay known, no
+        // matter if anything reads the parameter later.
+        let of_closures = &self.params[1..];
+        let of_closure = |id: VarId| of_closures.iter().any(|p| (p.first..p.first + p.count).contains(&id));
+        for (id, (v, live)) in self.vars.iter_mut().zip(live).enumerate() {
+            if !live && !v.holds_borrows.is_empty() && !of_closure(id) {
                 v.holds_borrows.clear();
             }
         }
@@ -54,7 +58,8 @@ impl<'a> FnChecker<'a> {
                 let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| inner.remaining);
                 let passed = inner.chain([&scope.remaining[..=end]]);
                 jump = passed.map(|stmts| search.jump(stmts, false)).max();
-                if jump == Some(Jump::Return) {
+                // A `return` in a closure only leaves the closure, and the loop around that goes on.
+                if jump == Some(Jump::Return) && !self.remaining_scopes[at + 1..i].iter().any(|around| around.is_closure) {
                     return true;
                 }
             }
@@ -135,11 +140,33 @@ impl<'a> FnChecker<'a> {
 
     /// The parameter a hidden stand-in belongs to (`None` for every other variable).
     pub(super) fn stand_in_param(&self, id: VarId) -> Option<usize> {
-        self.stand_ins.contains(&id).then(|| id - self.stand_ins.start)
+        let mut before = 0;
+        self.params.iter().find_map(|p| {
+            let first = p.first + p.count;
+            let found = (first..first + p.count).contains(&id).then(|| before + id - first);
+            before += p.count;
+            found
+        })
     }
 
-    pub(super) fn param_ty(&self, param: usize) -> &Type {
-        &self.vars[self.stand_ins.start + param].ty
+    /// The hidden stand-in of the variable `id`, if that is a parameter.
+    pub(super) fn stand_in_of(&self, id: VarId) -> Option<VarId> {
+        self.params.iter().find(|p| (p.first..p.first + p.count).contains(&id)).map(|p| id + p.count)
+    }
+
+    pub(super) fn param_ty(&self, mut param: usize) -> &Type {
+        let mut params = self.params.iter();
+        let of = params.find(|p| {
+            let is_here = param < p.count;
+            param -= if is_here { 0 } else { p.count };
+            is_here
+        });
+        &self.vars[of.unwrap().first + param].ty
+    }
+
+    /// Whether the parameter `param` belongs to a closure.
+    pub(super) fn is_of_closure(&self, param: usize) -> bool {
+        param >= self.params[0].count
     }
 
     /// True if the data at `path` can change through the parameter, because every pointer on the way is
@@ -322,10 +349,14 @@ impl<'a> FnChecker<'a> {
         let Some(sig) = self.sig.clone() else {
             return;
         };
+        if self.is_of_closure(target) {
+            self.check_store_in_closure_param(target, &sig, borrows, span);
+            return;
+        }
         let (name, ty, param_span) = &sig.params[target];
-        let stores = self.registry.mut_ref_inner_types(ty);
+        let stores = self.registry.stores_in(ty);
         for b in borrows {
-            let Some(source) = self.stand_in_param(b.target) else {
+            let Some(source) = self.stand_in_param(b.target).filter(|source| !self.is_of_closure(*source)) else {
                 continue;
             };
             let (source_name, source_ty, _) = &sig.params[source];
@@ -347,7 +378,7 @@ impl<'a> FnChecker<'a> {
                 sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
                 let message = match &self.closing_now {
                     Some(value) => format!("closing {value} may store a borrow from `{source_name}` in `{name}`"),
-                    None => format!("`{}` stores a borrow from `{source_name}` in `{name}`", self.short_name),
+                    None => format!("{} stores a borrow from `{source_name}` in `{name}`", self.this_function()),
                 };
                 let found = Diagnostic::error(message, span)
                     .with_code("missing-param-from")
@@ -369,7 +400,7 @@ impl<'a> FnChecker<'a> {
             return;
         };
         let holders = match what {
-            Gives::Stored(param) => self.registry.mut_ref_inner_types(&sig.params[param].1),
+            Gives::Stored(param) => self.registry.stores_in(&sig.params[param].1),
             _ => sig.type_of(what).cloned().into_iter().collect(),
         };
         let sources = sig.sources_of(what);
@@ -377,6 +408,9 @@ impl<'a> FnChecker<'a> {
             let Some(param) = self.stand_in_param(b.target) else {
                 return false;
             };
+            if self.in_closure() && !self.is_of_closure(param) && !matches!(what, Gives::Stored(_)) {
+                return false;
+            }
             let mut covering = sources.iter().filter(|s| s.covers(param, &b.fields)).peekable();
             hops(&b.fields) == 0
                 && b.points_at_target()
@@ -387,7 +421,7 @@ impl<'a> FnChecker<'a> {
         let Some(b) = borrows.iter().find(points_into) else {
             return;
         };
-        let param = b.target - self.stand_ins.start;
+        let param = self.stand_in_param(b.target).unwrap();
         let owner = sig.source_name(param, &[]);
         let part = sig.source_name(param, &b.fields);
         let (gives, start) = match what {
@@ -414,7 +448,7 @@ impl<'a> FnChecker<'a> {
             listed.push(part.clone());
             format!("update the signature to `{start} from {}`", listed.join(", "))
         };
-        let message = format!("`{}` {gives} a borrow of `{part}` instead of moving out of `{owner}`", self.short_name);
+        let message = format!("{} {gives} a borrow of `{part}` instead of moving out of `{owner}`", self.this_function());
         let found = Diagnostic::error(message, span)
             .with_code("points-into-moved")
             .with_primary_label(format!("points into `{part}`"))
@@ -452,6 +486,12 @@ impl<'a> FnChecker<'a> {
             let listed = written.iter().any(|f| f.param == i);
             sig.source_name(i, if listed { &b.fields } else { &[] })
         };
+        if self.in_closure()
+            && let Some((param, _)) = used.iter().find(missing)
+        {
+            self.closure_gives_other(*param, span);
+            return;
+        }
         let Some(bad) = used.iter().find(missing).map(label) else {
             let what = if is_error { Gives::Error } else { Gives::Result };
             self.check_not_taken(what, borrows, span);
@@ -471,7 +511,7 @@ impl<'a> FnChecker<'a> {
         let mut seen = HashSet::new();
         sources.retain(|source| seen.insert(source.clone()));
         let result_span = if is_error { sig.places.error } else { sig.places.result };
-        let found = Diagnostic::error(format!("`{}` can {verb} a borrow from `{bad}`", self.short_name), span)
+        let found = Diagnostic::error(format!("{} can {verb} a borrow from `{bad}`", self.this_function()), span)
             .with_code("missing-result-from")
             .with_primary_label(format!("borrows from `{bad}`"))
             .with_help(format!("update the signature to `{before} {ty} from {}`", sources.join(", ")));
@@ -509,6 +549,10 @@ impl<'a> FnChecker<'a> {
             if jump.is_some() && scope.loop_depth.is_none() {
                 continue;
             }
+            // A `return` in a closure goes past the loops in there.
+            if jump == Some(Jump::Return) && !scope.is_closure {
+                continue;
+            }
             // An inner variable can have the same name. These statements then mean that one, and all that
             // counts here is whether they get to the end of the block.
             let is_same = |scope: &RemainingScope| self.lookup_var_at(name, scope.block_depth) == Some(id);
@@ -522,7 +566,7 @@ impl<'a> FnChecker<'a> {
                 let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| (inner.remaining, is_same(inner)));
                 let passed = inner.chain([(&scope.remaining[..=at], is_same(scope))]);
                 jump = passed.map(|(stmts, is_same)| search.jump(stmts, is_same)).max();
-                if jump == Some(Jump::Return) {
+                if jump == Some(Jump::Return) && !self.remaining_scopes[..=i].iter().any(|around| around.is_closure) {
                     return None;
                 }
                 continue;
@@ -693,6 +737,7 @@ impl<'a> FnChecker<'a> {
         action: &str,
         span: Span,
     ) -> bool {
+        self.note_place(place, need_mut, span);
         if let Some(r) = place.root {
             self.check_not_locked_path(r, &place.fields, need_mut, false, action, span)
         } else {
@@ -1050,7 +1095,7 @@ impl<'a> FnChecker<'a> {
 
     /// Reports that `name` moved away, but only once for each place. In a loop, one round can know that it did, and the
     /// next one only that it may have.
-    fn report_moved(&mut self, name: &str, found: Diagnostic) {
+    pub(super) fn report_moved(&mut self, name: &str, found: Diagnostic) {
         let ways = [format!("`{name}` was already moved"), format!("`{name}` may have already been moved")];
         if !ways.iter().any(|way| *way != found.message && self.same_error(way, found.span).is_some()) {
             self.report(found);
@@ -1083,7 +1128,20 @@ impl<'a> FnChecker<'a> {
         if self.registry.result_of_task(ty).is_some() {
             return found.with_help("a task gives its result once: keep it in a variable");
         }
-        found.with_help(format!("borrow it with `&{name}`{copy}"))
+        let help = self.help_after_closure(name, ty, moved_at, span);
+        found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
+    }
+
+    /// What helps if a closure took `name` at `moved_at`, and `span` outside of the closure uses it.
+    fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
+        let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
+        let mut closures = self.findings.taken.keys();
+        closures.any(|closure| is_in(closure, moved_at) && !is_in(closure, span)).then(|| {
+            match self.registry.can_explicit_copy(ty) {
+                true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
+                false => "the closure owns it now: use it in there, or give it back as the result".to_string(),
+            }
+        })
     }
 
     /// The type of the field at `path` in the variable `root`.
@@ -1128,8 +1186,9 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("cannot use `{whole}` because `{moved}` {was} moved out of it"), span)
             .with_code("use-partially-moved")
             .with_primary_label("used here")
-            .with_label(moved_at, format!("`{moved}` {label}"))
-            .with_help(format!("borrow `{moved}` with `&`{copy}"));
+            .with_label(moved_at, format!("`{moved}` {label}"));
+        let help = self.help_after_closure(&moved, &ty, moved_at, span);
+        let found = found.with_help(help.unwrap_or_else(|| format!("borrow `{moved}` with `&`{copy}")));
         self.report(found);
     }
 
@@ -1199,6 +1258,9 @@ impl<'a> FnChecker<'a> {
         let Some(place) = &info.place else {
             return;
         };
+        if matches!(place.kind, PlaceKind::DirectVar | PlaceKind::ThroughField) && self.moves_from_outside(place, &info.ty, span) {
+            return;
+        }
         match place.kind {
             PlaceKind::Const => {}
             PlaceKind::DirectVar => {
@@ -1398,7 +1460,7 @@ pub(super) struct ActiveLock {
 }
 
 /// `p.a.b` for the variable `p` and the fields `a` and `b`.
-fn place_name(root: &str, fields: &[String]) -> String {
+pub(super) fn place_name(root: &str, fields: &[String]) -> String {
     [&[root.to_string()], fields].concat().join(".")
 }
 
