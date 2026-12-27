@@ -570,9 +570,19 @@ fn main() {
     print(sync.wait_all(3000))
 }
 ";
-    let (_, printed, wrong) = run(main);
-    assert_eq!(printed, "false\n");
-    assert!(wrong.starts_with("kraken: 256 tasks wait in functions that C has called."), "{wrong}");
+    let sleeps = "
+fn sleeps() { sync.sleep_ms(60000) }
+
+fn main() {
+    for _ in 0..300 { sync.spawn(|| call_now(sleeps)) }
+    print(sync.wait_all(3000))
+}
+";
+    for main in [main, sleeps] {
+        let (_, printed, wrong) = run(main);
+        assert_eq!(printed, "false\n");
+        assert!(wrong.starts_with("kraken: 256 tasks wait in functions that C has called."), "{wrong}");
+    }
 }
 
 /// Everything that a program needs is still there after `main`.
