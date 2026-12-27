@@ -203,22 +203,24 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
             let shown = project.modules[found].shown();
             let is_same = |m: &Module| m.path != module && m.shown() == shown && m.files.iter().any(is_item);
             Some(match way_to(module) {
-                Some(way) if way != shown && project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
+                Some(way) if project.modules.iter().any(is_same) => format!("{shown}.{name} of {way}"),
                 _ => format!("{shown}.{name}"),
             })
         });
     }
 }
 
-/// The path of a module without the libraries that lead to its own one: `util/names` for `colors/0util/names`. No name
-/// has a digit in front, so this is the only way to get `/0`.
+/// The path of a module without the libraries that lead to its own one: `util/names` for `colors/0colors/0util/names`.
+/// No name has a digit in front, so this is the only way to get `/0`.
 pub fn shown_path(path: &str) -> &str {
     path.rfind("/0").map_or(path, |at| &path[at + 2..])
 }
 
-/// The library that needs the one with this module: `colors` for `colors/0util/names`.
+/// The library that needs the one with this module: `colors` for `colors/0colors/0util/names`. None if the project itself
+/// needs it, as in `colors/0colors/names`.
 pub fn way_to(path: &str) -> Option<&str> {
-    path.rfind("/0").map(|at| shown_path(&path[..at]))
+    let by = &path[..path.rfind("/0")?];
+    by.contains("/0").then(|| shown_path(by))
 }
 
 /// The same as `shown_path` for each path in the name of a function.

@@ -24,7 +24,7 @@ use std::process::Command;
 
 use crate::names::{with_shown_paths, without_impls};
 use crate::objects::{self, Binary};
-use crate::parallel_build::Sha256;
+use crate::sha256::Sha256;
 use crate::span::{SourceFile, Span};
 
 /// clang's flags for a release build. They change nothing in the machine code. The order counts: `-gdwarf-4` alone

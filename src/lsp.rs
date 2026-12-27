@@ -2485,8 +2485,9 @@ impl Doc {
     /// The place of a module in the lists of the program, by how an import writes it.
     fn module_called(&self, path: &str) -> Option<usize> {
         let project = self.project.as_ref()?;
-        let by_path = project.modules.iter().position(|module| module.path == path);
-        by_path.or_else(|| (0..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path)))
+        // The open file can have the name of a library, such as `tests/colors.kr`.
+        let written = (1..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path));
+        written.or_else(|| project.modules.iter().position(|module| module.path == path))
     }
 
     /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
