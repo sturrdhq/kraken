@@ -187,6 +187,7 @@ struct Variant<'r> {
     members: Vec<Member<'r>>,
     /// For each value in the program, its member and its place there.
     places: Vec<(usize, usize)>,
+    has_unnamed: bool,
 }
 
 /// The variants of the enum `name`, in their order.
@@ -214,7 +215,7 @@ fn variants<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Variant<'r>> {
         }
         let one = said.and_then(|said| said.fields.get(&def.name));
         let name = one.and_then(|one| one.name.as_deref()).unwrap_or(&def.name);
-        Variant { declared: &def.name, name, members, places }
+        Variant { declared: &def.name, name, members, places, has_unnamed: without_name.is_some() }
     };
     all.map(variant).collect()
 }
@@ -519,7 +520,8 @@ impl Search<'_> {
                 if member.name == TYPE {
                     return Some((format!("in JSON, `{TYPE}` already says which variant it is"), Some(help)));
                 }
-                if variant.members[..i].iter().any(|other| other.name == member.name) {
+                // Another name that is there twice is a mistake without JSON too, and has its own error.
+                if member.name == VALUE && variant.members[..i].iter().any(|other| other.name == VALUE) && variant.has_unnamed {
                     return Some((format!("in JSON, the values without a name are called `{VALUE}` already"), Some(help)));
                 }
                 for ty in member.types() {
@@ -791,11 +793,24 @@ fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
     false
 }
 
-/// True if an `impl` has a mistake that says how a type in `ty` is read or written.
+/// True if a type in `ty` has a mistake that is reported at the type, or at the `impl` that says how it is read or written.
 fn has_mistake(registry: &TypeRegistry, ty: &Type, way: Way) -> bool {
     let mut found = false;
-    each_type(registry, ty, way, &mut |name| found |= matches!(own(registry, name, way), Some(Own::Wrong)));
+    each_type(registry, ty, way, &mut |name| {
+        found |= matches!(own(registry, name, way), Some(Own::Wrong)) || is_wrong_enum(registry, name);
+    });
     found
+}
+
+/// True for an enum without variants, or with a name that is there twice.
+fn is_wrong_enum(registry: &TypeRegistry, name: &str) -> bool {
+    let Some(def) = registry.enums.get(name) else { return false };
+    let mut names = HashSet::new();
+    let is_twice = |variant: &VariantDef| {
+        let mut names = HashSet::new();
+        variant.fields.iter().filter_map(|(field, ..)| field.as_ref()).any(|field| !names.insert(field))
+    };
+    def.variants.is_empty() || def.variants.iter().any(|variant| !names.insert(&variant.name) || is_twice(variant))
 }
 
 /// True if a value of the type `ty` can have a field with `Omit` in it. A message never shows what is in such a field.

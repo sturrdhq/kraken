@@ -39,6 +39,29 @@ enum Deep { One(Plan) }";
     }
 }
 
+/// The enum has its own error, and JSON adds none.
+#[test]
+fn enums_with_a_mistake() {
+    let empty = "recursive enum `Shape` has no base case";
+    let twice = |what: &str| format!("duplicate {what} | ^");
+    for (types, wanted) in [
+        ("enum Shape {}", empty.to_string()),
+        ("enum Inner {}\nstruct Shape { a: Inner? }", empty.replace("Shape", "Inner")),
+        ("enum Shape { A(x: int, x: int), B }", twice("field `x` in `Shape.A`")),
+        ("enum Shape { A(int), B, B }", twice("variant `B` in `Shape`")),
+        ("enum Shape { A, B, B }", twice("variant `B` in `Shape`")),
+    ] {
+        let read = "let s: Shape = json.parse(\"\") else { return }\nlook(&s)".to_string();
+        for (types, main) in [
+            (format!("{types}\nfn look(s: &Shape) {{}}"), read.as_str()),
+            (format!("{types}\nfn write(s: &Shape) -> str {{ return json.stringify(s) }}"), ""),
+            (format!("{types}\nfn write(s: &Shape) -> str {{ return json.pretty(s) }}"), ""),
+        ] {
+            assert_eq!(errors(&types, main), [wanted.as_str()], "{types} {main}");
+        }
+    }
+}
+
 #[test]
 fn what_fields_can_say_about_variants() {
     let types = "enum A { Red, Circle(r: float), Blue, Green }";
