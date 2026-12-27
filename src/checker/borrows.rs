@@ -1028,9 +1028,19 @@ impl<'a> FnChecker<'a> {
         if var.move_state == MoveState::Available {
             return true;
         }
-        let found = self.moved_value(&var.name, &var.ty, var.move_state, span);
-        self.report(found);
+        let name = var.name.clone();
+        let found = self.moved_value(&name, &var.ty, var.move_state, span);
+        self.report_moved(&name, found);
         false
+    }
+
+    /// Reports that `name` moved away, but only once for each place. In a loop, one round can know that it did, and the
+    /// next one only that it may have.
+    fn report_moved(&mut self, name: &str, found: Diagnostic) {
+        let ways = [format!("`{name}` was already moved"), format!("`{name}` may have already been moved")];
+        if !ways.iter().any(|way| *way != found.message && self.same_error(way, found.span).is_some()) {
+            self.report(found);
+        }
     }
 
     /// The error for using `name`, of the type `ty`, after it moved away.
@@ -1086,7 +1096,7 @@ impl<'a> FnChecker<'a> {
         let ty = self.type_of_part(*root, &part.path);
         if fields.starts_with(&part.path) {
             let found = self.moved_value(&moved, &ty, part.state, span);
-            self.report(found);
+            self.report_moved(&moved, found);
             return;
         }
         let (moved_at, was, label) = match part.state {
@@ -1383,7 +1393,7 @@ fn action_words(action: &str, label: &str) -> (&'static str, String) {
         "match on" => ("matched here", "matching on"),
         "iterate over" => ("iterated over here", "iterating over"),
         "mutate" => ("modified here", "modifying"),
-        // `push into` is the method `push`.
+        // `push into` is the method `push`, and `reserve room in` is `reserve`.
         _ => {
             let method = action.split(' ').next().unwrap_or(action);
             return ("modified here", format!("calling `{label}.{method}`"));

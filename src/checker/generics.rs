@@ -1347,6 +1347,7 @@ impl<'p> ProgramChecker<'p> {
             BodyKind::Version => {
                 let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
                 self.calls.add_inside(caller, called.map(String::as_str));
+                self.calls.add_in_generic(caller, &calls);
             }
             BodyKind::Ordinary | BodyKind::Alone => self.calls.add(caller, &calls),
         }

@@ -650,16 +650,21 @@ impl Expr {
 
     /// How a short expression without calls is written, for a message that repeats it.
     pub fn short_text(&self) -> Option<String> {
-        let is_plain = |text: &str| text.len() <= 40 && !text.contains(|c: char| c.is_control() || "\\\"{}`".contains(c));
         match &self.kind {
             ExprKind::Ident(name) => Some(name.clone()),
             ExprKind::Field { object, field } => Some(format!("{}.{}", object.short_text()?, field.name)),
             ExprKind::Index { object, index } => Some(format!("{}[{}]", object.short_text()?, index.short_text()?)),
             ExprKind::Literal(Literal::Int { value, suffix: None }) => Some(value.to_string()),
-            ExprKind::Literal(Literal::Str(text)) if is_plain(text) => Some(format!("\"{text}\"")),
+            ExprKind::Literal(Literal::Str(text)) => plain_text(text).map(|text| format!("\"{text}\"")),
             _ => None,
         }
     }
+}
+
+/// A short text that looks the same in quotes, also in formatted text.
+pub fn plain_text(text: &str) -> Option<&str> {
+    let is_special = |c: char| c.is_control() || "\\\"{}`".contains(c);
+    (text.len() <= 40 && !text.contains(is_special)).then_some(text)
 }
 
 #[derive(Debug, Clone, PartialEq)]
