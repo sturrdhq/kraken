@@ -4,6 +4,7 @@ mod c_code;
 mod cache;
 mod checker;
 mod codegen_c;
+mod cpu;
 mod crashes;
 mod diagnostics;
 mod doctor;
@@ -39,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::thread;
 
+use crate::cpu::Cpu;
 use crate::diagnostics::{ColorMode, ErrorFormat, Failure, suggest_similar, to_json, why};
 use crate::json::Json;
 use crate::lint::Severity;
@@ -83,13 +85,13 @@ const COMMANDS: [Usage; 13] = [
     Usage { name: "emit-c", text: "usage: kraken emit-c <file.kr>", options: &[] },
     Usage {
         name: "build",
-        text: "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
-        options: &["-o", "--debug", "--release", "--overflow", "--error-format"],
+        text: "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--cpu=native|<name>] [--overflow=auto|check|wrap] [--error-format=human|json]",
+        options: &["-o", "--debug", "--release", "--cpu", "--overflow", "--error-format"],
     },
     Usage {
         name: "run",
-        text: "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap] [-- <args>...]",
-        options: &["--debug", "--release", "--overflow"],
+        text: "usage: kraken run [file.kr] [--debug | --release] [--cpu=native|<name>] [--overflow=auto|check|wrap] [-- <args>...]",
+        options: &["--debug", "--release", "--cpu", "--overflow"],
     },
     Usage {
         name: "test",
@@ -383,6 +385,34 @@ fn overflow_mode(args: &[String], i: &mut usize) -> Option<OverflowMode> {
     Some(OverflowMode::parse(value).unwrap_or_else(|err| stop(Failure::new("invalid-value", err))))
 }
 
+/// The value of `--cpu` if that is the option at `args[*i]`. Moves `i` behind it.
+fn cpu_name<'a>(args: &'a [String], i: &mut usize) -> Option<&'a str> {
+    let value = match args[*i].strip_prefix("--cpu")? {
+        "" => {
+            *i += 1;
+            args.get(*i).map_or("", String::as_str)
+        }
+        value => value.strip_prefix('=')?,
+    };
+    *i += 1;
+    if value.is_empty() {
+        stop(Failure::new("missing-value", "`--cpu` requires the name of a processor, or `native` for this one"));
+    }
+    Some(value)
+}
+
+/// The processor to build for. It decides how fast the code can be, so a debug build has none.
+fn cpu_for(name: Option<&str>, release: bool) -> Result<Cpu, Failure> {
+    match name {
+        None => Ok(Cpu::default()),
+        Some(_) if !release => {
+            let found = Failure::new("cpu-in-debug-build", "`--cpu` only works for a release build");
+            Err(found.with_help("leave out `--debug` or `--cpu`"))
+        }
+        Some(name) => Cpu::named(name),
+    }
+}
+
 /// Ignores errors, because the reader may close early, as `head` does.
 fn print_json(found: Vec<Json>) {
     let _ = writeln!(io::stdout(), "{}", Json::Arr(found));
@@ -555,6 +585,7 @@ fn run_build(args: &[String]) {
     let mut output: Option<PathBuf> = None;
     let mut release = true;
     let mut overflow = None;
+    let mut cpu = None;
     let mut format = ErrorFormat::Human;
 
     let mut i = 0;
@@ -565,6 +596,10 @@ fn run_build(args: &[String]) {
         }
         if let Some(mode) = overflow_mode(args, &mut i) {
             overflow = Some(mode);
+            continue;
+        }
+        if let Some(name) = cpu_name(args, &mut i) {
+            cpu = Some(name);
             continue;
         }
         match args[i].as_str() {
@@ -596,6 +631,7 @@ fn run_build(args: &[String]) {
         }
     }
 
+    let cpu = cpu_for(cpu, release).unwrap_or_else(|failure| fail(format, failure));
     let mut project = None;
     let path = input.unwrap_or_else(|| {
         project.insert(open_project("build", format)).entry.display().to_string()
@@ -644,6 +680,7 @@ fn run_build(args: &[String]) {
         false,
         false,
         &c_parts,
+        &cpu,
     ) {
         fail(format, err.in_file(&path));
     }
@@ -684,11 +721,16 @@ fn run_exec(args: &[String], for_program: &[String]) {
     let mut input: Option<String> = None;
     let mut release = true;
     let mut overflow = None;
+    let mut cpu = None;
 
     let mut i = 0;
     while i < args.len() {
         if let Some(mode) = overflow_mode(args, &mut i) {
             overflow = Some(mode);
+            continue;
+        }
+        if let Some(name) = cpu_name(args, &mut i) {
+            cpu = Some(name);
             continue;
         }
         match args[i].as_str() {
@@ -712,6 +754,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
             }
         }
     }
+    let cpu = cpu_for(cpu, release).unwrap_or_else(|failure| stop(failure));
     let mut project = None;
     let path = input.unwrap_or_else(|| {
         project.insert(open_project("run", ErrorFormat::Human)).entry.display().to_string()
@@ -737,6 +780,7 @@ fn run_exec(args: &[String], for_program: &[String]) {
         false,
         false,
         &c_parts,
+        &cpu,
     ) {
         stop(err);
     }

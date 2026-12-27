@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use crate::c_code::CParts;
+use crate::cpu::Cpu;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
 use crate::modules::{self, Unsaved};
@@ -150,7 +151,7 @@ fn smoke_test() -> Result<(), String> {
 fn compile_and_run(folder: &Path) -> Result<(), String> {
     let program = folder.join("main");
     let c_source = translate(&folder.join("main.kr")).map_err(|err| not_compiled(&err))?;
-    codegen_c::compile_c(&c_source, &program, true, false, &CParts::default()).map_err(|err| not_compiled(&err))?;
+    codegen_c::compile_c(&c_source, &program, true, false, &CParts::default(), &Cpu::default()).map_err(|err| not_compiled(&err))?;
 
     let not_run = |err: &str| with_details("compiled binary failed to run", err);
     let output = Command::new(&program).output().map_err(|err| not_run(&err.to_string()))?;

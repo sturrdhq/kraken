@@ -21,6 +21,7 @@ use crate::c_code::CParts;
 use crate::codegen_c::{
     self, PRINT_QUOTED_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
 };
+use crate::cpu::Cpu;
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
@@ -78,8 +79,9 @@ pub fn build_native(
     test_mode: bool,
     werror: bool,
     c_parts: &CParts,
+    cpu: &Cpu,
 ) -> Result<(), Failure> {
-    build_native_with_stats(module, registry, out_bin, release, check_overflow, test_mode, werror, c_parts, None)
+    build_native_with_stats(module, registry, out_bin, release, check_overflow, test_mode, werror, c_parts, cpu, None)
         .map(|_| ())
         .map_err(|message| c_parts.explain(&message).unwrap_or_else(|| explain(message)))
 }
@@ -125,6 +127,7 @@ fn build_native_with_stats(
     test_mode: bool,
     werror: bool,
     c_parts: &CParts,
+    cpu: &Cpu,
     cache_root_override: Option<&Path>,
 ) -> Result<BuildStats, String> {
     if !should_shard(module) {
@@ -133,7 +136,7 @@ fn build_native_with_stats(
         } else {
             codegen_c::emit_c_with_overflow(module, registry, check_overflow)
         };
-        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts)?;
+        codegen_c::compile_c(&c_src, out_bin, release, werror, c_parts, cpu)?;
         return Ok(BuildStats {
             sharded: false,
             total_shards: 1,
@@ -159,7 +162,7 @@ fn build_native_with_stats(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, out_bin, release, werror, c_parts, &cache_root)
+    compile_sharded(&sharded, out_bin, release, werror, c_parts, cpu, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -303,7 +306,7 @@ pub(crate) const CLEANS_UP_FLAGS: [&str; 1] = ["-fexceptions"];
 pub(crate) const CLEANS_UP_LINK: &str = "-static-libgcc";
 
 /// In a release build, the same flags as `codegen_c::compile_c` for a program in one file.
-fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
+fn common_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu) -> Vec<&str> {
     let mut flags = c_flags(werror);
     if release {
         flags.extend(FAST);
@@ -317,10 +320,11 @@ fn common_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'s
     }
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
+    flags.extend(cpu.flags());
     flags
 }
 
-fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'static str> {
+fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool, cpu: &Cpu) -> Vec<&str> {
     let mut flags = c_flags(werror);
     if release {
         flags.extend(FAST);
@@ -335,6 +339,7 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'
     }
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
+    flags.extend(cpu.flags());
     flags
 }
 
@@ -365,7 +370,7 @@ fn build_runtime_c(uses_tasks: bool, cleans_up: bool) -> String {
     src
 }
 
-fn runtime_object_key(version: &str, flags: &[&str], runtime_c: &str) -> String {
+fn runtime_object_key(version: &str, flags: &[&str], cpu: &Cpu, runtime_c: &str) -> String {
     let mut h = Sha256::new();
     h.update(CACHE_SCHEMA_VERSION.as_bytes());
     h.update(b"\0runtime\0");
@@ -375,6 +380,7 @@ fn runtime_object_key(version: &str, flags: &[&str], runtime_c: &str) -> String 
         h.update(f.as_bytes());
         h.update(b"\0");
     }
+    h.update(cpu.meaning.as_bytes());
     h.update(runtime_c.as_bytes());
     h.hex_digest()
 }
@@ -422,11 +428,11 @@ fn compile_c_to_cached_obj(
     Ok(())
 }
 
-struct CompileJob {
+struct CompileJob<'f> {
     src_path: PathBuf,
     obj_path: PathBuf,
     cache_dir: PathBuf,
-    flags: Vec<&'static str>,
+    flags: Vec<&'f str>,
     include_dir: Option<PathBuf>,
     pch_path: Option<PathBuf>,
     label: String,
@@ -679,6 +685,7 @@ fn compile_sharded(
     release: bool,
     werror: bool,
     c_parts: &CParts,
+    cpu: &Cpu,
     cache_root: &Path,
 ) -> Result<BuildStats, String> {
     static BUILD_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -689,12 +696,12 @@ fn compile_sharded(
     let pch_cache_dir = cache_root.join("pch");
     fs::create_dir_all(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
 
-    let shard_flags = common_compile_flags(release, werror, sharded.cleans_up);
-    let rt_flags = runtime_compile_flags(release, werror, sharded.cleans_up);
+    let shard_flags = common_compile_flags(release, werror, sharded.cleans_up, cpu);
+    let rt_flags = runtime_compile_flags(release, werror, sharded.cleans_up, cpu);
 
     // Prepare runtime.o lookup.
     let runtime_c = build_runtime_c(sharded.uses_tasks, sharded.cleans_up);
-    let rt_hash = runtime_object_key(version, &rt_flags, &runtime_c);
+    let rt_hash = runtime_object_key(version, &rt_flags, cpu, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
     let runtime_cached = cache::has(&rt_obj_path);
 
@@ -708,6 +715,7 @@ fn compile_sharded(
         header_hasher.update(f.as_bytes());
         header_hasher.update(b"\0");
     }
+    header_hasher.update(cpu.meaning.as_bytes());
     header_hasher.update(sharded.shared_header.as_bytes());
     let shared_prefix_hash = header_hasher.finalize();
     let shared_prefix_hex = bytes_to_hex(&shared_prefix_hash);
@@ -2130,7 +2138,8 @@ fn main() {
         fs::create_dir_all(&dir).unwrap();
         let (file, program) = (dir.join("part.c"), dir.join("program"));
         for release in [false, true] {
-            for flags in [common_compile_flags(release, false, true), runtime_compile_flags(release, false, true)] {
+            let cpu = Cpu::default();
+            for flags in [common_compile_flags(release, false, true, &cpu), runtime_compile_flags(release, false, true, &cpu)] {
                 let compile = |code: &str| {
                     fs::write(&file, format!("{start}{code}\n")).unwrap();
                     compile_c_to_cached_obj(&file, None, None, &flags, &dir, &dir.join("part.o"), "part")
@@ -2143,7 +2152,7 @@ fn main() {
             }
             let whole = |code: &str| {
                 let code = format!("{start}{code}\nint main(void) {{ return 0; }}\n");
-                codegen_c::compile_c(&code, &program, release, false, &CParts::default())
+                codegen_c::compile_c(&code, &program, release, false, &CParts::default(), &cpu)
             };
             wrong.iter().for_each(|code| assert!(whole(code).is_err(), "{code}"));
             whole(harmless).unwrap();
@@ -2250,7 +2259,7 @@ fn main() {
     fn build_and_run(src: &str, out_bin: &Path, release: bool, cache: &Path) -> (BuildStats, String) {
         let (module, reg) = lowered(src);
         let stats =
-            build_native_with_stats(&module, &reg, out_bin, release, true, false, true, &CParts::default(), Some(cache)).unwrap();
+            build_native_with_stats(&module, &reg, out_bin, release, true, false, true, &CParts::default(), &Cpu::default(), Some(cache)).unwrap();
         if release {
             let names = Command::new("nm").arg(out_bin).output().unwrap();
             assert!(names.status.success());
@@ -2357,7 +2366,7 @@ fn main() {
         ];
         for release in [false, true] {
             let small = dir.join(format!("small_{release}"));
-            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default()).unwrap();
+            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default(), &Cpu::default()).unwrap();
             assert_eq!(run(&small), "asked\n");
         }
 
@@ -2372,7 +2381,7 @@ fn main() {
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            compile_sharded(&sharded, &large, release, true, &CParts::default(), &root).unwrap();
+            compile_sharded(&sharded, &large, release, true, &CParts::default(), &Cpu::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);
