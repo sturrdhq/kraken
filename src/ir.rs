@@ -4293,6 +4293,26 @@ impl<'a> FnLowerer<'a> {
         if let Some(value) = self.already_lowered(expr) {
             return Some(value);
         }
+        if self.is_copied_text(expr) {
+            let text = self.lower_expr_uncopied(expr, None, true, false)?;
+            let view = self.value_to_compare(text);
+            return Some(self.lower_own_text(view));
+        }
+        self.lower_expr_uncopied(expr, expected, in_value_pos, move_ident)
+    }
+
+    /// Whether the text of `expr` is copied, because a `str` is needed there. `word` is `str(word)` then.
+    fn is_copied_text(&self, expr: &Expr) -> bool {
+        self.registry.text_copies.get(&self.key).is_some_and(|copies| copies.contains(&expr.span))
+    }
+
+    fn lower_expr_uncopied(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+        move_ident: bool,
+    ) -> Option<LocalId> {
         // The branches of an `if`, `when` or `? :` all give the type that the checker found.
         let of_branches = match expected {
             None => self.registry.expr_types.get(&self.key).and_then(|t| t.get(&expr.span)),
@@ -4785,7 +4805,7 @@ impl<'a> FnLowerer<'a> {
         expr: &Expr,
         expected: Option<&Type>,
     ) -> Option<(Type, IrConst)> {
-        if self.already_lowered(expr).is_some() {
+        if self.already_lowered(expr).is_some() || self.is_copied_text(expr) {
             return None;
         }
         let of_branches = match expected {

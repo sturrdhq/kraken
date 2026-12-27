@@ -14,6 +14,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
+- A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works.
+- `kraken lint` says where a text is copied for nothing: if the function only reads it, or if nothing uses the text afterwards. `--fix` repairs both.
 
 ### Faster
 
@@ -22,6 +24,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 ### Repaired
 
 - In release, a crash in `task.wait()` or `sync.wait_all(..)` named the wrong line, or none, if the call was the last thing in its function.
+- `kraken lint` no longer says that a task on a line by itself, as in `sync.spawn(work)`, closes right away. It runs to its end.
 
 ## 0.2.5
 

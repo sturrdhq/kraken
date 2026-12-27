@@ -387,13 +387,6 @@ fn main() {
 }
 //> cannot mutably borrow `a` while it is borrowed
 
-=== lists_of_different_text
-fn main() {
-    let a = "a"
-    print([str("a")] == [a])
-}
-//> type mismatch: expected `str`, found `&str`
-
 === optional_text_and_text
 fn main() {
     let o: str? = str("a")

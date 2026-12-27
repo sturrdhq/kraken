@@ -1810,7 +1810,7 @@ fn rejects_temp_moves_and_handles_deep_nested_loops_fast() {
 }
 
 #[test]
-fn str_keyed_maps_accept_strview_lookups_but_require_owned_str_for_insert() {
+fn str_keyed_maps_accept_strview_keys() {
     check_ok(
         r#"
 fn main() {
@@ -1826,12 +1826,9 @@ fn main() {
 }
 "#,
     );
-    // Inserting needs a `str`, and only a text in quotes becomes one by itself.
+    // Inserting needs a `str`, and a `&str` becomes one by itself.
     check_ok("fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }");
-    check_any_err(
-        "fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3 }",
-        "map_str_insert_requires_owned",
-    );
+    check_ok("fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3; m[k.trim()] = 4 }");
     // Removing with a `&str` borrowed from the same map must still be rejected while locked.
     check_any_err(
         "fn main() { let mut m: [str: str] = [str(\"a\"): str(\"a\")]; let v = m.get(\"a\") else { return }; let _ = m.remove(v) }",

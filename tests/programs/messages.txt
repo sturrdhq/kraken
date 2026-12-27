@@ -586,10 +586,10 @@ fn main() {
 //>   = help: did you mean `str`?
 
 === wrong argument
-fn area(width: i32, name: str) {}
+fn area(width: i32, name: str?) {}
 fn main() {
     let w: i64 = 1
-    let a = "a"
+    let a: &str? = "a"
     area(w, "a")
     area(1, a)
     area(1)
@@ -597,22 +597,22 @@ fn main() {
 //> error: type mismatch: expected `i32`, found `i64`
 //>  --> main.kr:5:10
 //>   |
-//> 1 | fn area(width: i32, name: str) {}
+//> 1 | fn area(width: i32, name: str?) {}
 //>   |         ---------- parameter takes `i32`
 //> ...
 //> 5 |     area(w, "a")
 //>   |          ^ expected `i32`, found `i64`
 //>   = help: convert explicitly with `as i32`
 //>
-//> error: type mismatch: expected `str`, found `&str`
+//> error: type mismatch: expected `str?`, found `&str?`
 //>  --> main.kr:6:13
 //>   |
-//> 1 | fn area(width: i32, name: str) {}
-//>   |                     --------- parameter takes `str`
+//> 1 | fn area(width: i32, name: str?) {}
+//>   |                     ---------- parameter takes `str?`
 //> ...
 //> 6 |     area(1, a)
-//>   |             ^ expected `str`, found `&str`
-//>   = help: pass an owned string with `str(a)`, or change `name` to `&str`
+//>   |             ^ expected `str?`, found `&str?`
+//>   = help: the text can be missing, so it isn't copied by itself: `a.copy()`
 //>
 //> error: `area` takes 2 arguments, found 1
 //>  --> main.kr:7:5
