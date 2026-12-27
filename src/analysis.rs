@@ -4697,6 +4697,9 @@ impl Walker {
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
                         let b = self.expr_in(nested, is_value);
+                        if is_value && a.decides() {
+                            self.expect(nested, &a);
+                        }
                         either(a, b)
                     }
                     Some(ElseBranch::Block(block)) => {
