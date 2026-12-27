@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Libraries in a folder**: `colors = { path = "../colors" }` under `[dependencies]` in `kraken.toml`, then `import "colors"` and `import "colors/names"`. A library is a folder with a `kraken.toml` and code in `src`, but no `main.kr`. It says which Kraken it needs with `kraken = "0.3"` in `[package]`, and can need other libraries. Two libraries with the same name behind other ones don't get in each other's way. For now, a library can't use C, and a link in its `src` is an error. `kraken check`, `test`, `lint` and `fmt` work in its own folder.
+- **`kraken = "0.3"`** in `[package]` also works in a program: an older Kraken then stops with a message that says which one is needed.
+- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - `kraken reach` shows for each module of a program whether it can use files, the network, other programs, C code or environment variables, and where: `the network: std/net, in src/report.kr:9:15`. It follows the code through other modules, and counts code that nobody calls too.
 
 ## 0.3.0

@@ -857,6 +857,8 @@ pub struct Report {
     /// How many of these `--fix` can fix, and how many it did fix.
     pub fixable: usize,
     pub fixed: usize,
+    /// A library of the project can't be used, so every file has this same report.
+    pub is_for_project: bool,
 }
 
 impl Report {
@@ -892,6 +894,14 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
         Ok(project) => project,
         Err(err) => return Report::failed(&Failure::unreadable(path, &err)),
     };
+    // Nothing in the project can be built, so this counts for every file, also for one that uses no library.
+    if let Some(problem) = &project.library_problem {
+        report.text = format!("{}\n", problem.render(style).trim_end());
+        report.json = problem.to_json();
+        report.errors = 1;
+        report.is_for_project = true;
+        return report;
+    }
     let lints_of = |project: &Project| {
         let file = &project.files[0];
         let analysis = Analysis::of_project(project, &file.program, |f| f.module == 0);

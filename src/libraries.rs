@@ -87,9 +87,7 @@ fn id(folder: &Path) -> Option<(u64, u64)> {
 
 /// Reads the `kraken.toml` of a library and checks its files.
 fn open(word: &str, folder: PathBuf, by: Option<&Library>) -> Result<(Library, Vec<Dependency>), Problem> {
-    if fs::symlink_metadata(folder.join(manifest::FILE)).is_ok_and(|about| about.is_symlink()) {
-        return Err(is_a_link(&folder.join(manifest::FILE)));
-    }
+    no_link(&folder.join(manifest::FILE))?;
     let main = folder.join(SOURCES).join("main.kr");
     let is_program = fs::symlink_metadata(&main).is_ok();
     let manifest = manifest::load_library(folder.clone(), word).map_err(|problem| {
@@ -131,10 +129,9 @@ const MAX_BYTES: u64 = 20_000_000;
 /// mistakes first.
 pub fn check(library: &Manifest) -> Result<(), Problem> {
     let sources = library.root.join(SOURCES);
+    no_link(&library.root.join(manifest::FILE))?;
+    no_link(&sources)?;
     let about = fs::symlink_metadata(&sources);
-    if about.as_ref().is_ok_and(|about| about.is_symlink()) {
-        return Err(is_a_link(&sources));
-    }
     if !about.is_ok_and(|about| about.is_dir()) {
         let message = format!("the library `{}` has no folder `{SOURCES}`", library.name);
         return Err(problem("library-files", &library.root.join(manifest::FILE), message));
@@ -199,7 +196,7 @@ fn wrong_names(mut names: Vec<String>) -> Option<String> {
     }
     // `names.kr` and `names/` would be the same module in a program.
     let module = |name: &str| name.strip_suffix(".kr").unwrap_or(name).to_ascii_lowercase();
-    names.sort_by_key(|name| module(name));
+    names.sort_by_key(|name| (module(name), name.clone()));
     let same = names.windows(2).find(|two| module(&two[0]) == module(&two[1]))?;
     Some(format!("a library can't have both `{}` and `{}`", same[0], same[1]))
 }
@@ -229,6 +226,11 @@ fn is_a_program(root: &Path, main: &Path) -> Problem {
     problem("library-files", main, message)
 }
 
+fn no_link(path: &Path) -> Result<(), Problem> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|about| about.is_symlink());
+    if is_link { Err(is_a_link(path)) } else { Ok(()) }
+}
+
 fn is_a_link(path: &Path) -> Problem {
     let message = format!("`{}` is a link, and a library can't have links", path.display());
     problem("library-files", path, message)
@@ -249,6 +251,8 @@ mod tests {
         for names in [&["a.kr", "A.kr"][..], &["names", "x.kr", "Names"], &["names.kr", "names"], &["B", "a", "b.kr"]] {
             assert!(wrong(names).is_some_and(|why| why.starts_with("a library can't have both")), "{names:?}");
         }
+        // The order on the disk doesn't matter.
+        assert_eq!(wrong(&["a.kr", "A.kr"]), wrong(&["A.kr", "a.kr"]));
         for name in ["é.kr", "e\u{301}.kr", "a b", "a\nb.kr", "a\\b.kr", "\u{202e}rk.a", "a\u{1b}[2J.kr"] {
             let why = wrong(&["a.kr", name]).expect(name);
             assert!(!why.contains(char::is_control) && why.contains("only letters, digits"), "{why}");

@@ -226,7 +226,12 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
     let text = loader.read(path)?;
     let opened = loader.parse(path.to_path_buf(), text, 0);
     let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
-    let above = if has_main(&opened.program) { None } else { loader.top_above(&folder) };
+    // A file with `fn main` is a program of its own. Only in a library, all files belong together.
+    let above = match has_main(&opened.program) {
+        false => loader.top_above(&folder),
+        true if path.ends_with("main.kr") || manifest::root_of(path).is_none() => None,
+        true => loader.top_above(&folder).filter(|above| above.own_name.is_some()),
+    };
     loader.project.own_name = above.as_ref().and_then(|above| above.own_name.clone());
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     loader.project.files.push(opened);
@@ -632,8 +637,16 @@ impl Loader<'_> {
                 return;
             }
         }
-        // What is wrong with the file itself is shown for the project.
-        let Ok(manifest) = manifest::load(folder) else { return };
+        let manifest = match manifest::load(folder.clone()) {
+            Ok(manifest) => manifest,
+            // Without libraries, one file of a project can still be checked by itself.
+            Err(problem) => {
+                let text = fs::read_to_string(folder.join(manifest::FILE)).unwrap_or_default();
+                let has_libraries = text.lines().any(|line| line.trim_start().starts_with("[dependencies"));
+                self.project.library_problem = has_libraries.then(|| Box::new(problem));
+                return;
+            }
+        };
         match libraries::of(&manifest) {
             Ok((words, libraries)) => (self.project.words, self.project.libraries) = (words, libraries),
             Err((_, problem)) => {

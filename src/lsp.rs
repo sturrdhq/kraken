@@ -865,8 +865,8 @@ impl Server {
     fn check_others_later(&mut self, uri: &str, path: &Path, any: bool) {
         let uses = |doc: &Doc| {
             doc.project.as_ref().is_some_and(|project| {
-                (any && path.starts_with(&project.top))
-                    || (any && project.libraries.iter().any(|library| path.starts_with(&library.folder)))
+                let mut folders = project.libraries.iter().map(|library| &library.folder).chain([&project.top]);
+                (any && folders.any(|folder| path.starts_with(folder)))
                     || project.files.iter().any(|file| file.path == path)
             })
         };
@@ -10429,7 +10429,12 @@ fn forgotten() {}
     }
 
     fn tell(server: &mut Server, method: &str, path: &str, text: &str) -> Vec<Json> {
-        let document = Json::obj([("uri", uri(path).as_str().into()), ("text", text.into())]);
+        tell_of(server, method, &uri(path), text)
+    }
+
+    /// The same for any file, also one on the disk.
+    fn tell_of(server: &mut Server, method: &str, uri: &str, text: &str) -> Vec<Json> {
+        let document = Json::obj([("uri", uri.into()), ("text", text.into())]);
         let change = Json::obj([("text", text.into())]);
         let params = Json::obj([
             ("textDocument", document),
@@ -10456,18 +10461,28 @@ fn forgotten() {}
     fn ask_in(
         server: &mut Server,
         path: &str,
+        at: (&str, &str),
+        method: &str,
+        extra: &[(&str, &str)],
+    ) -> Json {
+        ask_of(server, &uri(path), at, method, extra)
+    }
+
+    fn ask_of(
+        server: &mut Server,
+        uri: &str,
         (after, before): (&str, &str),
         method: &str,
         extra: &[(&str, &str)],
     ) -> Json {
-        let doc = &server.docs[&uri(path)];
+        let doc = &server.docs[uri];
         let src = &doc.text.src;
         let from = src.find(after).expect(after) + after.len();
         let at = from + src[from..].find(before).expect(before);
         let mut params = vec![
             (
                 "textDocument".to_string(),
-                Json::obj([("uri", uri(path).as_str().into())]),
+                Json::obj([("uri", uri.into())]),
             ),
             ("position".to_string(), doc.text.position(at)),
         ];
@@ -10955,10 +10970,22 @@ test \"second\" {
             shop(&[])
         );
 
+        // Parts that only a Mac can build are no mistake, on every computer.
+        write("shop/mac/window.m", "");
+        let c = "[c]\nsources = [\"mac/window.m\"]\nframeworks = [\"Metal\"";
+        write("shop/kraken.toml", &format!("{good}{c}]\n"));
+        assert_eq!(on_the_disk(server), []);
+        write("shop/kraken.toml", &format!("{good}{c}, \"Cocoa.framework\"]\n"));
+        let wrong = "6 `frameworks` needs only the name of a framework\nhelp: write `\"Cocoa\"`";
+        assert_eq!(on_the_disk(server), shop(&[wrong]));
+        write("shop/kraken.toml", good);
+        assert_eq!(on_the_disk(server), shop(&[]));
+
         // Something that isn't about a place in the file.
         fs::remove_file(folder.0.join("shop/src/main.kr")).expect("removed");
         let missing = "1 cannot find default entry file `src/main.kr`\nhelp: create `src/main.kr`, or set `entry` in `[package]` inside `kraken.toml`";
-        assert_eq!(on_the_disk(server), shop(&[missing]));
+        let missing = format!("{missing}. For a library, add `kraken = \"{}\"` there", this_middle());
+        assert_eq!(on_the_disk(server), shop(&[&missing]));
         assert_eq!(
             note(server, "didClose", "shop/src/web/web.kr", ""),
             shop(&[])
@@ -10977,6 +11004,99 @@ test \"second\" {
         assert_eq!(start.get("line").as_usize(), Some(1), "{first}");
         let message = first.get("message").as_str();
         assert_eq!(message, Some("duplicate key `name`\ndefined again here"));
+    }
+
+    fn this_middle() -> String {
+        manifest::THIS_KRAKEN.rsplit_once('.').expect("has three numbers").0.to_string()
+    }
+
+    #[test]
+    fn libraries_of_a_project() {
+        let folder = Folder::new("libraries");
+        let write = |path: &str, text: &str| {
+            let path = folder.0.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, text).expect("a file");
+        };
+        let at = |path: &str| uri_of(&folder.0.join(path));
+        let library = format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{}\"\n", this_middle());
+        write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"1.0.0\"\n[dependencies]\ncolors = { path = \"../paint\" }\n");
+        write("shop/src/web/w.kr", "");
+        write("paint/kraken.toml", &library);
+        write("paint/src/p.kr", "import \"names\"\n// A colour.\npub struct Color { pub n: int }\npub fn red() -> Color { return Color(n: names.find()) }\nfn own() {}\n");
+        write("paint/src/names/n.kr", "pub fn find() -> int { return 1 }\n");
+        let main = "import \"colors\"\n\nfn main() {\n    let c = colors.red()\n    print(c)\n    print(names.find())\n    colors.own()\n}\n";
+        write("shop/src/main.kr", main);
+        let server = &mut Server::default();
+        let uri = &at("shop/src/main.kr");
+        let messages = |sent: &[Json]| {
+            let own = sent.iter().map(|m| m.get("params")).filter(|p| p.get("uri").as_str() == Some(uri));
+            let all = own.flat_map(|p| p.get("diagnostics").as_arr().to_vec());
+            all.map(|d| d.get("message").as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
+        };
+        let found = messages(&tell_of(server, "didOpen", uri, main));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("`names`") && found[1].contains("function `own` is private to \"colors\""), "{found:?}");
+        assert!(!found[1].contains("public"), "{found:?}");
+
+        // What leads to the library.
+        let mut ask = |after: &str, before: &str, method: &str, extra: &[(&str, &str)]| {
+            ask_of(server, uri, (after, before), method, extra).get("result").clone()
+        };
+        let place = ask("colors.", "red", "definition", &[]);
+        assert_eq!(place.get("uri").as_str(), Some(&at("paint/src/p.kr")[..]), "{place}");
+        let hover = ask("let ", "c =", "hover", &[]).to_string();
+        assert!(hover.contains("Color") && !hover.contains("::"), "{hover}");
+        let labels = |reply: Json| {
+            let items = reply.as_arr().iter();
+            items.filter_map(|i| i.get("label").as_str().map(String::from)).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(ask("import \"", "colors", "completion", &[])), ["web", "std", "colors"]);
+
+        // Other programs can use it too, so nothing here changes its files.
+        let refused = ask_of(server, uri, ("colors.", "red"), "rename", &[("newName", "blue")]);
+        let refused = refused.get("error").get("message").as_str().unwrap_or_default().to_string();
+        assert_eq!(refused, "`red` is part of the library `colors`, and other programs can use it too");
+
+        // Only words that lead there are suggested.
+        let doc = &server.docs[uri];
+        let only: Json = vec!["quickfix".into()].into();
+        let ways = doc.code_actions(&doc.range(Span::new(0, main.len())), &only, &server.open);
+        let ways: Vec<&str> = ways.as_arr().iter().filter_map(|way| way.get("title").as_str()).collect();
+        assert_eq!(ways, ["Import \"colors/names\""]);
+
+        let inside = main.replace("import \"colors\"", "import \"colors/\"");
+        tell_of(server, "didChange", uri, &inside);
+        let reply = ask_of(server, uri, ("colors/", "\""), "completion", &[]);
+        assert_eq!(labels(reply.get("result").clone()), ["names"]);
+        tell_of(server, "didChange", uri, main);
+
+        // A mistake in the library is shown where the project names it, and everything is checked again after it.
+        let on_the_disk = |server: &mut Server| {
+            let change = Json::obj([("uri", at("paint/kraken.toml").as_str().into())]);
+            let params = Json::obj([("changes", vec![change].into())]);
+            let mut sent = server.handle(&notification("workspace/didChangeWatchedFiles", params));
+            sent.extend(std::iter::from_fn(|| server.check_next()));
+            sent
+        };
+        write("paint/kraken.toml", &format!("{library}licence = 1\n"));
+        let sent = on_the_disk(server);
+        let there = "paint/kraken.toml:5:1: unknown key `licence` in `[package]`";
+        let toml = about_manifests(&sent);
+        assert_eq!(toml.len(), 1, "{toml:?}");
+        assert!(toml[0].0 == "shop" && toml[0].1[0].starts_with("5 ") && toml[0].1[0].ends_with(there), "{toml:?}");
+        let found = messages(&sent);
+        assert!(found[0].starts_with("the libraries of this project can't be used") && found[0].contains(there), "{found:?}");
+        write("paint/kraken.toml", &library);
+        let sent = on_the_disk(server);
+        assert_eq!(about_manifests(&sent), [("shop".to_string(), Vec::new())]);
+        assert_eq!(messages(&sent).len(), 2);
+
+        // In the library itself, all files directly in `src` are one module.
+        let own = &at("paint/src/names/n.kr");
+        tell_of(server, "didOpen", own, "import \"\"\npub fn find() -> int { return 1 }\n");
+        let reply = ask_of(server, own, ("import \"", "\""), "completion", &[]);
+        assert_eq!(labels(reply.get("result").clone()), ["std"]);
     }
 
     /// The copies of the standard library belong to no project, wherever the cache is.

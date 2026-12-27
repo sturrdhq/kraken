@@ -122,6 +122,61 @@ fn wrong_libraries_are_refused() {
     check(include_str!("libraries/refused.txt"), 30);
 }
 
+/// `kraken test`, `fmt` and `lint --fix` in a program are about its own files.
+#[test]
+fn a_library_is_never_changed_or_tested() {
+    let folder = Folder::new();
+    let library = format!("[package]\nname = \"colors\"\nversion = \"1.4.0\"\nkraken = \"{THIS}\"\n");
+    let colors = "import \"std/clock\"\npub fn red()->int{\n  let mut a=31\n  return a }\ntest \"theirs\" { assert(false) }\n";
+    folder.write("colors/kraken.toml", &library);
+    folder.write("colors/src/c.kr", colors);
+    let program = "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n";
+    folder.write("shop/kraken.toml", program);
+    let main = "import \"colors\"\nimport \"std/clock\"\n\nfn main() {\n    let mut a = colors.red()\n    print(a)\n}\n";
+    folder.write("shop/src/main.kr", &format!("{main}\ntest \"ours\" {{ assert(colors.red()==31) }}\n"));
+
+    let (code, out, err) = folder.kraken("shop", "test");
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains(":: ours") && out.contains("1 passed, 0 failed") && !out.contains("theirs"), "{out}");
+    for command in ["fmt", "lint --fix"] {
+        let (code, out, err) = folder.kraken("shop", command);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{command}: {out}");
+        assert!(!out.contains("colors"), "{command}: {out}");
+    }
+    let own = fs::read_to_string(folder.0.join("shop/src/main.kr")).expect("is there");
+    assert!(own.contains("let a = colors.red()") && own.contains("colors.red() == 31") && !own.contains("clock"), "{own}");
+    assert_eq!(fs::read_to_string(folder.0.join("colors/src/c.kr")).expect("is there"), colors);
+}
+
+/// `kraken lint` checks each file by itself, but a library that can't be used is only one mistake.
+#[test]
+fn lint_with_a_wrong_library() {
+    let folder = Folder::new();
+    folder.write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n[dependencies]\ncolors = { path = \"../colors\" }\n");
+    lint_finds_the_library(&folder);
+    // The folder is there now, but it is no library.
+    folder.write("colors/src/c.kr", "");
+    lint_finds_the_library(&folder);
+}
+
+#[track_caller]
+fn lint_finds_the_library(folder: &Folder) {
+    // Nobody imports it.
+    let main = "import \"m\"\nfn main() { let mut a = m.one()\n print(a) }\n";
+    folder.write("shop/src/main.kr", main);
+    folder.write("shop/src/m/m.kr", "import \"n\"\npub fn one() -> int { return n.one() }\n");
+    folder.write("shop/src/n/n.kr", "pub fn one() -> int { return 1 }\n");
+    for args in ["lint", "lint --fix"] {
+        let (code, out, _) = folder.kraken("shop", args);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("../colors") && out.matches("error: ").count() == 1, "{out}");
+        assert!(out.contains("1 error, 0 warnings"), "{out}");
+    }
+    assert_eq!(fs::read_to_string(folder.0.join("shop/src/main.kr")).expect("is there"), main);
+    let (code, out, _) = folder.kraken("shop", "lint --error-format=json");
+    assert_eq!((code, out.matches("\"severity\"").count()), (Some(1), 1), "{out}");
+}
+
 /// The names in C are made of the words for the libraries, so they don't depend on the folder. The finished program and
 /// its crashes don't show where the library was.
 #[test]
@@ -138,5 +193,19 @@ fn no_path_of_this_computer() {
         assert!(!text(&program).contains(&own), "the program knows {own}");
         c
     };
-    assert!(made() == made(), "the C code depends on the folder");
+    let c = made();
+    assert!(c == made(), "the C code depends on the folder");
+
+    // Each of the two types with one name is freed as what it is.
+    let folder = Folder::new();
+    folder.write("main.c", &c);
+    let flags = "-std=c11 -fwrapv -fexceptions -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined main.c -lm -pthread -o main";
+    let built = Command::new("clang").args(flags.split(' ')).current_dir(&folder.0).output().expect("starts clang");
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    // Only Linux can find memory that is never freed.
+    let leaks = format!("detect_leaks={}", u8::from(cfg!(target_os = "linux")));
+    let output = Command::new(folder.0.join("main")).env("ASAN_OPTIONS", leaks).output().expect("starts");
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!(out, "Color(code: 7) Color(name: \"red\", parts: [1, 2, 3])\n14 600\n-1\n", "{err}");
+    assert!(!err.contains("Sanitizer") && !err.contains("runtime error"), "{err}");
 }

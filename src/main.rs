@@ -40,6 +40,7 @@ mod token;
 mod types;
 mod unused;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -497,7 +498,15 @@ fn project_folder() -> Option<String> {
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
 fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
     let project = modules::load(Path::new(path), &modules::Unsaved::new());
-    check_loaded(project.unwrap_or_else(|err| fail(format, Failure::unreadable(path, &err))), format)
+    let project = project.unwrap_or_else(|err| fail(format, Failure::unreadable(path, &err)));
+    // One file of a library is refused for the same reasons as all of them.
+    if project.own_name.is_some()
+        && let Some(Ok(library)) = manifest::root_of(Path::new(path)).map(manifest::load)
+        && let Err(problem) = libraries::check(&library)
+    {
+        stop_at(&problem, format);
+    }
+    check_loaded(project, format)
 }
 
 fn check_loaded(project: modules::Project, format: ErrorFormat) -> (ast::Program, types::TypeRegistry, modules::Project) {
@@ -1032,8 +1041,12 @@ fn run_lint(args: &[String]) {
     if fix {
         fixed += files.iter().map(|path| lint::put_characters_right(path)).sum::<usize>();
     }
+    let mut shown = HashSet::new();
     for path in &files {
         let found = lint::run(path, fix, &style);
+        if found.is_for_project && !shown.insert(found.text.clone()) {
+            continue;
+        }
         report.push_str(&found.text);
         json.extend(found.json);
         errors += found.errors;
