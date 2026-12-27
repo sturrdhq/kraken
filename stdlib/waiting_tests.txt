@@ -100,6 +100,21 @@ test "a slow download is lost if others fill the memory in one size, and somebod
     assert(waiting.entries[SIZES].size == 0)
 }
 
+test "nobody loses anything if there still isn't enough room" {
+    let mut waiting = Waiting.new(20_000_000)
+    // Somebody reads 12 MB all the time, and the others have been silent for 11 seconds.
+    assert(comes(&mut waiting, 12_000_000, 11_000, 11_000).place != 0)
+    for _ in 0..6 { assert(comes(&mut waiting, 1_000_000, 0, 11_000).place != 0) }
+    let entered = comes(&mut waiting, 9_000_000, 11_000, 11_000)
+    assert(entered.place == 0)
+    assert(entered.dropped.len() == 0)
+    assert(waiting.bytes == 18_000_000)
+    // For 8 MB, all six have to go.
+    let entered = comes(&mut waiting, 8_000_000, 11_000, 11_000)
+    assert(entered.place != 0)
+    assert(entered.dropped.len() == 6)
+}
+
 /// Reads until the system knows that more has arrived. It reports that in steps.
 fn read_a_lot(reader: &mut net.TcpStream, sending: &net.Sending) fails str {
     let before = sending.unconfirmed() else { fail str("the system can't tell") }

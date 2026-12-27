@@ -89,21 +89,46 @@ struct Waiting {
         return Waiting(most: most, bytes: 0, entries: starts, free: 0)
     }
 
-    /// Drops silent ones until there is room for so many bytes. Returns whether there is.
+    /// Drops silent ones until there is room for so many bytes. Returns whether there is. If it isn't enough with all of
+    /// them, nobody loses anything.
     fn make_room(&mut self, size: usize, now: int, dropped: &mut [Load]) -> bool {
         if self.has_room(size) { return true }
+        // The next one in each group, and what the groups and all together would need if those in `found` were gone.
         let mut next = [0usize; 16]
-        for i in 0..SIZES { next[i] = self.entries[i].after }
-        while !self.has_room(size) {
-            let group = self.group_to_drop(&next, size, now) else { return false }
-            let silent = next[group]
-            next[group] = self.entries[silent].after
-            if self.has_read(silent, now) { continue }
-            let load = self.load_of(silent) else { continue }
-            dropped.push(load)
-            self.take_out(silent)
+        let mut needs = [0usize; 16]
+        let mut bytes = self.bytes
+        // If the first one in a group isn't silent, nobody in it is. The other groups may not be enough even without a look
+        // at each visitor.
+        let mut rest: usize = 0
+        for i in 0..SIZES {
+            next[i] = self.entries[i].after
+            needs[i] = self.entries[i].size
+            let is_silent = self.entries[next[i]].moved_at <= now - SILENT_MS * 1000000
+            if next[i] >= SIZES && !is_silent { rest += needs[i] }
         }
-        return true
+        if rest > 0 && rest + size > self.most { return false }
+        let mut found: [usize] = []
+        while bytes > 0 && bytes + size > self.most {
+            let group = self.group_to_drop(&next, &needs, size, now) else { return false }
+            let place = next[group]
+            let less = self.entries[place].size
+            next[group] = self.entries[place].after
+            if !self.has_load(place) { continue }
+            needs[group] -= less
+            if self.has_read(place, now) {
+                needs[group_of(less)] += less
+            } else {
+                bytes -= less
+                found.push(place)
+            }
+        }
+        for place in found {
+            // Its task can have taken it back since then.
+            let load = self.load_of(place) else { continue }
+            dropped.push(load)
+            self.take_out(place)
+        }
+        return self.has_room(size)
     }
 
     /// One that is larger than everything can still come in alone.
@@ -112,25 +137,37 @@ struct Waiting {
     }
 
     /// Returns the group that loses something for a new load of this size.
-    fn group_to_drop(&self, next: &[usize; 16], size: usize, now: int) -> usize? {
+    fn group_to_drop(
+        &self,
+        next: &[usize; 16],
+        needs: &[usize; 16],
+        size: usize,
+        now: int,
+    ) -> usize? {
         let own = group_of(size)
-        let least = self.entries[own].size + size
-        let found = self.largest_silent(next, now - SILENT_MS * 1000000, own, least)
+        let least = needs[own] + size
+        let found = self.largest_silent(next, needs, now - SILENT_MS * 1000000, own, least)
         if found.is_some() { return found }
-        return self.largest_silent(next, now - LONG_SILENT_MS * 1000000, own, 0)
+        return self.largest_silent(next, needs, now - LONG_SILENT_MS * 1000000, own, 0)
     }
 
     /// Of the groups whose next entry has shown no progress after `since`, returns the one that needs the most memory.
     /// Except for `own`, only those count that need at least `least`.
-    fn largest_silent(&self, next: &[usize; 16], since: int, own: usize, least: usize) -> usize? {
+    fn largest_silent(
+        &self,
+        next: &[usize; 16],
+        needs: &[usize; 16],
+        since: int,
+        own: usize,
+        least: usize,
+    ) -> usize? {
         let mut found: usize? = none
         let mut most: usize = 0
         for i in 0..SIZES {
             let place = next[i]
             if place < SIZES || self.entries[place].moved_at > since { continue }
-            let needs = self.entries[i].size
-            if needs >= most && (i == own || needs >= least) {
-                most = needs
+            if needs[i] >= most && (i == own || needs[i] >= least) {
+                most = needs[i]
                 found = i
             }
         }
@@ -149,7 +186,13 @@ struct Waiting {
         return true
     }
 
-    /// Takes a load out of its place. It isn't there while a task uses it.
+    /// A task that uses the load has taken it out.
+    fn has_load(&self, place: usize) -> bool {
+        let load = &self.entries[place].load else { return false }
+        return load.with_lock(|load| load.is_some())
+    }
+
+    /// Takes a load out of its place.
     fn load_of(&self, place: usize) -> Load? {
         let load = &self.entries[place].load else { return none }
         return load.swap(none)
