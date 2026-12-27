@@ -26,7 +26,7 @@ fn main() {
 
 - The header is always named. When the program is built, `clang` compares every declaration with it. A wrong number of parameters is an error, and so is a type that a value may not fit into. The message shows the right one. A larger type is fine, such as `i64` for the result of an `int`. `kraken check` doesn't need the header, so it doesn't compare.
 - The header can also be a file of your own, in the folder of the Kraken file.
-- A macro that is used like a function can be declared like one, with the types that fit: `fn MAX(a: i32, b: i32) -> i32` from `sys/param.h`.
+- A macro that is used like a function can be declared like one, with the types that fit: `fn MAX(a: i32, b: i32) -> i32` from `sys/param.h`. If it is a statement, such as `do { ... } while (0)`, it has no result.
 - What a block declares can only be used in the same file, and can't be `pub`. So a program usually has one small file around the C library, and the rest of the program uses that.
 
 ## Types

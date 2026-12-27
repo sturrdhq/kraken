@@ -24,8 +24,11 @@ test        = 'test' TEXT block
 extern      = 'extern' '"C"' 'from' TEXT '{' (c_struct | c_const | c_function)* '}'
 c_struct    = 'struct' NAME ('{' (NAME ':' type)* '}')?
 c_const     = 'const' NAME ':' type
-c_function  = 'fn' NAME '(' list(NAME ':' type) ')' ('->' type)?
+c_function  = 'fn' NAME '(' list(NAME ':' type | c_data) ')' ('->' type)?
+c_data      = NAME '.' 'data'
 ```
+
+In a `c_function`, `c_data` can also stand in the type of a function: `f: &fn(f.data, i32)`. See [C Calls Kraken](ref-c-callbacks.md#a-closure-with-variables).
 
 ## Types and functions
 

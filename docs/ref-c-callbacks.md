@@ -32,6 +32,7 @@ In the declaration, the parameter gets the [type of a function](ref-function-typ
 | Declare it as | If C |
 | :--- | :--- |
 | `&fn(..)` | Calls it only while the C function runs, and on the same thread, as `qsort` does |
+| `&mut fn(..)` | The same, for a [closure that changes variables](#a-closure-with-variables) |
 | `fn(..)` | Keeps it, and calls it later or from another thread, as `atexit` does |
 
 The header doesn't say which one it is, so look into the documentation of the C library. If you aren't sure, take `fn(..)`. Kraken can't check it, and with a wrong `&` the program can crash, hang or compute wrong values.
@@ -55,8 +56,9 @@ fn main() {
 
 - the name of a function
 - a [closure](ref-closures.md) that uses nothing from outside
+- a [closure with variables](#a-closure-with-variables), if C has a `void *` for them
 
-C only gets an address, and nothing else can come along. So this closure is an error, and a function in a variable or a field is one too:
+Without that `void *`, C only gets an address, and nothing else can come along. So this closure is an error, and a function in a variable or a field is one too:
 
 ```kraken error
 extern "C" from "stdlib.h" {
@@ -73,9 +75,52 @@ fn main() {
 
 ```text
 error: this closure can't use `sign`
+  = help: if C has a `void *` for it, declare that: `f: &fn(f.data), f.data`
 ```
 
 The address of a function is always the same one. Some C libraries need that, because they compare addresses to forget a function that they got before.
+
+## A closure with variables
+
+Many C functions take a `void *` together with the function, and give it back with each call. Declare it as the `.data` of the function. Then a closure can use the variables around it:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "steps"
+version = "0.1.0"
+
+[c]
+sources = ["c/steps.c"]
+include = ["c"]
+
+// file: c/steps.h
+void count_to(int last, void (*step)(void *data, int number), void *data);
+
+// file: c/steps.c
+#include "steps.h"
+
+void count_to(int last, void (*step)(void *data, int number), void *data) {
+    for (int i = 1; i <= last; i++) step(data, i);
+}
+
+// file: src/main.kr
+extern "C" from "steps.h" {
+    fn count_to(last: i32, step: &mut fn(step.data, i32), step.data)
+}
+
+fn main() {
+    let mut sum = 0
+    count_to(4, |number| { sum += number as int })
+    print(sum)
+}
+//> 10
+```
+
+- **`step.data`** stands in both places where C has the `void *`: in the type of the function, and as a parameter of the C function. The call leaves it out.
+- **`&mut fn(..)`** lets the closure change variables. With `&fn(..)` it can only read them.
+- **While it runs,** C can't call a closure that changes variables a second time. That is a [panic](ref-panics.md).
+- **During the call** is the only time when C can use it. For a function that C keeps, `.data` is an error, because the variables may be gone by then.
 
 ## What C can give to it
 
@@ -115,7 +160,7 @@ If a task calls C and the function waits, the task keeps its thread, because C h
 
 ## What the compiler can't check
 
-- **`&fn(..)`:** that C calls it [only during the call](#during-the-call-or-later) and on the same thread.
+- **`&fn(..)` and `&mut fn(..)`:** that C calls it [only during the call](#during-the-call-or-later) and on the same thread.
 - **`longjmp`:** with it, a C function can jump back out of several functions at once. If a Kraken function is one of them, nothing in it is closed or freed, and the program goes on.
 - **The stack of a thread that C starts:** if it is too small, the program ends without a message. In a [task](concurrency.md), there is one. Most functions need little, but one that calls itself many times can need a lot.
 - **A function behind a `...`,** such as in `curl_easy_setopt`: its type, because the header doesn't say it.
@@ -126,4 +171,4 @@ A function for `signal` or `sigaction` is an error, because almost nothing is al
 
 ## Not there yet
 
-A closure that uses variables, and C functions that take a function together with a `void *` for them. A small C file in [`sources`](ref-c.md#libraries-and-c-files) can cover them.
+A closure with variables that C keeps for later. Give it the name of a function instead.
