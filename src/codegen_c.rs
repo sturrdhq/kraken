@@ -2720,6 +2720,9 @@ impl<'a> CGenerator<'a> {
             align.clear();
             end = place.at + place.size;
         }
+        if end.next_multiple_of(layout.align) < layout.size {
+            writeln!(self.out, "    uint8_t gap[{}];", layout.size - end).unwrap();
+        }
     }
 
     /// Stops clang if a struct isn't as C has it.

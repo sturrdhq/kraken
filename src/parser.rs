@@ -829,7 +829,9 @@ impl<'a> Parser<'a> {
     fn parse_c_fields(&mut self, fields: &mut Vec<Field>, c: &mut CStruct) -> Result<(), ()> {
         self.skip_separators();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
-            if let Some(public) = self.parse_pub() {
+            // C can use words such as `pub` and `fn` as names.
+            let is_name = self.tokens.get(self.pos + 1).is_some_and(|next| next.kind == TokenKind::Colon);
+            if !is_name && let Some(public) = self.parse_pub() {
                 self.c_is_private(public);
             }
             if let Some(more) = c.more {
@@ -838,7 +840,7 @@ impl<'a> Parser<'a> {
             }
             match self.peek_kind() {
                 TokenKind::DotDot => c.more = Some(self.bump().span),
-                TokenKind::Fn => {
+                TokenKind::Fn if !is_name => {
                     let place = self.peek().span;
                     let help = "write a function outside of the `extern` block that takes the struct";
                     self.error_with_help("a struct of C has no functions", place, help);
