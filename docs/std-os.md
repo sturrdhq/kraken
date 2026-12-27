@@ -9,8 +9,8 @@ import "std/os"
 
 fn main() {
     let args = os.args()                          // the first one is the program itself
-    let name = args.get(1).copy() else str("you")
-    let home = os.env("KRAKEN_NOT_SET") else str("not set")
+    let name = args.get(1).copy() else "you"
+    let home = os.env("KRAKEN_NOT_SET") else "not set"
     print(name, home)
 }
 //> you not set

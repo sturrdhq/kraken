@@ -48,7 +48,7 @@ fn error_of(text: &str) -> str? {
 
 test "a wrong port is an error" {
     assert(error_of("80").is_none())
-    assert((error_of("x") else str("")).contains("not a number"))
+    assert((error_of("x") else "").contains("not a number"))
 }
 ```
 

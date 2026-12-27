@@ -56,7 +56,7 @@ struct Player { name: str, points: int }
 fn better(a: &Player, b: &Player) -> bool { return a.points > b.points }
 
 fn main() {
-    let mut players = [Player(name: str("Ada"), points: 7), Player(name: str("Kai"), points: 12)]
+    let mut players = [Player(name: "Ada", points: 7), Player(name: "Kai", points: 12)]
     sort_by(&mut players, better)
     for player in &players { print(player.name, player.points) }
 }
@@ -126,7 +126,7 @@ fn main() {
     print(f"{host}:{port}")
 
     let mut out = Table.new()
-    out.set("name", Toml.Str(str("demo")))
+    out.set("name", Toml.Str("demo"))
     let mut section = Table.new()
     section.set("port", Toml.Int(port))
     out.set("server", Toml.Table(section))
@@ -152,7 +152,7 @@ fn main() {
         return
     }
 
-    table.add([str("Grace"), str("stdlib")]) else err {
+    table.add(["Grace", "stdlib"]) else err {
         print(err)
         return
     }
@@ -180,12 +180,12 @@ import "std/path"
 
 fn main() {
     let args = os.args()
-    let mode = os.env("KRAKEN_COOKBOOK_MODE") else str("dev")
+    let mode = os.env("KRAKEN_COOKBOOK_MODE") else "dev"
     let has_prog = !args.is_empty()
 
     let clean = path.clean("public//css/../css/site.css")
-    let safe = path.join_inside("public", "css/site.css") else str("blocked")
-    let blocked = path.join_inside("public", "../../etc/passwd") else str("blocked")
+    let safe = path.join_inside("public", "css/site.css") else "blocked"
+    let blocked = path.join_inside("public", "../../etc/passwd") else "blocked"
 
     print(has_prog, mode, "|", clean, "|", safe, "|", blocked)
 }
@@ -200,7 +200,7 @@ More: [`std/os`](std-os.md), [`std/path`](std-path.md)
 import "std/exec"
 
 fn main() fails str {
-    let result = try exec.run("echo", &[str("hello")], 5000)
+    let result = try exec.run("echo", &["hello"], 5000)
     print(result.code, result.stdout.trim())
 }
 //> 0 hello
@@ -295,7 +295,7 @@ fn main() {
     let mut find = db.prepare("SELECT title FROM search WHERE search MATCH ?1") else _ { return }
     find.bind_text(1, &q) else _ { return }
     if find.step() else false {
-        print("match:", find.column_text(0) else str(""))
+        print("match:", find.column_text(0) else "")
     }
 }
 //> match: Memory Safety

@@ -33,7 +33,7 @@ An item that owns memory, such as a `str`, can't be [moved](ref-ownership.md) ou
 
 ```kraken error
 fn main() {
-    let names = [str("Ada")]
+    let names: [str] = ["Ada"]
     let first = names[0]
     print(first)
 }
@@ -112,7 +112,7 @@ fn index_of(&self, item: &T) -> usize?
 The position of the first equal item, or `none`.
 
 ```kraken body
-let names = [str("Ada"), str("Grace"), str("Alan")]
+let names: [str] = ["Ada", "Grace", "Alan"]
 print(names.contains("Grace"), names.index_of("Alan"), names.get(5), names.slice(0, 2))
 //> true 2 none ["Ada", "Grace"]
 ```
@@ -271,7 +271,7 @@ fn main() {
     let mut xs = [3, 1, 2]
     sort(&mut xs)
     print(xs)
-    let mut users = [User(name: str("Ada"), age: 36), User(name: str("Bo"), age: 9)]
+    let mut users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9)]
     sort_by(&mut users, is_younger)
     print(users[0].name)
 }

@@ -8,7 +8,7 @@
 let mut ages = ["Ada": 36, "Alan": 41]
 let mut empty: [str: int] = [:]
 ages["Grace"] = 85
-empty[str("one")] = 1
+empty["one"] = 1
 print(ages.len(), ages["Grace"], empty)
 //> 3 85 {"one": 1}
 ```

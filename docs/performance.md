@@ -26,8 +26,8 @@ fn count(names: &[str], allowed: &[str: int], limit: int) -> int {
 }
 
 fn main() {
-    let names = [str("fast"), str("safe")]
-    let allowed = [str("fast"): 10, str("safe"): 20]
+    let names: [str] = ["fast", "safe"]
+    let allowed: [str: int] = ["fast": 10, "safe": 20]
     print(count(&names, &allowed, 15), allowed.contains("safe"))
 }
 //> 1 true

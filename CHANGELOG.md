@@ -15,7 +15,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- One more kind of wrong program with pointers in a struct is refused now.
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update. <!-- later -->
 
 ## 0.2.2
 

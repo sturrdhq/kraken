@@ -9,6 +9,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | Rust | Kraken |
 | :--- | :--- |
 | `String`, `&str` | `str`, `&str` |
+| `"hi".to_string()` | [`"hi"`](ref-text.md#text-in-quotes) where a `str` is needed, and `str(name)` for a variable |
 | `Vec<T>`, `&[T]` | `[T]`, `&[T]` |
 | `HashMap<K, V>` | `[K: V]` |
 | `Option<T>` | `T?` |
@@ -35,7 +36,7 @@ struct Doc { title: str, views: int }
 fn headline(doc: &Doc, _other: &str) -> &str from doc.title { return &doc.title }
 
 fn main() {
-    let mut doc = Doc(title: str("Kraken"), views: 1)
+    let mut doc = Doc(title: "Kraken", views: 1)
     let title = headline(&doc, "")
     doc.views += 1          // allowed: only `doc.title` is borrowed
     print(title, doc.views)
@@ -78,8 +79,8 @@ fn main() {
 
 ```kraken
 fn parse_port(text: &str) -> int fails str {
-    let n = text.parse_int() else { fail str("not a number") }
-    if n < 1 || n > 65535 { fail str("out of range") }
+    let n = text.parse_int() else { fail "not a number" }
+    if n < 1 || n > 65535 { fail "out of range" }
     return n
 }
 
@@ -132,8 +133,8 @@ struct Lease {
 }
 
 fn main() {
-    let db = Lease(id: str("db"))
-    let lock = Lease(id: str("lock"))
+    let db = Lease(id: "db")
+    let lock = Lease(id: "lock")
     lock.close()
     print("working with", db.id)
 }

@@ -26,9 +26,9 @@ fn main() {
     let from_b64 = decode_base64(&b64) else []
     let from_url = decode_base64_url(&b64_url) else []
     print(
-        to_text(&from_hex) else str(""),
-        to_text(&from_b64) else str(""),
-        to_text(&from_url) else str(""),
+        to_text(&from_hex) else "",
+        to_text(&from_b64) else "",
+        to_text(&from_url) else "",
     )
 
     // Strict canonical decoding rejects bad lengths, wrong padding, and non-zero trailing bits

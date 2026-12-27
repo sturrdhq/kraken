@@ -73,6 +73,7 @@ search multiline string, multi-line string, multiline text, multi-line text, lon
 search string interpolation, format, format string, printf, template string -> ref-formatted-text.html
 search remove prefix, removeprefix, trimprefix, cut prefix, strip prefix -> ref-text.html#strip_prefix
 search remove suffix, removesuffix, trimsuffix, cut suffix, strip suffix, file extension -> ref-text.html#strip_suffix
+search string literal, to_string, tostring, string from literal, str to string, expected str found &str -> ref-text.html#text-in-quotes
 search string to int, parse int, atoi, text to number -> ref-text.html#parse_int
 search int to string, tostring, to string, number to text -> ref-built-in-functions.html#str
 search concat, concatenate, append string, join strings -> ref-text.html#push_str
