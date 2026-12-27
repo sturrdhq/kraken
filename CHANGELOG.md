@@ -10,17 +10,19 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ## 0.2.2
 
-- Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
-- Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
-- `for i, x in list` gives the number of each item too. It works for lists, arrays, slices, lines and parts of a text, and types with their own `next`.
-
 ### New
 
+- Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
+- `for i, x in list` gives the number of each item too. It works for lists, arrays, slices, lines and parts of a text, and types with their own `next`.
 - `kraken build --cpu=native` makes a program for the processor in this computer, which can be faster there, and `--cpu=<name>` one for another. The results stay the same. `kraken run` has it too.
+
+### Faster
+
+- Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
 
 ### Repaired
 
-- A wrong program with pointers in a struct is refused now.
+- More wrong programs are refused that take a struct with two `&mut` out of a list, an optional or a map, and store one pointer behind the other. A few correct programs are refused with them: give each struct to the function by value instead of the whole list.
 
 ## 0.2.1
 
