@@ -899,11 +899,21 @@ fn main() {}
 --- colors/examples/other.kr
 import "my-paint"
 fn main() {}
+--- fn/kraken.toml
+library fn
+--- fn/src/c.kr
+pub fn red() -> int { return 1 }
+--- fn/examples/show.kr
+import "fn"
+fn main() {}
 $ colors run examples/show.kr
 ! `my-colors` is not a valid module name
-! help: change `name` in `kraken.toml` to `my_colors`
+! help: write `"my_colors"`
 $ colors run examples/other.kr
 ! help: use only letters, digits, and `_`
+$ fn run examples/show.kr
+! `fn` is a keyword
+! help: change `name` in `kraken.toml` to `my_fn`
 
 === a_library_with_the_name_of_this_one
 --- colors/kraken.toml

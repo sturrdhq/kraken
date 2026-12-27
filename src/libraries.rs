@@ -125,11 +125,11 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
                 left.extend(needs.into_iter().map(|(word, id)| (new, word, id)));
                 known.insert(id.clone(), new);
                 libraries.push(Library {
+                    own_name: manifest.word(),
                     name: word.clone(),
                     version: manifest.version,
                     kraken: manifest.kraken.unwrap_or_default(),
                     path: by.map_or(word.clone(), |by| format!("{}/0{word}", libraries[by].path)),
-                    own_name: manifest.name,
                     folder: manifest.root,
                     words: Words::new(),
                     release: if let Id::Git(release) = id { Some(release) } else { None },
