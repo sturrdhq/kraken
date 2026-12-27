@@ -2005,7 +2005,8 @@ impl<'a> Parser<'a> {
             self.parse_block()?
         } else {
             let stmt = self.parse_expr_or_assign()?;
-            Block { span: stmt.span, stmts: vec![stmt] }
+            // With the place of its only statement, the checker would take one for the other: see `FnChecker::skip_spans`.
+            Block { span: start.merge(stmt.span), stmts: vec![stmt] }
         };
         self.expr_height += 1;
         self.check_expr_height(self.expr_height)?;

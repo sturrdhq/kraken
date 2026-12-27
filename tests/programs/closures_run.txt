@@ -711,3 +711,77 @@ fn main() {
 //> 216
 //> 6
 //> close two
+
+=== parameters_are_new_in_each_call
+fn give(f: &mut fn(str)) {
+    f("a")
+    f("b")
+}
+
+fn main() {
+    let mut l: [str] = []
+    give(|x| l.push(x))
+    give(|x| {
+        let y = x
+        if l.len() > 2 { l.push(y) }
+    })
+    print(l)
+}
+//> ["a", "b"]
+
+=== a_closure_puts_another_one_into_a_variable
+fn now(f: &mut fn()) { f() }
+
+fn one(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    now(|| { g = b })
+    return g()
+}
+
+fn two(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    now(|| { now(|| { g = b }) })
+    return g()
+}
+
+fn put(g: &mut (&fn() -> int) from b, b: &fn() -> int) { *g = b }
+
+fn three(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    let x = g()
+    put(&mut g, b)
+    return x * 10 + g()
+}
+
+fn four(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    let mut h = b
+    let mut t = 0
+    for _ in 0..2 {
+        t = t * 10 + h()
+        let k = g
+        g = h
+        h = k
+    }
+    return t
+}
+
+fn five(a: &fn() -> int, b: &fn() -> int, n: int) -> int {
+    let mut g = a
+    if n > 0 { now(|| { if n > 1 { g = b } }) }
+    return g()
+}
+
+fn main() {
+    let x = 1
+    let y = 6
+    print(
+        one(|| x, || y / 3),
+        two(|| x, || y / 3),
+        three(|| x, || y / 3),
+        four(|| x, || y / 3),
+        five(|| x, || y / 3, 2),
+        five(|| x, || y / 3, 1),
+    )
+}
+//> 2 2 12 21 2 1

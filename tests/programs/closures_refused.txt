@@ -521,3 +521,98 @@ fn main() {
     print((s.f)())
 }
 //> a closure can't be given back yet
+
+=== it_stores_one_parameter_in_another
+fn fill(f: &fn(&mut [&str], &str)) {
+    let mut l: [&str] = []
+    let mut s = str("a")
+    f(&mut l, &s)
+    s = str("b")
+    print(l)
+}
+
+fn main() { fill(|l, s| l.push(s)) }
+//> this closure can't store a pointer to `s` in its parameter
+
+=== it_stores_something_from_outside_in_a_parameter
+fn fill(f: &fn(&mut [&str]), l: &mut [&str]) { f(l) }
+
+fn main() {
+    let mut name = str("a")
+    let mut l: [&str] = []
+    fill(|x| x.push(&name), &mut l)
+    name = str("b")
+    print(l)
+}
+//> this closure can't store a pointer to `name` in its parameter
+
+=== it_reads_first_and_changes_later
+fn both(f: &mut fn(), g: &fn()) {
+    f()
+    g()
+    f()
+}
+
+fn main() {
+    let mut s = str("a")
+    both(
+        || {
+            print(s)
+            s = str("b")
+        },
+        || print(s),
+    )
+}
+//> cannot use `s` while it is mutably borrowed
+
+=== it_reads_two_fields_and_the_second_one_changes
+struct Two { a: str, b: str }
+
+fn both(f: &fn(), g: &mut fn()) {
+    f()
+    g()
+    f()
+}
+
+fn main() {
+    let mut t = Two(a: "a", b: "b")
+    both(|| print(t.a, t.b), || t.b = "c")
+}
+//> cannot mutate `t.b` while it is borrowed
+
+=== only_a_second_call_leads_there
+fn twice(f: &mut fn()) {
+    f()
+    f()
+}
+
+fn main() {
+    let mut first = str("a")
+    let mut second = str("b")
+    let mut last: &str = &first
+    let mut next: &str = &first
+    twice(|| {
+        last = next
+        next = &second
+    })
+    second = str("c")
+    print(last)
+}
+//> cannot reassign `second` while it is borrowed
+
+=== a_function_variable_that_the_other_one_changes
+fn double(x: int) -> int { return x * 2 }
+
+fn half(x: int) -> int { return x / 2 }
+
+fn both(f: &fn(int) -> int, g: &mut fn()) {
+    print(f(4))
+    g()
+    print(f(4))
+}
+
+fn main() {
+    let mut f = double
+    both(&f, || f = half)
+}
+//> cannot reassign `f` while it is borrowed
