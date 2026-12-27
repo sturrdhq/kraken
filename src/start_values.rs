@@ -6,10 +6,10 @@
 //! function takes. A crash leaves the function, and nothing reads a local after that unless it has to be closed. Those
 //! aren't asked for here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::codegen_c::{term_targets, visit_inst_defs, visit_inst_reads, visit_term_reads};
-use crate::ir::{BlockId, IrFunction, LocalId};
+use crate::ir::{BlockId, IrCallee, IrFunction, IrInst, IrTerm, LocalId};
 
 /// The locals of `wanted` that are always written before they are read. `blocks` are the ones that run at all.
 pub fn written_before_read(f: &IrFunction, blocks: &HashSet<BlockId>, wanted: &HashSet<LocalId>) -> HashSet<LocalId> {
@@ -74,10 +74,55 @@ pub fn written_before_read(f: &IrFunction, blocks: &HashSet<BlockId>, wanted: &H
     found
 }
 
+/// The locals that get their value in a block that leaves the function, and that only the rest of this block reads: what a
+/// call gives, a text that starts empty, and the result of a function that can fail. They can be declared at this place.
+/// At the start of the function, clang would write zeros into them each time, also if this block never runs.
+pub fn declared_later(f: &IrFunction, blocks: &HashSet<BlockId>) -> HashSet<LocalId> {
+    let runs = |id: BlockId| id == 0 || blocks.contains(&id);
+    let mut found: HashMap<LocalId, (BlockId, usize)> = HashMap::new();
+    for block in f.blocks.iter().filter(|block| runs(block.id) && matches!(block.term, IrTerm::Return(_))) {
+        for (at, inst) in block.insts.iter().enumerate() {
+            let dst = match inst {
+                IrInst::Call { dst: Some(dst), callee: IrCallee::Function(_) | IrCallee::Value(_), .. } => dst,
+                IrInst::Format { dst, parts } if parts.is_empty() => dst,
+                IrInst::MakeOk { dst, .. } | IrInst::MakeErr { dst, .. } => dst,
+                _ => continue,
+            };
+            // If it is written at two places, that is found below.
+            found.entry(*dst).or_insert((block.id, at));
+        }
+    }
+    if found.is_empty() {
+        return HashSet::new();
+    }
+    let mut others = HashSet::new();
+    for block in f.blocks.iter().filter(|block| runs(block.id)) {
+        for (at, inst) in block.insts.iter().enumerate() {
+            let here = (block.id, at);
+            visit_inst_defs(inst, &mut |local| {
+                if found.get(&local).is_some_and(|&call| call != here) {
+                    others.insert(local);
+                }
+            });
+            visit_inst_reads(inst, &mut |local| {
+                if found.get(&local).is_some_and(|&(id, call)| id != block.id || at <= call) {
+                    others.insert(local);
+                }
+            });
+        }
+        visit_term_reads(&block.term, &mut |local| {
+            if found.get(&local).is_some_and(|&(id, _)| id != block.id) {
+                others.insert(local);
+            }
+        });
+    }
+    found.into_keys().filter(|local| !others.contains(local)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{IrBlock, IrInst, IrPlace, IrTerm};
+    use crate::ir::{IrBlock, IrPlace};
     use crate::types::Type;
 
     /// Local 0 is asked for, 1 is the condition, 2 and 3 are other values.

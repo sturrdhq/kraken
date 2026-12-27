@@ -29,10 +29,10 @@ use crate::runtime::{
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
-use crate::start_values::written_before_read;
+use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps,
-    is_view,
+    ConstVal, FloatType, FnType, IntType, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    is_shown_in_steps, is_view,
 };
 
 /// How a value of a type lies in memory.
@@ -539,6 +539,8 @@ struct CGenerator<'a> {
     kept_branches: HashSet<BlockId>,
     /// The locals of the function that start without a value in C.
     empty_at_first: HashSet<LocalId>,
+    /// The locals of this function that are declared where they get their value.
+    declared_later: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -694,6 +696,7 @@ impl<'a> CGenerator<'a> {
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
             empty_at_first: HashSet::new(),
+            declared_later: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -1953,6 +1956,14 @@ impl<'a> CGenerator<'a> {
 
     fn start_value(&self, id: LocalId) -> &'static str {
         if self.empty_at_first.contains(&id) { "" } else { "={0}" }
+    }
+
+    /// Declares the result `id` of a function that can fail, if that isn't done at the start of the function. It has no value
+    /// yet, but both of its parts are written right after this.
+    fn declare_result(&mut self, id: LocalId, ty: &Type) {
+        if self.declared_later.contains(&id) {
+            writeln!(self.out, "    KR_UNUSED {} v{id};", self.c_type(ty)).unwrap();
+        }
     }
 
     /// Whether a local of this type may start without a value in C, see `start_values.rs`. It holds no pointer and
@@ -6014,7 +6025,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
+        format!("{}{}{ret_ct} {}({plist})", for_errors(&f.name), self.linkage(), c_fn_name(&f.name))
     }
 
     fn fn_decl_sig_string(&self, f: &IrFunction) -> String {
@@ -6028,7 +6039,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
+        format!("{}{}{ret_ct} {}({plist})", for_errors(&f.name), self.decl_linkage(), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -6493,6 +6504,13 @@ impl<'a> CGenerator<'a> {
         }
 
         let guards = self.crashes.as_ref().map_or(Vec::new(), |crashes| crashes.guards(f));
+        self.declared_later = declared_later(f, &targeted_bbs);
+        self.declared_later.retain(|id| {
+            !param_ids.contains(id)
+                && !hoisted_alias_ids.contains(id)
+                && !self.hoisted_bufs.contains_key(id)
+                && !guards.iter().any(|guard| guard.local == *id)
+        });
         // The values of a loop that is a function of its own are guarded there.
         let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
@@ -6670,6 +6688,7 @@ impl<'a> CGenerator<'a> {
                 || fold_plan.folded_locals.contains(&loc.id)
                 || dead_drop_flags.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
+                || self.declared_later.contains(&loc.id)
             {
                 continue;
             }
@@ -6927,8 +6946,12 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    KR_KEEP_BRANCH;").unwrap();
         }
         let bb_foldable = fold_plan.foldable_insts.get(&bb.id);
+        let failing = self.failing_return(bb, fold_plan);
 
         for (idx, inst) in bb.insts.iter().enumerate() {
+            if failing.as_ref().is_some_and(|(at, _)| *at == idx) {
+                continue;
+            }
             match self.active_drop_actions.get(&(bb.id, idx)).copied() {
                 Some(DropAction::Skip) => continue,
                 Some(DropAction::DropUnconditional) => {
@@ -6959,9 +6982,39 @@ impl<'a> CGenerator<'a> {
             }
             update_const_ints_for_inst(inst, &self.addr_taken, &mut self.const_ints);
         }
-        self.emit_term(f, bb, next_bb);
+        match failing {
+            Some((_, value)) => writeln!(self.out, "    return {value};").unwrap(),
+            None => self.emit_term(f, bb, next_bb),
+        }
         self.folded_exprs.clear();
         self.const_ints.clear();
+    }
+
+    /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
+    /// check the stack at the end of the whole function, also when nothing fails.
+    fn failing_return(&self, bb: &IrBlock, fold_plan: &FnFoldPlan) -> Option<(usize, String)> {
+        let IrTerm::Return(Some(result)) = bb.term else { return None };
+        if !self.declared_later.contains(&result) {
+            return None;
+        }
+        let at = bb.insts.iter().position(|inst| matches!(inst, IrInst::MakeErr { dst, .. } if *dst == result))?;
+        let IrInst::MakeErr { err, res_ty, .. } = &bb.insts[at] else { return None };
+        if fold_plan.folded_locals.contains(err) {
+            return None;
+        }
+        // Only closing other values can come between the two.
+        let is_other = |(i, inst): (usize, &IrInst)| {
+            self.active_drop_actions.get(&(bb.id, i)) == Some(&DropAction::Skip)
+                || matches!(inst, IrInst::Drop { local, .. } if local != err)
+        };
+        if !bb.insts.iter().enumerate().skip(at + 1).all(is_other) {
+            return None;
+        }
+        let part = match res_ty {
+            Type::Fallible { ok, .. } if **ok == Type::Void => format!(".err = v{err}"),
+            _ => format!(".u = {{ .err = v{err} }}"),
+        };
+        Some((at, format!("({}){{ .is_ok = false, {part} }}", self.c_type(res_ty))))
     }
 
     fn eval_foldable_inst(&self, f: &IrFunction, inst: &IrInst) -> Option<(LocalId, String)> {
@@ -7553,6 +7606,7 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::MakeOk { dst, val, res_ty } => {
+                self.declare_result(*dst, res_ty);
                 writeln!(self.out, "    v{dst}.is_ok = true;").unwrap();
                 if let Some(v) = val
                     && !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void)
@@ -7563,6 +7617,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::MakeErr { dst, err, res_ty } => {
                 let ee = self.val_expr(*err);
+                self.declare_result(*dst, res_ty);
                 writeln!(self.out, "    v{dst}.is_ok = false;").unwrap();
                 if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
                     writeln!(self.out, "    v{dst}.err = {ee};").unwrap();
@@ -8303,6 +8358,9 @@ impl<'a> CGenerator<'a> {
                 };
                 let call = format!("{callee}({})", parts.join(", "));
                 match dst {
+                    Some(d) if self.declared_later.contains(d) => {
+                        writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
+                    }
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),
                 }
@@ -8315,6 +8373,9 @@ impl<'a> CGenerator<'a> {
                     self.emit_print_value(*id, ty);
                 }
                 writeln!(self.out, "    putchar('\\n');").unwrap();
+            }
+            IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
+                writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
             }
             IrInst::Format { dst, parts } => {
                 self.emit_format(&format!("&v{dst}"), None, parts);
@@ -11761,6 +11822,12 @@ const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* item
     return items ? (void*)items : none;
 }
 ";
+
+/// What stands before the function that makes the text of an error for a `try`. Without it, every `try` would have a copy.
+fn for_errors(name: &str) -> &'static str {
+    let is_it = name.strip_prefix(TEXT_OF).is_some_and(|types| types.starts_with('['));
+    if is_it { "KR_NOINLINE " } else { "" }
+}
 
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
