@@ -1309,6 +1309,8 @@ pub const STRING: &str = "string";
 pub const FROM: &str = "std/traits::From";
 /// The name of its only function.
 pub const FROM_FN: &str = "from";
+/// The function of the library that turns an error into its text.
+pub const TEXT_OF: &str = "std/traits::text_of";
 
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]

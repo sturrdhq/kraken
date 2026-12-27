@@ -1897,6 +1897,10 @@
         {
           "type": "function",
           "named": true
+        },
+        {
+          "type": "type_parameters",
+          "named": true
         }
       ]
     }

@@ -15,7 +15,7 @@ use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
-use crate::types::{ImplDef, NOTHING, version_name};
+use crate::types::{ImplDef, NOTHING, TEXT_OF, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -2696,6 +2696,12 @@ impl<'a> FnChecker<'a> {
             self.fit(&written, inside_optional(&written, expected), params, &mut found);
         }
         found
+    }
+
+    /// Makes sure that the function is written out that turns an error of this type into its text for a `try` at `span`.
+    pub(super) fn use_text_of(&mut self, error: &Type, span: Span) {
+        let name = Ident::new(TEXT_OF, span);
+        self.version_sig(TEXT_OF, None, vec![error.clone()], &name, Origin::mention(span));
     }
 
     /// The signature of one version of a generic function, if it is written out. Asks for it if not.

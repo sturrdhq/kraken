@@ -2780,6 +2780,7 @@ impl Walker {
             self.symbols[of_self].limits = vec![id];
             // Nobody has to use it.
             self.symbols[of_self].reads = 1;
+            self.declare_type_params(&t.type_params, &TypeLimits::default(), t.span, id);
             for f in &t.functions {
                 let function = self.declare_function(f, id, &t.name.name);
                 self.symbols[function].is_pub = true;
@@ -2934,8 +2935,11 @@ impl Walker {
     }
 
     /// Uses the name of the struct, enum or trait at the start of an `impl`. What is in the brackets after
-    /// it declares the type parameters, so that isn't a use.
+    /// a type declares the type parameters, so that isn't a use. After a trait, it is one.
     fn use_name(&mut self, ty: &TypeExpr, is_trait: bool) {
+        if let (true, TypeKind::Generic { args, .. }) = (is_trait, &ty.kind) {
+            args.iter().for_each(|arg| self.type_expr(arg));
+        }
         let name = match &ty.kind {
             TypeKind::Qualified { module, item } => {
                 let name = match &item.kind {
@@ -3399,7 +3403,8 @@ impl Walker {
             Item::Test(t) => return self.test_body(t),
             Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
             Item::Trait(t) => {
-                self.with_type_params(t.span, &[self_param(t)], |walker| {
+                let params: Vec<Ident> = t.type_params.iter().cloned().chain([self_param(t)]).collect();
+                self.with_type_params(t.span, &params, |walker| {
                     t.functions.iter().for_each(|f| walker.function_of_trait(f));
                 });
                 return;

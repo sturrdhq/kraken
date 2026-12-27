@@ -2359,7 +2359,8 @@ impl<'a> FnChecker<'a> {
     /// Notes what `try` calls to make the error `to` of this function out of the error `from`, or reports that it can't.
     fn convert_error(&mut self, from: &Type, to: &Type, span: Span) {
         match self.registry.conversion(from, to) {
-            Some(Conversion::Text) => return self.use_strings(from, span),
+            Some(Conversion::Text) if TypeRegistry::named(from).is_some() => return self.use_text_of(from, span),
+            Some(Conversion::Text) => return,
             Some(Conversion::From { owner, function, .. }) => return self.use_by_itself(&owner, &function, span),
             None => {}
         }

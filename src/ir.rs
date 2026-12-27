@@ -7,7 +7,7 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
+    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type, TypeRegistry,
     has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected, version_name,
 };
 
@@ -7962,6 +7962,11 @@ impl<'a> FnLowerer<'a> {
         let of = |kind: ExprKind| Expr { kind, span };
         let error = of(ExprKind::Ident(ERROR.to_string()));
         let made = match conversion {
+            Conversion::Text if TypeRegistry::named(&self.locals[err].ty).is_some() => {
+                let name = version_name(TEXT_OF, std::slice::from_ref(&self.locals[err].ty));
+                let callee = Box::new(of(ExprKind::Ident(name)));
+                ExprKind::Call { callee, args: vec![CallArg { name: None, value: error, span }] }
+            }
             Conversion::Text => ExprKind::Format(vec![FormatPart::Value { expr: error, spec: None }]),
             Conversion::From { owner, function, .. } => {
                 let object = Box::new(of(ExprKind::Ident(owner)));

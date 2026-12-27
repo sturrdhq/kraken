@@ -30,3 +30,6 @@ pub fn show_item[T](item: &T) { print(item) }
 
 /// Gives back everything that was shown.
 pub fn shown() -> str { return str("") }
+
+/// The text of an error, for a `try` in a function with `fails str`. The code for it is there once for each type.
+pub fn text_of[E](error: E) -> str { return f"{error}" }
