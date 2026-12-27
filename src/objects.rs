@@ -783,7 +783,7 @@ mod tests {
 
     /// Each of the systems that Kraken builds for. clang can compile for all of them everywhere, as long as the code
     /// needs no header.
-    const SYSTEMS: [&str; 4] = ["arm64-apple-macosx", "x86_64-apple-macosx", "aarch64-linux-gnu", "x86_64-linux-gnu"];
+    const SYSTEMS: [&str; 4] = ["arm64-apple-macosx11", "x86_64-apple-macosx11", "aarch64-linux-gnu", "x86_64-linux-gnu"];
 
     const CODE: &str = "extern int kr_ask(int);
 _Noreturn extern void kr_panic_it(int);
