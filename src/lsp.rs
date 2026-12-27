@@ -8,11 +8,12 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
 use crate::analysis::{
@@ -27,6 +28,7 @@ use crate::format::{self, Comment, block_comment_end, format_lines, format_sourc
 use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Checked, Fix, Lint, Severity};
+use crate::lsp_update::{self, News, Updates};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -76,33 +78,62 @@ const TOKEN_TYPES: [&str; 11] = [
 /// only set aside, and not used until something needs it.
 const STACK_SIZE: usize = 256 * 1024 * 1024;
 
-/// Runs until the editor closes the connection. Returns the exit code.
-pub fn run() -> i32 {
-    let server = thread::Builder::new().stack_size(STACK_SIZE).spawn(serve);
+/// Runs until the editor closes the connection. Returns the exit code. `args` are only there if a server starts this
+/// program to go on in its place, see `lsp_update`.
+pub fn run(args: &[String]) -> i32 {
+    let args = args.to_vec();
+    // First of all, so that this is really the file that runs here.
+    let updates = Updates::new();
+    let server = thread::Builder::new().stack_size(STACK_SIZE);
+    let server = server.spawn(move || match &args[..] {
+        [option, file] if option == lsp_update::TRY => try_to_continue(Path::new(file)),
+        [option, file] if option == lsp_update::CONTINUE => match continued(Path::new(file)) {
+            Some((server, sent, unread)) => serve(server, updates, sent, unread),
+            None => 1,
+        },
+        _ => serve(Server::new(), updates, Vec::new(), Vec::new()),
+    });
     let code = server.map(|server| server.join());
     code.map_or(1, |code| code.unwrap_or(1))
 }
 
-fn serve() -> i32 {
+/// Answers messages, beginning with the ones in `unread`. `sent` goes to the editor before that.
+fn serve(mut server: Server, mut updates: Updates, sent: Vec<Json>, unread: Vec<u8>) -> i32 {
+    if send(sent).is_err() {
+        return 1;
+    }
     // Reading goes on during a check, so that a new message is seen before the next check starts.
     let (sender, messages) = mpsc::channel();
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        while let Some(body) = read_message(&mut input) {
-            if sender.send(Json::parse(&body)).is_err() {
-                break;
-            }
-        }
-    });
-    let mut server = Server::default();
-    server.open.library = Library::inside(cache_folder(env::consts::OS, |name| env::var_os(name)));
+    let pass_on = move |body: String| sender.send(Json::parse(&body)).is_ok();
+    let Ok(unread) = lsp_update::read_messages(unread, MAX_MESSAGE, pass_on) else {
+        return 1;
+    };
     let mut read = VecDeque::new();
     while !server.exit {
         read.extend(messages.try_iter());
         if read.is_empty() && server.unchecked.is_empty() {
-            match messages.recv() {
+            match messages.recv_timeout(updates.wait()) {
                 Ok(message) => read.push_back(message),
-                Err(_) => break,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut news = updates.look(|| server.state());
+                    if news == News::Ready
+                        && let Some(state) = server.state()
+                    {
+                        news = updates.go_on(&state, &unread, || match messages.try_recv() {
+                            Ok(message) => {
+                                read.push_back(message);
+                                false
+                            }
+                            Err(error) => error == TryRecvError::Empty,
+                        });
+                    }
+                    if let News::Tell(text) = news
+                        && send([warning(&text)]).is_err()
+                    {
+                        return 1;
+                    }
+                }
             }
             continue;
         }
@@ -114,17 +145,63 @@ fn serve() -> i32 {
             Some(Err(err)) => vec![error_reply(&Json::Null, -32700, &err)],
             None => server.check_next().into_iter().collect(),
         };
-        let mut out = io::stdout().lock();
-        for reply in replies.into_iter().chain(server.refresh()) {
-            let text = reply.to_string();
-            let sent = write!(out, "Content-Length: {}\r\n\r\n{text}", text.len());
-            if sent.and_then(|()| out.flush()).is_err() {
-                return 1;
-            }
+        if send(replies.into_iter().chain(server.refresh())).is_err() {
+            return 1;
         }
     }
     // Leaving without a `shutdown` request first is an error in the protocol.
     i32::from(!server.shutdown)
+}
+
+fn send(messages: impl IntoIterator<Item = Json>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for message in messages {
+        let text = message.to_string();
+        write!(out, "Content-Length: {}\r\n\r\n{text}", text.len())?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+/// A warning that the editor shows. Not every editor shows a text that is less than that.
+fn warning(text: &str) -> Json {
+    notification("window/showMessage", Json::obj([("type", 2.into()), ("message", text.into())]))
+}
+
+/// A line for the log of the editor.
+fn log_line(text: &str) -> Json {
+    notification("window/logMessage", Json::obj([("type", 3.into()), ("message", text.into())]))
+}
+
+/// The server that another program was before, what the editor should get now, and what isn't read yet.
+fn continued(file: &Path) -> Option<(Server, Vec<Json>, Vec<u8>)> {
+    let (state, unread) = lsp_update::read_handover(file).ok()?;
+    let (server, mut sent) = Server::from_state(&Json::parse(&state).ok()?);
+    let text = concat!("Kraken was installed again. The language server goes on as kraken ", env!("CARGO_PKG_VERSION"), ".");
+    sent.push(log_line(text));
+    Some((server, sent, unread))
+}
+
+/// Finds out if this program could go on with such a state, and prints the answer.
+fn try_to_continue(file: &Path) -> i32 {
+    let state = lsp_update::read_handover(file).ok().and_then(|(state, _)| Json::parse(&state).ok());
+    let Some(state) = state else {
+        return 1;
+    };
+    // An editor asks only once what the server can do, so what it was told has to stay true.
+    let (server, _) = Server::from_state(&state);
+    let is_true = includes(&server.introduction(), state.get("introduced"));
+    println!("{}", if is_true { lsp_update::CAN_CONTINUE } else { lsp_update::NEEDS_RESTART });
+    0
+}
+
+/// True if everything in `old` is still in `new`. Only objects can have more than before: in a list, such as the kinds of
+/// colours, each place has a meaning.
+fn includes(new: &Json, old: &Json) -> bool {
+    match (new, old) {
+        (Json::Obj(_), Json::Obj(old)) => old.iter().all(|(key, old)| includes(new.get(key), old)),
+        _ => new == old,
+    }
 }
 
 /// True if the next message has a newer text for the same file, so that nobody needs this one.
@@ -136,28 +213,6 @@ fn is_replaced(message: &Json, next: &Json) -> bool {
         uri.filter(|_| is_change)
     };
     changed(message).is_some_and(|uri| changed(next) == Some(uri))
-}
-
-fn read_message(input: &mut impl BufRead) -> Option<String> {
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        if input.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse::<usize>().ok();
-        }
-    }
-    let mut body = vec![0; length.filter(|&n| n <= MAX_MESSAGE)?];
-    input.read_exact(&mut body).ok()?;
-    String::from_utf8(body).ok()
 }
 
 fn error_reply(id: &Json, code: i32, message: &str) -> Json {
@@ -202,6 +257,12 @@ struct Server {
     has_new_types: bool,
     /// How many times the editor was told to ask again.
     refreshed: usize,
+    /// What the editor said about itself in `initialize`.
+    editor: Option<Json>,
+    /// What the editor was told about this server then, maybe by an earlier program.
+    introduced: Option<Json>,
+    /// True once the editor also sent `initialized`.
+    is_ready: bool,
     shutdown: bool,
     exit: bool,
 }
@@ -280,7 +341,14 @@ impl Library {
 
     /// True for a file of the standard library, and for the copy of one.
     fn has(&self, path: &Path) -> bool {
-        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some()
+        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some() || self.is_older(path)
+    }
+
+    /// True for a copy that another version of `kraken` made. It can still be open after an installation.
+    fn is_older(&self, path: &Path) -> bool {
+        let copies = self.folder.as_ref().and_then(|folder| folder.parent());
+        let inside = copies.and_then(|copies| path.strip_prefix(copies).ok()?.iter().next()?.to_str());
+        inside.is_some_and(|folder| folder.starts_with("std-"))
     }
 
     /// The real path of a copy. An editor can also come to it through a link, such as `/tmp` on a Mac.
@@ -531,6 +599,80 @@ type Reply = Result<Json, (i32, String)>;
 type Way = (String, Vec<(Span, String)>);
 
 impl Server {
+    fn new() -> Server {
+        let mut server = Server::default();
+        server.open.library = Library::inside(cache_folder(env::consts::OS, |name| env::var_os(name)));
+        server
+    }
+
+    /// What this program tells the editor about itself. The version isn't in it, because it is only for people.
+    fn introduction(&self) -> Json {
+        let watches = if self.watches { watch_manifests() } else { Json::Null };
+        Json::obj([("can", capabilities().get("capabilities").clone()), ("watches", watches)])
+    }
+
+    /// Everything that a new program needs to go on with this connection. None if that isn't possible at the moment.
+    fn state(&self) -> Option<String> {
+        let editor = self.editor.as_ref().filter(|_| self.is_ready && !self.shutdown)?;
+        let file = |uri: &str, text: &str| Json::obj([("uri", uri.into()), ("text", text.into())]);
+        let mut open: Vec<(&str, &str)> = self.docs.iter().map(|(uri, doc)| (&uri[..], &doc.text.src[..])).collect();
+        // The ones that can't be read by this program, because of a bug, are only here.
+        for (path, text) in &self.open.texts {
+            let uri = self.open.uris.get(&self.open.place_of(path));
+            open.extend(uri.filter(|uri| !self.docs.contains_key(*uri)).map(|uri| (&uri[..], &text[..])));
+        }
+        open.sort_unstable();
+        let open: Vec<Json> = open.into_iter().map(|(uri, text)| file(uri, text)).collect();
+        let manifests = self.manifests.iter().filter(|(_, problems)| !problems.is_empty());
+        let manifests: Vec<Json> = manifests.map(|(folder, _)| uri_of(folder).into()).collect();
+        let state = Json::obj([
+            ("editor", editor.clone()),
+            ("introduced", self.introduced.clone()?),
+            ("open", open.into()),
+            ("manifests", manifests.into()),
+            ("refreshed", self.refreshed.into()),
+        ]);
+        Some(state.to_string())
+    }
+
+    /// The server with such a state, and what the editor should show now.
+    fn from_state(state: &Json) -> (Server, Vec<Json>) {
+        let mut server = Server::new();
+        let editor = state.get("editor");
+        _ = server.request("initialize", editor);
+        server.introduced = Some(state.get("introduced").clone());
+        server.is_ready = true;
+        server.refreshed = state.get("refreshed").as_usize().unwrap_or(0);
+        // The program before could have found other mistakes in there, so all of them are sent again.
+        let mut sent = Vec::new();
+        for folder in state.get("manifests").as_arr().iter().filter_map(|uri| path_of(uri.as_str()?)) {
+            sent.push(publish(&uri_of(&folder.join(MANIFEST)), Vec::new()));
+        }
+        let open = state.get("open").as_arr().iter();
+        let open: Vec<(&str, &str)> = open.filter_map(|file| Some((file.get("uri").as_str()?, file.get("text").as_str()?))).collect();
+        // Each file is checked with the newest text of every other one.
+        for (uri, text) in &open {
+            server.remember(uri, text);
+        }
+        for (uri, text) in &open {
+            sent.push(server.check(uri, text.to_string()));
+        }
+        sent.extend(server.check_manifests());
+        sent.extend(server.ask_for_buttons());
+        server.has_new_types = true;
+        sent.extend(server.refresh());
+        (server, sent)
+    }
+
+    /// Notes the newest text of a file for every other one that uses it.
+    fn remember(&mut self, uri: &str, text: &str) {
+        if let Some(path) = path_of(uri) {
+            let place = self.open.place_of(&path);
+            self.open.texts.insert(path, text.to_string());
+            self.open.uris.insert(place, uri.to_string());
+        }
+    }
+
     /// Handles one message and returns everything to send back.
     fn handle(&mut self, message: &Json) -> Vec<Json> {
         let method = message.get("method").as_str().unwrap_or_default();
@@ -571,7 +713,10 @@ impl Server {
     fn notified(&mut self, method: &str, params: &Json) -> Vec<Json> {
         match method {
             "exit" => self.exit = true,
-            "initialized" if self.watches => return vec![watch_manifests()],
+            "initialized" => {
+                self.is_ready = true;
+                return if self.watches { vec![watch_manifests()] } else { Vec::new() };
+            }
             "workspace/didChangeWatchedFiles" => return self.manifests_changed(params),
             // The file can be the `entry` that a project was missing.
             "textDocument/didSave" => {
@@ -613,11 +758,7 @@ impl Server {
         let Some(text) = text else {
             return Vec::new();
         };
-        if let Some(path) = &path {
-            self.open.texts.insert(path.clone(), text.to_string());
-            let place = self.open.place_of(path);
-            self.open.uris.insert(place, uri.to_string());
-        }
+        self.remember(uri, text);
         self.unchecked.remove(uri);
         let mut sent = vec![self.check(uri, text.to_string())];
         if let Some(path) = path {
@@ -838,6 +979,8 @@ impl Server {
                 self.refreshes_buttons = refreshes("codeLens") == Some(true);
                 let files = workspace.get("didChangeWatchedFiles");
                 self.watches = files.get("dynamicRegistration").as_bool() == Some(true);
+                self.editor = Some(params.clone());
+                self.introduced = Some(self.introduction());
                 return Ok(capabilities());
             }
             "shutdown" => {
@@ -1690,7 +1833,7 @@ impl Doc {
             _ if !self.syntax_errors.is_empty() => Vec::new(),
             Some(project) => {
                 let earlier = self.earlier.as_deref();
-                let (lints, checked) = lint::check_again(project, &self.analysis, earlier);
+                let (lints, checked) = lint::check_again(project, &self.analysis, earlier, true);
                 if let Some(checked) = checked {
                     _ = self.checked.set(Arc::new(checked));
                 }
@@ -11209,6 +11352,67 @@ fn main() {
     }
 
     /// A server that keeps its copies of the standard library in this folder.
+    /// The library has other names in another version. That is no mistake in a copy from there.
+    #[test]
+    fn a_library_file_of_an_older_version() {
+        let cache = Folder::new("older_library");
+        let mut server = with_library(&cache, &[]);
+        let copies = server.open.library.folder.clone().expect("a folder");
+        let copies = copies.parent().expect("a folder");
+        for (folder, mistakes) in [("std-0123456789abcdef", 0), ("other", 1)] {
+            let uri = uri_of(&copies.join(folder).join("text/text.kr"));
+            let document = Json::obj([("uri", uri.as_str().into()), ("text", "pub fn old() { gone() }\n".into())]);
+            let sent = server.handle(&notification("textDocument/didOpen", Json::obj([("textDocument", document)])));
+            assert_eq!(sent[0].get("params").get("diagnostics").as_arr().len(), mistakes, "{folder}");
+        }
+    }
+
+    /// A new program gets every text as the editor has it, and says what is wrong there now.
+    #[test]
+    fn a_server_goes_on_in_another_program() {
+        let mut server = opened(&[("main.kr", "import \"lib\"\n\nfn main() { print(lib.size()) }\n"), ("lib.kr", "pub fn size() -> int { return 1 }\n")]);
+        // Nothing is known about the editor yet.
+        assert_eq!(server.state(), None);
+        let editor = Json::parse(r#"{"capabilities": {"workspace": {"inlayHint": {"refreshSupport": true}, "didChangeWatchedFiles": {"dynamicRegistration": true}}}}"#);
+        let ask = |method: &str, params: &Json| Json::obj([("id", 1.into()), ("method", method.into()), ("params", params.clone())]);
+        server.handle(&ask("initialize", &editor.expect("JSON")));
+        assert_eq!(server.state(), None);
+        server.handle(&notification("initialized", Json::Null));
+        tell(&mut server, "didChange", "lib.kr", "pub fn size() -> str { return str(\"ü\\n\") }\n\nfn wrong() -> int { return \"\" }\n");
+        server.refreshed = 7;
+
+        let state = server.state().expect("a state");
+        assert!(!state.contains('\n'));
+        let state = Json::parse(&state).expect("JSON");
+        let (mut next, sent) = Server::from_state(&state);
+        assert_eq!(next.state(), server.state().map(|state| state.replace("\"refreshed\":7", "\"refreshed\":8")));
+        let problems = |path: &str| {
+            let found = sent.iter().map(|message| message.get("params"));
+            let mut found = found.filter(|params| params.get("uri").as_str() == Some(&uri(path)));
+            let found = found.next().expect("an answer").get("diagnostics").as_arr().iter();
+            // Without the warnings.
+            found.filter(|problem| problem.get("severity").as_usize() == Some(1)).count()
+        };
+        assert_eq!((problems("main.kr"), problems("lib.kr")), (0, 1));
+        let last = sent.last().and_then(|message| message.get("method").as_str());
+        assert_eq!(last, Some("workspace/inlayHint/refresh"));
+        let shown = ask_in(&mut next, "main.kr", ("print(lib", "size"), "hover", &[]);
+        assert!(shown.to_string().contains("size() -> str"), "{shown}");
+
+        next.handle(&ask("shutdown", &Json::Null));
+        assert_eq!(next.state(), None);
+    }
+
+    #[test]
+    fn what_an_editor_was_told_stays_true() {
+        let has = |new: &str, old: &str| includes(&Json::parse(new).expect("JSON"), &Json::parse(old).expect("JSON"));
+        assert!(has(r#"{"a": {"x": 1, "y": 2}, "b": true}"#, r#"{"a": {"x": 1}}"#));
+        assert!(!has(r#"{"a": {"y": 2}}"#, r#"{"a": {"x": 1}}"#));
+        assert!(!has(r#"{"a": false}"#, r#"{"a": true}"#));
+        // The place of a name in a list is what the editor knows it by.
+        assert!(!has(r#"{"a": ["x", "y"]}"#, r#"{"a": ["x"]}"#));
+    }
+
     fn with_library(cache: &Folder, files: &[(&str, &str)]) -> Server {
         let mut server = Server::default();
         server.open.library = Library::inside(Some(cache.0.clone()));
@@ -12214,6 +12418,29 @@ fn main() {
         );
         let there = place("lib.kr", 1, 0, "this has to be fixed first");
         assert_eq!(places(&sent[0]), [there]);
+    }
+
+    /// The library needs something that the type doesn't have, and every call is underlined for that.
+    #[test]
+    fn calls_with_the_same_mistake() {
+        const TOP: &str = "import { is_sorted } from \"std/collections\"\npub struct User { pub age: int }\n";
+        let main = format!("import {{ first }} from \"lib\"\n{TOP}fn main() {{\n    let a = [User(age: 1)]\n    print(is_sorted(&a), first())\n    print(is_sorted(&a))\n}}\n");
+        let lib = format!("{TOP}pub fn first() -> bool {{\n    return is_sorted(&[User(age: 1)])\n}}\n");
+        let server = opened(&[("lib.kr", &lib), ("main.kr", &main)]);
+        let found = |path: &str| -> Vec<(usize, usize, usize)> {
+            let problems = server.docs[&uri(path)].problems();
+            let found = problems.iter().map(|problem| {
+                let text = problem.get("message").as_str().expect("a text");
+                assert!(text.starts_with("cannot compare `User` and `User` with `<`\ncalled here\n"), "{text}");
+                let start = problem.get("range").get("start");
+                let number = |name: &str| start.get(name).as_usize().expect("a number");
+                (number("line"), number("character"), problem.get("relatedInformation").as_arr().len())
+            });
+            found.collect()
+        };
+        // Below each one is only the place in the library.
+        assert_eq!(found("main.kr"), [(5, 10, 1), (6, 10, 1)]);
+        assert_eq!(found("lib.kr"), [(3, 11, 1)]);
     }
 
     #[test]
