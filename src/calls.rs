@@ -24,7 +24,7 @@ use std::process::Command;
 
 use crate::names::{with_shown_paths, without_impls};
 use crate::objects::{self, Binary};
-use crate::parallel_build::Sha256;
+use crate::sha256::Sha256;
 use crate::span::{SourceFile, Span};
 
 /// clang's flags for a release build. They change nothing in the machine code. The order counts: `-gdwarf-4` alone
@@ -134,7 +134,8 @@ struct Piece {
 /// function without a place.
 fn is_harmless(callee: &str) -> bool {
     const MEMORY: [&str; 7] = ["free", "memchr", "memcmp", "memcpy", "memmove", "memset", "kr_rt_free"];
-    const OUTPUT: [&str; 7] = ["fputc", "fputs", "fwrite", "printf", "putc", "putchar", "puts"];
+    const OUTPUT: [&str; 9] =
+        ["fputc", "fputs", "fwrite", "kr_print_text", "kr_rt_print_text", "printf", "putc", "putchar", "puts"];
     MEMORY.contains(&callee) || OUTPUT.contains(&callee)
 }
 

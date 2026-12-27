@@ -45,7 +45,7 @@ The compiler looks at each function alone, and only needs the signatures of the 
 
 ## What it doesn't check
 
-- **C functions.** The compiler believes what an [`extern "C"`](ref-c.md) block says.
+- **C code.** `clang` compares each [`extern "C"`](ref-c.md) block with the header, but nobody checks what the C code [does](ref-c.md#what-the-compiler-cant-check).
 - **Panics.** A wrong index or a division by zero still stops the program. It is safe, but it stops.
 - **Deadlocks and leaks of tasks.** Two tasks can wait for each other forever.
 - **Your logic.** A wrong result is still wrong.

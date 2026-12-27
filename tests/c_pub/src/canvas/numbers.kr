@@ -1,0 +1,9 @@
+extern "C" from "stdlib.h" {
+    pub const EXIT_FAILURE: i32
+    pub struct div_t { quot: i32, rem: i32 }
+    fn abs(n: i32) -> i32
+}
+
+pub const SEED: i32 = 21
+
+pub fn size(n: i32) -> i32 { return abs(n) + EXIT_FAILURE }

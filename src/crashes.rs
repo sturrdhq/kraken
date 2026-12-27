@@ -86,7 +86,7 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
 }
 
 /// The name under which a function was declared, also for a version of a generic one.
-fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
+pub fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
     registry.written_from.get(name).map_or(name, String::as_str)
 }
 
@@ -254,6 +254,26 @@ fn can_be_seen(inst: &IrInst) -> bool {
     }
 }
 
+/// The functions of the program that are called to show these parts.
+pub fn strings_called(registry: &TypeRegistry, parts: &[IrFormatPart]) -> Vec<String> {
+    let owners = parts.iter().filter_map(IrFormatPart::value).flat_map(|(_, ty)| registry.shown(ty));
+    // The second version runs the same code.
+    owners.map(|owner| format!("{owner}.{}", registry.own_string(&owner).unwrap_or_default())).collect()
+}
+
+/// Whether the function `name` can run in the middle of a line that is printed: it can't wait, prints nothing itself and
+/// calls no C. It only has to be right if it says yes.
+pub fn only_shows(module: &IrModule, registry: &TypeRegistry, name: &str) -> bool {
+    let prints =
+        |f: &IrFunction| f.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst, IrInst::Print { .. }));
+    let in_c = |name: &String| is_in_c(registry, name) || registry.c_functions.contains(name);
+    let Some(f) = module.functions.iter().find(|f| f.name == name) else { return false };
+    let is_calm = |names: HashSet<String>| {
+        !names.iter().any(in_c) && !module.functions.iter().any(|f| names.contains(&f.name) && prints(f))
+    };
+    !prints(f) && reached(module, registry, f).is_some_and(is_calm)
+}
+
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
 fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
     reached(module, registry, f).is_none_or(|names| names.iter().any(|name| is_in_c(registry, name)))
@@ -321,7 +341,7 @@ impl<'a> Crashes<'a> {
                         callers.entry(callee.function().unwrap()).or_default().push(&f.name);
                     }
                     IrInst::AddFormat { parts, .. } => {
-                        for name in found.strings_called(parts) {
+                        for name in strings_called(registry, parts) {
                             match found.calm.get(name.as_str()) {
                                 Some(&name) => callers.entry(name).or_default().push(f.name.as_str()),
                                 None => open.push(f.name.as_str()),
@@ -341,18 +361,9 @@ impl<'a> Crashes<'a> {
         found
     }
 
-    /// The functions of the program that are called to show these parts.
-    fn strings_called(&self, parts: &[IrFormatPart]) -> Vec<String> {
-        let mut found = Vec::new();
-        for part in parts {
-            let Some((_, ty)) = part.value() else { continue };
-            for owner in self.registry.shown(ty) {
-                let string = self.registry.own_string(&owner).unwrap_or_default();
-                // The second version runs the same code.
-                found.push(format!("{owner}.{string}"));
-            }
-        }
-        found
+    /// Whether a function of the program that shows one of these parts can crash.
+    pub fn can_crash_in_parts(&self, parts: &[IrFormatPart]) -> bool {
+        strings_called(self.registry, parts).iter().any(|name| !self.calm.contains(name.as_str()))
     }
 
     /// The values in `f` that are there while something can crash.
@@ -446,9 +457,7 @@ impl<'a> Crashes<'a> {
                 _ => false,
             },
             IrInst::EqBehind { ty, .. } => own_equals(ty),
-            IrInst::AddFormat { parts, .. } => {
-                self.strings_called(parts).iter().any(|name| !self.calm.contains(name.as_str()))
-            }
+            IrInst::AddFormat { parts, .. } => self.can_crash_in_parts(parts),
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
             IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
             IrInst::AddrOf { place, .. }

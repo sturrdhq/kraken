@@ -21,6 +21,9 @@
 (struct
   name: (identifier) @type)
 
+(union
+  name: (identifier) @type)
+
 (enum
   name: (identifier) @type)
 
@@ -49,6 +52,18 @@
 
 (parameter
   name: (identifier) @variable.parameter)
+
+; `clicked.data` in a function of C, and in the type of `clicked`
+(function_part
+  function: (identifier) @variable.parameter
+  part: (identifier) @property)
+
+((function_type
+  (parameter
+    type: (named_type
+      module: (identifier) @variable.parameter
+      name: (identifier) @property)))
+  (#any-of? @property "data" "free"))
 
 (from_path
   .
@@ -90,6 +105,20 @@
 
 (variant_pattern
   name: (identifier) @variant)
+
+; A constant, as in `ESCAPE { ... }` and `keys.ESCAPE { ... }`. `Method.GET` is a variant.
+((variant_pattern
+  .
+  name: (identifier) @constant)
+  (#match? @constant "^[A-Z][A-Z_][A-Z0-9_]*$"))
+
+((variant_pattern
+  .
+  path: (identifier) @variable
+  .
+  name: (identifier) @constant)
+  (#match? @variable "^[a-z_]")
+  (#match? @constant "^[A-Z][A-Z_][A-Z0-9_]*$"))
 
 ((variant_pattern
   name: (identifier) @variable.special)
@@ -164,6 +193,7 @@
   "const"
   "else"
   "enum"
+  "extern"
   "fail"
   "fails"
   "fn"
@@ -181,6 +211,7 @@
   "test"
   "trait"
   "try"
+  "union"
   "when"
   "while"
   (break)

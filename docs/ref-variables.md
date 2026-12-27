@@ -84,6 +84,8 @@ fn main() {
 - **A pointer to it lives forever,** so a function can return `&PRIMES` or a constant text without [`from`](ref-from.md).
 - **`pub const`** lets [other modules](ref-modules.md) use it.
 - A constant can be the length of a [fixed array](ref-arrays.md): `[0; SIZE * 2]`.
+- It can be an arm of a [`when`](ref-when.md#constants).
+- A constant of a C library gets its value [from the header](ref-c.md#constants).
 
 ```kraken error
 const SMALL: u8 = 200 + 100

@@ -1935,7 +1935,7 @@ pub fn files(module: &str) -> impl Iterator<Item = (&'static str, &'static str)>
 /// A file that is only part of a module in a program that also uses another module: `(module, file, other module)`.
 ///
 /// It says how the types of the one work with the other. No program has to load a module that it doesn't use for that.
-pub const TOGETHER: [(&str, &str, &str); 1] = [("collections", "json.kr", "json")];
+pub const TOGETHER: [(&str, &str, &str); 2] = [("collections", "json.kr", "json"), ("uuid", "json.kr", "json")];
 
 /// The virtual path used for a bundled standard library file in `Project::files` and diagnostics.
 pub fn virtual_path(module: &str, file_name: &str) -> PathBuf {
@@ -1975,12 +1975,14 @@ mod tests {
             "net",
             "os",
             "path",
+            "random",
             "regex",
             "sqlite",
             "sync",
             "template",
             "tls",
             "toml",
+            "uuid",
         ] {
             assert!(has_module(expected), "missing bundled module {expected}");
             assert!(

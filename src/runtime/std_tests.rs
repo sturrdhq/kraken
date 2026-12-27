@@ -1034,6 +1034,36 @@ fn every_f32_and_many_f64_have_the_shortest_text() {
     });
 }
 
+/// `uuid.v7` with a clock that stands still, goes back, and goes on. The first time is the one in the example of RFC 9562.
+#[test]
+fn the_time_of_an_id_always_grows() {
+    let source = r#"#include "kraken_rt.h"
+#include <time.h>
+static struct timespec here = {1645557742, 0};
+static int own_clock(clockid_t clock, struct timespec* out) { (void)clock; *out = here; return 0; }
+#define clock_gettime own_clock
+#include "clock.h"
+static void show(const char* what) {
+    uint64_t time = kr_time_never_twice();
+    printf("%s %llu.%llu\n", what, (unsigned long long)(time >> 12), (unsigned long long)(time & 4095));
+}
+int main(void) {
+    show("first"); show("still"); show("still");
+    here.tv_nsec = 999999999; show("end of the second");
+    here.tv_sec -= 3600; show("back");
+    for (int i = 0; i < 5000; i++) kr_time_never_twice();
+    show("still back");
+    here.tv_sec += 3602; here.tv_nsec = 500000; show("on");
+    return 0;
+}
+"#;
+    let dir = TempDir::new("ids");
+    let bin = dir.build("ids", source, &["-O3"]);
+    let right = "first 1645557742000.0\nstill 1645557742000.1\nstill 1645557742000.2\nend of the second 1645557742999.4095\n\
+                 back 1645557743000.0\nstill back 1645557743001.905\non 1645557744000.2048\n";
+    assert_eq!(run(&bin, &[]), right);
+}
+
 #[test]
 fn sizes_that_do_not_fit_end_in_a_panic() {
     let dir = TempDir::new("huge");
@@ -1521,6 +1551,7 @@ fn connections_work() {
         "park",
         "room",
         "pollers",
+        "order",
         "quick",
         "both",
         "closed",
@@ -1547,10 +1578,6 @@ fn connections_work() {
         s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
-    // Alone, because it looks who gets an answer first. If other programs compute, the system decides that too.
-    for name in ["net_fast", "net_checked", "net_threads"] {
-        if dir.0.join(name).exists() { run_modes(dir, name, &["turns"]); }
-    }
     // Alone, because on macOS it can reach other listeners with the same port.
     check_modes(dir, "net_addresses", NET_TEST, SANITIZE, &["addresses"]);
 }

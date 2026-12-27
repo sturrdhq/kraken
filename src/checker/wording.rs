@@ -23,7 +23,8 @@ pub(super) fn or_similar<'n>(
     known: impl IntoIterator<Item = Known<'n>>,
     label: &str,
 ) -> Diagnostic {
-    let known: HashMap<&str, Span> = known.into_iter().collect();
+    let is_opposite = |other: &str| matches!((short(name), other), ("get", "set") | ("set", "get"));
+    let known: HashMap<&str, Span> = known.into_iter().filter(|(other, _)| !is_opposite(other)).collect();
     let Some(better) = suggest_similar(short(name), known.keys().copied()) else {
         return found;
     };
@@ -265,6 +266,20 @@ impl<'a> FnChecker<'a> {
             _ => return None,
         };
         Some(format!("a channel has two ends now: {form}"))
+    }
+
+    /// The help for reading a `Mutex` without its lock, such as `count.get()`.
+    pub(super) fn only_with_lock(&self, ty: &Type, object: &Expr, method: &Ident) -> Option<String> {
+        let owner = TypeRegistry::named(ty)?;
+        let is_reading = matches!(method.name.as_str(), "get" | "read" | "load" | "value" | "copy" | "lock");
+        if !is_reading || self.registry.declared_name(owner) != "std/sync::Mutex" {
+            return None;
+        }
+        let (_, inner, _) = self.registry.structs.get(owner)?.fields.iter().find(|(name, ..)| name == "_t")?;
+        let Type::Array(inner, _) = inner else { return None };
+        let value = if self.registry.is_auto_copy(inner) { "*value" } else { ".." };
+        let mutex = simple_place(object).unwrap_or_else(|| "m".to_string());
+        Some(format!("only a function that has the lock can read the value: `{mutex}.with_lock(|value| {value})`"))
     }
 
     /// `User.create()`, where `User` has no such function.
@@ -662,6 +677,9 @@ impl<'a> FnChecker<'a> {
         {
             let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
             return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
+        }
+        if c_types::is_kept_by_c(expected, &actual.ty, matches!(wanted, Wanted::Here)) {
+            return Some("only a pointer that C gave can be here, because C could use it for longer than the value lives".into());
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);

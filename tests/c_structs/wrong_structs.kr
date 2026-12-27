@@ -1,0 +1,35 @@
+extern "C" from "wrong_structs.h" {
+    struct point { x: f32, z: f32 }
+    struct all {
+        count: i32
+        name: *mut u8?
+        own: *u8?
+        sign: u32
+        mode: u64
+        grid: [f32; 8]
+        letters: [i8; 3]
+        at: gap
+        many: *point?
+        call: *u8?
+        wide: f64
+        either: i32
+    }
+    struct more { a: i32 }
+    struct before { a: i32 }
+    struct gap { a: u8, c: i32 }
+    struct bits { a: u32, b: i32 }
+    struct packed { a: u8, b: i32 }
+    struct either { a: i32, b: f32 }
+    struct nameless { kind: i32 }
+    struct value { n: i64, kind: i32 }
+    struct three { a: i32, c: i32 }
+    struct only { n: i32 }
+    struct apart { a: u8, b: i32 }
+    struct open { n: i32 }
+    struct far { n: i32 }
+    struct atom { n: i32 }
+    struct hidden { n: i32 }
+    struct huge { n: i32, .. }
+}
+
+fn main() {}

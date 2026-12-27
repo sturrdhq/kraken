@@ -7,6 +7,7 @@
 
 // How tightly each operator holds, in the same order as in `src/parser.rs`.
 const PREC = {
+  closure: 1,
   else: 3,
   ternary: 5,
   range: 7,
@@ -38,6 +39,7 @@ module.exports = grammar({
     $._format_content,
     $._long_content,
     $._long_format_content,
+    $._missing_quote,
   ],
 
   extras: ($) => [/\s/, $._line_goes_on, $.line_comment, $.block_comment],
@@ -78,7 +80,8 @@ module.exports = grammar({
 
     // --- declarations ---
 
-    _item: ($) => choice($.struct, $.enum, $.trait, $.impl, $.function, $.constant, $.test),
+    _item: ($) =>
+      choice($.struct, $.enum, $.trait, $.impl, $.function, $.constant, $.test, $.extern),
 
     struct: ($) =>
       seq(
@@ -125,6 +128,56 @@ module.exports = grammar({
       ),
 
     test: ($) => seq("test", field("name", $.string), field("body", $.block)),
+
+    // `extern "C" from "stdio.h" { ... }`. `extern` and `union` are normal names everywhere else.
+    extern: ($) =>
+      seq(
+        "extern",
+        field("language", $.string),
+        "from",
+        field("header", $.string),
+        "{",
+        repeat(
+          choice(
+            alias($.c_struct, $.struct),
+            alias($.c_union, $.union),
+            alias($.c_function, $.function),
+            alias($.c_constant, $.constant),
+            $._separator,
+          ),
+        ),
+        "}",
+      ),
+
+    c_struct: ($) => seq(optional("pub"), "struct", field("name", $.identifier), optional($._c_fields)),
+
+    c_union: ($) => seq(optional("pub"), "union", field("name", $.identifier), optional($._c_fields)),
+
+    // `..` says that C has more fields.
+    _c_fields: ($) =>
+      seq("{", repeat(choice(alias($.c_field, $.field), "..", ",", $._separator)), "}"),
+
+    c_field: ($) => seq(field("name", $.identifier), ":", field("type", $._type)),
+
+    c_constant: ($) =>
+      seq(optional("pub"), "const", field("name", $.identifier), ":", field("type", $._type)),
+
+    c_function: ($) =>
+      seq(
+        optional("pub"),
+        "fn",
+        field("name", $.identifier),
+        field("parameters", alias($.c_parameters, $.parameters)),
+        optional(seq("->", field("result", $._type))),
+      ),
+
+    c_parameters: ($) =>
+      seq("(", list(choice(alias($.c_parameter, $.parameter), $.function_part)), ")"),
+
+    c_parameter: ($) => seq(field("name", $.identifier), ":", field("type", $._type)),
+
+    // `clicked.data`: where C gets the data of the function `clicked`. In the type of `clicked`, it is a `named_type`.
+    function_part: ($) => seq(field("function", $.identifier), ".", field("part", $.identifier)),
 
     // `auto` is only a word of the language in front of `fn`.
     _field_name: ($) => choice($.identifier, alias("auto", $.identifier)),
@@ -210,6 +263,7 @@ module.exports = grammar({
       choice(
         $.named_type,
         $.reference_type,
+        $.pointer_type,
         $.list_type,
         $.array_type,
         $.map_type,
@@ -227,9 +281,16 @@ module.exports = grammar({
       ),
 
     // Only the ones in `impl Shape for Pair[T: Shape]` can have limits.
-    type_arguments: ($) => seq("[", list(seq($._type, optional($._limits))), "]"),
+    type_arguments: ($) =>
+      seq("[", list(choice(seq($._type, optional($._limits)), $.fallible_type)), "]"),
+
+    // `sync.Task[int fails str]`
+    fallible_type: ($) => seq(field("value", $._type), "fails", field("error", $._type)),
 
     reference_type: ($) => seq(choice("&", "&&"), optional("mut"), $._plain_type),
+
+    // A pointer of C: `*u8` or `*mut sqlite3`.
+    pointer_type: ($) => seq("*", optional("mut"), $._plain_type),
 
     list_type: ($) => seq("[", $._type, "]"),
 
@@ -360,6 +421,7 @@ module.exports = grammar({
         $.call,
         $.member,
         $.index,
+        $.closure,
         $.if,
         $.when,
         $.block,
@@ -377,11 +439,11 @@ module.exports = grammar({
 
     entry: ($) => seq(field("key", $._value), ":", field("value", $._value)),
 
-    // `&&` is here for a type in brackets, as in `Stack[&&int]`.
+    // `&&` and `*mut` are here for a type in brackets, as in `Stack[&&int]`.
     unary_expression: ($) =>
       prec(
         PREC.unary,
-        seq(choice("-", "!", "~", "*", seq(choice("&", "&&"), optional("mut"))), $._expression),
+        seq(choice("-", "!", "~", seq(choice("*", "&", "&&"), optional("mut"))), $._expression),
       ),
 
     try_expression: ($) => prec(PREC.unary, seq("try", $._expression)),
@@ -455,9 +517,30 @@ module.exports = grammar({
     call: ($) =>
       prec(PREC.postfix, seq(field("function", $._expression), field("arguments", $.arguments))),
 
-    arguments: ($) => seq("(", list(choice($.named_argument, $._expression)), ")"),
+    // `SDL_Event(..)`: with `..`, the other fields of a C struct are zero.
+    arguments: ($) => seq("(", list(choice($.named_argument, $._expression, "..")), ")"),
 
-    named_argument: ($) => seq(field("name", $.identifier), ":", field("value", $._expression)),
+    named_argument: ($) => seq(field("name", $._argument_name), ":", field("value", $._expression)),
+
+    // C can use words of the language as names. These can also start a value.
+    _argument_name: ($) =>
+      choice(
+        $.identifier,
+        alias(choice("false", "fn", "if", "none", "true", "try", "when"), $.identifier),
+      ),
+
+    // `|x| x * 2`, `|a: int, b| { ... }` or `|| count += 1`.
+    closure: ($) =>
+      prec.right(
+        PREC.closure,
+        seq(
+          choice("||", seq("|", list(alias($.closure_parameter, $.parameter)), "|")),
+          field("body", choice($._expression, $.assignment)),
+        ),
+      ),
+
+    closure_parameter: ($) =>
+      seq(field("name", $.identifier), optional(seq(":", field("type", $._type)))),
 
     member: ($) =>
       prec(PREC.postfix, seq(field("object", $._expression), ".", field("name", $.identifier))),
@@ -469,10 +552,15 @@ module.exports = grammar({
         seq(
           field("object", $._expression),
           "[",
-          choice(list($._value), alias($.open_range, $.range)),
+          choice(
+            list(choice($._value, alias($.fallible_argument, $.fallible_type))),
+            alias($.open_range, $.range),
+          ),
           "]",
         ),
       ),
+
+    fallible_argument: ($) => seq(field("value", $._value), "fails", field("error", $._value)),
 
     // `rows[1..]`, `rows[..3]` and `rows[..]`. Only an index can leave out an end.
     open_range: ($) =>
@@ -549,7 +637,11 @@ module.exports = grammar({
     // `"text"`, or text over several lines between two `"""`.
     string: ($) =>
       choice(
-        seq('"', repeat(choice($.string_content, $.escape_sequence)), token.immediate('"')),
+        seq(
+          '"',
+          repeat(choice($.string_content, $.escape_sequence)),
+          choice(token.immediate('"'), $._missing_quote),
+        ),
         seq(
           '"""',
           repeat(choice(alias($._long_content, $.string_content), $.escape_sequence)),
@@ -563,7 +655,7 @@ module.exports = grammar({
         seq(
           'f"',
           repeat(choice(alias($._format_content, $.string_content), $._format_part)),
-          token.immediate('"'),
+          choice(token.immediate('"'), $._missing_quote),
         ),
         seq(
           'f"""',

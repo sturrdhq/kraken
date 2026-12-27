@@ -1,0 +1,194 @@
+// `std/uuid`: the examples of RFC 9562, what `parse` refuses, the order of `v7`, and a `Uuid` in lists, maps and JSON.
+import "std/clock"
+import "std/json"
+import "std/sync"
+import "std/uuid"
+import { Uuid } from "std/uuid"
+
+struct User { id: Uuid, name: str, boss: Uuid?, friends: [Uuid] }
+
+/// The version is the 13th digit, and the 17th one is `8`, `9`, `a` or `b`.
+fn has_form(id: &Uuid, version: u8) -> bool {
+    let bytes = id.bytes()
+    return bytes[6] >> 4 == version && bytes[8] >> 6 == 2
+}
+
+fn examples() {
+    // Appendix A and B, and section 5.9 and 5.10: the versions 1, 3, 4, 5, 6 and 7, only zeros, and only ones.
+    let texts = [
+        "C232AB00-9414-11EC-B3C8-9F6BDECED846", "5df41881-3aed-3515-88a7-2f4a814cf09e",
+        "919108f7-52d1-4320-9bac-f847db4148a8", "2ed6657d-e927-568b-95e1-2665a8aea6a2",
+        "1EC9414C-232A-6B00-B3C8-9F6BDECED846", "017F22E2-79B0-7CC3-98C4-DC0C0C07398F",
+        "00000000-0000-0000-0000-000000000000", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+    ]
+    for text in texts {
+        let id = uuid.parse(text) else err {
+            print(err)
+            continue
+        }
+        let same = Uuid.from_bytes(&id.bytes()) == id && Uuid.from_number(id.number()) == id
+        print(id, same && f"{id}" == text.to_lower())
+    }
+    //> c232ab00-9414-11ec-b3c8-9f6bdeced846 true
+    //> 5df41881-3aed-3515-88a7-2f4a814cf09e true
+    //> 919108f7-52d1-4320-9bac-f847db4148a8 true
+    //> 2ed6657d-e927-568b-95e1-2665a8aea6a2 true
+    //> 1ec9414c-232a-6b00-b3c8-9f6bdeced846 true
+    //> 017f22e2-79b0-7cc3-98c4-dc0c0c07398f true
+    //> 00000000-0000-0000-0000-000000000000 true
+    //> ffffffff-ffff-ffff-ffff-ffffffffffff true
+
+    // The time in the example of version 7 is 22 February 2022, 19:22:22.
+    let id = uuid.parse("017F22E2-79B0-7CC3-98C4-DC0C0C07398F") else { return }
+    print(id.number() >> 80, id.bytes())
+    //> 1645557742000 [1, 127, 34, 226, 121, 176, 124, 195, 152, 196, 220, 12, 12, 7, 57, 143]
+}
+
+fn refused() {
+    let texts = [
+        "", "017f22e279b07cc398c4dc0c0c07398f", "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}",
+        "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f", " 017f22e2-79b0-7cc3-98c4-dc0c0c07398f",
+        "017f22e2-79b0-7cc3-98c4-dc0c0c07398g", "/17f22e2-79b0-7cc3-98c4-dc0c0c07398f",
+        "017f22e2-79b0-7cc3-98c4-dc0c0c073@8f", "017f22e2-79b0-7cc3-98c4-dc0c0c07`98f",
+        "017f22e2-79b0-7cc3-98c4_dc0c0c07398f", "017f22e27-9b0-7cc3-98c4-dc0c0c07398f",
+        "017f22e2-79b0-7cc3-98c4-dc0c0c0739é", "017f22e2-79b0-7cc3-98c4-dc0c0c07398é",
+    ]
+    for text in texts {
+        let id = uuid.parse(text) else err {
+            print(err)
+            continue
+        }
+        print("! read:", id)
+    }
+    //> a UUID has 36 characters, and this text has 0
+    //> a UUID has 36 characters, and this text has 32
+    //> a UUID has 36 characters, and this text has 38
+    //> a UUID has 36 characters, and this text has 45
+    //> a UUID has 36 characters, and this text has 37
+    //> a UUID has a hexadecimal digit at position 35, and this text has `g`
+    //> a UUID has a hexadecimal digit at position 0, and this text has `/`
+    //> a UUID has a hexadecimal digit at position 33, and this text has `@`
+    //> a UUID has a hexadecimal digit at position 32, and this text has ```
+    //> a UUID has a `-` at position 23, and this text has `_`
+    //> a UUID has a `-` at position 8, and this text has `7`
+    //> a UUID has 36 characters, and this text has 35
+    //> a UUID has a hexadecimal digit at position 35, and this text has `é`
+}
+
+/// Every other byte in every place is refused.
+fn every_byte() {
+    let right = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    let mut read = 0
+    for at in 0..36 {
+        for byte in 0u8..128 {
+            let mut bytes: [u8] = []
+            bytes.extend(right.bytes())
+            bytes[at] = byte
+            let text = str.from_utf8(&bytes) else { continue }
+            let id = uuid.parse(&text) else { continue }
+            if f"{id}" != text.to_lower() { print("! wrong:", text, id) }
+            read += 1
+        }
+    }
+    // 22 digits in 32 places, and the hyphen in 4.
+    print(read)
+    //> 708
+}
+
+fn new_ones() {
+    let mut numbers: [u128: bool] = [:]
+    let mut right = true
+    for _ in 0..10000 {
+        let id = uuid.v4()
+        right = right && has_form(&id, 4)
+        numbers[id.number()] = true
+    }
+    print(right, numbers.len())
+    //> true 10000
+
+    let before = clock.now_ms()
+    let mut last = uuid.v7()
+    let after = clock.now_ms()
+    let time = (last.number() >> 80) as int
+    print(before <= time && time <= after)
+    //> true
+    let mut in_order = true
+    for _ in 0..100000 {
+        let id = uuid.v7()
+        in_order = in_order && has_form(&id, 7) && last.is_before(&id) && !id.is_before(&last)
+        in_order = in_order && f"{last}" < f"{id}"
+        last = id
+    }
+    print(in_order)
+    //> true
+}
+
+fn many() -> [Uuid] {
+    let mut all: [Uuid] = []
+    for i in 0..5000 {
+        all.push(uuid.v7())
+        if i % 100 == 0 { sync.yield_now() }
+    }
+    return all
+}
+
+/// The ids of each task are in order, and no first 60 bits are there twice: they come from one counter.
+fn several_tasks() {
+    let mut tasks: [sync.Task[[Uuid]]] = []
+    for _ in 0..8 { tasks.push(sync.spawn(|| many())) }
+    let mut times: [u128: bool] = [:]
+    let mut in_order = true
+    for ids in sync.wait_each(tasks) {
+        for i in 0..ids.len() {
+            in_order = in_order && (i == 0 || ids[i - 1].is_before(&ids[i]))
+            times[ids[i].number() >> 64] = true
+        }
+    }
+    print(in_order, times.len())
+    //> true 40000
+}
+
+fn kept() {
+    let a = uuid.parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f") else { return }
+    let b = uuid.parse("919108f7-52d1-4320-9bac-f847db4148a8") else { return }
+    print(a == b, a != b, a == a.copy(), a.is_before(&b), b.is_before(&a), a.is_before(&a))
+    //> false true true true false false
+    let mut names: [u128: str] = [:]
+    names[a.number()] = str("Ada")
+    names[b.number()] = str("Grace")
+    for key, name in names { if key == b.number() { print(Uuid.from_number(key), name) } }
+    //> 919108f7-52d1-4320-9bac-f847db4148a8 Grace
+    let mut ids = [b.copy(), a.copy()]
+    ids.sort_by(|a, b| a.is_before(b))
+    let nobody: Uuid? = none
+    print(ids, nobody)
+    //> [017f22e2-79b0-7cc3-98c4-dc0c0c07398f, 919108f7-52d1-4320-9bac-f847db4148a8] none
+
+    let user = User(id: a.copy(), name: str("Ada"), boss: none, friends: [b.copy()])
+    let text = json.stringify(&user)
+    print(text)
+    //> {"id":"017f22e2-79b0-7cc3-98c4-dc0c0c07398f","name":"Ada","boss":null,"friends":["919108f7-52d1-4320-9bac-f847db4148a8"]}
+    let again: User = json.parse(&text) else err {
+        print(err)
+        return
+    }
+    print(again == user)
+    //> true
+    let wrong: User = json.parse(
+        "{\"id\": \"017f\", \"name\": \"Ada\", \"friends\": []}",
+    ) else err {
+        print(err)
+        return
+    }
+    //> id: a UUID has 36 characters, and this text has 4 (line 1, column 8)
+    print("! read:", wrong)
+}
+
+fn main() {
+    examples()
+    refused()
+    every_byte()
+    new_ones()
+    several_tasks()
+    kept()
+}

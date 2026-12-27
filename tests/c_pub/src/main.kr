@@ -1,0 +1,43 @@
+import "canvas"
+import "files"
+import "other"
+import "shapes"
+import "sizes"
+import "std/c"
+import { Point, NAME as LIBRARY, pen_draw } from "shapes"
+
+extern "C" from "stdlib.h" {
+    fn abs(n: i32) -> i32
+}
+
+fn describe(e: &shapes.Event) -> str {
+    return when e.kind {
+        shapes.KIND_NONE { str("nothing") }
+        shapes.KIND_CLICK { f"click at {e.click.at.x} {e.click.at.y}" }
+        _ { str(shapes.is_end(e) ? "end" : "unknown") }
+    }
+}
+
+fn drawn(p: *mut shapes.pen) -> i32 {
+    let points = [Point(x: 1.0, y: 2.0), shapes.Point(x: 5.0, y: 0.0)]
+    return pen_draw(p, &points, 2)
+}
+
+fn main() {
+    print(LIBRARY, shapes.MOST_POINTS, other.MOST_POINTS)
+    let pen = shapes.thick()
+    print(drawn(pen.raw), drawn(pen.raw))
+    let mut e = shapes.Event(..)
+    while shapes.next_event(&mut e) { print(describe(&e)) }
+    let mut points: [Point] = []
+    shapes.each_point(shapes.MOST_POINTS, |_p| points.push(Point(x: 0.5, y: points.len() as f32)))
+    print(points)
+    let p = other.Point(x: 1.0, y: 2.0, z: 0.5)
+    print(p, other.pen_draw(&p))
+    print(canvas.seed(), canvas.size(-4), abs(-3))
+    let d = canvas.divided(17, 5)
+    print(d, d.rem, canvas.length(&d), canvas.div_t(quot: 1, rem: 1) == d)
+    let mut info = files.stat(st_size: 1, ..)
+    let path = c.text("kraken.toml") else { return }
+    print(sizes.stat(&path, &mut info), info.st_size > 1, sizes.size("nope"))
+}

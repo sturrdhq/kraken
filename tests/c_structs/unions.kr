@@ -1,0 +1,147 @@
+import "std/c"
+import "std/json"
+
+extern "C" from "unions.h" {
+    const KEY: u32
+    const TEXT: u32
+    struct key_event { type: u32, key: i32, down: bool, repeat: bool, .. }
+    struct text_event { type: u32, window: u32, time: u64, text: *u8? }
+    struct user_event { code: i32, .. }
+    union event { type: u32, key: key_event, text: text_event, user: user_event, .. }
+    union number { f: f64, i: i64, bytes: [u8; 8], many: [i64; 1], on: bool, .. }
+    struct partly { b: u32, a: u8, last: u8, .. }
+    union two { a: *mut i32?, b: *u8? }
+    union pair_of_two { one: two, other: two, .. }
+    union large_integer { first: i64, low: u32, high: i32, .. }
+    struct tagged { kind: i32, number: f64, after: i32, .. }
+    fn tagged_sum(t: *tagged) -> f64
+    struct with_union { value: number, kind: i32, .. }
+    struct common { .. }
+    fn poll(e: *mut event, round: i32) -> bool
+    fn sum(p: *partly) -> u32
+    fn hide(p: *mut partly)
+    fn is_zero(e: *event) -> bool
+    fn greeting() -> *u8
+}
+
+struct Kept {
+    last: event
+    count: int
+}
+
+fn events() {
+    let mut e = event(..)
+    print(is_zero(&e), e.type, e.text.text == none, e)
+    let mut round = 0i32
+    while poll(&mut e, round) {
+        when e.type {
+            KEY { print("key", e.key.key, e.key.down, e.key.repeat, e.key) }
+            TEXT {
+                let text = e.text.text else { return }
+                print("text", c.read_text(text) else str("?"), e.text.window)
+            }
+            _ { print("other") }
+        }
+        round += 1
+    }
+    // None of these is in the place of a pointer.
+    e.type = KEY
+    e.user.code = -3
+    e.key.repeat = true
+    e.text = text_event(type: TEXT, window: 9, text: greeting(), ..)
+    let mut kept = Kept(last: e, count: 1)
+    kept.last.text.window += 1
+    print(
+        kept.last.type,
+        kept.last.text.window,
+        kept.last.copy().text.text == none,
+        kept.count,
+        kept,
+    )
+    print(is_zero(&event(type: 0)), event(key: key_event(key: 5, ..)).key.key)
+}
+
+fn parts() {
+    let mut p = partly(a: 1, last: 7, ..)
+    print(sum(&p))
+    hide(&mut p)
+    let copied = p.copy()
+    let list = [p, copied.copy()]
+    let maybe: partly? = list[1].copy()
+    let there = maybe else { return }
+    print(sum(&copied), sum(&list[0]), sum(&there), there)
+    let t = tagged(kind: 1, number: 2.5, after: 3, ..)
+    print(t, tagged_sum(&t), t.copy().number)
+    // Each of these puts the same types of pointers there.
+    let mut both = pair_of_two(one: two(..))
+    both.other = two(..)
+    print(both.one.a == none, both.other.b == none)
+    let mut large = large_integer(high: 1)
+    print(large.first, large.low, large.high)
+    large.high += 1
+    large.low = 5
+    add_one(&mut large.high)
+    print(large.first, large.copy().high)
+    print(partly(..).b, with_union(..).kind, common(..))
+}
+
+fn add_one(to: &mut i32) { *to += 1 }
+
+fn set(to: &mut i64, value: i64) { *to = value }
+
+fn put(to: &mut f64, value: f64) { *to = value }
+
+fn read(from: &f64) -> f64 { return *from }
+
+/// Pointers to two types that lead to one place. `i` and `j` are the same, but the compiler doesn't know that.
+fn one_place(all: &mut [number], i: int, j: int, bits: i64) -> [int] {
+    put(&mut all[j].f, 2.0)
+    set(&mut all[i].i, bits)
+    let first = read(&all[j].f)
+    put(&mut all[j].f, 3.0)
+    set(&mut all[i].i, bits)
+    let second = all[j].f
+    set(&mut all[i].i, 0)
+    put(&mut all[j].f, 1.0)
+    let third = all[i].many
+    return [first as int, second as int, third[0]]
+}
+
+fn twice(f: &mut fn()) {
+    f()
+    f()
+}
+
+fn numbers() {
+    let mut n = number(f: 1.0)
+    print(n.i, n.bytes[7], n.on)
+    n.bytes = [2; 8]
+    // Another number than 0 and 1 is `true`, and looking at it changes nothing.
+    let on = &n.on
+    print(*on, n.on)
+    print(n.bytes[0], n.i)
+    for byte in &mut n.bytes { *byte = 0 }
+    n.bytes[0] = 5
+    n.i += 1
+    print(n.i, n.many)
+    let mut w = with_union(kind: 1, value: number(i: 8), ..)
+    w.value.i *= 2
+    twice(|| { w.value.bytes[0] += 1 })
+    print(w.value.i, w)
+}
+
+fn texts() {
+    let text = json.stringify(&partly(a: 1, b: 2, last: 7, ..))
+    let read = json.parse[partly](&text) else { return }
+    print(text, sum(&read))
+}
+
+fn main() {
+    texts()
+    events()
+    parts()
+    numbers()
+    let mut all = [number(..), number(..), number(..)]
+    let last = all.len() as int - 1
+    print(one_place(&mut all, last, 2, 4617878467915022336))
+}

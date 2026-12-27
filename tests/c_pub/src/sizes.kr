@@ -1,0 +1,12 @@
+import "files"
+import "std/c"
+
+extern "C" from "sys/stat.h" {
+    pub fn stat(path: *u8, out: *mut files.stat) -> i32
+}
+
+pub fn size(path: &str) -> int? {
+    let mut found = files.stat(..)
+    let path = c.text(path) else { return none }
+    return stat(&path, &mut found) == 0 ? found.st_size : none
+}

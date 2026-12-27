@@ -495,6 +495,10 @@ impl Search<'_> {
                 if let Some(found) = self.of_library(name) {
                     return Some(found);
                 }
+                if self.registry.is_c_union(name) {
+                    let help = "write an `impl Codable` with `encode` and `decode`";
+                    return Some((format!("only C knows which field of the union `{name}` is in use"), Some(help)));
+                }
                 for member in members(self.registry, name) {
                     if member.is_omitted && !is_read {
                         continue;
@@ -1286,7 +1290,11 @@ impl<'r> Code<'r> {
         self.line("parser.next_byte()\nlet start = parser.at");
         self.line("if !parser.open(123u8, level, \"an object\") { return none }");
         let values = self.read_members(&fields, false);
-        let parts: Vec<_> = fields.iter().zip(&values).map(|(member, value)| format!("{}: {}", member.field, value[0])).collect();
+        let mut parts: Vec<_> = fields.iter().zip(&values).map(|(member, value)| format!("{}: {}", member.field, value[0])).collect();
+        // C has more fields in it. They aren't in JSON.
+        if self.registry.has_unknown_parts(name) {
+            parts.push("..".to_string());
+        }
         let of = self.ty(&Type::Struct(name.to_string()));
         self.line(&format!("return {of}({})", parts.join(", ")));
     }

@@ -62,7 +62,8 @@ Imports stand at the top of a file and count for that file only. The path always
 | `import { Client, get as fetch } from "net/http"` | `Client`, `fetch` |
 
 - Structs, enums, traits, functions and constants can be imported. Methods and variants come with their type. The functions of a [trait](ref-traits.md#in-other-modules) can be called where the trait is imported.
-- Paths that start with `std/` are the [library](std-overview.md).
+- Paths that start with `std/` are the [library](std-overview.md) of Kraken.
+- `import "colors"` can also be [a library of your own](libraries.md), if `kraken.toml` names it.
 - An import can't have the name of something else in the module. Use `as`.
 - Two modules can't import each other, also not through a third one.
 - The compiler warns about an import that isn't used. `kraken lint --fix` removes it.

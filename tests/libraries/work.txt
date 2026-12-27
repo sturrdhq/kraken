@@ -241,6 +241,151 @@ $ colors run src/a.kr
 $ colors run src/tools/t.kr
 62
 
+=== files_next_to_the_code_of_a_library
+--- colors/kraken.toml
+library colors
+[dependencies]
+util = { path = "../util" }
+--- colors/src/c.kr
+import "util"
+pub struct Color { pub r: int }
+pub fn red() -> Color { return Color(r: util.one() + 30) }
+--- colors/src/names/n.kr
+pub fn of(r: int) -> str { return if r > 0 { str("red") } else { str("black") } }
+--- colors/examples/show.kr
+import "colors"
+import of from "colors/names"
+import "util"
+import "more"
+fn main() { print(colors.red().r, of(1), util.one(), more.two()) }
+--- colors/examples/more/m.kr
+import "colors"
+pub fn two() -> int { return colors.red().r * 2 }
+--- colors/tests/t.kr
+import "colors"
+test "red" { assert(colors.red().r == 31) }
+--- colors/tests/deep/d.kr
+import { Color } from "colors"
+test "color" { assert(Color(r: 2).r == 2) }
+--- util/kraken.toml
+library util
+--- util/src/u.kr
+pub fn one() -> int { return 1 }
+$ colors run examples/show.kr
+31 red 1 62
+$ colors/examples run show.kr
+31 red 1 62
+$ util run ../colors/examples/show.kr
+31 red 1 62
+$ colors check
+ok: src (1 struct, 0 enums, 3 functions)
+$ colors check examples/show.kr
+ok: examples/show.kr (1 struct, 0 enums, 5 functions)
+$ colors lint
+6 files checked, no problems
+
+=== a_test_with_the_name_of_its_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub struct Color { pub r: int }
+pub fn red() -> Color { return Color(r: 31) }
+--- colors/src/names/n.kr
+pub fn one() -> int { return 1 }
+--- colors/tests/colors.kr
+import "colors"
+import one from "colors/names"
+struct Color { r: int }
+fn red() -> int { return Color(r: 30).r + one() }
+test "red" { assert(colors.red().r == red()) }
+--- colors/tests/names.kr
+import "colors"
+import "colors/names"
+test "one" { assert(names.one() + 30 == colors.red().r) }
+--- colors/examples/colors.kr
+import "colors"
+fn red() -> int { return 2 }
+fn main() { print(colors.red(), red()) }
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.red().r) }
+--- colors/examples/colors/more.kr
+import "colors"
+fn main() { print(colors.red().r + 1) }
+$ colors check tests/colors.kr
+ok: tests/colors.kr (2 structs, 0 enums, 3 functions)
+$ colors run examples/colors.kr
+Color(r: 31) 2
+$ colors run examples/show.kr
+31
+$ colors run examples/colors/more.kr
+32
+$ colors lint
+7 files checked, no problems
+
+=== files_with_the_name_of_a_library
+--- colors/kraken.toml
+library colors
+[dependencies]
+paint = { path = "../paint" }
+--- colors/src/c.kr
+import "paint"
+pub fn red() -> int { return paint.one() + 30 }
+--- colors/tests/paint.kr
+import "colors"
+test "red" { assert(colors.red() == 31) }
+--- colors/examples/paint.kr
+import "colors"
+struct Paint { n: int }
+fn one() -> int { return 5 }
+fn main() { print(colors.red(), one(), Paint(n: 1)) }
+--- colors/examples/more/show.kr
+import "colors"
+import "paint/names"
+fn main() { print(colors.red(), names.two()) }
+--- paint/kraken.toml
+library paint
+--- paint/src/p.kr
+pub struct Paint { pub n: int }
+pub fn one() -> int { return Paint(n: 1).n }
+--- paint/src/names/n.kr
+import "paint"
+pub fn two() -> int { return paint.one() + 1 }
+$ colors check tests/paint.kr
+ok: tests/paint.kr (1 struct, 0 enums, 2 functions)
+$ colors run examples/paint.kr
+31 5 Paint(n: 1)
+$ colors run examples/more/show.kr
+31 2
+$ colors lint
+4 files checked, no problems
+
+=== a_name_with_a_minus
+--- colors/kraken.toml
+[package]
+name = "my-colors"
+version = "1.4.0"
+kraken = "0.3"
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+--- colors/examples/show.kr
+import "my_colors"
+fn main() { print(my_colors.red()) }
+$ colors run examples/show.kr
+31
+
+=== hidden_files_in_its_own_folder
+--- colors/kraken.toml
+library colors
+--- colors/src/.x.kr
+this is no code
+--- colors/src/._c.kr
+nor this
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ colors check
+ok: src (0 structs, 0 enums, 1 function)
+
 === a_program_that_shows_the_library
 --- colors/kraken.toml
 library colors

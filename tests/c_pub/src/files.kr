@@ -1,0 +1,5 @@
+// C has a struct and a function called `stat`, so they are in two modules here.
+
+extern "C" from "sys/stat.h" {
+    pub struct stat { st_size: i64, .. }
+}
