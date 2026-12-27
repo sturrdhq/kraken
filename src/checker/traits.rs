@@ -11,6 +11,7 @@ use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, without_impls};
 use crate::types::{HasTrait, ImplDef, TraitDef, TraitFn, version_name};
+use std::sync::Arc;
 
 /// What a limit is, for something else after the `:`.
 pub(super) const LIMIT_HELP: &str = "a limit is a trait, such as `T: Shape`";
@@ -182,8 +183,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         };
         let of_trait = &t.name.name;
-        let all = self.registry.impls.entry(owner.clone()).or_default();
-        if let Some(first) = all.iter().find(|other| other.of_trait == *of_trait) {
+        if let Some(first) = self.registry.impl_of(&owner, of_trait) {
             let first = first.span;
             let message = format!("there are two `impl {of_trait} for {owner}`");
             // The one next to the trait or the type belongs there, and its file may not know the other one. Then the
@@ -258,7 +258,7 @@ impl<'p> ProgramChecker<'p> {
         };
         let limits = i.type_limits.iter().filter_map(limit).collect();
         let def = ImplDef { of_trait: of_trait.clone(), span: i.head(), functions, wrong, limits };
-        self.registry.impls.entry(owner).or_default().push(def);
+        Arc::make_mut(self.registry.impls.entry(owner).or_default()).push(def);
         self.traits.impls.push(i);
     }
 
@@ -375,8 +375,7 @@ impl<'p> ProgramChecker<'p> {
 
     fn check_impl(&mut self, i: &ImplDecl, t: &TraitDecl, owner: &str) -> Vec<Diagnostic> {
         let of_trait = &t.name.name;
-        let known = self.registry.impls.get(owner).into_iter().flatten();
-        let Some(def) = known.clone().find(|def| def.of_trait == *of_trait).cloned() else {
+        let Some(def) = self.registry.impl_of(owner, of_trait).cloned() else {
             return Vec::new();
         };
         let mut all = Vec::new();
@@ -423,8 +422,11 @@ impl<'p> ProgramChecker<'p> {
                 wrong.push(name.clone());
             }
         }
-        let known = self.registry.impls.get_mut(owner).into_iter().flatten();
-        known.filter(|def| def.of_trait == *of_trait).for_each(|def| def.wrong.extend(wrong.iter().cloned()));
+        if !wrong.is_empty()
+            && let Some(def) = self.registry.impls.get_mut(owner).and_then(|of| Arc::make_mut(of).of_mut(of_trait))
+        {
+            def.wrong.extend(wrong);
+        }
         all
     }
 
@@ -624,8 +626,10 @@ impl<'a> FnChecker<'a> {
             return Ok(None);
         }
         let is_param = registry.stand_ins.contains(owner);
-        let with_it: Vec<(&ImplDef, &TraitDef, &String)> = self
-            .impls_of(owner)
+        let known = registry.impls.get(registry.declared_name(owner)).into_iter();
+        let with_it: Vec<(&ImplDef, &TraitDef, &String)> = known
+            .flat_map(|all| all.with_function(&name.name))
+            .filter(|i| !is_param || self.is_limited_to(owner, &i.of_trait))
             .filter_map(|i| Some((i, registry.traits.get(&i.of_trait)?, i.functions.get(&name.name)?)))
             .collect();
         let is_seen = |t: &TraitDef| is_param || t.is_seen_at(name.span);
@@ -683,10 +687,15 @@ impl<'a> FnChecker<'a> {
     pub(super) fn impls_of(&self, owner: &str) -> impl Iterator<Item = &'a ImplDef> {
         let registry = self.registry;
         let is_param = registry.stand_ins.contains(owner);
-        let limits: Vec<&str> =
+        let limits: HashSet<&str> =
             self.limits.iter().filter(|l| l.name == owner).filter_map(|l| l.of_trait.as_deref()).collect();
-        let all = registry.impls.get(registry.declared_name(owner)).into_iter().flatten();
-        all.filter(move |i| !is_param || limits.contains(&i.of_trait.as_str()))
+        let all = registry.impls.get(registry.declared_name(owner)).into_iter().flat_map(|all| all.iter());
+        all.filter(move |i| !is_param || limits.contains(i.of_trait.as_str()))
+    }
+
+    /// True if the type parameter `name` has this trait as a limit in the function that is checked.
+    fn is_limited_to(&self, name: &str, of_trait: &str) -> bool {
+        self.limits.iter().any(|limit| limit.of_trait.as_deref() == Some(of_trait) && limit.name == name)
     }
 
     /// The functions that a type has because of the traits that can be used at `at`, each with the place in the trait.
