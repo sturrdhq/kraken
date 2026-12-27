@@ -172,9 +172,10 @@ fn mistakes_of_the_linker_name_the_file_of_the_project() {
         assert!(error.contains("gone") && error.contains("c/sub/two.c") && !error.contains("/c-"), "{error}");
         // In release, the linker of macOS allows this if nothing calls it.
         if mode == "--debug" {
-            let other = "int other(void) { return 3; }\n";
+            let other = "int main_menu(void) { return 3; }\n";
             let error = error_with(&format!("{one}{other}"), &format!("{two}{other}"));
-            assert!(error.contains("other") && error.contains("c/one.c") && error.contains("c/sub/two.c") && !error.contains("/c-"), "{error}");
+            assert!(!error.contains("a `main` too"), "{error}");
+            assert!(error.contains("main_menu") && error.contains("c/one.c") && error.contains("c/sub/two.c") && !error.contains("/c-"), "{error}");
         }
     }
 }
