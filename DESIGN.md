@@ -510,7 +510,7 @@ impl Shape for Pair[T: Shape] {
 
 - **A limit costs nothing at run time.** Each version of `total` calls the function of its type directly, as without a limit.
 - **The error is at the call.** `total(&["a"])` says that `&str` doesn't have the trait `Shape`, and points to the limit. Nobody has to read the code of `total`.
-- **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing.
+- **With a limit, `T` has the functions of its traits and nothing else.** A field, `+` or a function that no trait has is an error in the generic code itself, also if nobody calls it. What works for every type still works: moving, borrowing, storing, `==`, `.copy()` and printing. Such a `T` can't be the key of a map yet, because no trait says that.
 - **Without a limit nothing changes.** `fn larger[T](a: T, b: T) -> T` can use anything, and each type that it is called with has to have it.
 - **The function always comes from the trait.** If `T` has the limit `Shape`, then `x.area()` is the one from `impl Shape`, even if the type has another function `area`, and `x.len()` is the one from the trait for a `str` too.
 - **Several traits** go with a `+`. If two of them have the same function, `Shape.area(x)` says which one is meant.
@@ -1399,5 +1399,5 @@ These features are agreed on and scheduled in implementation order:
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
 - Done: between text and bytes without a loop: `bytes`, `str.from_utf8`, `extend` and `index_of` (Section 3).
 - Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), `.copy()` on a `T` in generic code (Section 5.6), and moving a field out of a struct that you own (Section 5.1).
-- Done: `trait` and `impl` (Section 4). Left for later: limits on type parameters, and traits for `print`, `==` and loops.
+- Done: `trait`, `impl` and limits on type parameters (Section 4). Left for later: traits for `print`, `==`, the keys of maps and loops.
 - Done: text over several lines, several values in one `when` arm, `else` and `when` on a pointer to an optional (Section 3), `fn main() fails str` (Section 4), and keeping a part of every item of a loop (Section 6).

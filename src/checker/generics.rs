@@ -1568,10 +1568,12 @@ impl<'p> ProgramChecker<'p> {
         self.diagnostics.append(&mut with_borrow.in_impls);
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        let stored = with_borrow.by_limits.into_iter().filter(|d| !plain.by_limits.contains(d));
-        let stored: Vec<Diagnostic> = stored.collect();
-        for d in missing_from.chain(stored).chain(certain).chain(plain.by_limits) {
-            if d.span != Span::default() && !self.diagnostics.contains(&d) {
+        let mut others: Vec<Diagnostic> =
+            with_borrow.by_limits.into_iter().chain(certain).chain(plain.by_limits).collect();
+        others.sort_by_key(|d| d.span.start);
+        for d in missing_from.chain(others) {
+            let is_known = self.diagnostics.iter().any(|known| known.span == d.span && known.message == d.message);
+            if d.span != Span::default() && !is_known {
                 self.diagnostics.push(d);
             }
         }
@@ -1767,6 +1769,7 @@ fn lacks_from(d: &Diagnostic) -> bool {
 const CERTAIN: &[&str] = &[
     "ambiguous-method",
     "argument-count",
+    "argument-form",
     "block-borrows-local",
     "borrow-conflict",
     "cannot-construct",
@@ -1799,6 +1802,7 @@ const CERTAIN: &[&str] = &[
     "next-signature",
     "not-generic",
     "not-mutable",
+    "out-of-range",
     "points-into-moved",
     "private-field-in-constructor",
     "private-field",
@@ -1809,6 +1813,7 @@ const CERTAIN: &[&str] = &[
     "return-local-borrow",
     "self-borrow",
     "short-lived-store",
+    "take-from-fixed",
     "trait-not-imported",
     "try-borrows-local",
     "type-argument-count",
@@ -1832,6 +1837,7 @@ const CERTAIN_WITHOUT_TYPE_PARAMETERS: &[&str] = &[
     "field-count",
     "map-key-type",
     "missing-cases",
+    "operand-type",
     "outside-loop",
     "pattern-type",
     "return-in-void",
@@ -1857,14 +1863,19 @@ pub(super) fn is_certain(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
         pointers.iter().for_each(|p| ty = ty.replace(p, ""));
         ty
     };
-    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
-    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
-    let is_open = |text: &str| text.split(|c| !in_word(c)).any(|word| stand_ins.contains(word.trim_matches(':')));
     match code {
         "no-such-member" | "no-next" => d.message.split('`').nth(1).is_some_and(|ty| !stand_ins.contains(&bare(ty))),
         _ if CERTAIN.contains(&code) => true,
-        _ => CERTAIN_WITHOUT_TYPE_PARAMETERS.contains(&code) && !d.texts().any(is_open),
+        _ => CERTAIN_WITHOUT_TYPE_PARAMETERS.contains(&code) && !is_about(d, stand_ins),
     }
+}
+
+/// True if one of these type parameters appears anywhere in the diagnostic.
+pub(super) fn is_about(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
+    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
+    let is_one = |word: &str| stand_ins.contains(word.trim_matches(':'));
+    d.texts().any(|text| text.split(|c| !in_word(c)).any(is_one))
 }
 
 // =============================================================================

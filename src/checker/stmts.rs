@@ -368,6 +368,7 @@ impl<'a> FnChecker<'a> {
                 let mut k_info = self.check_expr(index, Some(&k_ty));
                 self.needs_value(&mut k_info, index);
                 self.check_assignable_type(&k_ty, &mut k_info, index.span);
+                self.check_key_by_limit(&k_ty, index.span);
                 self.consume_value(&k_info, index.span);
 
                 // Keep key borrows locked while evaluating value.

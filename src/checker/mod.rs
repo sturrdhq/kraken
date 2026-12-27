@@ -913,8 +913,9 @@ impl<'a> FnChecker<'a> {
         checker
     }
 
-    fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.report(Diagnostic::error(msg, span));
+    /// An error with a code. In generic code, only the code tells whether it is one for every type.
+    fn mistake(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.report(Diagnostic::error(msg, span).with_code(code));
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {
