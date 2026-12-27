@@ -28,6 +28,7 @@ mod parallel_build;
 mod parser;
 mod parts;
 mod radix_sort;
+mod reach;
 mod runtime;
 mod scaffold;
 mod span;
@@ -77,7 +78,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 13] = [
+const COMMANDS: [Usage; 14] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
@@ -113,6 +114,7 @@ const COMMANDS: [Usage; 13] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
+    Usage { name: "reach", text: "usage: kraken reach [file.kr]", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
@@ -136,11 +138,12 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
+  kraken reach [file.kr]           show what can use files, the network, other programs or C code
   kraken lsp                       start the language server (editors run this)
   kraken doctor                    check your installation, clang, and standard library
   kraken --version                 print the compiler version
 
-Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.
+Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, `lint`, and `reach` work without a path.
 `check`, `build`, and `lint` also take `--error-format=human|json`.
 "
 );
@@ -180,6 +183,7 @@ fn run_command() {
         "test" => test_runner::run(&with_project_folder(args)),
         "fmt" => run_fmt(args),
         "lint" => run_lint(args),
+        "reach" => run_reach(args),
         "lsp" => process::exit(lsp::run(args)),
         "doctor" => {
             if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
@@ -533,6 +537,31 @@ fn run_check(args: &[String]) {
         count(registry.enums.len(), "enum"),
         count(registry.functions.len(), "function")
     );
+}
+
+/// Shows what each module of a program can reach outside of it.
+fn run_reach(args: &[String]) {
+    let path = match args {
+        [] => open_project("reach", ErrorFormat::Human).entry,
+        _ => PathBuf::from(only_file("reach", args)),
+    };
+    let project = match modules::load_all(&path, &modules::Unsaved::new()) {
+        Ok(project) => project,
+        Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
+    };
+    let settings = match manifest::root_of(&path).map(manifest::load) {
+        Some(Ok(manifest)) => manifest.c,
+        // `kraken build` explains what is wrong in it. Without it, a header is shown as one of the system.
+        _ => c_code::Settings::default(),
+    };
+    match reach::of(&project, &settings, |module| project.modules[module].path.clone()) {
+        Ok(parts) => print!("{}", reach::render(&parts, &project)),
+        Err(mistakes) => {
+            let style = ColorMode::Auto.style(io::stderr().is_terminal());
+            mistakes.iter().for_each(|mistake| eprintln!("{}\n", project.render_with(mistake, &style)));
+            process::exit(1);
+        }
+    }
 }
 
 fn run_ir(path: &str) {
