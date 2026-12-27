@@ -448,3 +448,32 @@ fn f[T: Text](given: T) {
 
 fn main() {}
 //> main.kr:19:5 cannot mutably borrow `s` while it is borrowed
+
+=== a_field_that_a_self_points_into
+--- main.kr
+struct H { a: [int], b: [int] }
+
+trait Make {
+    fn made(h: &mut H) -> Self from h.b
+
+    fn used(&mut self)
+}
+
+fn wrong[T: Make](h: &mut H) {
+    let mut made = T.made(h)
+    h.b = []
+    made.used()
+}
+
+fn right[T: Make](h: &mut H) {
+    let mut made = T.made(h)
+    h.a.push(4)
+    made.used()
+    h.b.push(5)
+}
+
+fn by_value[T](h: H, x: T) -> T from h.b, x { return x }
+
+fn main() {}
+//> main.kr:11:5 cannot mutate `h.b` while it is mutably borrowed
+//> main.kr:22:38 a returned `T` cannot hold a borrow from `h.b`
