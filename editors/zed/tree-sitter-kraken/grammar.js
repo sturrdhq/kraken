@@ -149,8 +149,8 @@ module.exports = grammar({
 
     function: ($) => seq(optional("pub"), $._function),
 
-    // Only its first line is written in a trait.
-    trait_function: ($) => $._signature,
+    // In a trait, only some have a body.
+    trait_function: ($) => prec.right(seq($._signature, optional(field("body", $.block)))),
 
     // `auto fn close(self)`, which only a struct can have.
     auto_function: ($) => seq(optional("pub"), "auto", $._function),

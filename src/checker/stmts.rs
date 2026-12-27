@@ -12,6 +12,10 @@ impl<'a> FnChecker<'a> {
     /// Checks the function body and verifies non-void functions return or fail along every path.
     pub(super) fn check_body(&mut self, body: &'a Block) {
         self.body = Some(body);
+        for i in 0..self.vars.len() {
+            let (ty, at) = (self.vars[i].ty.clone(), self.vars[i].decl_span);
+            self.note_closing(&ty, at);
+        }
         let (_, diverges) = self.check_block(body, None, false);
         if !diverges {
             self.leave(0, &[], Way::Out, body.span);

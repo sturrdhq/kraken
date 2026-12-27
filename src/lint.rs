@@ -748,7 +748,7 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
     let f = program
         .items
         .iter()
-        .flat_map(Item::functions)
+        .flat_map(Item::written_functions)
         .find(inside)?;
     let results = [
         ("->", &f.return_type, &f.return_from),
@@ -1723,6 +1723,10 @@ fn all() -> int fails str {
         let lints = lints(src);
         let help: Vec<&str> = lints.iter().filter_map(|l| l.help.as_deref()).collect();
         assert_eq!(help, ["call it `_by` if that's on purpose"]);
+
+        // The function in the trait can leave a parameter to the `impl`s, and those have to use its name.
+        let src = "trait Shape { fn area(&self, by: int) -> int { return 1 } }\nimpl Shape for int {}\nimpl Shape for bool { fn area(&self, by: int) -> int { return by } }\nfn main() { print(1.area(2)) }";
+        assert!(found(src).is_empty());
     }
 
     #[test]
@@ -2803,6 +2807,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/limits_run.txt"),
+            include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
@@ -2990,6 +2995,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
             include_str!("../tests/programs/limits_run.txt"),
+            include_str!("../tests/programs/self_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];

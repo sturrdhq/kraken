@@ -25,6 +25,7 @@ mod json_fields;
 mod library;
 mod limits;
 mod lists;
+mod own_names;
 mod stmts;
 mod temporary;
 mod traits;
@@ -39,6 +40,7 @@ use decls::wrong_map_key;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
+pub(crate) use generics::replace_self;
 pub(crate) use json::is_codable;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use temporary::CHANGED_TEMPORARY;
@@ -815,6 +817,10 @@ struct FnChecker<'a> {
     /// Generic code this function uses that isn't written out yet. If there is any, the function is
     /// checked again afterwards.
     needs: Vec<Need>,
+    /// True if `check_own_names` has to know what this version leads to.
+    two_names: bool,
+    /// The types that `note_closing` has seen.
+    closing: HashSet<Type>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
     /// Where the signature of the function in each call is, for calls that can fail or that give nothing.
@@ -886,6 +892,8 @@ impl<'a> FnChecker<'a> {
             limits: registry.written_from.get(&decl.key()).map_or(&[], |template| registry.limits_in(template)),
             findings: Findings::default(),
             needs: Vec::new(),
+            two_names: false,
+            closing: HashSet::new(),
             probed: HashMap::new(),
             callees: HashMap::new(),
             in_open_call: false,
