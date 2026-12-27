@@ -962,8 +962,9 @@ impl<'a> CGenerator<'a> {
 
         // Clang compiles a part again when anything in it changes, so small ones make the next build shorter, and large
         // ones the first. The number of functions decides, because their size would move all parts after a change.
-        const PART_LEN: usize = 48;
-        for part in rest_fns.chunks(PART_LEN) {
+        let count = rest_fns.len();
+        let parts = (count / 32).clamp(2, 16).max(count / 48);
+        for part in rest_fns.chunks(count.div_ceil(parts).max(1)) {
             self.out.push_str(START);
             for f in part {
                 self.emit_fn(f);

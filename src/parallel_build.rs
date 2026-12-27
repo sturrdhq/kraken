@@ -2490,6 +2490,66 @@ fn main() {
     }
 
     #[test]
+    fn long_names_and_declarations_do_not_make_a_function_large() {
+        let short = "int kr_fn_f(int v0) {\n    KrP v1;\n    v1 = kr_g(v0);\n    return kr_h(v1);\n}\n";
+        let long = "int kr_fn_std_Fcollections_K_KDeque_LP_R_M_look_at(int v0) {\n    KR_UNUSED KrP v2;\n    KrP v1;\n    \
+                    KR_ALWAYS(v0 >= 0 && (v0 < 9 || kr_g(v0) > 1));v1 = kr_g(v0);\n    return kr_h(v1);\n}\n";
+        assert_eq!(size_of_code(short), size_of_code(long));
+        // From 16 bytes on, a longer name doesn't count more.
+        let size_with = |name: &str| size_of_code(&short.replace("kr_h", name));
+        assert_eq!(size_with("kr_1234567890123"), size_of_code(short) + 12);
+        assert_eq!(size_with(&format!("kr_{}", "1234567890".repeat(9))), size_of_code(short) + 12);
+        // More code does.
+        assert!(size_of_code(&short.replace("kr_g(v0)", "kr_g(v0) * 2")) > size_of_code(short));
+    }
+
+    #[test]
+    fn a_large_function_gets_copies_for_its_loops_only() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let names = ["before", "in_loop", "inner", "between", "second", "after", "deep"];
+        let mut header: String = names.iter().map(|name| format!("extern int kr_fn_{name}(int v0);\n")).collect();
+        header.push_str("extern int kr_fn_caller(int v0);\n");
+        let mut first = start.to_string();
+        for name in &names[..6] {
+            // A copy is small, so it gets what it calls, in a loop or not.
+            let body = if *name == "inner" { "kr_fn_deep(v0)" } else { "v0 + 1" };
+            first += &format!("int kr_fn_{name}(int v0) {{\n    return {body};\n}}\n");
+        }
+        let last = format!("{start}int kr_fn_deep(int v0) {{\n    return v0 * 7;\n}}\n");
+        let caller = |more: usize| {
+            format!(
+                "{start}int kr_fn_caller(int v0) {{\nbb0:;\n    v0 = kr_fn_before(v0);\n    goto bb1;\nbb1:;\n    \
+                 if (v0 > 9) goto bb4;\n    v0 = kr_fn_in_loop(v0);\nbb2:;\n    v0 = kr_fn_inner(v0);\n    \
+                 if (v0 % 3) goto bb2;\n    goto bb1;\nbb4:;\n    v0 = kr_fn_between(v0);\nbb5:;\n    \
+                 v0 = kr_fn_second(v0);\n    if (v0 % 5) goto bb5; else goto bb6;\nbb6:;\n{}    \
+                 return kr_fn_after(v0);\n}}\n",
+                "    v0 = v0 * 3 + 1;\n".repeat(more)
+            )
+        };
+        let copies = |more: usize| -> Vec<&str> {
+            let files = with_copies_to_inline(&header, &[&first, &last, &caller(more)]);
+            let is_copied = |name: &&str| files[2].contains(&format!("gnu_inline)) int kr_fn_{name}(int v0) {{"));
+            names.into_iter().filter(is_copied).collect()
+        };
+        assert_eq!(copies(60), ["in_loop", "inner", "second", "deep"]);
+        assert_eq!(copies(0), names);
+    }
+
+    #[test]
+    fn a_program_with_more_functions_has_more_parts() {
+        let parts = |count: usize| {
+            let mut src: String = (0..count).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+            src += "fn main() { print(f0(1)) }\n";
+            let (module, reg) = lowered(&src);
+            emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE).user_shards
+        };
+        let count = |part: &String| part.matches(") {\n").count();
+        assert_eq!(parts(99).iter().map(count).collect::<Vec<_>>(), [34, 34, 32]);
+        assert_eq!(parts(600).len(), 16);
+        assert_eq!(parts(2000).len(), 41);
+    }
+
+    #[test]
     fn a_changed_function_is_also_new_where_it_was_copied() {
         let dir = env::temp_dir().join(format!("kraken_par_inline_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
