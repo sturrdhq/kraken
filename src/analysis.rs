@@ -2891,7 +2891,10 @@ impl Walker {
                 s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
             // A type can have more than one `impl From`, so the functions of this one come first.
-            let here = written.iter().find(|&&id| self.symbols[id].name == *name).copied();
+            let here = written
+                .iter()
+                .find(|&&id| self.symbols[id].name == *name)
+                .copied();
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
