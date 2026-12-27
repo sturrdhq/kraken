@@ -888,6 +888,17 @@ impl WhenArm {
     pub fn patterns(&self) -> impl Iterator<Item = &Pattern> {
         std::iter::once(&self.pattern).chain(&self.others)
     }
+
+    /// True if the arm takes something out of an enum that is matched by value. The other arms leave the value where it
+    /// is. `field_moves` says if the field of a variant with this number moves when it gets a name.
+    pub fn takes(&self, field_moves: impl Fn(&str, usize) -> bool) -> bool {
+        self.patterns().any(|pattern| match pattern {
+            Pattern::Variant { name, bindings, .. } => {
+                bindings.iter().enumerate().any(|(i, b)| b.name != "_" && field_moves(&name.name, i))
+            }
+            _ => false,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

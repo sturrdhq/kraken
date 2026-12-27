@@ -223,3 +223,67 @@ fn main() {
     if let x = pen(&mut out) { print(out) }
 }
 //> cannot use `out` while it is mutably borrowed
+=== changed_through_a_pointer_to_the_optional
+struct Ends {
+    text: &mut str
+
+    auto fn close(self) { self.text.push('.') }
+}
+
+fn main() {
+    let mut text = str("a text for the heap, long enough")
+    let mut o: Ends? = Ends(text: &mut text)
+    let p = &mut o
+    let x = p else {
+        text.push('x')
+        print(p.is_none())
+        return
+    }
+    print(x.text)
+}
+//> cannot mutably borrow `text` while it is mutably borrowed
+=== changed_while_an_else_block_lends_it
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn fill(o: &mut (Note?)) { *o = note(2) }
+
+fn main() {
+    let mut o: Note? = none
+    let x = o else {
+        fill(&mut o)
+        let p = &o
+        fill(&mut o)
+        print(p.is_none())
+        return
+    }
+    print(x.text)
+}
+//> cannot mutably borrow `o` while it is borrowed
+=== used_after_an_else_value_that_fills_it
+struct Note {
+    text: str
+
+    auto fn close(self) { print("close", self.text) }
+}
+
+fn note(n: int) -> Note { return Note(text: f"note {n}, a text for the heap") }
+
+fn fill(o: &mut (Note?)) { *o = note(2) }
+
+fn refill(o: &mut (Note?)) -> Note {
+    fill(o)
+    return note(3)
+}
+
+fn main() {
+    let mut o: Note? = none
+    let x = o else refill(&mut o)
+    print(x.text, o.is_none())
+}
+//> `o` may have already been moved
