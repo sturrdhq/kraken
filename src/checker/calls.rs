@@ -1325,8 +1325,11 @@ impl<'a> FnChecker<'a> {
             let var = &mut self.vars[to.target];
             let path: &[String] = if to.through || to.new_value.is_some() { &[] } else { &to.fields };
             for b in &mut var.holds_borrows {
-                if b.held_in.as_ref().is_some_and(|held| held.ty != var.ty || held.path.starts_with(path)) {
-                    b.held_in = HeldIn::new(&var.ty, path.to_vec());
+                match &b.held_in {
+                    // With another type, it can be anywhere, and not only in the part at `path`.
+                    Some(held) if held.ty != var.ty => b.held_in = None,
+                    Some(held) if held.path.starts_with(path) => b.held_in = HeldIn::new(&var.ty, path.to_vec()),
+                    _ => {}
                 }
             }
         }
