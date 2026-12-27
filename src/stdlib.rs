@@ -838,6 +838,10 @@ pub struct Db {
     pub auto fn close(self) {}
 }
 
+impl Debug for Db {
+    fn string(&self) -> str { return f"Db(..)" }
+}
+
 /// A prepared SQLite statement. Finalized automatically when it goes out of scope.
 pub struct Stmt {
     raw: usize
@@ -902,6 +906,10 @@ pub struct Stmt {
     pub auto fn close(self) {}
 }
 
+impl Debug for Stmt {
+    fn string(&self) -> str { return f"Stmt(..)" }
+}
+
 /// Quotes user-typed search words safely for an SQLite FTS5 `MATCH` parameter.
 /// Returns an empty string if there are no searchable words.
 pub fn fts5_quote(query: &str) -> str {
@@ -911,6 +919,7 @@ pub fn fts5_quote(query: &str) -> str {
 
 static STD_SYNC_KR: &str = r#"/// Lightweight M:N tasks, OS threads, channels, mutexes, and shared immutable data.
 // The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+import { show_item, shown } from "std/traits"
 
 /// Runs `f` in a new lightweight M:N task on the worker pool.
 pub fn spawn(f: fn()) {}
@@ -1054,6 +1063,10 @@ pub struct Sender[T] {
     pub auto fn close(self) {}
 }
 
+impl Debug for Sender[T] {
+    fn string(&self) -> str { return f"Sender(..)" }
+}
+
 /// The end of a channel that values come out of. Several tasks can have one, and each value goes to one of
 /// them. When the last one is gone, nothing can be sent any more, and the values that are left are dropped.
 pub struct Receiver[T] {
@@ -1089,6 +1102,10 @@ pub struct Receiver[T] {
 
     /// Closes this receiver. This also happens by itself when it goes out of scope.
     pub auto fn close(self) {}
+}
+
+impl Debug for Receiver[T] {
+    fn string(&self) -> str { return f"Receiver(..)" }
 }
 
 /// A task-aware mutex protecting an owned value of type `T`.
@@ -1137,6 +1154,11 @@ pub struct Mutex[T] {
     pub auto fn close(self) {}
 }
 
+/// Shows `Mutex(..)`, because the value would need the lock.
+impl Debug for Mutex[T] {
+    fn string(&self) -> str { return f"Mutex(..)" }
+}
+
 /// An atomically reference-counted immutable value shared across tasks without copying.
 pub struct Shared[T] {
     raw: usize
@@ -1159,6 +1181,14 @@ pub struct Shared[T] {
 
     /// Releases this handle, dropping the value when the last owner closes (also runs automatically at end of scope).
     pub auto fn close(self) {}
+}
+
+/// Shows the value.
+impl Debug for Shared[T] {
+    fn string(&self) -> str {
+        show_item(self.get())
+        return shown()
+    }
 }
 
 /// Creates a channel with room for `room` values that nobody has taken yet (`room >= 1`).
@@ -1362,6 +1392,10 @@ pub struct Trust {
     pub auto fn close(self) {}
 }
 
+impl Debug for Trust {
+    fn string(&self) -> str { return f"Trust(..)" }
+}
+
 /// Server-side TLS configuration holding one or more certificates and an optional ALPN protocol.
 /// Multiple tasks can call `accept` concurrently on cloned handles; certificates can be rotated live with `set_certs`.
 pub struct TlsServer {
@@ -1396,6 +1430,10 @@ pub struct TlsServer {
     /// Releases this handle (also runs automatically at end of scope).
     /// Already-open connections continue running.
     pub auto fn close(self) {}
+}
+
+impl Debug for TlsServer {
+    fn string(&self) -> str { return f"TlsServer(..)" }
 }
 
 /// An encrypted TLS 1.2 or 1.3 connection over TCP.
@@ -1530,6 +1568,10 @@ pub struct TlsStream {
     /// Releases this handle (also runs automatically at end of scope).
     /// When the last handle closes, sends TLS `close_notify` and closes the underlying TCP connection.
     pub auto fn close(self) {}
+}
+
+impl Debug for TlsStream {
+    fn string(&self) -> str { return f"TlsStream({self.peer_ip}, port {self.peer_port})" }
 }
 "#;
 

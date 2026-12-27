@@ -77,7 +77,6 @@ pub struct Set[T] {
     }
 }
 
-/// A value that has nothing in it. A loop over a set only gives the values of the set.
 /// Shows a set as `{1, 2}`.
 impl Debug for Set[T] {
     fn string(&self) -> str {
@@ -93,4 +92,5 @@ impl Debug for Set[T] {
     }
 }
 
+/// A value that has nothing in it. A loop over a set only gives the values of the set.
 pub struct Nothing {}

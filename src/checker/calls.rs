@@ -1,5 +1,6 @@
 use super::answers::{BorrowTypes, Leaf};
 use super::limits::STORE_BY_LIMIT;
+use super::own_names::Used;
 use super::*;
 use crate::names::module_of;
 use crate::types::STRING;
@@ -2077,6 +2078,7 @@ impl<'a> FnChecker<'a> {
             && let Some((_, ty, _)) = self.registry.structs[owner].fields.iter().find(|(n, _, _)| *n == method.name)
             && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
         {
+            self.note_use(owner, method, Used::Field);
             let mut value = self.field_of(recv, object, method);
             self.check_parts_available(&value, callee.span);
             self.read_place(&mut value, callee.span);
@@ -2094,7 +2096,7 @@ impl<'a> FnChecker<'a> {
         if method.name == STRING
             && by_trait.is_none()
             && types.is_none()
-            && let Some(text) = self.check_string(object, &recv, args, span, method.span)
+            && let Some(text) = self.check_string(object, &recv, args, span, method)
         {
             return text;
         }
