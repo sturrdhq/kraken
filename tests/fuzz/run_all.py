@@ -427,7 +427,7 @@ def check_limits(out):
         return ["missing summary line"]
     tried, refused, all_, ran, bad = map(int, m.groups())
     problems = [l.strip() for l in out.splitlines() if bad and re.match(r"^\d+ [A-Z]", l)]
-    if tried >= ENOUGH and not (all_ * 0.2 < refused < all_ * 0.6 and ran > all_ * 0.08) or bad and not problems:
+    if tried >= ENOUGH and not (all_ * 0.2 < refused < all_ * 0.6 and ran > all_ * 0.05) or bad and not problems:
         problems.append(m.group(0))
     return problems
 

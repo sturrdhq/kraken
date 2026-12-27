@@ -1,0 +1,61 @@
+got 1
+close 1
+close 1
+close 1
+0
+2
+bad
+remove 5 none
+remove 1 some 7
+close 7
+pop none
+pop some 8
+close 8
+take none
+take some 9
+close 9
+taken none
+close 10
+texts
+get 0 1
+get 1 0
+get 2 none
+arr 0 1
+arr 1 0
+arr 2 none
+views 0 1
+views 1 0
+views 2 none
+slice 0
+slice none
+part 0
+part none
+char A
+char 0
+char none
+env none
+env true
+hex 0
+hex none
+slot 0
+flag true
+flag none
+flag false
+same true false 1
+line false
+tasks
+try none
+try some 11
+close 11
+wait none
+panic none
+panic some 0
+close 0
+knots
+knot none
+next some 13
+leaf false true false true
+leaf false false
+Leaf(text: none, more: [Leaf(text: "", more: [], next: none), Leaf(text: none, more: [], next: none)], next: Leaf(text: none, more: [], next: none))
+end
+close 13
