@@ -1,0 +1,402 @@
+// Programs that keep a closure: in a variable, a field, a list or a result. What each one prints is after `//>`.
+=== variable
+fn main() {
+    let n = 3
+    let add = |x: int| x + n
+    let same = add
+    print(add(1), same(2), n)
+}
+//> 4 5 3
+
+=== given_back
+fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }
+fn starts(with: str) -> (fn(&str) -> bool) { return |text| text.starts_with(&with) }
+fn main() {
+    let a = adder(3)
+    let b = adder(10)
+    print(a(1), b(1), adder(5)(5))
+    let s = starts(f"long enough for a block {1}")
+    let t = s
+    print(s("long enough for a block 1, and more"), t("no"))
+}
+//> 4 11 10
+//> true false
+
+=== without_variables
+fn one(x: int) -> int { return x + 1 }
+fn main() {
+    let twice = |x: int| x * 2
+    let mut f: fn(int) -> int = one
+    print(f(4), twice(4))
+    f = twice
+    print(f(5))
+    f = |x| x - 1
+    print(f(6))
+    for g in [one, twice, |x| x * x] { print(g(7)) }
+}
+//> 5 8
+//> 10
+//> 5
+//> 8
+//> 14
+//> 49
+
+=== places
+struct Button { name: str, pressed: fn(&str) -> str }
+struct State { callback: (fn(int) -> int)? }
+enum Step { Do(fn(int) -> int), Both(fn(int) -> int, str), Stop }
+fn plain(x: int) -> int { return -x }
+fn run(steps: [Step]) -> int {
+    let mut n = 1
+    for step in &steps {
+        when step {
+            Do(f) { n = f(n) }
+            Both(f, name) { n = f(n) + name.len() as int }
+            Stop { return n }
+        }
+    }
+    return n
+}
+fn main() {
+    let mut buttons: [Button] = []
+    for name in ["one", "two"] {
+        let own = f"button {name}"
+        buttons.push(Button(name: str(name), pressed: |by| f"{own} by {by}"))
+    }
+    for b in &buttons { print(b.name, b.pressed("me")) }
+    let word = f"a text with {5} words in it"
+    let len = |x: int| x + word.len() as int
+    let fns = [plain, len, |x| x + 1]
+    print(fns[0](1), fns[1](1), fns[2](1), fns.len())
+    let array: [fn(int) -> int; 3] = [len; 3]
+    print(array[2](0))
+    let mut names = {"len": len, "plain": plain}
+    names["again"] = len
+    names["len"] = plain
+    for (name, f) in &names { print(name, f(2)) }
+    let mut state = State(callback: none)
+    if let f = state.callback { print("no", f(1)) } else { print("nothing") }
+    state.callback = len
+    if let f = state.callback { print(f(1)) }
+    let f = state.callback else plain
+    state.callback = none
+    print(f(2), state.callback == none)
+    print(run([Step.Do(len), Step.Both(plain, str("abc")), Step.Do(plain), Step.Stop, Step.Do(plain)]))
+}
+//> one button one by me
+//> two button two by me
+//> -1 27 2 3
+//> 26
+//> len -2
+//> plain -2
+//> again 28
+//> nothing
+//> 27
+//> 28 true
+//> 24
+
+=== only_the_field_moves
+struct User { name: str, city: str, age: int }
+fn main() {
+    let user = User(name: f"Ada {1}", city: f"London {2}", age: 36)
+    let greet = |word: &str| f"{word} {user.name}, {user.age}"
+    print(greet("Hello"), user.city, user.age)
+}
+//> Hello Ada 1, 36 London 2 36
+
+=== text_of_the_program
+fn page(title: &str) -> str { return f"<{title}>" }
+fn main() {
+    let title = "Notes"
+    let show = || page(title)
+    let first = |n: int| n > 0 ? title : "none"
+    print(show(), first(1), first(0))
+}
+//> <Notes> Notes none
+
+=== function_takes_itself_away
+struct App { f: fn(&mut App), n: int }
+fn other(a: &mut App) { a.n += 100 }
+fn main() {
+    let text = f"a text of its own {7}"
+    let mut a = App(f: other, n: 0)
+    a.f = |app| {
+        app.f = other
+        app.n += text.len() as int
+    }
+    a.f(&mut a)
+    a.f(&mut a)
+    print(a.n)
+}
+//> 119
+
+=== list_loses_its_function
+struct App { all: [fn(&mut App)], n: int }
+fn main() {
+    let text = f"a text of its own {7}"
+    let mut a = App(all: [], n: 0)
+    a.all.push(|app| {
+        app.all.clear()
+        app.n += text.len() as int
+    })
+    a.all[0](&mut a)
+    print(a.n, a.all.len())
+}
+//> 19 0
+
+=== argument_takes_it_away
+struct App { f: fn(int) -> int, n: int }
+fn two(n: int) -> int { return n + 100 }
+fn change(a: &mut App) -> int {
+    a.f = two
+    return 5
+}
+fn main() {
+    let text = f"a text of its own {7}"
+    let mut a = App(f: |n| n + text.len() as int, n: 0)
+    print(a.f(change(&mut a)))
+    print(a.f(1))
+}
+//> 24
+//> 101
+
+=== closed_once
+struct Loud {
+    name: str
+    auto fn close(self) { print("close", self.name) }
+}
+struct Box { fns: [fn(int) -> int] }
+fn wrap(f: fn(int) -> int) -> (fn(int) -> int) { return |x| f(x) + 1 }
+fn main() {
+    let loud = Loud(name: str("deep"))
+    let inner = |x: int| x + loud.name.len() as int
+    let outer = wrap(inner)
+    let mut map: {str: Box} = {:}
+    map["a"] = Box(fns: [outer, inner])
+    map["b"] = Box(fns: [outer])
+    print(map["a"].fns[0](1), map["b"].fns[0](2))
+    map.remove("a")
+    print("one is gone")
+    map.remove("b")
+    print("both are gone")
+    print(outer(0))
+}
+//> 6 7
+//> one is gone
+//> both are gone
+//> 5
+//> close deep
+
+=== closed_at_the_right_time
+struct Loud {
+    n: int
+    auto fn close(self) { print("close", self.n) }
+}
+fn keep(n: int) -> (fn() -> int) {
+    let loud = Loud(n: n)
+    return || loud.n
+}
+fn main() {
+    let mut f = keep(1)
+    print(f())
+    f = keep(2)
+    print(f())
+    {
+        let g = f
+        f = keep(3)
+        print(g())
+    }
+    print("end")
+    let _ = keep(4)
+    keep(5)
+    print(keep(6)())
+}
+//> 1
+//> close 1
+//> 2
+//> 2
+//> close 2
+//> end
+//> close 4
+//> close 5
+//> close 6
+//> 6
+//> close 3
+
+=== branches
+fn less(a: int, b: int) -> bool { return a < b }
+fn pick(n: int, limit: str) -> (fn(int, int) -> bool) {
+    return when n {
+        0 { less }
+        1 { |a, b| a + b < limit.len() as int }
+        _ { |a, _| a == n }
+    }
+}
+fn main() {
+    let word = f"seven {7}"
+    for n in 0..3 { print(pick(n, word.copy())(2, 4)) }
+    let more = |a: int, b: int| a + b > word.len() as int
+    for n in 0..2 {
+        let f = n == 0 ? more : less
+        let g = if n == 1 { more } else { less }
+        print(f(1, 9), g(1, 9))
+    }
+    let some: (fn(int, int) -> bool)? = more
+    let h = some else less
+    print(h(5, 6))
+}
+//> true
+//> true
+//> true
+//> true true
+//> true true
+//> true
+
+=== generic
+struct Checked[T] { value: T, check: fn(&T) -> bool }
+fn wrap[T, U](f: fn(T) -> U) -> (fn(T) -> U) { return |t| f(t) }
+fn twice[T](f: fn(T) -> T, x: T) -> T { return f(f(x)) }
+fn keep[T](x: T) -> [T] { return [x] }
+fn main() {
+    let more = 2
+    let f = wrap(|x: int| x * more)
+    print(f(4), wrap(f)(5), twice(f, 1), twice(|x| x + more, 1))
+    let min = [1, 2]
+    let c = Checked(value: [3], check: |v: &[int]| v.len() < min.len())
+    print(c.check(&c.value))
+    let all = keep(|x: int| x + more)
+    print(all[0](1))
+}
+//> 8 20 4 5
+//> true
+//> 3
+
+=== used_during_a_call
+fn apply(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut sum = 0
+    for x in xs { sum += f(x) }
+    return sum
+}
+fn main() {
+    let words = [str("a"), str("b")]
+    let f = |x: int| x * words.len() as int
+    print(apply(&[1, 2, 3], f), apply(&[1], |x| f(x) + 1))
+}
+//> 12 3
+
+=== a_closure_in_a_closure
+fn call(f: &mut fn(int)) { for i in 0..2 { f(i) } }
+struct Limits { low: int, name: str }
+fn main() {
+    let limits = Limits(low: 5, name: f"limits {1}")
+    let mut all: [fn(int) -> int] = []
+    call(|i| all.push(|x| x + i + limits.low))
+    print(all[0](1), all[1](1), limits.name)
+    let outer = |a: int| {
+        let own = f"{limits.name} {a}"
+        let inner = |b: int| f"{own} {b} {a} {limits.low}"
+        return inner(a + 1)
+    }
+    print(outer(1))
+}
+//> 6 7 limits 1
+//> limits 1 1 2 1 5
+
+=== tasks
+import "std/sync"
+fn main() {
+    let text = f"some text {1}"
+    let len = || text.len() as int
+    print(sync.spawn(len).wait(), sync.spawn_os(len).wait())
+    sync.spawn(|| { len() })
+    let count = sync.mutex(0)
+    let add = |n: &mut int| { *n += len() }
+    count.update(add)
+    count.update(|n| { *n += text_of(3) })
+    print(count.with_lock(|n: &mut int| *n + len()))
+    let show = |n: int| { print("got", n, len()) }
+    sync.spawn1(show, 4)
+    sync.wait_all()
+    let (sender, receiver) = sync.channel[fn() -> int](2)
+    let _ = sender.send(len)
+    let _ = sender.send(|| 5)
+    print((receiver.recv() else len)() + (receiver.recv() else len)())
+}
+fn text_of(n: int) -> int { return n }
+//> 11 11
+//> 25
+//> got 4 11
+//> 16
+
+=== after_a_crash
+import "std/sync"
+struct Loud {
+    n: int
+    auto fn close(self) { print("close", self.n) }
+}
+fn work(n: int) -> int {
+    let loud = Loud(n: n)
+    let list = [1]
+    let f = |x: int| loud.n + list[x]
+    return f(n)
+}
+fn main() {
+    print(sync.catch_panic(work, 0) else -1)
+    print(sync.catch_panic(work, 1) else -1)
+    let loud = Loud(n: 7)
+    let list = [2]
+    print(sync.catch_panic(|x: int| loud.n + list[x], 3) else -1)
+}
+//> close 0
+//> 1
+//> close 1
+//> -1
+//> close 7
+//> -1
+
+=== can_fail
+fn loader(known: str) -> (fn(&str) -> str fails str) {
+    return |path| {
+        if path != known { fail f"no {path}" }
+        return f"the text of {known}"
+    }
+}
+fn main() {
+    let load = loader(f"a{1}.txt")
+    print(load("a1.txt") else str("bad"))
+    let text = load("b") else err {
+        print(err)
+        return
+    }
+    print(text)
+}
+//> the text of a1.txt
+//> no b
+
+=== in_a_method
+struct Counter {
+    step: int
+    name: str
+
+    fn adder(&self) -> (fn(int) -> int) { return |x| x + self.step }
+    fn shown(self) -> (fn() -> str) { return || f"{self.name} {self.step}" }
+}
+fn main() {
+    let c = Counter(step: 3, name: f"counter {1}")
+    let add = c.adder()
+    print(add(1))
+    print(c.shown()())
+}
+//> 4
+//> counter 1 3
+
+=== many_in_a_loop
+fn main() {
+    let mut f: fn(int) -> int = |x| x
+    for i in 0..1000 {
+        let g = f
+        f = |x| g(x) + i
+    }
+    print(f(1))
+}
+//> 499501
