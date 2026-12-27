@@ -479,6 +479,13 @@ enum ValueDefKey {
     MapEntry(Type, Type),
 }
 
+/// Whether clang gets the hint that the code of `f` belongs into its callers. Without it, a closure that is called at several
+/// places often stays a call, and what it changes outside then has to be in memory each time. rustc gives every closure this
+/// hint. Here a long one doesn't get it: it would be there once for each call, and the call is only a small part of its time.
+fn is_short_closure(f: &IrFunction) -> bool {
+    f.closure.is_some() && f.blocks.iter().map(|block| block.insts.len()).sum::<usize>() <= 100
+}
+
 /// The locals that say where a loop over a map is. `next_key` also has a `MapNext`, but its position is a number that
 /// the program keeps.
 fn map_loops(f: &IrFunction) -> HashSet<LocalId> {
@@ -6501,7 +6508,9 @@ impl<'a> CGenerator<'a> {
             params.join(", ")
         };
         let linkage = self.linkage_of(f, self.linkage());
-        format!("{}{}{linkage}{ret_ct} {}({plist})", self.never_inline(&f.name), self.keeps_caller(f), c_fn_name(&f.name))
+        let hint = if is_short_closure(f) { "inline " } else { "" };
+        let (never_inline, keeps_caller) = (self.never_inline(&f.name), self.keeps_caller(f));
+        format!("{never_inline}{keeps_caller}{linkage}{hint}{ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
     /// The closure itself, as the first parameter of its code.
