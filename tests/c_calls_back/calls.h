@@ -71,6 +71,10 @@ bool is_event(int (*f)(void *data, int n), void *data);
 void a_thread_frees(void);
 void tell(void);
 int is_freed(void);
+// Another thread calls `no_event` once somebody opens the file `pipe`.
+void a_thread_feeds(void);
+// Another thread frees it once it has set `*stop`.
+void search(void (*f)(void *data, int *stop), void *data, void (*done)(void *data));
 void later(void (*f)(void *data), void *data, void (*done)(void *data));
 bool run_later(void);
 // Calls it and frees it at once. Whether C is still on the same thread then.

@@ -1,10 +1,14 @@
+#define _POSIX_C_SOURCE 200809L
 #include "calls.h"
+#include <fcntl.h>
 #include <stdarg.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 struct room { int number; };
 
@@ -153,6 +157,29 @@ void a_thread_frees(void) {
 }
 void tell(void) { atomic_store(&told, 1); }
 int is_freed(void) { return atomic_load(&was_freed); }
+static void *feeds(void *unused) {
+    int pipe = open("pipe", O_WRONLY);
+    no_event();
+    close(pipe);
+    return unused;
+}
+void a_thread_feeds(void) {
+    pthread_t thread;
+    if (mkfifo("pipe", 0600) == 0 && pthread_create(&thread, NULL, feeds, NULL) == 0) pthread_detach(thread);
+}
+static struct { void *data; void (*done)(void *); int stop; } searching;
+static void *frees_after_stop(void *unused) {
+    while (!__atomic_load_n(&searching.stop, __ATOMIC_SEQ_CST)) sched_yield();
+    searching.done(searching.data);
+    return unused;
+}
+void search(void (*f)(void *, int *), void *data, void (*done)(void *)) {
+    pthread_t thread;
+    searching.data = data, searching.done = done, searching.stop = 0;
+    if (pthread_create(&thread, NULL, frees_after_stop, NULL) != 0) return;
+    f(data, &searching.stop);
+    pthread_join(thread, NULL);
+}
 int parts_set(void) { return (now.f != NULL) + (now.data != NULL) + (now.done != NULL); }
 
 static struct { void (*f)(void *); void *data; void (*done)(void *); } next;

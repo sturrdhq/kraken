@@ -10,6 +10,7 @@ use crate::ast::{BinaryOp, UnaryOp};
 use crate::closure_versions::names_in;
 use crate::ir::{
     BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, IrWay, LocalId,
+    Printed,
 };
 use crate::names::module_of;
 use crate::types::{ListOp, Type, TypeRegistry};
@@ -119,20 +120,138 @@ pub fn called_again_by_c<'m>(
 }
 
 /// The functions that C calls with a closure that C can free, and where C can do that before they are done: in a function of
-/// C that they call, or on another thread, once that knows how far they are. Others can only see that if the closure does
-/// more than compute: if it waits, takes a lock, sends or prints something, starts a task or calls C.
+/// C that they call, or on another thread, once that knows how far they are. These are all that do more than compute.
 pub fn freed_while_it_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
     let frees =
         |f: &&IrFunction| f.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { frees: true, .. }));
-    let only_computes = |f: &IrFunction| {
-        let Some(names) = reached(module, registry, f) else { return false };
-        let prints = |f: &IrFunction| {
-            f.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst, IrInst::Print { .. }))
-        };
-        !names.iter().any(|name| is_in_c(registry, name) || registry.c_functions.contains(name))
-            && !module.functions.iter().any(|f| prints(f) && names.contains(&f.name))
+    let called = module.functions.iter().filter(frees);
+    called.filter(|f| !only_computes(module, registry, f)).map(|f| &f.name[..]).collect()
+}
+
+/// Modules of the library that only compute, also where their functions are written in C.
+const ONLY_COMPUTE: [&str; 2] = ["collections", "json"];
+
+/// Whether nothing outside of `f`, which C calls, can see how far it is. So this is only true if everything that it does is
+/// known to be harmless, also in the functions that it calls.
+fn only_computes(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
+    let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
+    let is_seen = |f: &IrFunction| f.blocks.iter().flat_map(|block| &block.insts).any(can_be_seen);
+    let is_ours = |name: &str| {
+        let library = module_of(template_of(registry, name)).strip_prefix("std/");
+        library.is_none_or(|library| ONLY_COMPUTE.contains(&library))
     };
-    module.functions.iter().filter(frees).filter(|f| !only_computes(f)).map(|f| &f.name[..]).collect()
+    let is_harmless = |name: &String| {
+        let f = functions.get(&name[..]).filter(|_| is_ours(name));
+        f.is_some_and(|f| f.starts.is_none() && !is_seen(f))
+    };
+    f.params.iter().all(|(_, _, ty)| can_only_be_read(ty))
+        && !is_seen(f)
+        && reached(module, registry, f).is_some_and(|names| names.iter().all(is_harmless))
+}
+
+/// Whether a function that C calls can't write anything through a parameter of this type. C can see what it writes there.
+fn can_only_be_read(ty: &Type) -> bool {
+    match ty {
+        Type::Int(_) | Type::Float(_) | Type::Bool | Type::Fn(_) => true,
+        Type::Ref { mutable, .. } | Type::CPtr { mutable, .. } => !mutable,
+        Type::Optional(inner) => can_only_be_read(inner),
+        _ => false,
+    }
+}
+
+/// Whether others can see that a function has come to `inst`: another thread, C code or another program. Such an
+/// instruction does something outside of the variables of the function. The functions that it calls are looked at by
+/// themselves. There is no arm for all others, so that a new instruction gets an answer too.
+fn can_be_seen(inst: &IrInst) -> bool {
+    match inst {
+        IrInst::Print { .. } | IrInst::ReadFile { .. } => true,
+        IrInst::AddFormat { printed, .. } => !matches!(printed, Printed::No),
+        IrInst::Call { callee, .. } => match callee {
+            IrCallee::Function(_) | IrCallee::Closure { .. } | IrCallee::Text(_) => false,
+            IrCallee::List { function, .. } => function.is_none(),
+            IrCallee::Value(_) => true,
+        },
+        // A panic here ends the program, so nothing uses the closure after that.
+        IrInst::AssertFail { .. } | IrInst::NullFail { .. } => false,
+        IrInst::MakeClosure { .. }
+        | IrInst::KeepClosure { .. }
+        | IrInst::Const { .. }
+        | IrInst::CopyLocal { .. }
+        | IrInst::SetFlag { .. }
+        | IrInst::Unary { .. }
+        | IrInst::Binary { .. }
+        | IrInst::EqBehind { .. }
+        | IrInst::Cast { .. }
+        | IrInst::AddrOf { .. }
+        | IrInst::LoadPlace { .. }
+        | IrInst::StorePlace { .. }
+        | IrInst::MakeStruct { .. }
+        | IrInst::MakeEnum { .. }
+        | IrInst::EnumTag { .. }
+        | IrInst::EnumField { .. }
+        | IrInst::MakeSome { .. }
+        | IrInst::MakeNone { .. }
+        | IrInst::IsSome { .. }
+        | IrInst::UnwrapSome { .. }
+        | IrInst::UnwrapSomeRef { .. }
+        | IrInst::TakeOptional { .. }
+        | IrInst::MakeOk { .. }
+        | IrInst::MakeErr { .. }
+        | IrInst::IsOk { .. }
+        | IrInst::UnwrapOk { .. }
+        | IrInst::UnwrapErr { .. }
+        | IrInst::ListNew { .. }
+        | IrInst::ListConst { .. }
+        | IrInst::ListInit { .. }
+        | IrInst::ListPush { .. }
+        | IrInst::ListPop { .. }
+        | IrInst::ListChange { .. }
+        | IrInst::Reserve { .. }
+        | IrInst::ListLen { .. }
+        | IrInst::ListGet { .. }
+        | IrInst::ListContains { .. }
+        | IrInst::ListJoin { .. }
+        | IrInst::ListSwap { .. }
+        | IrInst::ArrayInit { .. }
+        | IrInst::ArrayConst { .. }
+        | IrInst::ArrayRepeat { .. }
+        | IrInst::ArrayGet { .. }
+        | IrInst::ArrayContains { .. }
+        | IrInst::ArraySwap { .. }
+        | IrInst::MapNew { .. }
+        | IrInst::MapSet { .. }
+        | IrInst::MapGetOrInsert { .. }
+        | IrInst::MapGet { .. }
+        | IrInst::MapContains { .. }
+        | IrInst::MapRemove { .. }
+        | IrInst::MapLen { .. }
+        | IrInst::MapNext { .. }
+        | IrInst::MapEntry { .. }
+        | IrInst::TextNext { .. }
+        | IrInst::LinesNext { .. }
+        | IrInst::SplitNext { .. }
+        | IrInst::PartOf { .. }
+        | IrInst::StrFromView { .. }
+        | IrInst::StrAsView { .. }
+        | IrInst::ViewAsStr { .. }
+        | IrInst::StrLen { .. }
+        | IrInst::StrTrim { .. }
+        | IrInst::StrLines { .. }
+        | IrInst::StrByte { .. }
+        | IrInst::StrSlice { .. }
+        | IrInst::ListSlice { .. }
+        | IrInst::CloneVal { .. }
+        | IrInst::FloatPred { .. }
+        | IrInst::FloatMathUnary { .. }
+        | IrInst::FloatMathBinary { .. }
+        | IrInst::Clamp { .. }
+        | IrInst::IntAbs { .. }
+        | IrInst::IntMath { .. }
+        | IrInst::Format { .. }
+        | IrInst::Drop { .. }
+        | IrInst::DropPlace { .. }
+        | IrInst::DropParts { .. } => false,
+    }
 }
 
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
