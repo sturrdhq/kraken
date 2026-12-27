@@ -1344,10 +1344,11 @@ impl<'a> FnChecker<'a> {
         } else if let Some(ty) = self.pointer_for_both(&a.ty, &b.ty, expected) {
             ty.clone()
         } else {
-            self.report(Diagnostic::error(
-                format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty),
-                span,
-            ).with_code("branch-types"));
+            let is_last = self.is_at_the_end(span);
+            let found = Diagnostic::error(format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty), span)
+                .with_code("branch-types")
+                .with_some_help(is_last.then_some("if the closure gives nothing, write `return` after this"));
+            self.report(found);
             return ExprInfo::error();
         };
 

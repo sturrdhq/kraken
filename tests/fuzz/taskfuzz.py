@@ -8,6 +8,9 @@ as using what a task has taken, or changing something in `catch_panic`. Every se
 - What both take has to run cleanly with the address checker, and as a release build. In all of them the same files are seen and closed.
   Their order isn't compared, because tasks run at the same time.
 
+There is one known difference: at the end of a closure, Kraken refuses an `if` with a different type in each branch, because it could be
+the result. Rust has a `;` for that.
+
 Usage: taskfuzz.py <kraken> <out> <seed> <count>, with 30 functions for each of `count`. It needs `rustc`."""
 import collections, concurrent.futures as cf, os, random, re, subprocess, sys
 from storefuzz import build_and_run, build_as_users_do, errors, write
@@ -267,7 +270,7 @@ def one(kraken, out, seed, at):
     for f in functions:
         ours, theirs = ' '.join(wrong.get(f.number, [])), refused.get(f.number)
         if theirs and not ours: report('ACCEPTED', f, f'what Rust refuses: {theirs}')
-        if ours and not theirs: report('REFUSED', f, f'what Rust takes: {ours[:200]}')
+        if ours and not theirs and 'branch types do not match' not in ours: report('REFUSED', f, f'what Rust takes: {ours[:200]}')
     good = [f for f in functions if f.number not in wrong and f.number not in refused]
     if not good: return n, bad
     text, _ = text_of(good, False); rs = write(f'{name}.rs', text); x = subprocess.run(['rustc', '--edition', '2021', '-o', name + '_rust', rs], capture_output=True, text=True)

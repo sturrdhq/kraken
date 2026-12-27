@@ -501,6 +501,11 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Whether `span` is where the last line of a closure ends that takes along what it uses. That line can be its result.
+    pub(super) fn is_at_the_end(&self, span: Span) -> bool {
+        self.closures.last().is_some_and(|c| c.owns.is_some() && c.result.is_some_and(|result| result.end == span.end))
+    }
+
     /// Whether the variable `id` is outside of a closure that is checked, which has a pointer to it.
     pub(super) fn is_outside(&self, id: VarId) -> bool {
         self.closures.last().is_some_and(|c| id < c.first_var && c.owns.is_none())
