@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::lists::only_read;
-use super::repair::{Node, in_block, in_expr};
+use super::repair::{Node, in_block, in_expr, root_of};
 use super::{Fix, Lint, Severity};
-use crate::analysis::{Analysis, GivenText, Kind, METHODS, On, TextArg, Ty};
+use crate::analysis::{Analysis, GivenText, Kind, METHODS, On, Symbol, TextArg, Ty};
 use crate::ast::{CallArg, Expr, ExprKind, FnDecl, Item, Program, StmtKind, UnaryOp};
 use crate::span::Span;
 
@@ -100,15 +100,14 @@ impl<'a> Code<'a> {
             return Vec::new();
         }
         let mut lints = Vec::new();
-        for (i, param) in function.params.iter().enumerate() {
+        let params = function.params.iter().skip(usize::from(function.has_self));
+        for (i, param) in params.enumerate() {
             let Some(args) = calls.get(&i).filter(|args| args.iter().any(|arg| arg.given == GivenText::View)) else {
                 continue;
             };
             let Some(symbol) = symbols.iter().find(|s| s.file == 0 && s.span == param.name.span) else { continue };
-            let Some(borrows) = symbol.uses.iter().map(|at| self.reads(*at, function)).collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
+            let uses = uses_in(symbol).map(|at| self.reads(at, function));
+            let Some(borrows) = uses.collect::<Option<Vec<_>>>() else { continue };
             better.extend(args.iter().map(|arg| arg.value));
             // The other calls aren't in this file if there are any, or the function is used as a value.
             let is_known = !function.is_pub && symbols[id].uses.len() == args.len();
@@ -155,7 +154,7 @@ impl<'a> Code<'a> {
     }
 
     /// Where a call needs a `&` once the function takes a `&str`. None if it isn't clear that it still compiles.
-    fn for_a_view(&self, arg: &TextArg) -> Option<Option<u32>> {
+    fn for_a_view(&self, arg: &TextArg) -> Option<Option<usize>> {
         let (callee, args) = self.calls.get(&arg.value)?;
         let value = &args.iter().find(|other| other.value.span == arg.value)?.value;
         match arg.given {
@@ -169,9 +168,14 @@ impl<'a> Code<'a> {
             GivenText::View => {
                 // The text isn't copied before the call any more, so nothing in the call can change it or give it away.
                 let names = names_in(value);
-                let others = args.iter().map(|other| &other.value).filter(|other| other.span != arg.value);
-                let mut others = others.chain([*callee]).flat_map(names_in);
-                (!others.any(|name| names.contains(name))).then_some(None)
+                let is_borrowed = |other: &&Expr| match &other.kind {
+                    ExprKind::Unary { op: UnaryOp::Ref, expr } => root_of(expr).is_some(),
+                    _ => false,
+                };
+                let is_read = self.analysis.symbols[arg.function].receiver == Some("&self") && root_of(callee).is_some();
+                let others = args.iter().map(|other| &other.value).filter(|other| !is_borrowed(other));
+                let mut others = others.chain((!is_read).then_some(*callee)).filter(|other| other.span != arg.value);
+                (!others.any(|other| names_in(other).iter().any(|name| names.contains(name)))).then_some(None)
             }
         }
     }
@@ -187,11 +191,11 @@ impl<'a> Code<'a> {
         // It can run again without a new variable.
         let runs_again = |body: &Span| has(*body, at) && !has(*body, symbol.span);
         // Nothing can still point into the text.
-        let is_done = |used: &Span| {
-            let is_copied = self.borrows.get(used).is_some_and(|borrow| self.copies.contains(borrow));
-            used.start < at.end && (is_copied || self.read.contains(used))
+        let is_done = |used: Span| {
+            let is_copied = self.borrows.get(&used).is_some_and(|borrow| self.copies.contains(borrow));
+            used.start < at.end && (is_copied || self.read.contains(&used))
         };
-        if self.loops.iter().any(runs_again) || !symbol.uses.iter().all(is_done) {
+        if self.loops.iter().any(runs_again) || !uses_in(symbol).all(is_done) {
             return None;
         }
         let name = &symbol.name;
@@ -206,6 +210,11 @@ impl<'a> Code<'a> {
             ..lint(format!("this copies `{name}`, and nothing uses `{name}` afterwards"), at)
         })
     }
+}
+
+/// Where a function uses its own variable. A call can name a parameter too: `greet(name: "Ada")`.
+fn uses_in(variable: &Symbol) -> impl Iterator<Item = Span> {
+    variable.uses.iter().copied().filter(|at| has(variable.visible, *at))
 }
 
 fn lint(message: String, span: Span) -> Lint {
@@ -243,4 +252,134 @@ fn names_in(expr: &Expr) -> Vec<&str> {
         }
     });
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analysis::Analysis;
+    use crate::lint::{Lint, Severity, apply, check_project};
+    use crate::modules::tests::project_in;
+
+    fn lints(src: &str) -> Vec<Lint> {
+        let project = project_in(&format!("--- main.kr\n{src}"));
+        let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
+        let lints = check_project(&project, &analysis);
+        assert!(lints.iter().all(|l| l.severity != Severity::Error), "{src}: {lints:?}");
+        lints
+    }
+
+    /// The program after every fix of this rule, and the messages without one.
+    fn fixed(src: &str) -> (String, Vec<String>) {
+        let found = lints(src).into_iter().filter(|l| l.rule == "needless-copy");
+        let (fixes, others): (Vec<Lint>, Vec<Lint>) = found.partition(|l| l.fix.is_some());
+        let mut edits = Vec::new();
+        for fix in fixes.into_iter().filter_map(|l| l.fix) {
+            assert!(fix.safe, "{}", fix.title);
+            edits.extend(fix.edits);
+        }
+        let after = apply(src, edits);
+        let left = lints(&after).into_iter().filter(|l| l.rule == "needless-copy" && l.fix.is_some());
+        assert_eq!(left.count(), 0, "{after}");
+        (after, others.into_iter().map(|l| l.message).collect())
+    }
+
+    /// Checks what becomes of these functions and of the code in `main`, which has a `name` and a `user`.
+    fn check(functions: &str, code: &str, want: (&str, &str)) {
+        let program = |functions: &str, code: &str| {
+            format!(
+                "pub struct User {{\n    name: str\n\n    fn rename(&mut self, to: str) {{ self.name = to }}\n}}\n\n{functions}\n\n\
+                 fn main() {{\n    let name = str(\"Ada\")\n    let mut user = User(name: \"Bo\")\n    {code}\n    \
+                 user.rename(\"Cy\")\n    print(user.name)\n}}\n"
+            )
+        };
+        let (after, others) = fixed(&program(functions, code));
+        assert_eq!(after, program(want.0, want.1));
+        assert_eq!(others, Vec::<String>::new(), "{functions}");
+    }
+
+    fn unchanged(functions: &str, code: &str) {
+        check(functions, code, (functions, code));
+    }
+
+    #[test]
+    fn a_function_that_only_reads_its_text() {
+        let calls = "greet(&name); greet(\"x\"); greet(user.name.copy()); greet(f\"{name}!\"); greet(user.name)";
+        let after = "greet(&name); greet(\"x\"); greet(&user.name.copy()); greet(&f\"{name}!\"); greet(&user.name)";
+        let bodies = [
+            "print(text)",
+            "print(f\"{text}!\", text.len(), text == \"x\", text[1..], text.trim())",
+            "for c in &text { print(c) }",
+        ];
+        for body in bodies {
+            let calls = calls.replace("; greet(user.name)", "");
+            let after = after.replace("; greet(&user.name)", "");
+            let function = |ty: &str, body: &str| format!("fn greet(text: {ty}) {{ {body} }}");
+            check(&function("str", body), &calls, (&function("&str", &body.replace("&text", "text")), &after));
+        }
+        // Two of them in one function, and a name in front of the value.
+        check(
+            "fn both(a: str, b: str) -> bool { return a.contains(&b) }",
+            "print(both(&name, b: &name), name.len())",
+            ("fn both(a: &str, b: &str) -> bool { return a.contains(b) }", "print(both(&name, b: &name), name.len())"),
+        );
+    }
+
+    #[test]
+    fn a_function_that_needs_its_text() {
+        let functions = [
+            "fn greet(text: str) -> str { return text }",
+            "fn greet(text: str) -> User { return User(name: text) }",
+            "fn greet(text: str) { let mut all: [str] = []; all.push(&text); print(all, text) }",
+            "fn greet(text: str) { let own = text; print(own) }",
+            "fn greet(text: &str) { print(text) }",
+        ];
+        functions.iter().for_each(|f| unchanged(f, "print(greet(&name)); print(name)".trim_start_matches("print(")));
+    }
+
+    #[test]
+    fn a_text_that_nothing_uses_afterwards() {
+        let function = "fn keep(text: str) -> User { return User(name: text) }";
+        let better = [
+            "print(keep(&name).name)",
+            "print(name); print(keep(&name).name)",
+            "print(keep(&name).name, keep(&name).name)",
+            "for _ in 0..2 { let own = str(\"x\"); print(keep(&own).name) }",
+            "user.rename(&name)",
+            "user = User(name: &name)",
+        ];
+        for code in better {
+            let at = code.rfind('&').expect("a pointer");
+            check(function, code, (function, &format!("{}{}", &code[..at], &code[at + 1..])));
+        }
+        let needed = [
+            "print(keep(&name).name); print(name)",
+            "for _ in 0..2 { print(keep(&name).name) }",
+            "while keep(&name).name == \"x\" {}",
+            "let part = name.trim(); print(keep(&name).name, part)",
+            "if user.name == \"x\" { print(keep(&name).name) } else { print(name) }",
+            "print(name == &user.name, keep(&user.name).name)",
+        ];
+        needed.iter().for_each(|code| unchanged(function, code));
+    }
+
+    #[test]
+    fn a_fix_only_where_the_program_still_compiles() {
+        let main = "fn main() {\n    let mut user = User(name: \"Bo\")\n    user.show(&user.name)\n    print(user.name)\n}\n";
+        let programs = [
+            // The text belongs to what the function changes.
+            "struct User {\n    name: str\n\n    fn show(&mut self, text: str) { self.name = \"\"; print(text) }\n}\n",
+            // Another file can call it.
+            "pub struct User {\n    name: str\n\n    pub fn show(&self, text: str) { print(text) }\n}\n",
+            // A trait asks for a `str`.
+            "trait Show {\n    fn show(&self, text: str)\n}\n\nstruct User {\n    name: str\n}\n\nimpl Show for User {\n    fn show(&self, text: str) { print(text) }\n}\n",
+        ];
+        for (i, program) in programs.iter().enumerate() {
+            let program = format!("{program}\n{main}");
+            let (after, others) = fixed(&program);
+            assert_eq!((after, others.len()), (program, usize::from(i < 2)), "{others:?}");
+        }
+        let after = "struct User {\n    name: str\n\n    fn show(&self, text: &str) { print(text) }\n}\n";
+        let program = format!("{}\n{main}", after.replace("&str", "str"));
+        assert_eq!(fixed(&program), (format!("{after}\n{main}"), Vec::new()));
+    }
 }
