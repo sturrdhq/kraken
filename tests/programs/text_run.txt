@@ -712,3 +712,29 @@ fn main() {
 //> b!
 //> is c
 //> changed inside the arm, long enough!
+
+=== strip_prefix and strip_suffix borrow only from the text
+fn make() -> str { return str("a") }
+
+fn rest(t: &str) -> &str { return t.strip_prefix("a") else t }
+
+fn main() {
+    let t = str("aaab")
+    let mut left: &str? = none
+    if true {
+        let mut start = str("aa")
+        left = t.strip_prefix(&start)
+        start.push_str("x")
+    }
+    print(left, t.strip_prefix(&make()), make().strip_suffix("a"))
+    print(rest(&t), rest("b"))
+    let mut at: &str = &t
+    while at.len() > 0 {
+        let shorter = at.strip_prefix("a") else { break }
+        at = shorter
+    }
+    print(at)
+}
+//> "ab" "aab" ""
+//> aab b
+//> b

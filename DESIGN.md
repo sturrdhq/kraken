@@ -133,6 +133,16 @@ let id = when event {
 }
 ```
 
+A `when` over text takes a `str` as well as a `&str`. It only reads the text, so there is no `&` to write, and the variable can be used afterwards:
+
+```kraken
+when args[1] {
+    "show" { show() }
+    "add" | "new" { add() }
+    _ { help() }
+}
+```
+
 - It works for numbers, text, characters, `bool` and enums, also with a line break around the `|`.
 - If one side names a field, every side needs the same names with the same types.
 - The same value can't be there twice, and `_` stands alone, because it matches everything.
