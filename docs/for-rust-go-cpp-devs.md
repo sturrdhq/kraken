@@ -26,6 +26,8 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `impl Serialize`, `impl Deserialize` | `encode` and `decode` in an [`impl Codable`](std-json.md#a-form-of-its-own) |
 | `impl From<X> for AppError` | [`impl From[X] for AppError`](ref-errors.md#to-another-type-of-error), which `try` uses as `?` does. An error with a text goes into `fails str` without it |
 | `impl Drop` | `auto fn close(self)` |
+| `thread::spawn(f).join()` | [`sync.spawn(f).wait()`](std-sync.md#wait-for-a-result) |
+| `RUST_BACKTRACE=1` | Nothing: a [panic](ref-panics.md#what-it-looks-like) always lists the functions |
 | `Arc<T>`, `Mutex<T>` | `Shared[T]`, `Mutex[T]` |
 | `format!("{x}")` | `f"{x}"` |
 
