@@ -136,7 +136,7 @@ added github.com/sturrdhq/kraken-colors 1.0.0
 
 This library exists, so you can try it. After `import "colors"`, `colors.rgb(255, 91, 58).hex()` is `#ff5b3a`.
 
-It downloads the library and writes `kraken.lock`, with the exact commit and a checksum of the files. **Keep `kraken.lock` in git.** Then every build, on every computer, gets the same code, or it stops.
+`kraken add` downloads the library and writes `kraken.lock`, with the exact commit and a checksum of the files. **Keep `kraken.lock` in git.** Then every build, on every computer, gets the same code, or it stops.
 
 - **Downloads** only happen if this computer doesn't have a version yet. After that, a build needs no network. `kraken doctor` shows where the files are.
 - **Nothing of a library runs** while it is downloaded or built.

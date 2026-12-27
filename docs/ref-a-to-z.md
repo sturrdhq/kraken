@@ -74,6 +74,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Body.is_empty`](std-http.md#bodyis_empty) | `std/http` · Whether there is nothing in it. |
 | [`Body.len`](std-http.md#bodylen) | `std/http` · How many bytes there are. |
 | [`bool`](ref-bool-and-char.md#bool) | The two values are true and false. |
+| [`bool`](std-random.md#bool) | `std/random` · `true` or `false`, each in half of the cases. |
 | [`break`](ref-loops.md#break-and-continue) | break ends the loop. |
 | [`BTreeIter`](std-collections.md#btreeiter) | `std/collections` · What `BTreeMap.iter` and `BTreeMap.range_iter` return. |
 | [`BTreeIter.next`](std-collections.md#btreeiternext) | `std/collections` · The next entry, or `none` at the end. |
@@ -251,6 +252,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
 | [`.find`](ref-all-methods.md#find) |  |
 | [`float`](ref-floats.md#types) | float is another name for f64. |
+| [`float`](std-random.md#float) | `std/random` · A number from 0 up to 1. |
 | [`.floor`](ref-floats.md#floor) | The next whole number below, as a float. |
 | [`flush`](std-os.md#flush) | `std/os` · Flushes buffered standard output immediately. |
 | [`fmod`](std-math.md#fmod) | `std/math` · Computes the floating-point remainder of `x / y`. |
@@ -320,6 +322,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`inflate`](std-compress.md#inflate) | `std/compress` · Decompresses raw deflate data (RFC 1951, no header or checksum), returning at most `max_bytes` bytes. |
 | [`.insert`](ref-lists.md#insert) | Puts an item at a position and moves the ones after it up. |
 | [`int`](ref-integers.md#types) |  |
+| [`int`](std-random.md#int) | `std/random` · A whole number from `low` to `high`. |
 | [`is_absolute`](std-path.md#is_absolute) | `std/path` · Whether the path starts with `/`. |
 | [`is_dir`](std-fs.md#is_dir) | `std/fs` · Returns `true` if `path` exists and is a directory. |
 | [`.is_empty`](ref-all-methods.md#is_empty) |  |
@@ -480,6 +483,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`percent_decode`](std-http.md#percent_decode) | `std/http` · Replaces each `%` and the two digits after it by the byte that they stand for: `a%20b` becomes `a b`. |
 | [`percent_encode`](std-http.md#percent_encode) | `std/http` · Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes `a%20b%2Fc`. |
 | [`PI`](std-math.md#pi) | `std/math` · Archimedes' constant (pi). |
+| [`pick`](std-random.md#pick) | `std/random` · One of the items, or `none` if there are none. |
 | [`pid`](std-os.md#pid) | `std/os` · Returns the operating system process ID of this program. |
 | [`Pool`](std-collections.md#pool) | `std/collections` · Keeps values in one list and gives out a `Handle` for each. |
 | [`Pool.clear`](std-collections.md#poolclear) | `std/collections` · Removes every value. |
@@ -508,6 +512,15 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
+| [`Random`](std-random.md#random) | `std/random` · Makes random numbers. |
+| [`Random.bool`](std-random.md#randombool) | `std/random` · `true` or `false`, each in half of the cases. |
+| [`Random.float`](std-random.md#randomfloat) | `std/random` · A number from 0 up to 1. |
+| [`Random.int`](std-random.md#randomint) | `std/random` · A whole number from `low` to `high`. |
+| [`Random.new`](std-random.md#randomnew) | `std/random` · Starts somewhere else in each run, as the functions of the module do. |
+| [`Random.pick`](std-random.md#randompick) | `std/random` · One of the items, or `none` if there are none. |
+| [`Random.shuffle`](std-random.md#randomshuffle) | `std/random` · Puts the items of a list in a random order. |
+| [`Random.shuffled`](std-random.md#randomshuffled) | `std/random` · Gives a list back in a random order: `let cards = dice.shuffled([1, 2, 3])`. |
+| [`Random.with_seed`](std-random.md#randomwith_seed) | `std/random` · Two with the same seed give the same numbers, on every computer. |
 | [`random_bytes`](std-os.md#random_bytes) | `std/os` · Returns `len` cryptographically secure random bytes from the operating system. |
 | [`read_bytes`](std-c.md#read_bytes) | `std/c` · Copies `len` bytes that start at `p`. |
 | [`read_bytes`](std-fs.md#read_bytes) | `std/fs` · Reads an entire file as raw bytes, with the same limits as `read_file`. |
@@ -665,6 +678,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Shared.close`](std-sync.md#sharedclose) | `std/sync` · Releases this handle, dropping the value when the last owner closes (also runs automatically at end of scope). |
 | [`Shared.get`](std-sync.md#sharedget) | `std/sync` · Borrows the shared value without copying. |
 | [`Shared.new`](std-sync.md#sharednew) | `std/sync` · Moves `val` into a new shared allocation. |
+| [`shuffle`](std-random.md#shuffle) | `std/random` · Puts the items of a list in a random order. |
+| [`shuffled`](std-random.md#shuffled) | `std/random` · Gives a list back in a random order: `let cards = random.shuffled([1, 2, 3])`. |
 | [`signum`](std-math.md#signum) | `std/math` · Returns `-1.0` if `x < 0.0`, `1.0` if `x > 0.0`, or `x` (`0.0`, `-0.0`, or `NaN`). |
 | [`sin`](std-math.md#sin) | `std/math` · Computes the sine of `x` (in radians). |
 | [`sin_f32`](std-math.md#sin_f32) | `std/math` · Computes the 32-bit sine of `x` (in radians). |

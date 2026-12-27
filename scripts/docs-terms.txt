@@ -129,7 +129,8 @@ search queue, stack -> std-collections.html#deque
 search sort a list, sorting, order by -> std-collections.html#sort
 search tree map, ordered map -> std-collections.html#btreemap
 search arena, graph -> std-collections.html#pool
-search random, random number, uuid -> std-os.html#random_bytes
+search random, random number, rand, rng, dice, shuffle, seed -> std-random.html
+search uuid, secure random, token -> std-os.html#random_bytes
 search date, time, timestamp, now -> std-clock.html
 search input, stdin, readline, command line, argv, arguments -> std-os.html
 search stderr -> std-os.html#eprint

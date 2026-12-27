@@ -109,6 +109,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 - [collections](std-collections.md) — sorting, sets, queues, sorted maps and pools.
 - [math](std-math.md) — sine, powers, logarithms and constants.
+- [random](std-random.md) — random numbers.
 - [regex](std-regex.md) — patterns in text.
 
 ## Files and formats
