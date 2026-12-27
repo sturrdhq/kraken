@@ -224,7 +224,8 @@ typedef enum KrTaskStop {
  * needs a hundred turns until it ends, and a new one begins after every eighth, there are more and more.
  *
  * If nobody is in KR_FIRST, new ones and those in turn take turns. But if a new one ends at once, the next new
- * one can follow, for KR_NEW_FOLLOW_NS. So whoever starts many small ones and then yields lets them go first. */
+ * one can follow, for about KR_NEW_FOLLOW_NS. So whoever starts many small ones and then yields lets them go
+ * first, and large ones do not hold up a server. */
 typedef enum KrKind {
     KR_FIRST,
     KR_IN_TURN, /* those that waited for a connection or a time, or that let others go first */
@@ -1295,11 +1296,13 @@ KR_UNUSED KR_NOINLINE static void kr_worker_not_stuck(KrWorker* w) {
 #define KR_NAP_NS 50000
 
 /* A new task has ended without stopping before. Whether the next new one can follow, although others may be in
- * turn. The clock is only read now and then. */
+ * turn. Reading the clock takes longer than a small task, so this only does it after 4, 8 and 16 of them, and
+ * then after each 32. If they are large, those in turn wait for 8 of them. */
 KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
-    if (++w->ended_at_once % 32u != 0) return true;
+    unsigned n = ++w->ended_at_once;
+    if (n % 32u != 0 && n != 4u && n != 8u && n != 16u) return true;
     int64_t now = kr_time_timer_ns();
-    if (w->ended_at_once == 32u) w->ended_since = now;
+    if (n == 4u) w->ended_since = now;
     return now - w->ended_since < KR_NEW_FOLLOW_NS;
 }
 
@@ -1461,6 +1464,9 @@ KR_UNUSED static bool kr_worker_is_early(KrWorker* w) {
     int64_t share = kr_worker_share();
     int64_t least = now - share * KR_BEGIN_AT_ONCE;
     if (w->begun_until < least) w->begun_until = least;
+    /* While others are in KR_FIRST, new ones begin without coming here. That was long ago, so it does not have to
+     * make up for all of them now. */
+    if (w->more > KR_BEGIN_AT_ONCE) w->more = KR_BEGIN_AT_ONCE;
     w->begun_until += w->more * share;
     w->more = 0;
     w->nap = w->begun_until - now;
