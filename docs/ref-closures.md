@@ -73,7 +73,7 @@ error: cannot push into `xs` while it is borrowed
 ```
 
 - Only the field that is used is borrowed, and not the whole struct.
-- It can't give a variable from outside away, because it can run more than once. Only [in a lock](#in-a-lock), it can.
+- It can't give a variable from outside away, because it can run more than once. A closure that [runs only once](#in-a-lock) can.
 - The result can point at the variables outside, but not at those of the closure itself.
 - To pass the closure on to another function, just give it `f`. It can't go into a field or a list.
 
@@ -95,7 +95,9 @@ fn main() {
 //> 2
 ```
 
-`user` is gone after the call. This only works for a closure that is written right into the call. Nothing that points into the locked value can get out, because another task can change it after the lock.
+`user` is gone after the call. This only works for a closure that is written right into the call. The same goes for [`spawn`](std-sync.md#spawn) and [`catch_panic`](std-sync.md#catch_panic), which also run their closure once.
+
+Nothing that points into the locked value can get out, because another task can change it after the lock.
 
 ## Keep a closure
 
@@ -125,7 +127,7 @@ fn main() {
 - **It closes what it owns** when the last copy is gone.
 - It can't call itself. Use a function with a name for that.
 
-A closure that goes into a [task](std-sync.md#wait-for-a-result) follows the same rules.
+A closure for a [task](std-sync.md#wait-for-a-result) owns what it uses too. But a task runs it only once, so it can also give that away, as in `sync.spawn(|| save(name))`.
 
 ## A pointer to a function variable
 

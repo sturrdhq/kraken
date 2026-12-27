@@ -2528,7 +2528,7 @@ error: this closure can't give `name` away
   = help: use a pointer to it, or a `.copy()`
 ```
 
-**Fix:** Pass a pointer or a `.copy()`. Only a closure [in a lock](ref-closures.md#in-a-lock) can give something away, because it runs once.
+**Fix:** Pass a pointer or a `.copy()`. Only a closure that [runs once](ref-closures.md#in-a-lock) can give something away: in a lock, a task or `catch_panic`.
 
 ### closure-gives
 
