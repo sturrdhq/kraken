@@ -876,6 +876,8 @@ static uint64_t kr_last_used[KR_LAST / 64u]; /* one bit for each size */
 /* What was left when a block of `kr_last` was cut, for the last few cuts. When the first part is freed, the two become one
  * again. Without this, many sizes in turn would cut all blocks into smaller and smaller ones. */
 #define KR_RESTS 8u
+/* The loops over them aren't written out eight times, that makes every program larger. */
+#define KR_NO_UNROLL _Pragma("clang loop unroll(disable)")
 static KrLarge kr_rest[KR_RESTS];
 static size_t kr_rest_next;
 static size_t kr_kept_bytes; /* in both arrays */
@@ -927,8 +929,25 @@ KR_NOINLINE static size_t kr_kept_find(const uint32_t* pages, uint32_t page) {
     return found == 0 ? KR_KEPT : found - 1u;
 }
 
+typedef struct KrKeptFit {
+    uint32_t best; /* The smallest that has at least `units`, or `UINT32_MAX`. */
+    uint32_t most; /* The largest. If there are none, 0. */
+} KrKeptFit;
+
+/* Both as in `kr_kept_size`. */
+KR_NOINLINE static KrKeptFit kr_kept_fit(uint32_t units) {
+    KrKeptFit f = {UINT32_MAX, 0};
+    for (uint32_t i = 0; i < (uint32_t)kr_kept_count; i++) {
+        uint32_t k = kr_kept_size[i];
+        uint32_t fits = k >= units << 8 ? k : UINT32_MAX;
+        f.best = fits < f.best ? fits : f.best;
+        f.most = k > f.most ? k : f.most;
+    }
+    return f;
+}
+
 /* Takes `size` bytes of a kept block, or all if it has less. The caller holds the lock. */
-static KrLarge kr_large_cut(size_t i, size_t size) {
+KR_NOINLINE static KrLarge kr_large_cut(size_t i, size_t size) {
     KrLarge k = kr_kept[i];
     KrLarge b = {k.ptr, k.size < size ? k.size : size};
     if (b.size < k.size) {
@@ -955,8 +974,7 @@ KR_NOINLINE static KrLarge kr_large_settle(KrLarge b) {
     size_t behind = kr_kept_find(kr_kept_start, kr_page(b.ptr + b.size));
     if (behind < KR_KEPT && kr_kept[behind].ptr == b.ptr + b.size) b.size += kr_large_cut(behind, SIZE_MAX).size;
     if (kr_kept_count == KR_KEPT) {
-        uint32_t least = UINT32_MAX;
-        for (size_t i = 0; i < kr_kept_count; i++) least = kr_kept_size[i] < least ? kr_kept_size[i] : least;
+        uint32_t least = kr_kept_fit(0).best;
         away = b;
         if (kr_kept[least & 255u].size < b.size) away = kr_large_cut(least & 255u, SIZE_MAX);
         kr_kept_bytes -= away.size;
@@ -997,7 +1015,6 @@ static KrLarge kr_last_put(KrLarge b) {
 
 /* Keeps the rest of a block that was cut. The caller has to give back what it returns. */
 static KrLarge kr_rest_put(KrLarge rest) {
-    if (rest.size == 0) return (KrLarge){NULL, 0};
     KrLarge* place = &kr_rest[kr_rest_next++ % KR_RESTS];
     KrLarge old = *place;
     *place = rest;
@@ -1014,6 +1031,7 @@ static size_t kr_rest_cut(KrLarge* rest, size_t size) {
 
 /* The rest that begins at `end`, or NULL. */
 static KrLarge* kr_rest_find(const uint8_t* end) {
+    KR_NO_UNROLL
     for (size_t i = 0; i < KR_RESTS; i++) {
         if (kr_rest[i].ptr == end) return &kr_rest[i];
     }
@@ -1023,6 +1041,7 @@ static KrLarge* kr_rest_find(const uint8_t* end) {
 /* Moves all blocks in `kr_last` and `kr_rest` to the others. Returns whether there were any. */
 KR_NOINLINE static bool kr_large_settle_all(void) {
     bool any = false;
+    KR_NO_UNROLL
     for (size_t i = 0; i < KR_RESTS; i++) {
         KrLarge rest = kr_rest[i];
         if (rest.ptr == NULL) continue;
@@ -1061,34 +1080,31 @@ static KrLarge kr_large_take(size_t size, size_t least) {
     kr_kept_wait();
     do {
         size_t last = kr_last_find(units);
-        uint32_t need = size > KR_KEPT_BYTES ? UINT32_MAX : (uint32_t)(units << 8);
-        uint32_t best = UINT32_MAX;
-        uint32_t most = 0;
-        for (size_t i = 0; last != units && i < kr_kept_count; i++) {
-            uint32_t k = kr_kept_size[i];
-            uint32_t fits = k >= need ? k : UINT32_MAX;
-            best = fits < best ? fits : best;
-            most = k > most ? k : most;
+        if (last == units) {
+            b = (KrLarge){kr_last_out(last), size};
+            break;
         }
-        size_t other = last > 0 && last < best >> 8 ? last : best >> 8;
+        KrKeptFit f = kr_kept_fit(size > KR_KEPT_BYTES ? UINT32_MAX >> 8 : (uint32_t)units);
+        size_t best = last > 0 && last < f.best >> 8 ? last : f.best >> 8;
         KrLarge* rest = NULL;
-        for (size_t i = 0; last != units && i < KR_RESTS; i++) {
-            if (kr_rest[i].size < size || kr_rest[i].size >> 14 >= other) continue;
+        KR_NO_UNROLL
+        for (size_t i = 0; i < KR_RESTS; i++) {
+            if (kr_rest[i].size < size || kr_rest[i].size >> 14 >= best) continue;
             rest = &kr_rest[i];
-            other = rest->size >> 14;
+            best = rest->size >> 14;
         }
         if (rest != NULL) {
             b.ptr = rest->ptr;
             b.size = kr_rest_cut(rest, size);
-        } else if (last > 0 && last == other) {
+        } else if (last > 0 && last == best) {
             b = (KrLarge){kr_last_out(last), size};
             away = kr_rest_put((KrLarge){b.ptr + size, (last << 14) - size});
-        } else if (best != UINT32_MAX) {
-            b = kr_large_cut(best & 255u, size);
+        } else if (f.best != UINT32_MAX) {
+            b = kr_large_cut(f.best & 255u, size);
         } else if (kr_large_settle_all()) {
             continue; /* Together with others, they can be large enough. */
-        } else if (kr_kept_count > 0 && kr_kept[most & 255u].size >= least) {
-            b = kr_large_cut(most & 255u, size);
+        } else if (kr_kept_count > 0 && kr_kept[f.most & 255u].size >= least) {
+            b = kr_large_cut(f.most & 255u, size);
         }
         break;
     } while (true);
