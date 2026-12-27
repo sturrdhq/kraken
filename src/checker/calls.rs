@@ -1606,12 +1606,12 @@ impl<'a> FnChecker<'a> {
                 moved
             });
             let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));
-            for Moved { from, entry, is_new, only_lock, points_back } in moved.iter() {
+            for Moved { from, entry: b, is_new, only_lock, points_back } in moved.iter() {
                 let (Reached { borrow, depth, .. }, is_direct) = (&movable[*from], are_direct[*from]);
                 if is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
                     continue;
                 }
-                let (b, is_new, only_lock) = (entry.clone(), *is_new, *only_lock);
+                let (is_new, only_lock) = (*is_new, *only_lock);
                 let depth = if only_lock { 0 } else { *depth };
                 // A value that closes by itself has no call to point at.
                 let span = if self.closing_now.is_some() { b.span } else { span };
@@ -1630,10 +1630,10 @@ impl<'a> FnChecker<'a> {
                             self.report_points_into_itself(b.target, span);
                         }
                     } else if is_new {
-                        let points_back = points_back.get_or_init(|| self.could_point_back(&b, &holders, true));
-                        if !points_back || self.are_apart(&b, to) {
-                            self.remember_store(to, &b, false);
-                        } else if !told_apart && self.own_pointer(&b).is_none()
+                        let points_back = points_back.get_or_init(|| self.could_point_back(b, &holders, true));
+                        if !points_back || self.are_apart(b, to) {
+                            self.remember_store(to, b, false);
+                        } else if !told_apart && self.own_pointer(b).is_none()
                             || several && !passed_on
                             || b.fields != to.fields
                         {
@@ -1667,16 +1667,16 @@ impl<'a> FnChecker<'a> {
                 let is_there = |e: &BorrowEntry| {
                     e.target == b.target
                         && paths_overlap(e.path_in(&var.ty), to.path_in_target())
-                        && same_but_for_deep(&e.kept(), &b)
+                        && same_but_for_deep(&e.kept(), b)
                 };
                 // It is there already, and `can_be_moved_in` has worked out in which field it can be now.
                 if self.stand_in_param(to.target).is_none() && var.holds_borrows.iter().any(is_there) {
                     continue;
                 }
-                let stored = [b];
-                self.store_borrows_in(to, &holders, depth, &stored, false, span);
+                let stored = std::slice::from_ref(b);
+                self.store_borrows_in(to, &holders, depth, stored, false, span);
                 if limit == 0 && (!only_lock || self.stand_in_param(to.target).is_some()) {
-                    self.keep_borrows_for_caller(&stored);
+                    self.keep_borrows_for_caller(stored);
                 }
             }
         }
