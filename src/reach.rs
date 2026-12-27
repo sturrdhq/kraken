@@ -385,8 +385,10 @@ mod tests {
         let files = "import \"std/fs\"\nimport \"colors\"\ntrait Save { fn save(&self) -> bool }\n\
                      impl Save for colors.Red { fn save(&self) -> bool { return fs.exists(\"x\") } }\n\
                      impl Save for int { fn save(&self) -> bool { return fs.exists(\"x\") } }\n\
+                     struct T { x: int\n fn a(&self) -> bool { return fs.exists(\"x\") } }\nfn helper() -> bool { return fs.exists(\"x\") }\n\
                      fn main() { print(colors.Red(x: 1).save(), 1.save(), colors.run(|| fs.exists(\"x\"))) }";
-        let red = "pub struct Red { pub x: int }\npub fn a() -> Red { return Red(x: 1) }\npub fn run(f: fn() -> bool) -> bool { return f() }";
+        let red = "pub struct Red { pub x: int }\npub fn a() -> Red { return Red(x: 1) }\npub fn run(f: fn() -> bool) -> bool { return f() }\n\
+                   pub fn same[T](x: T) -> T { return x }\nfn b(helper: int) -> int { return same(helper) }";
         assert_eq!(colors(&format!("--- main.kr\n{files}\n--- colors/c.kr\n{red}")), "");
     }
 
