@@ -144,6 +144,7 @@ when args[1] {
 ```
 
 - It works for numbers, text, characters, `bool` and enums, also with a line break around the `|`.
+- **Pointers and optionals make no difference to the arms.** They are compared with the value itself, so `5 { .. }` works for an `int`, a `&int`, an `int?` and a `&int?`, and `"Ada" { .. }` for a `str?`. `none { .. }` is there if the value is `none`. `true`, `false` and `none` are all there is for a `bool?`.
 - If one side names a field, every side needs the same names with the same types.
 - The same value can't be there twice, and `_` stands alone, because it matches everything.
 
