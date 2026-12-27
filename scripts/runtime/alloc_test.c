@@ -582,17 +582,24 @@ static void large_sizes(void) {
     large_kept();
     /* Two blocks of one size: only one has a place of its own. The other has to stay too, and a small one goes. */
     size_t size = 150u * 16384u;
+    uint8_t* wall = (uint8_t*)kr_xmalloc(size + 16384u);
     uint8_t* a = (uint8_t*)kr_xmalloc(size);
+    uint8_t* wall2 = (uint8_t*)kr_xmalloc(size + 16384u);
     uint8_t* b = (uint8_t*)kr_xmalloc(size);
+    long live = atomic_load(&mapped_live);
     kr_free(a, size);
     kr_free(b, size);
     large_kept();
-    long live = atomic_load(&mapped_live);
+    live = atomic_load(&mapped_live) - live;
+    CHECK(live < 0 && live > -(long)size, "large-sizes: %ld bytes went back to the system", -live);
+    live = atomic_load(&mapped_live);
     a = (uint8_t*)kr_xmalloc(size);
     b = (uint8_t*)kr_xmalloc(size);
     CHECK(atomic_load(&mapped_live) == live, "large-sizes: a large block went away, and the small ones stayed");
     kr_free(a, size);
     kr_free(b, size);
+    kr_free(wall, size + 16384u);
+    kr_free(wall2, size + 16384u);
     for (size_t i = 1; i < SMALL; i += 2u) kr_free(small[i], (4u + i % 5u) * 16384u);
     large_kept();
 #endif
@@ -610,6 +617,16 @@ static void large_direct(void) {
     uint8_t* q = (uint8_t*)kr_large_resize((KrLarge){p, 6u * u}, 10u * u, true);
     CHECK(q == p, "large-direct: the block has moved");
     for (size_t i = 0; i < 10u * u; i++) CHECK(q[i] == 0, "large-direct: byte %zu isn't 0", i);
+    /* One that can't grow there moves to another kept block, and its new bytes have to be 0 too. */
+    p = kr_map(NULL, 40u * u);
+    memset(p, 0, 6u * u);
+    memset(p + 20u * u, 255, 20u * u);
+    kr_large_keep((KrLarge){p + 20u * u, 20u * u});
+    q = (uint8_t*)kr_large_resize((KrLarge){p, 6u * u}, 20u * u, true);
+    CHECK(q == p + 20u * u, "large-direct: the block didn't move to the kept one");
+    for (size_t i = 0; i < 20u * u; i++) CHECK(q[i] == 0, "large-direct: byte %zu isn't 0 after the move", i);
+    kr_large_settle_all();
+    while (kr_kept_count > 0) kr_kept_bytes -= kr_large_cut(0, SIZE_MAX).size;
     /* A kept block whose page number has the same lowest 32 bits as the end of ours, and one like that at the start. The
      * thread checker doesn't allow memory that far away. */
 #if !defined(__has_feature) || !__has_feature(thread_sanitizer)

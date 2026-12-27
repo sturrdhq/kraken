@@ -875,9 +875,7 @@ static uint8_t* kr_last[KR_LAST];
 static uint64_t kr_last_used[KR_LAST / 64u]; /* one bit for each size */
 /* What was left when a block of `kr_last` was cut, for the last few cuts. When the first part is freed, the two become one
  * again. Without this, many sizes in turn would cut all blocks into smaller and smaller ones. */
-#define KR_RESTS 8u
-/* The loops over them aren't written out eight times, that makes every program larger. */
-#define KR_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#define KR_RESTS 8u /* The loops over them stay loops: written out eight times, they make every program larger. */
 static KrLarge kr_rest[KR_RESTS];
 static size_t kr_rest_next;
 static size_t kr_kept_bytes; /* in both arrays */
@@ -886,6 +884,7 @@ static size_t kr_kept_bytes; /* in both arrays */
 KR_NOINLINE static void kr_kept_wait(void) {
     for (size_t i = 0; i < 40u; i++) {
         if (pthread_mutex_trylock(&kr_kept_lock) == 0) return;
+#pragma clang loop unroll(disable)
         for (size_t k = 0; k < 8u; k++) {
 #if defined(__aarch64__)
             __asm__ volatile("isb");
@@ -912,7 +911,7 @@ static uint8_t* kr_map(void* place, size_t size) {
 
 static uint32_t kr_page(const uint8_t* p) { return (uint32_t)((uintptr_t)p >> 12); }
 
-static void kr_kept_put(size_t i, KrLarge b) {
+KR_NOINLINE static void kr_kept_put(size_t i, KrLarge b) {
     kr_kept[i] = b;
     kr_kept_start[i] = kr_page(b.ptr);
     kr_kept_end[i] = kr_page(b.ptr + b.size);
@@ -922,6 +921,7 @@ static void kr_kept_put(size_t i, KrLarge b) {
 /* Where `page` is in the array, or `KR_KEPT`. It has no early end, because then the compiler can't compare several at once. */
 KR_NOINLINE static size_t kr_kept_find(const uint32_t* pages, uint32_t page) {
     uint32_t found = 0;
+#pragma clang loop interleave_count(2)
     for (uint32_t i = 0; i < (uint32_t)kr_kept_count; i++) {
         uint32_t here = pages[i] == page ? i + 1u : 0;
         found = here > found ? here : found;
@@ -937,6 +937,7 @@ typedef struct KrKeptFit {
 /* Both as in `kr_kept_size`. */
 KR_NOINLINE static KrKeptFit kr_kept_fit(uint32_t units) {
     KrKeptFit f = {UINT32_MAX, 0};
+#pragma clang loop interleave_count(2)
     for (uint32_t i = 0; i < (uint32_t)kr_kept_count; i++) {
         uint32_t k = kr_kept_size[i];
         uint32_t fits = k >= units << 8 ? k : UINT32_MAX;
@@ -985,7 +986,7 @@ KR_NOINLINE static KrLarge kr_large_settle(KrLarge b) {
 }
 
 /* The smallest size in `kr_last` that is not below `units`, or 0. */
-static size_t kr_last_find(size_t units) {
+KR_NOINLINE static size_t kr_last_find(size_t units) {
     if (units >= KR_LAST) return 0;
     size_t i = units / 64u;
     uint64_t used = kr_last_used[i] & UINT64_MAX << units % 64u;
@@ -1031,7 +1032,7 @@ static size_t kr_rest_cut(KrLarge* rest, size_t size) {
 
 /* The rest that begins at `end`, or NULL. */
 static KrLarge* kr_rest_find(const uint8_t* end) {
-    KR_NO_UNROLL
+#pragma clang loop unroll(disable)
     for (size_t i = 0; i < KR_RESTS; i++) {
         if (kr_rest[i].ptr == end) return &kr_rest[i];
     }
@@ -1041,20 +1042,23 @@ static KrLarge* kr_rest_find(const uint8_t* end) {
 /* Moves all blocks in `kr_last` and `kr_rest` to the others. Returns whether there were any. */
 KR_NOINLINE static bool kr_large_settle_all(void) {
     bool any = false;
-    KR_NO_UNROLL
-    for (size_t i = 0; i < KR_RESTS; i++) {
-        KrLarge rest = kr_rest[i];
-        if (rest.ptr == NULL) continue;
+    size_t i = 0;
+#pragma clang loop unroll(disable)
+    while (true) {
+        KrLarge b;
+        if (i < KR_RESTS) {
+            b = kr_rest[i];
+            kr_rest[i++] = (KrLarge){NULL, 0};
+            if (b.ptr == NULL) continue;
+        } else {
+            size_t units = kr_last_find(0);
+            if (units == 0) return any;
+            b = (KrLarge){kr_last_out(units), units << 14};
+        }
         any = true;
-        kr_rest[i] = (KrLarge){NULL, 0};
-        rest = kr_large_settle(rest);
-        if (rest.ptr != NULL) munmap(rest.ptr, rest.size);
-    }
-    for (size_t units; (units = kr_last_find(0)) != 0; any = true) {
-        KrLarge away = kr_large_settle((KrLarge){kr_last_out(units), units << 14});
+        KrLarge away = kr_large_settle(b);
         if (away.ptr != NULL) munmap(away.ptr, away.size);
     }
-    return any;
 }
 
 /* Keeps the block for the next large one, or gives it back to the system. */
@@ -1087,11 +1091,12 @@ static KrLarge kr_large_take(size_t size, size_t least) {
         KrKeptFit f = kr_kept_fit(size > KR_KEPT_BYTES ? UINT32_MAX >> 8 : (uint32_t)units);
         size_t best = last > 0 && last < f.best >> 8 ? last : f.best >> 8;
         KrLarge* rest = NULL;
-        KR_NO_UNROLL
+#pragma clang loop unroll(disable)
         for (size_t i = 0; i < KR_RESTS; i++) {
-            if (kr_rest[i].size < size || kr_rest[i].size >> 14 >= best) continue;
+            size_t has = kr_rest[i].size >> 14;
+            if (has < units || has >= best) continue;
             rest = &kr_rest[i];
-            best = rest->size >> 14;
+            best = has;
         }
         if (rest != NULL) {
             b.ptr = rest->ptr;
