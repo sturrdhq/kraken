@@ -1,0 +1,17 @@
+{"b":2,"a":1,"last":7} 10
+true 0 true event(..)
+key 42 true false key_event(type: 3, key: 42, down: true, repeat: false, ..)
+text typed 2
+7 10 false 1 Kept(last: event(..), count: 1)
+true 5
+8
+17 17 17 partly(b: 0, a: 1, last: 7, ..)
+tagged(kind: 1, number: 2.5, after: 3, ..) 128 2.5
+true true
+0 0 common(..)
+4607182418800017408 63 false
+true true
+2 144680345676153346
+6 [6]
+18 with_union(value: number(..), kind: 1, ..)
+[5, 5, 4607182418800017408]

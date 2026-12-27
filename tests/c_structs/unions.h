@@ -60,7 +60,7 @@ struct partly {
 };
 
 union two { int *a; const char *b; };
-typedef union { union two one, other; int n; } twice;
+typedef union { union two one, other; int n; } pair_of_two;
 
 // Its union has no name.
 struct tagged {

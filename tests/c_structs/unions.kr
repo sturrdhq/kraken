@@ -11,7 +11,7 @@ extern "C" from "unions.h" {
     union number { f: f64, i: i64, bytes: [u8; 8], many: [i64; 1], on: bool, .. }
     struct partly { b: u32, a: u8, last: u8, .. }
     union two { a: *mut i32?, b: *u8? }
-    union twice { one: two, other: two, .. }
+    union pair_of_two { one: two, other: two, .. }
     struct tagged { kind: i32, number: f64, after: i32, .. }
     fn tagged_sum(t: *tagged) -> f64
     struct with_union { value: number, kind: i32, .. }
@@ -72,7 +72,7 @@ fn parts() {
     let t = tagged(kind: 1, number: 2.5, after: 3, ..)
     print(t, tagged_sum(&t), t.copy().number)
     // Each of these puts the same types of pointers there.
-    let mut both = twice(one: two(..))
+    let mut both = pair_of_two(one: two(..))
     both.other = two(..)
     print(both.one.a == none, both.other.b == none)
     print(partly(..).b, with_union(..).kind, common(..))
