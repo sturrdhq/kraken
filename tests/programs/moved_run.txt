@@ -243,3 +243,20 @@ fn main() {
 //> [] ["a line"]
 //> 1
 //> 0
+
+=== a_type_called_list_with_its_own_extend
+struct list {
+    all: [&str]
+
+    fn extend(&mut self from items, items: &[str]) {
+        for i in 0..items.len() { self.all.push(&items[i]) }
+    }
+}
+
+fn main() {
+    let mut mine = list(all: [])
+    let words = [str("one"), str("two")]
+    mine.extend(&words)
+    print(mine.all)
+}
+//> ["one", "two"]

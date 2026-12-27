@@ -700,7 +700,7 @@ impl<'a> FnChecker<'a> {
         let self_count = usize::from(receiver.is_some());
         if args.len() + self_count != sig.params.len() {
             let takes = count(sig.params.len() - self_count, "argument");
-            let message = format!("`{}` takes {takes}, found {}", sig.name, args.len());
+            let message = format!("`{}` takes {takes}, found {}", sig.name.trim_start_matches(':'), args.len());
             self.report(Diagnostic::error(message, span).with_code("argument-count"));
             self.check_args(args);
             return ExprInfo::error();
@@ -1683,7 +1683,7 @@ impl<'a> FnChecker<'a> {
                 if depth > limit && !is_known {
                     let call = match &self.closing_now {
                         Some(value) => format!("closing {value}"),
-                        None => format!("`{function}`"),
+                        None => format!("`{}`", function.trim_start_matches(':')),
                     };
                     let (source, target) = (&self.vars[b.target], &self.vars[to.target]);
                     let (from, into) = (&source.name, &target.name);

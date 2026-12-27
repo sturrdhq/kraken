@@ -667,11 +667,11 @@ impl ListOp {
     }
 }
 
-/// The name of the built-in `replace` where a declared function could have the same one.
+// The checker relies on what these built-in functions do. No declared function can have such a name, also not a method of
+// a type that is called `map`.
 pub const REPLACE: &str = "::replace";
-/// The name of `xs.extend(&items)` in its signature.
-const EXTEND: &str = "list.extend";
-pub const GET_OR_INSERT: &str = "map.get_or_insert";
+const EXTEND: &str = "::list.extend";
+pub const GET_OR_INSERT: &str = "::map.get_or_insert";
 
 #[derive(Debug, Clone)]
 pub struct FnSig {

@@ -529,3 +529,26 @@ fn main() {
     print(all[0].views[1][0])
 }
 //> cannot reassign `x` while it is borrowed
+
+=== a_type_called_map_with_its_own_get_or_insert
+struct R { text: &str }
+
+struct S { kept: str }
+
+struct W { a: &mut R, b: &mut S }
+
+struct map {
+    n: int
+
+    fn get_or_insert(&mut self, k: int, w: W) { w.a.text = &w.b.kept }
+}
+
+fn main() {
+    let mut a = R(text: "x")
+    let mut b = S(kept: str("the text of b, long enough for the heap"))
+    let mut h = map(n: 1)
+    h.get_or_insert(1, W(a: &mut a, b: &mut b))
+    b.kept = str("another text, long enough for the heap")
+    print(a.text)
+}
+//> cannot mutate `b.kept` while it is mutably borrowed
