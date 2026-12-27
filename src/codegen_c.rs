@@ -966,30 +966,27 @@ impl<'a> CGenerator<'a> {
             user_shards.push(std::mem::take(&mut self.out));
         }
 
-        // MEASURING ONLY
-        let cut = crate::parallel_build::knob("KR_CUT", 0) * 1024;
-        if cut > 0 {
-            let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
-            self.out.push_str(start);
-            for (i, f) in rest_fns.iter().enumerate() {
-                self.emit_fn(f);
-                let size = self.out.len();
-                let hash = f.name.bytes().fold(0u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29));
-                let name_cuts = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60 == 0;
-                if i + 1 == rest_fns.len() || size >= cut * 2 || size >= cut * 3 / 4 && name_cuts {
-                    user_shards.push(std::mem::take(&mut self.out));
-                    self.out.push_str(start);
-                }
+        // A part ends at a function whose name says so. So a new or larger function changes its own part, and the ones
+        // after it stay the same.
+        const START: &str = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        const USUAL_SIZE: usize = 96 * 1024;
+        let old = crate::parallel_build::knob("KR_OLD", 0) == 1; // MEASURING ONLY
+        let usual_len = if old { chunk_size } else { crate::parallel_build::knob("KR_PART", 32) };
+        let mut len = 0;
+        self.out.push_str(START);
+        for f in &rest_fns {
+            self.emit_fn(f);
+            len += 1;
+            let reaches = |quarters: usize| len * 4 >= usual_len * quarters || self.out.len() * 4 >= USUAL_SIZE * quarters;
+            let is_full = if old { len == usual_len } else { reaches(8) || reaches(3) && ends_a_part(&f.name) };
+            if is_full {
+                user_shards.push(std::mem::replace(&mut self.out, START.to_string()));
+                len = 0;
             }
-            self.out.clear();
         }
-        for chunk in rest_fns.chunks(chunk_size).filter(|_| cut == 0) {
-            self.out
-                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
-            for f in chunk {
-                self.emit_fn(f);
-            }
-            user_shards.push(std::mem::take(&mut self.out));
+        let last = std::mem::take(&mut self.out);
+        if len > 0 || rest_fns.is_empty() {
+            user_shards.push(last);
         }
 
         self.out.push_str(KR_AT_TYPE);
@@ -11184,6 +11181,13 @@ fn escape(name: &str) -> String {
         }
     }
     out
+}
+
+/// True for one of eight names, and always for the same ones.
+fn ends_a_part(name: &str) -> bool {
+    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+    let hash = name.bytes().fold(0, |hash: u64, byte| (hash ^ u64::from(byte)).wrapping_mul(ODD).rotate_left(29));
+    hash.wrapping_mul(ODD) >> 61 == 0
 }
 
 /// The function of `runtime/text.h` that a function of the library stands for.
