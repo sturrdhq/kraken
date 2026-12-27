@@ -169,6 +169,8 @@ pub(super) struct Findings {
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
     /// called.
     pub(super) expr_types: HashMap<Span, Type>,
+    /// Every expression with a `&str` that is copied, because a `str` is needed there.
+    pub(super) text_copies: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
@@ -1571,6 +1573,7 @@ impl<'p> ProgramChecker<'p> {
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
+                self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if kind != BodyKind::Alone {
                     let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
@@ -2387,17 +2390,18 @@ impl<'a> FnChecker<'a> {
             self.solve(params, found, args, result, expected);
             return;
         };
-        let fits = |me: &Self, found: &HashMap<String, Type>| {
+        // With `copied`, a `&str` fits a `str` too.
+        let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
             let ty = match me.filled_in(result, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && becomes_str(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
             self.solve(params, found, args, None, None);
-            if params.iter().all(|p| found.contains_key(p)) && fits(self, found) {
+            if params.iter().all(|p| found.contains_key(p)) && fits(self, found, false) {
                 return;
             }
             self.guessed = guessed;
@@ -2411,20 +2415,31 @@ impl<'a> FnChecker<'a> {
             expected = inner;
         }
         self.solve(params, found, args, Some(result), Some(expected));
-        if fits(self, found) {
+        if fits(self, found, false) {
             return;
         }
         let mut other = known;
         self.fit(result, inside_optional(result, expected), params, &mut other);
         self.solve(params, &mut other, args, None, None);
+        if !fits(self, &other, false) || !params.iter().all(|p| other.contains_key(p)) {
+            return;
+        }
+        let mut has_copies = false;
         let args_fit = args.iter().all(|(written, arg)| {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in(written, &other);
-                wanted.is_none_or(|wanted| quoted_fits(arg, &wanted) || is_assignable(self.registry, &wanted, &actual))
+                wanted.is_none_or(|wanted| {
+                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) {
+                        return true;
+                    }
+                    has_copies = true;
+                    becomes_str(&wanted, &actual)
+                })
             }
         });
-        if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {
+        // In `let one: str = first(&name, &other)`, only the text that comes back is copied, not both before.
+        if args_fit && !(has_copies && fits(self, found, true)) {
             *found = other;
         }
     }

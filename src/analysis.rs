@@ -1081,11 +1081,22 @@ impl Ty {
         })
     }
 
-    /// Whether this is the type of a text in quotes that becomes a `str`, because the value after it is one:
-    /// `known ? "none" : name`. Another `&str` in that place is an error.
-    fn is_quoted_before(&self, next: &Ty) -> bool {
-        let own = Ty::named("str");
-        *self == Ty::view() && (*next == own || *next == Ty::opt(own))
+    /// Whether this is the type of a `&str` that becomes a `str`, because the value after it is one: `known ? "none" : name`.
+    fn is_view_before(&self, next: &Ty) -> bool {
+        *self == Ty::view() && next.is_own_text()
+    }
+
+    /// `str` or `str?`.
+    fn is_own_text(&self) -> bool {
+        match self {
+            Ty::Opt(inner) => inner.is_own_text(),
+            ty => *ty == Ty::named("str"),
+        }
+    }
+
+    /// Whether an `actual` can go where this type is wanted, or becomes a `str` there.
+    fn takes(&self, actual: &Ty) -> bool {
+        self.accepts(actual) || self.is_own_text() && *actual.target() == Ty::named("str")
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
@@ -1537,6 +1548,28 @@ impl Probe {
     }
 }
 
+/// What a call gives to a parameter that takes a `str`.
+pub struct TextArg {
+    pub function: SymbolId,
+    /// The parameter, as a place in `params`.
+    pub index: usize,
+    pub value: Span,
+    pub given: GivenText,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GivenText {
+    /// A text in quotes.
+    Quoted,
+    /// A `str` that the caller gives away.
+    Own,
+    /// A `&str` or a `&mut str`, so the text is copied.
+    View,
+    /// A pointer to one of these. The text is copied too.
+    Pointer,
+    Unknown,
+}
+
 /// One file of a program, as the analysis reads it.
 struct File<'a> {
     program: &'a Program,
@@ -1574,6 +1607,14 @@ pub struct Analysis {
     /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
     /// same items one by one.
     pub lists: Vec<(Span, &'static str)>,
+    /// What the calls in the open file give to each parameter with the type `str`.
+    pub text_args: Vec<TextArg>,
+    /// Each `&name` in the open file where a `str` is needed, so the text is copied.
+    pub text_copies: Vec<Span>,
+    /// Each `&name` that is only read although it stands for a `str`: `name == &other`, `ages.get(&name)`.
+    pub text_reads: Vec<Span>,
+    /// Each closure in the open file that a new task gets. It owns what it uses.
+    pub task_closures: Vec<Span>,
     /// The `i` in each `for i, x in list`, and what has to go so that only `x` is left.
     pub numbers: HashMap<SymbolId, Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
@@ -1662,6 +1703,10 @@ impl Analysis {
             filled: walker.filled,
             json_fields: walker.json_fields,
             lists: walker.lists,
+            text_args: walker.text_args,
+            text_copies: walker.text_copies,
+            text_reads: walker.text_reads,
+            task_closures: walker.task_closures,
             numbers: walker.numbers,
             values: walker.values,
             globals: walker.globals,
@@ -2309,10 +2354,11 @@ impl GenericCall {
             return self.solve(&self.known, expected);
         };
         let is_complete = |types: &Types| self.params.iter().all(|p| types.contains_key(p));
-        let fits = |types: &Types| match self.fill(self.value(), types) {
-            Ty::Opt(inner) if before != Before::Nothing => expected.accepts(&inner),
-            ty => expected.accepts(&ty),
+        let result = |types: &Types| match self.fill(self.value(), types) {
+            Ty::Opt(inner) if before != Before::Nothing => *inner,
+            ty => ty,
         };
+        let fits = |types: &Types| expected.accepts(&result(types));
         if before != Before::Nothing {
             let alone = self.solve(&self.known, None);
             if is_complete(&alone.0) && fits(&alone.0) {
@@ -2337,12 +2383,20 @@ impl GenericCall {
         let filled = self.inside_optional(expected);
         self.value().fit(filled, &self.params, &mut other);
         let other = self.solve(&other, None);
+        if !is_complete(&other.0) || !fits(&other.0) {
+            return first;
+        }
+        let mut has_copies = false;
         let args_fit = self.args.iter().all(|a| {
             let wanted = self.fill(&a.written, &other.0);
             let is_own = || wanted.accepts(&a.actual.map(&|ty| (*ty == Ty::view()).then(|| Ty::named("str"))));
-            a.literal || wanted.accepts(&a.actual) || a.quoted && is_own()
+            if a.literal || wanted.accepts(&a.actual) || a.quoted && is_own() {
+                return true;
+            }
+            has_copies = true;
+            wanted.takes(&a.actual)
         });
-        if args_fit && is_complete(&other.0) && fits(&other.0) {
+        if args_fit && !(has_copies && expected.takes(&result(&first.0))) {
             other
         } else {
             first
@@ -2416,6 +2470,12 @@ struct Walker {
     filled: HashMap<usize, Types>,
     json_fields: Vec<(SymbolId, Span)>,
     lists: Vec<(Span, &'static str)>,
+    text_args: Vec<TextArg>,
+    text_copies: Vec<Span>,
+    text_reads: Vec<Span>,
+    task_closures: Vec<Span>,
+    /// True in `expect_to_read`.
+    is_reading: bool,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -3275,6 +3335,16 @@ impl Walker {
         item.is_some_and(|id| self.is_from(id, "std/os", "exit"))
     }
 
+    /// True for `sync.spawn` and `sync.spawn_os`, also with a type in brackets.
+    fn starts_task(&self, callee: &Expr) -> bool {
+        let name = match &callee.kind {
+            ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => object,
+            _ => callee,
+        };
+        self.item_named(name)
+            .is_some_and(|id| ["spawn", "spawn_os"].iter().any(|name| self.is_from(id, "std/sync", name)))
+    }
+
     fn is_from(&self, id: SymbolId, module: &str, name: &str) -> bool {
         let item = &self.symbols[id];
         item.name == name && self.paths.get(item.module).is_some_and(|m| m == module)
@@ -3969,6 +4039,9 @@ impl Walker {
                 }
                 let wanted = self.assign_to(target);
                 self.expect(value, &wanted);
+                if *op == AssignOp::Assign {
+                    self.expect_new_key(target);
+                }
             }
             StmtKind::Return(value) => {
                 if let Some(value) = value {
@@ -4633,9 +4706,21 @@ impl Walker {
         })
     }
 
+    /// True if something ends when this value closes. A `sync.Task` goes on without anybody who waits for it.
+    fn ends_something(&self, ty: &Ty) -> bool {
+        holds(&self.symbols, &self.types, ty, &mut Vec::new(), &|ty| match ty {
+            Ty::Array(_, Len::Number(0)) | Ty::Ref { .. } => Some(false),
+            Ty::Named(name) | Ty::Generic(name, _) => {
+                let id = *self.types.get(name)?;
+                self.is_from(id, "std/sync", "Task").then_some(false)
+            }
+            _ => None,
+        })
+    }
+
     /// Nothing keeps the result of `m.lock()` on a line by itself, so it closes before the next line.
     fn check_kept(&mut self, expr: &Expr, ty: &Ty) {
-        if !is_new(expr) || !self.closes(ty) {
+        if !is_new(expr) || !self.ends_something(ty) {
             return;
         }
         // A new name, because an earlier value with this one has to stay open.
@@ -4794,7 +4879,7 @@ impl Walker {
                     types.push(ty);
                 }
                 // The first item decides.
-                let own = types.iter().position(|ty| types[0].is_quoted_before(ty)).unwrap_or(0);
+                let own = types.iter().position(|ty| types[0].is_view_before(ty)).unwrap_or(0);
                 let ty = types.into_iter().nth(own).unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
@@ -4809,10 +4894,10 @@ impl Walker {
                     let (k, v) = first.clone().unwrap_or((Ty::Void, Ty::Void));
                     let found = (self.expr_like(key, &k), self.expr_like(value, &v));
                     let (k, v) = first.get_or_insert_with(|| found.clone());
-                    if k.is_quoted_before(&found.0) {
+                    if k.is_view_before(&found.0) {
                         *k = found.0;
                     }
-                    if v.is_quoted_before(&found.1) {
+                    if v.is_view_before(&found.1) {
                         *v = found.1;
                     }
                 }
@@ -4878,6 +4963,10 @@ impl Walker {
             ExprKind::Call { callee, args } => {
                 let ty = self.call(expr, callee, args);
                 self.remember_call(callee, args, &ty);
+                if self.file == 0 && self.starts_task(callee) {
+                    let closures = args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_)));
+                    self.task_closures.extend(closures.map(|arg| arg.value.span));
+                }
                 if self.is_exit(callee) {
                     self.function.ends.push(expr.span);
                 }
@@ -5111,6 +5200,12 @@ impl Walker {
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
                 self.expect_result(expr, &[], ty, Before::Nothing);
             }
+            ExprKind::Unary { op: UnaryOp::Ref, expr: text } => {
+                if self.file == 0 && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text() {
+                    let found = if self.is_reading { &mut self.text_reads } else { &mut self.text_copies };
+                    found.push(expr.span);
+                }
+            }
             _ => {}
         }
     }
@@ -5131,6 +5226,24 @@ impl Walker {
         };
         self.remember(expr.span, &result);
         Some(result)
+    }
+
+    /// Like `expect`, where a text is only read, so it isn't copied: `name == &other`, `ages.get(&name)`.
+    fn expect_to_read(&mut self, expr: &Expr, ty: &Ty) {
+        let before = std::mem::replace(&mut self.is_reading, true);
+        self.expect(expr, ty);
+        self.is_reading = before;
+    }
+
+    /// In `ages[&name] = 1`, the map gets the key too, unlike in `ages[&name]`.
+    fn expect_new_key(&mut self, target: &Expr) {
+        let ExprKind::Index { object, index } = &target.kind else {
+            return;
+        };
+        let map = self.values.iter().rfind(|(span, _)| *span == object.span);
+        if let Some(Ty::Map(key, _)) = map.map(|(_, ty)| ty.target().clone()) {
+            self.expect(index, &key);
+        }
     }
 
     /// The last value of a block is the value of the block.
@@ -5252,7 +5365,11 @@ impl Walker {
         let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
             self.expr_like(right, &Ty::named("bool"))
         } else {
-            self.expr_like(right, &a)
+            let ty = self.expr(right);
+            if a.decides() {
+                self.expect_to_read(right, &a);
+            }
+            ty
         };
         if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
             self.check_zero(right);
@@ -5361,7 +5478,7 @@ impl Walker {
             Ty::List(_) | Ty::Array(..) if !matches!(index, Ty::Range(_)) => {
                 self.expect(at, &Ty::named("usize"));
             }
-            Ty::Map(key, _) => self.expect(at, key),
+            Ty::Map(key, _) => self.expect_to_read(at, key),
             // A list or a map, depending on what `T` is.
             target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
                 self.expect(at, &Ty::Unknown);
@@ -5500,6 +5617,7 @@ impl Walker {
         values: &[CallArg],
         actual: Vec<(Ty, bool)>,
     ) -> Ty {
+        self.remember_texts(id, values, &actual);
         let symbol = self.symbols[id].clone();
         let (params, known) = self.params_of_call(id, owner, given);
         let written = symbol.params.into_iter().map(|(_, ty)| ty);
@@ -5512,6 +5630,32 @@ impl Walker {
         };
         let types = self.solve(name, call, values);
         symbol.ty.fill(&types)
+    }
+
+    /// Remembers what a call of this function gives to its parameters with the type `str`.
+    fn remember_texts(&mut self, function: SymbolId, values: &[CallArg], actual: &[(Ty, bool)]) {
+        if self.file != 0 {
+            return;
+        }
+        let own = Ty::named("str");
+        let params = self.symbols[function].params.iter().map(|(_, ty)| ty);
+        for (index, ((param, value), (ty, _))) in params.zip(values).zip(actual).enumerate() {
+            if *param != own {
+                continue;
+            }
+            let given = if has_only_quoted(&value.value) {
+                GivenText::Quoted
+            } else if *ty == own {
+                GivenText::Own
+            } else if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) {
+                GivenText::View
+            } else if *ty.target() == own {
+                GivenText::Pointer
+            } else {
+                GivenText::Unknown
+            };
+            self.text_args.push(TextArg { function, index, value: value.value.span, given });
+        }
     }
 
     /// Remembers what is known about this value, which has the type `ty`.
@@ -6384,7 +6528,10 @@ impl Walker {
             _ => None,
         };
         if let Some(wanted) = wanted {
-            args.iter().for_each(|a| self.expect(&a.value, &wanted));
+            let looks_up = matches!(&method.name[..], "contains" | "index_of" | "get" | "remove");
+            for arg in args {
+                if looks_up { self.expect_to_read(&arg.value, &wanted) } else { self.expect(&arg.value, &wanted) }
+            }
         }
         if !methods_on(&target).any(|m| m.name == method.name) {
             self.unknown_method(&target, method);
@@ -7245,7 +7392,7 @@ fn either(a: Ty, b: Ty) -> Ty {
         (Ty::None, ty @ (Ty::None | Ty::Opt(_))) | (ty @ Ty::Opt(_), Ty::None) => ty,
         (Ty::None, ty) | (ty, Ty::None) => Ty::opt(ty),
         (a, b) if b == Ty::opt(a.settled()) => b,
-        (a, b) if a.is_quoted_before(&b) => b,
+        (a, b) if a.is_view_before(&b) => b,
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
@@ -9265,7 +9412,7 @@ fn main() {
                 }
             }
         }
-        assert_eq!(checked, 1170);
+        assert_eq!(checked, 1532);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

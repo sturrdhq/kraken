@@ -116,7 +116,7 @@ impl Loop<'_> {
 }
 
 /// Collects the values that this expression looks at, but which are in no way a part of what it gives.
-fn only_read(expr: &Expr, found: &mut Vec<Span>) {
+pub(super) fn only_read(expr: &Expr, found: &mut Vec<Span>) {
     match &expr.kind {
         ExprKind::Format(parts) => {
             for part in parts {
