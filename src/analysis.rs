@@ -2808,7 +2808,8 @@ impl Walker {
                     continue;
                 }
                 self.enter(i, module);
-                let inferred = self.const_expr_ty(&c.value).settled();
+                let Some(value) = &c.value else { continue };
+                let inferred = self.const_expr_ty(value).settled();
                 if inferred.is_known() {
                     self.symbols[id].ty = inferred;
                     changed = true;
@@ -2933,7 +2934,7 @@ impl Walker {
             Item::Impl(_) | Item::Test(_) | Item::Extern(_) => unreachable!("skipped in declare"),
         };
         let is_c = match item {
-            Item::Struct(s) => s.is_c,
+            Item::Struct(s) => s.c.is_some(),
             Item::Fn(f) => f.is_c,
             _ => false,
         };
@@ -3595,11 +3596,18 @@ impl Walker {
                 if let Some(ty) = &c.ty {
                     self.type_expr(ty);
                 }
-                let ty = self.expr(&c.value);
+                let Some(value) = &c.value else {
+                    // Only C knows the value, and its declaration is there to be compared with the header.
+                    if let Some(&id) = self.globals.get(&c.name.name) {
+                        self.symbols[id].reads += 1;
+                    }
+                    return;
+                };
+                let ty = self.expr(value);
                 if let Some(&id) = self.globals.get(&c.name.name) {
                     if c.ty.is_some() {
                         let want = self.symbols[id].ty.clone();
-                        self.expect(&c.value, &want);
+                        self.expect(value, &want);
                     } else if !self.symbols[id].ty.is_known() {
                         self.symbols[id].ty = ty.settled();
                     }
@@ -4836,8 +4844,12 @@ impl Walker {
     }
 
     fn unknown_name(&mut self, name: &str, span: Span) {
+        self.unknown(name, span, "unknown-name");
+    }
+
+    fn unknown(&mut self, name: &str, span: Span, rule: &'static str) {
         self.error(
-            "unknown-name",
+            rule,
             format!("there is nothing called `{name}` here"),
             span,
         );
@@ -6787,6 +6799,7 @@ impl Walker {
                         name,
                         ..
                     } = pattern
+                    && self.constant_in(None, name).is_none()
                 {
                     self.unresolved.push(name.clone());
                 }
@@ -6823,6 +6836,9 @@ impl Walker {
                 .filter(|s| !covered.contains(&s.name))
                 .map(|s| (s.name.clone(), format!("{owner}{}", arm_text(s))))
                 .collect()
+        } else if target == Ty::named("bool") && patterns().any(|p| p.constant().is_some()) {
+            // Only the compiler works out what a constant is.
+            return result;
         } else if target == Ty::named("bool") {
             ["true", "false"]
                 .iter()
@@ -6882,6 +6898,15 @@ impl Walker {
         (self.symbols[id].kind == Kind::Enum).then_some(id)
     }
 
+    /// The constant `MAX`, or `limits.MAX` for the module `limits`.
+    fn constant_in(&self, module: Option<&Ident>, name: &Ident) -> Option<SymbolId> {
+        let id = match module {
+            Some(module) => self.item_in(*self.globals.get(&module.name)?, &name.name)?,
+            None => *self.globals.get(&name.name)?,
+        };
+        (self.symbols[self.target(id)].kind == Kind::Const).then_some(id)
+    }
+
     fn pattern(&mut self, pattern: &Pattern, parent: Option<SymbolId>, ty: &Ty, body: Span) {
         let Pattern::Variant {
             module,
@@ -6893,6 +6918,26 @@ impl Walker {
         else {
             return;
         };
+        if parent.is_none()
+            && module.is_none()
+            && bindings.is_empty()
+            && let Some(id) = self.constant_in(qualifier.as_ref(), name)
+        {
+            match qualifier {
+                Some(module) => _ = self.use_item(module, name),
+                None => self.use_symbol(id, name.span),
+            }
+            return;
+        }
+        // What isn't an enum can only be compared with a constant.
+        if parent.is_none() && module.is_none() && bindings.is_empty() && !self.is_open(ty.target()) {
+            let first = qualifier.as_ref().unwrap_or(name);
+            match self.globals.get(&first.name) {
+                Some(&id) => self.use_symbol(id, first.span),
+                None => self.unknown(&first.name, first.span, "unknown-constant"),
+            }
+            return;
+        }
         match (module, qualifier) {
             (Some(module), Some(q)) => _ = self.use_item(module, q),
             (None, Some(q)) => {

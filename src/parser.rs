@@ -484,6 +484,7 @@ impl<'a> Parser<'a> {
             imports,
             items,
             lengths: std::mem::take(&mut self.lengths),
+            file_starts: vec![0],
         }
     }
 
@@ -677,7 +678,7 @@ impl<'a> Parser<'a> {
 
     fn c_is_private(&mut self, public: Span) {
         self.error_with_help(
-            "C functions and structs can't be `pub`",
+            "what C declares can't be `pub`",
             public,
             "write a Kraken function that calls C, and make that one `pub`",
         );
@@ -751,8 +752,10 @@ impl<'a> Parser<'a> {
             items.push(match self.peek_kind() {
                 TokenKind::Struct => Item::Struct(self.parse_c_struct()?),
                 TokenKind::Fn => Item::Fn(self.parse_c_fn()?),
+                TokenKind::Ident(word) if word == "const" => Item::Const(self.parse_c_const()?),
+                TokenKind::Ident(word) if word == "union" => Item::Struct(self.parse_c_struct()?),
                 other => {
-                    let message = format!("expected `struct` or `fn`, found {}", other.describe());
+                    let message = format!("expected `fn`, `struct`, `union` or `const`, found {}", other.describe());
                     let place = self.peek().span;
                     self.error(message, place);
                     return Err(());
@@ -768,33 +771,101 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parses `struct sqlite3`.
+    /// Parses `const SDL_INIT_VIDEO: u32`.
+    fn parse_c_const(&mut self) -> Result<ConstDecl, ()> {
+        let start = self.bump().span;
+        let name = self.expect_ident("constant name")?;
+        if !matches!(self.peek_kind(), TokenKind::Colon) {
+            let help = format!("write `const {}: i32`, with the type that fits", name.name);
+            self.error_with_help("a constant of C needs a type", name.span, help);
+            return Err(());
+        }
+        self.bump();
+        let ty = self.parse_type()?;
+        if matches!(self.peek_kind(), TokenKind::Eq) {
+            let place = self.peek().span;
+            let help = "leave out the value, or write the constant outside of the `extern` block";
+            self.error_with_help("the value of a constant of C comes from the header", place, help);
+            return Err(());
+        }
+        Ok(ConstDecl { is_pub: false, name, span: start.merge(ty.span), ty: Some(ty), value: None })
+    }
+
+    /// Parses `struct sqlite3`, or `struct SDL_FPoint { x: f32, y: f32 }`, which can also be a `union` and end with `..`.
     fn parse_c_struct(&mut self) -> Result<StructDecl, ()> {
-        let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
-        let name = self.expect_ident("struct name")?;
+        let word = self.bump();
+        let start = word.span;
+        let mut c = CStruct { is_union: word.kind != TokenKind::Struct, ..CStruct::default() };
+        let name = self.expect_ident(if c.is_union { "union name" } else { "struct name" })?;
         let (type_params, _) = self.parse_type_params(None)?;
         if let Some(first) = type_params.first() {
             self.error("a struct of C has no type parameters", first.span);
         }
+        let mut fields = Vec::new();
+        let mut end = name.span;
         if matches!(self.peek_kind(), TokenKind::LBrace) {
-            let place = self.peek().span;
-            self.error_with_help(
-                "a struct of C can't have fields here yet",
-                place,
-                format!("write only `struct {}`, and read its fields with a small C function", name.name),
-            );
-            return Err(());
+            let open = self.bump().span;
+            c.has_fields = true;
+            self.parse_c_fields(&mut fields, &mut c)?;
+            end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+            let help = format!("write only `struct {}`, and read its fields with a small C function", name.name);
+            self.error_with_help("a struct of C can't have fields here yet", open, help);
         }
         Ok(StructDecl {
             is_pub: false,
-            span: start.merge(name.span),
+            span: start.merge(end),
             name,
             type_params: Vec::new(),
             type_limits: Vec::new(),
-            fields: Vec::new(),
+            fields,
             methods: Vec::new(),
-            is_c: true,
+            c: Some(c),
         })
+    }
+
+    fn parse_c_fields(&mut self, fields: &mut Vec<Field>, c: &mut CStruct) -> Result<(), ()> {
+        self.skip_separators();
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            if let Some(public) = self.parse_pub() {
+                self.c_is_private(public);
+            }
+            if let Some(more) = c.more {
+                self.error("`..` comes after the last field", more);
+                return Err(());
+            }
+            match self.peek_kind() {
+                TokenKind::DotDot => c.more = Some(self.bump().span),
+                TokenKind::Fn => {
+                    let place = self.peek().span;
+                    let help = "write a function outside of the `extern` block that takes the struct";
+                    self.error_with_help("a struct of C has no functions", place, help);
+                    return Err(());
+                }
+                _ => {
+                    let name = self.expect_c_name("field name")?;
+                    self.expect(&TokenKind::Colon, "`:`")?;
+                    let ty = self.parse_type()?;
+                    fields.push(Field { is_pub: false, span: name.span.merge(ty.span), name, ty });
+                }
+            }
+            if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::Newline | TokenKind::Semicolon) {
+                self.eat(&TokenKind::Comma);
+                self.skip_separators();
+            } else if !matches!(self.peek_kind(), TokenKind::RBrace) {
+                let next = self.peek().clone();
+                self.error(format!("expected newline, `,`, or `}}` after field, found {}", next.kind.describe()), next.span);
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    /// A name that C has chosen. It can be a word that Kraken uses itself, such as `in`.
+    fn expect_c_name(&mut self, label: &str) -> Result<Ident, ()> {
+        match self.peek_kind().word() {
+            Some(word) => Ok(Ident::new(word, self.bump().span)),
+            None => self.expect_ident(label),
+        }
     }
 
     /// Parses `fn sqlite3_open(path: *u8, db: *mut (*mut sqlite3?)) -> i32`.
@@ -851,7 +922,7 @@ impl<'a> Parser<'a> {
             is_pub: public.is_some(),
             name,
             ty,
-            value,
+            value: Some(value),
             span,
         })
     }
@@ -946,7 +1017,7 @@ impl<'a> Parser<'a> {
             type_limits,
             fields,
             methods,
-            is_c: false,
+            c: None,
             span: start.merge(end),
         })
     }
@@ -3196,6 +3267,7 @@ impl<'a> Parser<'a> {
                     qualifier,
                     name,
                     bindings,
+                    constant: None,
                     span: start.merge(end),
                 })
             }
@@ -3731,7 +3803,7 @@ error: a C function with `...` can't be called yet
    |                  ^^
    = help: write a small C function with fixed parameters that calls it
 
-error: expected `struct` or `fn`, found `let`
+error: expected `fn`, `struct`, `union` or `const`, found `let`
   --> main.kr:16:5
    |
 16 |     let n = 1

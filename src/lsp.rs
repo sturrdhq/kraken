@@ -2271,7 +2271,7 @@ impl Doc {
         // In a type such as `http.Client`, the first name can only be a module. In a pattern such as
         // `Status.Ok`, it can only be an enum.
         let (is_module, is_enum) = match lint.rule {
-            "unknown-name" | "unknown-type" | "unknown-trait" => (false, false),
+            "unknown-name" | "unknown-type" | "unknown-trait" | "unknown-constant" => (false, false),
             "unknown-module" => (true, false),
             "unknown-enum" => (false, true),
             _ => return ways,
@@ -2302,9 +2302,14 @@ impl Doc {
         let is_type = is_dotted || lint.rule == "unknown-type";
         // `impl Shape for`, or `Shape.area(&circle)`
         let is_trait = lint.rule == "unknown-trait";
+        // The arm of a `when` over a number
+        let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
             let mut items = programs.iter().flat_map(|program| &program.items);
             items.any(|item| {
+                if is_constant {
+                    return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
+                }
                 if let Item::Trait(t) = item {
                     let can_be_it = is_trait || is_dotted && !is_enum;
                     return can_be_it && t.is_pub && t.name.name == name;
@@ -4226,13 +4231,13 @@ impl Doc {
             if value.ty == Ty::Unknown
                 && let Some(ty) = self.enum_before(start)
             {
-                // Only an enum or one of its variants can be part of a pattern.
+                // Only a constant, an enum or one of its variants can be part of a pattern.
                 let name = Probe {
                     ty,
                     ..Probe::default()
                 };
                 items = self.members_of(&name, snippets);
-                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | VARIANT)));
+                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | 21 | VARIANT)));
             }
             if self.header_before(start).is_some() {
                 // `from p.` can only be followed by a field.
@@ -5667,7 +5672,7 @@ impl Around<'_> {
                         if let Some(ty) = &c.ty {
                             self.ty(ty);
                         }
-                        self.expr(&c.value);
+                        c.value.iter().for_each(|value| self.expr(value));
                     }
                     continue;
                 }
@@ -6490,6 +6495,14 @@ fn return_it() {}
             );
             assert_eq!(labels(&src), want, "{arm}");
         }
+    }
+
+    #[test]
+    fn completion_of_constants_in_patterns() {
+        let main = "import \"limits\"\nfn f(n: int) -> int {\n    return when n {\n        limits. { 1 }\n        _ { 2 }\n    }\n}\nfn main() {}\n";
+        let limits = "pub const TOP: int = 5\nconst HIDDEN: int = 6\npub fn top() -> int { return TOP + HIDDEN }\n";
+        let mut server = opened(&[("main.kr", main), ("limits.kr", limits)]);
+        assert_eq!(labels_in(&mut server, "main.kr", ("limits.", "")), ["TOP"]);
     }
 
     #[test]

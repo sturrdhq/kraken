@@ -12,7 +12,7 @@ use std::process::Command;
 
 use super::callbacks::{self, Callback};
 use super::{Object, Problem, Settings, Temporary, flags, folder_with};
-use crate::ast::{ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, fmt_type};
+use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
@@ -49,12 +49,20 @@ const RETURN: &str = "kr_return_in_macro";
 /// The C blocks of one Kraken file.
 pub struct CFile<'a> {
     /// The folder of the Kraken file.
-    folder: PathBuf,
+    pub folder: PathBuf,
     /// The `extern` blocks as they are written.
     written: Vec<&'a str>,
     headers: Vec<&'a Ident>,
+    pub consts: Vec<CConst<'a>>,
     structs: Vec<&'a StructDecl>,
     functions: Vec<Function<'a>>,
+}
+
+pub struct CConst<'a> {
+    pub decl: &'a ConstDecl,
+    pub full_name: String,
+    pub ty: Type,
+    pub header: &'a Ident,
 }
 
 struct Function<'a> {
@@ -70,6 +78,7 @@ struct Function<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Header,
+    Const(usize),
     Struct(usize),
     Function(usize),
     Param(usize, usize),
@@ -86,7 +95,7 @@ impl Place {
     /// The function that the line belongs to.
     fn function(self) -> Option<usize> {
         match self {
-            Place::Header | Place::Struct(_) => None,
+            Place::Header | Place::Struct(_) | Place::Const(_) => None,
             Place::Function(i) | Place::NoResult(i) | Place::Result(i) => Some(i),
             Place::Param(i, _) | Place::Given(i, ..) | Place::Gives(i, _) => Some(i),
         }
@@ -108,14 +117,14 @@ pub struct Guesses {
     called: HashMap<(usize, usize), CSignature>,
 }
 
-struct CError {
+pub struct CError {
     /// Nothing if it is in a header.
-    place: Option<Place>,
-    message: String,
+    pub place: Option<Place>,
+    pub message: String,
     /// The whole line, with the name of the file.
     line: String,
     /// The name that clang thinks was meant.
-    similar: Option<String>,
+    pub similar: Option<String>,
 }
 
 impl CError {
@@ -159,11 +168,17 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                 .map(|b| &file.source.src[b.span.start - file.start..b.span.end - file.start])
                 .collect(),
             headers: blocks.iter().map(|block| &block.header).collect(),
+            consts: Vec::new(),
             structs: Vec::new(),
             functions: Vec::new(),
         };
         for (block, item) in blocks.iter().flat_map(|block| block.items.iter().map(move |item| (block, item))) {
             match item {
+                Item::Const(decl) => {
+                    let full_name = c_name(at, &decl.name.name);
+                    let ty = registry.consts.get(&full_name)?.ty.clone();
+                    found.consts.push(CConst { decl, full_name, ty, header: &block.header });
+                }
                 Item::Struct(s) => found.structs.push(s),
                 Item::Fn(decl) => {
                     let name = c_name(at, &decl.name.name);
@@ -184,7 +199,7 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
 /// The text of a C file, and what each line is for.
 #[derive(Default)]
 pub struct Lines {
-    text: String,
+    pub text: String,
     places: Vec<Option<Place>>,
 }
 
@@ -254,7 +269,7 @@ impl CFile<'_> {
         key
     }
 
-    fn include(&self, lines: &mut Lines) {
+    pub fn include(&self, lines: &mut Lines) {
         for header in &self.headers {
             lines.add(Some(Place::Header), &format!("#include \"{}\"", header.name));
         }
@@ -395,7 +410,7 @@ impl CFile<'_> {
         Ok(Problem::InProgram(found))
     }
 
-    fn wrong_header(&self, error: &CError) -> Diagnostic {
+    pub fn wrong_header(&self, error: &CError) -> Diagnostic {
         let named = |header: &&&Ident| error.message.starts_with(&format!("'{}' file not found", header.name));
         if let Some(header) = self.headers.iter().find(named) {
             let help = match folder_with(&header.name) {
@@ -957,7 +972,7 @@ fn is_name(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !text.starts_with(|c: char| c.is_ascii_digit())
 }
 
-fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CError> {
+pub fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CError> {
     let own = format!("{}:", source.0.display());
     let mut errors: Vec<CError> = Vec::new();
     for line in output.lines() {
