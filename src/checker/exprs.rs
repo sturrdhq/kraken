@@ -16,7 +16,7 @@ struct ConstArms {
 
 impl ConstArms {
     /// All of them in their order, if one is a constant of C. Only its header tells whether two are the same.
-    fn to_compare(self) -> Option<Vec<ConstArm>> {
+    fn into_arms(self) -> Option<Vec<ConstArm>> {
         let mut arms = self.in_c;
         if arms.is_empty() {
             return None;
@@ -1690,7 +1690,7 @@ impl<'a> FnChecker<'a> {
         // Exhaustiveness check.
         let has_none = values.first.contains_key("none");
         let covers_optional = covered_bools == (true, true) && has_none;
-        self.findings.c_arms.extend(values.to_compare());
+        self.findings.c_arms.extend(values.into_arms());
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
