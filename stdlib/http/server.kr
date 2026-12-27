@@ -16,13 +16,16 @@ pub struct ServerConfig {
     // long enough for about 2 MB. A visitor who is slower than that can be cut off in the middle of a large response.
     pub write_timeout_ms: int
     // How many bytes can wait in the whole server: the parts of requests that have arrived, and responses whose
-    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress for at
-    // least 2 seconds. It begins with the size that needs the most memory together, for example many large responses,
-    // and there with the longest time without progress. Less than 64 KB isn't progress. If nobody is that
-    // silent, a new request becomes a 503, and so does a new response of more than 64 KB. A smaller one that has to
-    // wait ends in the middle then. The system reports only in steps of up to 1 to 2 MB what somebody has read, so a
-    // very slow visitor can look silent too. What `Response.shared_file` sends doesn't count, because it is in memory
-    // only once.
+    // visitors read too slowly. Above it, the server drops what belongs to those who have shown no progress. 2 seconds
+    // are enough for that if theirs has about the size of the new one, or if all of their size need at least as much
+    // memory together. For all others it takes 10 seconds. It begins with the size that needs the most memory together,
+    // for example many large responses, and there with the longest time without progress. Less than 64 KB isn't
+    // progress. If nobody is that silent, a new request becomes a 503, and so does a new response of more than 64 KB. A
+    // smaller one that has to wait ends in the middle then.
+    //
+    // The system reports only in steps how much has arrived. So those who read less than about 10 KB a second, or 25 KB
+    // on a Mac, can look silent for 10 seconds, and with less than about 100 KB a second for 2 seconds. What
+    // `Response.shared_file` sends doesn't count, because it is in memory only once.
     pub max_waiting_bytes: usize
     // How much time the visitors who are being served still have when the server has to stop. It is always at
     // least 100 ms.

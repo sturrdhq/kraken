@@ -1240,7 +1240,13 @@ The server can't see for sure who reads. The system reports only in steps of up 
 
 So those who fill the memory with many answers of one size can't push out a single slow download with their next one, and silent visitors don't keep others out while somebody reads in the largest group.
 
-**What this can't prevent.** Visitors who read less than about 10 KB a second on Linux, or 25 KB a second on a Mac, can't be told from those who read nothing. If the memory is full, they can lose an answer after 10 seconds. And somebody who wants to cut off slow downloads can still do that. They fill the memory with several sizes, so that each group needs less than the download, and come again before 2 seconds are over. The same happens if they fill it in one size, and anybody else asks for an answer of another size. In a test with a limit of 20 MB, about 150 connections in 8 seconds were enough. What `Response.shared_file` sends doesn't count for the limit and can't be lost like this, so it is the right way for large downloads.
+**What this can't prevent.**
+
+- Visitors who read less than about 10 KB a second on Linux, or 25 KB a second on a Mac, can't be told from those who read nothing. If the memory is full, they can lose an answer after 10 seconds.
+- Somebody who fills the memory on purpose can still cut off slow downloads: with several sizes, so that each group needs less than the download, or in one size, while anybody else asks for an answer of another size. Then the 2 seconds count, and in this time the system must show that the download goes on. In a test on Linux with a limit of 20 MB, a download with 120 KB a second stayed whole, and those with 60 and 30 KB a second were cut off. On a Mac, one with 120 KB a second was cut off too.
+- As long as their connections come again before 2 seconds are over and other visitors read, new visitors get a `503`.
+
+What `Response.shared_file` sends doesn't count for the limit and can't be lost like this, so it is the right way for large downloads.
 
 ### Modules (`import` and `pub`)
 
