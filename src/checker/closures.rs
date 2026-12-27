@@ -40,7 +40,7 @@ pub(super) struct Around {
     /// The places outside that it gives away, if it can.
     pub(super) given_away: Vec<GivenAway>,
     /// Where the value at the end of its body is.
-    result: Option<Span>,
+    pub(super) result: Option<Span>,
     /// The types of what it gives, and of the error that it can fail with.
     pub(super) gives: Option<Type>,
     pub(super) fails: Option<Type>,

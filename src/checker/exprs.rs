@@ -185,8 +185,12 @@ impl<'a> FnChecker<'a> {
                 }
                 let snap = self.snapshot_vars();
                 let base_len = snap.len();
+                // The branches of a statement are statements too.
+                let around = self.statement;
+                let is_statement = around == Some(expr.span);
                 self.skip_spans.push(cond.span);
                 self.skip_spans.push(else_expr.span);
+                self.statement = is_statement.then_some(then_expr.span);
                 let mut t = self.check_expr(then_expr, expected);
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&t.ty, then_expr);
@@ -198,7 +202,9 @@ impl<'a> FnChecker<'a> {
                 let before = Quoted::of(then_expr);
                 let e_expected = first_known(expected, &t.ty, &before, || Quoted::of(else_expr));
                 self.skip_spans.push(then_expr.span);
+                self.statement = is_statement.then_some(else_expr.span);
                 let mut e = self.check_expr(else_expr, e_expected);
+                self.statement = around;
                 self.skip_spans.pop();
                 self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr);

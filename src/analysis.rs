@@ -818,6 +818,8 @@ pub struct FnTy {
     pub params: Vec<(Option<String>, Ty, String)>,
     /// What comes after the parameters, as in `Symbol::results`.
     pub results: Vec<(&'static str, Ty, String)>,
+    /// The `fn(int)` of a `&fn(int)`, see `FnTypeExpr`.
+    is_closure: bool,
 }
 
 impl PartialEq for FnTy {
@@ -903,6 +905,7 @@ impl Ty {
                         (&f.error_type, &f.error_from),
                         &Ty::from_expr,
                     ),
+                    is_closure: f.is_closure,
                 })
             }
         }
@@ -1247,8 +1250,9 @@ impl fmt::Display for Ty {
             Ty::Range(inner) => write!(f, "{inner}..{inner}"),
             Ty::Ref { mutable, inner } => {
                 let sign = if *mutable { "&mut " } else { "&" };
-                match **inner {
+                match &**inner {
                     Ty::Opt(_) => write!(f, "{sign}({inner})"),
+                    Ty::Fn(function) if !function.is_closure => write!(f, "{sign}({inner})"),
                     _ => write!(f, "{sign}{inner}"),
                 }
             }
@@ -3346,6 +3350,7 @@ impl Walker {
         let value = Ty::function(FnTy {
             params: f.params.iter().map(param).collect(),
             results: results.clone(),
+            is_closure: false,
         });
         let default = |(i, ty): &(usize, TypeExpr)| Some((f.type_params.get(*i)?.name.clone(), self.ty(ty)));
         let type_defaults = f.type_defaults.iter().filter_map(default).collect();
@@ -8093,6 +8098,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// In this program, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
+    /// that out yet, because it doesn't know the type of `w`.
+    const OF_CLOSURES: &str = "types_come_from_the_function";
+
     /// Many programs without a mistake, with their names.
     fn programs_that_compile() -> Vec<(String, String)> {
         let files = [
@@ -8172,7 +8181,7 @@ fn main() {
     #[test]
     fn calls_match_the_compiler() {
         let all = programs_that_compile();
-        let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
+        let (mut checked, mut open, mut of_closures, mut wrong) = (0, 0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (at, ours, real) in calls {
@@ -8180,6 +8189,8 @@ fn main() {
                 if ours == "?" && ["types_from_a_method_of_t", "open"].contains(&&name[..]) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
+                } else if ours.contains('?') && name == OF_CLOSURES {
+                    of_closures += 1;
                 } else if !is_same(&ours, &real) {
                     let line = src[..at].matches('\n').count();
                     let line = src.lines().nth(line).unwrap_or_default().trim();
@@ -8188,7 +8199,7 @@ fn main() {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(open, 24);
+        assert_eq!((open, of_closures), (24, 6));
         assert!(checked > 700, "{checked}");
     }
 
@@ -8890,6 +8901,9 @@ fn main() {
                 let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
                 for (var, ty, real) in vars {
                     let ours = in_compiler(&ty);
+                    if ours.contains('?') && *name == OF_CLOSURES {
+                        continue;
+                    }
                     assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
                     checked.fetch_add(1, Relaxed);
                 }

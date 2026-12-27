@@ -4,16 +4,20 @@ import "std/sync"
 
 struct File {
     n: int
+
     auto fn close(self) { print("close", self.n) }
 }
+
 struct User { name: str, file: File, tag: str, age: int }
 
 fn open(n: int) -> File { return File(n: n) }
+
 fn eat(file: File, i: int) -> int {
     let items = [1, 2]
     print("eat", file.n)
     return items[i]
 }
+
 fn first(words: &[str]) -> &str { return &words[0] }
 
 fn numbers() {
@@ -165,16 +169,23 @@ fn main() {
 
 === results
 import "std/sync"
+
 enum Shape { circle(f64), square(str), none_at_all }
+
 struct Big { a: int, b: str, c: [str], d: f64 }
+
 struct Unit {}
+
 fn show(t: str?) { print(t) }
+
 fn main() {
     let i = 3
     let words = [str("a"), str("b")]
     let c = sync.catch_panic(|| Shape.square(words[1].copy()))
     if c != none { print("shape") }
-    let b = sync.catch_panic(|| Big(a: i, b: words[0].copy(), c: words.copy(), d: 1.5)) else { return }
+    let b = sync.catch_panic(|| Big(a: i, b: words[0].copy(), c: words.copy(), d: 1.5)) else {
+        return
+    }
     print(b.a, b.b, b.c, b.d)
     print(sync.catch_panic(|| true), sync.catch_panic(|| 'x'), sync.catch_panic(|| 1.5))
     print(sync.catch_panic(|| words[i].copy()))
@@ -186,11 +197,20 @@ fn main() {
     print(sync.catch_panic(|| deep.copy()) == none)
     let mut total = 0
     for k in 0..5 {
-        total += sync.catch_panic(|| { if k == 2 { return 100 }; 10 / (k - 3) }) else 1000
+        total += sync.catch_panic(|| {
+            if k == 2 { return 100 }
+            10 / (k - 3)
+        }) else 1000
         if k == 4 { break }
     }
     print(total)
-    sync.catch_panic(|| { sync.catch_panic(|| { let z = 0; print(1 / z) }); print("outer goes on") })
+    sync.catch_panic(|| {
+        sync.catch_panic(|| {
+            let z = 0
+            print(1 / z)
+        })
+        print("outer goes on")
+    })
 }
 //> shape
 //> 3 a ["a", "b"] 1.5

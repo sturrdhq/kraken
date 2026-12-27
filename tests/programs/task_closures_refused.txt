@@ -660,3 +660,22 @@ fn main() {
 }
 //> this closure can't take `*n` along
 //> make a copy first: `let own = n.copy()`
+
+=== branches_give_other_types
+import "std/sync"
+fn main() {
+    let k = 1
+    sync.spawn(|| {
+        if k == 1 { sync.spawn(|| 1) } else { sync.catch_panic(|| print(k)) }
+    }).wait()
+}
+//> branch types do not match: `std/sync.Task[i64]` vs `bool`
+//> if the closure gives nothing, write `return` after this
+
+=== a_return_with_and_without_a_value
+import "std/sync"
+fn main() {
+    let k = 1
+    let t = sync.spawn(|| { if k == 0 { return }; return 5 })
+}
+//> missing return value: expected `i64`

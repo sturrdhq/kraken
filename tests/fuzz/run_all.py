@@ -802,10 +802,12 @@ def main():
         (
             "taskfuzz",
             [py, os.path.join(FUZZ_DIR, "taskfuzz.py"), kraken, os.path.join(tmp, "task"), str(seed), str(cnt(12, 2))],
+            check_tried,
         ),
         (
             "heldfuzz",
             [py, os.path.join(FUZZ_DIR, "heldfuzz.py"), kraken, os.path.join(tmp, "held"), str(seed), str(cnt(12, 3))],
+            check_tried,
         ),
         (
             "pairfuzz",

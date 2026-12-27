@@ -5,7 +5,16 @@ import "std/sync"
 const LIMIT: int = 7
 
 struct Name { first: str, last: str }
-struct User { name: Name, tag: str, age: int, f: fn(int) -> int, maybe: str?, ids: [int], marks: [str: int] }
+
+struct User {
+    name: Name
+    tag: str
+    age: int
+    f: fn(int) -> int
+    maybe: str?
+    ids: [int]
+    marks: [str: int]
+}
 
 enum Shape {
     Circle(r: float)
@@ -40,7 +49,15 @@ struct Holder { shape: Shape, count: Counter }
 fn double(n: int) -> int { return n * 2 }
 
 fn user(first: &str) -> User {
-    return User(name: Name(first: str(first), last: str("L")), tag: str("t"), age: 3, f: double, maybe: str("m"), ids: [4, 5], marks: ["a": 1])
+    return User(
+        name: Name(first: str(first), last: str("L")),
+        tag: str("t"),
+        age: 3,
+        f: double,
+        maybe: str("m"),
+        ids: [4, 5],
+        marks: ["a": 1],
+    )
 }
 
 fn each(items: &[int], f: &mut fn(int)) { for item in items { f(item) } }
@@ -94,7 +111,7 @@ fn main() {
         when h.shape {
             Circle(r) { sum += r as int }
             Text(text) { sum += text.len() as int }
-            Nothing { }
+            Nothing {}
         }
         sum
     })
@@ -149,10 +166,14 @@ fn main() {
     let generic = str("g")
     print(sync.spawn(|| twice(&generic)).wait())
     let maybe: str? = str("there")
-    print(sync.spawn(|| {
-        if let x = maybe { return x }
-        return str("not there")
-    }).wait())
+    print(
+        sync
+            .spawn(|| {
+                if let x = maybe { return x }
+                return str("not there")
+            })
+            .wait(),
+    )
     let a = [str("p"), str("q")]
     print(sync.spawn(|| a[1].copy()).wait())
     let b = str("last")
@@ -186,14 +207,14 @@ fn main() {
 import "std/sync"
 
 struct User {
-    name: str,
-    tag: str,
-    age: int,
+    name: str
+    tag: str
+    age: int
 }
 
 struct File {
-    path: str,
-    id: int,
+    path: str
+    id: int
 
     auto fn close(self) { print(f"close {self.path}") }
 }
@@ -212,8 +233,8 @@ fn half(n: int) -> int fails str {
 fn shout(text: str) -> str { return f"{text}!" }
 
 struct Shop {
-    names: [str],
-    open: bool,
+    names: [str]
+    open: bool
 
     fn total(&self) -> sync.Task[int] {
         let names = self.names.copy()
@@ -281,8 +302,8 @@ fn main() fails str {
 import "std/sync"
 
 struct File {
-    path: str,
-    id: int,
+    path: str
+    id: int
 
     auto fn close(self) { print(f"close {self.path}") }
 }
@@ -343,7 +364,7 @@ fn main() {
 import "std/sync"
 
 struct File {
-    path: str,
+    path: str
 
     auto fn close(self) { print(f"close {self.path}") }
 }
@@ -414,16 +435,24 @@ fn main() {
 
 === part_changed_whole
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let mut u = user()
     let t = sync.spawn(|| {
@@ -436,16 +465,24 @@ fn main() {
 
 === view_number
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let s = str("a")
     let v = View(text: &s, n: 1)
@@ -456,16 +493,24 @@ fn main() {
 
 === part_gone_ok
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let u = user()
     eat(u.name)
@@ -475,16 +520,24 @@ fn main() {
 
 === closer_number
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let f = File(path: str("a"), id: 1)
     sync.spawn(|| { print(f.id) })
@@ -494,16 +547,24 @@ fn main() {
 
 === two_parts
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let u = user()
     let a = sync.spawn(|| u.name.len())
@@ -514,16 +575,24 @@ fn main() {
 
 === expected
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let t: sync.Task[u8] = sync.spawn(|| 5)
     let x: u8 = t.wait()
@@ -535,16 +604,24 @@ fn main() {
 
 === moved_then_refilled
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let mut s = str("a")
     for i in 0..3 {
@@ -558,16 +635,24 @@ fn main() {
 
 === fixed_changed
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let own = str("abc")
     let mut x = "a"
@@ -579,17 +664,26 @@ fn main() {
 
 === fixed_const
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 const A: &str = "abc"
+
 fn main() {
     let x = A
     print(sync.spawn(|| x.len() + A.len()).wait())
@@ -598,18 +692,164 @@ fn main() {
 
 === fixed_field
 import "std/sync"
+
 struct User { name: str, tag: str, age: int }
+
 struct File {
     path: str
     id: int
+
     auto fn close(self) {}
 }
+
 struct View { text: &str, n: int }
+
 fn eat(s: str) {}
+
 fn eat_user(u: User) {}
+
 fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
+
 fn main() {
     let v = View(text: "abc", n: 1)
     print(sync.spawn(|| v.text.len()).wait())
 }
 //> 3
+
+=== in_other_closures
+import "std/sync"
+
+struct Tag { id: int }
+
+struct User { name: str, n: int, tag: Tag }
+
+fn run(f: &mut fn()) { f() }
+
+fn each(f: &fn(int) -> int) -> int { return f(2) }
+
+fn eat(s: str) { print("eat", s) }
+
+fn ada() -> User { return User(name: str("Ada"), n: 5, tag: Tag(id: 7)) }
+
+fn main() {
+    let user = ada()
+    print(each(|i| sync.spawn(|| user.n + i + user.tag.id).wait()))
+    print(each(|i| sync.catch_panic(|| user.n + i + user.tag.id) else 0))
+    run(|| {
+        sync.spawn(|| { print(user.n, user.tag.id) }).wait()
+    })
+    run(|| {
+        sync.catch_panic(|| {
+            run(|| {
+                sync.spawn(|| { print("deep", user.n, user.tag.id) }).wait()
+            })
+        })
+    })
+    print(user.name)
+    print(
+        sync.catch_panic(
+            || sync
+                .spawn(|| {
+                    eat(user.name)
+                    user.n
+                })
+                .wait(),
+        ) else 0,
+    )
+    print(user.tag.id)
+    let other = ada()
+    sync.catch_panic(|| {
+        sync.catch_panic(|| {
+            eat(other.name)
+            print(other.n)
+        })
+    })
+    print(other.tag.id)
+}
+//> 14
+//> 14
+//> 5 7
+//> deep 5 7
+//> Ada
+//> eat Ada
+//> 5
+//> 7
+//> eat Ada
+//> 5
+//> 7
+
+=== last_lines
+import "std/sync"
+
+enum Kind { One, Two, Three }
+
+fn number() -> int { return 1 }
+
+fn last_if(k: int) {
+    sync
+        .spawn(|| {
+            if k < 2 {
+                let x = sync.catch_panic(|| number()) else { return }
+                if k == 0 { return }
+                sync.catch_panic(|| { print("first", x) })
+            } else {
+                sync.catch_panic(|| {})
+            }
+        })
+        .wait()
+    sync
+        .spawn(|| {
+            if k < 2 { sync.spawn(|| { print("in", k) }).wait() } else {}
+        })
+        .wait()
+    sync
+        .spawn(|| {
+            if k == 0 {
+                sync.spawn(number)
+            } else if k == 1 {
+                print("one")
+            } else {
+                sync.spawn(number)
+            }
+        })
+        .wait()
+    sync
+        .spawn(|| {
+            if k == 1 { sync.spawn(|| 1) } else { sync.catch_panic(|| print("other", k)) }
+            return
+        })
+        .wait()
+}
+
+fn last_when(kind: Kind) {
+    sync
+        .spawn(|| {
+            when kind {
+                One { sync.spawn(number) }
+                Two { print("two") }
+                Three {}
+            }
+        })
+        .wait()
+}
+
+fn main() {
+    for k in 0..3 {
+        print("k", k)
+        last_if(k)
+    }
+    last_when(Kind.One)
+    last_when(Kind.Two)
+    last_when(Kind.Three)
+    sync.wait_all(-1)
+}
+//> k 0
+//> in 0
+//> other 0
+//> k 1
+//> first 1
+//> in 1
+//> one
+//> k 2
+//> other 2
+//> two
