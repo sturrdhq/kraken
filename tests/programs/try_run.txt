@@ -178,7 +178,7 @@ fn load_for[T](text: &str, n: int) -> T fails Failed[T] {
 // Whoever calls it says which error comes out.
 fn load_as[T, E: From[json.ParseError]](text: &str) -> T fails E { return try json.parse(text) }
 
-fn call[E](f: fn(n: int) -> int fails E, n: int) -> int fails str { return try f(n) }
+fn call[E](f: fn(int) -> int fails E, n: int) -> int fails str { return try f(n) }
 
 fn points(text: &str) -> [Point] fails Short { return try load_as[[Point], Short](text) }
 
