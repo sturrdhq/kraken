@@ -80,11 +80,12 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         let wanted = open_type(gives.unwrap_or(Type::Unknown));
-        let Some(f) = self.check_owning_closure(closure, at, Runs::Once, wanted) else {
+        let Some((f, around)) = self.check_owning_closure(closure, at, Runs::Once, wanted) else {
             return ExprInfo::error();
         };
         let mut is_right = true;
-        for ty in f.types().filter(|ty| **ty != Type::Void) {
+        let is_fixed_text = |ty: &Type| std::ptr::eq(ty, &f.return_type) && *ty == Type::StrView && !around.gives_pointer;
+        for ty in f.types().filter(|ty| **ty != Type::Void && !is_fixed_text(ty)) {
             if let Some(found) = self.cannot_give(ty, closure, at) {
                 self.report(found);
                 is_right = false;
@@ -113,20 +114,20 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Checks a closure that owns what it uses, and moves that into it. Where `wanted` has unknown results, the body tells
-    /// what they are. Gives its type.
+    /// what they are. Gives its type, and what was found in the body.
     pub(super) fn check_owning_closure(
         &mut self,
         closure: &'a Closure,
         at: Span,
         runs: Runs,
         wanted: FnType,
-    ) -> Option<FnType> {
+    ) -> Option<(FnType, Around)> {
         let head = head_of(closure, at);
         if !self.check_closure_params(closure, &wanted, head) {
             return None;
         }
         let wanted = self.with_results(closure, at, runs, wanted, head);
-        if wanted.return_type != Type::Void && !is_known(&wanted.return_type) {
+        if wanted.return_type != Type::Void && !wanted.return_type.is_error() && !is_known(&wanted.return_type) {
             let ty = &wanted.return_type;
             let found = Diagnostic::error("nothing says what type this closure gives", head)
                 .with_code("cannot-infer")
@@ -137,7 +138,7 @@ impl<'a> FnChecker<'a> {
         }
         let (f, around) = self.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head);
         self.take_along(closure, at, head, &around);
-        Some(f)
+        (!f.return_type.is_error()).then_some((f, around))
     }
 
     /// Fills in the results of `wanted` that are unknown, by looking at what the body gives.
@@ -148,16 +149,13 @@ impl<'a> FnChecker<'a> {
         if let Some((Type::Fn(known), _)) = self.probed.get(&at) {
             return (**known).clone();
         }
-        let (mut f, _) = self.try_out(|me| {
+        let (f, _) = self.try_out(|me| {
             let (f, around) = me.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head);
             // Without any value, it gives nothing. If it never fails, it can't.
             let return_type = if around.gives.is_none() { Type::Void } else { f.return_type };
             let error_type = f.error_type.filter(|err| *err != Type::Unknown);
             FnType { return_type, error_type, ..f }
         });
-        if f.return_type.is_error() && f.return_type != Type::Unknown {
-            f.return_type = Type::Void;
-        }
         self.probed.insert(at, (Type::Fn(Box::new(f.clone())), false));
         f
     }
@@ -308,6 +306,7 @@ impl<'a> FnChecker<'a> {
             .with_label(head, "can run after this function has ended");
         Some(found.with_help(match ty {
             Type::StrView => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
+            _ if let Some(own) = self.with_own_texts(ty) => format!("make it a `{own}`: a text of its own is `str(\"..\")`"),
             _ if what == POINTS => "let it use a value without pointers, such as a copy".to_string(),
             _ => "let it use a value without C pointers".to_string(),
         }))
@@ -344,9 +343,25 @@ impl<'a> FnChecker<'a> {
             .with_code("borrow-in-task")
             .with_primary_label(format!("a `{ty}` {what}"));
         Some(found.with_help(match ty {
-            Type::StrView => "give a text of its own: `str(..)`",
-            _ => "give a value without pointers, such as a copy",
+            Type::StrView => "give a text of its own: `str(..)`".to_string(),
+            _ if let Some(own) = self.with_own_texts(ty) => format!("make it a `{own}`: a text of its own is `str(\"..\")`"),
+            _ => "give a value without pointers, such as a copy".to_string(),
         }))
+    }
+
+    /// `[str]` for `[&str]`, if that is all it takes to have no pointers.
+    fn with_own_texts(&self, ty: &Type) -> Option<Type> {
+        fn own(ty: &Type) -> Type {
+            match ty {
+                Type::StrView => Type::Str,
+                Type::List(item) => Type::List(Box::new(own(item))),
+                Type::Array(item, len) => Type::Array(Box::new(own(item)), *len),
+                Type::Optional(inner) => Type::Optional(Box::new(own(inner))),
+                Type::Map(key, value) => Type::Map(Box::new(own(key)), Box::new(own(value))),
+                _ => ty.clone(),
+            }
+        }
+        Some(own(ty)).filter(|own| !self.registry.contains_borrow(own))
     }
 }
 

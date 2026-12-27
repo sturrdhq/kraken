@@ -279,11 +279,15 @@ impl<'a> FnChecker<'a> {
                 return self.check_spawned_closure(closure, arg.value.span, gives, span, callee.span);
             }
             let name = Ident::new(fname, callee.span);
-            if let ("std/sync::spawn" | "std/sync::spawn_os", None, [function]) = (fname, &types, args)
-                && let Type::Fn(f) = self.type_of(&function.value).0
-                && f.params.is_empty()
-            {
-                return self.check_spawn(&f, args, span, &name);
+            if let ("std/sync::spawn" | "std/sync::spawn_os", None, [function]) = (fname, &types, args) {
+                match self.type_of(&function.value).0 {
+                    Type::Fn(f) if f.params.is_empty() => return self.check_spawn(&f, args, span, &name),
+                    ty if ty.is_error() => {}
+                    ty => {
+                        self.report(cannot_start(fname, &ty, &function.value));
+                        return ExprInfo::error();
+                    }
+                }
             }
             if let ("std/sync::wait_each", None, [tasks]) = (fname, &types, args)
                 && let Type::List(task) = self.type_of(&tasks.value).0
@@ -943,7 +947,11 @@ impl<'a> FnChecker<'a> {
         if !matches!(self_ty, Type::Ref { .. } | Type::StrView) {
             // `self` by value: the method takes the object.
             if matches!(recv.ty, Type::Ref { .. }) {
-                let copy = self.can_copy_out(&recv.ty).then_some("copy it first with `.copy()`");
+                let is_task = self.registry.result_of_task(recv.ty.behind_pointers()).is_some();
+                let copy = match is_task {
+                    true => Some("`sync.wait_each(tasks)` waits for all tasks in a list"),
+                    false => self.can_copy_out(&recv.ty).then_some("copy it first with `.copy()`"),
+                };
                 let found = Diagnostic::error(format!("`.{method}()` takes `self` by value, not a borrow"), span)
                     .with_code("self-by-value")
                     .with_some_help(copy);
@@ -2840,7 +2848,7 @@ impl<'a> FnChecker<'a> {
 
             _ => {
                 let mut found = self.no_method(&recv.ty, method);
-                if let Some(help) = self.end_of_channel(&recv.ty, object, method) {
+                if let Some(help) = self.form_since_change(&recv.ty, object, method) {
                     found = found.with_help(help);
                 }
                 self.report(found);
@@ -3047,3 +3055,18 @@ fn with_closure(mut sig: FnSig, closure: Type) -> FnSig {
 }
 
 const CLOSURE_PARAM: &str = "the closure";
+
+/// The error for giving `value`, which has the type `ty`, to `sync.spawn` or `sync.spawn_os`.
+fn cannot_start(spawn: &str, ty: &Type, value: &Expr) -> Diagnostic {
+    let spawn = spawn.rsplit("::").next().unwrap_or(spawn);
+    let Type::Fn(f) = ty else {
+        return Diagnostic::error(format!("`sync.{spawn}` starts a function, but this is a `{ty}`"), value.span)
+            .with_code("not-a-function");
+    };
+    let count = f.params.len();
+    let takes = if count == 1 { "a parameter".to_string() } else { format!("{count} parameters") };
+    let name = if let ExprKind::Ident(name) = &value.kind { name.rsplit("::").next().unwrap_or(name) } else { "f" };
+    let found = Diagnostic::error(format!("`sync.{spawn}` starts a function without parameters, but this one has {takes}"), value.span)
+        .with_code("function-parameters");
+    found.with_help(format!("write what it needs: `sync.{spawn}(|| {name}(..))`"))
+}

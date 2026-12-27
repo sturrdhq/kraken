@@ -98,6 +98,8 @@ pub struct IrFunction {
 #[derive(Debug, Clone)]
 pub struct IrStart {
     pub function: String,
+    /// What the function gives. It closes right away, if nobody gets the task.
+    pub result: Type,
     /// Whether it gets a thread of its own.
     pub on_thread: bool,
 }
@@ -6248,11 +6250,11 @@ impl<'a> FnLowerer<'a> {
         // The code of this one is written out by hand. What it calls is only for those who look at all calls.
         let args = start.params.iter().map(|(id, _, _)| *id).collect();
         let result = inside.fn_result_type();
-        let dst = (result != Type::Void).then(|| start.new_local("_result", result));
+        let dst = (result != Type::Void).then(|| start.new_local("_result", result.clone()));
         start.emit(IrInst::Call { dst, callee: IrCallee::Function(name.clone()), args });
         start.terminate(IrTerm::Unreachable);
         let mut start = start.finish();
-        start.starts = Some(IrStart { function: name, on_thread: spawn.ends_with("spawn_os") });
+        start.starts = Some(IrStart { function: name, result, on_thread: spawn.ends_with("spawn_os") });
 
         let types = start.params.iter().map(|(_, _, ty)| ty.clone()).collect();
         let sig = FnType { params: types, return_type: task, error_type: None, ..f }.to_sig("");

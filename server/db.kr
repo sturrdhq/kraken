@@ -92,7 +92,7 @@ pub struct Store {
 
     /// Queries `docs_fts` with BM25 ranking (weighting title hits above body hits) and plain snippets.
     pub fn search_docs(&self, words: &str) -> [Found] fails str {
-        let quoted = sqlite.fts5_quote(&each_once(words))
+        let quoted = each_once(&sqlite.fts5_quote(words))
         if quoted.is_empty() { return [] }
         let mut stmt = try self.db.prepare(
             "SELECT page, place, title, snippet(docs_fts, 3, '', '', '...', 24)\nFROM docs_fts\nWHERE docs_fts MATCH ?1\nORDER BY bm25(docs_fts, 0.0, 0.0, 4.0, 1.0)\nLIMIT ?2",
@@ -169,6 +169,7 @@ pub struct Store {
 }
 
 /// The words without those that were there before. Searching for a word again costs time and finds nothing new.
+/// `words` comes from `fts5_quote`, which leaves one space between two words, whatever the visitor typed there.
 fn each_once(words: &str) -> str {
     let mut seen = Set[str].new()
     let mut out = str("")
@@ -337,8 +338,9 @@ test "one visitor can only keep some snippets, and the others have room" {
 }
 
 test "searches for each word once" {
-    assert(each_once("the  The list the of") == "the list of ")
-    assert(each_once(" ") == "")
+    assert(each_once(&sqlite.fts5_quote("the  The list the of")) == "\"the\" \"list\" \"of\" ")
+    assert(each_once(&sqlite.fts5_quote("the\tthe\nTHE\r\nthe list")) == "\"the\" \"list\" ")
+    assert(each_once(&sqlite.fts5_quote(" \t")) == "")
 }
 
 test "sqlite fts5 indexes docs chapters and ranks search queries" {

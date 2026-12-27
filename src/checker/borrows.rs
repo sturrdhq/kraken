@@ -1112,6 +1112,17 @@ impl<'a> FnChecker<'a> {
             true => found.with_primary_label("moved in a previous loop iteration"),
             false => found.with_primary_label(used).with_label(moved_at, moved),
         };
+        if self.registry.result_of_task(ty).is_some() {
+            return found.with_help("a task gives its result once: keep it in a variable");
+        }
+        // Inside of the closure, its own rules count.
+        let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
+        if self.findings.taken.keys().any(|closure| is_in(closure, moved_at) && !is_in(closure, span)) {
+            return found.with_help(match self.registry.can_explicit_copy(ty) {
+                true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
+                false => "the closure owns it now: use it in there, or give it back as the result".to_string(),
+            });
+        }
         found.with_help(format!("borrow it with `&{name}`{copy}"))
     }
 

@@ -9339,14 +9339,18 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     fn emit_start(&mut self, f: &IrFunction, start: &IrStart) {
         let cname = c_fn_name(&f.name);
         let kr_spawn = if start.on_thread { "kr_spawn_os" } else { "kr_spawn" };
-        let result = (f.return_type != Type::Void).then(|| self.sync_owner_elem_type(f, true).expect("the result of a task"));
         let mut fields: Vec<String> =
             f.params.iter().enumerate().map(|(i, (_, _, ty))| format!("{} a{i};", self.c_type(ty))).collect();
         let given: Vec<String> = (0..f.params.len()).map(|i| format!("a.a{i}")).collect();
         let call = format!("{}({})", c_fn_name(&start.function), given.join(", "));
         let mut values: Vec<String> = f.params.iter().map(|(id, _, _)| format!("v{id}")).collect();
-        let (mut runs, mut gives) = (format!("    {call};\n"), String::new());
-        if let Some(ty) = &result {
+        let ty = &start.result;
+        let mut runs = match self.emit_drop_call(ty, "&unused") {
+            Some(drop) => format!("    {} unused = {call};\n    {drop};\n", self.c_type(ty)),
+            None => format!("    {call};\n"),
+        };
+        let mut gives = String::new();
+        if f.return_type != Type::Void {
             let block = format!("KrTaskOf_{}", self.mangle(ty));
             fields.insert(0, format!("{block}* join;"));
             values.insert(0, format!("({block}*)kr_join_new(sizeof({block}))"));

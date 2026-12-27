@@ -363,6 +363,9 @@ impl<'a> FnChecker<'a> {
             let found = self.returned_borrow(expr, &info);
             self.report(found);
         }
+        if let Some(closure) = self.closures.last_mut() {
+            closure.gives_pointer |= info.value_depth > 0 || !info.borrowed_vars.is_empty();
+        }
         self.check_result_sources(false, &info.borrowed_vars, expr.span);
         self.leave_with(&info.borrowed_vars, expr.span);
     }

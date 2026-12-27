@@ -33,6 +33,8 @@ pub(super) struct Around {
     /// The types of what it gives, and of the error that it can fail with.
     pub(super) gives: Option<Type>,
     pub(super) fails: Option<Type>,
+    /// Whether what it gives can point at something, other than at a text that is written in the program.
+    pub(super) gives_pointer: bool,
 }
 
 /// The parameters of a function, or of a closure in it: their variables, and right after those one hidden variable for
@@ -248,6 +250,7 @@ impl<'a> FnChecker<'a> {
             },
             gives: None,
             fails: None,
+            gives_pointer: false,
         });
 
         self.check_closure_rounds(closure, &wanted);
@@ -413,8 +416,8 @@ impl<'a> FnChecker<'a> {
     pub(super) fn closure_gives(&mut self, ty: &Type) {
         if let Some(closure) = self.closures.last_mut()
             && !closure.gives.as_ref().is_some_and(is_known)
-            // The type of `[]` is worth a message, if it stays like that.
-            && (is_known(ty) || closure.owns.is_some() && !ty.is_error() && !ty.is_never())
+            // The type of `[]` is worth a message, if it stays like that. After a mistake there is no type, but a value.
+            && (is_known(ty) || closure.owns.is_some() && !ty.is_never())
         {
             closure.gives = Some(ty.clone());
         }
