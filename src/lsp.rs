@@ -9151,6 +9151,24 @@ fn main() {
     }
 
     #[test]
+    fn the_text_of_a_type() {
+        let src = "struct P {\n    x: int\n}\n\nimpl Debug for P {\n    fn string(&self) -> str { return f\"<{self.x}>\" }\n}\n";
+        let main =
+            |body: &str| format!("{src}\nfn main() {{\n    let p = P(x: 1)\n    {body}\n}}\n");
+        assert_eq!(labels(&main("p.|")), ["x", "copy", "string"]);
+        assert!(hover(&main("print(p.str|ing())")).contains("fn P.string(&self) -> str"));
+        assert!(hover(&main("print(5.str|ing())")).contains("string"));
+        assert!(hover(&main("print([1].str|ing())")).contains("string"));
+        let on_trait = src.replace("impl Debug", "impl De|bug");
+        assert!(
+            hover(&on_trait).contains("trait Debug"),
+            "{}",
+            hover(&on_trait)
+        );
+        assert!(labels(&main("print(5.|)")).contains(&"string".to_string()));
+    }
+
+    #[test]
     fn only_shared_pointers_offer_a_copy() {
         let on = |ty: &str| labels(&format!("{TYPES}fn main(u: {ty}) {{\n    u.|\n}}"));
         assert_eq!(on("&User"), ["name", "age", "copy", "string"]);
@@ -15264,8 +15282,12 @@ fn main() {
             (places.len(), commented)
         };
         let found: Vec<(usize, usize)> = thread::scope(|scope| {
+            // Only the library itself can call the functions in the module of the language's traits.
             let parts = library_modules().chunks(5);
-            let parts = parts.map(|part| scope.spawn(|| part.iter().map(work).collect::<Vec<_>>()));
+            let parts = parts.map(|part| {
+                let can_call = |m: &&LibraryModule| m.path != crate::modules::LANGUAGE_MODULE;
+                scope.spawn(move || part.iter().filter(can_call).map(work).collect::<Vec<_>>())
+            });
             let parts: Vec<_> = parts.collect();
             parts
                 .into_iter()
