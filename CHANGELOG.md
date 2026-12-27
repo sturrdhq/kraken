@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- Fixed a hole in the borrow checker: a function could take a struct with two pointers out of a list or another place, and store one of them behind the other as a view, as in `p.views.push(p.nums)`. The caller couldn't see that, so the program could read freed memory. Now such a function is refused. If the caller gives the struct away (`p: Pair` instead of `pairs: &mut [Pair]`), it's allowed as before.
+
 ## 0.2.0
 
 Everything since 24 December 2026, the first day of today's language in git. Before that, there was only 0.1.0.

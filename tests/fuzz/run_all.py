@@ -121,12 +121,13 @@ USUAL = {
     "bytefuzz": (SOME, 1, 0.5),
     "fillfuzz": (SOME, 40, 0.5),
     "crashfuzz": (SOME, 1, 1),
-    # These four and deepfuzz have a limit for the safe programs in their own check.
+    # These five and deepfuzz have a limit for the safe programs in their own check.
     "storefuzz": (SOME, 80, 0),
     "deepfuzz": (SOME, 40, 0),
     "forfuzz": (SOME, 60, 0),
     "newfuzz": (SOME, 80, 0),
     "libfuzz": (SOME, 80, 0),
+    "pairfuzz": (SOME, 40, 0),
     "jumpfuzz": (SOME, 60, 0.3),
     "letfuzz": (SOME, 60, 0.3),
     "shiftfuzz": (SOME, 480, 0.3),
@@ -328,7 +329,7 @@ def check_stored(out, least=0.8):
 
 
 def check_stores(out):
-    """For storefuzz.py, where about three in four safe programs are accepted."""
+    """For storefuzz.py and pairfuzz.py, where about three in four safe programs are accepted."""
     return check_stored(out, least=0.5)
 
 
@@ -783,6 +784,11 @@ def main():
             "libfuzz",
             [py, os.path.join(FUZZ_DIR, "libfuzz.py"), kraken, os.path.join(tmp, "lib"), str(seed), str(cnt(6, 1))],
             check_stored,
+        ),
+        (
+            "pairfuzz",
+            [py, os.path.join(FUZZ_DIR, "pairfuzz.py"), kraken, os.path.join(tmp, "pair"), str(seed), str(cnt(6, 1))],
+            check_stores,
         ),
         (
             "rustfuzz",
