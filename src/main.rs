@@ -32,6 +32,7 @@ mod parallel_build;
 mod parser;
 mod parts;
 mod radix_sort;
+mod reach;
 mod releases;
 mod runtime;
 mod scaffold;
@@ -85,7 +86,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 16] = [
+const COMMANDS: [Usage; 17] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
@@ -124,6 +125,7 @@ const COMMANDS: [Usage; 16] = [
     Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>]", options: &["--as"] },
     Usage { name: "remove", text: "usage: kraken remove <library>...", options: &[] },
     Usage { name: "update", text: "usage: kraken update [<library>...]", options: &[] },
+    Usage { name: "reach", text: "usage: kraken reach [file.kr]", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
@@ -150,11 +152,12 @@ usage:
   kraken add [library]             add a library, such as github.com/ada/colors, or write `kraken.lock` after a change
   kraken remove <library>          remove a library
   kraken update [library]          take the newest version of a library, or show what is new
+  kraken reach [file.kr]           show what can use files, the network, other programs or C code
   kraken lsp                       start the language server (editors run this)
   kraken doctor                    check your installation, clang, and standard library
   kraken --version                 print the compiler version
 
-Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.
+Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, `lint`, and `reach` work without a path.
 `check`, `build`, and `lint` also take `--error-format=human|json`.
 "
 );
@@ -199,6 +202,7 @@ fn run_command() {
         "test" => test_runner::run(&with_project_folder(args)),
         "fmt" => run_fmt(args),
         "lint" => run_lint(args),
+        "reach" => run_reach(args),
         "lsp" => process::exit(lsp::run(args)),
         "doctor" => {
             if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
@@ -648,6 +652,41 @@ fn run_check(args: &[String]) {
         count(registry.enums.len(), "enum"),
         count(registry.functions.len(), "function")
     );
+}
+
+/// Shows what each module of a program, and each library, can reach outside of it. A library that is opened itself is
+/// one part, as in a program that uses it.
+fn run_reach(args: &[String]) {
+    let path = match args {
+        [] => {
+            let project = open_project("reach", ErrorFormat::Human);
+            project.entry.clone().or_else(|| libraries::first_file(&project)).unwrap_or_default()
+        }
+        _ => PathBuf::from(only_file("reach", args)),
+    };
+    let root = manifest::root_of(&path);
+    // In a project, every file counts. A single program can lie next to others that have nothing to do with it.
+    let load = if root.is_some() { modules::load_all } else { modules::load };
+    let project = match load(&path, &modules::Unsaved::new()) {
+        Ok(project) => project,
+        Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
+    };
+    if let Some(problem) = &project.library_problem {
+        stop_at(problem, ErrorFormat::Human);
+    }
+    let settings = match root.map(manifest::load) {
+        Some(Ok(manifest)) => manifest.c,
+        // `kraken build` explains what is wrong in it. Without it, a header is shown as one of the system.
+        _ => c_code::Settings::default(),
+    };
+    match reach::of(&project, &settings) {
+        Ok(lists) => print!("{}", reach::render(&lists, &project)),
+        Err(mistakes) => {
+            let style = ColorMode::Auto.style(io::stderr().is_terminal());
+            mistakes.iter().for_each(|mistake| eprintln!("{}\n", project.render_with(mistake, &style)));
+            process::exit(1);
+        }
+    }
 }
 
 fn run_ir(path: &str) {

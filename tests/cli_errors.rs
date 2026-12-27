@@ -54,7 +54,7 @@ fn refused(err: &str) -> Said {
     (Some(1), String::new(), format!("{err}\n"))
 }
 
-const USAGES: [(&str, &str); 16] = [
+const USAGES: [(&str, &str); 17] = [
     ("new", "usage: kraken new <name>"),
     ("lex", "usage: kraken lex <file.kr>"),
     ("ast", "usage: kraken ast <file.kr>"),
@@ -72,6 +72,7 @@ const USAGES: [(&str, &str); 16] = [
     ("add", "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>]"),
     ("remove", "usage: kraken remove <library>..."),
     ("update", "usage: kraken update [<library>...]"),
+    ("reach", "usage: kraken reach [file.kr]"),
     ("lsp", "usage: kraken lsp"),
     ("doctor", "usage: kraken doctor"),
 ];

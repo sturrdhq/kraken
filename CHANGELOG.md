@@ -15,6 +15,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **`kraken = "0.3"`** in `[package]` also works in a program: an older Kraken then stops with a message that says which one is needed.
 - **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
+- `kraken reach` shows for each module of a program whether it can use files, the network, other programs, C code or environment variables, and where: `the network: std/net, in src/report.kr:9:15`. It follows the code through other modules, and counts code that nobody calls too.
 
 ## 0.3.0
 
