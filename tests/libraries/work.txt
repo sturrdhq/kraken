@@ -323,6 +323,43 @@ $ colors run examples/colors/more.kr
 $ colors lint
 7 files checked, no problems
 
+=== files_with_the_name_of_a_library
+--- colors/kraken.toml
+library colors
+[dependencies]
+paint = { path = "../paint" }
+--- colors/src/c.kr
+import "paint"
+pub fn red() -> int { return paint.one() + 30 }
+--- colors/tests/paint.kr
+import "colors"
+test "red" { assert(colors.red() == 31) }
+--- colors/examples/paint.kr
+import "colors"
+struct Paint { n: int }
+fn one() -> int { return 5 }
+fn main() { print(colors.red(), one(), Paint(n: 1)) }
+--- colors/examples/more/show.kr
+import "colors"
+import "paint/names"
+fn main() { print(colors.red(), names.two()) }
+--- paint/kraken.toml
+library paint
+--- paint/src/p.kr
+pub struct Paint { pub n: int }
+pub fn one() -> int { return Paint(n: 1).n }
+--- paint/src/names/n.kr
+import "paint"
+pub fn two() -> int { return paint.one() + 1 }
+$ colors check tests/paint.kr
+ok: tests/paint.kr (1 struct, 0 enums, 2 functions)
+$ colors run examples/paint.kr
+31 5 Paint(n: 1)
+$ colors run examples/more/show.kr
+31 2
+$ colors lint
+4 files checked, no problems
+
 === a_name_with_a_minus
 --- colors/kraken.toml
 [package]

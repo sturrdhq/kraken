@@ -33,9 +33,9 @@ pub struct Library {
     pub version: String,
     /// The Kraken that it was written for, such as `0.4`.
     pub kraken: String,
-    /// What the paths of its modules start with inside of the compiler: `colors`, or `colors/0util` for the `util` that
-    /// `colors` needs. No module can have a name with a digit in front, so this is never the path of another one. It only
-    /// depends on the words, so it is the same on every computer.
+    /// What the paths of its modules start with inside of the compiler: `colors/0colors`, or `colors/0colors/0util` for
+    /// the `util` that `colors` needs. No module can have a name with a digit in front, so this is never the path of
+    /// another one. It only depends on the words, so it is the same on every computer.
     pub path: String,
     /// What it calls itself. In its own files, this leads to the ones directly in `src`.
     pub own_name: String,
@@ -97,15 +97,15 @@ pub fn of(project: &Manifest) -> Result<(Words, Vec<Library>), (String, Problem)
     // First the folders, because they can need more libraries from git.
     let folders = folders(project)?;
     let found = if folders.from_git.is_empty() { None } else { Some(releases::locked(project, &folders.from_git)?) };
-    Ok(join(folders, found, project.own_word()))
+    Ok(join(folders, found))
 }
 
 /// The same with these ones from git, for a `kraken.lock` that isn't written yet.
 pub fn with(project: &Manifest, found: Found) -> Result<(Words, Vec<Library>), (String, Problem)> {
-    Ok(join(folders(project)?, Some(found), project.own_word()))
+    Ok(join(folders(project)?, Some(found)))
 }
 
-fn join(folders: Folders, found: Option<Found>, own_word: Option<String>) -> (Words, Vec<Library>) {
+fn join(folders: Folders, found: Option<Found>) -> (Words, Vec<Library>) {
     let Folders { own, mut opened, first, .. } = folders;
     let mut chosen = Chosen::default();
     let mut uses: HashMap<Release, Vec<reach::Kind>> = HashMap::new();
@@ -137,12 +137,8 @@ fn join(folders: Folders, found: Option<Found>, own_word: Option<String>) -> (Wo
             None => {
                 let Some(Opened { manifest, texts, needs }) = opened.remove(&id) else { continue };
                 let new = Some(libraries.len());
-                let path = match by {
-                    Some(by) => format!("{}/0{word}", libraries[by].path),
-                    // `tests/colors.kr` in the library `colors` is another module than that.
-                    None if own_word.as_ref() == Some(&word) => format!("{word}/0{word}"),
-                    None => word.clone(),
-                };
+                // Without the `0`, a file such as `tests/colors.kr` would be the same module as the library `colors`.
+                let path = format!("{}/0{word}", by.map_or(&word, |by| &libraries[by].path));
                 left.extend(needs.into_iter().map(|(word, id)| (new, word, id)));
                 known.insert(id.clone(), new);
                 libraries.push(Library {
