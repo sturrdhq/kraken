@@ -934,8 +934,7 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(|f| f.starts.is_some())
     }
 
-    /// The part of the runtime for `std/random`, if the program uses the numbers of the thread. `before` is what C has to
-    /// know before it.
+    /// The part of the runtime for `std/random`, if the program has this module. `before` is what C has to know before it.
     fn emit_random_runtime(&mut self, before: &str, has_tasks: bool) {
         if !self.module.functions.iter().any(|f| f.name == RANDOM_STEP) {
             return;
@@ -16314,22 +16313,22 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         });
     }
 
-    /// The state for random numbers is only in programs that use it. With tasks, `kr_random_step` stays a function of its own:
-    /// otherwise clang looks up the state only once, and a task that goes on in another thread changes the one of the old
-    /// thread.
+    /// The state for random numbers is only in programs with `std/random`. With tasks, `kr_random_step` stays a function of
+    /// its own: otherwise clang looks up the state only once, and a task that goes on in another thread changes the one of
+    /// the old thread.
     #[test]
     fn random_numbers_of_a_thread_are_looked_up_after_each_wait() {
-        let c_of = |body: &str| {
-            let src = format!("--- main.kr\nimport \"std/random\"\nimport \"std/sync\"\nfn main() {{ {body} }}\n");
-            let src = if body.contains("sync") { src } else { src.replace("import \"std/sync\"\n", "") };
+        let c_of = |modules: &[&str], body: &str| {
+            let imports: String = modules.iter().map(|module| format!("import \"std/{module}\"\n")).collect();
+            let src = format!("--- main.kr\n{imports}fn main() {{\n {body}\n}}\n");
             let (program, registry, errors) = crate::modules::tests::project_in(&src).check();
             assert!(errors.is_empty(), "{errors:?}");
             emit_c(&ir::lower(&program, &registry), &registry)
         };
-        assert!(!c_of("print(random.Random.with_seed(1).int(1, 6))").contains("kr_random_s"));
-        let alone = c_of("print(random.int(1, 6))");
+        assert!(!c_of(&[], "print(1)").contains("kr_random_step"));
+        let alone = c_of(&["random"], "print(random.int(1, 6))");
         assert!(alone.contains("return kr_random_step();") && !alone.contains("#define KR_RANDOM_TASKS 1"));
-        let with_tasks = c_of("print(random.int(1, 6))\n sync.yield_now()");
+        let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
         assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
         assert!(KRAKEN_RANDOM_H.contains("#if defined(KR_RANDOM_TASKS)\n#define KR_RANDOM_INLINE KR_NOINLINE\n"));
     }

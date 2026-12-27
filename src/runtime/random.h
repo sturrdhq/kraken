@@ -1,5 +1,5 @@
-/* The random numbers of `std/random` that come without a generator of the program's own. Only a program that uses them
- * has this.
+/* The random numbers of `std/random` that come without a generator of the program's own. Only a program with this module
+ * has it.
  *
  * Each thread has a state of 8 bytes, so nobody waits for anybody. It starts with random bytes of the system, when the
  * thread needs its first number. The library makes the number out of the state, see `stdlib/random/random.kr`.
