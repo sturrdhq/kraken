@@ -1,0 +1,189 @@
+import "std/sync"
+
+extern "C" from "kept.h" {
+    struct pair { a: i32, b: i32 }
+    fn keep(p: *mut pair) -> *mut pair
+    fn see() -> i32
+    fn add(n: i32)
+    fn same(p: *mut i64) -> *mut i64
+    fn get(p: *i64) -> i64
+    fn set(p: *mut i64, n: i64)
+}
+
+struct Kept {
+    p: *mut i64
+
+    fn now(&self) -> int { return get(self.p) }
+}
+
+/// It adds something when it goes away.
+struct Adds {
+    p: *mut i64
+
+    auto fn close(self) { set(self.p, get(self.p) + 1) }
+}
+
+/// Two of these are never the same, and looking at that changes something.
+struct Counts {
+    p: *mut i64
+
+    fn equals(&self, _other: &Counts) -> bool {
+        set(self.p, get(self.p) + 1)
+        return false
+    }
+}
+
+struct Seen { p: *mut i64 }
+
+impl Debug for Seen {
+    fn string(&self) -> str { return f"{get(self.p)}" }
+}
+
+fn read(p: *mut i64) -> int { return get(p) }
+
+fn deeper(p: *mut i64) -> int { return read(p) }
+
+fn call(f: &fn() -> int) -> int { return f() }
+
+fn any[T](x: &T, f: fn(&T) -> int) -> int { return f(x) }
+
+/// C has a pointer to the first item, and reads and changes it while loops change the list.
+fn main() {
+    print("items that C reads:", for_loop(), index(), nested(), functions(), closures())
+    print("items that C changes:", changed(), closed(), compared(), shown())
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    print("in a function:", parameter(&mut l, p), l)
+    structs()
+}
+
+fn for_loop() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for v in &mut l {
+        *v += 5
+        t = t * 10 + get(p)
+    }
+    return t
+}
+
+fn index() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        l[0] += 1
+        t = t * 10 + get(p) + i * 0
+    }
+    return t
+}
+
+fn nested() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for _ in 0..2 {
+        for i in 0..2 {
+            l[i] += 1
+            t = t * 10 + get(p)
+        }
+    }
+    return t
+}
+
+fn functions() -> int {
+    let mut l = [1, 2, 3]
+    let kept = Kept(p: same(&mut l))
+    let mut t = 0
+    for i in 0..3 {
+        l[0] += 1
+        t = t * 100 + deeper(kept.p) + kept.now() + any(&kept, now) + i * 0
+    }
+    return t
+}
+
+fn now(kept: &Kept) -> int { return kept.now() }
+
+fn closures() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        l[0] += 1
+        t = t * 100 + call(|| get(p)) + (sync.catch_panic(|| get(p)) else 0) + i * 0
+    }
+    return t
+}
+
+fn changed() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        t = t * 10 + l[0]
+        set(p, i + 5)
+        t = t * 10 + l[0]
+    }
+    return t
+}
+
+fn closed() -> int {
+    let mut l = [1, 2, 3]
+    let p = same(&mut l)
+    let mut t = 0
+    for i in 0..3 {
+        let _last = Adds(p: p)
+        t = t * 10 + l[0] + i * 0
+    }
+    return t
+}
+
+fn compared() -> int {
+    let mut l = [1, 2, 3]
+    let one = Counts(p: same(&mut l))
+    let mut t = 0
+    for i in 0..3 {
+        if one != one { t = t * 10 + l[0] + i * 0 }
+    }
+    return t
+}
+
+fn shown() -> str {
+    let mut l = [1, 2, 3]
+    let seen = Seen(p: same(&mut l))
+    let mut t = "".copy()
+    for i in 0..3 {
+        l[0] += 1
+        t.push_str(f"{seen}{i},")
+    }
+    return t
+}
+
+fn parameter(l: &mut [int], p: *mut i64) -> int {
+    let mut t = 0
+    for i in 0..2 {
+        l[0] += 10
+        t = t * 100 + get(p) + i * 0
+    }
+    l[0] = 1
+    set(p, 2)
+    return t * 100 + l[0]
+}
+
+/// The same with structs of C, which C keeps by itself.
+fn structs() {
+    let mut l = [pair(a: 1, b: 0), pair(a: 2, b: 0)]
+    keep(&mut l[0])
+    let mut t = 0
+    for v in &mut l {
+        v.a += 5
+        t = t * 100 + see() as int
+    }
+    for i in 0..2 {
+        add(1)
+        l[i] = pair(a: l[0].a + 1, b: 0)
+        t = t * 100 + see() as int
+    }
+    print("structs:", t, l)
+}

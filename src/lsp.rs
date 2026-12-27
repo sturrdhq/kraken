@@ -24,7 +24,7 @@ use crate::analysis::{
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
     Import, ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
-    TypeLimits,
+    TypeLimits, with_c_items,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -438,7 +438,7 @@ fn about_module<'a>(
     let mut names: Vec<&str> = Vec::new();
     let mut doc = String::new();
     for (name, text, program) in files {
-        names.extend(program.items.iter().filter_map(public_name));
+        names.extend(with_c_items(&program.items).filter_map(public_name));
         if Some(&name[..]) == own_name {
             doc = comment_at_the_start(text);
         }
@@ -1076,7 +1076,7 @@ impl Server {
                 let places_in = |doc: &Doc, pos: usize| doc.places(pos, true).into_iter().map(|s| doc.location(s)).collect::<Vec<_>>();
                 let mut places = places_in(doc, pos);
                 for (user, at) in doc.files_next_to_library(pos, &self.open) {
-                    places.extend(places_in(&user, at));
+                    places.extend(at.map(|at| places_in(&user, at)).unwrap_or_default());
                 }
                 let mut seen = HashSet::new();
                 places.retain(|place| seen.insert(place.to_string()));
@@ -1305,7 +1305,7 @@ impl Declared<'_> {
 /// Everything in a file with a name like this one.
 fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Declared<'a>> {
     let query = query.trim().to_string();
-    let everything = program.items.iter().flat_map(|item| {
+    let everything = with_c_items(&program.items).flat_map(|item| {
         let (name, kind) = match item {
             Item::Struct(s) => (&s.name, 23),
             Item::Enum(e) => (&e.name, 10),
@@ -2323,7 +2323,7 @@ impl Doc {
         // The arm of a `when` over a number
         let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
-            let mut items = programs.iter().flat_map(|program| &program.items);
+            let mut items = programs.iter().flat_map(|program| with_c_items(&program.items));
             items.any(|item| {
                 if is_constant {
                     return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
@@ -2485,8 +2485,9 @@ impl Doc {
     /// The place of a module in the lists of the program, by how an import writes it.
     fn module_called(&self, path: &str) -> Option<usize> {
         let project = self.project.as_ref()?;
-        let by_path = project.modules.iter().position(|module| module.path == path);
-        by_path.or_else(|| (0..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path)))
+        // The open file can have the name of a library, such as `tests/colors.kr`.
+        let written = (1..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path));
+        written.or_else(|| project.modules.iter().position(|module| module.path == path))
     }
 
     /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
@@ -3104,8 +3105,9 @@ impl Doc {
     }
 
     /// The files next to `src` of this library that could use the name at this position, such as its examples. Each is a
-    /// program of its own, so it comes with the place of the declaration in there.
-    fn files_next_to_library(&self, pos: usize, open: &OpenFiles) -> Vec<(Doc, usize)> {
+    /// program of its own, so it comes with the place of the declaration in there. None if nobody can tell, because the
+    /// libraries of the project can't be used, and so not this one either.
+    fn files_next_to_library(&self, pos: usize, open: &OpenFiles) -> Vec<(Doc, Option<usize>)> {
         let is_library = self.project.as_ref().is_some_and(|project| project.own_name.is_some());
         let id = self.meaning_at(pos).filter(|_| is_library && self.reach_of(pos) == Reach::Program);
         let root = path_of(&self.text.uri).and_then(|path| project_folder(&path));
@@ -3134,7 +3136,10 @@ impl Doc {
                 };
                 let doc = Doc::open(&open.address(&path), text, open, Reach::Imports);
                 let there = doc.texts().find(|text| text.uri == declared.uri).map(|text| text.start);
-                found.extend(there.map(|start| (doc, start + symbol.span.start - declared.start)));
+                let place = there.map(|start| start + symbol.span.start - declared.start);
+                if place.is_some() || doc.project.as_ref().is_some_and(|project| project.library_problem.is_some()) {
+                    found.push((doc, place));
+                }
             }
         }
         // A file that another one imports comes first. So when something is in the way, the message names the right one.
@@ -3181,8 +3186,23 @@ impl Doc {
         ))
     }
 
+    /// What is wrong with the `kraken.toml` of the library that this file is in. Without it, the file stands alone, and
+    /// nobody knows which others belong to it.
+    fn broken_library(&self) -> Option<String> {
+        let project = self.project.as_ref().filter(|project| project.own_name.is_none())?;
+        let path = path_of(&self.text.uri)?;
+        let root = project_folder(&path).filter(|root| path.starts_with(root.join(manifest::SOURCES)))?;
+        // The files of a program are found from its `main.kr`.
+        let is_alone = !project.top.join("main.kr").is_file();
+        let problem = manifest::load(root.clone()).err().filter(|_| is_alone)?;
+        Some(problem.message().replace(&format!("{}/", root.display()), ""))
+    }
+
     /// Renames it in this program, and in the files next to a library. If one of them is in the way, nothing changes.
     fn rename_everywhere(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
+        if let Some(why) = self.broken_library() {
+            return Err((-32803, format!("repair `{MANIFEST}` first, so every use can be found: {why}")));
+        }
         let mut files: Vec<(String, Vec<Json>)> = Vec::new();
         // Each reply has the files of the library in it, with the same changes.
         let mut add = |reply: &Json| {
@@ -3204,6 +3224,11 @@ impl Doc {
         for (user, at) in self.files_next_to_library(pos, open) {
             let path = path_of(&user.text.uri).unwrap_or_default();
             let root = project_folder(&path).unwrap_or_default();
+            let Some(at) = at else {
+                let problem = user.project.as_ref().and_then(|project| project.library_problem.as_ref());
+                let why = problem.map(|problem| problem.message().replace(&format!("{}/", root.display()), "")).unwrap_or_default();
+                return Err((-32803, format!("repair the libraries of this project first, so every use can be found: {why}")));
+            };
             let shown = path.strip_prefix(root).unwrap_or(&path).display();
             add(&user.rename(at, name, open).map_err(|(code, why)| (code, format!("{why} (in `{shown}`)")))?);
         }
@@ -4661,6 +4686,9 @@ impl Doc {
             }
         }
         if before.last()?.kind == TokenKind::Pub {
+            if is_in_c(before) {
+                return Some(&["fn", "struct", "union", "const"]);
+            }
             let words: &[&str] = &["fn", "struct", "enum", "const"];
             return Some(&words[..if depth(before) > 0 { 1 } else { 4 }]);
         }
@@ -5472,6 +5500,21 @@ fn depth(tokens: &[Token]) -> i32 {
         TokenKind::RBrace => depth - 1,
         _ => depth,
     })
+}
+
+/// Whether these words end right inside of `extern "C" from "a.h" {`.
+fn is_in_c(tokens: &[Token]) -> bool {
+    let mut closed = 0;
+    let open = tokens.iter().rposition(|t| {
+        match t.kind {
+            TokenKind::RBrace => closed += 1,
+            TokenKind::LBrace => closed -= 1,
+            _ => {}
+        }
+        closed < 0
+    });
+    let is_extern = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "extern");
+    open.is_some_and(|open| open >= 4 && is_extern(&tokens[open - 4]))
 }
 
 /// The types in `[int, &str]`. There are none if it can't be read.
@@ -10266,6 +10309,36 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
     }
 
+    /// What is `pub` in a block of C is known in the other files too, and the rest isn't.
+    #[test]
+    fn names_of_c_in_other_files() {
+        const C: &str = "extern \"C\" from \"a.h\" {\n    pub const MOST: i32\n    /// Where it is.\n    pub struct Rect { dstW: f32, type: i32 }\n    pub fn area(r: *Rect) -> f64\n    fn hidden()\n    fn used()\n}\npub fn go() { used() }\n";
+        let main = "import \"c\"\n\nfn main() {\n    let r = c.Rect(dstW: 1.0, type: 2)\n    print(c.area(&r), c.MOST, r.type)\n}\n";
+        let mut server = opened(&[("c.kr", C), ("main.kr", main)]);
+        assert_eq!(errors_in(&server, "main.kr"), [""; 0]);
+        let mut found = labels_in(&mut server, "main.kr", ("c.", "area"));
+        found.sort();
+        assert_eq!(found, ["MOST", "Rect", "area", "go"]);
+        let found = labels_in(&mut server, "main.kr", ("r.", "type"));
+        assert!(["dstW", "type"].iter().all(|name| found.contains(&name.to_string())), "{found:?}");
+        let mut shown = |at: (&str, &str)| ask_in(&mut server, "main.kr", at, "hover", &[]).get("result").to_string();
+        assert!(shown(("= c.", "Rect")).contains("Where it is."));
+        assert!(shown(("print(c.", "area")).contains("pub fn c.area(r: *Rect) -> f64"));
+        for (at, name) in [(("= c.", "Rect"), "Rect"), (("print(c.", "area"), "area"), (("), c.", "MOST"), "MOST"), (("r.", "type"), "type")] {
+            assert_eq!(places_in(&ask_in(&mut server, "main.kr", at, "definition", &[])).len(), 1, "{name}");
+            let reply = ask_in(&mut server, "main.kr", at, "rename", &[("newName", "other")]);
+            let why = format!("`{name}` has to keep this name, because C has it with this name");
+            assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]));
+        }
+        let unused = server.docs[&uri("c.kr")].analysis.lints.iter().map(|lint| lint.message.clone());
+        assert_eq!(unused.collect::<Vec<_>>(), ["`hidden` is never called"]);
+        let without = main.replace("import \"c\"\n\n", "").replace("c.", "");
+        let titles: Vec<String> = fixes(&[("main.kr", &without), ("c.kr", C)], "main.kr").into_iter().map(|(title, _)| title).collect();
+        for name in ["Rect", "area"] {
+            assert!(titles.contains(&format!("Import `{name}` from \"c\"")), "{titles:?}");
+        }
+    }
+
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.
     #[test]
     fn the_functions_for_json_keep_their_names() {
@@ -10394,6 +10467,8 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
             ("enum S {\n    A\n    pub |\n}", &["fn"]),
+            ("extern \"C\" from \"a.h\" {\n    struct A { a: i32 }\n    pub |\n}", &["fn", "struct", "union", "const"]),
+            ("extern \"C\" from \"a.h\" {}\nstruct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
             (
                 "struct S { a: int }\npub s|",
                 &["fn", "struct", "enum", "const"],
@@ -11302,6 +11377,17 @@ test \"second\" {
         write("examples/more/m.kr", "import red from \"my_paint\"\nfn (");
         let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
         assert!(refused.starts_with("fix the syntax errors") && refused.contains("examples/"), "{refused}");
+        // Without its libraries, no example finds this one, and so nobody knows what it uses.
+        write("examples/more/m.kr", files[3].1);
+        write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"../nobody\" }}\n"));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        let start = "repair `kraken.toml` first, so every use can be found: kraken.toml:6:18: the folder `";
+        assert!(refused.starts_with(start) && refused.ends_with("/nobody` does not exist"), "{refused}");
+        write("kraken.toml", &format!("{toml}[dependencies]\nnames = {{ path = \"site\" }}\n"));
+        let refused = renamed(server, "src/p.kr", ("fn ", "red"), "green").unwrap_err();
+        assert!(refused.starts_with("repair the libraries of this project first, so every use can be found: ") && refused.contains("site"), "{refused}");
+        // Nothing else can use this one.
+        assert_eq!(renamed(server, "src/p.kr", ("fn ", "own"), "one"), Ok(want("own()", "one()")));
     }
 
     #[test]

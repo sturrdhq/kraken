@@ -20,6 +20,7 @@ use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
 use crate::cpu::Cpu;
+use crate::c_reach::ReachesC;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
@@ -721,6 +722,9 @@ struct CGenerator<'a> {
     active_drop_actions: HashMap<(BlockId, usize), DropAction>,
     /// Set if the program can start tasks, so that a crash closes what its task owns.
     crashes: Option<Crashes<'a>>,
+    /// For each function of the program that shows a value: whether it does nothing else, see `crashes::only_shows`.
+    only_show: RefCell<HashMap<String, bool>>,
+    reaches_c: ReachesC<'a>,
     /// Per-function locals whose address is taken (never tracked in `const_ints`).
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
@@ -885,6 +889,8 @@ impl<'a> CGenerator<'a> {
             fn_const_ints: HashMap::new(),
             active_drop_actions: HashMap::new(),
             crashes: crashes::starts_tasks(module, registry).then(|| Crashes::new(module, registry, check_overflow)),
+            only_show: RefCell::default(),
+            reaches_c: ReachesC::new(module, registry),
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
             list_const_counter: 0,
@@ -931,7 +937,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn uses_std_clock(&self) -> bool {
-        self.uses_std_module("std/clock::")
+        self.uses_std_module("std/clock::") || self.uses_std_module("std/uuid::next_time")
     }
 
     fn uses_std_fs(&self) -> bool {
@@ -6792,8 +6798,12 @@ impl<'a> CGenerator<'a> {
     }
 
     /// After a call of C, which could have written any number into a `bool` behind the pointer `v{id}`: makes that 0 or 1.
-    /// Nothing if there is none. C only gets the first item of a list, so nobody knows which ones it has changed.
-    fn repair_bools(&self, id: LocalId) -> Option<String> {
+    /// Nothing if there is none, or if the type of the parameter, `wanted`, doesn't let C write there. C only gets the first
+    /// item of a list, so nobody knows which ones it has changed.
+    fn repair_bools(&self, id: LocalId, wanted: &Type) -> Option<String> {
+        if let Type::CPtr { mutable: false, .. } | Type::Ref { mutable: false, .. } = wanted.in_sum() {
+            return None;
+        }
         let Type::Ref { mutable: true, inner } = self.local_type(id) else { return None };
         let value = self.val_expr(id);
         match &**inner {
@@ -6939,14 +6949,15 @@ impl<'a> CGenerator<'a> {
     }
 
     fn hoist_ptr_type(&self, h: &HoistEntry) -> (&'static str, String) {
+        let restrict = if h.is_shared { "" } else { " restrict" };
         if h.is_str {
-            ("ptr", "uint8_t const* restrict".to_string())
+            ("ptr", format!("uint8_t const*{restrict}"))
         } else {
             let ct = self.c_type(&h.elem_ty);
             if h.is_mut {
-                ("data", format!("{ct}* restrict"))
+                ("data", format!("{ct}*{restrict}"))
             } else {
-                ("data", format!("{ct} const* restrict"))
+                ("data", format!("{ct} const*{restrict}"))
             }
         }
     }
@@ -7304,7 +7315,9 @@ impl<'a> CGenerator<'a> {
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
-        let fn_hoists = if f.closure.is_some() { Vec::new() } else { analyze_fn_hoistable_params(f) };
+        // C can have a pointer to the items as well, so then only the loops without C get a buffer of their own.
+        let has_own_buffers = f.closure.is_none() && !self.reaches_c.in_function(f);
+        let fn_hoists = if has_own_buffers { analyze_fn_hoistable_params(f) } else { Vec::new() };
         let fn_hoist_map: HashMap<LocalId, &HoistEntry> = fn_hoists
             .iter()
             .map(|h| (h.root_local, h))
@@ -7328,7 +7341,7 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        let loop_hoists = plan_loop_region_hoists(f, &targeted_bbs, &self.hoisted_bufs);
+        let loop_hoists = plan_loop_region_hoists(f, &targeted_bbs, &self.hoisted_bufs, &self.reaches_c);
         let mut region_by_preheader: HashMap<BlockId, usize> = HashMap::new();
         let mut region_body_blocks: HashSet<BlockId> = HashSet::new();
         for (idx, lh) in loop_hoists.iter().enumerate() {
@@ -7389,14 +7402,16 @@ impl<'a> CGenerator<'a> {
             loop_outlines.push(outline);
         }
 
-        // A crash in the middle of a round would lose what is still in the registers.
-        if let Some(crashes) = &self.crashes {
-            for (outline, lh) in loop_outlines.iter_mut().zip(&loop_hoists) {
-                if let Some(outline) = outline
-                    && crashes.can_crash_in(f, &lh.region.body_blocks)
-                {
-                    outline.promo = None;
-                }
+        // A crash in the middle of a round would lose what is still in the registers, and C doesn't see it there.
+        let needs_memory = |region: &IrLoopRegion| {
+            self.reaches_c.in_blocks(f, &region.body_blocks)
+                || self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &region.body_blocks))
+        };
+        for (outline, lh) in loop_outlines.iter_mut().zip(&loop_hoists) {
+            if let Some(outline) = outline
+                && needs_memory(&lh.region)
+            {
+                outline.promo = None;
             }
         }
 
@@ -7437,7 +7452,7 @@ impl<'a> CGenerator<'a> {
             if region.body_blocks.iter().any(|b| promo_by_bb.contains_key(b)) {
                 continue;
             }
-            if self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &region.body_blocks)) {
+            if needs_memory(region) {
                 continue;
             }
             let combined_hoisted = if let Some(&lh_idx) = region_by_preheader.get(&region.preheader) {
@@ -7849,16 +7864,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_hoist_decl(&mut self, indent: &str, ptr_name: &str, len_name: &str, h: &HoistEntry) {
         let list = self.fields_of(h.root_local, h.is_ref);
-        let (data_field, ptr_ty) = if h.is_str {
-            ("ptr", "uint8_t const* restrict".to_string())
-        } else {
-            let ct = self.c_type(&h.elem_ty);
-            if h.is_mut {
-                ("data", format!("{ct}* restrict"))
-            } else {
-                ("data", format!("{ct} const* restrict"))
-            }
-        };
+        let (data_field, ptr_ty) = self.hoist_ptr_type(h);
         writeln!(
             self.out,
             "{indent}KR_UNUSED {ptr_ty} {ptr_name} = {list}{data_field};"
@@ -9377,7 +9383,8 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {}{name}({items}->data, {len}, v{closure});", self.call_at(*at)).unwrap();
             }
             IrInst::Call { dst, callee, args, at } => {
-                let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let in_c = callee.function().filter(|name| self.registry.c_functions.contains(*name));
+                let is_c = in_c.is_some();
                 let closure = match callee {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
                     _ => None,
@@ -9437,20 +9444,21 @@ impl<'a> CGenerator<'a> {
                 if held {
                     writeln!(self.out, "    kr_c_let_go(held{number});").unwrap();
                 }
-                if is_c {
-                    let repairs = args.iter().filter_map(|arg| self.repair_bools(*arg));
+                if let Some(sig) = in_c.and_then(|name| self.registry.functions.get(name)) {
+                    let wanted = sig.params.iter().map(|(_, ty, _)| ty);
+                    let repairs = args.iter().zip(wanted).filter_map(|(arg, wanted)| self.repair_bools(*arg, wanted));
                     let repairs: String = repairs.map(|repair| format!("    {repair}\n")).collect();
                     self.out.push_str(&repairs);
                 }
             }
             IrInst::Print { args } => {
-                for (i, (id, ty)) in args.iter().enumerate() {
-                    if i > 0 {
-                        writeln!(self.out, "    putchar(' ');").unwrap();
-                    }
-                    self.emit_print_value(*id, ty);
+                if args.is_empty() {
+                    writeln!(self.out, "    putchar('\\n');").unwrap();
                 }
-                writeln!(self.out, "    putchar('\\n');").unwrap();
+                for (i, (id, ty)) in args.iter().enumerate() {
+                    let after = if i + 1 < args.len() { " " } else { "\\n" };
+                    self.emit_print_expr(&format!("v{id}"), ty, after);
+                }
             }
             IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
                 writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
@@ -9863,21 +9871,28 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_print_value(&mut self, id: LocalId, ty: &Type) {
-        self.emit_print_expr(&format!("v{id}"), ty);
-    }
-
     /// Adds the parts to the text behind the pointer `text` one after the other. None of them is a piece of that text.
     fn emit_show_parts(&mut self, text: LocalId, parts: &[IrFormatPart], printed: Printed) {
+        // A long line holds the output from its first part to its end. A function of the program that waits could then make
+        // the others wait too, and one that prints would do it in the middle of the line. So with those, and with C code,
+        // the whole line is made first.
+        let is_made_first = printed == Printed::Yes && !self.only_shows(parts);
         let prints = match printed {
-            Printed::No => "false".to_string(),
-            Printed::Yes => "true".to_string(),
+            Printed::Yes if !is_made_first => "true".to_string(),
+            Printed::No | Printed::Yes => "false".to_string(),
             Printed::If(local) => format!("v{local}"),
         };
+        let is_held = printed == Printed::Yes && !is_made_first;
+        let can_crash = is_held && self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in_parts(parts));
         writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {prints}; (void)prints;").unwrap();
         match printed {
             Printed::No => {}
-            Printed::Yes => writeln!(self.out, "    kr_show_start(to);").unwrap(),
+            Printed::Yes => {
+                writeln!(self.out, "    kr_show_start(to);").unwrap();
+                if can_crash {
+                    writeln!(self.out, "    __attribute__((cleanup(kr_show_crashed))) bool crashes = true;").unwrap();
+                }
+            }
             Printed::If(_) => writeln!(self.out, "    kr_show_room(to, prints);").unwrap(),
         }
         for part in parts {
@@ -9896,7 +9911,18 @@ impl<'a> CGenerator<'a> {
                 }
             }
         }
+        if can_crash {
+            writeln!(self.out, "    crashes = false;").unwrap();
+        }
         writeln!(self.out, "    }}").unwrap();
+    }
+
+    /// Whether the functions of the program that show these parts do nothing else, see `crashes::only_shows`.
+    fn only_shows(&self, parts: &[IrFormatPart]) -> bool {
+        crashes::strings_called(self.registry, parts).into_iter().all(|name| {
+            let mut known = self.only_show.borrow_mut();
+            *known.entry(name).or_insert_with_key(|name| crashes::only_shows(self.module, self.registry, name))
+        })
     }
 
     /// The types that need a function to show them: the ones that the program shows, and what is inside of these.
@@ -10105,44 +10131,46 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "    {call};").unwrap();
     }
 
-    fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
+    /// Prints a value, and then `after`, which is a space or the end of the line.
+    fn emit_print_expr(&mut self, expr: &str, ty: &Type, after: &str) {
         match ty {
             Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
-                writeln!(self.out, "    kr_print_i64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_i64({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::U64 | IntType::Usize) => {
-                writeln!(self.out, "    kr_print_u64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_u64({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::I128) => {
-                writeln!(self.out, "    kr_print_i128({expr});").unwrap();
+                writeln!(self.out, "    kr_print_i128({expr}, '{after}');").unwrap();
             }
             Type::Int(IntType::U128) => {
-                writeln!(self.out, "    kr_print_u128({expr});").unwrap();
+                writeln!(self.out, "    kr_print_u128({expr}, '{after}');").unwrap();
             }
             Type::Float(FloatType::F32) => {
-                writeln!(self.out, "    kr_print_f32({expr});").unwrap();
+                writeln!(self.out, "    kr_print_f32({expr}, '{after}');").unwrap();
             }
             Type::Float(FloatType::F64) => {
-                writeln!(self.out, "    kr_print_f64({expr});").unwrap();
+                writeln!(self.out, "    kr_print_f64({expr}, '{after}');").unwrap();
             }
             Type::Char => {
-                writeln!(self.out, "    kr_print_char({expr});").unwrap();
+                writeln!(self.out, "    kr_print_char({expr}, '{after}');").unwrap();
             }
             Type::Bool => {
-                writeln!(self.out, "    kr_print_bool({expr});").unwrap();
+                writeln!(self.out, "    kr_print_bool({expr}, '{after}');").unwrap();
             }
             Type::Str => {
-                writeln!(self.out, "    kr_print_str({expr});").unwrap();
+                writeln!(self.out, "    kr_print_strview(kr_str_as_view(&({expr})), '{after}');").unwrap();
             }
             Type::StrView => {
-                writeln!(self.out, "    kr_print_strview({expr});").unwrap();
+                writeln!(self.out, "    kr_print_strview({expr}, '{after}');").unwrap();
             }
             Type::Ref { inner, .. } => {
-                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner);
+                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner, after);
             }
             _ => {
-                let name = escape_c_str(&name_in_brackets(ty));
-                writeln!(self.out, "    fputs(\"{name}\", stdout);").unwrap();
+                let name = name_in_brackets(ty);
+                let (literal, len) = (escape_c_str(&name), name.len());
+                writeln!(self.out, "    kr_print_strview(kr_strview_lit(\"{literal}\", {len}u), '{after}');").unwrap();
             }
         }
     }
@@ -10715,7 +10743,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
 
     /// Whether each part of the program could have this function of the library.
     fn needs_no_system_header(&self, f: &IrFunction) -> bool {
-        ["std/collections::", "std/json::", RANDOM_STEP].iter().any(|module| self.template_of(f).starts_with(module))
+        let of_library = ["std/collections::", "std/json::", RANDOM_STEP, RANDOM_INSIDE];
+        of_library.iter().any(|name| self.template_of(f).starts_with(name))
     }
 
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
@@ -11014,6 +11043,25 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
             ),
 
             RANDOM_STEP => "    return kr_random_step();".to_string(),
+            // `below(.., i + 1)` is the upper half of some number of 64 bits times `i + 1`, so it is always below `i + 1`, and
+            // never above the last item. clang can't know that. As a promise to clang, lists of 4 to 6 items took 30 %
+            // longer than with a check. Without `-O`, `swap` checks it, with a message.
+            RANDOM_INSIDE => format!(
+                "#if defined(__OPTIMIZE__)
+    if (KR_UNLIKELY(v{place} >= v{len})) __builtin_trap();
+#else
+    (void)v{len};
+#endif
+    return v{place};",
+                place = p(0),
+                len = p(1)
+            ),
+
+            "std/uuid::random_bits" => "    kr_u128 bits;
+    kr_random_bytes((uint8_t*)&bits, sizeof(bits));
+    return bits;"
+                .to_string(),
+            "std/uuid::next_time" => "    return kr_time_never_twice();".to_string(),
 
             // ---- std/clock ----
             "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
@@ -12510,6 +12558,8 @@ fn escape(name: &str) -> String {
 
 /// The function of the library that `kr_random_step` stands for.
 const RANDOM_STEP: &str = "std/random::step";
+/// The function of the library that checks the place for `shuffle`.
+const RANDOM_INSIDE: &str = "std/random::inside";
 
 /// The function of `runtime/text.h` that a function of the library stands for.
 fn in_text_h(template: &str) -> Option<&'static str> {
@@ -13012,11 +13062,26 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 pub(crate) static SHOW_HELPERS: &str = r#"
 #define KR_SHOW_MOST 4096u
 
+/* Writes this part of a line, and empties it. Nothing waits or prints until the end of the line, so the thread stays the
+   same, and `kr_print_text` gives the output back. */
+KR_UNUSED KR_NOINLINE static void kr_show_out(KrStr* to) {
+    if (!kr_line.holds) flockfile(stdout);
+    kr_line.holds = true;
+    if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
+    to->len = 0;
+}
+
+/* For the case that a function of the program crashes in the middle of the line. The next one starts on a line of its own. */
+KR_UNUSED KR_NOINLINE static void kr_show_stop(void) {
+    if (kr_line.holds) kr_print_text(NULL, 0, '\n');
+}
+
+KR_UNUSED static inline void kr_show_crashed(const bool* crashes) {
+    if (KR_UNLIKELY(*crashes)) kr_show_stop();
+}
+
 KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
-    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
-        fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
-    }
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) kr_show_out(to);
 }
 
 /* A line that is printed gets this much room at once. */
@@ -13030,8 +13095,7 @@ KR_UNUSED KR_NOINLINE static void kr_show_text(KrStr* to, const char* text, size
 
 KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
     if (prints && KR_UNLIKELY(s.len >= KR_SHOW_MOST)) {
-        if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
-        to->len = 0;
+        kr_show_out(to);
         fwrite(s.ptr, 1, s.len, stdout);
         return;
     }
@@ -13241,14 +13305,15 @@ const C_ITEMS: &str = "KR_UNUSED static inline void* kr_c_items(const void* item
 /// so it only reads.
 const C_BOOLS: &str = "KR_UNUSED static inline void kr_c_bool_at(void* at) {
     uint8_t* byte = (uint8_t*)at;
-    *byte = *byte != 0;
+    /* Several threads of C can use the same one, so it is only written if it is wrong. */
+    if (KR_UNLIKELY(*byte > 1)) *byte = 1;
 }
 KR_UNUSED static inline void kr_c_bools(void* items, size_t len) {
     uint8_t* bytes = (uint8_t*)items;
     uint8_t all = 0;
     for (size_t i = 0; i < len; i++) all |= bytes[i];
     if (KR_UNLIKELY(all > 1)) {
-        for (size_t i = 0; i < len; i++) bytes[i] = bytes[i] != 0;
+        for (size_t i = 0; i < len; i++) if (bytes[i] > 1) bytes[i] = 1;
     }
 }
 ";
@@ -13632,6 +13697,8 @@ struct HoistEntry {
     is_ref: bool,
     is_mut: bool,
     is_str: bool,
+    /// C can have a pointer to the items too.
+    is_shared: bool,
 }
 
 struct LoopHoistRegion {
@@ -14640,6 +14707,7 @@ fn analyze_fn_hoistable_params(f: &IrFunction) -> Vec<HoistEntry> {
             is_ref,
             is_mut: written,
             is_str,
+            is_shared: false,
         });
     }
     out
@@ -14675,6 +14743,7 @@ fn plan_loop_region_hoists(
     f: &IrFunction,
     targeted_bbs: &HashSet<BlockId>,
     fn_hoisted: &HashMap<LocalId, HoistedBuf>,
+    reaches_c: &ReachesC,
 ) -> Vec<LoopHoistRegion> {
     if f.loop_regions.is_empty() {
         return Vec::new();
@@ -14739,9 +14808,12 @@ fn plan_loop_region_hoists(
             continue;
         }
 
-        let entries = analyze_loop_region_hoistable(f, region, fn_hoisted);
+        let mut entries = analyze_loop_region_hoistable(f, region, fn_hoisted);
         if entries.is_empty() {
             continue;
+        }
+        if reaches_c.in_blocks(f, &region.body_blocks) {
+            entries.iter_mut().for_each(|entry| entry.is_shared = true);
         }
         claimed.insert(region.preheader);
         for &bid in &region.body_blocks {
@@ -15553,6 +15625,7 @@ fn analyze_loop_region_hoistable(
             is_ref,
             is_mut: written,
             is_str,
+            is_shared: false,
         });
     }
     out
@@ -16773,6 +16846,8 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         let with_tasks = c_of(&["random", "sync"], "print(random.int(1, 6))\n sync.yield_now()");
         assert!(with_tasks.contains("return kr_random_step();") && with_tasks.contains("#define KR_RANDOM_TASKS 1"));
         assert!(KRAKEN_RANDOM_H.contains("KrRandomState* state = kr_random_place(kr_random_moved);"));
+        let shuffled = c_of(&["random"], "print(random.shuffled([1, 2, 3]))");
+        assert!(shuffled.contains("#if defined(__OPTIMIZE__)\n    if (KR_UNLIKELY(v0 >= v1)) __builtin_trap();\n#else\n"));
     }
 
     /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`

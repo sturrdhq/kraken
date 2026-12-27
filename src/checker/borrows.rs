@@ -809,7 +809,7 @@ impl<'a> FnChecker<'a> {
     ) -> bool {
         self.note_place(place, need_mut, span);
         if need_mut {
-            let changes = place.unions.iter();
+            let changes = place.unions.iter().flat_map(|unions| &unions.ways);
             let changes = changes.map(|(name, path)| UnionChange { union: name.clone(), path: path.clone(), span });
             self.findings.union_changes.extend(changes);
         }
@@ -841,6 +841,24 @@ impl<'a> FnChecker<'a> {
     ) {
         let data = self.derive_place_borrows(place, true, false, false, during);
         self.check_no_new_pointer(place.root, &data, moving, ignore_mut_reborrow, during);
+    }
+
+    /// The arguments after number `i` could read what C can change through it, see `hold_address`. When C runs, none of
+    /// them may still point there, and nothing else that the program uses later.
+    pub(super) fn check_address_alone(&mut self, i: usize, infos: &[ExprInfo], spans: &[Span], during: Span) {
+        let data = &infos[i].borrowed_vars;
+        for (later, span) in infos.iter().zip(spans).skip(i + 1) {
+            let is_there = |b: &&BorrowEntry| b.mutable && later.borrowed_vars.iter().any(|other| other.hits(b.target, &b.fields));
+            if let Some(entry) = data.iter().find(is_there) {
+                let label = place_name(&self.vars[entry.target].name, &entry.fields);
+                let lock = ActiveLock { entry: entry.clone(), in_call: true, holder: None };
+                let found = self.borrow_conflict(entry.target, &label, &lock, false, "borrow", *span);
+                self.report(found);
+                return;
+            }
+        }
+        let moving: Vec<&[BorrowEntry]> = infos.iter().map(|arg| &arg.borrowed_vars[..]).collect();
+        self.check_no_new_pointer(None, data, &moving, false, during);
     }
 
     /// The same for the data that `data` points at, which was reached from the variable `root`. As in the

@@ -1,0 +1,7 @@
+read_shared: 234
+read_mut: 246
+write_mut: 555
+write_line: 56
+write_twice: 233333
+dropped: 12345
+own_list: 50913

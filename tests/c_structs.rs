@@ -2,9 +2,12 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
 
 const HEADER: &str = include_str!("c_structs/constants.h");
 /// Constants of every type, in every place where a constant can be.
@@ -20,6 +23,14 @@ const STRUCTS_OUT: &str = include_str!("c_structs/structs.txt");
 const UNIONS_HEADER: &str = include_str!("c_structs/unions.h");
 const UNIONS: &str = include_str!("c_structs/unions.kr");
 const UNIONS_OUT: &str = include_str!("c_structs/unions.txt");
+const KEPT_HEADER: &str = include_str!("c_structs/kept.h");
+/// C keeps pointers into lists that Kraken changes.
+const KEPT: &str = include_str!("c_structs/kept.kr");
+const KEPT_OUT: &str = include_str!("c_structs/kept.txt");
+const ENDS_HEADER: &str = include_str!("c_structs/ends.h");
+/// Another task calls C while a loop waits for it, and closing a value calls C.
+const ENDS: &str = include_str!("c_structs/ends.kr");
+const ENDS_OUT: &str = include_str!("c_structs/ends.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -133,8 +144,8 @@ fn main() {
 /// A header can give other values in a release build.
 #[test]
 fn the_values_fit_the_kind_of_build() {
-    let header = "#ifdef __OPTIMIZE__\n#define LEVEL \"release\"\n#else\n#define LEVEL \"debug\"\n#endif\n";
-    let program = "extern \"C\" from \"level.h\" {\n    const LEVEL: &str\n}\nfn main() { print(LEVEL) }\ntest \"debug\" { assert(LEVEL == \"debug\") }\n";
+    let header = "#ifdef __OPTIMIZE__\n#define LEVEL \"release\"\n#else\n#define LEVEL \"debug\"\n#endif\nstatic inline int size(void) { return sizeof(LEVEL); }\n";
+    let program = "extern \"C\" from \"level.h\" {\n    const LEVEL: &str\n    fn size() -> i32\n}\nfn main() {\n    assert(size() as usize == LEVEL.len() + 1)\n    print(LEVEL)\n}\ntest \"debug\" { assert(LEVEL == \"debug\") }\n";
     let folder = Folder::new(&[("level.h", header), ("main.kr", program)]);
     assert_eq!(folder.run(&["run", "--release", "main.kr"]), "release\n");
     assert_eq!(folder.run(&["run", "--debug", "main.kr"]), "debug\n");
@@ -242,6 +253,25 @@ fn unions_and_unknown_fields_work_as_in_c() {
     assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
 }
 
+/// With optimizations too, a loop doesn't keep an item in a register while C can look at it.
+#[test]
+fn c_and_a_loop_see_the_same_items() {
+    let folder = Folder::new(&[("kept.h", KEPT_HEADER), ("main.kr", KEPT), ("ends.h", ENDS_HEADER), ("ends.kr", ENDS)]);
+    folder.write("parts.kr", &with_more_functions(KEPT));
+    folder.write("ends_parts.kr", &with_more_functions(ENDS));
+    let folder = &folder;
+    std::thread::scope(|scope| {
+        for mode in ["--debug", "--release"] {
+            for (file, wanted) in [("main.kr", KEPT_OUT), ("ends.kr", ENDS_OUT)] {
+                scope.spawn(move || assert_eq!(folder.run(&["run", mode, file]), wanted, "{mode} {file}"));
+            }
+        }
+    });
+    for (file, wanted) in [("parts.kr", KEPT_OUT), ("ends_parts.kr", ENDS_OUT)] {
+        assert_eq!(folder.run(&["run", "--release", file]), wanted, "{file}");
+    }
+}
+
 /// Each struct that isn't as in the header is named, with all of its wrong fields.
 #[test]
 fn wrong_structs_say_what_c_has() {
@@ -319,4 +349,224 @@ fn a_wrong_declaration_is_seen_after_a_right_one() {
         assert!(error.contains(want), "{fields}: {error}");
     }
     right();
+}
+
+/// A `clang` that writes down what it compiles, and can run a script before or after that.
+const CLANG: &str = r#"#!/bin/sh
+PATH="${PATH#*:}"
+part=
+for file; do
+    case "$file" in
+        */tmp_c_*.c) if grep -q KRAKEN-ANSWER "$file"; then part=answers; else part=functions; fi ;;
+        n.c) part=source ;;
+    esac
+done
+[ -n "$part" ] || exec clang "$@"
+echo $part >> parts
+[ -f before-$part ] && sh ./before-$part
+clang "$@" || exit 1
+[ -f after-$part ] && sh ./after-$part
+exit 0
+"#;
+
+/// Prints the same number as Kraken knows it, as a small C function gives it, and as a C file gives it.
+const NUMBER: &str = r#"extern "C" from "n.h" {
+    const N: i32
+    fn in_header() -> i32
+    fn in_source() -> i32
+}
+fn main() { print(N, in_header(), in_source()) }
+"#;
+
+fn number_header(n: i32) -> String {
+    format!("#define N {n}\nstatic inline int in_header(void) {{ return N; }}\nint in_source(void);\n")
+}
+
+/// A project with `NUMBER`, which was saved some time ago. Only then the cache keeps something.
+fn with_number(header: &str, more: &[(&str, &str)]) -> Folder {
+    let manifest = "[package]\nname = \"n\"\nversion = \"0.1.0\"\nentry = \"main.kr\"\n\n[c]\nsources = [\"n.c\"]\n";
+    let source = "#include \"n.h\"\nint in_source(void) { return N; }\n";
+    let folder = Folder::new(&[("kraken.toml", manifest), ("n.h", header), ("n.c", source), ("main.kr", NUMBER)]);
+    more.iter().for_each(|(path, text)| folder.write(path, text));
+    fs::create_dir(folder.0.join("bin")).expect("a new folder");
+    folder.write("bin/clang", CLANG);
+    fs::set_permissions(folder.0.join("bin/clang"), fs::Permissions::from_mode(0o755)).expect("a program");
+    thread::sleep(Duration::from_millis(2100));
+    folder
+}
+
+impl Folder {
+    /// Runs a program with `CLANG`. Gives what it prints, or the error, and what clang has compiled.
+    fn run_counted(&self, args: &[&str]) -> (String, String) {
+        let path = format!("{}:{}", self.0.join("bin").display(), env::var("PATH").expect("a PATH"));
+        let kraken = Command::new(env!("CARGO_BIN_EXE_kraken"))
+            .arg("run")
+            .args(args)
+            .current_dir(&self.0)
+            .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .env("PATH", path)
+            .output()
+            .expect("kraken runs");
+        let mut parts: Vec<String> =
+            fs::read_to_string(self.0.join("parts")).unwrap_or_default().lines().map(str::to_string).collect();
+        let _ = fs::remove_file(self.0.join("parts"));
+        parts.sort();
+        (text(if kraken.status.success() { &kraken.stdout } else { &kraken.stderr }), parts.join(" "))
+    }
+
+    fn delete_kept(&self, end: &str) {
+        let kept = fs::read_dir(self.0.join("cache/kraken")).expect("the cache").map(|file| file.expect("a file").path());
+        let kept: Vec<PathBuf> = kept.filter(|file| file.extension().is_some_and(|found| found == end)).collect();
+        assert!(!kept.is_empty(), "{end}");
+        kept.iter().for_each(|file| fs::remove_file(file).expect("it was there"));
+    }
+}
+
+#[test]
+fn the_cache_keeps_the_answers_until_something_changes() {
+    let more = [("constants.h", HEADER), ("limits.kr", LIMITS), ("all.kr", PROGRAM)];
+    let folder = with_number(&number_header(1), &more);
+    let run = || folder.run_counted(&[]);
+    let expect = |n: i32, parts: &str| (format!("{n} {n} {n}\n"), parts.to_string());
+    assert_eq!(run(), expect(1, "answers functions source"));
+    assert_eq!(run(), expect(1, ""), "nothing changed");
+    folder.delete_kept("json");
+    assert_eq!(run(), expect(1, "answers"));
+    folder.delete_kept("o");
+    assert_eq!(run(), expect(1, "functions source"));
+    folder.write("n.h", &number_header(2));
+    assert_eq!(run(), expect(2, "answers functions source"));
+    // The header is too new for the cache.
+    assert_eq!(run(), expect(2, "answers functions source"));
+    folder.write("main.kr", &NUMBER.replace("const N: i32", "const N: u8"));
+    assert_eq!(run().0, "2 2 2\n");
+
+    // Every kind of value is the same from the cache.
+    assert_eq!(folder.run_counted(&["all.kr"]), (PROGRAM_OUT.to_string(), "answers".to_string()));
+    assert_eq!(folder.run_counted(&["all.kr"]), (PROGRAM_OUT.to_string(), String::new()));
+}
+
+/// The same for the places of fields. With old ones, a program would read a field where C has another one.
+#[test]
+fn the_cache_keeps_the_places_of_fields() {
+    let program = r#"extern "C" from "pair.h" {
+    struct pair { a: i32, b: i64 }
+    fn fill(p: *mut pair)
+}
+
+fn main() {
+    let mut p = pair(a: 0, b: 0)
+    fill(&mut p)
+    print(p.a, p.b)
+}
+"#;
+    let header = |fields: &str| {
+        format!("struct pair {{ {fields} }};\nstatic inline void fill(struct pair *p) {{ p->a = 1; p->b = 2; }}\n")
+    };
+    let folder = with_number(&number_header(1), &[("pair.h", &header("int a; long long b;")), ("pair.kr", program)]);
+    let run = || folder.run_counted(&["pair.kr"]);
+    let expect = |parts: &str| ("1 2\n".to_string(), parts.to_string());
+    // The first try is without the word `struct`.
+    assert_eq!(run(), expect("answers answers functions functions source"));
+    assert_eq!(run(), expect(""), "nothing changed");
+    folder.write("pair.h", &header("long long b; int a;"));
+    assert_eq!(run(), expect("answers answers functions functions"));
+    thread::sleep(Duration::from_millis(2100));
+    assert_eq!(run(), expect("answers answers functions functions"), "now the header is old enough");
+    assert_eq!(run(), expect(""), "nothing changed");
+    // The header changes after clang has answered.
+    folder.write("before-functions", &format!("cat > new.h <<'END'\n{}END\nmv new.h pair.h\n", header("int a; long long b;")));
+    folder.delete_kept("o");
+    let error = "error: the constants or structs in \"pair.h\" have changed\nhelp: build it again, and Kraken asks clang for the new ones\n";
+    assert_eq!(run().0, error);
+    fs::remove_file(folder.0.join("before-functions")).expect("the script is there");
+    assert_eq!(run().0, "1 2\n");
+}
+
+/// `union` and `..` are in the declaration, and only the places are in the cache. What a program may write into a union
+/// depends on both.
+#[test]
+fn unions_and_unknown_fields_are_the_same_from_the_cache() {
+    let header = "struct more { int a; void *hidden; };\nstruct only { int hidden; };\nunion one { unsigned long long number; const char *text; int small[4]; };\n";
+    let program = r#"extern "C" from "one.h" {
+    struct more { a: i32, .. }
+    struct only { .. }
+    union one { number: u64, text: *u8?, .. }
+}
+
+fn main() {
+    let mut u = one(..)
+    u.text = none
+    print(more(a: 1, ..), only(..), u.number)
+}
+"#;
+    let folder = with_number(&number_header(1), &[("one.h", header), ("one.kr", program)]);
+    let run = || folder.run_counted(&["one.kr"]);
+    let expect = |parts: &str| ("more(a: 1, ..) only(..) 0\n".to_string(), parts.to_string());
+    assert_eq!(run(), expect("answers answers functions functions source"));
+    assert_eq!(run(), expect(""), "nothing changed");
+    folder.write("one.kr", &program.replace("u.text = none", "u.number = 1"));
+    let (error, parts) = run();
+    assert!(error.contains("only C can change `number` in the union `one`"), "{error}");
+    assert_eq!(parts, "", "the answers were there");
+    folder.delete_kept("json");
+    assert_eq!(run(), (error, "answers answers".to_string()));
+    // Another word is another question.
+    folder.write("one.kr", &program.replace("union one", "struct one"));
+    let (error, _) = run();
+    assert!(error.contains("`one` is a `union` in C"), "{error}");
+}
+
+/// Otherwise a program could have an old number, and C the new one.
+#[test]
+fn all_parts_come_from_the_same_header() {
+    let changed = "error: `n.h` changed while the program was built\nhelp: build it again\n";
+    let new_number = "error: the constants or structs in \"n.h\" have changed\nhelp: build it again, and Kraken asks clang for the new ones\n";
+    let header = number_header(2);
+    let change = format!("cat > new.h <<'END'\n{header}END\nmv new.h n.h\n");
+    let cases = [
+        ("after-answers", new_number),
+        ("before-functions", new_number),
+        ("after-functions", changed),
+        ("before-source", changed),
+        ("after-source", changed),
+    ];
+    thread::scope(|scope| {
+        for (moment, error) in cases {
+            let change = &change;
+            scope.spawn(move || {
+                let folder = with_number(&number_header(1), &[(moment, change)]);
+                assert_eq!(folder.run_counted(&[]).0, error, "{moment}");
+                fs::remove_file(folder.0.join(moment)).expect("the script is there");
+                assert_eq!(folder.run_counted(&[]).0, "2 2 2\n", "{moment}");
+            });
+        }
+        // clang doesn't say that it has looked for `more.h`, so the answers in the cache are old.
+        scope.spawn(|| {
+            let old = format!("#if __has_include(\"more.h\")\n#include \"more.h\"\n#else\n{}#endif\n", number_header(1));
+            let folder = with_number(&old, &[]);
+            assert_eq!(folder.run_counted(&[]).0, "1 1 1\n");
+            folder.write("more.h", &number_header(2));
+            folder.delete_kept("o");
+            assert_eq!(folder.run_counted(&[]).0, new_number);
+            assert_eq!(folder.run_counted(&[]).0, "2 2 2\n");
+        });
+    });
+}
+
+/// `__LINE__` is another number in each C file, and `__TIME__` is another text a second later. The header is the same.
+#[test]
+fn a_constant_can_depend_on_its_place() {
+    let header = "#define PLACE __LINE__\n#define FILE_NAME __FILE__\n#define MADE __TIME__\nstatic inline int one(void) { return 1; }\n";
+    let program = r#"extern "C" from "place.h" {
+    const PLACE: i32
+    const FILE_NAME: &str
+    const MADE: &str
+    fn one() -> i32
+}
+fn main() { print(PLACE > 0, FILE_NAME, MADE.len(), one()) }
+"#;
+    let later = ("before-functions", "sleep 1.1");
+    let folder = with_number(&number_header(1), &[("place.h", header), ("place.kr", program), later]);
+    assert_eq!(folder.run_counted(&["place.kr"]).0, "true kraken.c 8 1\n");
 }

@@ -1,0 +1,142 @@
+=== each_library_has_one_list
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+fetch = { path = "../fetch" }
+--- shop/src/main.kr
+import "colors"
+import "fetch/pages"
+import "report"
+fn main() { print(colors.red(), pages.load("x"), report.save) }
+--- shop/src/report/r.kr
+import "std/fs"
+pub fn save(text: &str) fails str { try fs.write_file("report", text) }
+--- colors/kraken.toml
+library colors
+--- colors/src/color.kr
+import "names"
+pub fn red() -> str { return names.of(31) }
+--- colors/src/names/names.kr
+pub fn of(code: int) -> str { return f"{code}" }
+--- fetch/kraken.toml
+library fetch
+--- fetch/src/pages/p.kr
+import "deep"
+pub fn load(name: &str) -> bool { return deep.ask(name) }
+--- fetch/src/deep/d.kr
+import "std/net"
+import "std/os"
+pub fn ask(name: &str) -> bool {
+    let s = net.TcpStream.connect(name, 80, 5) else _ { return false }
+    return os.env("PROXY").is_some()
+}
+$ shop reach
+main          files, the network and environment variables
+  files: report, in src/main.kr:4:57
+  the network: fetch/pages, in src/main.kr:4:39
+  environment variables: fetch/pages, in src/main.kr:4:39
+report        files
+  files: std/fs, in src/report/r.kr:2:44
+colors 1.4.0  nothing outside of the program
+fetch 1.4.0   the network and environment variables
+  the network: std/net, in src/deep/d.kr:4:17
+  environment variables: std/os, in src/deep/d.kr:5:15
+$ fetch reach
+fetch  the network and environment variables
+  the network: std/net, in src/deep/d.kr:4:17
+  environment variables: std/os, in src/deep/d.kr:5:15
+
+=== a_library_behind_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+fn main() { print(colors.red()) }
+--- colors/kraken.toml
+library colors
+[dependencies]
+util = { path = "../util" }
+--- colors/src/color.kr
+import "util"
+pub fn red() -> bool { return util.tool().run("x") }
+--- util/kraken.toml
+library util
+--- util/src/u.kr
+import "std/fs"
+pub struct Tool { x: int
+    pub fn run(&self, name: &str) -> bool { return fs.exists(name) }
+}
+pub fn tool() -> Tool { return Tool(x: 1) }
+$ shop reach
+main          files
+  files: colors, in src/main.kr:2:26
+colors 1.4.0  files
+  files: util, in src/color.kr:2:36
+util 1.4.0    files
+  files: std/fs, in src/u.kr:3:55
+$ colors reach
+colors      files
+  files: util, in src/color.kr:2:36
+util 1.4.0  files
+  files: std/fs, in src/u.kr:3:55
+
+=== two_libraries_with_one_name
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+util = { path = "../util" }
+--- shop/src/main.kr
+import "colors"
+import "util"
+fn main() { print(colors.red(), util.two()) }
+--- colors/kraken.toml
+library colors
+[dependencies]
+util = { path = "../other/util" }
+--- colors/src/color.kr
+import "util"
+pub fn red() -> bool { return util.look() }
+--- util/kraken.toml
+library util
+--- util/src/u.kr
+pub fn two() -> int { return 2 }
+--- other/util/kraken.toml
+library util
+--- other/util/src/u.kr
+import "std/fs"
+pub fn look() -> bool { return fs.exists("x") }
+$ shop reach
+main                  files
+  files: colors, in src/main.kr:3:26
+colors 1.4.0          files
+  files: util, in src/color.kr:2:36
+util 1.4.0            nothing outside of the program
+util 1.4.0 of colors  files
+  files: std/fs, in src/u.kr:2:35
+
+=== what_the_program_does_with_a_library_is_not_in_its_list
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import "std/fs"
+trait Save { fn save(&self) -> bool }
+impl Save for colors.Color { fn save(&self) -> bool { return fs.exists("x") } }
+fn main() { print(colors.red().save(), colors.run(|| fs.exists("x"))) }
+--- colors/kraken.toml
+library colors
+--- colors/src/color.kr
+pub struct Color { pub code: int }
+pub fn red() -> Color { return Color(code: 31) }
+pub fn run(f: fn() -> bool) -> bool { return f() }
+test "files are only used here" { assert(read_file("x") == "") }
+$ shop reach
+main          files
+  files: std/fs, in src/main.kr:4:65, and in 1 more place
+colors 1.4.0  nothing outside of the program

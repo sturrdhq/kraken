@@ -12,6 +12,8 @@ use crate::git::{self, Entry, Fetched, Kind, Problem as Refused};
 use crate::libraries::{self, MAX_BYTES, SHOWN, Texts, problem};
 use crate::lock::{self, Content, Locked};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, SOURCES, in_file};
+use crate::modules;
+use crate::reach::{self, Part};
 use crate::store::{Files, Store};
 use crate::versions::{self, Address, Chosen, Release, Version};
 
@@ -25,7 +27,16 @@ pub struct Asked {
 
 pub struct Found {
     pub chosen: Chosen,
-    pub built: Vec<(Release, (Manifest, Texts))>,
+    pub built: Vec<Built>,
+}
+
+/// One that is part of the program.
+pub struct Built {
+    pub release: Release,
+    pub manifest: Manifest,
+    pub texts: Texts,
+    /// What it can reach, as `kraken.lock` says. None while that is still being found out.
+    pub uses: Option<Vec<reach::Kind>>,
 }
 
 /// At most this many versions, with the ones that are only read.
@@ -83,7 +94,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
         if files.len() + new.len() > MAX_VERSIONS {
             return Err((any.clone(), stop(format!("this program needs more than {MAX_VERSIONS} versions of libraries"))));
         }
-        let got = at_once(&wanted, |(_, locked)| if locked.is_missing { Ok(None) } else { get(&store, locked, locked.is_built).map(Some) });
+        let got = at_once(&wanted, |(_, locked)| if locked.is_missing { Ok(None) } else { get(&store, locked, locked.is_built()).map(Some) });
         let mut all_needs = Vec::new();
         for ((release, (word, locked)), got) in new.iter().zip(&wanted).zip(got) {
             let got = got.map_err(|refused| (word.clone(), problem("library-download", &path, why(refused, &locked.address, &locked.version))))?;
@@ -112,24 +123,25 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
         if !chosen.read.contains_key(release) {
             return wrong(release, format!("nothing needs {name} {version}, which is in `{shown}`"));
         }
-        if locked.is_built != chosen.built.contains(release) {
-            let what = if locked.is_built { "is not used" } else { "is used" };
+        if locked.is_built() != chosen.built.contains(release) {
+            let what = if locked.is_built() { "is not used" } else { "is used" };
             return wrong(release, format!("{name} {version} {what} in this program, but `{shown}` says something else"));
         }
         if addresses.of(name).is_some_and(|address| *address != locked.address) {
             return wrong(release, format!("`{shown}` has another address for {name}"));
         }
-        if locked.is_built && locked.is_missing {
+        if locked.is_built() && locked.is_missing {
             return wrong(release, no_tag_for(&locked.address, version, &chosen, asked));
         }
     }
     let mut built = Vec::new();
     for release in &chosen.built {
-        let (Some(files), Some(content)) = (files.get(release), &by_release[release].content) else { continue };
+        let locked = by_release[release];
+        let (Some(files), Some(content)) = (files.get(release), &locked.content) else { continue };
         let word = first.get(release).unwrap_or(&any).clone();
         let name = format!("{} {}", release.0, release.1);
-        let opened = open(store.folder_of(&content.checksum), files, &word, &name).map_err(|problem| (word, problem))?;
-        built.push((release.clone(), opened));
+        let (manifest, texts) = open(store.folder_of(&content.checksum), files, &word, &name).map_err(|problem| (word, problem))?;
+        built.push(Built { release: release.clone(), manifest, texts, uses: locked.uses.clone() });
     }
     Ok(Found { chosen, built })
 }
@@ -143,6 +155,13 @@ pub struct Changes {
     pub other: Vec<String>,
     /// What to say about versions that are only read, and whose tag is gone.
     pub missing: Vec<String>,
+}
+
+/// What somebody accepts for all libraries with `--allow`.
+pub struct Allowed {
+    pub kinds: Vec<reach::Kind>,
+    /// What was typed, such as `kraken update colors`.
+    pub command: String,
 }
 
 /// A `kraken.lock` that isn't written yet.
@@ -167,7 +186,7 @@ impl NewLock {
 pub type Known = HashMap<Release, (Content, Files)>;
 
 /// The `kraken.lock` for this `kraken.toml`. A version that is in there already stays the same code.
-pub fn new_lock(project: &Manifest, known: &Known) -> Result<NewLock, Problem> {
+pub fn new_lock(project: &Manifest, known: &Known, allowed: &Allowed) -> Result<NewLock, Problem> {
     let path = project.root.join(lock::FILE);
     let failed = |why: String| problem("library-download", &path, why);
     let asked = libraries::asked_from_git(project).map_err(|(_, problem)| problem)?;
@@ -219,38 +238,53 @@ pub fn new_lock(project: &Manifest, known: &Known) -> Result<NewLock, Problem> {
     }
 
     let mut changes = Changes::default();
-    let was_built = |release: &Release| old.iter().any(|locked| locked.is_built && locked.release() == *release);
     // The version that is there in place of this one, if it is another.
     let other = |(library, version): &Release| {
-        let mut same = old.iter().filter(|old| old.is_built && old.address.key() == *library && old.version.line() == version.line());
+        let mut same = old.iter().filter(|old| old.is_built() && old.address.key() == *library && old.version.line() == version.line());
         same.next().map(|old| old.release()).filter(|old| !chosen.built.contains(old))
     };
-    let mut all = Vec::new();
-    for (release, (content, files)) in &got {
-        let Some(address) = addresses.of(&release.0) else { continue };
+    let mut built = Vec::new();
+    for (release, (_, files)) in &got {
         let name = format!("{} {}", release.0, release.1);
         let is_built = chosen.built.contains(release);
         match files {
             // Everything that a build would refuse is said now.
             Some(files) if is_built => {
-                open(PathBuf::from(&name), files, &release.0, &name)?;
+                let (manifest, texts) = open(PathBuf::from(&name), files, &release.0, &name)?;
+                built.push(Built { release: release.clone(), manifest, texts, uses: None });
             }
-            None if is_built => return Err(failed(no_tag_for(address, &release.1, &chosen, &asked))),
+            None if is_built => {
+                let Some(address) = addresses.of(&release.0) else { continue };
+                return Err(failed(no_tag_for(address, &release.1, &chosen, &asked)));
+            }
             None => changes.missing.push(format!("{name} has no tag. What it needs doesn't count, so other libraries can be older than with it")),
             Some(_) => {}
         }
-        if is_built && !was_built(release) {
-            match other(release) {
-                Some((library, before)) => changes.other.push(format!("{library} from {before} to {}", release.1)),
-                None => changes.added.push(name),
+    }
+    let found = Found { chosen: chosen.clone(), built };
+    let mut uses = if found.built.is_empty() { HashMap::new() } else { uses(project, found, &old, allowed)? };
+    let mut all = Vec::new();
+    for (release, (content, files)) in &got {
+        let Some(address) = addresses.of(&release.0) else { continue };
+        let uses = uses.remove(release);
+        if let Some(uses) = &uses {
+            let was_built = old.iter().any(|old| old.is_built() && old.release() == *release);
+            let (library, version) = release;
+            match (other(release), &uses.new) {
+                (Some((_, before)), None) => changes.other.push(format!("{library} from {before} to {version}")),
+                (Some((_, before)), Some(new)) => changes.other.push(format!("{library} from {before} to {version}, which can reach {new}")),
+                (None, Some(new)) if was_built => changes.other.push(format!("{library} {version}, which can also reach {new}")),
+                (None, Some(new)) => changes.added.push(format!("{library} {version}, which can reach {new}")),
+                (None, None) if was_built => {}
+                (None, None) => changes.added.push(format!("{library} {version}")),
             }
         }
         let (address, version) = (address.clone(), release.1.clone());
-        all.push(Locked { address, version, content: content.clone(), is_missing: files.is_none(), is_built });
+        all.push(Locked { address, version, content: content.clone(), is_missing: files.is_none(), uses: uses.map(|uses| uses.kinds) });
     }
     let is_gone = |locked: &&Locked| {
         let (library, version) = locked.release();
-        locked.is_built && chosen.instead_of(&(library, version)).is_none_or(|now| !chosen.built.contains(&now))
+        locked.is_built() && chosen.instead_of(&(library, version)).is_none_or(|now| !chosen.built.contains(&now))
     };
     changes.removed = old.iter().filter(is_gone).map(|locked| format!("{} {}", locked.address.key(), locked.version)).collect();
     let text = Some(lock::write(&all)).filter(|text| before.as_ref() != Some(text));
@@ -500,6 +534,60 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
 fn needs_of(folder: PathBuf, files: &Files, word: &str) -> Result<(Option<Version>, Vec<Dependency>), Problem> {
     let text = text_of(files, manifest::FILE).map_err(|why| problem("library-files", &folder, why))?;
     manifest::needs(folder, text, word)
+}
+
+/// What a library can reach in this program.
+struct Uses {
+    kinds: Vec<reach::Kind>,
+    /// What it couldn't reach before, with the first place for each.
+    new: Option<String>,
+}
+
+/// Finds out what each library can reach, with all of its files. Stops if one that was there already wants something
+/// new, and nobody has allowed that.
+fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> Result<HashMap<Release, Uses>, Problem> {
+    let path = project.root.join(lock::FILE);
+    let (_, libraries) = libraries::with(project, found).map_err(|(_, problem)| problem)?;
+    let all = modules::load_libraries(libraries);
+    let lists = match reach::of(&all, &project.c) {
+        Ok(lists) => lists,
+        Err(mistakes) => return Err(Problem::InManifest(Box::new(all), mistakes)),
+    };
+    let mut uses = HashMap::new();
+    let mut wants = Vec::new();
+    let mut first_time = String::new();
+    let mut words = allowed.kinds.clone();
+    for list in &lists {
+        let Part::Library(library) = list.part else { continue };
+        let Some(release) = &all.libraries[library].release else { continue };
+        // The same version, or another one in its place. Without any, somebody asked for a new library.
+        let same = old.iter().filter(|old| old.address.key() == release.0 && old.is_built());
+        let is_near = |old: &&Locked| (old.version == release.1, old.version.line() == release.1.line());
+        let before = same.max_by_key(is_near).and_then(|old| old.uses.as_ref());
+        let new = list.more_than(before.unwrap_or(&Vec::new()), &all).map(|(text, _)| text);
+        if let Some(before) = before
+            && let Some((text, _)) = list.more_than(&[&before[..], &allowed.kinds].concat(), &all)
+        {
+            wants.push((format!("{} {}", release.0, release.1), text));
+            words.extend(list.kinds().into_iter().filter(|kind| !before.contains(kind)));
+        }
+        if let (None, Some(new)) = (before, &new) {
+            first_time += &format!("\n  new in this program: {} {}, which can reach {new}", release.0, release.1);
+        }
+        uses.insert(release.clone(), Uses { kinds: list.kinds(), new });
+    }
+    let message = match &wants[..] {
+        [] => return Ok(uses),
+        [(library, text)] => format!("{library} wants something new: {text}"),
+        _ => {
+            let lines = wants.iter().map(|(library, text)| format!("\n  {library}: {text}"));
+            format!("{} libraries want something new{}", wants.len(), lines.collect::<String>())
+        }
+    };
+    let words: Vec<&str> = reach::Kind::ALL.into_iter().filter(|kind| words.contains(kind)).map(reach::Kind::word).collect();
+    let message = message + &first_time;
+    let help = format!("nothing was changed. To accept it: `{} --allow {}`", allowed.command, words.join(","));
+    Err(Problem::Other { code: "library-reach", file: path.display().to_string(), message, help: Some(help) })
 }
 
 /// What a library is called if nobody gives it another name.

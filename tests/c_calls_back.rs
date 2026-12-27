@@ -54,6 +54,8 @@ extern "C" from "calls.h" {
     fn a_thread_frees()
     fn tell()
     fn is_freed() -> i32
+    fn a_thread_feeds()
+    fn search(f: fn(f.data, &mut i32), f.data, f.free)
     fn threads_keep(f.free, count: i32, f: fn(f.data), f.data)
 }
 "#;
@@ -193,12 +195,39 @@ fn a_closure_stays_until_it_is_done() {
     })
     a_thread_frees()
     let got = event(5)",
+        // The same, and it learns it because the closure opens a file.
+        "on_event(|n| {
+        let text = read_file(\"pipe\") else str(\"\")
+        return n + text.len() as i32 + goes_on(&numbers)
+    })
+    a_thread_feeds()
+    let got = event(5)",
+        // The same, and it learns it from a variable of C that the closure sets.
+        "search(|stop| {
+        *stop = 1
+        *stop = goes_on(&numbers)
+    })
+    let got = name.len() as i32 + 5",
     ];
     thread::scope(|scope| {
         for way in ways {
             let end = "print(got == 43 ? \"done\" : \"wrong\")";
             let main = format!(
-                "\nfn main() {{\n    let name = f\"{{5}} is long enough for a block of memory\"\n    {way}\n    {end}\n}}\n"
+                "
+fn goes_on(numbers: &[int]) -> i32 {{
+    let mut at = 0
+    for i in 0..20000000 {{ at = (at + numbers[(at + i) % 8]) % 1000003 }}
+    return at < 0 ? 0 : 38
+}}
+
+fn main() {{
+    let name = f\"{{5}} is long enough for a block of memory\"
+    let mut numbers: [int] = []
+    for i in 0..8 {{ numbers.push(i * 3 % 7) }}
+    {way}
+    {end}
+}}
+"
             );
             scope.spawn(move || check_with("address", &main));
         }
@@ -224,6 +253,7 @@ fn only_a_closure_that_others_can_see_has_one_more_owner() {
         ("exec.run(&name, &[str(\"x\")], 100) else { return 1 }", true),
         ("event(1)", true),
         ("call_now(nothing_at_all)", true),
+        ("read_file(&name) else { return 1 }", true),
     ];
     thread::scope(|scope| {
         for (call, has_owner) in calls {
@@ -254,6 +284,10 @@ fn main() {{
             });
         }
     });
+    // What it writes there can be seen in C.
+    let main = "fn main() {\n    let n = str(\"n\").len() as i32\n    let all = [n]\n    search(|stop| { *stop = all[0] })\n}\n";
+    let (code, made, wrong) = Project::new(&format!("{DECLARED}{main}")).kraken(&["emit-c", "src/main.kr"]);
+    assert!(code == Some(0) && made.contains("    kr_closure_copy((uintptr_t)v"), "{wrong}");
 }
 
 /// C finds a function again by both of its addresses, also if only one of the declarations has a `.free`. C owns the closure
@@ -470,7 +504,7 @@ fn a_declaration_is_compared_again_after_each_change() {
 
 #[test]
 fn wrong_functions_for_c_are_refused() {
-    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 13);
+    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 17);
     must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 15);
     must_be_refused(include_str!("programs/c_calls_kept_refused.txt"), 15);
 }
@@ -806,6 +840,10 @@ void kr_g_____c0_K_Kno__event(void) { no_event(); }
 void kr_g_____c0_K_Ka__thread__frees(void) { a_thread_frees(); }
 void kr_g_____c0_K_Ktell(void) { tell(); }
 int32_t kr_g_____c0_K_Kis__freed(void) { return is_freed(); }
+void kr_g_____c0_K_Ka__thread__feeds(void) { a_thread_feeds(); }
+void kr_g_____c0_K_Ksearch(void* f, void* data, void* done) {
+    search((void (*)(void*, int*))f, data, (with_data*)done);
+}
 void kr_g_____c0_K_Kthreads__keep(void* done, int32_t n, void* f, void* data) {
     threads_keep((with_data*)done, n, (with_data*)f, data);
 }
@@ -817,7 +855,8 @@ void kr_g_____c0_K_Kthreads__keep(void* done, int32_t n, void* f, void* data) {
     clang.arg("-I").arg(at("c")).arg(at("main.c")).arg(at("c/calls.c"));
     let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));
-    let ran = Command::new(at("main")).env("ASAN_OPTIONS", "detect_leaks=0").output().expect("the program");
+    let mut program = Command::new(at("main"));
+    let ran = program.env("ASAN_OPTIONS", "detect_leaks=0").current_dir(&project.0).output().expect("the program");
     let wrong = text(&ran.stderr);
     assert!(ran.status.success() && wrong.is_empty() && text(&ran.stdout) == "done\n", "{flags:?}: {wrong}");
 }

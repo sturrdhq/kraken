@@ -284,6 +284,82 @@ ok: examples/show.kr (1 struct, 0 enums, 5 functions)
 $ colors lint
 6 files checked, no problems
 
+=== a_test_with_the_name_of_its_library
+--- colors/kraken.toml
+library colors
+--- colors/src/c.kr
+pub struct Color { pub r: int }
+pub fn red() -> Color { return Color(r: 31) }
+--- colors/src/names/n.kr
+pub fn one() -> int { return 1 }
+--- colors/tests/colors.kr
+import "colors"
+import one from "colors/names"
+struct Color { r: int }
+fn red() -> int { return Color(r: 30).r + one() }
+test "red" { assert(colors.red().r == red()) }
+--- colors/tests/names.kr
+import "colors"
+import "colors/names"
+test "one" { assert(names.one() + 30 == colors.red().r) }
+--- colors/examples/colors.kr
+import "colors"
+fn red() -> int { return 2 }
+fn main() { print(colors.red(), red()) }
+--- colors/examples/show.kr
+import "colors"
+fn main() { print(colors.red().r) }
+--- colors/examples/colors/more.kr
+import "colors"
+fn main() { print(colors.red().r + 1) }
+$ colors check tests/colors.kr
+ok: tests/colors.kr (2 structs, 0 enums, 3 functions)
+$ colors run examples/colors.kr
+Color(r: 31) 2
+$ colors run examples/show.kr
+31
+$ colors run examples/colors/more.kr
+32
+$ colors lint
+7 files checked, no problems
+
+=== files_with_the_name_of_a_library
+--- colors/kraken.toml
+library colors
+[dependencies]
+paint = { path = "../paint" }
+--- colors/src/c.kr
+import "paint"
+pub fn red() -> int { return paint.one() + 30 }
+--- colors/tests/paint.kr
+import "colors"
+test "red" { assert(colors.red() == 31) }
+--- colors/examples/paint.kr
+import "colors"
+struct Paint { n: int }
+fn one() -> int { return 5 }
+fn main() { print(colors.red(), one(), Paint(n: 1)) }
+--- colors/examples/more/show.kr
+import "colors"
+import "paint/names"
+fn main() { print(colors.red(), names.two()) }
+--- paint/kraken.toml
+library paint
+--- paint/src/p.kr
+pub struct Paint { pub n: int }
+pub fn one() -> int { return Paint(n: 1).n }
+--- paint/src/names/n.kr
+import "paint"
+pub fn two() -> int { return paint.one() + 1 }
+$ colors check tests/paint.kr
+ok: tests/paint.kr (1 struct, 0 enums, 2 functions)
+$ colors run examples/paint.kr
+31 5 Paint(n: 1)
+$ colors run examples/more/show.kr
+31 2
+$ colors lint
+4 files checked, no problems
+
 === a_name_with_a_minus
 --- colors/kraken.toml
 [package]

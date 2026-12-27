@@ -1299,6 +1299,16 @@ pub struct User {
 
 ---
 
+### What a module or a library can reach (`kraken reach`)
+
+The compiler lists for each module of a program, and for each library, whether it can use files, the network, other programs, C code or environment variables, and where.
+
+- **It goes by names.** Each function and type that names something from the list has it too, through other modules as well. It counts that the code is there, not that it is called, so code can't hide by never being called in a test.
+- **Where it begins**: the parts of `std` whose code is in the runtime (`by_runtime` in `src/reach.rs`), each `extern "C"` block, and `sources`, `link` and `frameworks` in `kraken.toml`. A test compares the first with the functions of the system that the C code of the runtime calls. It fails for a function of the system that nobody has looked at.
+- **C code can do everything.** So the list only says that there is some, and where.
+- **It costs programs nothing.** The compiler makes the list, and nothing of it is in the program.
+- **When it may grow.** If a later Kraken finds more in a library than the one that wrote `kraken.lock`, each project with this library stops until somebody allows it. So for what is there already, the list only grows in a version such as 0.5.0, and not in 0.4.1, and `CHANGELOG.md` says it. The one exception is a hole through which a library reaches something without the question. That is repaired at once, and `CHANGELOG.md` says that too.
+
 ### Calling C (`extern "C"`)
 
 ```rust
@@ -1339,7 +1349,12 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
 | `sqlite3 **` | `*mut (*mut sqlite3?)` |
 
 - **The header is always named.** When the program is built, clang compares every declaration with it. A wrong size, sign, name or number of parameters is an error, and the message shows how to write the declaration. `kraken check` doesn't need the header, so it doesn't compare.
-- **C functions and structs only exist in the file that declares them.** They can't be `pub`, and nothing that is `pub` can have a C pointer in its signature.
+- **What C declares only exists in the file that declares it**, unless it is `pub`: `pub fn SDL_Quit()`, and the same for a `struct`, a `union` and a `const`. Then it belongs to its module like everything else: `import "sdl"`, and `sdl.SDL_Quit()` or `sdl.SDL_Event(..)`. The header is still compared only once, in the file with the block.
+  - A block can use a struct of another file: `pub fn stat(path: *u8, out: *mut files.stat) -> i32`. clang then also compares the struct with the headers of this file: the size, the place of each field, also in the structs inside of it, and the type of each number and `bool`, and whether a field is a pointer. It doesn't compare what is behind a pointer, and not the names of the structs inside. An `i32` can also be an `unsigned int` there, because an `enum` often is one. If a header here has only the name of the struct, or doesn't know it, there is nothing to compare. Two files can't use structs of each other, because that is an import in a circle.
+  - C can have a struct and a function with one name, such as `struct stat` and `stat()`. In Kraken they need two modules.
+  - A `pub` struct of C has no private fields, and what is `pub` needs `pub` types: if `SDL_Event` has a field `key: SDL_KeyboardEvent`, both are `pub`.
+  - Two modules can declare the same name. They call the same function of C then, but their structs are two types, also if the header is the same.
+  - A function or a field of Kraken that is `pub` can have a pointer to a `pub` struct of C, such as `*mut SDL_Window`, and no other C pointer. Often a struct with the pointer in a private field is better, because then nothing outside of the file can use it in a wrong way.
 - **A macro that is used like a function** can be declared like one, with the types that fit. It can also be a statement, such as `do { .. } while (0)`. Then it has no result. If there is also a function with that name, Kraken calls the function.
 - **Constants have no value here:** `const SQLITE_BUSY: i32`. It comes from the header in every build, also for a macro and for a value of an `enum`. The type can be a number, `bool` or `&str`, and the build stops if the value doesn't fit. Then it's a constant like any other: it can be an arm of a `when` or a number in an array, and costs nothing at run time. Only the length of an array, `[i32; N]`, and the value of another constant can't use it, because `kraken check` needs those and doesn't read the header.
 - **`struct sqlite3` has no fields here.** Only C knows what is in it, so a program can only have a pointer to it.
@@ -1353,7 +1368,7 @@ An `extern "C"` block declares functions, structs and constants of C. Around the
   - Not possible yet, each with an error that says so: a struct as a parameter or result of a C function without a pointer, bit fields, fields at odd places in a packed struct, functions in fields, arrays without a length, arrays of `bool`, and structs that have to start at a multiple of more than 16. A small C function can read those.
 - **A union** has all of its fields in the same place: `union SDL_Event { type: u32, key: SDL_KeyboardEvent, .. }`. A new one gets one field, `SDL_Event(type: 1)`, or is all zero, `SDL_Event(..)`. Reading a field takes the bytes as they are, as in C, and only the program can know which field is in use. So `print` shows only its name, and a pointer to one field holds the whole union.
   - Kraken code can't make a pointer out of a number. If a field with a pointer is in the same place as another field, only C can change that other one, and `&mut` of it isn't possible either. Reading always works.
-- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call. For a `&str`, use `c.text`, because C text ends with a zero byte.
+- **Arguments:** a `&T` fits a `*T`, a `&mut T` fits a `*mut T`, and a `&[T]` or `&[T; 3]` fits as a pointer to its first item. The same borrow rules hold as for any other call, with one difference: after a `&mut xs`, the other arguments can still read `xs`, because C only gets an address. So `memset(&mut xs, 0, xs.len())` works. They can't change it, and `f(&mut xs, &xs)` is refused, because C could then write to what the other pointer reads. For a `&str`, use `c.text`, because C text ends with a zero byte.
 - **Null:** if C gives null for a type without a `?`, that is a panic.
 - **A `bool` is always `true` or `false`**, also if C uses another number for `true`. After a call, a `&mut bool` that C got is made one of the two. If C got a `&mut` to a list or an array of `bool`, Kraken looks at all its items after each call, because it can't know which ones C has changed. That takes about 10 ns for 1,000 items, and 12 µs for a million. If C only changes one of them, `&mut xs[i]` costs 1 ns. For a very large list where C changes a few, take a `[u8]`. All other types, and lists that C can only read, cost nothing.
 - **Kraken can't read through a C pointer.** `std/c` copies: `c.read_text(p) -> str?` for text that ends with a zero byte, `c.read_bytes(p, len) -> [u8]`, and `c.text(s) -> [u8]?` for the way to C. Two C pointers are equal if they lead to the same place.
@@ -1388,12 +1403,13 @@ fn bye() { print("bye") }
 fn main() {
     atexit(bye)
     let mut xs: [i32] = [3, 1, 2]
-    qsort(&mut xs, 3, 4, |a, b| *a - *b)
+    qsort(&mut xs, xs.len(), 4, |a, b| *a - *b)
 }
 ```
 
 - **`&fn(..)`** is for a function that C only calls during this call, and on the same thread. **`fn(..)`** is for one that C can keep, and call later or from another thread. The header doesn't say which one it is, so this has to come from the documentation of the C library.
 - **What C can get:** the name of a function, or a closure that uses nothing from outside. C only gets an address, and it is always the same one for the same function, so functions such as `SDL_RemoveEventWatch` find it.
+- **No function:** if C also takes null, write `fill: (fn(*mut u8, i32))?`. Then a call can give `none`, or a function as before. C headers don't say whether null is allowed, so this comes from the documentation too. It costs nothing: C gets the same address, or null.
 - **A closure that uses something** needs a `void *` in C that comes back with every call. In the declaration, `clicked.data` is the one that belongs to `clicked`, and a call leaves it out:
 
   ```rust
@@ -1426,7 +1442,16 @@ fn main() {
   }
   ```
 
-  C can free the closure on any thread, and also while it runs, for example if a button takes itself away. Then it closes as soon as it is done. For this, the closure has one more owner during each call. That costs about 28 processor cycles on a Mac and 40 on a server with an AMD processor, the same as in Rust with an `Arc` that is cloned for each call. Without it, Rust needs 4 to 8 for a call, but then a closure that C frees while it runs is used after that. A closure that only computes doesn't have this owner, and a call takes 3 or 6 cycles, as in Rust. Others can't see how far it is: it doesn't wait, takes no lock, sends and prints nothing, starts no task and doesn't call C. So C must not free it on one thread while it runs on another. If C did that, it could just as well free it right before the call, as with every `void *`.
+  C can free the closure on any thread, and also while it runs, for example if a button takes itself away. Then it closes as soon as it is done. For this, the closure has one more owner during each call. Plain Rust doesn't have it, so there a closure that C frees while it runs is used after that. With an `Arc` that is cloned for each call, Rust is protected too, and costs about the same. A closure that only computes doesn't have this owner. Others can't see how far it is: it only works with its own variables and with what C gives it to read. As soon as it prints, opens a file, waits, takes a lock, sends something, starts a task, calls C or gets a `&mut` from C, it has the owner. The compiler has a list of what is harmless, and everything else counts as visible. So C must not free it on one thread while it runs on another. If C did that, it could just as well free it right before the call, as with every `void *`.
+
+  | One call of a kept closure, processor cycles, Mac / Linux | without the owner | Kraken | Rust | Rust with an `Arc` cloned for each call |
+  | --- | --- | --- | --- | --- |
+  | only computes | 3.3 / 6.1 | 3.3 / 6.1 | 3.4 / 6.1 | 31 / 43 |
+  | calls C | 8.3 / 8.1 | 31 / 45 | 5.4 / 8.1 | 30 / 44 |
+  | takes a lock | 31 / 54 | 43 / 94 | 28 / 45 | 42 / 85 |
+  | takes a lock, in a program with tasks | 61 / 67 | 63 / 103 | 28 / 45 | 42 / 85 |
+  | could take a lock, but doesn't | 5.4 / 8.1 | 31 / 47 | 4.3 / 6.1 | 31 / 44 |
+  | the same, in a program with tasks | 13 / 15 | 31 / 49 | 4.3 / 6.1 | 31 / 44 |
 
   Without an `order.free` it is never closed, because only C knows when it is done with it. With the `?`, a call can also give `none`, and then C gets a null for all three.
 - **To take a closure back**, keep it in a variable, and give that to both functions of C: `on_event(k)`, and later `remove_event(k)`. C gets the same two addresses, also if only one of the declarations has a `.free`. Written out twice, it is two closures, and the name of a function has another address than a variable that contains this function. C owns the closure once more each time that it gets it as an `fn(..)`. It is closed when the program has let go of it, and C has freed it as often as it got it. So if `remove_event` has no `.free`, which is common, the closure is never closed after that, and its memory stays until the program ends.
@@ -1435,7 +1460,7 @@ fn main() {
 - **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. Such a task needs two stacks, its own and the one of the thread: 200 of them take 11 MB on a Mac, and 200 threads in Rust 5 MB. If 256 tasks do that at the same time, the others have to wait, and the program says so.
 - **What Kraken can't check here:** that C really calls a `&fn` or a `&mut fn` only during the call and on the same thread, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
 
-**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. Nothing of that is kept for the next build, because a header can change.
+**How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. The answers stay in the cache until a file changes that clang has read for them. If a header changes during a build, the build stops and says so, because the program and its C functions must have the same numbers and places.
 
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
 

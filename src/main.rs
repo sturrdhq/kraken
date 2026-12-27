@@ -1,6 +1,7 @@
 mod analysis;
 mod ast;
 mod c_code;
+mod c_reach;
 mod cache;
 mod calls;
 mod checker;
@@ -32,9 +33,11 @@ mod parallel_build;
 mod parser;
 mod parts;
 mod radix_sort;
+mod reach;
 mod releases;
 mod runtime;
 mod scaffold;
+mod sha256;
 mod span;
 mod start_values;
 mod stdlib;
@@ -85,7 +88,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 16] = [
+const COMMANDS: [Usage; 17] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
@@ -121,9 +124,10 @@ const COMMANDS: [Usage; 16] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
-    Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>]", options: &["--as"] },
-    Usage { name: "remove", text: "usage: kraken remove <library>...", options: &[] },
-    Usage { name: "update", text: "usage: kraken update [<library>...]", options: &[] },
+    Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>] [--allow <kinds>]", options: &["--as", "--allow"] },
+    Usage { name: "remove", text: "usage: kraken remove <library>... [--allow <kinds>]", options: &["--allow"] },
+    Usage { name: "update", text: "usage: kraken update [<library>...] [--allow <kinds>]", options: &["--allow"] },
+    Usage { name: "reach", text: "usage: kraken reach [file.kr]", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
@@ -150,11 +154,12 @@ usage:
   kraken add [library]             add a library, such as example.com/ada/colors, or write `kraken.lock` after a change
   kraken remove <library>          remove a library
   kraken update [library]          take the newest version of a library, or show what is new
+  kraken reach [file.kr]           show what can use files, the network, other programs or C code
   kraken lsp                       start the language server (editors run this)
   kraken doctor                    check your installation, clang, and standard library
   kraken --version                 print the compiler version
 
-Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.
+Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, `lint`, and `reach` work without a path.
 `check`, `build`, and `lint` also take `--error-format=human|json`.
 "
 );
@@ -192,13 +197,13 @@ fn run_command() {
         "ir" => run_ir(only_file(command, args)),
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
-        "add" => run_add(args),
-        "remove" | "update" => run_change(command, args),
+        "add" | "remove" | "update" => run_change(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
         "fmt" => run_fmt(args),
         "lint" => run_lint(args),
+        "reach" => run_reach(args),
         "lsp" => process::exit(lsp::run(args)),
         "doctor" => {
             if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
@@ -473,44 +478,63 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     project
 }
 
-/// Adds a library, or brings `kraken.lock` in line with a `kraken.toml` that was changed by hand.
-fn run_add(args: &[String]) {
-    let (mut library, mut word) = (None, None);
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.strip_prefix("--as") {
-            Some("") if word.is_none() => word = Some(args.next().unwrap_or_else(|| usage("add")).clone()),
-            Some(rest) if rest.starts_with('=') && word.is_none() => word = Some(rest[1..].to_string()),
-            _ if arg.starts_with('-') => stop(unknown_option("add", arg)),
-            _ if library.is_none() => library = Some(arg),
-            _ => usage("add"),
+/// `kraken add example.com/ada/colors`, or only `kraken add` after a change in `kraken.toml`. `kraken remove colors`.
+/// `kraken update colors`, or only `kraken update` to see what is new.
+fn run_change(command: &str, args: &[String]) {
+    let (mut names, mut word, mut kinds) = (Vec::new(), None, Vec::new());
+    let mut typed = format!("kraken {command}");
+    let mut left = args.iter();
+    while let Some(arg) = left.next() {
+        let (option, value) = arg.split_once('=').map_or((arg.as_str(), None), |(option, value)| (option, Some(value.to_string())));
+        let mut value = || value.clone().or_else(|| left.next().cloned()).unwrap_or_else(|| usage(command));
+        match option {
+            "--allow" => kinds.extend(kinds_in(&value())),
+            // One library has one name.
+            "--as" if word.is_some() => usage(command),
+            "--as" if command == "add" => {
+                let value = value();
+                typed += &format!(" --as {value}");
+                word = Some(value);
+            }
+            _ if arg.starts_with('-') => stop(unknown_option(command, arg)),
+            _ => {
+                typed += &format!(" {arg}");
+                if !names.contains(arg) {
+                    names.push(arg.clone());
+                }
+            }
         }
     }
-    let project = open_project("add", ErrorFormat::Human);
-    print_changes(match library {
-        Some(library) => dependencies::add(&project, library, word.as_deref()),
-        None if word.is_some() => usage("add"),
-        None => dependencies::lock(&project),
+    let is_wrong = match command {
+        "add" => names.len() > 1 || names.is_empty() && word.is_some(),
+        "remove" => names.is_empty(),
+        // This only shows something.
+        _ => names.is_empty() && !kinds.is_empty(),
+    };
+    if is_wrong {
+        usage(command);
+    }
+    let allowed = releases::Allowed { kinds, command: typed };
+    let project = open_project(command, ErrorFormat::Human);
+    print_changes(match (command, &names[..]) {
+        ("add", [library, ..]) => dependencies::add(&project, library, word.as_deref(), &allowed),
+        ("add", _) => dependencies::lock(&project, &allowed),
+        ("remove", _) => dependencies::remove(&project, &names, &allowed),
+        (_, []) => dependencies::news(&project),
+        _ => dependencies::update(&project, &names, &allowed),
     });
 }
 
-/// `kraken remove colors`, `kraken update colors`, and `kraken update` to see what is new.
-fn run_change(command: &str, words: &[String]) {
-    let mut words = words.to_vec();
-    let mut known = HashSet::new();
-    words.retain(|word| known.insert(word.clone()));
-    if let Some(option) = words.iter().find(|word| word.starts_with('-')) {
-        stop(unknown_option(command, option));
-    }
-    if words.is_empty() && command == "remove" {
-        usage(command);
-    }
-    let project = open_project(command, ErrorFormat::Human);
-    print_changes(match command {
-        "remove" => dependencies::remove(&project, &words),
-        _ if words.is_empty() => dependencies::news(&project),
-        _ => dependencies::update(&project, &words),
-    });
+/// What stands after `--allow`, such as `files,net`.
+fn kinds_in(words: &str) -> Vec<reach::Kind> {
+    let kind = |word: &str| {
+        reach::Kind::from_word(word.trim()).unwrap_or_else(|| {
+            let all: Vec<&str> = reach::Kind::ALL.into_iter().map(reach::Kind::word).collect();
+            let message = format!("`{word}` is nothing that a library can reach");
+            stop(Failure::new("invalid-value", message).with_help(format!("after `--allow`, write one or more of `{}`", all.join(","))))
+        })
+    };
+    words.split(',').map(kind).collect()
 }
 
 fn print_changes(said: Result<Vec<String>, manifest::Problem>) {
@@ -648,6 +672,46 @@ fn run_check(args: &[String]) {
         count(registry.enums.len(), "enum"),
         count(registry.functions.len(), "function")
     );
+}
+
+/// Shows what each module of a program, and each library, can reach outside of it. A library that is opened itself is
+/// one part, as in a program that uses it.
+fn run_reach(args: &[String]) {
+    let given = (!args.is_empty()).then(|| PathBuf::from(only_file("reach", args)));
+    // A list with a gap is no list, so a mistake in `kraken.toml` ends this.
+    let manifest = match &given {
+        None => Some(open_project("reach", ErrorFormat::Human)),
+        Some(path) => manifest::root_of(path)
+            .map(|root| manifest::load(root).unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human))),
+    };
+    // In a project, every file counts. A single program can lie next to others that have nothing to do with it.
+    let load = if manifest.is_some() { modules::load_with_libraries } else { modules::load };
+    let open = |path: &Path| match load(path, &modules::Unsaved::new()) {
+        Ok(project) => project,
+        Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
+    };
+    let has = |project: &modules::Project, file: &Path| {
+        file.canonicalize().is_ok_and(|file| project.files.iter().any(|f| f.path.canonicalize().is_ok_and(|path| path == file)))
+    };
+    let start = manifest.as_ref().and_then(|manifest| manifest.entry.clone().or_else(|| libraries::first_file(manifest)));
+    // The list is the same for every file of a project. An example or another `main.kr` in it is a program of its own.
+    let project = match (start.map(|start| open(&start)), &given) {
+        (Some(project), None) => project,
+        (Some(project), Some(given)) if has(&project, given) => project,
+        (_, given) => open(given.as_deref().unwrap_or(Path::new(""))),
+    };
+    if let Some(problem) = &project.library_problem {
+        stop_at(problem, ErrorFormat::Human);
+    }
+    let settings = manifest.map(|manifest| manifest.c).unwrap_or_default();
+    match reach::of(&project, &settings) {
+        Ok(lists) => print!("{}", reach::render(&lists, &project)),
+        Err(mistakes) => {
+            let style = ColorMode::Auto.style(io::stderr().is_terminal());
+            mistakes.iter().for_each(|mistake| eprintln!("{}\n", project.render_with(mistake, &style)));
+            process::exit(1);
+        }
+    }
 }
 
 fn run_ir(path: &str) {

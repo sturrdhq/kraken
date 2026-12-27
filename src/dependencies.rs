@@ -10,7 +10,7 @@ use crate::git;
 use crate::libraries::problem;
 use crate::lock::{self, Locked};
 use crate::manifest::{self, Dependency, From, Manifest, Problem, edit};
-use crate::releases::{self, Changes, Known};
+use crate::releases::{self, Allowed, Changes, Known};
 use crate::store::Store;
 use crate::versions::{self, Address, Version};
 
@@ -18,15 +18,15 @@ use crate::versions::{self, Address, Version};
 type Said = Vec<String>;
 
 /// Brings `kraken.lock` in line with `kraken.toml`.
-pub fn lock(project: &Manifest) -> Result<Said, Problem> {
-    let lock = releases::new_lock(project, &Known::new())?;
+pub fn lock(project: &Manifest, allowed: &Allowed) -> Result<Said, Problem> {
+    let lock = releases::new_lock(project, &Known::new(), allowed)?;
     lock.write()?;
     Ok(said(lock.changes))
 }
 
 /// Adds a library: `example.com/ada/colors`, `example.com/ada/colors@1.4.0` or `../colors`. `word` is what it is called in
 /// this project. Without one, that is its own name.
-pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, Problem> {
+pub fn add(project: &Manifest, typed: &str, word: Option<&str>, allowed: &Allowed) -> Result<Said, Problem> {
     let file = project.root.join(manifest::FILE);
     let wrong = |message: String, help: Option<String>| Problem::Other {
         code: "wrong-library",
@@ -66,7 +66,8 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, 
         });
         let version = version.transpose()?;
         if let Some(same) = same_library(project, &address, version.as_ref()) {
-            let From::Git(_, there) = &same.from else { unreachable!("it comes from git") };
+            // It can be written in another way there, such as without `ssh://`.
+            let From::Git(address, there) = &same.from else { unreachable!("it comes from git") };
             let help = format!("change its version there and run `kraken add`, or run `kraken update {}` for the newest one", same.name);
             return Err(wrong(format!("this library is there already: `{}` is {address} {there}", same.name), Some(help)));
         }
@@ -107,23 +108,31 @@ pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, 
     let mut wanted: Vec<Dependency> = project.dependencies.clone();
     wanted.push(new);
     let by_hand = format!("add this line by hand, and then run `kraken add`: `{word} = {value}`");
-    let mut said = change(project, &wanted, |text| edit::add(text, word, &value), &by_hand, &known)?;
+    let mut said = change(project, &wanted, |text| edit::add(text, word, &value), &by_hand, &known, allowed)?;
     said.push(format!("`import \"{word}\"` leads to it"));
     Ok(said)
 }
 
 /// Removes libraries by the words for them.
-pub fn remove(project: &Manifest, words: &[String]) -> Result<Said, Problem> {
+pub fn remove(project: &Manifest, words: &[String], allowed: &Allowed) -> Result<Said, Problem> {
     for word in words {
         find(project, word)?;
     }
-    let wanted: Vec<Dependency> = project.dependencies.iter().filter(|one| !words.contains(&one.name)).cloned().collect();
+    let (gone, wanted): (Vec<_>, Vec<_>) = project.dependencies.iter().cloned().partition(|one| words.contains(&one.name));
     let edit = |text: &str| words.iter().try_fold(text.to_string(), |text, word| edit::remove(&text, word));
-    change(project, &wanted, edit, "remove the line by hand, and then run `kraken add`", &Known::new())
+    let mut said = change(project, &wanted, edit, "remove the line by hand, and then run `kraken add`", &Known::new(), allowed)?;
+    // A folder isn't in the lock, and a library that another one still needs stays there.
+    let is_said = |one: &Dependency| match &one.from {
+        From::Git(address, _) => said.iter().any(|line| line.starts_with(&format!("removed {} ", address.key()))),
+        From::Folder(_) => false,
+    };
+    let more: Vec<String> = gone.iter().filter(|one| !is_said(one)).map(|one| format!("removed {}", one.name)).collect();
+    said.splice(0..0, more);
+    Ok(said)
 }
 
 /// Raises libraries to the newest version of their line, such as 1.x.
-pub fn update(project: &Manifest, words: &[String]) -> Result<Said, Problem> {
+pub fn update(project: &Manifest, words: &[String], allowed: &Allowed) -> Result<Said, Problem> {
     let file = project.root.join(manifest::FILE);
     let store = Store::open().map_err(|why| problem("library-cache", &file, why))?;
     let mut wanted = project.dependencies.clone();
@@ -144,7 +153,7 @@ pub fn update(project: &Manifest, words: &[String]) -> Result<Said, Problem> {
         raised.push((word, newest));
     }
     let edit = |text: &str| raised.iter().try_fold(text.to_string(), |text, (word, version)| edit::set_version(&text, word, &version.to_string()));
-    said.extend(change(project, &wanted, edit, "change the version by hand, and then run `kraken add`", &Known::new())?);
+    said.extend(change(project, &wanted, edit, "change the version by hand, and then run `kraken add`", &Known::new(), allowed)?);
     Ok(said)
 }
 
@@ -165,7 +174,7 @@ pub fn news(project: &Manifest) -> Result<Said, Problem> {
         }
     }
     let is_direct = |locked: &Locked| all.iter().any(|(_, address, version)| address.key() == locked.address.key() && version.line() == locked.version.line());
-    let behind: Vec<_> = locked.into_iter().filter(|locked| locked.is_built && !is_direct(locked)).collect();
+    let behind: Vec<_> = locked.into_iter().filter(|locked| locked.is_built() && !is_direct(locked)).collect();
     all.extend(behind.into_iter().map(|locked| (None, locked.address, locked.version)));
     let found = releases::at_once(&all, |(_, address, _)| {
         let new = store.new_folder().map_err(|err| git::Problem::Other(why_unreadable(&err)))?;
@@ -193,7 +202,14 @@ pub fn news(project: &Manifest) -> Result<Said, Problem> {
 }
 
 /// Changes both files, or none.
-fn change(project: &Manifest, wanted: &[Dependency], edit: impl Fn(&str) -> Option<String>, by_hand: &str, known: &Known) -> Result<Said, Problem> {
+fn change(
+    project: &Manifest,
+    wanted: &[Dependency],
+    edit: impl Fn(&str) -> Option<String>,
+    by_hand: &str,
+    known: &Known,
+    allowed: &Allowed,
+) -> Result<Said, Problem> {
     let file = project.root.join(manifest::FILE);
     let failed = |message: String, help: Option<&str>| Problem::Other {
         code: "library-manifest",
@@ -220,7 +236,7 @@ fn change(project: &Manifest, wanted: &[Dependency], edit: impl Fn(&str) -> Opti
         let by_hand = || failed(format!("`[dependencies]` in `{}` is written in a way that this command can't change", file.display()), Some(by_hand));
         if is_changed { changed() } else { why.and_then(|why| why.without_a_place(&file)).unwrap_or_else(by_hand) }
     })?;
-    let lock = releases::new_lock(&new, known)?;
+    let lock = releases::new_lock(&new, known, allowed)?;
     // A download can take a while.
     if read()? != before {
         return Err(changed());

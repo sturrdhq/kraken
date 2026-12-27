@@ -2362,7 +2362,9 @@ static void visitors_go_in_order(void) {
         else before += waited;
     }
     if (getenv("SHOW") != NULL) printf("%d of %d pairs are in the wrong order\n", before, EACH * EACH);
-    CHECK(before < EACH * EACH / 4, "those who wait in a task do not go before those who have parked");
+    /* When all is right, there are at most 48, because a task sometimes starts in between. If 4 of the 32 go first, there
+     * are 128. */
+    CHECK(before < 100, "those who wait in a task do not go before those who have parked");
     for (int i = 0; i < 2 * EACH; i++) kr_sys_close(&far[i]);
 }
 

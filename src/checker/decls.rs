@@ -1157,9 +1157,14 @@ fn unknown_type(registry: &TypeRegistry, name: &str, span: Span) -> Diagnostic {
 }
 
 pub(super) fn wrong_map_key(ty: &Type, span: Span) -> Diagnostic {
+    // `Uuid.number` is such a number.
+    let own = match ty {
+        Type::Struct(name) => format!(", such as a number that says which `{}` it is", short(name)),
+        _ => String::new(),
+    };
     Diagnostic::error(format!("`{ty}` cannot be used as a map key"), span)
         .with_code("map-key-type")
-        .with_help("map keys must be an integer, `bool`, `char`, `str`, or `&str`")
+        .with_help(format!("map keys must be an integer, `bool`, `char`, `str`, or `&str`{own}"))
 }
 
 /// Works out a type. With `is_result`, it is what a function or a task gives, so it can also be `void` or say how

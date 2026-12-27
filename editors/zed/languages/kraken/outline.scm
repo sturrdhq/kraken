@@ -8,6 +8,7 @@
   header: (string) @name) @item
 
 (union
+  "pub"? @context
   "union" @context
   name: (identifier) @name) @item
 

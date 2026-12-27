@@ -1307,13 +1307,15 @@ pub struct TypeRegistry {
     pub consts: HashMap<String, ConstDef>,
     /// Constants with a mistake. That was reported, so using them isn't another one.
     pub wrong_consts: HashSet<String>,
-    /// Where each file of the program starts. What C declares only exists in one file.
+    /// Where each file of the program starts. The full name of something in C has the number of its file.
     pub file_starts: Vec<usize>,
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,
     /// Which of these write over a pointer is only known when clang has said where the fields are.
     pub union_changes: Vec<UnionChange>,
+    /// Where the values of the C constants and the places of the fields in C structs come from.
+    pub c_answered: crate::c_code::Answered,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,
