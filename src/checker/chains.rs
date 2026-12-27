@@ -181,7 +181,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.vars[id].ty.as_closure().is_none()),
             _ => true,
         };
-        let gives = self.result_of_item_fn(name, f, gets.clone(), wanted);
+        let gives = self.result_of_item_fn(name, f, gets.clone(), wanted, &mut call.by_pointer);
         if gives.is_error() {
             return Some(Type::Error);
         }
@@ -203,8 +203,8 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The type that `f` gives for an item of the type `gets`. The real check comes later, so for a mistake that it finds
-    /// as well, any type will do.
-    fn result_of_item_fn(&mut self, name: &str, f: &'a Expr, gets: Type, wanted: Type) -> Type {
+    /// as well, any type will do. A function can also take a pointer to an item that is copied.
+    fn result_of_item_fn(&mut self, name: &str, f: &'a Expr, gets: Type, wanted: Type, by_pointer: &mut bool) -> Type {
         let is_map = wanted == Type::Unknown;
         if let ExprKind::Closure(closure) = &f.kind {
             let shape = Type::make_ref(true, Type::Fn(Box::new(FnType::of_closure(vec![gets], wanted.clone()))));
@@ -257,6 +257,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
             return Type::Error;
         }
+        *by_pointer |= function.params[0] == Type::make_ref(false, gets);
         if is_map { function.return_type.clone() } else { wanted }
     }
 
@@ -304,6 +305,7 @@ impl<'a> FnChecker<'a> {
             let holds = self.pointers_in(item);
             self.define_var(&param.name, ty, false, value_depth, write_depth, holds);
         }
+        let before = self.diagnostics.len();
         let (used, gives) = self.check_closure_once(closure, &wanted, (first_var, depth), head);
         self.pop_scope();
         if let Some(id) = uses {
@@ -312,6 +314,9 @@ impl<'a> FnChecker<'a> {
         let Some((ty, gives)) = gives else {
             return ExprInfo::never();
         };
+        if self.diagnostics.len() > before {
+            return ExprInfo::error();
+        }
         let f = FnType { return_type: ty.clone(), ..wanted };
         self.findings.expr_types.insert(callee.span, Type::make_ref(true, Type::Fn(Box::new(f))));
         ExprInfo {
@@ -335,13 +340,18 @@ fn is_simple(expr: &Expr) -> bool {
 }
 
 /// Puts a loop in the place of each chain, see above.
-pub(super) struct Chains {
+pub(super) struct Chains<'c> {
     calls: HashMap<Span, ListCall>,
     /// The `for` loops over a chain, and whether their variable is a pointer to a new value.
     loops: HashMap<Span, bool>,
     /// The chains so far, by the place of the whole expression. A function after it takes the chain from here.
     made: HashMap<Span, Chain>,
+    places: &'c mut Places,
 }
+
+/// For each list function, where its name starts, the name, and the place of the whole chain. A hidden place in the loop
+/// starts there too.
+pub(super) type Places = HashMap<usize, (String, Span)>;
 
 #[derive(Clone)]
 struct Chain {
@@ -364,13 +374,13 @@ enum End<'e> {
     Loop(&'e Ident, Block, bool),
 }
 
-impl Chains {
-    pub(super) fn new(calls: HashMap<Span, ListCall>, loops: HashMap<Span, bool>) -> Self {
-        Self { calls, loops, made: HashMap::new() }
+impl<'c> Chains<'c> {
+    pub(super) fn new(calls: HashMap<Span, ListCall>, loops: HashMap<Span, bool>, places: &'c mut Places) -> Self {
+        Self { calls, loops, made: HashMap::new(), places }
     }
 }
 
-impl Rewrite for Chains {
+impl Rewrite for Chains<'_> {
     fn expr(&mut self, expr: &mut Expr) {
         let Some(call) = self.calls.get(&expr.span) else {
             return;
@@ -386,6 +396,8 @@ impl Rewrite for Chains {
             steps: Vec::new(),
         });
         chain.steps.push(Step { call: call.clone(), name: field.clone(), f: args.pop().map(|arg| arg.value) });
+        let places = chain.steps.iter().map(|step| (step.name.span.start, (step.name.name.clone(), expr.span)));
+        self.places.extend(places);
         expr.kind = ExprKind::Block(chain.clone().written_out(End::Function, expr.span));
         if call.op.is_step() {
             self.made.insert(expr.span, chain);
@@ -639,20 +651,41 @@ fn mark(name: Span, number: usize) -> String {
 const OF_CLOSURE: &str = "the closure of ";
 
 /// Mistakes in a chain can be about the variables and the places that `Chains` adds.
-pub(super) fn name_the_chain(mut d: Diagnostic) -> Diagnostic {
-    d.each_place(|span| *span = span.shown());
-    let labels = d.labels.iter_mut().map(|label| &mut label.message);
-    let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
-    texts.for_each(without_marks);
-    let closure = d.help.as_ref().and_then(|help| help.split(OF_CLOSURE).nth(1)?.split('`').next());
-    if let Some(function) = closure {
-        let help = format!("`{function}` runs this closure for each item, so the closure needs it until the last one");
-        for label in d.labels.iter_mut().filter(|label| label.message == STILL_USED) {
-            label.message = "needed again for the next item".to_string();
+pub(super) fn name_the_chains(found: Vec<Diagnostic>, places: &Places) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = Vec::new();
+    for mut d in found {
+        // The block that `Chains` writes has the place of the chain itself.
+        let chain = match d.span.is_hidden() {
+            true => places.get(&d.span.start),
+            false => places.values().find(|(_, chain)| *chain == d.span),
+        };
+        if let Some((function, chain)) = chain {
+            // What is wrong in the closure or the list comes first, and then this only follows from it.
+            if out.iter().any(|d| chain.start <= d.span.start && d.span.end <= chain.end) {
+                continue;
+            }
+            if matches!(d.code, Some("block-borrows-local" | "short-lived-store")) {
+                let message = format!("the result of `{function}` would point into a value that is gone by then");
+                d = Diagnostic::error(message, d.span)
+                    .with_code("chain-points-into-nothing")
+                    .with_help("give that value a name in a line before this one, or copy what you need from it");
+            }
         }
-        d.help = Some(help);
+        d.each_place(|span| *span = span.shown());
+        let labels = d.labels.iter_mut().map(|label| &mut label.message);
+        let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
+        texts.for_each(without_marks);
+        let closure = d.help.as_ref().and_then(|help| help.split(OF_CLOSURE).nth(1)?.split('`').next());
+        if let Some(function) = closure {
+            let help = format!("`{function}` runs this closure for each item, so the closure needs it until the last one");
+            for label in d.labels.iter_mut().filter(|label| label.message == STILL_USED) {
+                label.message = "needed again for the next item".to_string();
+            }
+            d.help = Some(help);
+        }
+        out.push(d);
     }
-    d
+    out
 }
 
 fn without_marks(text: &mut String) {

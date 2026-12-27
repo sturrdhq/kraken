@@ -679,11 +679,15 @@ impl<'a> FnChecker<'a> {
     }
 }
 
-/// True if there is a closure in `expr`.
+/// True if there is a closure in `expr`, other than those that are called where they stand.
 pub(super) fn is_in(expr: &Expr) -> bool {
-    let mut found = false;
-    in_expr(expr, &mut |node| found |= matches!(node, Node::Expr(Expr { kind: ExprKind::Closure(_), .. })));
-    found
+    let mut found = 0;
+    in_expr(expr, &mut |node| match node {
+        Node::Expr(Expr { kind: ExprKind::Closure(_), .. }) => found += 1,
+        Node::Expr(Expr { kind: ExprKind::Call { callee, .. }, .. }) if matches!(callee.kind, ExprKind::Closure(_)) => found -= 1,
+        _ => {}
+    });
+    found > 0
 }
 
 /// The error for a value at `span` that points at a closure and is kept in a variable.

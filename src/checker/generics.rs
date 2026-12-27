@@ -8,7 +8,7 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
-use super::chains::{Chains, ListCall, name_the_chain};
+use super::chains::{Chains, ListCall, Places, name_the_chains};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -1471,6 +1471,7 @@ impl<'p> ProgramChecker<'p> {
             self.settle_new_types();
         }
         let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
+        let mut places = Places::new();
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1485,14 +1486,15 @@ impl<'p> ProgramChecker<'p> {
                 (settled_sites, open_sites) = (found.settled_sites, found.open_sites);
                 let body = &mut decl.get_or_insert_with(|| f.clone()).body;
                 walk_block(body, &mut OwnLoops(std::mem::take(&mut found.own_loops)));
-                walk_block(body, &mut Chains::new(found.list_calls, found.chain_loops));
+                walk_block(body, &mut Chains::new(found.list_calls, found.chain_loops, &mut places));
                 continue;
             }
             checker.findings = found;
             if checker.needs.is_empty() || !self.has_new_names() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
-                self.diagnostics.extend(found.into_iter().map(name_the_iterator).map(name_the_chain));
+                let found = found.into_iter().map(name_the_iterator).collect();
+                self.diagnostics.extend(name_the_chains(found, &places));
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);

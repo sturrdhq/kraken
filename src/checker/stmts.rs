@@ -362,6 +362,13 @@ impl<'a> FnChecker<'a> {
             return;
         }
         self.needs_value(&mut info, expr);
+        if expected == Type::Unknown && !info.ty.is_error() && !generics::is_known(&info.ty) {
+            let found = Diagnostic::error("nothing says what type this closure gives", expr.span)
+                .with_code("closure-gives")
+                .with_help("give the value a name with a type first, such as `let y: int? = none`");
+            self.report(found);
+            return;
+        }
         self.closure_gives(&info.ty);
         let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
         self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
