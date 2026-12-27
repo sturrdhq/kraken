@@ -1031,7 +1031,7 @@ fn compile_sharded(
 /// float formatter, SipHash, Two-Way search, BigInt float parser) lives once in
 /// `runtime.o`, keeping every shard free of heavy POSIX headers (`<pthread.h>`,
 /// `<signal.h>`, `<sys/mman.h>`, `<unistd.h>`).
-const KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+static KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #elif defined(__linux__) && !defined(_GNU_SOURCE)
@@ -1628,7 +1628,7 @@ KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
 "#;
 
 /// Preamble injected into `std_main.c` when `KR_TASKS` (`std/net`) is enabled.
-const KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
+static KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
 #define KR_THREAD_DATA(type, name, where)               \
     KR_UNUSED KR_NOINLINE static type* name(void) {     \
         type* here = (where);                           \
@@ -1646,7 +1646,7 @@ extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
 
 /// Non-static wrappers appended to `runtime.c` exposing `KRAKEN_RUNTIME_H`,
 /// `PRINT_QUOTED_HELPERS`, and `KRAKEN_TEXT_H` once from `runtime.o`.
-const KR_RUNTIME_EXPORTS_C: &str = r#"
+static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
 _Noreturn void kr_rt_panic_oob(size_t idx, size_t len, const KrAt* at) { kr_panic_oob(idx, len, at); }
@@ -1709,7 +1709,7 @@ void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
 void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
 "#;
 
-const KR_RUNTIME_TASKS_EXPORTS_C: &str = r#"
+static KR_RUNTIME_TASKS_EXPORTS_C: &str = r#"
 void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high) { kr_stack_guard_use(low, high); }
 void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high) { kr_stack_guard_own(low, high); }
 "#;
