@@ -12,7 +12,7 @@ use std::process::Command;
 
 use super::callbacks::{self, Callback};
 use super::{Answered, Kept, Object, Problem, Settings, Temporary, flags, folder_with};
-use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, TypeKind, fmt_type};
+use crate::ast::{ConstDecl, ExternDecl, FnDecl, Ident, Item, Param, StructDecl, TypeExpr, TypeKind, fmt_type};
 use crate::codegen_c::c_fn_name;
 use crate::modules::{LoadedFile, Project};
 use crate::names::{c_name, without_modules};
@@ -726,7 +726,11 @@ impl Function<'_> {
             false => format!("({})", self.decl.name.name),
         };
         let plain = |ty: &Type| {
-            if ty.is_c_pointer() || ty.as_fn().is_some() { "void *".to_string() } else { guesses.c_type(ty, 0) }
+            if ty.is_c_pointer() || ty.in_sum().as_fn().is_some() {
+                "void *".to_string()
+            } else {
+                guesses.c_type(ty, 0)
+            }
         };
         let params: Vec<String> =
             self.sig.params.iter().enumerate().map(|(i, (_, ty, _))| format!("{} a{i}", plain(ty))).collect();
@@ -826,7 +830,7 @@ impl Function<'_> {
     /// What is wrong in the type of the parameter `k`, which is a function that C calls.
     fn wrong_parts(&self, i: usize, k: usize, errors: &[&CError], guesses: &Guesses) -> Vec<(Span, String)> {
         let param = &self.decl.params[k];
-        let (Some(c), Some((_, f))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
+        let (Some(c), Some((_, f, _))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
             return Vec::new();
         };
         let is_at = |place| errors.iter().any(|error| error.place == Some(place));
@@ -965,12 +969,27 @@ impl Function<'_> {
                 let is_new = |name: &&String| !file.structs.iter().any(|s| s.decl.name.name == **name);
                 let new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
                 let and = if new.is_empty() { String::new() } else { format!(", and add {} to the block", new.join(" and ")) };
-                found.with_help(format!("write `{line}`{and}"))
+                let or_none = self.or_none(&plain, file);
+                let or_none = or_none.map_or(String::new(), |own| format!(". If it can be null, write `{own}`"));
+                found.with_help(format!("write `{line}`{and}{or_none}"))
             }
             Err(ty) => {
                 found.with_note(format!("Kraken can't use it yet, because of the type `{ty}`")).with_help(OWN_FUNCTION)
             }
         }
+    }
+
+    /// The first parameter that is a function in C, but not in the declaration, as one that can be `none`. C headers don't
+    /// say whether it can be.
+    fn or_none(&self, plain: &CSignature, file: &CFile) -> Option<String> {
+        if self.decl.params.len() != plain.params.len() {
+            return None;
+        }
+        let is_other = |param: &Param| callbacks::written_parts(&param.ty).is_none() && !param.ty.is_c_part();
+        let mut others = self.decl.params.iter().zip(&plain.params).filter(|(param, _)| is_other(param));
+        let (param, c) = others.find_map(|(param, plain)| Some((param, CSignature::behind_pointer(plain)?)))?;
+        let ty = callbacks::in_kraken(&c, None, true, |_| true, &mut Vec::new())?;
+        Some(format!("{}: ({})?", param.name.name, file.as_written(&ty)))
     }
 
     /// How this function has to be declared, with the names of the structs in it. Or the C type that has no form

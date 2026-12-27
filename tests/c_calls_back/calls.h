@@ -38,6 +38,9 @@ static inline void casts2(void (*f)(int64_t), int n) { f(n); }
 void keep(plain f);
 bool forget(plain f);
 int call_kept(void);
+// Both also take NULL.
+int asks(int (*f)(int n), int n);
+room *opens(const float *volume, void (*fill)(void *user, room *where, int more), void *user);
 
 // Whether C is still on the same thread after the call.
 bool stays_on_thread(plain f);

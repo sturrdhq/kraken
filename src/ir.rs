@@ -6521,11 +6521,12 @@ impl<'a> FnLowerer<'a> {
         let mut data: HashMap<usize, LocalId> = HashMap::new();
         for ((arg, ty), (i, kind)) in args.iter().zip(types).zip(&given_to_c) {
             let wanted = &sig.params[*i].1;
+            let is_none = matches!(arg.value.kind, ExprKind::Literal(Literal::None));
             values[*i] = Some(if let CParam::Function { data: at } = kind {
                 let (way, closure) = self.lower_closure_for_c(&arg.value, wanted, *at)?;
                 data.insert(*i, closure);
                 way
-            } else if let Some(f) = wanted.as_fn() {
+            } else if let Some(f) = wanted.in_sum().as_fn().filter(|_| !is_none) {
                 self.lower_function_for_c(&arg.value, f)?
             } else {
                 let value = self.lower_expr(&arg.value, Some(ty))?;

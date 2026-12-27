@@ -1731,6 +1731,7 @@ impl<'a> CGenerator<'a> {
             view if is_view(view) => format!("kr_c_items(({value}).data)"),
             Type::Ref { inner, .. } if matches!(**inner, Type::List(_)) => format!("kr_c_items(({value})->data)"),
             Type::Ref { .. } | Type::Fn(_) => format!("(void*)({value})"),
+            Type::Optional(inner) if inner.as_fn().is_some() => format!("(void*)({value}.val)"),
             _ => value,
         }
     }
@@ -6814,12 +6815,12 @@ impl<'a> CGenerator<'a> {
         }
         for sig in names.into_iter().filter_map(|name| self.registry.functions.get(name)) {
             // The small function knows the real type of a function pointer.
-            let c_type = |ty: &Type| if ty.as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
+            let c_type = |ty: &Type| if ty.in_sum().as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| c_type(ty)).collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
             let result = self.c_type(&sig.return_type);
             // A function that C calls can crash, and the list then names who called C.
-            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.as_fn().is_some());
+            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.in_sum().as_fn().is_some());
             let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
             writeln!(self.out, "{keeps_caller}KR_CALM {result} {}({types});", c_fn_name(&sig.name)).unwrap();
         }
@@ -10511,7 +10512,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
     /// Whether `arg` is a function that C only calls during the call that gets it, and that can wait. Then the task keeps
     /// its thread from before the call, and not each time that C calls the function.
     fn waits_during_call(&self, f: &IrFunction, arg: LocalId) -> bool {
-        if self.waits_in_c.is_empty() || self.local_type(arg).as_fn().is_none() {
+        if self.waits_in_c.is_empty() || self.local_type(arg).in_sum().as_fn().is_none() {
             return false;
         }
         let name = f.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {

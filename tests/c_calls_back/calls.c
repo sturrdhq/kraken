@@ -47,6 +47,12 @@ bool forget(plain f) {
     for (int i = 0; i < 8; i++) if (kept[i] == f) { kept[i] = NULL; return true; }
     return false;
 }
+int asks(int (*f)(int n), int n) { return f ? f(n) : -1; }
+room *opens(const float *volume, void (*fill)(void *user, room *where, int more), void *user) {
+    static room made = {7};
+    if (fill) fill(user, &made, *volume > 1);
+    return fill ? &made : NULL;
+}
 int call_kept(void) {
     int n = 0;
     for (int i = 0; i < 8; i++) if (kept[i]) { kept[i](); n++; }

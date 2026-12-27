@@ -299,8 +299,8 @@ fn a_declaration_is_compared_again_after_each_change() {
 
 #[test]
 fn wrong_functions_for_c_are_refused() {
-    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 13);
-    must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 15);
+    must_be_refused(include_str!("programs/c_calls_back_refused.txt"), 17);
+    must_be_refused(include_str!("programs/c_calls_closures_refused.txt"), 16);
 }
 
 /// C could hold a lock, or be in the middle of a list. So nothing after the call of C runs any more.

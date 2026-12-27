@@ -12,6 +12,8 @@ const SIGNALS: [&str; 4] = ["signal", "bsd_signal", "sigset", "ssignal"];
 fn called_by_c(ty: &Type) -> Option<&FnType> {
     match ty {
         Type::Fn(f) => Some(f),
+        // C can also get no function, if it keeps it.
+        Type::Optional(inner) => inner.as_fn(),
         ty => ty.as_closure().map(|(_, f)| f),
     }
 }
@@ -98,8 +100,8 @@ impl ProgramChecker<'_> {
                         format!("write `{0}.data` as a parameter too, where C takes the `void *` for `{0}`", name.name);
                     add(format!("C doesn't get `{}.data`", name.name), at, help);
                 } else if !is_lent {
-                    let help =
-                        format!("if C only calls it during this call, write `{}: &{}`", name.name, fmt_type(&param.ty));
+                    let own = fmt_type(behind_pointer(&param.ty));
+                    let help = format!("if C only calls it during this call, write `{}: &{own}`", name.name);
                     add("C can't keep a closure with `data` yet".to_string(), at, help);
                 }
             }
@@ -147,7 +149,7 @@ impl ProgramChecker<'_> {
 
 fn behind_pointer(written: &TypeExpr) -> &TypeExpr {
     match &written.kind {
-        TypeKind::Ref { inner, .. } => inner,
+        TypeKind::Ref { inner, .. } | TypeKind::Optional(inner) => inner,
         _ => written,
     }
 }
@@ -188,6 +190,15 @@ fn uses_outside(name: &str, at: Span, function: &str) -> Diagnostic {
         .with_help(help)
 }
 
+/// `function` is the name of the parameter that gets the `none`, and has the type `f`.
+fn cant_be_none(at: Span, function: &str, f: &FnType) -> Diagnostic {
+    let wanted = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+    Diagnostic::error(format!("`{function}` can't be `none` here"), at)
+        .with_code("c-function")
+        .with_note("C headers don't say whether a function can be null")
+        .with_help(format!("if it can, declare `{function}: ({wanted})?`"))
+}
+
 impl<'a> FnChecker<'a> {
     /// The signature of a C function as a call sees it, without any `clicked.data`. A function with one can be any closure.
     /// For the others, C only gets an address, so they have the type of a function value, also for `&fn`.
@@ -195,13 +206,14 @@ impl<'a> FnChecker<'a> {
         let given = self.registry.given_to_c(sig);
         let param = |(i, kind): &(usize, CParam)| {
             let (name, ty, span) = sig.params[*i].clone();
+            let own = |f: Type| if matches!(ty, Type::Optional(_)) { Type::Optional(Box::new(f)) } else { f };
             let ty = match (kind, called_by_c(&ty)) {
                 (CParam::Function { data }, Some(f)) => {
-                    let own = Type::Fn(Box::new(f.without_data(*data)));
-                    ty.as_closure().map_or(own.clone(), |(mutable, _)| Type::make_ref(mutable, own))
+                    let f = Type::Fn(Box::new(f.without_data(*data)));
+                    ty.as_closure().map_or(own(f.clone()), |(mutable, _)| Type::make_ref(mutable, f))
                 }
-                (_, Some(f)) => Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() })),
-                (_, None) => ty,
+                (_, Some(f)) => own(Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }))),
+                (_, None) => ty.clone(),
             };
             (name, ty, span)
         };
@@ -219,11 +231,15 @@ impl<'a> FnChecker<'a> {
         all.map(|(arg, (i, _))| (&arg.value, sig.params[*i].0.clone())).collect()
     }
 
-    /// Reports the first variable from outside that a closure for C uses. This comes before the closure is checked, because
-    /// the other rules for closures say nothing about C.
-    pub(super) fn closure_uses_outside(&mut self, sig: &FnSig, args: &'a [CallArg]) -> bool {
+    /// Reports a `none` for a function that has to be there, and the first variable from outside that a closure for C uses.
+    /// This comes before the arguments are checked, because the other rules say nothing about C.
+    pub(super) fn cant_go_to_c(&mut self, sig: &FnSig, args: &'a [CallArg]) -> bool {
         let mut found = Vec::new();
         for (arg, function) in self.only_addresses(sig, args) {
+            let wanted = sig.params.iter().find(|(name, ..)| *name == function).map(|(_, ty, _)| ty);
+            if let (ExprKind::Literal(Literal::None), Some(f)) = (&arg.kind, wanted.and_then(Type::as_fn)) {
+                found.push(cant_be_none(arg.span, &function, f));
+            }
             let ExprKind::Closure(closure) = &arg.kind else { continue };
             let mut names: Vec<&str> = Vec::new();
             in_block(&closure.body, &mut |node| match node {
@@ -256,7 +272,7 @@ impl<'a> FnChecker<'a> {
                 if let Some(first) = along.and_then(|along| along.taken.first()) {
                     self.report(uses_outside(&first.name, first.place.span, &function));
                 }
-            } else if !self.is_function_name(arg) {
+            } else if !matches!(arg.kind, ExprKind::Literal(Literal::None)) && !self.is_function_name(arg) {
                 let found = Diagnostic::error("C can only get a function that is written here by its name", arg.span)
                     .with_code("c-function")
                     .with_note("C gets an address, which has to be known when the program is built")
