@@ -7,6 +7,7 @@
 mod ask;
 mod callbacks;
 mod compare;
+mod layouts;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -307,6 +308,8 @@ struct Kept {
 /// What clang has just made, before it is in the cache.
 struct Compiled {
     object: Temporary,
+    /// Its warnings.
+    said: String,
     read: FilesRead,
     /// Nothing if it is only for this build.
     list: Option<String>,
@@ -423,8 +426,9 @@ impl Object {
         }
         let started = SystemTime::now();
         let done = clang.arg("-c").arg(source).arg("-o").arg(&object.0).output().map_err(|err| clang_not_run(&err))?;
+        let said = String::from_utf8_lossy(&done.stderr).into_owned();
         if !done.status.success() {
-            return Ok(Err(String::from_utf8_lossy(&done.stderr).into_owned()));
+            return Ok(Err(said));
         }
         let rule = fs::read_to_string(&rule.0).ok();
         let mut files = files_read(rule.as_deref().unwrap_or_default());
@@ -438,12 +442,12 @@ impl Object {
             let about = about.filter(|about| about.changed_any < started || about.changed_any > now);
             (file, about.map(|about| about.text))
         });
-        Ok(Ok(Compiled { object, read: read.collect(), list }))
+        Ok(Ok(Compiled { object, said, read: read.collect(), list }))
     }
 
     /// Puts it into the cache, for the next builds or only for this one.
     fn keep(&self, made: Compiled) -> Result<Kept, String> {
-        let Compiled { object, read, list } = made;
+        let Compiled { object, read, list, .. } = made;
         let failed = |err| not_written(&self.start, &err);
         let path = match list {
             Some(list) => {

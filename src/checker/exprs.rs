@@ -1808,7 +1808,9 @@ impl<'a> FnChecker<'a> {
             self.report(Diagnostic::error(message, *span).with_code("pattern-type"));
             return;
         }
-        if qualifier.is_some() || !bindings.is_empty() {
+        // `&&Shape` for example, where the name is one of `Shape`.
+        let is_enum = matches!(ty.behind_pointers(), Type::Enum(_));
+        if qualifier.is_some() || !bindings.is_empty() || is_enum {
             let message = format!("variant pattern `{}` cannot match non-enum type `{ty}`", name.name);
             self.report(Diagnostic::error(message, *span).with_code("pattern-type"));
             return;

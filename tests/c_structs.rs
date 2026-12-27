@@ -1,4 +1,4 @@
-//! Constants of C: their values come from the header, in every build.
+//! Constants and structs of C: the values and the places of the fields come from the header, in every build.
 
 use std::env;
 use std::fs;
@@ -16,6 +16,10 @@ const PROGRAM_OUT: &str = include_str!("c_structs/constants.txt");
 const LIMITS: &str = include_str!("c_structs/limits.kr");
 const WRONG: &str = include_str!("c_structs/wrong_constants.kr");
 const WRONG_OUT: &str = include_str!("c_structs/wrong_constants.txt");
+const STRUCTS_HEADER: &str = include_str!("c_structs/structs.h");
+/// Structs with fields of every type, in every place where a value can be. C reads and changes them.
+const STRUCTS: &str = include_str!("c_structs/structs.kr");
+const STRUCTS_OUT: &str = include_str!("c_structs/structs.txt");
 
 /// A new folder with programs, which is removed at the end.
 struct Folder(PathBuf);
@@ -211,6 +215,94 @@ test "green" {
     assert!(out.contains("1 passed"), "{out}");
 }
 
+#[test]
+fn structs_have_the_same_places_as_in_c() {
+    let folder = Folder::new(&[("structs.h", STRUCTS_HEADER), ("main.kr", STRUCTS)]);
+    folder.write("parts.kr", &with_more_functions(STRUCTS));
+    std::thread::scope(|scope| {
+        for args in [["run", "--debug", "main.kr"], ["run", "--release", "main.kr"], ["run", "--release", "parts.kr"]] {
+            let folder = &folder;
+            scope.spawn(move || assert_eq!(folder.run(&args), STRUCTS_OUT, "{args:?}"));
+        }
+    });
+    assert!(folder.run(&["lint", "main.kr"]).contains("no problems"));
+}
+
+/// Each struct that isn't as in the header is named, with all of its wrong fields.
+#[test]
+fn wrong_structs_say_what_c_has() {
+    for (name, header, program, want) in [
+        (
+            "wrong_structs.h",
+            include_str!("c_structs/wrong_structs.h"),
+            include_str!("c_structs/wrong_structs.kr"),
+            include_str!("c_structs/wrong_structs.txt"),
+        ),
+        ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_structs.kr"), include_str!("c_structs/refused_structs.txt")),
+        ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_uses.kr"), include_str!("c_structs/refused_uses.txt")),
+    ] {
+        let folder = Folder::new(&[(name, header), ("main.kr", program)]);
+        assert_eq!(folder.error(&["build", "main.kr"]), want);
+    }
+}
+
+/// The places are in the program, so old ones would stay wrong.
+#[test]
+fn a_new_order_in_the_header_is_seen() {
+    let program = r#"extern "C" from "pair.h" {
+    struct pair { a: i32, b: i64 }
+    fn sum(p: *pair) -> i64
+}
+
+fn main() {
+    print(sum(&pair(a: 1, b: 2)))
+}
+"#;
+    let header = |fields: &str| {
+        format!("typedef struct {{ {fields} }} pair;\nstatic inline long long sum(const pair *p) {{ return p->a * 10 + p->b; }}\n")
+    };
+    let folder = Folder::new(&[("main.kr", program), ("pair.h", &header("int a; long long b;"))]);
+    let run = || folder.run(&["run", "main.kr"]);
+    assert_eq!(run(), "12\n");
+    folder.write("pair.h", &header("long long b; int a;"));
+    assert_eq!(run(), "12\n");
+    folder.write("pair.h", &header("long long b; int a, c;"));
+    let error = folder.error(&["build", "main.kr"]);
+    assert!(error.contains("`pair` has more fields in C: `c`"), "{error}");
+}
+
+/// What was built before doesn't count for another declaration. The header is old, so the cache trusts it.
+#[test]
+fn a_wrong_declaration_is_seen_after_a_right_one() {
+    let header = "#define MOST 70000\ntypedef struct { int a; float b; } pair;\nstatic inline int first(const pair *p) { return p->a; }\n";
+    let folder = Folder::new(&[("old.h", header)]);
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(folder.0.join("old.h")).expect("the header is there");
+    file.set_modified(long_ago).expect("a new time");
+    let write = |constant: &str, fields: &str, values: &str| {
+        let block = format!("    const MOST: {constant}\n    struct pair {{ {fields} }}\n    fn first(p: *pair) -> i32\n");
+        let main = format!("fn main() {{ print(MOST, first(&pair({values}))) }}\n");
+        folder.write("main.kr", &format!("extern \"C\" from \"old.h\" {{\n{block}}}\n{main}"));
+    };
+    let right = || {
+        write("i32", "a: i32, b: f32", "a: 5, b: 1.0");
+        assert_eq!(folder.run(&["run", "main.kr"]), "70000 5\n");
+    };
+    for (constant, fields, values, want) in [
+        ("u16", "a: i32, b: f32", "a: 5, b: 1.0", "doesn't fit in `u16`"),
+        ("i32", "a: u32, b: f32", "a: 5, b: 1.0", "write `a: i32`"),
+        ("i32", "b: i32, a: f32", "a: 5.0, b: 1", "write `a: i32`"),
+        ("i32", "a: i32, b: f32, c: i32", "a: 5, b: 1.0, c: 1", "`pair` has no field `c` in C"),
+        ("i32", "a: i32", "a: 5", "`pair` has more fields in C: `b`"),
+    ] {
+        right();
+        write(constant, fields, values);
+        let error = folder.error(&["build", "main.kr"]);
+        assert!(error.contains(want), "{fields}: {error}");
+    }
+    right();
+}
+
 /// A `clang` that writes down what it compiles, and can run a script before or after that.
 const CLANG: &str = r#"#!/bin/sh
 PATH="${PATH#*:}"
@@ -310,7 +402,7 @@ fn the_cache_keeps_the_answers_until_something_changes() {
 #[test]
 fn all_parts_come_from_the_same_header() {
     let changed = "error: `n.h` changed while the program was built\nhelp: build it again\n";
-    let new_number = "error: the constants in \"n.h\" have changed\nhelp: build it again, and Kraken asks clang for the new values\n";
+    let new_number = "error: \"n.h\" has other constants or structs now\nhelp: build it again, and Kraken asks clang for the new ones\n";
     let header = number_header(2);
     let change = format!("cat > new.h <<'END'\n{header}END\nmv new.h n.h\n");
     let cases = [
@@ -343,17 +435,19 @@ fn all_parts_come_from_the_same_header() {
     });
 }
 
-/// `__LINE__` is another number in each C file. That isn't a change of the header.
+/// `__LINE__` is another number in each C file, and `__TIME__` is another text a second later. The header is the same.
 #[test]
 fn a_constant_can_depend_on_its_place() {
-    let header = "#define PLACE __LINE__\n#define FILE_NAME __FILE__\nstatic inline int one(void) { return 1; }\n";
+    let header = "#define PLACE __LINE__\n#define FILE_NAME __FILE__\n#define MADE __TIME__\nstatic inline int one(void) { return 1; }\n";
     let program = r#"extern "C" from "place.h" {
     const PLACE: i32
     const FILE_NAME: &str
+    const MADE: &str
     fn one() -> i32
 }
-fn main() { print(PLACE > 0, FILE_NAME, one()) }
+fn main() { print(PLACE > 0, FILE_NAME, MADE.len(), one()) }
 "#;
-    let folder = Folder::new(&[("place.h", header), ("main.kr", program)]);
-    assert_eq!(folder.run(&["run", "main.kr"]), "true kraken.c 1\n");
+    let later = ("before-functions", "sleep 1.1");
+    let folder = with_number(&number_header(1), &[("place.h", header), ("place.kr", program), later]);
+    assert_eq!(folder.run_counted(&["place.kr"]).0, "true kraken.c 8 1\n");
 }
