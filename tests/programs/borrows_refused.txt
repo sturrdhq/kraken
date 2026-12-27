@@ -8185,7 +8185,7 @@ fn main() {
     q.c = str("a new text that is long enough for the heap")
     print(q.t)
 }
-//> cannot store a borrow of `x` into `x` itself
+//> cannot use `x.p` while it is mutably borrowed
 
 === what strip_prefix gives belongs to the text
 fn main() {
