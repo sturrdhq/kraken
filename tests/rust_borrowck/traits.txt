@@ -106,6 +106,39 @@ fn main() {
 }
 //> 7
 
+=== own/made-by-call.rs
+# Not one of Rust's tests. A value that another call made from a local one goes into a list of `T`: it is a new value, so it may.
+# A list with pointers to the local one may not. Rust gives E0597.
+trait Shape { fn area(&self) -> int }
+impl Shape for int { fn area(&self) -> int { return *self } }
+
+fn none_of[T](x: &T) -> [T] { return [] }
+fn refs_of[T](x: &T) -> [&T] { return [x] }
+fn add[T](all: &mut [T] from more, more: [T]) { all.append(more) }
+
+fn both[T: Shape](all: &mut [T] from xs, xs: [T]) {
+    let mine = xs
+    add(all, none_of(&mine[0]))
+    add(all, mine)
+}
+
+fn keep[T: Shape](all: &mut [&T] from xs, xs: &[T], more: [T]) {
+    let mine = more
+    add(all, refs_of(&mine[0]))        //! E0597 `keep` stores a borrow from `more` in `all` | `add[&T]` may store a shorter-lived borrow into `all`
+    add(all, refs_of(&xs[0]))          //+
+    print(mine[0].area())
+}
+
+fn main() {
+    let mut all = [1]
+    both(&mut all, [2, 3])
+    let mut kept: [&int] = []
+    keep(&mut kept, &all, [4])
+    print(all, *kept[0])
+}
+//> 4
+//> [1, 2, 3] 1
+
 === error-codes/E0185.rs
 # Kraken has functions in a trait without `self` in a later step, so the trait has the `&self` here and the `impl` has none.
 trait Foo { fn foo(&self) }

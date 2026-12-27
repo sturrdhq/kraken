@@ -17,7 +17,8 @@ Some calls go through a generic function that takes every type with the trait. I
   calls the trait's function directly, as `Zt0.put(..)`, or as a value, `Zz.put` or `Zt0.put`. And a value that is given away goes in a
   `struct Zw0[Zz: Zt0] { z: Zz }` first, which has the trait only for such types: `impl Zt0 for Zw0[Zz: Zt0] { .. }`.
 - With one mistake in each generic function, each needs an error of its own, although nobody calls it: something that the limit doesn't give, or
-  a trait that doesn't exist. So does each call with a type that doesn't have the trait.
+  a trait that doesn't exist. So does each call with a type that doesn't have the trait, or only one of two, or a struct with such a type in it.
+  And so does the function without its `from`, or with a `&` for a `&mut`.
 - With one mistake in the signature of the trait, each `impl` needs an error of its own: another number of parameters, another type, another
   kind of `self`, another error, a function too many or too few, or a second `impl` for the same type.
 
@@ -31,7 +32,6 @@ from jobs import JOBS
 from storefuzz import build_and_run
 
 VERSIONS = 3
-KNOWS_LIMITS = False   # does the compiler know `[T: Shape]`? Without that, a `T` can be used in any way, and the function looks the same
 SOURCES = {**shiftfuzz.SOURCES, 'jump': None, 'let': None}
 WORD = re.compile(r'f"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|//.*|[A-Za-z_]\w*')
 # The language itself calls these, or decides something by them.
@@ -152,7 +152,7 @@ class Version:
             for f in group: by_type[f.type].append(f)
             for x in by_type.values(): blocks[r.choice(places)].append(('impl', zt, x))
             if any(z == zt for z, _ in self.limited): blocks[r.choice(places)].append(('limit', zt, group))
-            if any(z == zt for z, _ in self.wrapped): blocks[r.choice(places)].append(('wrap', zt, group))
+            if any(z == zt for z, _ in self.wrapped) or lost and not methods and r.random() < .5: blocks[r.choice(places)].append(('wrap', zt, group))
         i = 0
         for p in sorted({*blocks, *(a for a, *_ in cut), len(t)}):
             if p < i: raise ValueError('a block inside of a function')
@@ -234,7 +234,11 @@ class Version:
             names.append(name); s = self.mistake(g, name) if wrong else g.signature(name); self.put(s + ('' if g is group[-1] else '; '), g.start)
         self.put(' }\n', f.start)
 
+    def new_line(self, src):
+        if self.out and not self.out[-1].endswith('\n'): self.put('\n', src)
+
     def limit(self, zt, group, wrong):
+        self.new_line(group[0].start)
         for (z, name), f in self.limited.items():
             if z != zt: continue
             kind, _, more = f.self_.partition(' from '); me = lambda s: re.sub(r'\bself\b', 'zme', s); sig = ', '.join([f'zme: {kind.replace("self", "Zz")}' + (f' from {me(more)}' if more else ''), *(me(re.sub(r'( from .*)?$', lambda m: me(m[0]), x, count=1)) for x in f.rest)])
@@ -246,12 +250,23 @@ class Version:
                 known = f'Zz.{name}' if way < .85 else f'{zt}.{name}'; typed = '' if way < .85 else f': fn({sig})' + (f' {me(f.after)}' if f.after else '')
                 body = f'let zf{typed} = {known}; {ret}{fails}zf({", ".join(["zme", *names])})'
             limit = zt + (f' + {self.both[z, name]}' if (z, name) in self.both else '')
+            if self.lost is not None and ' from ' in ' '.join([f.self_, *f.rest]):
+                # Without the `from` at a parameter, nobody can store there what the trait's function stores.
+                bare = ', '.join(x.split(' from ')[0] for x in [f'zme: {kind.replace("self", "Zz")}', *f.rest]); self.put(f'fn zn_{name}[Zz: {limit}]({bare}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zn_{name}[', 'no `from`'))
+            if self.lost is not None and kind == '&mut self':
+                self.put(f'fn zm_{name}[Zz: {limit}]({sig.replace("zme: &mut Zz", "zme: &Zz", 1)}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.lost.append((f'fn zm_{name}[', 'a `&` for a `&mut`'))
             if self.lost is not None: limit, body = self.lose(zt, name, limit, body)
-            a = self.size; self.put(f'fn zl_{name}[Zz{f": {limit}" if KNOWS_LIMITS else ""}]({sig}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.extra.append((a, self.size))
+            a = self.size; self.put(f'fn zl_{name}[Zz: {limit}]({sig}){f" {me(f.after)}" if f.after else ""} {{ {body} }}\n', f.start); self.extra.append((a, self.size))
         if self.lost is not None:
             # A call with a type that doesn't have the trait.
             f = group[0]; have = {g.type for g in group}; v = self.r.choice([v for v, ty in (('[1]', '[int]'), ('true', 'bool'), ("'c'", 'char'), ('"text"', '&str'), ('&5', '&int'), ('Zn(n: 1)', 'Zn'), ('2.5', 'float')) if ty not in have])
             self.put(f'fn zb_{zt[2:]}[Zz: {zt}](zx: &Zz) {{ }}\nfn zc_{zt[2:]}() {{ let zy = {v}; zb_{zt[2:]}(&zy) }}\n', f.start); self.lost.append((f'fn zc_{zt[2:]}(', f'a call with {v}'))
+            # A type that has only one of two traits.
+            one = [(g, z) for g in group if '[' not in g.target and g.target != 'str' for z, gs in self.groups.items() if all(g.type != h.type for h in gs)]
+            if one:
+                g, z = self.r.choice(one); k = zt[2:]; two = ' + '.join(self.r.sample([zt, z], 2)); struct = self.r.random() < .4
+                self.put((f'struct Zs{k}[Zz: {two}] {{ z: [Zz] }}\nfn ze_{k}(zy: Zs{k}[{g.target}]) {{ }}\n' if struct else f'fn zd_{k}[Zz: {two}](zx: &Zz) {{ }}\nfn ze_{k}(zy: &{g.target}) {{ zd_{k}(zy) }}\n'), f.start)
+                self.lost.append((f'fn ze_{k}(', 'one of two traits' + ', in a struct' * struct))
 
     def lose(self, zt, name, limit, body):
         """Something that the limit doesn't give, in front of the rest."""
@@ -265,13 +280,15 @@ class Version:
 
     def wrap(self, zt, group, wrong):
         """A struct with a limit, and the trait for it."""
-        f = group[0]; k = zt[2:]; a = self.size; self.put(f'struct Zw{k}[Zz: {zt}] {{ z: Zz }}\nimpl {zt} for Zw{k}[Zz: {zt}] {{\n', f.start); done = set()
+        f = group[0]; k = zt[2:]; self.new_line(f.start); a = self.size; free = self.lost is not None or self.r.random() < .5; self.put(f'struct Zw{k}[Zz{"" if free else f": {zt}"}] {{ z: Zz }}\nimpl {zt} for Zw{k}[Zz: {zt}] {{\n', f.start); done = set()
         for g in group:
             name = self.moved[g.name][2]
             if name in done: continue
             done.add(name); fails = 'try ' if re.search(r'(?:^| )fails ', g.after) else ''; ret = 'return ' if g.after.startswith('->') else ''
             self.put(f'    {g.signature(name)} {{ {ret}{fails}self.z.{name}({", ".join(x.split(":")[0].removeprefix("mut ") for x in g.rest)}) }}\n', g.start)
         self.put('}\n', f.start); self.extra.append((a, self.size))
+        if self.lost is not None:   # the struct can have anything in it, but then it doesn't have the trait
+            self.put(f'fn zg_{k}[Zz: {zt}](zx: &Zz) {{ }}\nfn zh_{k}() {{ let zy = Zw{k}(z: Zn(n: 1)); zg_{k}(&zy) }}\n', f.start); self.lost.append((f'fn zh_{k}(', 'a struct with a value that lacks the trait'))
 
     def impl(self, zt, group, wrong):
         f = group[0]; twice = wrong and self.r.random() < .1
@@ -401,20 +418,18 @@ def one(K, D, seed, source, methods):
             a = v.t.count('\n', 0, x.start) + 1
             if a in places or a + 1 in places and x.owner: n['wrong'] += 1; n['wrong: ' + re.sub(r'`.*?`', '`..`', x.how)] += 1
             else: bad.append(f'{seed} ACCEPTED an `impl` that doesn\'t fit ({x.how}): `{x.name}` in {g}')
-        if KNOWS_LIMITS:
-            v = Version(t2 if good else t, r, limits=1, lost=True); g = f'{f}_lost.kr'; got, wrong = answer(K, g, v.text + 'struct Zn { n: int }\n', v.names)
-            if wrong: return n, bad + [f'{seed} {wrong}'], seen
-            lines = v.text.split('\n'); places = [lines[l - 1] for l, _, _ in got if l <= len(lines)]
-            for start, how in v.lost:
-                if any(x.startswith(start) for x in places): n['lost'] += 1; n['lost: ' + how] += 1
-                else: bad.append(f'{seed} ACCEPTED a use without a limit for it ({how}): `{start}..` in {g}')
+        v = Version(t2 if good else t, r, limits=1, lost=True); g = f'{f}_lost.kr'; got, wrong = answer(K, g, v.text + 'struct Zn { n: int }\n', v.names)
+        if wrong: return n, bad + [f'{seed} {wrong}'], seen
+        lines = v.text.split('\n'); places = [lines[l - 1] for l, _, _ in got if l <= len(lines)]
+        for start, how in v.lost:
+            if any(x.startswith(start) for x in places): n['lost'] += 1; n['lost: ' + how] += 1
+            else: bad.append(f'{seed} ACCEPTED a use without a limit for it ({how}): `{start}..` in {g}')
     if not bad: os.remove(f + '.kr')
     return n, bad, seen
 
 
 if __name__ == '__main__':
     K = os.path.abspath(sys.argv[1]); D = os.path.abspath(sys.argv[2]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); os.makedirs(D, exist_ok=True)
-    KNOWS_LIMITS = answer(K, f'{D}/limits.kr', 'trait Z { fn f(&self) -> int }\nfn g[T: Z](x: &T) -> int { return x.f() }\nfn main() { }\n', ())[0] == []
     with cf.ThreadPoolExecutor(JOBS) as pool: results = list(pool.map(lambda x: one(K, D, *x, '-m' in sys.argv), [(s, k) for s in range(SEED, SEED + COUNT) for k in SOURCES]))
     n = sum((x for x, _, _ in results), collections.Counter()); bad = [b for _, bs, _ in results for b in bs]
     for b in bad: print(b)
