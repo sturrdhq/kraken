@@ -276,7 +276,7 @@ typedef enum KrChannelResult {
     KR_CHANNEL_TIMED_OUT,
 } KrChannelResult;
 
-KR_UNUSED static KrChannel* kr_channel_new(size_t most, size_t size) {
+KR_UNUSED KR_KEEPS_CALLER static KrChannel* kr_channel_new(size_t most, size_t size) {
     if (most == 0) kr_panic("a channel needs room for at least one value");
     KrChannel* c = (KrChannel*)kr_xmalloc(sizeof(KrChannel));
     memset(c, 0, sizeof(*c));
@@ -672,7 +672,7 @@ KR_UNUSED static int kr_select_in(KrSelectCase* s, KrCase* cases, size_t n, int6
  * with less than 0 there is no limit. A closed channel is also ready, and then `result`
  * is KR_CHANNEL_CLOSED. Only if it is KR_CHANNEL_OK, a value has moved, and only that of
  * this case. The same channel can be there more than once. */
-KR_UNUSED static int kr_select(KrCase* cases, size_t n, int64_t timeout_ms, KrChannelResult* result) {
+KR_UNUSED KR_KEEPS_CALLER static int kr_select(KrCase* cases, size_t n, int64_t timeout_ms, KrChannelResult* result) {
     if (n == 0 && timeout_ms < 0) kr_panic("a `select` without channels would wait forever");
     if (n > INT32_MAX / 4) kr_fatal("out of memory");
     KrSelectCase small[KR_SELECT_SMALL];
