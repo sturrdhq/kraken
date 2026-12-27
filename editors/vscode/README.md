@@ -36,6 +36,9 @@ changed since the last commit, add this to your settings:
 
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, set `kraken.path`.
 
+After `kraken` was installed again, the editor uses the new version by itself a few seconds later, also
+for files that aren't saved. If that isn't possible, a message says so. Then run "Kraken: Restart Language Server".
+
 To build and install it from this folder:
 
 ```sh
