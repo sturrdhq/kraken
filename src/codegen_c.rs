@@ -6848,7 +6848,9 @@ impl<'a> CGenerator<'a> {
             let c_type = |ty: &Type| if ty.as_fn().is_some() { "void*".to_string() } else { self.c_type(ty) };
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| c_type(ty)).collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
-            let result = self.c_type(&sig.return_type);
+            // Whatever C gives as a `bool`, the call makes it 0 or 1.
+            let is_bool = sig.return_type == Type::Bool;
+            let result = if is_bool { "uint8_t".to_string() } else { self.c_type(&sig.return_type) };
             // A function that C calls can crash, and the list then names who called C.
             let calls_back = sig.params.iter().any(|(_, ty, _)| ty.as_fn().is_some());
             let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
