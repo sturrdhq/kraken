@@ -1247,7 +1247,6 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
-        let mut env = env;
         if let Some(made) = Made::of(template).filter(|_| !self.alone) {
             self.make_body(made, &mut decl, &mut env);
             self.registry.made.insert(key.clone());

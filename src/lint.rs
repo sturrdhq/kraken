@@ -1706,7 +1706,7 @@ fn all() -> int fails str {
 
         // The function in the trait can leave a parameter to the `impl`s, and those have to use its name.
         let src = "trait Shape { fn area(&self, by: int) -> int { return 1 } }\nimpl Shape for int {}\nimpl Shape for bool { fn area(&self, by: int) -> int { return by } }\nfn main() { print(1.area(2)) }";
-        assert_eq!(found(src), [("", String::new()); 0]);
+        assert!(found(src).is_empty());
     }
 
     #[test]
