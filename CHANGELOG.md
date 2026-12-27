@@ -8,6 +8,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Libraries in a folder**: `colors = { path = "../colors" }` under `[dependencies]` in `kraken.toml`, then `import "colors"` and `import "colors/names"`. A library is a folder with a `kraken.toml` and code in `src`, but no `main.kr`. It says which Kraken it needs with `kraken = "0.3"` in `[package]`, and can need other libraries. Two libraries with the same name behind other ones don't get in each other's way. For now, a library can't use C, and a link in its `src` is an error. `kraken check`, `test`, `lint` and `fmt` work in its own folder.
+- **`kraken = "0.3"`** in `[package]` also works in a program: an older Kraken then stops with a message that says which one is needed.
+
 ## 0.3.0
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
