@@ -111,8 +111,6 @@ impl From[Missing] for A {
     fn from(error: Missing) -> Self { return A(a: 1) }
 }
 
-trait Into[X] { fn into(self) -> X }
-
 fn main() { print(1) }
 //> main.kr:31:11 a type parameter can't stand in the brackets of `From` yet
 //> main.kr:11:1 there are two `impl From[i64] for A`
@@ -123,10 +121,16 @@ fn main() { print(1) }
 //> main.kr:29:6 the trait `From` needs one type in brackets
 //> main.kr:43:1 `from` of the trait `From[f64]` is missing in this `impl`
 //> main.kr:46:20 cannot find type `Missing`
-//> main.kr:49:12 a trait can't have type parameters yet
 //> main.kr:45:11 cannot find type `Missing`
 //> main.kr:36:13 `from` doesn't fit the trait `From[bool]`: `error` is `char`, but the trait says `bool`
 //> main.kr:40:13 `from` doesn't fit the trait `From[char]`: the trait calls this parameter `error`
+
+=== own_trait_with_a_type_parameter
+--- main.kr
+trait Into[X] { fn into(self) -> X }
+
+fn main() { print(1) }
+//> main.kr:1:12 a trait can't have type parameters yet
 
 === an_error_that_keeps_a_pointer
 --- main.kr
