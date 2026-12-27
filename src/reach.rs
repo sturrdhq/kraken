@@ -546,7 +546,8 @@ mod tests {
             | "truncate" | "ftruncate" | "mkdir" | "mkdirat" | "mkdtemp" | "mkstemp" | "tmpfile" | "mkfifo" | "mknod" | "rmdir"
             | "remove" | "rename" | "renameat" | "link" | "linkat" | "symlink" | "symlinkat" | "unlink" | "unlinkat" | "utime"
             | "utimes" | "utimensat" | "futimens" | "copyfile" | "clonefile" | "sqlite3_open" | "sqlite3_open_v2"
-            | "sqlite3_exec" | "sqlite3_prepare_v2" | "sqlite3_prepare_v3" | "sqlite3_step" | "sqlite3_load_extension" => {
+            | "sqlite3_exec" | "sqlite3_prepare_v2" | "sqlite3_prepare_v3" | "sqlite3_step" | "sqlite3_load_extension"
+            | "X509_STORE_load_locations" => {
                 Kind::Files
             }
             "socket" | "socketpair" | "connect" | "bind" | "listen" | "accept" | "accept4" | "getaddrinfo" | "gethostbyname"
@@ -602,24 +603,28 @@ mod tests {
     /// The other functions of the system that the runtime uses. They only work with something that is open already, or
     /// with memory, threads, time and errors.
     const HARMLESS: &str = "
-        __darwin_check_fd_set_overflow __error __gcc_personality_v0 __memcpy_chk __memmove_chk __memset_chk
-        __snprintf_chk __srget __stderrp __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort
-        arc4random_buf ASN1_STRING_get0_data ASN1_STRING_length BIO_clear_retry_flags BIO_free BIO_get_data
+        __darwin_check_fd_set_overflow __errno_location __error __gcc_personality_v0 __isoc23_strtoll
+        __isoc23_strtoull __memcpy_chk __memmove_chk __memset_chk __sched_cpucount __snprintf_chk __srget __stderrp
+        __stdinp __stdoutp __swbuf _exit _longjmp _setjmp _tlv_atexit abort acos arc4random_buf asin
+        ASN1_STRING_get0_data ASN1_STRING_length atan atan2 atan2f BIO_clear_retry_flags BIO_free BIO_get_data
         BIO_get_new_index BIO_meth_new BIO_meth_set_ctrl BIO_meth_set_read BIO_meth_set_write BIO_new BIO_new_mem_buf
         BIO_set_data BIO_set_init BIO_set_retry_read BIO_set_retry_write calloc cbrt CFArrayAppendValue
         CFArrayCreateMutable CFDataCreate CFErrorGetCode CFRelease CFStringCreateWithCString clearerr clock_gettime
-        clock_gettime_nsec_np close closedir CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 ERR_clear_error ERR_get_error
-        ERR_peek_last_error EVP_PKEY_free exit fclose fcntl ferror fflush fgetc flockfile fprintf fread free
-        freeaddrinfo fseek fstat ftell funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getcwd
-        gethostname getpeername getpid getrlimit getsockname getsockopt hypot hypotf in6addr_any inet_ntop inet_pton
-        ioctl kCFTypeArrayCallBacks kevent kqueue lseek mach_task_self_ mach_vm_remap malloc memchr memcmp mmap
-        mprotect munmap nanosleep nextafter OPENSSL_sk_num OPENSSL_sk_value pause PEM_read_bio_PrivateKey
-        PEM_read_bio_X509 pipe poll posix_spawn_file_actions_addchdir_np posix_spawn_file_actions_adddup2
-        posix_spawn_file_actions_destroy posix_spawn_file_actions_init posix_spawnattr_destroy posix_spawnattr_init
-        posix_spawnattr_setflags posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask
-        qsort raise read realloc recv rewind sched_yield SecCertificateCreateWithData SecPolicyCreateSSL
-        SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetNetworkFetchAllowed send setrlimit
-        setsockopt setvbuf shutdown sigaction sigaltstack signal sqlite3_bind_blob64 sqlite3_bind_double
+        clock_gettime_nsec_np close closedir cos cosf cosh CRYPTO_BUFFER_data CRYPTO_BUFFER_len dup2 epoll_create1
+        epoll_ctl epoll_wait ERR_clear_error ERR_get_error ERR_peek_last_error eventfd EVP_PKEY_free exit exp exp2
+        expf fclose fcntl ferror fflush fgetc flockfile fmod fprintf fread free freeaddrinfo fseek fstat ftell
+        funlockfile fwrite GENERAL_NAME_get0_value GENERAL_NAMES_free getauxval getc_unlocked getcwd gethostname
+        getpeername getpid getrandom getrlimit getsockname getsockopt htonl htons hypot hypotf in6addr_any inet_ntop
+        inet_pton ioctl kCFTypeArrayCallBacks kevent kqueue log log10 log2 logf lseek mach_task_self_ mach_vm_remap
+        madvise malloc memchr memcmp mmap mprotect munmap nanosleep nextafter ntohs OPENSSL_sk_num OPENSSL_sk_value
+        pause PEM_read_bio_PrivateKey PEM_read_bio_X509 pipe pipe2 poll posix_spawn_file_actions_addchdir_np
+        posix_spawn_file_actions_addclosefrom_np posix_spawn_file_actions_adddup2 posix_spawn_file_actions_destroy
+        posix_spawn_file_actions_init posix_spawnattr_destroy posix_spawnattr_init posix_spawnattr_setflags
+        posix_spawnattr_setpgroup posix_spawnattr_setsigdefault posix_spawnattr_setsigmask pow powf qsort raise read
+        realloc recv rewind sched_getaffinity sched_yield SecCertificateCreateWithData SecPolicyCreateSSL
+        SecTrustCreateWithCertificates SecTrustEvaluateWithError SecTrustSetNetworkFetchAllowed send setpgid setrlimit
+        setsockopt setvbuf shutdown sigaction sigaddset sigaltstack sigdelset sigemptyset sigfillset sigismember
+        signal sigpending sigprocmask sigtimedwait sin sinf sinh snprintf sqlite3_bind_blob64 sqlite3_bind_double
         sqlite3_bind_int64 sqlite3_bind_null sqlite3_bind_parameter_count sqlite3_bind_parameter_index
         sqlite3_bind_text64 sqlite3_busy_timeout sqlite3_changes64 sqlite3_clear_bindings sqlite3_close
         sqlite3_column_blob sqlite3_column_bytes sqlite3_column_count sqlite3_column_double sqlite3_column_int64
@@ -633,9 +638,10 @@ mod tests {
         SSL_CTX_use_certificate SSL_CTX_use_PrivateKey SSL_free SSL_get0_alpn_selected SSL_get0_param
         SSL_get0_peer_certificates SSL_get_error SSL_get_rbio SSL_get_servername SSL_get_verify_result SSL_new
         SSL_peek SSL_set1_host SSL_set_accept_state SSL_set_alpn_protos SSL_set_bio SSL_set_connect_state
-        SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown strchr strcmp strerror_r strlen strrchr sysconf
-        sysctlbyname TLS_client_method TLS_server_method waitid waitpid write X509_free X509_get_ext_d2i
-        X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags X509_VERIFY_PARAM_set_hostflags
+        SSL_set_SSL_CTX SSL_set_tlsext_host_name SSL_shutdown stderr stdin stdout strchr strcmp strerror_r strlen
+        strncmp strrchr syscall sysconf sysctlbyname tan tanf tanh TLS_client_method TLS_server_method waitid waitpid
+        write X509_free X509_get_ext_d2i X509_STORE_add_cert X509_VERIFY_PARAM_set1_ip X509_VERIFY_PARAM_set_flags
+        X509_VERIFY_PARAM_set_hostflags
     ";
 
     fn is_harmless(function: &str) -> bool {
@@ -680,7 +686,8 @@ mod tests {
         let (program, registry, errors) = project.check();
         assert!(errors.is_empty(), "{errors:?}");
         let module = ir::lower(&program, &registry);
-        let uses = uses_in_c(&codegen_c::emit_c(&module, &registry));
+        let code = codegen_c::emit_c(&module, &registry);
+        let uses = uses_in_c(&code);
         let gone: Vec<&str> = ABOUT_THE_SYSTEM.into_iter().filter(|name| !uses.contains_key(*name)).collect();
         assert!(gone.is_empty(), "these functions have another name now: {gone:?}");
         let mut in_c: BTreeMap<String, BTreeSet<Kind>> = BTreeMap::new();
@@ -698,6 +705,11 @@ mod tests {
         let is_unknown = |name: &&str| !uses.contains_key(*name) && by_system(name).is_none() && !is_harmless(name);
         let unknown: Vec<&str> = called.into_iter().filter(is_unknown).collect();
         assert!(unknown.is_empty(), "is one of these for files, the network or programs? {unknown:?}");
+        // With this function, a number says what the system does, and none of these numbers is for one of the kinds.
+        for call in code.split("syscall(").skip(1) {
+            let known = ["SYS_close_range,", "SYS_rt_sigaction,"].iter().any(|number| call.starts_with(number));
+            assert!(known, "is this for files, the network or programs? syscall({}", call.lines().next().unwrap_or(""));
+        }
 
         let (_, items, errors) = names::join_with_names(&project, false);
         assert!(errors.is_empty(), "{errors:?}");
