@@ -8163,3 +8163,26 @@ fn main() {
     print(q.t)
 }
 //> cannot mutably borrow `q` while it is mutably borrowed
+
+=== a pointer goes into the other field and comes back, in a function that passes both on
+struct Text { t: &str, c: str }
+
+struct K { p: &mut Text, l: &mut [&str] }
+
+fn into(x: K) { x.l.push(&x.p.c) }
+
+fn back(x: K) { x.p.t = x.l[x.l.len() - 1] }
+
+fn both(x: K) {
+    into(K(p: &mut *x.p, l: &mut *x.l))
+    back(K(p: &mut *x.p, l: &mut *x.l))
+}
+
+fn main() {
+    let mut q = Text(t: "t", c: str("an old text that is long enough for the heap"))
+    let mut m: [&str] = ["m"]
+    both(K(p: &mut q, l: &mut m))
+    q.c = str("a new text that is long enough for the heap")
+    print(q.t)
+}
+//> cannot store a borrow of `x` into `x` itself
