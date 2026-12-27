@@ -83,6 +83,37 @@ fn of<T: Copy>(sorted: &[(Number, T)], version: Number) -> impl Iterator<Item = 
 }
 
 impl ProgramChecker<'_> {
+    /// JSON in a generic function needs somebody who can see the private fields: the function itself, or one that
+    /// calls it with that type. Returns the errors for the calls in ordinary code where nobody does.
+    pub(super) fn check_private_in_json(&mut self, program: &Program, calls: &mut Calls) -> Vec<Diagnostic> {
+        let all = std::mem::take(&mut self.private_in_json);
+        if all.is_empty() {
+            return Vec::new();
+        }
+        calls.sort();
+        let versions: HashMap<Number, &String> = self.registry.written_from.keys().map(|key| (number(key), key)).collect();
+        let functions = program.items.iter().flat_map(Item::functions);
+        let functions: Vec<(Span, String)> = functions.map(|f| (f.span, f.key())).collect();
+        let mut found: Vec<Diagnostic> = Vec::new();
+        for (version, private) in all {
+            let sees = |user: &str| !self.registry.is_private(user, &private.owner, &private.field, false);
+            let first = number(&version);
+            let (mut seen, mut waiting) = (HashSet::from([first]), vec![first]);
+            while let Some(at) = waiting.pop() {
+                for call in of(&calls.by_user, at) {
+                    let caller = functions.iter().find(|(span, _)| span.start <= call.start && call.end <= span.end);
+                    // A test is in the module that has no name in front.
+                    if !sees(caller.map_or("", |(_, key)| key)) && !found.iter().any(|d| d.span == call) {
+                        found.push(private.error(&self.registry, call));
+                    }
+                }
+                let callers = of(&calls.inside, at).filter(|caller| seen.insert(*caller));
+                waiting.extend(callers.filter(|caller| !versions.get(caller).is_some_and(|key| sees(key))));
+            }
+        }
+        found
+    }
+
     /// Adds the mistakes in versions. In the user's code, that is only one for each place. In the library, it is one
     /// for each message, with a mark at every call that leads to it.
     pub(super) fn add_version_mistakes(

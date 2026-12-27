@@ -677,10 +677,29 @@ fn main() fails str {
 //> type mismatch: expected `[u8]`, found `[i64]`
 
 === an_optional_that_can_fail_before_else
-fn read[T](text: &str) -> T fails str { fail str("no") }
+fn read[T](text: &str) -> T? fails str { fail str("no") }
 
 fn main() {
     let x: int? = read("5") else { return }
+    print(x)
+}
+//> ambiguous `else` on `i64? fails str`
+
+=== an_optional_of_an_optional_that_can_fail_before_else
+fn read[T](text: &str) -> T fails str { fail str("no") }
+
+fn main() {
+    let x: int?? = read("5") else { return }
+    print(x)
+}
+//> ambiguous `else` on `i64?? fails str`
+
+=== an_argument_that_is_optional_before_else
+fn same[T](x: T) -> T fails str { return x }
+
+fn main() {
+    let o: int? = 5
+    let x: int? = same(o) else { return }
     print(x)
 }
 //> ambiguous `else` on `i64? fails str`
@@ -690,3 +709,29 @@ struct Big[T] { xs: [T] }
 fn f[T](x: int) -> int { return x }
 fn main() { print(f[Big[xs]](1)) }
 //> cannot find type `xs`
+
+=== default_with_another_type_parameter
+fn f[A, B = [A]](a: A) -> B? { return none }
+fn main() { print(f(1)) }
+//> a default can't use a type parameter
+=== default_that_is_no_type
+fn f[T = Nope]() -> T? { return none }
+fn main() { print(f()) }
+//> cannot find type `Nope`
+=== default_that_does_not_fit
+struct A { x: int }
+struct B { x: int }
+fn make[T = A]() -> T? { return none }
+fn take(b: B) {}
+fn main() {
+    let a = make() else { return }
+    take(a)
+}
+//> type mismatch: expected `B`, found `A`
+=== default_with_the_type_of_the_owner
+struct Box[X] {
+    x: X
+    fn all[T = [X]](&self) -> T? { return none }
+}
+fn main() { print(Box(x: 5).all()) }
+//> a default can't use a type parameter

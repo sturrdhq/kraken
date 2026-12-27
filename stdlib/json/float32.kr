@@ -1,0 +1,76 @@
+/// The `f32` that is closest to the number `text`. `wide` is the closest `float`.
+///
+/// Rounding `wide` once more is only wrong if it is exactly in the middle between two `f32`, and the text is a
+/// little more or less than that. So only then the digits are compared.
+fn closest_f32(text: &str, wide: float) -> f32 {
+    let near = wide as f32
+    let above_all = 340282366920938463463374607431768211456.0
+    let size = near.is_finite() ? (near as float).abs() : above_all
+    let other = size + 2.0 * (wide.abs() - size)
+    if size == other || other != above_all && other as f32 as float != other { return near }
+    let order = compare_digits(text, wide.abs())
+    if order == 0 || order > 0 == (size > other) { return near }
+    return (wide < 0.0 ? -other : other) as f32
+}
+
+/// Whether the number `text` without its sign is less than `middle` (-1), the same (0) or more (1).
+fn compare_digits(text: &str, middle: float) -> int {
+    // `middle` is a whole number divided by `2^halves`, so it is `5^halves` times that number, divided by
+    // `10^halves`.
+    let mut rest = middle
+    let mut halves = 0
+    while rest.floor() != rest {
+        rest = rest * 2.0
+        halves += 1
+    }
+    let mut whole = rest as u128
+    // The digits of `middle`, the last one first.
+    let mut digits: [u8] = []
+    while whole > 0u128 {
+        digits.push((whole % 10u128) as u8)
+        whole /= 10u128
+    }
+    for _ in 0..halves {
+        let mut carry = 0u8
+        for i in 0..digits.len() {
+            let product = digits[i] * 5u8 + carry
+            digits[i] = product % 10u8
+            carry = product / 10u8
+        }
+        if carry > 0u8 { digits.push(carry) }
+    }
+    // `next` is where in `digits` the next digit of the text has its partner.
+    let mut next = digits.len() as int - 1
+    let power = digits.len() as int - halves
+    let mut own_power = 0
+    let mut is_after_point = false
+    let mut has_started = false
+    let mut order = 0
+    for i in 0..text.len() {
+        let c = text.byte(i) else 0u8
+        if c == 101u8 || c == 69u8 {
+            let mut size = 0
+            for at in i + 1..text.len() {
+                let digit = (text.byte(at) else 0u8).wrapping_sub(48u8)
+                if digit <= 9u8 { size = (size * 10 + digit as int).min(1000000000) }
+            }
+            own_power += (text.byte(i + 1) else 0u8) == 45u8 ? -size : size
+            break
+        }
+        if c == 46u8 { is_after_point = true }
+        let digit = c.wrapping_sub(48u8)
+        if digit > 9u8 { continue }
+        if !has_started && digit == 0u8 {
+            if is_after_point { own_power -= 1 }
+            continue
+        }
+        has_started = true
+        if !is_after_point { own_power += 1 }
+        let partner = next >= 0 ? digits[next as usize] : 0u8
+        next -= 1
+        if order == 0 && digit != partner { order = digit > partner ? 1 : -1 }
+    }
+    if own_power != power { return own_power > power ? 1 : -1 }
+    // The rest of the digits of `middle`. Its last digit is never 0.
+    return order == 0 && next >= 0 ? -1 : order
+}

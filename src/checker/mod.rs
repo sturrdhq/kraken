@@ -20,6 +20,8 @@ mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod json;
+mod json_fields;
 mod library;
 mod lists;
 mod stmts;
@@ -725,8 +727,9 @@ struct FnChecker<'a> {
     pinned: Vec<VarId>,
     /// Set for the `p.a` of `p.a.b`: only the whole path has to be there, not everything in `p.a`.
     path_goes_on: bool,
-    /// The name in the call that is being checked, if it stands right before `try` or `else`.
-    call_before_else: Option<Span>,
+    /// The name in the call that is being checked, if it stands right before `try` or `else`. True for an `else` without
+    /// a name for the error.
+    call_before_else: Option<(Span, bool)>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
