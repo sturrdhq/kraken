@@ -254,7 +254,7 @@ impl<'a> FnChecker<'a> {
             result => Type::Optional(Box::new(result)),
         };
         let own = Type::make_ref(false, Type::Fn(Box::new(f)));
-        let Some(gives) = self.take_what_goes_away(closure, at, head, own.clone(), around) else {
+        let Some((_, gives)) = self.take_what_goes_away(closure, at, head, own.clone(), around) else {
             return ExprInfo::error();
         };
         self.findings.types_in_brackets.push(ty.clone());
@@ -264,15 +264,15 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Moves what the body of a closure gives away into it, and makes a closure of the type `ty` with pointers to all else
-    /// that it uses. It has to run once before the end of the statement. Gives what its result leads to.
-    fn take_what_goes_away(
+    /// that it uses. It has to run once before the end of the statement. Gives this closure, and what its result leads to.
+    pub(super) fn take_what_goes_away(
         &mut self,
         closure: &'a Closure,
         at: Span,
         head: Span,
         ty: Type,
         around: Around,
-    ) -> Option<Gives> {
+    ) -> Option<(ExprInfo, Gives)> {
         let uses = self.uses_outside(closure, &around);
         let goes_away = |one: &Use| around.given_away.iter().any(|given| given.root == one.root && is_related(&one.path, &given.path));
         let mut along = TakenAlong::default();
@@ -316,7 +316,7 @@ impl<'a> FnChecker<'a> {
                 .with_note(format!("the closure gives `{name}` away, so it owns it, and it is gone afterwards"));
             self.report(found);
         }
-        (self.diagnostics.len() == before).then_some(gives)
+        (self.diagnostics.len() == before).then_some((pointers, gives))
     }
 
     /// Checks a closure that owns what it uses, and moves that into it. Where `wanted` has unknown results, the body tells
@@ -586,7 +586,7 @@ impl<'a> FnChecker<'a> {
 }
 
 /// True if `a` is `b`, or if one of them is a part of the other.
-fn is_related(a: &[String], b: &[String]) -> bool {
+pub(super) fn is_related(a: &[String], b: &[String]) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 

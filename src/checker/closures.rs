@@ -7,7 +7,7 @@
 
 use super::borrows::place_name;
 use super::generics::is_known;
-use super::taken::Runs;
+use super::taken::{is_related, Runs};
 use super::*;
 use crate::types::SigPlaces;
 
@@ -31,6 +31,8 @@ pub(super) struct Around {
     can_change: bool,
     /// Set if it owns what it uses from outside, so that this moves into it.
     pub(super) owns: Option<Runs>,
+    /// Whether it runs exactly once, so that it can give away what is outside.
+    once: bool,
     /// Where the `|x|` is.
     head: Span,
     /// The places outside that it uses, and whether it changes them.
@@ -173,7 +175,8 @@ impl<'a> FnChecker<'a> {
     /// Writes down that a closure names the variable `id`.
     pub(super) fn note_name(&mut self, id: VarId, span: Span) {
         for closure in self.closures.iter_mut().filter(|c| id < c.first_var) {
-            if !closure.named.iter().any(|(old, at)| *old == id && (closure.owns.is_none() || *at == span)) {
+            let has_each = closure.owns.is_some() || closure.once;
+            if !closure.named.iter().any(|(old, at)| *old == id && (!has_each || *at == span)) {
                 closure.named.push((id, span));
             }
         }
@@ -187,7 +190,7 @@ impl<'a> FnChecker<'a> {
         let Some(closure) = self.closures.iter_mut().rev().find(|c| root < c.first_var) else {
             return false;
         };
-        if closure.owns == Some(Runs::Once) {
+        if closure.once {
             let path = place.fields.iter().filter(|f| *f != HOP).cloned().collect();
             closure.given_away.push(GivenAway { root, path, ty: ty.clone(), at: span });
             return false;
@@ -217,8 +220,19 @@ impl<'a> FnChecker<'a> {
         if !self.check_closure_params(closure, &wanted, head) {
             return ExprInfo::error();
         }
-        let (f, around) = self.check_closure_body(closure, wanted, can_change, None, head);
-        let Around { mut used, named, leads_to, refilled, .. } = around;
+        let before = self.runs_once.contains(&closure.body.span).then(|| self.snapshot_vars());
+        let (f, mut around) = self.check_closure_body(closure, wanted, can_change, None, head);
+        let refilled = std::mem::take(&mut around.refilled);
+        if let Some(before) = before
+            && !around.given_away.is_empty()
+        {
+            self.not_yet_away(&around.given_away, &before);
+            refilled.into_iter().for_each(|id| self.refill(id));
+            let ty = Type::make_ref(can_change, Type::Fn(Box::new(f)));
+            let taken = self.take_what_goes_away(closure, span, head, ty, around);
+            return taken.map_or_else(ExprInfo::error, |(value, gives)| ExprInfo { gives: Some(Box::new(gives)), ..value });
+        }
+        let Around { mut used, named, leads_to, .. } = around;
         // Whatever is only named still has to stay as it is.
         for (id, at) in named {
             if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
@@ -226,14 +240,25 @@ impl<'a> FnChecker<'a> {
             }
         }
         // One error for each of them is enough.
-        for id in refilled {
-            self.is_there_again(id);
-            if let Some(closure) = self.closures.last_mut().filter(|c| id < c.first_var) {
-                closure.refilled.push(id);
-            }
-        }
+        refilled.into_iter().for_each(|id| self.refill(id));
         let value = self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head);
         ExprInfo { gives: Some(Box::new(leads_to)), ..value }
+    }
+
+    fn refill(&mut self, id: VarId) {
+        self.is_there_again(id);
+        if let Some(closure) = self.closures.last_mut().filter(|c| id < c.first_var) {
+            closure.refilled.push(id);
+        }
+    }
+
+    /// Puts back what the body of a closure has given away. It moves into the closure as a whole after this, also if the
+    /// body only gives it away in one of its branches.
+    fn not_yet_away(&mut self, given: &[GivenAway], before: &[VarInfo]) {
+        for GivenAway { root, .. } in given {
+            self.vars[*root].move_state = before[*root].move_state;
+            self.vars[*root].moved_parts.clone_from(&before[*root].moved_parts);
+        }
     }
 
     /// Checks the parameters of a closure that has to fit `wanted`. False if there are too many or too few.
@@ -295,6 +320,7 @@ impl<'a> FnChecker<'a> {
             round: self.loop_frames.len(),
             can_change,
             owns,
+            once: owns == Some(Runs::Once) || owns.is_none() && self.runs_once.contains(&closure.body.span),
             head,
             used: Vec::new(),
             named: Vec::new(),
@@ -390,8 +416,7 @@ impl<'a> FnChecker<'a> {
     /// runs once is checked once.
     fn check_closure_rounds(&mut self, closure: &'a Closure, wanted: &FnType) {
         let body = &closure.body;
-        let owns = self.closures.last().unwrap().owns;
-        let once = owns == Some(Runs::Once);
+        let (owns, once) = self.closures.last().map(|c| (c.owns, c.once)).unwrap();
         let entry_len = self.vars.len();
         let own = self.closures.last().unwrap().first_var..entry_len;
         let entry_snap = self.snapshot_vars();
@@ -434,7 +459,7 @@ impl<'a> FnChecker<'a> {
                 self.leave(own.start, &[], Way::End, body.span);
             }
             let mut frame = self.loop_frames.pop().unwrap();
-            if once {
+            if once && owns.is_some() {
                 break;
             }
             let mut states = std::mem::take(&mut frame.continue_states);
@@ -447,7 +472,7 @@ impl<'a> FnChecker<'a> {
                 merge_into_var_state(&mut next_entry, state);
             }
             ends = states;
-            let is_settled = var_states_equiv(&iter_entry, &next_entry);
+            let is_settled = once || var_states_equiv(&iter_entry, &next_entry);
             iter_entry = next_entry;
             if is_settled {
                 break;
@@ -544,7 +569,12 @@ impl<'a> FnChecker<'a> {
             MoveState::Moved(at) => ("was already", "moved here", at),
             MoveState::Available => return,
         };
-        let head = self.closures.last().unwrap().head;
+        let closure = self.closures.last().unwrap();
+        // It gave this away itself, so it has it as its own.
+        if closure.given_away.iter().any(|given| given.root == root && is_related(&given.path, path)) {
+            return;
+        }
+        let head = closure.head;
         let found = Diagnostic::error(format!("`{gone}` {was} moved"), span)
             .with_code("use-after-move")
             .with_primary_label("gets a new value here")

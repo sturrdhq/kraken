@@ -44,6 +44,13 @@ const VERSION_SIZE: usize = 500;
 pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
 
 pub(super) const WAIT_EACH: &str = "std/sync::wait_each";
+/// The methods that always call the function that they get, once, as their last argument.
+pub(super) const RUNS_ONCE: [&str; 4] = [
+    "std/sync::Mutex.update",
+    "std/sync::Mutex.update_with",
+    "std/sync::Mutex.with_lock",
+    "std/sync::Mutex.with_lock_with",
+];
 
 /// `sync.spawn` and `sync.spawn_os`, whose type parameter is all that a function gives.
 pub(super) fn starts_task(template: &str) -> bool {
