@@ -1,0 +1,7 @@
+extern "C" from "calls.h" {
+    fn forget(f: fn()) -> bool
+}
+
+pub fn hello() { print("hello") }
+
+pub fn forget_hello() -> bool { return forget(hello) }

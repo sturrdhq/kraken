@@ -2525,6 +2525,7 @@ pub static KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 pub static KRAKEN_SYNC_H: &str = concat!(
     include_str!("runtime/crash.h"),
     include_str!("runtime/tasks.h"),
+    include_str!("runtime/callbacks.h"),
     include_str!("runtime/events.h"),
     include_str!("runtime/sync.h"),
     include_str!("runtime/join.h")

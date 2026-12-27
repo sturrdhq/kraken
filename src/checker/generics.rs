@@ -19,7 +19,7 @@ use super::taken::TakenAlong;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::token::IntSuffix;
-use crate::types::{ImplDef, NOTHING, TASK, TEXT_OF, version_name};
+use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, and how long its name can get. Generics that would expand
@@ -199,6 +199,8 @@ pub(super) struct Findings {
     pub(super) taken: HashMap<Span, TakenAlong>,
     /// The types of the closures that are kept and have variables of their own.
     pub(super) counted: Vec<Type>,
+    /// The arms of each `when` with a constant of C.
+    pub(super) c_arms: Vec<Vec<ConstArm>>,
 }
 
 // =============================================================================
@@ -1292,7 +1294,7 @@ impl<'p> ProgramChecker<'p> {
                     type_limits: Vec::new(),
                     fields,
                     methods: Vec::new(),
-                    is_c: s.is_c,
+                    c: s.c.clone(),
                     span: s.span,
                 };
                 self.types_inside += 1;
@@ -1580,6 +1582,7 @@ impl<'p> ProgramChecker<'p> {
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
+                self.registry.c_arms.append(&mut findings.c_arms);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if kind != BodyKind::Alone {
@@ -1777,6 +1780,7 @@ impl<'p> ProgramChecker<'p> {
             imports: Vec::new(),
             items,
             lengths: Vec::new(),
+            file_starts: Vec::new(),
         });
     }
 

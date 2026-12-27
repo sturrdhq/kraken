@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, TypeExpr, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Literal, Program, TypeExpr, UnaryOp};
 use crate::names::module_of;
 use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
@@ -1206,6 +1206,58 @@ pub enum ConstVal {
         elem: Box<ConstVal>,
         len: usize,
     },
+    /// Only the header of C has it. `c_code::ask` puts the real value here before the program is built.
+    InC,
+}
+
+impl ConstVal {
+    /// The literal with this value, and whether there is a `-` in front of it. Nothing for an array, and as long as only
+    /// C knows the value.
+    pub fn as_literal(&self) -> Option<(bool, Literal)> {
+        Some(match self {
+            ConstVal::Int(value, neg, _) => (*neg, Literal::Int { value: *value, suffix: None }),
+            ConstVal::Float(value, ty) => {
+                let (size, single) = (value.abs(), value.abs() as f32);
+                // As it would be written: `0.1`, and not `0.10000000149011612`.
+                let short = if *ty == FloatType::F32 { single.to_string().parse().ok() } else { None };
+                (value.is_sign_negative(), Literal::Float { value: short.unwrap_or(size), single, suffix: None })
+            }
+            ConstVal::Char(c) => (false, Literal::Char(*c)),
+            ConstVal::Bool(b) => (false, Literal::Bool(*b)),
+            ConstVal::StrView(text) => (false, Literal::Str(text.clone())),
+            ConstVal::Array { .. } | ConstVal::ArrayRepeat { .. } | ConstVal::InC => return None,
+        })
+    }
+}
+
+/// The value in an arm of a `when`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstArm {
+    pub value: ArmValue,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArmValue {
+    /// Written so that equal values are the same text, see `literal_value`.
+    Known(String),
+    /// The full name of a constant of C.
+    InC(String),
+}
+
+/// The value of a pattern, written so that equal values are the same text.
+pub fn literal_value(neg: bool, lit: &Literal) -> String {
+    let sign = if neg { "-" } else { "" };
+    match lit {
+        Literal::Int { value: 0, .. } => "0".to_string(),
+        Literal::Int { value, .. } => format!("{sign}{value}"),
+        Literal::Float { value, .. } if *value == 0.0 => "0.0".to_string(),
+        Literal::Float { value, .. } => format!("{sign}{value:?}"),
+        Literal::Bool(b) => b.to_string(),
+        Literal::Char(c) => format!("{c:?}"),
+        Literal::Str(s) => format!("{s:?}"),
+        Literal::None => "none".to_string(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1247,6 +1299,11 @@ pub struct TypeRegistry {
     pub consts: HashMap<String, ConstDef>,
     /// Constants with a mistake. That was reported, so using them isn't another one.
     pub wrong_consts: HashSet<String>,
+    /// Where each file of the program starts. What C declares only exists in one file.
+    pub file_starts: Vec<usize>,
+    /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
+    /// tells which ones, so `c_code::ask` looks for that.
+    pub c_arms: Vec<Vec<ConstArm>>,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,

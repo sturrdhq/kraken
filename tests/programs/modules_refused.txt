@@ -745,3 +745,23 @@ fn main() {
     print(x)
 }
 //> main.kr:14:5 cannot reassign `e` while it is borrowed
+
+=== constants_as_arms
+--- main.kr
+import "limits"
+
+fn main() {
+    when 1 {
+        limits.HIDDEN {}
+        limits.TOPP {}
+        limits.size {}
+        _ {}
+    }
+}
+--- limits.kr
+pub const TOP: int = 90
+const HIDDEN: int = 7
+pub fn size() -> int { return 1 }
+//> main.kr:5:16 constant `HIDDEN` is private to "limits"
+//> main.kr:6:16 "limits" has nothing called `TOPP`
+//> main.kr:7:9 `size` isn't a constant, so it can't be an arm of a `when`
