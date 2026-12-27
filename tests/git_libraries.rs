@@ -602,6 +602,23 @@ fn which_versions() {
     computer.kraken("run").is("(c 1.2.0) (c 2.0.0)\n");
 }
 
+/// Without a branch, the tags are all that a server shows. A missing one is still only a missing one.
+#[test]
+fn a_repository_that_has_only_tags() {
+    let computer = Computer::new("old = { git = \"github.com/x/old\", version = \"1.0.0\" }\nc = { git = \"github.com/x/c\", version = \"1.2.0\" }\n");
+    computer.publish("github.com/x/old", "1.0.0", "c = { git = \"github.com/x/c\", version = \"1.0.0\" }\n", &[("src/o.kr", "import \"c\"\npub fn n() -> int { return c.n() }\n")]);
+    computer.publish("github.com/x/c", "1.2.0", "", &[("src/c.kr", "pub fn n() -> int { return 12 }\n")]);
+    computer.git("github.com/x/c", "checkout --quiet --detach");
+    computer.git("github.com/x/c", "branch -D main");
+    computer.git("github.com/x/c", "symbolic-ref HEAD refs/heads/main");
+    assert!(!computer.git("github.com/x/c", "ls-remote .").contains("HEAD"));
+    computer.write("shop/src/main.kr", "import \"old\"\nfn main() { print(old.n()) }\n");
+    let said = computer.kraken("add");
+    said.is("added github.com/x/c 1.2.0\nadded github.com/x/old 1.0.0\ngithub.com/x/c 1.0.0 has no tag. What it needs doesn't count, so other libraries can be older than with it\n");
+    assert!(computer.lock().contains("version = \"1.0.0\"\nmissing = true\nbuilt = false\n"), "{}", computer.lock());
+    computer.kraken("run").is("12\n");
+}
+
 /// What a server can do to keep a build busy. The script stands for the server here.
 #[test]
 fn servers_that_are_no_help() {

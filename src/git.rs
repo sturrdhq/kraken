@@ -107,8 +107,9 @@ pub fn fetch<'a>(address: &Address, version: &Version, folder: &'a Path) -> Resu
             return Err(failed(why));
         }
         // Only the server itself can say that there is no such tag. If it shows nothing at all, it can be a web page.
+        // All versions are asked for, because a repository can have tags and no branch.
         let mut ask = command(folder);
-        ask.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", &tag]);
+        ask.args(["ls-remote", "--quiet", "--", &address.url(), "HEAD", "refs/heads/*", "refs/tags/v*"]);
         return Err(match run(ask, folder, &[], MAX_NAMES) {
             Ok(names) if names.is_empty() => wrong("the server shows no repository there, or an empty one"),
             Ok(names) if !String::from_utf8_lossy(&names).lines().any(|line| line.ends_with(&format!("\t{tag}"))) => Problem::NoTag,
