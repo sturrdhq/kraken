@@ -2705,9 +2705,10 @@ static void shared_blocked(void* args) {
     size_t n;
     atomic_fetch_add(&stop_waits, 1);
     if (b.writes) {
-        kr_text_reserve(&much, 5000000);
-        memset(much.ptr, 'x', 5000000);
-        IS(kr_tls_write(b.t, (KrStrView){much.ptr, 5000000}, -1), EBADF, "closed while it writes");
+        /* The system can take 8 MB although nobody reads. */
+        kr_text_reserve(&much, 30000000);
+        memset(much.ptr, 'x', 30000000);
+        IS(kr_tls_write(b.t, (KrStrView){much.ptr, 30000000}, -1), EBADF, "closed while it writes");
     } else {
         IS(kr_tls_read(b.t, &much, 100, -1, &n), EBADF, "closed while it reads");
     }
