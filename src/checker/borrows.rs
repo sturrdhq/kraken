@@ -183,6 +183,43 @@ impl<'a> FnChecker<'a> {
         b.new_value.as_ref().map_or(&self.vars[b.target].ty, |new| &new.ty)
     }
 
+    /// The type of the field that `b` locks, if it is a lock on a known field. The data behind it is only reached through
+    /// that field.
+    pub(super) fn locked_field(&self, b: &BorrowEntry) -> Option<Type> {
+        if b.fields.is_empty() || !b.is_way_to_other_data() {
+            return None;
+        }
+        let ty = self.registry.types_at(self.ty_of_target(b), &b.fields).pop()?;
+        (!matches!(ty, Type::Unknown | Type::Error)).then_some(ty)
+    }
+
+    /// True if each lock in the borrows of a value of type `held` comes with a borrow of data that isn't locked only. After a
+    /// mistake that was reported, there can be data behind a lock that came there later than the value was taken out. And if
+    /// the function needs a version of a generic one that isn't there yet, some types are unknown and it is checked again.
+    pub(super) fn has_data_behind_locks(&self, held: &Type, borrows: &[BorrowEntry]) -> bool {
+        let aims = self.registry.direct_pointees(held);
+        let leads_on = |lock: &BorrowEntry| {
+            let var = &self.vars[lock.target];
+            // `line.words` goes through the pointer `line`. What that one points at isn't the data behind `words`.
+            let on_the_way = |n| match n {
+                0 => vec![var.ty.clone()],
+                _ => self.registry.types_at(&var.ty, &lock.fields[..n]),
+            };
+            let on_the_way: Vec<Type> = (0..lock.fields.len()).flat_map(on_the_way).collect();
+            let is_on_the_way = |e: &BorrowEntry| {
+                on_the_way.iter().any(|ty| matches!(ty, Type::Ref { .. }) && self.could_hold(ty, e))
+            };
+            // The lock of `page.line.words` is on `page.line`, and the value comes from further behind.
+            let locked = self.registry.direct_pointees(self.locked_field(lock).as_ref().unwrap_or(&var.ty));
+            let is_direct = locked.iter().any(|(_, data)| aims.iter().any(|(_, aim)| aim == data));
+            let is_there = |e: &BorrowEntry| paths_overlap(e.path_in(&var.ty), lock.path_in_target()) && !is_on_the_way(e);
+            is_direct && var.holds_borrows.iter().any(|e| e.points_at_target() && is_there(e))
+        };
+        let knows_data = borrows.iter().any(BorrowEntry::points_at_target);
+        let is_final = self.diagnostics.is_empty() && self.needs.is_empty();
+        knows_data || !is_final || !borrows.iter().any(leads_on)
+    }
+
     /// How long the variable, or the new value, lives that `b` points at.
     fn depth_of_target(&self, b: &BorrowEntry) -> usize {
         b.new_value.as_ref().map_or(self.vars[b.target].declared_depth, |new| new.depth)
@@ -218,6 +255,9 @@ impl<'a> FnChecker<'a> {
             Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
             Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
             None => {
+                if let Some(field) = self.locked_field(b) {
+                    return vec![field];
+                }
                 let whole = self.ty_of_target(b);
                 let mut found = self.registry.types_at(whole, &b.fields);
                 if matches!(whole, Type::Ref { .. } | Type::StrView)
@@ -269,7 +309,8 @@ impl<'a> FnChecker<'a> {
             return types.iter().any(|t| self.points_into(holder, t));
         }
         // `b` can also stand for the data behind this variable, if it is a pointer.
-        let mut ty = self.ty_of_target(b);
+        let field = self.locked_field(b);
+        let mut ty = field.as_ref().unwrap_or_else(|| self.ty_of_target(b));
         loop {
             if self.points_into(holder, ty) {
                 return true;
@@ -299,16 +340,32 @@ impl<'a> FnChecker<'a> {
     /// True if storing `from` at `to` could leave data pointing into itself. For a parameter's data
     /// the caller would never find out: it only knows that the data was passed in. So nothing that
     /// can still change through the parameter may be stored in the same parameter.
-    pub(super) fn points_into_itself(
+    fn points_into_itself(
         &self,
         from: &BorrowEntry,
         to: &BorrowEntry,
         holders: &[Type],
         new: bool,
     ) -> bool {
-        if from.target != to.target {
-            return false;
-        }
+        from.target == to.target && self.could_point_back(from, holders, new) && !self.are_apart(from, to)
+    }
+
+    /// The path to the pointer that leads to `b`, if it is one that a parameter passed by value came with. Each of these
+    /// has an entry of its own.
+    pub(super) fn own_pointer<'b>(&self, b: &'b BorrowEntry) -> Option<&'b [String]> {
+        let is_value = self.stand_in_param(b.target).is_some_and(|p| !matches!(self.param_ty(p), Type::Ref { .. }));
+        let last_hop = b.fields.iter().position(|step| step == HOP)?;
+        (is_value && hops(&b.fields) == 1).then(|| &b.fields[..=last_hop])
+    }
+
+    /// The pointers in a parameter passed by value are separate borrows, and the caller locks each of them. Anything
+    /// further in, it can still reach another way.
+    pub(super) fn are_apart(&self, from: &BorrowEntry, to: &BorrowEntry) -> bool {
+        self.own_pointer(from).is_some_and(|pointer| !paths_overlap(pointer, &to.fields))
+    }
+
+    /// The part of `points_into_itself` that is the same for every place with the types `holders`.
+    pub(super) fn could_point_back(&self, from: &BorrowEntry, holders: &[Type], new: bool) -> bool {
         let Some(param) = self.stand_in_param(from.target) else {
             return true;
         };
@@ -334,11 +391,21 @@ impl<'a> FnChecker<'a> {
                 return false;
             }
         }
-        // The pointers in a parameter passed by value are separate borrows, and the caller locks
-        // each of them. Anything further in, it can still reach another way.
-        matches!(ty, Type::Ref { .. })
-            || hops(&from.fields) > 1
-            || paths_overlap(&from.fields[..=last_hop], &to.fields)
+        true
+    }
+
+    /// The struct or enum that has the pointer to `b`, if a parameter leads to a list, a map or an optional of them. A
+    /// caller can't pass the pointers in there as separate parameters.
+    pub(super) fn held_in_many(&self, b: &BorrowEntry) -> Option<Type> {
+        let last_hop = b.fields.iter().rposition(|step| step == HOP)?;
+        let ty = self.param_ty(self.stand_in_param(b.target)?);
+        let mut inside = self.registry.types_at(ty, &b.fields[..last_hop]);
+        let (Some(whole), None) = (inside.pop(), inside.pop()) else { return None };
+        let mut item = &whole;
+        while let Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Map(_, inner) = item {
+            item = inner;
+        }
+        (*item != whole && matches!(item, Type::Struct(_) | Type::Enum(_))).then(|| item.clone())
     }
 
     pub(super) fn report_points_into_itself(&mut self, id: VarId, span: Span) {
@@ -999,7 +1066,8 @@ impl<'a> FnChecker<'a> {
 
     /// Where the pointers stored in the data at `b` may point.
     pub(super) fn content_of(&self, b: &BorrowEntry) -> Vec<BorrowEntry> {
-        if b.from_mut_reborrow || b.flat {
+        // Next to a lock, there is always a borrow of the data that the lock is about.
+        if b.is_way_to_other_data() || b.flat {
             return Vec::new();
         }
         if let Some(param) = self.stand_in_param(b.target) {
@@ -1008,10 +1076,9 @@ impl<'a> FnChecker<'a> {
             };
             let mut out = vec![from_caller];
             let holders = self.types_at_borrow(b);
-            for Stored { at, entry } in &self.vars[b.target].stored {
-                if paths_overlap(at, &b.fields)
-                    && let Some(kept) = self.borrow_or_lock_in(&holders, entry)
-                {
+            let stored = self.vars[b.target].stored.places.iter().filter(|(at, _)| paths_overlap(at, &b.fields));
+            for entry in stored.flat_map(|(_, entries)| entries) {
+                if let Some(kept) = self.borrow_or_lock_in(&holders, entry) {
                     push_borrow_unique(&mut out, kept);
                 }
             }
@@ -1135,19 +1202,34 @@ impl<'a> FnChecker<'a> {
         found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
     }
 
-    /// What helps if a closure took `name` at `moved_at`, and `span` outside of the closure uses it.
+    /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the
+    /// closure, or in it if an earlier round of a loop made the closure too.
     fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
-        let (moved_at, span) = (moved_at.shown(), span.shown());
-        let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
+        let is_in = |closure: &Span, at: Span| closure.start <= at.shown().start && at.shown().end <= closure.end;
+        let in_loop = self.closures.iter().any(|around| around.gone.contains(&moved_at));
         let mut closures = self.findings.taken.keys();
-        // In a loop, the closure itself is the later use.
-        let is_later = |closure: &Span| moved_at == span || !is_in(closure, span);
-        closures.any(|closure| is_in(closure, moved_at) && is_later(closure)).then(|| {
-            match self.registry.can_explicit_copy(ty) {
-                true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
-                false => "the closure owns it now: use it in there, or give it back as the result".to_string(),
-            }
+        if !closures.any(|closure| is_in(closure, moved_at) && (in_loop || !is_in(closure, span))) {
+            return None;
+        }
+        Some(if self.has_handles(ty) {
+            format!("give the closure a handle of its own, made before it: `let own = {name}.clone_handle()`")
+        } else if self.registry.can_explicit_copy(ty) {
+            format!("give the closure a copy, made before it: `let own = {name}.copy()`")
+        } else if in_loop {
+            "an earlier round moved it into its closure: make a new one in each round, or share one with `sync.shared`".to_string()
+        } else {
+            "the closure owns it now: use it in there, or give it back as the result".to_string()
         })
+    }
+
+    /// Where the values moved away that are gone now, of the variables before `end`.
+    pub(super) fn moved_places(&self, end: VarId) -> Vec<Span> {
+        let states = self.vars[..end].iter().flat_map(|var| var.moved_parts.iter().map(|part| part.state).chain([var.move_state]));
+        let places = states.filter_map(|state| match state {
+            MoveState::Moved(at) | MoveState::ConditionallyMoved(at) => Some(at),
+            MoveState::Available => None,
+        });
+        places.collect()
     }
 
     /// The type of the field at `path` in the variable `root`.

@@ -734,11 +734,11 @@ impl ListOp {
     }
 }
 
-/// The name of the built-in `replace` where a declared function could have the same one.
+// The checker relies on what these built-in functions do. No declared function can have such a name, also not a method of
+// a type that is called `map`.
 pub const REPLACE: &str = "::replace";
-/// The name of `xs.extend(&items)` in its signature.
-const EXTEND: &str = "list.extend";
-pub const GET_OR_INSERT: &str = "map.get_or_insert";
+const EXTEND: &str = "::list.extend";
+pub const GET_OR_INSERT: &str = "::map.get_or_insert";
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
@@ -2360,7 +2360,7 @@ impl TypeRegistry {
     }
 
     /// The type of the field `name`, or `Unknown` if `ty` isn't a struct with that field.
-    fn field_type(&self, ty: &Type, name: &str) -> Type {
+    pub fn field_type(&self, ty: &Type, name: &str) -> Type {
         let Type::Struct(owner) = ty else {
             return Type::Unknown;
         };
@@ -2398,6 +2398,34 @@ impl TypeRegistry {
             }
         }
         found
+    }
+
+    /// The path to each field that keeps pointers in a `ty`, and the type of that field. Only the fields of structs can be
+    /// told apart, so anything else counts as one.
+    pub fn pointer_places(&self, ty: &Type) -> Vec<(Vec<String>, Type)> {
+        let mut found = Vec::new();
+        self.pointer_places_in(ty, &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn pointer_places_in(&self, ty: &Type, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Type)>) {
+        if !self.contains_borrow(ty) {
+            return;
+        }
+        let known = out.len();
+        if let Type::Struct(name) = ty
+            && let Some(def) = self.structs.get(name)
+        {
+            // A recursive type can only contain itself inside a list or an optional.
+            for (name, field, _) in &def.fields {
+                path.push(name.clone());
+                self.pointer_places_in(field, path, out);
+                path.pop();
+            }
+        }
+        if out.len() == known {
+            out.push((path.clone(), ty.clone()));
+        }
     }
 
     /// The type of each pointer that a value of type `ty` can keep. If there can be several of one type,

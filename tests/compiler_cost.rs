@@ -48,23 +48,75 @@ fn nested(depth: usize) -> String {
     s + &format!("fn make(n: int) -> E{depth} {{ return {value} }}\nfn main() {{ print(make(1) == make(2)) }}\n")
 }
 
+/// Structs that all have lists of each other.
+fn mutual(count: usize) -> String {
+    let mut s = String::new();
+    for i in 0..count {
+        writeln!(s, "struct T{i} {{").unwrap();
+        for field in 0..count {
+            writeln!(s, "    f{field}: [T{field}]").unwrap();
+        }
+        s += "}\n";
+    }
+    let values: Vec<_> = (0..count).map(|field| format!("f{field}: []")).collect();
+    s + &format!("fn main() {{\n    let x = T0({})\n    print(x.f0.len())\n}}\n", values.join(", "))
+}
+
+/// Pointers to pointers that go around in two loops. The checker didn't come to an end with this, and it has mistakes that it should find.
+const POINTERS_IN_LOOPS: &str = r#"
+struct P { a: [int], b: int }
+struct M { a: &mut [int], b: &mut [int] }
+struct W { a: &mut M, b: [int] }
+fn f(x: &mut &mut [int] from y, z, y: &mut P, z: &[int]) -> &[int] {
+    let c: P = (*y).copy()
+    let r: &[int] = &c.a
+    return r
+}
+fn main() {
+    let mut s: [int] = []
+    let mut m: M = M(a: &mut s, b: &mut s)
+    let mut mp: &mut M = &mut m
+    let mut w: W = W(a: mp, b: [])
+    let mut i: int = 2
+    while i != 0 {
+        let mut p: P = P(a: [], b: 1)
+        let mut q: &mut P = &mut p
+        while i != 0 {
+            let mut t: &mut [int] = &mut q.a
+            w.a.a = t
+        }
+        let mut x: &mut &mut [int] = &mut w.a.a
+        let mut y: &mut &mut [int] = &mut w.a.a
+        let mut z: &[int] = &*w.a.b
+        let mut c: &[int] = f(y, q, z)
+        let mut d: &[int] = f(x, &mut p, c)
+    }
+}
+"#;
+
 // One test, because `used` can't tell two programs apart that run at the same time.
 #[test]
 fn large_functions_and_nested_types_need_little() {
     let dir = std::env::temp_dir().join(format!("kraken_cost_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     // The first one needed 315 MB, and 35 MB now. The second one took three times as long with each level, 16 billion
-    // instructions for 12 of them, and takes 30 million now.
-    for (name, source) in [("values", many_values(1000)), ("nested", nested(14))] {
+    // instructions for 12 of them, and takes 30 million now. The third one took more than 50 seconds with 12 structs.
+    let programs = [
+        ("values", many_values(1000), true, 15.0),
+        ("nested", nested(14), true, 15.0),
+        ("mutual", mutual(15), true, 1.0),
+        ("pointers", POINTERS_IN_LOOPS.to_string(), false, 1.0),
+    ];
+    for (name, source, is_right, limit) in programs {
         let file = dir.join(format!("{name}.kr"));
         fs::write(&file, source).unwrap();
         let (before, _) = used();
         let out = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("emit-c").arg(&file).output().unwrap();
-        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(i32::from(!is_right)), "{name}: {}", String::from_utf8_lossy(&out.stderr));
         let (after, mb) = used();
         println!("{name}: {:.2} s, at most {mb} MB", after - before);
         assert!(mb < 120, "{name}: {mb} MB");
-        assert!(after - before < 15.0, "{name}: {} s", after - before);
+        assert!(after - before < limit, "{name}: {} s", after - before);
     }
     let _ = fs::remove_dir_all(&dir);
 }

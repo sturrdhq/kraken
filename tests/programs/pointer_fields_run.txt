@@ -467,3 +467,527 @@ fn main() {
 //> c?? ["line", "line"]
 //> 5 new x
 //> 7
+
+=== a struct with two pointers is lent, kept in another struct and passed on
+struct P { t: &str, c: str, n: int }
+
+struct One {
+    a: &mut P
+    s: &mut int
+
+    fn next(&mut self) -> int? {
+        if self.a.n > 4 { return none }
+        self.a.n += 1
+        *self.s += 1
+        return self.a.n
+    }
+
+    fn total(&self) -> int { return self.a.n + *self.s }
+
+    fn all(self) -> int {
+        self.a.c.push_str("!")
+        *self.s += 1
+        return self.a.n
+    }
+}
+
+struct Both {
+    i: One
+    k: int
+
+    fn all(self) -> int { return self.k + self.i.all() }
+
+    fn step(&mut self) -> int { return self.i.next() else 0 }
+}
+
+fn o(x: One) -> int { return x.all() }
+
+fn m(x: &mut One) -> int { return x.next() else 0 }
+
+// made here, method &mut self
+fn go0(p: &mut P) {
+    let mut s = 0
+    let mut i = One(a: &mut *p, s: &mut s)
+    print(i.next() else 0, i.next() else 0)
+    p.n += s
+}
+
+// made here, loop
+fn go1(p: &mut P) {
+    let mut s = 0
+    for q in One(a: &mut *p, s: &mut s) { print(q) }
+    p.n += s
+}
+
+// made here, loop over a variable
+fn go2(p: &mut P) {
+    let mut s = 0
+    let i = One(a: &mut *p, s: &mut s)
+    for q in i { print(q) }
+    p.n += s
+}
+
+// made here, method &self
+fn go3(p: &mut P) {
+    let mut s = 0
+    let i = One(a: &mut *p, s: &mut s)
+    print(i.total())
+    p.n += s
+}
+
+// made here, given as &mut
+fn go4(p: &mut P) {
+    let mut s = 0
+    let mut i = One(a: &mut *p, s: &mut s)
+    print(m(&mut i), m(&mut i))
+    p.n += s
+}
+
+// made here, given by value
+fn go5(p: &mut P) {
+    let mut s = 0
+    let i = One(a: &mut *p, s: &mut s)
+    print(o(i))
+    p.n += s
+}
+
+// made here, moved, given
+fn go6(p: &mut P) {
+    let mut s = 0
+    let i = One(a: &mut *p, s: &mut s)
+    let j = i
+    print(o(j))
+    p.n += s
+}
+
+// made here, in Both, by value
+fn go8(p: &mut P) {
+    let mut s = 0
+    let b = Both(i: One(a: &mut *p, s: &mut s), k: 7)
+    print(b.all())
+    p.n += s
+}
+
+// made here, in Both, &mut self
+fn go9(p: &mut P) {
+    let mut s = 0
+    let mut b = Both(i: One(a: &mut *p, s: &mut s), k: 7)
+    print(b.step(), b.step())
+    p.n += s
+}
+
+// parameter, first and rest
+fn go10(x: One) {
+    let mut x = x
+    print(x.next() else 0)
+    print(o(x))
+}
+
+// parameter, moved, given
+fn go11(x: One) {
+    let j = x
+    print(o(j))
+}
+
+// parameter, in Both, by value
+fn go12(x: One) {
+    let b = Both(i: x, k: 7)
+    print(b.all())
+}
+
+// parameter, in Both, &mut self
+fn go13(x: One) {
+    let mut b = Both(i: x, k: 7)
+    print(b.step(), b.step())
+}
+
+// parameter, both fields again
+fn go14(x: One) {
+    print(o(One(a: &mut *x.a, s: &mut *x.s)))
+    x.a.n += 1
+    *x.s += 1
+}
+
+// parameter, own number
+fn go15(x: One) {
+    let mut s = 0
+    print(o(One(a: &mut *x.a, s: &mut s)))
+    x.a.n += s
+    *x.s += 1
+}
+
+// parameter, field out of Both
+fn go16(b: Both) {
+    print(b.k)
+    print(o(b.i))
+}
+
+// &mut parameter, both fields again
+fn go17(y: &mut One) {
+    print(o(One(a: &mut *y.a, s: &mut *y.s)))
+    y.a.n += 1
+    *y.s += 1
+}
+
+// &mut parameter, own number
+fn go18(y: &mut One) {
+    let mut s = 0
+    print(o(One(a: &mut *y.a, s: &mut s)))
+    y.a.n += s
+    *y.s += 1
+}
+
+// &mut parameter, given on
+fn go19(y: &mut One) {
+    print(m(&mut *y))
+    print(m(&mut *y))
+    y.a.n += 1
+}
+
+// &mut parameter, method
+fn go20(y: &mut One) {
+    print(y.next() else 0)
+    y.a.n += 1
+}
+
+// parameter, method of a field
+fn go21(b: Both) {
+    let mut b = b
+    print(b.i.next() else 0)
+    b.i.a.n += 1
+}
+
+// parameter, field given by value
+fn go22(b: Both) {
+    print(b.i.all())
+}
+
+// parameter, field given as &mut
+fn go23(b: Both) {
+    let mut b = b
+    print(m(&mut b.i))
+    b.i.a.n += 1
+}
+
+fn main() {
+    let mut p = P(t: "t", c: str("c"), n: 1)
+    let mut n = 0
+    p.n = 1
+    go0(&mut p)
+    p.n = 1
+    go1(&mut p)
+    p.n = 1
+    go2(&mut p)
+    p.n = 1
+    go3(&mut p)
+    p.n = 1
+    go4(&mut p)
+    p.n = 1
+    go5(&mut p)
+    p.n = 1
+    go6(&mut p)
+    p.n = 1
+    go8(&mut p)
+    p.n = 1
+    go9(&mut p)
+    p.n = 1
+    go10(One(a: &mut p, s: &mut n))
+    p.n = 1
+    go11(One(a: &mut p, s: &mut n))
+    p.n = 1
+    go12(One(a: &mut p, s: &mut n))
+    p.n = 1
+    go13(One(a: &mut p, s: &mut n))
+    p.n = 1
+    go14(One(a: &mut p, s: &mut n))
+    p.n = 1
+    go15(One(a: &mut p, s: &mut n))
+    p.n = 1
+    go16(Both(i: One(a: &mut p, s: &mut n), k: 3))
+    p.n = 1
+    let mut y17 = One(a: &mut p, s: &mut n)
+    go17(&mut y17)
+    p.n = 1
+    let mut y18 = One(a: &mut p, s: &mut n)
+    go18(&mut y18)
+    p.n = 1
+    let mut y19 = One(a: &mut p, s: &mut n)
+    go19(&mut y19)
+    p.n = 1
+    let mut y20 = One(a: &mut p, s: &mut n)
+    go20(&mut y20)
+    p.n = 1
+    go21(Both(i: One(a: &mut p, s: &mut n), k: 3))
+    p.n = 1
+    go22(Both(i: One(a: &mut p, s: &mut n), k: 3))
+    p.n = 1
+    go23(Both(i: One(a: &mut p, s: &mut n), k: 3))
+    print(p.t, p.c, p.n, n)
+}
+//> 2 3
+//> 2
+//> 3
+//> 4
+//> 5
+//> 2
+//> 3
+//> 4
+//> 5
+//> 1
+//> 2 3
+//> 1
+//> 1
+//> 8
+//> 2 3
+//> 2
+//> 2
+//> 1
+//> 8
+//> 2 3
+//> 1
+//> 1
+//> 3
+//> 1
+//> 1
+//> 1
+//> 2
+//> 3
+//> 2
+//> 2
+//> 1
+//> 2
+//> t c!!!!!!!!!!!! 3 19
+
+=== a program takes the first item and passes the rest on
+struct Reader { text: &str, at: int, kept: str }
+
+struct Items {
+    reader: &mut Reader
+    state: &mut int
+
+    fn next(&mut self) -> int? {
+        if self.reader.at == 5 { return none }
+        self.reader.at += 1
+        *self.state = 1
+        return self.reader.at
+    }
+}
+
+struct Both {
+    items: Items
+    n: int
+
+    fn all(self) -> [int] {
+        let mut all: [int] = [self.n]
+        for one in self.items { all.push(one) }
+        return all
+    }
+}
+
+fn rest(items: Items) -> [int] {
+    let mut all: [int] = []
+    for one in items { all.push(one) }
+    return all
+}
+
+// 1. The first item is special, a function takes the rest.
+fn first_and_rest(items: Items) -> [int] {
+    let mut items = items
+    let first = items.next() else { return [] }
+    print(first)
+    return rest(items)
+}
+
+// 2. A struct of the program around it, and a function that takes it as `self`.
+fn wrapped(items: Items) -> [int] {
+    let both = Both(items: items, n: 7)
+    return both.all()
+}
+
+fn main() {
+    let mut reader = Reader(text: "abc", at: 0, kept: str("a"))
+    let mut state = 0
+    print(first_and_rest(Items(reader: &mut reader, state: &mut state)))
+    reader.at = 0
+    print(wrapped(Items(reader: &mut reader, state: &mut state)))
+    print(reader.at, state)
+}
+//> 1
+//> [2, 3, 4, 5]
+//> [7, 1, 2, 3, 4, 5]
+//> 5 1
+
+=== two fields of a parameter in one struct
+struct H { a: [int], b: [int] }
+
+struct Part {
+    a: &mut [int]
+    b: &mut [int]
+
+    fn used(&mut self) -> usize {
+        self.b.push(2)
+        return self.b.len()
+    }
+}
+
+fn made(h: &mut H) -> Part from h.a, h.b { return Part(a: &mut h.a, b: &mut h.b) }
+
+fn both(h: &mut H) -> usize {
+    let mut p = made(h)
+    return p.used()
+}
+
+fn main() {
+    let mut h = H(a: [], b: [1])
+    print(both(&mut h))
+}
+//> 2
+
+=== two fields of one type are lent and then given away
+struct P { t: &str, c: str, n: int }
+
+struct Two { a: &mut P, b: &mut P }
+
+struct Outer { two: Two, k: int }
+
+fn count(x: &mut Two) {
+    x.a.n += 1
+    x.b.n += 10
+}
+
+fn copy(x: Two) -> int {
+    x.a.t = x.b.t
+    print(x.a.t, x.b.t, x.a.n, x.b.n)
+    return x.a.n + x.b.n
+}
+
+fn given_away(x: Two) -> int {
+    let mut x = x
+    count(&mut x)
+    count(&mut x)
+    return copy(x)
+}
+
+fn made_again(x: Outer) -> int {
+    let mut y = Two(a: x.two.b, b: x.two.a)
+    count(&mut y)
+    return copy(y) + x.k
+}
+
+fn lent_again(x: Outer) -> int {
+    let mut y = Two(a: &mut *x.two.a, b: &mut *x.two.b)
+    count(&mut y)
+    return copy(y)
+}
+
+fn both(a: &mut P, b: &mut P) -> Two from a, b { return Two(a: a, b: b) }
+
+fn by_a_function(x: Two) -> int {
+    let mut y = both(x.a, x.b)
+    count(&mut y)
+    return copy(y)
+}
+
+fn main() {
+    let texts = [str("one"), str("two")]
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(given_away(Two(a: &mut p, b: &mut q)))
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(made_again(Outer(two: Two(a: &mut p, b: &mut q), k: 100)))
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(lent_again(Outer(two: Two(a: &mut p, b: &mut q), k: 100)))
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(by_a_function(Two(a: &mut p, b: &mut q)))
+}
+//> two two 2 20
+//> 22
+//> one one 1 10
+//> 111
+//> two two 1 10
+//> 11
+//> two two 1 10
+//> 11
+
+=== views out of a list with nothing in it are kept
+struct Line { words: &[int], own: [int] }
+
+struct Page { line: &Line, n: int }
+
+fn keep(words: &[int], all: &mut [&[int]] from words) { all.push(words) }
+
+fn main() {
+    let lines: [Line] = []
+    let mut all: [&[int]] = []
+    for line in &lines {
+        let page = Page(line: line, n: 1)
+        keep(&*line.words, &mut all)
+        keep(&*page.line.words, &mut all)
+    }
+    print(all.len())
+}
+//> 0
+
+=== two parts of what a generic function gives, and one is kept in the other
+struct Book { name: str, seen: [&[int]] }
+
+struct Both { seen: &mut [&[int]], data: &mut [int] }
+
+fn first_of[T](list: &mut [T]) -> &mut T { return &mut list[0] }
+
+fn both(book: &mut Book, data: &mut [int]) -> Both from book.seen, data {
+    return Both(seen: &mut book.seen, data: data)
+}
+
+fn add(seen: &mut [&[int]] from data, data: &mut [int]) {
+    data.push(9)
+    seen.push(&*data)
+}
+
+fn main() {
+    let mut data = [4, 5, 6]
+    let mut books = [Book(name: str("one"), seen: [])]
+    let book = first_of(&mut books)
+    if true {
+        let parts = both(book, &mut data)
+        add(parts.seen, parts.data)
+    }
+    print(book.name, book.seen)
+}
+//> one [[4, 5, 6, 9]]
+
+=== a struct with several pointers goes into a closure
+struct Book { name: str, seen: [&[int]] }
+
+struct Both { seen: &mut [&[int]], data: &mut [int] }
+
+fn both(book: &mut Book, data: &mut [int]) -> Both from book.seen, data {
+    return Both(seen: &mut book.seen, data: data)
+}
+
+fn with(run: &mut fn(Both), parts: Both) { run(parts) }
+
+fn main() {
+    let mut data = [4, 5, 6]
+    let mut more = [1]
+    let mut times = 0
+    let mut book = Book(name: str("one"), seen: [])
+    with(|parts| {
+        times += 1
+        parts.data.push(parts.seen.len() as int)
+        print(parts.data)
+    }, both(&mut book, &mut data))
+    let parts = both(&mut book, &mut more)
+    with(|parts| {
+        let again = Both(seen: parts.seen, data: parts.data)
+        again.data.push(times)
+        print(again.data, again.seen.len())
+    }, parts)
+    print(book.name, book.seen, times)
+}
+//> [4, 5, 6, 0]
+//> [1, 1] 0
+//> one [] 1

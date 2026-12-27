@@ -4,6 +4,15 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.2.5
+
+- After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
+- `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
+
+### Repaired
+
+- A `? :` inside of another one, with only calls that give nothing, didn't compile: `a ? f() : b ? g() : h()`.
+
 ## 0.2.4
 
 ### New

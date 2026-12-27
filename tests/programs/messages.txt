@@ -2479,6 +2479,31 @@ fn main() {}
 //>   = note: the reason in there is: cannot compare `T` and `T` with `<`
 //>   = help: only numbers, `char` and text have an order
 
+=== a pointer stored behind another one of the same struct
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+fn keep(pairs: &mut [Pair]) {
+    let p = pairs.pop() else { return }
+    p.views.push(p.data)
+}
+
+fn swap_views(p: &mut Pair) { p.views.push(&*p.data) }
+
+fn main() {}
+//> error: cannot store a borrow of `pairs` into `pairs` itself
+//>  --> main.kr:5:18
+//>   |
+//> 5 |     p.views.push(p.data)
+//>   |                  ^^^^^^
+//>   = help: take the `Pair` out of `pairs` in the caller, and pass it by value
+//>
+//> error: cannot store a borrow of `p` into `p` itself
+//>  --> main.kr:8:44
+//>   |
+//> 8 | fn swap_views(p: &mut Pair) { p.views.push(&*p.data) }
+//>   |                                            ^^^^^^^^
+//>   = help: pass the two parts as separate parameters and list the source with `from`
+
 === a closure changes something for a function that only reads
 fn call(f: &fn()) { f() }
 

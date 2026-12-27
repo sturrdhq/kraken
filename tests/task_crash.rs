@@ -306,9 +306,14 @@ impl Drop for TempDir {
 
 /// Runs each crash in a task of its own, one after the other.
 fn check_all(mode: &str, start: &str, more_functions: usize) {
+    check_with(mode, start, more_functions, "");
+}
+
+/// The same, and each function starts with `first`.
+fn check_with(mode: &str, start: &str, more_functions: usize, first: &str) {
     let mut src = format!("{START}{TYPES}");
     for crash in CRASHES {
-        src += &format!("fn {}(n: usize) {{\n    {}\n}}\n\n", crash.name, crash.body);
+        src += &format!("fn {}(n: usize) {{\n{first}    {}\n}}\n\n", crash.name, crash.body);
     }
     for i in 0..more_functions {
         src += &format!("fn more_{i}(n: int) -> int {{ return n * {i} + 1 }}\n\n");
@@ -351,6 +356,344 @@ fn a_crash_closes_what_the_task_owns_in_release() {
 fn a_crash_closes_what_the_task_owns_in_a_large_program() {
     check_all("--debug", "sync.spawn1", 60);
     check_all("--release", "sync.spawn1", 60);
+}
+
+/// With more than 32 values to close, the compiler keeps most of them in memory.
+#[test]
+fn a_crash_in_a_function_with_many_values_closes_them_all() {
+    let values = |kind: &str, change: &str| -> String {
+        let one = |i: usize| format!("    {kind} more_{i} = f\"{{n}}\"\n{}", change.replace('#', &i.to_string()));
+        (0..40).map(one).collect()
+    };
+    check_with("--debug", "sync.spawn1", 0, &values("let", ""));
+    check_with("--release", "sync.spawn1", 0, &values("let", ""));
+    // These can change in place, and so only the first of them stay out of memory.
+    check_with("--release", "sync.spawn1", 0, &values("let mut", "    more_#.push_str(\"!\")\n"));
+}
+
+/// Such a function gives a value back, loses a part of one, and has a loop with many values of its own.
+#[test]
+fn many_values_close_in_order_however_the_function_ends() {
+    let many = |kind: &str| (0..40).map(|i| format!("let {kind}{i} = note(\"{kind}{i}\")\n")).collect::<String>();
+    let src = format!(
+        r#"{START}
+fn many(which: int, given: Note) -> Note {{
+    {}
+    let pair = Pair(left: note("left"), right: note("right"))
+    eat(pair.left)
+    if which == 0 {{ return a3 }}
+    if which == 1 {{ return given }}
+    for i in 0..2 {{
+        {}
+        if which == 2 && i == 1 {{ print(item(9)) }}
+    }}
+    return late(which as usize)
+}}
+
+fn product(n: int) -> int {{
+    {}
+    return n * 9223372036854775807
+}}
+
+fn work(which: int) {{
+    let got = many(which, note("given"))
+    print("got", got.name)
+}}
+
+fn times(n: int) {{ print("got", product(n)) }}
+
+fn main() {{
+    for which in 0..4 {{
+        sync.catch_panic(work, which)
+        print("--")
+    }}
+    sync.catch_panic(times, 3)
+}}
+"#,
+        many("a"),
+        many("b"),
+        many("c"),
+    );
+    let closed = |kind: &str| (0..40).rev().map(|i| format!("closed {kind}{i}\n")).collect::<String>();
+    let start = "ate left\nclosed left\n";
+    let end = format!("closed right\n{}", closed("a"));
+    let wanted = |result: &str| {
+        [
+            format!("{start}{}closed given\ngot a3\nclosed a3\n", end.replace("closed a3\n", "")),
+            format!("{start}{end}got given\nclosed given\n"),
+            // The crash is in the second round.
+            format!("{start}{0}{0}{end}closed given\n", closed("b")),
+            format!("{start}{0}{0}{end}closed given\n", closed("b")),
+            format!("{}{result}", closed("c")),
+        ]
+        .join("--\n")
+    };
+    for (mode, crashes, result) in [("--debug", 3, ""), ("--release", 2, "got 9223372036854775805\n")] {
+        let (code, out, err) = TempDir::new("order").run(&src, mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(err.matches("kraken panic: ").count(), crashes, "{mode}\n{err}");
+        assert_eq!(out, wanted(result), "{mode}");
+    }
+}
+
+/// In C, the locals of such a function are macros. So no part of an enum or a struct may have the same name as one.
+#[test]
+fn many_values_beside_enums_with_the_same_numbers() {
+    let values: String = (0..40).map(|i| format!("let t{i} = f\"{{a}} {i}\"\n")).collect();
+    let src = format!(
+        r#"import "std/sync"
+
+enum Shape {{ Round(str, int), Named(str), Pair(Shape, Shape), Many([str], str) }}
+
+struct Row {{ v0: str, v1: Shape, v2: str, v3: int }}
+
+fn kind(shape: &Shape) -> str {{
+    when shape {{
+        Shape.Round(name, size) {{ return f"{{name}} {{size}}" }}
+        Shape.Named(name) {{ return f"{{name}}" }}
+        Shape.Pair(a, b) {{ return f"({{kind(a)}}, {{kind(b)}})" }}
+        Shape.Many(names, last) {{ return f"{{names.len()}} {{last}}" }}
+    }}
+}}
+
+fn mix(a: str, b: Shape, c: str, d: Shape) -> Shape {{
+    {values}
+    let mut made = [Shape.Round(f"{{a}}!", 1), Shape.Named(f"{{c}}!"), Shape.Pair(b.copy(), d.copy()), Shape.Many([f"{{a}}", f"{{c}}"], str("end"))]
+    let row = Row(v0: f"{{a}}", v1: d.copy(), v2: f"{{c}}", v3: 4)
+    print(made[2] == Shape.Pair(b.copy(), d.copy()), row.v0, kind(&row.v1), row.v2, row.v3)
+    for shape in &mut made {{
+        when shape {{
+            Shape.Round(name, size) {{ name.push_str("?")
+                *size += 1 }}
+            Shape.Named(name) {{ name.push_str("?") }}
+            Shape.Pair(first, second) {{ *first = Shape.Named(f"{{t0}}") }}
+            Shape.Many(names, last) {{ names.push(f"{{last}}") }}
+        }}
+    }}
+    for shape in &made {{ print(kind(shape)) }}
+    when b {{
+        Shape.Round(name, size) {{ print("round", name, size) }}
+        Shape.Named(name) {{ print("named", name) }}
+        Shape.Pair(first, second) {{ return Shape.Pair(second, first) }}
+        Shape.Many(names, last) {{ return Shape.Many(names, last) }}
+    }}
+    return d
+}}
+
+fn work(n: int) {{
+    let shapes = [Shape.Round(str("r"), 7), Shape.Named(str("n")), Shape.Pair(Shape.Named(str("x")), Shape.Round(str("y"), 2)), Shape.Many([str("m")], str("z"))]
+    print("->", kind(&mix(str("a"), shapes[n].copy(), str("c"), shapes[3 - n].copy())))
+}}
+
+fn main() {{
+    for n in 0..4 {{ sync.catch_panic(work, n) }}
+}}
+"#
+    );
+    let wanted = "\
+true a 1 z c 4
+a!? 2
+c!?
+(a 0, 1 z)
+3 end
+round r 7
+-> 1 z
+true a (x, y 2) c 4
+a!? 2
+c!?
+(a 0, (x, y 2))
+3 end
+named n
+-> (x, y 2)
+true a n c 4
+a!? 2
+c!?
+(a 0, n)
+3 end
+-> (y 2, x)
+true a r 7 c 4
+a!? 2
+c!?
+(a 0, r 7)
+3 end
+-> 1 z
+";
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = TempDir::new("enums").run(&src, mode);
+        assert_eq!((code, out.as_str()), (Some(0), wanted), "{mode}\n{err}");
+    }
+}
+
+/// Lists, tasks and `catch_panic` with closures in functions with many values, and closures with many values of their own.
+/// Whatever crashes, what was made is closed once.
+#[test]
+fn many_values_beside_closures_close_once() {
+    let many = |kind: &str| (0..20).map(|i| format!("let {kind}{i} = note(\"{kind}{i}\")\n")).collect::<String>();
+    let functions = r#"import "std/sync"
+
+struct Note {
+    name: str,
+
+    pub auto fn close(self) { print("closed", self.name) }
+}
+
+fn note(name: &str) -> Note {
+    print("made", name)
+    return Note(name: f"{name}")
+}
+
+/// Crashes if `bad` is this place.
+fn step(bad: int, here: int) -> int { return [here][bad == here ? 1 : 0] }
+
+fn each(from: int, to: int, f: &mut fn(int)) {
+    let own = note("each")
+    for i in from..to { f(i) }
+    print(own.name)
+}
+
+fn lists(bad: int) -> int {
+    MANY_A
+    let mut words = [f"c{bad}", f"a{bad}", f"d{bad}", f"b{bad}"]
+    let mut seen: [str] = []
+    let mut last = note("before")
+    step(bad, 1)
+    words.sort_by(|a, b| {
+        seen.push(f"{a}{b}")
+        if seen.len() == 3 {
+            last = note("changed")
+            step(bad, 2)
+        }
+        a < b
+    })
+    let made = words.map(|w| {
+        let inner = note(f"in {w}")
+        if w.starts_with("c") { step(bad, 3) }
+        note(f"{w}!{inner.name.len()}")
+    })
+    let long = made.filter(|m| step(bad, 4) == 4 && m.name.len() > 1)
+    print(long.len(), made[0].name, words[0], last.name)
+    return made.len() as int
+}
+
+fn caught(bad: int) -> int {
+    MANY_A
+    let given = note("given")
+    print(sync.catch_panic(|| {
+        MANY_B
+        step(bad, 5)
+        f"{b0.name} {given.name}"
+    }))
+    return step(bad, 6)
+}
+
+fn task(bad: int) -> int {
+    MANY_A
+    let given = note("given")
+    let first = sync.spawn(|| {
+        MANY_B
+        step(bad, 7)
+        given.name.len() as int + b1.name.len() as int
+    })
+    print(sync.catch_panic(|| first.wait()))
+    return step(bad, 8)
+}
+
+fn rounds(bad: int, name: str) -> int {
+    let mut sum = 0
+    let mut names = [note("first")]
+    for i in 9..12 {
+        MANY_A
+        each(i, i + 1, |x| {
+            let inner = note(f"inner {a0.name}")
+            sum += step(bad, x)
+            names.push(note(f"{name} {x} {inner.name.len()}"))
+        })
+        if i == 10 { step(bad, 12) }
+    }
+    print(names.len())
+    return sum
+}
+
+"#
+    .replace("MANY_A", &many("a"))
+    .replace("MANY_B", &many("b"));
+    let main = r#"fn main() {
+    for bad in 0..13 {
+        print("--", bad, sync.catch_panic(lists, bad), sync.catch_panic(caught, bad), sync.catch_panic(task, bad))
+        print(sync.catch_panic(|| rounds(bad, f"name")))
+    }
+"#;
+    let more: String = (0..70).map(|i| format!("fn more_{i}(n: int) -> int {{ return [n, {i}][n] }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    print(more_{i}(1))\n")).collect();
+    for (mode, src) in [
+        ("--debug", format!("{functions}{main}}}\n")),
+        ("--release", format!("{functions}{main}}}\n")),
+        ("--release", format!("{functions}{more}{main}{calls}}}\n")),
+    ] {
+        let (_, out, err) = TempDir::new("closures").run(&src, mode);
+        // One for each place from 1 to 12, and the task that crashes ends its `wait` too.
+        assert_eq!(err.matches("kraken panic: ").count(), 13, "{mode}\n{out}{err}");
+        assert_eq!(out.matches("\n-- ").count() + usize::from(out.starts_with("-- ")), 13, "{mode}\n{out}");
+        let names = |start: &str| {
+            let mut names: Vec<&str> = out.lines().filter_map(|line| line.strip_prefix(start)).collect();
+            names.sort_unstable();
+            names
+        };
+        assert!(names("made ").len() > 1000, "{mode}\n{out}");
+        assert_eq!(names("made "), names("closed "), "{mode}");
+        for place in [
+            "called by closure 1 in lists at main.kr:",
+            "called by closure 2 in lists at main.kr:",
+            "called by closure 3 in lists at main.kr:",
+            "called by closure 1 in caught at main.kr:",
+            "called by task 1 in task at main.kr:",
+            "called by closure 1 in rounds at main.kr:",
+        ] {
+            assert!(err.contains(place), "{mode}: {place}\n{err}");
+        }
+    }
+}
+
+/// The compiler makes a function of its own out of such a loop.
+#[test]
+fn many_values_in_a_loop_close_in_each_round() {
+    let values: String = (0..40).map(|i| format!("let b{i} = note(\"b{i}\")\n")).collect();
+    let lengths: Vec<String> = (0..40).map(|i| format!("b{i}.name.len() as int")).collect();
+    let src = format!(
+        r#"{START}
+fn make(n: int) -> [int] {{
+    let mut xs: [int] = []
+    for i in 0..n {{ xs.push(i) }}
+    return xs
+}}
+
+fn go(n: int) {{
+    let own = note("own")
+    let xs = make(3)
+    let ys = make(n)
+    let mut sum = 0
+    for i in 0..3 {{
+        {values}
+        sum += xs[i] * ys[i] + {}
+    }}
+    print("sum", sum, own.name)
+}}
+
+fn main() {{
+    sync.catch_panic(go, 2)
+    print("--")
+    sync.catch_panic(go, 3)
+}}
+"#,
+        lengths.join(" + ")
+    );
+    let round: String = (0..40).rev().map(|i| format!("closed b{i}\n")).collect();
+    let rounds = round.repeat(3);
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = TempDir::new("loop").run(&src, mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(out, format!("{rounds}closed own\n--\n{rounds}sum 335 own\nclosed own\n"), "{mode}");
+    }
 }
 
 #[test]

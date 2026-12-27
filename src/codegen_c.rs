@@ -515,6 +515,32 @@ struct SccEmitted {
     eq_emitted: HashSet<Type>,
 }
 
+/// With more than this to close in one function, there is one guard for all, see `guards_of`.
+const MANY_TO_CLOSE: usize = 16;
+
+/// Each part that can be moved away on its own counts, because clang writes out the closing of each one.
+fn many_to_close(guards: &[Guard]) -> bool {
+    guards.iter().map(|guard| guard.parts.as_ref().map_or(1, Vec::len)).sum::<usize>() > MANY_TO_CLOSE
+}
+
+/// What the guards of a function need in C.
+#[derive(Default)]
+struct Guards {
+    /// Their types and functions, which go before the function.
+    before: String,
+    /// The guards themselves, which go after its locals.
+    inside: String,
+    /// The locals that are in the struct `kr_own`. Their names stand for its fields.
+    in_struct: BTreeSet<LocalId>,
+}
+
+impl Guards {
+    /// After a function, its locals have no other meaning.
+    fn after(&self) -> String {
+        self.in_struct.iter().map(|id| format!("#undef v{id}\n")).collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct HoistedBuf {
     root_local: LocalId,
@@ -606,6 +632,10 @@ struct CGenerator<'a> {
     kept_branches: HashSet<BlockId>,
     /// The locals of the function that start without a value in C.
     empty_at_first: HashSet<LocalId>,
+    /// The guarded locals that are always written before they are read, in a function with many of them.
+    written_first: HashSet<LocalId>,
+    /// Whether the function that is being written has a struct `kr_own`.
+    has_struct: bool,
     /// The locals of this function that are declared where they get their value.
     declared_later: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
@@ -770,6 +800,8 @@ impl<'a> CGenerator<'a> {
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
             empty_at_first: HashSet::new(),
+            written_first: HashSet::new(),
+            has_struct: false,
             declared_later: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
@@ -2114,7 +2146,7 @@ impl<'a> CGenerator<'a> {
     fn layouts_of_cases(&self, name: &str, skip: usize) -> Vec<Layout> {
         let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
         let of_case = |(i, case): (usize, &IrVariant)| {
-            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.v{i}.f{field}"))
+            self.layout_of_fields(&case.fields, Some(name), skip, &|field| format!(".u.c{i}.f{field}"))
         };
         cases.iter().enumerate().map(of_case).collect()
     }
@@ -2502,7 +2534,8 @@ impl<'a> CGenerator<'a> {
                                 )
                                 .unwrap();
                             }
-                            writeln!(self.out, "        }} v{vidx};").unwrap();
+                            // Not `v`: that is the name of a local, and in a function with `kr_own` it is a macro.
+                            writeln!(self.out, "        }} c{vidx};").unwrap();
                         }
                         let last = match &*tag {
                             Tag::Field(ty) => format!(" {ty} tag;"),
@@ -2529,7 +2562,7 @@ impl<'a> CGenerator<'a> {
                             if i != *large && !case.fields.is_empty() && skips[i] == 0 {
                                 writeln!(
                                     self.out,
-                                    "_Static_assert(sizeof((({name}*)NULL)->u.v{i}) <= {}, \"in front of the tag\");",
+                                    "_Static_assert(sizeof((({name}*)NULL)->u.c{i}) <= {}, \"in front of the tag\");",
                                     place.offset
                                 )
                                 .unwrap();
@@ -3062,37 +3095,111 @@ impl<'a> CGenerator<'a> {
         if self.crashes.is_some() { " __attribute__((nothrow))" } else { "" }
     }
 
-    /// Writes the guards of the function `f`, which close its values if the task crashes. The ones of
-    /// values that can lose parts have a type of their own, which goes to `before`.
-    fn guards_of(&mut self, f: &IrFunction, guards: &[Guard]) -> (String, String) {
-        let cname = c_fn_name(&f.name);
-        let mut inside = String::new();
+    /// Writes the guards of the function `f`, which close its values if the task crashes.
+    ///
+    /// Usually each value has a guard of its own, and then most values stay in registers. But clang writes out the
+    /// closing for each call that can crash, and with 100 texts and 300 calls that took 7 seconds. So if there are many,
+    /// they get one guard together. Lists and maps that change in place still have their own, or a loop that fills one
+    /// would get slower. It makes no difference that these close first, because closing them runs no code of the program.
+    /// The locals in `given` have their value already.
+    fn guards_of(&mut self, f: &IrFunction, guards: &[Guard], given: &[LocalId]) -> Guards {
+        let mut out = Guards::default();
         let body = std::mem::take(&mut self.out);
-        for Guard { local, flag, parts } in guards {
-            let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
-            let Some(parts) = parts else {
-                let m = self.mangle(ty);
-                writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
-                continue;
-            };
-            let gone: BTreeSet<LocalId> = parts.iter().flat_map(|part| &part.unless).copied().collect();
-            let name = format!("{cname}_{local}");
-            let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
-            let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
-            write!(
-                self.out,
-                "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};\n\
-                 KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{\n\
-                 \x20   if (KR_LIKELY(!*g->on)) return;\n\
-                 \x20   {ct} v{local} = *g->v;{copies}\n"
-            )
-            .unwrap();
-            self.emit_inst(f, &IrInst::DropParts { flag: None, parts: parts.clone() });
-            self.out.push_str("}\n");
-            let addresses: String = gone.iter().map(|id| format!(", &v{id}")).collect();
-            writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
+        let mut together: Vec<&Guard> = Vec::new();
+        if many_to_close(guards) {
+            let changed = crate::crashes::changed_in_place(f);
+            let mut alone = 0;
+            for guard in guards {
+                let is_alone = alone < MANY_TO_CLOSE
+                    && guard.parts.is_none()
+                    && changed.contains(&guard.local)
+                    && self.registry.closers(&f.locals[guard.local].ty).is_empty();
+                alone += usize::from(is_alone);
+                if !is_alone {
+                    together.push(guard);
+                }
+            }
+            self.guard_together(f, &together, given, &mut out);
         }
-        (std::mem::replace(&mut self.out, body), inside)
+        let flags: HashSet<LocalId> = together.iter().map(|guard| guard.flag).collect();
+        for guard in guards.iter().filter(|guard| !flags.contains(&guard.flag)) {
+            self.guard_alone(f, guard, &mut out.inside);
+        }
+        out.before = std::mem::replace(&mut self.out, body);
+        out
+    }
+
+    /// A value that can lose parts has a type of its own.
+    fn guard_alone(&mut self, f: &IrFunction, guard: &Guard, inside: &mut String) {
+        let Guard { local, flag, parts } = guard;
+        let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
+        let Some(parts) = parts else {
+            let m = self.mangle(ty);
+            writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
+            return;
+        };
+        let gone = guard.gone();
+        let name = format!("{}_{local}", c_fn_name(&f.name));
+        let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
+        let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
+        write!(
+            self.out,
+            "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};\n\
+             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{\n\
+             \x20   if (KR_LIKELY(!*g->on)) return;\n\
+             \x20   {ct} v{local} = *g->v;{copies}\n"
+        )
+        .unwrap();
+        self.emit_inst(f, &IrInst::DropParts { flag: None, parts: parts.clone() });
+        self.out.push_str("}\n");
+        let addresses: String = gone.iter().map(|id| format!(", &v{id}")).collect();
+        writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
+    }
+
+    /// One guard for all of these. The values and their flags are in one struct, which stays in memory, and one function
+    /// closes them. So the function has one place for crashes, and clang writes nothing out for each call. Each `return`
+    /// says before that everything is closed.
+    fn guard_together(&mut self, f: &IrFunction, guards: &[&Guard], given: &[LocalId], out: &mut Guards) {
+        let name = format!("{}_{}", c_fn_name(&f.name), guards[0].local);
+        let flags: BTreeSet<LocalId> = guards.iter().flat_map(|guard| guard.gone().into_iter().chain([guard.flag])).collect();
+        let values: BTreeSet<LocalId> = guards.iter().map(|guard| guard.local).collect();
+        let names: String = flags.iter().map(|id| format!(", v{id}")).collect();
+        let fields: String = values.iter().map(|id| format!(" {} v{id};", self.local_c_type(f, *id))).collect();
+        writeln!(self.out, "typedef struct {{ bool done{names};{fields} }} KrOwn_{name};").unwrap();
+        writeln!(self.out, "KR_UNUSED static __attribute__((noinline, cold, minsize, nothrow)) void kr_lost_{name}(const KrOwn_{name}* own) {{").unwrap();
+        for guard in guards.iter().rev() {
+            let Guard { local, flag, parts } = guard;
+            let ct = self.local_c_type(f, *local);
+            let copies: String = guard.gone().iter().map(|id| format!(" const bool v{id} = own->v{id};")).collect();
+            writeln!(self.out, "    if (own->v{flag}) {{\n    {ct} v{local} = own->v{local};{copies}").unwrap();
+            let close = match parts {
+                Some(parts) => IrInst::DropParts { flag: None, parts: parts.clone() },
+                None => IrInst::Drop { local: *local, flag: None },
+            };
+            self.emit_inst(f, &close);
+            self.out.push_str("    }\n");
+        }
+        writeln!(
+            self.out,
+            "}}\n\
+             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(const KrOwn_{name}* own) {{\n\
+             \x20   if (KR_UNLIKELY(!own->done)) kr_lost_{name}(own);\n\
+             }}"
+        )
+        .unwrap();
+        writeln!(out.inside, "    __attribute__((cleanup(kr_guard_{name}))) KrOwn_{name} kr_own;").unwrap();
+        writeln!(out.inside, "    __builtin_memset(&kr_own, 0, {});", flags.len() + 1).unwrap();
+        out.in_struct = values.into_iter().chain(flags).collect();
+        for id in &out.in_struct {
+            if given.contains(id) {
+                writeln!(out.inside, "    kr_own.v{id} = v{id};").unwrap();
+            } else if f.locals[*id].ty != Type::Bool && !self.written_first.contains(id) {
+                writeln!(out.inside, "    kr_own.v{id} = ({}){{0}};", self.local_c_type(f, *id)).unwrap();
+            }
+        }
+        for id in &out.in_struct {
+            writeln!(out.inside, "#define v{id} kr_own.v{id}").unwrap();
+        }
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {
@@ -4164,15 +4271,15 @@ impl<'a> CGenerator<'a> {
                         for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                             if self.direct_scc_of(fty) == Some(scc_id) {
                                 if max_ch == 1 {
-                                    lines.push(format!("_next = {ptr_var}->u.v{vidx}.f{fidx};"));
+                                    lines.push(format!("_next = {ptr_var}->u.c{vidx}.f{fidx};"));
                                 } else {
                                     lines.push(format!(
-                                        "if ({ptr_var}->u.v{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.v{vidx}.f{fidx};"
+                                        "if ({ptr_var}->u.c{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.c{vidx}.f{fidx};"
                                     ));
                                 }
-                                lines.push(format!("{ptr_var}->u.v{vidx}.f{fidx} = NULL;"));
+                                lines.push(format!("{ptr_var}->u.c{vidx}.f{fidx} = NULL;"));
                             } else if let Some(dc) =
-                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.v{vidx}.f{fidx}"))
+                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.c{vidx}.f{fidx}"))
                             {
                                 lines.push(format!("{dc};"));
                             }
@@ -4493,14 +4600,14 @@ impl<'a> CGenerator<'a> {
                             let tag = b_off + box_idx[fty];
                             writeln!(
                                 self.out,
-                                "            if (v->u.v{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.v{vidx}.f{fidx}); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                "            if (v->u.c{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.c{vidx}.f{fidx}); v->u.c{vidx}.f{fidx} = NULL; }}"
                             )
                             .unwrap();
                         } else {
                             self.emit_scc_drop_field(
                                 scc_id,
                                 fty,
-                                &format!("(&v->u.v{vidx}.f{fidx})"),
+                                &format!("(&v->u.c{vidx}.f{fidx})"),
                                 &box_idx,
                                 b_off,
                                 &list_idx,
@@ -4992,15 +5099,15 @@ impl<'a> CGenerator<'a> {
                             let fct = self.c_type(fty);
                             writeln!(
                                 self.out,
-                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.v{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.v{vidx}.f{fidx}, _b); }}"
+                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.c{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.c{vidx}.f{fidx}, _b); }}"
                             )
                             .unwrap();
                         } else {
                             self.emit_scc_clone_field(
                                 scc_id,
                                 fty,
-                                &format!("(&src->u.v{vidx}.f{fidx})"),
-                                &format!("(&dst->u.v{vidx}.f{fidx})"),
+                                &format!("(&src->u.c{vidx}.f{fidx})"),
+                                &format!("(&dst->u.c{vidx}.f{fidx})"),
                                 &item_idx,
                                 i_off,
                                 &list_idx,
@@ -5499,8 +5606,8 @@ impl<'a> CGenerator<'a> {
                         {
                             let eq = self.emit_eq_expr(
                                 fty,
-                                &format!("a->u.v{vidx}.f{fidx}"),
-                                &format!("b->u.v{vidx}.f{fidx}"),
+                                &format!("a->u.c{vidx}.f{fidx}"),
+                                &format!("b->u.c{vidx}.f{fidx}"),
                             );
                             writeln!(self.out, "            if (!({eq})) return false;").unwrap();
                         }
@@ -5510,15 +5617,15 @@ impl<'a> CGenerator<'a> {
                             let tag = p_off + pair_idx[fty];
                             writeln!(
                                 self.out,
-                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.v{vidx}.f{fidx}, b->u.v{vidx}.f{fidx});"
+                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.c{vidx}.f{fidx}, b->u.c{vidx}.f{fidx});"
                             )
                             .unwrap();
                         } else if self.direct_scc_of(fty) == Some(scc_id) {
                             self.emit_scc_eq_field(
                                 scc_id,
                                 fty,
-                                &format!("(&a->u.v{vidx}.f{fidx})"),
-                                &format!("(&b->u.v{vidx}.f{fidx})"),
+                                &format!("(&a->u.c{vidx}.f{fidx})"),
+                                &format!("(&b->u.c{vidx}.f{fidx})"),
                                 &pair_idx,
                                 p_off,
                                 &list_idx,
@@ -6047,14 +6154,14 @@ impl<'a> CGenerator<'a> {
                             if self.registry.is_boxed_enum_field(name, fty) {
                                 let fct = self.c_type(fty);
                                 let inner_drop = self
-                                    .emit_drop_call(fty, &format!("v->u.v{vidx}.f{fidx}"))
+                                    .emit_drop_call(fty, &format!("v->u.c{vidx}.f{fidx}"))
                                     .map(|c| format!("{c}; "))
                                     .unwrap_or_default();
                                 drops.push(format!(
-                                    "if (v->u.v{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.v{vidx}.f{fidx}, sizeof({fct})); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                    "if (v->u.c{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.c{vidx}.f{fidx}, sizeof({fct})); v->u.c{vidx}.f{fidx} = NULL; }}"
                                 ));
                             } else if let Some(dc) =
-                                self.emit_drop_call(fty, &format!("&v->u.v{vidx}.f{fidx}"))
+                                self.emit_drop_call(fty, &format!("&v->u.c{vidx}.f{fidx}"))
                             {
                                 drops.push(format!("{dc};"));
                             }
@@ -6216,19 +6323,19 @@ impl<'a> CGenerator<'a> {
                                     let fct = self.c_type(fty);
                                     let c = self.emit_clone_expr(
                                         fty,
-                                        &format!("(*v.u.v{vidx}.f{fidx})"),
+                                        &format!("(*v.u.c{vidx}.f{fidx})"),
                                     );
                                     writeln!(
                                         self.out,
-                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.v{vidx}.f{fidx} = _b; }}"
+                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.c{vidx}.f{fidx} = _b; }}"
                                     )
                                     .unwrap();
                                 } else if !self.is_bits(fty) && *fty != Type::StrView {
                                     let c = self.emit_clone_expr(
                                         fty,
-                                        &format!("v.u.v{vidx}.f{fidx}"),
+                                        &format!("v.u.c{vidx}.f{fidx}"),
                                     );
-                                    writeln!(self.out, "            out.u.v{vidx}.f{fidx} = {c};")
+                                    writeln!(self.out, "            out.u.c{vidx}.f{fidx} = {c};")
                                         .unwrap();
                                 }
                             }
@@ -6342,13 +6449,13 @@ impl<'a> CGenerator<'a> {
                             for (fidx, (_, fty)) in var.fields.iter().enumerate() {
                                 let (ae, be) = if self.registry.is_boxed_enum_field(name, fty) {
                                     (
-                                        format!("(*{a}.u.v{vidx}.f{fidx})"),
-                                        format!("(*{b}.u.v{vidx}.f{fidx})"),
+                                        format!("(*{a}.u.c{vidx}.f{fidx})"),
+                                        format!("(*{b}.u.c{vidx}.f{fidx})"),
                                     )
                                 } else {
                                     (
-                                        format!("{a}.u.v{vidx}.f{fidx}"),
-                                        format!("{b}.u.v{vidx}.f{fidx}"),
+                                        format!("{a}.u.c{vidx}.f{fidx}"),
+                                        format!("{b}.u.c{vidx}.f{fidx}"),
                                     )
                                 };
                                 let eq = self.emit_eq_expr(fty, &ae, &be);
@@ -6750,8 +6857,9 @@ impl<'a> CGenerator<'a> {
         guards: &[Guard],
     ) {
         let guards: Vec<Guard> = guards.iter().filter(|guard| outline.local_vars.contains(&guard.local)).cloned().collect();
-        let (types, guards) = self.guards_of(f, &guards);
-        self.out.push_str(&types);
+        let given = [outline.live_ins.as_slice(), &outline.live_outs].concat();
+        let guards = self.guards_of(f, &guards, &given);
+        self.out.push_str(&guards.before);
         let mut params = Vec::new();
         let mut void_suppressions = Vec::new();
 
@@ -6803,13 +6911,13 @@ impl<'a> CGenerator<'a> {
             // Also if the loop only sets it: a loop that doesn't get there leaves the old value.
             writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
         }
-        for &id in &outline.local_vars {
+        for &id in outline.local_vars.iter().filter(|id| !guards.in_struct.contains(id)) {
             let ct = self.local_c_type(f, id);
             let start = self.start_value(id);
             writeln!(self.out, "    KR_UNUSED {ct} v{id}{start};").unwrap();
         }
         self.declare_closures(f, |id| outline.local_vars.contains(id));
-        self.out.push_str(&guards);
+        self.out.push_str(&guards.inside);
         if let Some(promo) = &outline.promo {
             self.emit_promo_var_decls(promo);
         }
@@ -6892,9 +7000,10 @@ impl<'a> CGenerator<'a> {
             for &id in &outline.live_outs {
                 writeln!(self.out, "    *_out_v{id} = v{id};").unwrap();
             }
-            writeln!(self.out, "    return;").unwrap();
+            let done = if guards.in_struct.is_empty() { "" } else { "kr_own.done = true; " };
+            writeln!(self.out, "    {done}return;").unwrap();
         }
-        writeln!(self.out, "}}\n").unwrap();
+        writeln!(self.out, "}}\n{}", guards.after()).unwrap();
 
         self.active_exit_bb = None;
         self.hoisted_bufs = saved_hoisted;
@@ -7070,6 +7179,13 @@ impl<'a> CGenerator<'a> {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
         });
 
+        self.written_first = if many_to_close(&guards) || many_to_close(&loop_guards) {
+            let guarded = guards.iter().chain(&loop_guards).map(|guard| guard.local).collect();
+            written_before_read(f, &targeted_bbs, &guarded)
+        } else {
+            HashSet::new()
+        };
+
         // Eliminate dead pure drop flags across non-outlined blocks.
         let guarded = guards.iter().map(|guard| guard.flag).collect();
         let (drop_actions, dead_drop_flags) =
@@ -7178,8 +7294,10 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        let (guard_types, guards) = self.guards_of(f, &guards);
-        self.out.push_str(&guard_types);
+        let given: Vec<LocalId> = f.given().collect();
+        let guards = self.guards_of(f, &guards, &given);
+        self.out.push_str(&guards.before);
+        self.has_struct = !guards.in_struct.is_empty();
         let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
@@ -7258,6 +7376,7 @@ impl<'a> CGenerator<'a> {
                 || !live_locals[loc.id]
                 || fold_plan.folded_locals.contains(&loc.id)
                 || dead_drop_flags.contains(&loc.id)
+                || guards.in_struct.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
                 || self.declared_later.contains(&loc.id)
             {
@@ -7296,7 +7415,7 @@ impl<'a> CGenerator<'a> {
         // The ones in a loop with a helper of its own are declared there.
         let in_helper = |id: &LocalId| loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id));
         self.declare_closures(f, |id| live_locals[*id] && !in_helper(id));
-        self.out.push_str(&guards);
+        self.out.push_str(&guards.inside);
 
         if let Some(dispatch) = radix_dispatch {
             self.out.push_str(&dispatch);
@@ -7434,7 +7553,8 @@ impl<'a> CGenerator<'a> {
             let body = self.out.split_off(start);
             with_outside(&body, outside, &mut self.out);
         }
-        writeln!(self.out, "}}\n").unwrap();
+        writeln!(self.out, "}}\n{}", guards.after()).unwrap();
+        self.has_struct = false;
 
         if use_noalias_worker {
             writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
@@ -8050,11 +8170,11 @@ impl<'a> CGenerator<'a> {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.v{variant_idx}.f{fidx} = _eb; }}"
+                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.c{variant_idx}.f{fidx} = _eb; }}"
                         )
                         .unwrap();
                     } else {
-                        writeln!(self.out, "    v{dst}.u.v{variant_idx}.f{fidx} = {fe};")
+                        writeln!(self.out, "    v{dst}.u.c{variant_idx}.f{fidx} = {fe};")
                             .unwrap();
                     }
                 }
@@ -8094,19 +8214,19 @@ impl<'a> CGenerator<'a> {
                     if *borrow_field {
                         writeln!(
                             self.out,
-                            "    v{dst} = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx};"
+                            "    v{dst} = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx};"
                         )
                         .unwrap();
                     } else {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
+                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
                         )
                         .unwrap();
                     }
                 } else {
-                    let mut field = format!("v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}");
+                    let mut field = format!("v{scrutinee}{acc}u.c{variant_idx}.f{field_idx}");
                     if *borrow_field {
                         field = match self.local_type(*dst) {
                             view if is_view(view) => self.ref_to(behind_refs(view), &field),
@@ -9643,7 +9763,7 @@ impl<'a> CGenerator<'a> {
                 if fidx > 0 {
                     self.emit_show_text(", ");
                 }
-                let field = format!("v->u.v{vidx}.f{fidx}");
+                let field = format!("v->u.c{vidx}.f{fidx}");
                 let is_boxed = self.registry.is_boxed_enum_field(name, fty);
                 self.emit_show_expr(&if is_boxed { format!("(*{field})") } else { field }, fty, true);
             }
@@ -9874,9 +9994,20 @@ impl<'a> CGenerator<'a> {
             }
             IrTerm::Return(Some(v)) => {
                 let e = self.val_expr(*v);
-                writeln!(self.out, "    return {e};").unwrap();
+                if !self.has_struct {
+                    writeln!(self.out, "    return {e};").unwrap();
+                } else if e == format!("v{v}") {
+                    writeln!(self.out, "    kr_own.done = true; return {e};").unwrap();
+                } else {
+                    // This can still crash.
+                    let ct = self.c_type(&Self::fn_ret_type(f));
+                    writeln!(self.out, "    {{ {ct} result = {e}; kr_own.done = true; return result; }}").unwrap();
+                }
             }
-            IrTerm::Return(None) => writeln!(self.out, "    return;").unwrap(),
+            IrTerm::Return(None) => {
+                let done = if self.has_struct { "kr_own.done = true; " } else { "" };
+                writeln!(self.out, "    {done}return;").unwrap();
+            }
             IrTerm::Unreachable => writeln!(self.out, "    kr_fatal(\"unreachable\");").unwrap(),
         }
     }
@@ -15771,7 +15902,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     #[test]
     fn values_moved_out_run() {
         run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
-        run_programs(include_str!("../tests/programs/moved_run.txt"), 4);
+        run_programs(include_str!("../tests/programs/moved_run.txt"), 12);
     }
 
     /// Pointers into separate parts of one value can be used together if nothing is stored in itself.
@@ -15947,7 +16078,7 @@ fn main() {
 
     #[test]
     fn pointers_in_other_fields_do_not_count() {
-        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 18);
+        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 21);
     }
 
     #[test]
