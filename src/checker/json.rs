@@ -20,11 +20,12 @@ use crate::span::{Diagnostic, Span};
 use crate::token::TokenKind;
 use crate::types::{
     CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, OwnJson, Type, TypeRegistry,
+    VariantDef,
 };
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 21] = [
+const OF_LIBRARY: [&str; 24] = [
     "Json",
     "Items",
     "Members",
@@ -34,6 +35,9 @@ const OF_LIBRARY: [&str; 21] = [
     "read_value",
     "write_value",
     "pretty_value",
+    "read_variant",
+    "write_variant",
+    "pretty_variant",
     "write_compact",
     "write_pretty",
     "line_of",
@@ -58,6 +62,16 @@ const MOST_NAMES: usize = 8;
 /// How many values can be inside each other when a type that contains itself is written. The smallest stack is
 /// 8 MB. In a release build, it has room for 60,000 levels of a struct with 17 fields that are lists and maps.
 const MOST_LEVELS: usize = 5000;
+/// The name in JSON that says which variant an object is.
+const TYPE: &str = "type";
+/// The name in JSON of the values in a variant that have no name in the program.
+const VALUE: &str = "value";
+/// A message names at most so many variants.
+const MOST_VARIANTS: usize = 8;
+/// An enum with more values than this in all its variants has a function for each variant. In a debug build, a function has a
+/// place on the stack for each of its variables: about 300 bytes for a value here. A value inside of another one needs all
+/// of that again, and there can be 128 levels in a text. In one function, the program is smaller.
+const MOST_IN_ONE: usize = 32;
 
 /// A function of the library whose body is made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +81,10 @@ pub(super) enum Made {
     ReadName,
     Write,
     WritePretty,
+    /// These are for one variant of an enum.
+    ReadVariant,
+    WriteVariant,
+    PrettyVariant,
 }
 
 impl Made {
@@ -77,14 +95,17 @@ impl Made {
             "read_name" => Self::ReadName,
             "write_value" => Self::Write,
             "pretty_value" => Self::WritePretty,
+            "read_variant" => Self::ReadVariant,
+            "write_variant" => Self::WriteVariant,
+            "pretty_variant" => Self::PrettyVariant,
             _ => return None,
         })
     }
 
     pub(super) fn way(self) -> Way {
         match self {
-            Self::Parse | Self::Read | Self::ReadName => Way::Read,
-            Self::Write | Self::WritePretty => Way::Write,
+            Self::Parse | Self::Read | Self::ReadName | Self::ReadVariant => Way::Read,
+            Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant => Way::Write,
         }
     }
 }
@@ -117,10 +138,12 @@ impl OwnJson {
     }
 }
 
-/// A field of a struct, and what `fields()` says about it.
+/// A field of a struct, and what `fields()` says about it. Or a field of a variant.
 struct Member<'r> {
     field: &'r str,
     ty: &'r Type,
+    /// The types of the other values, if this is a list of all the values without a name in a variant.
+    others: Vec<&'r Type>,
     at: Span,
     /// Its name in JSON.
     name: &'r str,
@@ -141,8 +164,70 @@ enum LeaveOut {
 impl Member<'_> {
     /// True if a text without this field is wrong.
     fn is_needed(&self) -> bool {
-        self.leave_out != LeaveOut::IfEmpty && !matches!(self.ty, Type::Optional(_))
+        self.leave_out != LeaveOut::IfEmpty && (self.is_list() || !matches!(self.ty, Type::Optional(_)))
     }
+
+    /// True for several values without a name.
+    fn is_list(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// The types of the values in it.
+    fn types(&self) -> impl Iterator<Item = &Type> {
+        std::iter::once(self.ty).chain(self.others.iter().copied())
+    }
+}
+
+/// A variant of an enum.
+struct Variant<'r> {
+    declared: &'r str,
+    /// Its name in JSON.
+    name: &'r str,
+    /// The values without a name are together one member, which stands where the first of them does.
+    members: Vec<Member<'r>>,
+    /// For each value in the program, its member and its place there.
+    places: Vec<(usize, usize)>,
+    has_unnamed: bool,
+}
+
+/// The variants of the enum `name`, in their order.
+fn variants<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Variant<'r>> {
+    let said = registry.json_fields.get(registry.declared_name(name));
+    let all = registry.enums.get(name).into_iter().flat_map(|def| &def.variants);
+    let variant = |def: &'r VariantDef| {
+        let mut members: Vec<Member> = Vec::new();
+        let mut places = Vec::new();
+        let mut without_name = None;
+        for (field, ty, at) in &def.fields {
+            if let (None, Some(i)) = (field, without_name) {
+                let list: &mut Member = &mut members[i];
+                list.others.push(ty);
+                places.push((i, list.others.len()));
+                continue;
+            }
+            if field.is_none() {
+                without_name = Some(members.len());
+            }
+            let name = field.as_deref().unwrap_or(VALUE);
+            places.push((members.len(), 0));
+            let leave_out = LeaveOut::Never;
+            members.push(Member { field: name, ty, others: Vec::new(), at: *at, name, is_omitted: false, leave_out, module: "" });
+        }
+        let one = said.and_then(|said| said.fields.get(&def.name));
+        let name = one.and_then(|one| one.name.as_deref()).unwrap_or(&def.name);
+        Variant { declared: &def.name, name, members, places, has_unnamed: without_name.is_some() }
+    };
+    all.map(variant).collect()
+}
+
+/// True if each variant with values gets its own function.
+fn is_split(all: &[Variant]) -> bool {
+    all.iter().map(|variant| variant.places.len()).sum::<usize>() > MOST_IN_ONE
+}
+
+/// True for an enum whose variants are only names. Then each one is a text in JSON.
+fn is_only_names(registry: &TypeRegistry, name: &str) -> bool {
+    registry.enums.get(name).is_some_and(|def| def.variants.iter().all(|variant| variant.fields.is_empty()))
 }
 
 /// The fields of the struct `name`, in their order.
@@ -158,7 +243,7 @@ fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
             _ => LeaveOut::Never,
         };
         let name = one.and_then(|one| one.name.as_deref()).unwrap_or(field);
-        Member { field, ty, at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out, module }
+        Member { field, ty, others: Vec::new(), at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out, module }
     };
     fields.map(member).collect()
 }
@@ -325,7 +410,7 @@ pub(super) fn problem(registry: &TypeRegistry, ty: &Type, way: Way, here: &[Limi
     let does = if way == Way::Read { "read from JSON" } else { "written as JSON" };
     let (message, label) = match search.field {
         Some((owner, field, span)) => {
-            (format!("`{owner}` can't be {does} because of its field `{field}`"), Some((span, why)))
+            (format!("`{owner}` can't be {does} because of its {field}"), Some((span, why)))
         }
         None => (format!("{why}, so it can't be {does}"), None),
     };
@@ -351,7 +436,7 @@ struct Search<'r> {
     way: Way,
     here: &'r [Limit],
     seen: HashSet<String>,
-    /// The field that is being looked at: its struct, its name and its place.
+    /// What is being looked at: the struct or the enum, "field `x`" or "variant `X`", and its place.
     field: Option<(String, String, Span)>,
     param: Option<Type>,
 }
@@ -405,8 +490,7 @@ impl Search<'_> {
                     Some(Own::By(_, shape)) => return self.problem_in(&shape, ty),
                 }
                 if matches!(ty, Type::Enum(_)) {
-                    let help = "write an `impl Codable` for it with `encode` and `decode`";
-                    return Some((format!("the enum `{name}` has no JSON yet"), Some(help)));
+                    return self.problem_of_variants(name);
                 }
                 if let Some(found) = self.of_library(name) {
                     return Some(found);
@@ -415,7 +499,7 @@ impl Search<'_> {
                     if member.is_omitted && !is_read {
                         continue;
                     }
-                    let outer = self.field.replace((name.clone(), member.field.to_string(), member.at));
+                    let outer = self.field.replace((name.clone(), format!("field `{}`", member.field), member.at));
                     if let Some(found) = self.problem(member.ty) {
                         return Some(found);
                     }
@@ -425,6 +509,30 @@ impl Search<'_> {
             }
             _ => Some((format!("JSON has nothing for a `{ty}`"), None)),
         }
+    }
+
+    /// The same for the variants of the enum `name`.
+    fn problem_of_variants(&mut self, name: &str) -> Option<(String, Option<&'static str>)> {
+        for variant in variants(self.registry, name) {
+            for (i, member) in variant.members.iter().enumerate() {
+                let outer = self.field.replace((name.to_string(), format!("variant `{}`", variant.declared), member.at));
+                let help = "give the field another name";
+                if member.name == TYPE {
+                    return Some((format!("in JSON, `{TYPE}` already says which variant it is"), Some(help)));
+                }
+                // Another name that is there twice is a mistake without JSON too, and has its own error.
+                if member.name == VALUE && variant.members[..i].iter().any(|other| other.name == VALUE) && variant.has_unnamed {
+                    return Some((format!("in JSON, the values without a name are called `{VALUE}` already"), Some(help)));
+                }
+                for ty in member.types() {
+                    if let Some(found) = self.problem(ty) {
+                        return Some(found);
+                    }
+                }
+                self.field = outer;
+            }
+        }
+        None
     }
 
     /// The same for what the type `ty` is in JSON because of an `impl`.
@@ -467,12 +575,14 @@ impl Search<'_> {
     }
 }
 
-/// True for a type whose `encode` gives a text, or whose `decode` takes one.
+/// True for a type whose `encode` gives a text, or whose `decode` takes one, and for an enum that is only names. Also for
+/// one with a mistake that is reported already.
 fn is_text(registry: &TypeRegistry, name: &str, way: Way) -> bool {
     match own(registry, name, way) {
         Some(Own::By(_, Shape::Value(ty))) => matches!(ty.behind_pointers(), Type::Str | Type::StrView),
         Some(Own::Wrong) => true,
-        _ => false,
+        Some(_) => false,
+        None => is_only_names(registry, name) || is_wrong_enum(registry, name),
     }
 }
 
@@ -622,6 +732,10 @@ fn inside(registry: &TypeRegistry, name: &str, way: Way) -> Vec<Type> {
     match own(registry, name, way) {
         Some(Own::By(_, shape)) => shape.types().into_iter().cloned().collect(),
         Some(Own::OnlyOther | Own::Wrong) => Vec::new(),
+        None if registry.enums.contains_key(name) => {
+            let all = variants(registry, name);
+            all.iter().flat_map(|variant| &variant.members).flat_map(Member::types).cloned().collect()
+        }
         None => {
             let all = members(registry, name);
             let all = all.iter().filter(|member| way == Way::Read || !member.is_omitted);
@@ -630,27 +744,86 @@ fn inside(registry: &TypeRegistry, name: &str, way: Way) -> Vec<Type> {
     }
 }
 
+/// The names of the types directly in what is written for the type `name`.
+fn names_inside(registry: &TypeRegistry, name: &str) -> Vec<String> {
+    inside(registry, name, Way::Write).iter().filter_map(name_in).map(str::to_string).collect()
+}
+
 /// True if a value of the type `name` can have others of the same type inside.
 fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
-    let mut found = false;
-    for ty in inside(registry, name, Way::Write) {
-        each_type(registry, &ty, Way::Write, &mut |inner| found |= inner == name);
+    let mut seen = HashSet::new();
+    let mut waiting = names_inside(registry, name);
+    while let Some(inner) = waiting.pop() {
+        if inner == name {
+            return true;
+        }
+        if !seen.contains(&inner) {
+            waiting.extend(names_inside(registry, &inner));
+            seen.insert(inner);
+        }
     }
-    found
+    false
 }
 
 /// True if there can be any number of levels in a value of the type `ty`.
 fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
-    let mut found = false;
-    each_type(registry, ty, Way::Write, &mut |name| found |= contains_itself(registry, name));
+    /// How far the search is with a type.
+    enum Step {
+        Look(String),
+        /// Everything inside of it was looked at.
+        Leave(String),
+    }
+    // The types that the search is inside of now, and the ones that it is done with.
+    let (mut around, mut done) = (HashSet::new(), HashSet::new());
+    let mut waiting: Vec<Step> = name_in(ty).map(|name| Step::Look(name.to_string())).into_iter().collect();
+    while let Some(step) = waiting.pop() {
+        match step {
+            Step::Leave(name) => {
+                around.remove(&name);
+                done.insert(name);
+            }
+            Step::Look(name) if around.contains(&name) => return true,
+            Step::Look(name) if done.contains(&name) => {}
+            Step::Look(name) => {
+                waiting.push(Step::Leave(name.clone()));
+                waiting.extend(names_inside(registry, &name).into_iter().map(Step::Look));
+                around.insert(name);
+            }
+        }
+    }
+    false
+}
+
+/// True if a type in `ty` has a mistake that is reported at the type, or at the `impl` that says how it is read or written.
+fn has_mistake(registry: &TypeRegistry, ty: &Type, way: Way) -> bool {
+    let mut found = has_wrong_key(registry, ty);
+    each_type(registry, ty, way, &mut |name| {
+        found |= matches!(own(registry, name, way), Some(Own::Wrong)) || is_wrong_enum(registry, name);
+        found |= inside(registry, name, way).iter().any(|ty| has_wrong_key(registry, ty));
+    });
     found
 }
 
-/// True if an `impl` has a mistake that says how a type in `ty` is read or written.
-fn has_mistake(registry: &TypeRegistry, ty: &Type, way: Way) -> bool {
-    let mut found = false;
-    each_type(registry, ty, way, &mut |name| found |= matches!(own(registry, name, way), Some(Own::Wrong)));
-    found
+/// True if `ty` has a map in it whose keys are such an enum.
+fn has_wrong_key(registry: &TypeRegistry, ty: &Type) -> bool {
+    match ty {
+        Type::Ref { inner, .. } | Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => has_wrong_key(registry, inner),
+        Type::Map(key, value) => {
+            matches!(key.behind_pointers(), Type::Enum(name) if is_wrong_enum(registry, name)) || has_wrong_key(registry, value)
+        }
+        _ => false,
+    }
+}
+
+/// True for an enum without variants, or with a name that is there twice.
+fn is_wrong_enum(registry: &TypeRegistry, name: &str) -> bool {
+    let Some(def) = registry.enums.get(name) else { return false };
+    let mut names = HashSet::new();
+    let is_twice = |variant: &VariantDef| {
+        let mut names = HashSet::new();
+        variant.fields.iter().filter_map(|(field, ..)| field.as_ref()).any(|field| !names.insert(field))
+    };
+    def.variants.is_empty() || def.variants.iter().any(|variant| !names.insert(&variant.name) || is_twice(variant))
 }
 
 /// True if a value of the type `ty` can have a field with `Omit` in it. A message never shows what is in such a field.
@@ -676,22 +849,20 @@ fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     found
 }
 
-/// The body that `made` has for the type `ty`, and what the names of types in it stand for. Its places start
-/// at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
+/// The body that `made` has for the type `ty` or for one variant of it, and what the names of types in it stand for. Its
+/// places start at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
 pub(super) fn body(
     registry: &TypeRegistry,
     made: Made,
     ty: &Type,
+    variant: Option<usize>,
     start: usize,
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
-    // A type that is only a name can have no JSON by itself, and that is fine.
-    if made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() {
+    // For one variant, the whole enum was looked at already. And a type that is only a name can have no JSON by itself.
+    if variant.is_none() && (made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() || has_mistake(registry, ty, made.way())) {
         return None;
     }
-    if has_mistake(registry, ty, made.way()) {
-        return None;
-    }
-    let is_pretty = made == Made::WritePretty;
+    let is_pretty = matches!(made, Made::WritePretty | Made::PrettyVariant);
     let mut code = Code { fail: "return none", is_pretty, is_deep: is_pretty && has_no_end(registry, ty), ..Code::new(registry) };
     match made {
         Made::Parse => {
@@ -719,6 +890,14 @@ pub(super) fn body(
         Made::Write | Made::WritePretty => {
             code.write_whole(ty);
             code.flush();
+        }
+        Made::ReadVariant => code.read_variant(ty, &variants(registry, name_in(ty)?)[variant?]),
+        Made::WriteVariant | Made::PrettyVariant => {
+            let variant = &variants(registry, name_in(ty)?)[variant?];
+            code.name_lines();
+            code.line("when value {");
+            code.write_variant(variant);
+            code.line("_ {}\n}");
         }
     }
     let text = format!("fn made() {{\n{}}}\n", code.out);
@@ -770,6 +949,23 @@ fn empty(ty: &Type) -> Option<String> {
         Type::Array(inner, len) => format!("[{}; {len}]", zero(inner)?),
         _ => return zero(ty),
     })
+}
+
+/// The variable for the value `j` of the member `i`, while it is read.
+fn place(i: usize, j: usize) -> String {
+    if j == 0 { format!("f{i}") } else { format!("f{i}_{j}") }
+}
+
+/// The names of these variants in JSON, for a message: "`Red`, `Green` or `Blue`".
+fn any_of(all: &[Variant]) -> String {
+    let mut names: Vec<String> = all.iter().take(MOST_VARIANTS).map(|variant| format!("`{}`", escaped(variant.name))).collect();
+    if all.len() > MOST_VARIANTS + 1 {
+        names.push(format!("one of {} others", all.len() - MOST_VARIANTS));
+    } else if let Some(last) = all.get(MOST_VARIANTS) {
+        names.push(format!("`{}`", escaped(last.name)));
+    }
+    let last = names.pop().expect("an enum has a variant");
+    if names.is_empty() { last } else { format!("{} or {last}", names.join(", ")) }
 }
 
 /// The first and the last number of an integer type that fits in an `i64`, for the made code.
@@ -927,6 +1123,7 @@ impl<'r> Code<'r> {
         }
         let value = match ty {
             Type::Struct(name) => return self.read_struct(name),
+            Type::Enum(name) if !is_json(ty) => return self.read_enum(name),
             Type::List(inner) => {
                 let of = self.ty(ty);
                 self.line("if !parser.open(91u8, level, \"a list\") { return none }");
@@ -1016,6 +1213,12 @@ impl<'r> Code<'r> {
                 self.line("let key = (*name).copy()");
                 Some("key".to_string())
             }
+            Type::Enum(name) if is_wrong_enum(self.registry, name) => None,
+            Type::Enum(name) if own(self.registry, name, Way::Read).is_none() && is_only_names(self.registry, name) => {
+                self.line("let mut next = 0");
+                self.find_variant(&variants(self.registry, name));
+                Some(self.nth_variant(name))
+            }
             Type::Struct(name) | Type::Enum(name) => {
                 let Some(Own::By(half, Shape::Value(text))) = own(self.registry, name, Way::Read) else { return None };
                 let value = if text == Type::StrView { "name" } else { "(*name).copy()" };
@@ -1076,55 +1279,141 @@ impl<'r> Code<'r> {
     }
 
     /// The whole body that reads a struct.
+    fn read_struct(&mut self, name: &str) {
+        let mut fields = members(self.registry, name);
+        // A text that this program wrote doesn't have the fields with `Omit`, so they aren't expected between others.
+        fields.sort_by_key(|member| member.is_omitted);
+        self.line("parser.next_byte()\nlet start = parser.at");
+        self.line("if !parser.open(123u8, level, \"an object\") { return none }");
+        let values = self.read_members(&fields, false);
+        let parts: Vec<_> = fields.iter().zip(&values).map(|(member, value)| format!("{}: {}", member.field, value[0])).collect();
+        let of = self.ty(&Type::Struct(name.to_string()));
+        self.line(&format!("return {of}({})", parts.join(", ")));
+    }
+
+    /// The whole body that reads an enum: `"Red"`, `{"type": "Red"}` or `{"type": "Circle", "r": 1.5}`.
+    ///
+    /// The first two are the same for every enum, so a text can still be read after a variant got its first field.
+    fn read_enum(&mut self, name: &str) {
+        let all = variants(self.registry, name);
+        let is_plain = is_only_names(self.registry, name);
+        let what = if is_plain { any_of(&all) } else { format!("an object with a `{TYPE}`") };
+        self.line("parser.next_byte()\nlet start = parser.at\nlet mut form = 0u8\nlet mut next = 0");
+        self.line(&format!("let name = parser.variant(level, &mut form, {}) else {{ return none }}", literal(&what)));
+        self.find_variant(&all);
+        self.line("if form == 2u8 { parser.at = start + 1 }");
+        let end = "if form != 0u8 && !parser.end_variant(form, level + 1) { return none }";
+        if is_plain {
+            self.line(end);
+            let value = self.nth_variant(name);
+            return self.line(&format!("return {value}"));
+        }
+        let whole = Type::Enum(name.to_string());
+        let of = self.ty(&whole);
+        self.line("when next {");
+        for (i, variant) in all.iter().enumerate() {
+            // The last one is also for every other number, which there is none of.
+            let number = if i + 1 == all.len() { "_".to_string() } else { i.to_string() };
+            self.line(&format!("{number} {{"));
+            if variant.members.is_empty() {
+                self.line(end);
+                self.line(&format!("return {of}.{}", variant.declared));
+            } else if is_split(&all) {
+                let number = self.number(i);
+                self.line(&format!("return read_variant[{of}, {number}](parser, level, start, form)"));
+            } else {
+                self.read_variant(&whole, variant);
+            }
+            self.line("}");
+        }
+        self.line("}");
+    }
+
+    /// Reads the values of a variant of the enum `ty`.
+    fn read_variant(&mut self, ty: &Type, variant: &Variant) {
+        let values = self.read_members(&variant.members, true);
+        let parts: Vec<_> = variant.places.iter().map(|&(member, i)| values[member][i].as_str()).collect();
+        let of = self.ty(ty);
+        self.line(&format!("return {of}.{}({})", variant.declared, parts.join(", ")));
+    }
+
+    /// The type that stands for the number of a variant.
+    fn number(&mut self, i: usize) -> String {
+        self.ty(&Type::Array(Box::new(Type::Bool), i))
+    }
+
+    /// Sets `next` to the number of the variant that is called `name`. Every other name is a mistake.
+    fn find_variant(&mut self, all: &[Variant]) {
+        let names: Vec<(&str, usize)> = all.iter().enumerate().map(|(i, variant)| (variant.name, i)).collect();
+        self.find_name(&names, all.len());
+        self.line(&format!("if next == {} {{", all.len()));
+        self.line(&format!("parser.wrong(parser.name_at, 25u8, {})\nreturn none\n}}", literal(&any_of(all))));
+    }
+
+    /// The variant with the number `next` of an enum that is only names.
+    fn nth_variant(&mut self, name: &str) -> String {
+        let of = self.ty(&Type::Enum(name.to_string()));
+        let all = variants(self.registry, name);
+        let mut arms = String::new();
+        for (i, variant) in all.iter().enumerate() {
+            let number = if i + 1 == all.len() { "_".to_string() } else { i.to_string() };
+            writeln!(arms, "{number} {{ {of}.{} }}", variant.declared).expect("a string");
+        }
+        format!("when next {{\n{arms}}}")
+    }
+
+    /// Reads the members of an object after its `{`, which is at `start`. Returns what stands for the values of each one.
+    /// With `is_variant`, the member `type` was read already, and `form` says how.
     ///
     /// Most texts have the fields in the same order as the struct, without spaces. So it first looks for exactly
     /// the next name, and only reads a name if that isn't there.
     ///
     /// Each way out of the function closes every field again, so there are only a few: after a mistake, the loop
     /// ends, and `parser` knows what it was.
-    fn read_struct(&mut self, name: &str) {
-        let registry = self.registry;
-        let mut fields = members(registry, name);
-        // A text that this program wrote doesn't have the fields with `Omit`, so they aren't expected between others.
-        fields.sort_by_key(|member| member.is_omitted);
-        self.line("parser.next_byte()");
-        self.line("let start = parser.at");
-        self.line("if !parser.open(123u8, level, \"an object\") { return none }");
-        for (i, Member { ty, .. }) in fields.iter().enumerate() {
-            let (ty, value) = match empty(ty) {
-                Some(value) => ((*ty).clone(), value),
-                None => (Type::Optional(Box::new((*ty).clone())), "none".to_string()),
-            };
-            let of = self.ty(&ty);
-            self.line(&format!("let mut f{i}: {of} = {value}"));
+    fn read_members(&mut self, fields: &[Member], is_variant: bool) -> Vec<Vec<String>> {
+        for (i, member) in fields.iter().enumerate() {
+            for (j, ty) in member.types().enumerate() {
+                let (ty, value) = match empty(ty) {
+                    Some(value) => (ty.clone(), value),
+                    None => (Type::Optional(Box::new(ty.clone())), "none".to_string()),
+                };
+                let of = self.ty(&ty);
+                self.line(&format!("let mut {}: {of} = {value}", place(i, j)));
+            }
         }
-        let groups: Vec<_> = fields.chunks(MARKS).collect();
-        for i in 0..groups.len() {
-            self.line(&format!("let mut seen{i} = 0u64"));
+        let mut names: Vec<(&str, usize)> = fields.iter().enumerate().map(|(i, member)| (member.name, i)).collect();
+        if is_variant {
+            names.push((TYPE, fields.len()));
         }
-        self.line("let mut is_first = true");
+        let groups = names.len().div_ceil(MARKS);
+        for i in 0..groups {
+            let is_there = is_variant && i == fields.len() / MARKS;
+            let mark = 1u64 << (fields.len() % MARKS);
+            let first = if is_there { format!("form == 1u8 ? {mark}u64 : 0u64") } else { "0u64".to_string() };
+            self.line(&format!("let mut seen{i} = {first}"));
+        }
+        self.line(if is_variant { "let mut is_first = form == 2u8" } else { "let mut is_first = true" });
         self.line("let mut next = 0");
-        self.line("while true {");
+        self.line(if is_variant { "while form != 0u8 {" } else { "while true {" });
         if !fields.is_empty() {
             self.line("let is_next = when next {");
             for (i, member) in fields.iter().enumerate() {
-                let comma = if i == 0 { "" } else { "," };
+                let comma = if i == 0 && !is_variant { "" } else { "," };
                 self.line(&format!("{i} {{ parser.goes_on({}) }}", literal(&format!("{comma}\"{}\":", escaped(member.name)))));
             }
             self.line("_ { false }\n}");
             self.line("if !is_next {");
         }
         self.line("let name = parser.name(is_first) else { break }");
-        let names: Vec<(&str, usize)> = fields.iter().enumerate().map(|(i, member)| (member.name, i)).collect();
-        self.find_name(&names, fields.len());
+        self.find_name(&names, names.len());
         if !fields.is_empty() {
             self.line("}");
         }
         self.line("is_first = false");
-        for i in 0..groups.len() {
-            let is_here = match groups.len() {
-                1 => format!("next < {}", fields.len()),
-                _ => format!("next / {MARKS} == {i} && next < {}", fields.len()),
+        for i in 0..groups {
+            let is_here = match groups {
+                1 => format!("next < {}", names.len()),
+                _ => format!("next / {MARKS} == {i} && next < {}", names.len()),
             };
             self.line(&format!("if {is_here} {{\nlet mark = 1u64 << (next % {MARKS}) as u64"));
             self.line(&format!("if seen{i} & mark != 0u64 {{\nparser.twice()\nbreak\n}}\nseen{i} |= mark\n}}"));
@@ -1137,13 +1426,18 @@ impl<'r> Code<'r> {
                 self.line("let hidden = parser.at");
                 self.fail = "parser.hide(hidden)\nbreak";
             }
-            let value = self.read(member.ty, 1);
-            self.line(&format!("f{i} = {value}\n}}"));
+            if member.is_list() {
+                self.read_values(member, i);
+            } else {
+                let value = self.read(member.ty, 1);
+                self.line(&format!("{} = {value}", place(i, 0)));
+            }
+            self.line("}");
         }
         self.line("_ { if !parser.skip(level + 1) { break } }\n}");
         self.line("next += 1");
         self.line("}");
-        for (i, group) in groups.iter().enumerate() {
+        for (i, group) in fields.chunks(MARKS).enumerate() {
             for (is_omitted, missing) in [(false, "missing"), (true, "missing_omitted")] {
                 let is_one = |member: &Member| member.is_needed() && member.is_omitted == is_omitted;
                 let needed = group.iter().enumerate().filter(|(_, member)| is_one(member));
@@ -1158,18 +1452,40 @@ impl<'r> Code<'r> {
             }
         }
         self.line("if parser.err_code != 0u8 { return none }");
-        let mut parts = Vec::new();
-        for (i, Member { field, ty, leave_out, .. }) in fields.iter().enumerate() {
-            if empty(ty).is_none() {
-                let missing = if *leave_out == LeaveOut::IfEmpty { format!("{}.new()", self.ty(ty)) } else { "{ return none }".to_string() };
-                self.line(&format!("let g{i} = f{i} else {missing}"));
-                parts.push(format!("{field}: g{i}"));
-            } else {
-                parts.push(format!("{field}: f{i}"));
+        let mut all = Vec::new();
+        for (i, member) in fields.iter().enumerate() {
+            let mut values = Vec::new();
+            for (j, ty) in member.types().enumerate() {
+                let from = place(i, j);
+                if empty(ty).is_some() {
+                    values.push(from);
+                    continue;
+                }
+                let is_empty = member.leave_out == LeaveOut::IfEmpty;
+                let missing = if is_empty { format!("{}.new()", self.ty(ty)) } else { "{ return none }".to_string() };
+                let name = from.replace('f', "g");
+                self.line(&format!("let {name} = {from} else {missing}"));
+                values.push(name);
             }
+            all.push(values);
         }
-        let of = self.ty(&Type::Struct(name.to_string()));
-        self.line(&format!("return {of}({})", parts.join(", ")));
+        all
+    }
+
+    /// Reads the list with the values without a name of a variant, which is the member `i`.
+    fn read_values(&mut self, member: &Member, i: usize) {
+        let fail = self.fail;
+        let what = literal(&format!("a list of exactly {} values", member.others.len() + 1));
+        let start = self.new_name();
+        let wrong = format!("parser.wrong({start}, 27u8, {what})\n{fail}");
+        self.line(&format!("parser.next_byte()\nlet {start} = parser.at"));
+        self.line(&format!("if !parser.open(91u8, level + 1, {what}) {{ {fail} }}"));
+        for (j, ty) in member.types().enumerate() {
+            self.line(&format!("if !(parser.more({}) else {{ {fail} }}) {{\n{wrong}\n}}", j == 0));
+            let value = self.read(ty, 2);
+            self.line(&format!("{} = {value}", place(i, j)));
+        }
+        self.line(&format!("if parser.more(false) else {{ {fail} }} {{\n{wrong}\n}}"));
     }
 
     /// Sets `next` to the number of the field that is called `name`, or to `other`.
@@ -1313,8 +1629,9 @@ impl<'r> Code<'r> {
         match key {
             Type::Ref { inner, .. } => self.write_key(inner, &format!("(*{place})")),
             Type::Struct(name) | Type::Enum(name) => {
-                if let Some(Own::By(half, Shape::Value(text))) = own(self.registry, name, Way::Write) {
-                    self.write_own_value(half, &text, place, 0);
+                match own(self.registry, name, Way::Write) {
+                    Some(Own::By(half, Shape::Value(text))) => self.write_own_value(half, &text, place, 0),
+                    _ => self.write(key, place, 0),
                 }
             }
             Type::Str | Type::StrView => self.write(key, place, 0),
@@ -1335,6 +1652,7 @@ impl<'r> Code<'r> {
         }
         match ty {
             Type::Struct(name) => self.write_struct(name),
+            Type::Enum(name) if !is_json(ty) => self.write_enum(name),
             Type::Array(_, 0) => self.add("[]"),
             Type::List(inner) | Type::Array(inner, _) => {
                 self.line("let len = value.len()\nif len == 0 {\nout.push_str(\"[]\")\nreturn\n}");
@@ -1423,6 +1741,70 @@ impl<'r> Code<'r> {
         }
         self.between("last");
         self.add("}");
+    }
+
+    fn write_enum(&mut self, name: &str) {
+        let all = variants(self.registry, name);
+        if is_only_names(self.registry, name) {
+            self.line("out.push_str(when value {");
+            for Variant { declared, name, .. } in &all {
+                self.line(&format!("{declared} {{ {} }}", literal(&format!("\"{}\"", escaped(name)))));
+            }
+            return self.line("})");
+        }
+        if contains_itself(self.registry, name) {
+            self.line(&format!("if level > {MOST_LEVELS} {{ too_deep() }}"));
+        }
+        let is_split = is_split(&all);
+        if !is_split || all.iter().any(|variant| variant.members.is_empty()) {
+            self.name_lines();
+        }
+        self.line("when value {");
+        for (i, variant) in all.iter().enumerate() {
+            if !is_split || variant.members.is_empty() {
+                self.write_variant(variant);
+                continue;
+            }
+            let (of, number) = (self.ty(&Type::Enum(name.to_string())), self.number(i));
+            let function = if self.is_pretty { "pretty_variant" } else { "write_variant" };
+            let values = vec!["_"; variant.places.len()].join(", ");
+            self.line(&format!("{}({values}) {{ {function}[{of}, {number}](out, value, level) }}", variant.declared));
+        }
+        self.line("}");
+    }
+
+    /// The arm for a variant in a `when` over the value.
+    fn write_variant(&mut self, variant: &Variant) {
+        let names: Vec<String> = variant.places.iter().map(|&(member, i)| place(member, i)).collect();
+        let values = if names.is_empty() { String::new() } else { format!("({})", names.join(", ")) };
+        self.line(&format!("{}{values} {{", variant.declared));
+        self.add("{");
+        self.between("first");
+        let colon = if self.is_pretty { ": " } else { ":" };
+        self.add(&format!("\"{TYPE}\"{colon}\"{}\"", escaped(variant.name)));
+        for (i, member) in variant.members.iter().enumerate() {
+            self.between("line");
+            if !member.is_list() {
+                self.write_member(member.name, member.ty, &format!("(*{})", place(i, 0)));
+                continue;
+            }
+            self.add(&format!("\"{}\"{colon}[", member.name));
+            self.flush();
+            self.line("{\nlet level = level + 1");
+            self.name_lines();
+            for (j, ty) in member.types().enumerate() {
+                self.between(if j == 0 { "first" } else { "line" });
+                self.write(ty, &format!("(*{})", place(i, j)), 1);
+            }
+            self.between("last");
+            self.add("]");
+            self.flush();
+            self.line("}");
+        }
+        self.between("last");
+        self.add("}");
+        self.flush();
+        self.line("}");
     }
 
     /// The name of a field, and its value at `place`.

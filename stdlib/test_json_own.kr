@@ -634,6 +634,34 @@ fn selves() {
     go[Selves](&text.replace("2025-01", "soon"))
 }
 
+/// These are the names in an object that is read value by value.
+enum Light { Red, Green, Blue }
+
+struct Count { key: Light, value: int }
+
+struct Counts { all: [Count] }
+
+struct CountIter {
+    all: &[Count]
+    at: usize
+
+    fn next(&mut self) -> &Count? {
+        let one = self.all.get(self.at) else { return none }
+        self.at += 1
+        return one
+    }
+}
+
+impl Codable for Counts {
+    fn encode(&self) -> ObjectOf[CountIter] { return ObjectOf(CountIter(all: &self.all, at: 0)) }
+
+    fn decode(members: Members[Light, int]) -> Counts {
+        let mut all: [Count] = []
+        for one in members { all.push(Count(key: one.key, value: one.value)) }
+        return Counts(all: all)
+    }
+}
+
 fn main() {
     dates()
     print("---- values ----")
@@ -653,6 +681,9 @@ fn main() {
     go[Branch]("{\"name\":\"a\",\"kids\":[{\"name\":\"b\",\"kids\":[]}]}")
     print("---- selves ----")
     selves()
+    print("---- names of variants ----")
+    go[Counts]("{\"Green\":2,\"Red\":1}")
+    go[Counts]("{\"Green\":2,\"Pink\":1}")
 }
 
 //> "2026-02-03"
@@ -803,3 +834,6 @@ fn main() {
 //> 2 (1 values) true ["2025-01"] 2 <x> true "<x>"
 //> <"2026-12"> (1 values) <<x>>
 //> ! few[0]: `soon` is no month (line 1, column 55)
+//> ---- names of variants ----
+//> {"Green":2,"Red":1}
+//> ! line 1, column 12: expected `Red`, `Green` or `Blue`, found "Pink"
