@@ -116,6 +116,7 @@ impl<'p> ProgramChecker<'p> {
         }
         self.check_impls();
         self.read_json_fields(program);
+        self.read_own_json(program);
         self.registry.analyze_recursive_types();
         self.check_recursive_value_types(&program.items);
         self.check_top_level_array_sizes(&program.items);

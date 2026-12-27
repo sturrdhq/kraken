@@ -1,0 +1,44 @@
+// JSON for the types of "std/collections". This file is only part of the module in a program that uses both.
+
+import { BTreeIter, BTreeMap, Deque, DequeIter, Nothing, Set } from "std/collections"
+
+/// A set is a list. A value that is there twice counts once.
+impl Codable for Set[T] {
+    fn encode(&self) -> ListOf[&[T: Nothing]] { return ListOf(self.iter()) }
+
+    fn decode(items: Items[T]) -> Set[T] {
+        let mut all: Set[T] = Set.new()
+        for item in items { all.insert(item) }
+        return all
+    }
+}
+
+impl Codable for Deque[T] {
+    fn encode(&self) -> ListOf[DequeIter[T]] { return ListOf(self.iter()) }
+
+    fn decode(items: Items[T]) -> Deque[T] {
+        let mut all: Deque[T] = Deque.new()
+        for item in items { all.push_back(item) }
+        return all
+    }
+}
+
+/// An object with its members in the order of the keys. As in every map, a name that is there twice is an error.
+impl Codable for BTreeMap[K, V] {
+    fn encode(&self) -> ObjectOf[BTreeIter[K, V]] { return ObjectOf(self.iter()) }
+
+    fn decode(members: Members[K, V]) -> BTreeMap[K, V] {
+        let mut members = members
+        let mut all: BTreeMap[K, V] = BTreeMap.new()
+        while true {
+            let member = members.next() else { break }
+            let count = all.len()
+            all.insert(member.key, member.value)
+            if all.len() == count {
+                members.twice()
+                break
+            }
+        }
+        return all
+    }
+}

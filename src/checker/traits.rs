@@ -212,7 +212,7 @@ impl<'p> ProgramChecker<'p> {
         let mut functions = HashMap::new();
         for f in &i.functions {
             let name = crate::names::without_impl(&f.name.name);
-            if t.functions.iter().any(|of| of.name.name == name) {
+            if t.functions.iter().any(|of| of.name.name == name) || json_own::functions_of(of_trait).contains(&name) {
                 functions.entry(name.to_string()).or_insert_with(|| f.name.name.clone());
                 self.declare_fn(f, &i.type_params, seen_fns);
             } else {
@@ -222,8 +222,11 @@ impl<'p> ProgramChecker<'p> {
                 self.report(or_similar(found, name, known, "declared here"));
             }
         }
+        // JSON has two ways to write an `impl`, and only one of them is in the trait.
+        let own_json = self.own_json_in(i, &owner, &mut functions);
+        let asked = if own_json.is_some() { &[][..] } else { &t.functions };
         let mut missing: Vec<&FnDecl> = Vec::new();
-        for f in &t.functions {
+        for f in asked {
             let name = &f.name.name;
             if functions.contains_key(name) {
                 continue;
@@ -250,7 +253,8 @@ impl<'p> ProgramChecker<'p> {
             let first = signature_text(missing[0]);
             self.report(found.with_help(format!("write `{first} {{ ... }}` in it")));
         }
-        let wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
+        let mut wrong: HashSet<String> = missing.iter().map(|f| f.name.name.clone()).collect();
+        wrong.extend(own_json.into_iter().flatten().map(str::to_string));
         functions.extend(wrong.iter().map(|name| (name.clone(), name.clone())));
         // `collect_limits` reports the ones that aren't a trait.
         let limit = |(param, written): &(usize, TypeExpr)| {
@@ -339,7 +343,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     /// The function that the type itself has under this name, if the module of the `impl` can use it.
-    fn own_function(&self, owner: &str, name: &str, i: &ImplDecl) -> Option<Span> {
+    pub(super) fn own_function(&self, owner: &str, name: &str, i: &ImplDecl) -> Option<Span> {
         let key = format!("{owner}.{name}");
         let is_private = self.registry.private.contains_key(&format!("{key}()"));
         if is_private && module_of(owner) != i.module {

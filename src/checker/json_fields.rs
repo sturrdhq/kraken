@@ -34,7 +34,10 @@ impl<'p> ProgramChecker<'p> {
             let Some(def) = self.registry.impl_of(stored_as, CODABLE).filter(|def| def.span == i.head()) else {
                 continue;
             };
-            let stored = def.functions.get(FIELDS).cloned();
+            // It can have `encode` and `decode` instead, see `json_own`.
+            let Some(stored) = def.functions.get(FIELDS).cloned() else {
+                continue;
+            };
             let same = |s: &&'p StructDecl| s.name.name == owner;
             let structs = program.items.iter().filter_map(|item| if let Item::Struct(s) = item { Some(s) } else { None });
             let Some(s) = structs.into_iter().find(same) else {
@@ -44,7 +47,7 @@ impl<'p> ProgramChecker<'p> {
                 self.report(found);
                 continue;
             };
-            let in_impl = i.functions.iter().find(|f| Some(&f.name.name) == stored.as_ref());
+            let in_impl = i.functions.iter().find(|f| Some(&f.name.name) == Some(&stored));
             // `impl Codable for User {}` uses the function that `User` itself has.
             let (f, module) = match (in_impl, s.methods.iter().find(|f| f.name.name == FIELDS)) {
                 (Some(f), _) => (f, i.module.as_str()),

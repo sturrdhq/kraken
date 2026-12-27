@@ -22,6 +22,7 @@ mod exprs;
 mod generics;
 mod json;
 mod json_fields;
+mod json_own;
 mod library;
 mod limits;
 mod lists;

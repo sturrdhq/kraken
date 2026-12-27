@@ -10,16 +10,26 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::ast::{Block, Item};
+use super::generics::{Substitute, walk_type};
+use super::resolve_type_with_registry;
+use crate::ast::{Block, Item, TypeExpr};
 use crate::lexer;
+use crate::names::module_of;
 use crate::parser;
 use crate::span::{Diagnostic, Span};
-use crate::types::{CODABLE, FloatType, HasTrait, IntType, Limit, Type, TypeRegistry};
+use crate::token::TokenKind;
+use crate::types::{
+    CODABLE, DECODABLE, ENCODABLE, FloatType, HasTrait, IntType, Limit, OwnForm, OwnHalf, Type, TypeRegistry,
+};
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 17] = [
+const OF_LIBRARY: [&str; 21] = [
     "Json",
+    "Items",
+    "Members",
+    "skip_items",
+    "skip_members",
     "reader",
     "read_value",
     "write_value",
@@ -37,6 +47,8 @@ const OF_LIBRARY: [&str; 17] = [
     "too_deep",
     "is_blank",
 ];
+/// What the name of an `encode` or `decode` starts with in the code. See `Code::own`.
+const OWN: &str = "own_";
 /// The bits of one `seen`.
 const MARKS: usize = 64;
 /// An array with more items than this can only be read if the items are numbers, characters or `bool`.
@@ -52,6 +64,7 @@ const MOST_LEVELS: usize = 5000;
 pub(super) enum Made {
     Parse,
     Read,
+    ReadName,
     Write,
     WritePretty,
 }
@@ -61,15 +74,23 @@ impl Made {
         Some(match template.strip_prefix("std/json::")? {
             "parse" => Self::Parse,
             "read_value" => Self::Read,
+            "read_name" => Self::ReadName,
             "write_value" => Self::Write,
             "pretty_value" => Self::WritePretty,
             _ => return None,
         })
     }
+
+    pub(super) fn way(self) -> Way {
+        match self {
+            Self::Parse | Self::Read | Self::ReadName => Way::Read,
+            Self::Write | Self::WritePretty => Way::Write,
+        }
+    }
 }
 
 /// Whether a value is read or written. Some types can only be written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Way {
     Read,
     Write,
@@ -147,6 +168,76 @@ fn can_be_none(ty: &Type) -> bool {
     }
 }
 
+/// What a type with its own `encode` or `decode` is in JSON.
+enum Shape {
+    Value(Type),
+    Items(Type),
+    Members { key: Type, value: Type, is_map: bool },
+}
+
+impl Shape {
+    fn types(&self) -> Vec<&Type> {
+        match self {
+            Self::Value(ty) | Self::Items(ty) => vec![ty],
+            Self::Members { key, value, .. } => vec![key, value],
+        }
+    }
+}
+
+/// What an `impl` says about a type and one of the two ways.
+enum Own<'r> {
+    By(&'r OwnHalf, Shape),
+    /// It is only written, or only read.
+    OnlyOther,
+    /// It has a mistake, which is reported there.
+    Wrong,
+}
+
+/// None for a type that is read and written field by field.
+fn own<'r>(registry: &'r TypeRegistry, name: &str, way: Way) -> Option<Own<'r>> {
+    let own = registry.own_json.get(registry.declared_name(name))?;
+    let half = if way == Way::Write { &own.encode } else { &own.decode };
+    let Some(half) = half else { return Some(Own::OnlyOther) };
+    let Some(form) = &half.form else { return Some(Own::Wrong) };
+    let known = |ty: &TypeExpr| resolve_type_with_registry(registry, &for_version(registry, name, half, ty), false, &mut Vec::new());
+    let shape = match form {
+        OwnForm::Value(ty) => Shape::Value(known(ty)),
+        OwnForm::Items(item) => Shape::Items(known(item)),
+        OwnForm::Members { key, value, is_map } => {
+            Shape::Members { key: known(key), value: known(value), is_map: *is_map }
+        }
+    };
+    Some(Own::By(half, shape))
+}
+
+/// A type in an `impl` as it is for `name`, which can be one version of a generic type.
+fn for_version(registry: &TypeRegistry, name: &str, half: &OwnHalf, ty: &TypeExpr) -> TypeExpr {
+    let args = registry.instances.get(name).map(|(_, args)| args.as_slice()).unwrap_or_default();
+    let env: HashMap<String, Type> = half.params.iter().cloned().zip(args.iter().cloned()).collect();
+    let mut ty = ty.clone();
+    walk_type(&mut ty, &mut Substitute(&env));
+    ty
+}
+
+/// The types that `encode` gives and `decode` takes somewhere in `ty`, as far as they aren't written out yet.
+pub(super) fn unknown_types(registry: &TypeRegistry, ty: &Type, way: Way) -> Vec<TypeExpr> {
+    let mut unknown = Vec::new();
+    if registry.own_json.is_empty() {
+        return unknown;
+    }
+    each_type(registry, ty, way, &mut |name, _| {
+        if let Some(Own::By(half, shape)) = own(registry, name, way) {
+            let written = match half.form.as_ref().expect("it has a shape") {
+                OwnForm::Value(ty) | OwnForm::Items(ty) => vec![ty],
+                OwnForm::Members { key, value, .. } => vec![key, value],
+            };
+            let all = written.into_iter().zip(shape.types()).filter(|(_, ty)| ty.is_error());
+            unknown.extend(all.map(|(written, _)| for_version(registry, name, half, written)));
+        }
+    });
+    unknown
+}
+
 /// `name` as it stands between the quotes in JSON, in the way that `write_text` writes it.
 fn escaped(name: &str) -> String {
     let mut out = String::new();
@@ -175,10 +266,31 @@ pub(super) struct Problem {
     param: Option<Type>,
 }
 
-/// Whether a type has the trait `Codable`. It needs no `impl` for that, JSON only has to be able to read and write it.
-pub(crate) fn is_codable(registry: &TypeRegistry, ty: &Type, here: &[Limit]) -> HasTrait {
-    match [Way::Read, Way::Write].into_iter().find_map(|way| problem(registry, ty, way, here)) {
-        Some(found) => HasTrait::No { inner: found.param.unwrap_or_else(|| ty.clone()), needs: CODABLE.to_string() },
+impl Problem {
+    /// The error at `at`.
+    pub(super) fn error(self, at: Span) -> Diagnostic {
+        let found = Diagnostic::error(self.message, at).with_code("no-json").with_some_help(self.help);
+        match self.label {
+            Some((place, label)) => found.with_label(place, label),
+            None => found,
+        }
+    }
+}
+
+/// What the traits `Codable`, `Encodable` and `Decodable` are about.
+pub(super) fn ways_of(of_trait: &str) -> &'static [Way] {
+    match of_trait {
+        ENCODABLE => &[Way::Write],
+        DECODABLE => &[Way::Read],
+        _ => &[Way::Read, Way::Write],
+    }
+}
+
+/// Whether a type has the trait `Codable`, or one of its halves. It needs no `impl` for that, JSON only has to be able to
+/// read and write it.
+pub(crate) fn is_codable(registry: &TypeRegistry, ty: &Type, of_trait: &str, here: &[Limit]) -> HasTrait {
+    match ways_of(of_trait).iter().find_map(|way| problem(registry, ty, *way, here)) {
+        Some(found) => HasTrait::No { inner: found.param.unwrap_or_else(|| ty.clone()), needs: of_trait.to_string() },
         None if registry.mentions_stand_in(ty) => HasTrait::Open,
         None => HasTrait::Yes,
     }
@@ -235,16 +347,13 @@ impl Search<'_> {
                 }
                 self.problem(inner)
             }
-            Type::Map(key, value) => match &**key {
-                Type::StrView if is_read => Some((format!("the key of `{ty}` only points at a text"), Some("use `str`"))),
-                Type::Str | Type::StrView | Type::Int(_) if !is_large(key) => self.problem(value),
-                _ => Some((format!("names in JSON are text, and `{ty}` has a `{key}` as the key"), None)),
-            },
+            Type::Map(key, value) => self.problem_of_name(key, ty).or_else(|| self.problem(value)),
             Type::Optional(inner) => match &**inner {
                 Type::Optional(_) => Some((format!("a `{ty}` has two kinds of `none`, and JSON only has `null`"), None)),
                 _ => self.problem(inner),
             },
-            Type::Struct(name) => {
+            Type::Enum(name) if name == JSON => None,
+            Type::Struct(name) | Type::Enum(name) => {
                 if self.registry.stand_ins.contains(name) {
                     if let HasTrait::No { inner, .. } = self.registry.has_trait(ty, CODABLE, self.here) {
                         self.param = Some(inner);
@@ -254,6 +363,22 @@ impl Search<'_> {
                 }
                 if !self.seen.insert(name.clone()) {
                     return None;
+                }
+                match own(self.registry, name, self.way) {
+                    None => {}
+                    Some(Own::Wrong) => return None,
+                    Some(Own::OnlyOther) => {
+                        let (does, help) = match self.way {
+                            Way::Read => ("only written: it has an `encode` and no `decode`", "write an `impl Codable` with both"),
+                            Way::Write => ("only read: it has a `decode` and no `encode`", "write an `impl Codable` with both"),
+                        };
+                        return Some((format!("a `{name}` is {does}"), Some(help)));
+                    }
+                    Some(Own::By(_, shape)) => return self.problem_in(&shape, ty),
+                }
+                if matches!(ty, Type::Enum(_)) {
+                    let help = "write an `impl Codable` for it with `encode` and `decode`";
+                    return Some((format!("the enum `{name}` has no JSON yet"), Some(help)));
                 }
                 if let Some(found) = self.of_library(name) {
                     return Some(found);
@@ -270,9 +395,32 @@ impl Search<'_> {
                 }
                 None
             }
-            Type::Enum(name) if name == JSON => None,
-            Type::Enum(name) => Some((format!("the enum `{name}` has no JSON yet"), None)),
             _ => Some((format!("JSON has nothing for a `{ty}`"), None)),
+        }
+    }
+
+    /// The same for what the type `ty` is in JSON because of an `impl`.
+    fn problem_in(&mut self, shape: &Shape, ty: &Type) -> Option<(String, Option<&'static str>)> {
+        match shape {
+            // `decode` gets this text before it is gone.
+            Shape::Value(Type::StrView) => None,
+            Shape::Value(inner) | Shape::Items(inner) => self.problem(inner),
+            Shape::Members { key, value, .. } => self.problem_of_name(key, ty).or_else(|| self.problem(value)),
+        }
+    }
+
+    /// Why `key` can't be a name in the object that `ty` is.
+    fn problem_of_name(&self, key: &Type, ty: &Type) -> Option<(String, Option<&'static str>)> {
+        let name = if self.way == Way::Write { key.behind_pointers() } else { key };
+        match name {
+            Type::StrView if self.way == Way::Read => {
+                Some((format!("the key of `{ty}` only points at a text"), Some("use `str`")))
+            }
+            Type::Str | Type::StrView | Type::Error => None,
+            Type::Int(_) if !is_large(name) => None,
+            Type::Struct(param) if self.registry.stand_ins.contains(param) => None,
+            Type::Struct(of) | Type::Enum(of) if is_text(self.registry, of, self.way) => None,
+            _ => Some((format!("names in JSON are text, and `{ty}` has a `{name}` as the key"), None)),
         }
     }
 
@@ -292,6 +440,15 @@ impl Search<'_> {
             (_, Way::Write) => ("", "write only the values from it that you need"),
         };
         Some((format!("a `{name}` has no JSON{yet}"), Some(help)))
+    }
+}
+
+/// True for a type whose `encode` gives a text, or whose `decode` takes one.
+fn is_text(registry: &TypeRegistry, name: &str, way: Way) -> bool {
+    match own(registry, name, way) {
+        Some(Own::By(_, Shape::Value(ty))) => matches!(ty.behind_pointers(), Type::Str | Type::StrView),
+        Some(Own::Wrong) => true,
+        _ => false,
     }
 }
 
@@ -327,46 +484,72 @@ impl PrivateInJson {
     }
 }
 
-/// The structs in `ty` with a private field that `fields()` doesn't name, and that field.
+/// The structs in `ty` with a private field that nothing opens for JSON, and that field. `fields()` opens the ones that it
+/// names, and an own `encode` or `decode` those of its module in whatever it gives or takes.
 pub(super) fn private_fields(registry: &TypeRegistry, ty: &Type, way: Way) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-    each_struct(registry, ty, way, &mut seen, &mut |name| {
+    let mut found: Vec<(String, String)> = Vec::new();
+    each_type(registry, ty, way, &mut |name, opened| {
         let declared = registry.declared_name(name);
+        if registry.own_json.contains_key(declared) || opened.contains(&module_of(declared)) {
+            return;
+        }
         let said = registry.json_fields.get(declared);
         let fields = registry.structs.get(name).into_iter().flat_map(|def| &def.fields);
         let fields = fields.filter(|(field, _, _)| said.is_none_or(|said| !said.fields.contains_key(field)));
         let mut private = fields.filter(|(field, _, _)| registry.private.contains_key(&format!("{declared}.{field}")));
-        found.extend(private.next().map(|(field, _, _)| (name.to_string(), field.clone())));
+        if let Some((field, _, _)) = private.next() && found.iter().all(|(other, _)| other != name) {
+            found.push((name.to_string(), field.clone()));
+        }
     });
     found
 }
 
-/// Calls `f` for each struct in `ty` that is read or written, also inside of another one.
-fn each_struct(registry: &TypeRegistry, ty: &Type, way: Way, seen: &mut HashSet<String>, f: &mut impl FnMut(&str)) {
-    match ty {
-        Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => {
-            each_struct(registry, inner, way, seen, f);
-        }
-        Type::Map(_, value) => each_struct(registry, value, way, seen, f),
-        Type::Struct(name) if seen.insert(name.clone()) => {
-            f(name);
-            for member in members(registry, name) {
-                if way == Way::Read || !member.is_omitted {
-                    each_struct(registry, member.ty, way, seen, f);
-                }
+/// Calls `f` for each struct and enum in `ty` that is read or written, also inside of another one. `f` also gets the
+/// modules of the `encode` and `decode` that lead there.
+fn each_type<'r>(registry: &'r TypeRegistry, ty: &Type, way: Way, f: &mut impl FnMut(&str, &[&'r str])) {
+    let mut seen = HashSet::new();
+    let mut waiting = vec![(ty.clone(), Vec::new())];
+    while let Some((ty, opened)) = waiting.pop() {
+        match ty {
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => {
+                waiting.push((*inner, opened));
             }
+            Type::Map(_, value) => waiting.push((*value, opened)),
+            Type::Struct(name) | Type::Enum(name) if name != JSON && seen.insert((name.clone(), opened.clone())) => {
+                f(&name, &opened);
+                let (inside, opened) = inside(registry, &name, way, opened);
+                // The last one is looked at first.
+                waiting.extend(inside.into_iter().rev().map(|ty| (ty, opened.clone())));
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
-/// True if a value of the struct `name` can have others of the same type inside.
+/// The types directly in the JSON of the type `name`, and the modules that are opened there.
+fn inside<'r>(registry: &'r TypeRegistry, name: &str, way: Way, mut opened: Vec<&'r str>) -> (Vec<Type>, Vec<&'r str>) {
+    match own(registry, name, way) {
+        Some(Own::By(half, shape)) => {
+            if !opened.contains(&half.module.as_str()) {
+                opened.push(&half.module);
+                opened.sort_unstable();
+            }
+            (shape.types().into_iter().cloned().collect(), opened)
+        }
+        Some(Own::OnlyOther | Own::Wrong) => (Vec::new(), opened),
+        None => {
+            let all = members(registry, name);
+            let all = all.iter().filter(|member| way == Way::Read || !member.is_omitted);
+            (all.map(|member| member.ty.clone()).collect(), opened)
+        }
+    }
+}
+
+/// True if a value of the type `name` can have others of the same type inside.
 fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
-    let mut seen = HashSet::new();
     let mut found = false;
-    for member in members(registry, name).iter().filter(|member| !member.is_omitted) {
-        each_struct(registry, member.ty, Way::Write, &mut seen, &mut |inner| found |= inner == name);
+    for ty in inside(registry, name, Way::Write, Vec::new()).0 {
+        each_type(registry, &ty, Way::Write, &mut |inner, _| found |= inner == name);
     }
     found
 }
@@ -374,15 +557,29 @@ fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
 /// True if there can be any number of levels in a value of the type `ty`.
 fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
     let mut found = false;
-    each_struct(registry, ty, Way::Write, &mut HashSet::new(), &mut |name| found |= contains_itself(registry, name));
+    each_type(registry, ty, Way::Write, &mut |name, _| found |= contains_itself(registry, name));
     found
 }
 
 /// True if a value of the type `ty` can have a field with `Omit` in it. A message never shows what is in such a field.
 fn has_omitted(registry: &TypeRegistry, ty: &Type) -> bool {
     let mut found = false;
-    each_struct(registry, ty, Way::Read, &mut HashSet::new(), &mut |name| {
-        found |= members(registry, name).iter().any(|member| member.is_omitted);
+    each_type(registry, ty, Way::Read, &mut |name, _| {
+        let is_own = own(registry, name, Way::Read).is_some();
+        found |= !is_own && members(registry, name).iter().any(|member| member.is_omitted);
+    });
+    found
+}
+
+/// True if a value of the type `ty` can be refused by a `decode`.
+fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
+    let refuses = |name: &str| matches!(own(registry, name, Way::Read), Some(Own::By(half, _)) if half.can_fail);
+    let mut found = false;
+    each_type(registry, ty, Way::Read, &mut |name, _| {
+        found |= refuses(name);
+        if let Some(Own::By(_, Shape::Members { key: Type::Struct(key) | Type::Enum(key), .. })) = own(registry, name, Way::Read) {
+            found |= refuses(&key);
+        }
     });
     found
 }
@@ -395,8 +592,8 @@ pub(super) fn body(
     ty: &Type,
     start: usize,
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
-    let way = if matches!(made, Made::Parse | Made::Read) { Way::Read } else { Way::Write };
-    if problem(registry, ty, way, &[]).is_some() {
+    // A type that is only a name can have no JSON by itself, and that is fine.
+    if made != Made::ReadName && problem(registry, ty, made.way(), &[]).is_some() {
         return None;
     }
     let is_pretty = made == Made::WritePretty;
@@ -404,10 +601,12 @@ pub(super) fn body(
     match made {
         Made::Parse => {
             // A text for a `Json` can't have the wrong types, so it doesn't need the messages about them.
-            code.fail = match is_json(ty) {
-                true => "fail parser.json_error()",
-                false if has_omitted(registry, ty) => "fail parser.error_without_values()",
-                false => "fail parser.make_error()",
+            code.fail = match (has_decode(registry, ty), has_omitted(registry, ty)) {
+                _ if is_json(ty) => "fail parser.json_error()",
+                (false, false) => "fail parser.make_error()",
+                (false, true) => "fail parser.error_without_values()",
+                (true, false) => "fail parser.error_of_decode()",
+                (true, true) => "fail parser.error_of_decode_without_values()",
             };
             code.line("let mut state = reader(text)");
             code.line("let parser = &mut state");
@@ -417,6 +616,11 @@ pub(super) fn body(
             code.line(&format!("return {value}"));
         }
         Made::Read => code.read_whole(ty),
+        Made::ReadName => {
+            code.line("let name = parser.name(is_first) else { return none }");
+            let key = code.read_key(ty)?;
+            code.line(&format!("return {key}"));
+        }
         Made::Write | Made::WritePretty => {
             code.write_whole(ty);
             code.flush();
@@ -426,6 +630,12 @@ pub(super) fn body(
     let (mut tokens, errors) = lexer::lex_with_recovery(&text);
     for token in &mut tokens {
         token.span = token.span.moved(start);
+        // The name of a function in an `impl` is no name in a program.
+        if let TokenKind::Ident(name) = &mut token.kind
+            && let Some(full) = name.strip_prefix(OWN).and_then(|i: &str| code.own.get(i.parse::<usize>().ok()?))
+        {
+            name.clone_from(full);
+        }
     }
     let (program, wrong) = parser::parse_with_recovery(&tokens);
     let found = errors.first().or(wrong.first());
@@ -461,7 +671,7 @@ fn empty(ty: &Type) -> Option<String> {
         Type::List(_) => "[]".to_string(),
         Type::Map(..) => "[:]".to_string(),
         Type::Optional(_) => "none".to_string(),
-        Type::Enum(_) => "Json.Null".to_string(),
+        Type::Enum(_) if is_json(ty) => "Json.Null".to_string(),
         Type::Array(inner, len) => format!("[{}; {len}]", zero(inner)?),
         _ => return zero(ty),
     })
@@ -521,6 +731,8 @@ struct Code<'r> {
     types: Vec<Type>,
     /// How many variables there are, so that each gets a name of its own.
     names: usize,
+    /// The names of the functions `own_0`, `own_1` and so on, which are an `encode` or a `decode`.
+    own: Vec<String>,
     /// JSON that is written before the next value, and numbers in it as `{value.id}`. Several pieces become one call.
     text: String,
     /// True if there is such a number in `text`.
@@ -535,7 +747,7 @@ struct Code<'r> {
 
 impl<'r> Code<'r> {
     fn new(registry: &'r TypeRegistry) -> Self {
-        Self { registry, out: String::new(), types: Vec::new(), names: 0, text: String::new(), has_values: false, fail: "", is_pretty: false, is_deep: false }
+        Self { registry, out: String::new(), types: Vec::new(), names: 0, own: Vec::new(), text: String::new(), has_values: false, fail: "", is_pretty: false, is_deep: false }
     }
 
     fn line(&mut self, line: &str) {
@@ -550,6 +762,12 @@ impl<'r> Code<'r> {
             self.types.len() - 1
         });
         format!("T{at}")
+    }
+
+    /// The name of the function `of` in the code.
+    fn own(&mut self, of: &OwnHalf) -> String {
+        self.own.push(of.function.clone());
+        format!("{OWN}{}", self.own.len() - 1)
     }
 
     fn new_name(&mut self) -> String {
@@ -579,7 +797,7 @@ impl<'r> Code<'r> {
             Type::Char => ("parser.character()".to_string(), None),
             Type::Float(FloatType::F64) => ("parser.float()".to_string(), None),
             Type::Float(FloatType::F32) => ("parser.float32()".to_string(), None),
-            Type::Enum(_) => (format!("parser.value(level + {depth})"), None),
+            Type::Enum(_) if is_json(ty) => (format!("parser.value(level + {depth})"), None),
             Type::Int(int) => {
                 let what = literal(&described(*int));
                 match (int, range_of(*int)) {
@@ -602,6 +820,11 @@ impl<'r> Code<'r> {
 
     /// The whole body that reads a value of the type `ty`.
     fn read_whole(&mut self, ty: &Type) {
+        if let Type::Struct(name) | Type::Enum(name) = ty
+            && let Some(Own::By(half, shape)) = own(self.registry, name, Way::Read)
+        {
+            return self.read_own(ty, half, &shape);
+        }
         let value = match ty {
             Type::Struct(name) => return self.read_struct(name),
             Type::List(inner) => {
@@ -618,6 +841,77 @@ impl<'r> Code<'r> {
             _ => self.read(ty, 0),
         };
         self.line(&format!("return {value}"));
+    }
+
+    /// The whole body that reads a type with its own `decode`.
+    fn read_own(&mut self, ty: &Type, half: &OwnHalf, shape: &Shape) {
+        if half.can_fail {
+            self.line("parser.next_byte()\nlet start = parser.at");
+        }
+        let mut skip = None;
+        let value = match shape {
+            Shape::Value(Type::StrView) => {
+                self.line("let text = parser.part() else { return none }");
+                "text".to_string()
+            }
+            Shape::Value(ty) => self.read(ty, 0),
+            Shape::Items(_) => {
+                skip = Some("skip_items");
+                self.line("if !parser.open(91u8, level, \"a list\") { return none }\nlet mut state = 0u8");
+                "Items(parser: &mut *parser, level: level + 1, state: &mut state)".to_string()
+            }
+            Shape::Members { .. } => {
+                skip = Some("skip_members");
+                self.line("if !parser.open(123u8, level, \"an object\") { return none }\nlet mut state = 0u8");
+                "Members(parser: &mut *parser, level: level + 1, state: &mut state, name_at: 0)".to_string()
+            }
+        };
+        let call = format!("{}.{}({value})", self.ty(ty), self.own(half));
+        self.line(&match half.can_fail {
+            true => format!("let made = {call} else err {{\nparser.refuse(start, err)\nreturn none\n}}"),
+            false => format!("let made = {call}"),
+        });
+        if let Some(skip) = skip {
+            // The loop in `decode` ends after a mistake, and `decode` can end before the loop does.
+            self.line("if parser.err_code != 0u8 { return none }");
+            self.line(&format!("if state != 2u8 && !{skip}(parser, state, level + 1) {{ return none }}"));
+        }
+        self.line("return made");
+    }
+
+    /// Makes a key from the text `name`. None if `problem` finds that this type can't be one.
+    fn read_key(&mut self, key: &Type) -> Option<String> {
+        match key {
+            Type::Int(int) => {
+                let (low, high) = match range_of(*int) {
+                    Some((low, high)) => (low.replace("int.min", "-9223372036854775808"), high),
+                    None => ("0".to_string(), u64::MAX.to_string()),
+                };
+                let high = high.replace("int.max", "9223372036854775807");
+                let what = literal(&described(*int));
+                self.line(&format!(
+                    "let key = whole_name(name, {low}i128, {high}i128) else {{\n\
+                     parser.wrong(parser.name_at, 28u8, {what})\nreturn none\n}}"
+                ));
+                Some(format!("key as {}", int.as_str()))
+            }
+            // The name comes as a pointer to a `&str`, like every item in code for many types.
+            Type::Str => {
+                self.line("let key = (*name).copy()");
+                Some("key".to_string())
+            }
+            Type::Struct(name) | Type::Enum(name) => {
+                let Some(Own::By(half, Shape::Value(text))) = own(self.registry, name, Way::Read) else { return None };
+                let value = if text == Type::StrView { "name" } else { "(*name).copy()" };
+                let call = format!("{}.{}({value})", self.ty(key), self.own(half));
+                self.line(&match half.can_fail {
+                    true => format!("let key = {call} else err {{\nparser.refuse(parser.name_at, err)\nreturn none\n}}"),
+                    false => format!("let key = {call}"),
+                });
+                Some("key".to_string())
+            }
+            _ => None,
+        }
     }
 
     fn read_array(&mut self, ty: &Type, inner: &Type, len: usize) -> String {
@@ -654,28 +948,11 @@ impl<'r> Code<'r> {
         self.line(&format!("let mut all: {of} = [:]"));
         self.line("while true {");
         self.line("let name = parser.name(all.is_empty()) else { break }");
-        let mut cast = String::new();
-        match key {
-            Type::Int(int) => {
-                let (low, high) = match range_of(*int) {
-                    Some((low, high)) => (low.replace("int.min", "-9223372036854775808"), high),
-                    None => ("0".to_string(), u64::MAX.to_string()),
-                };
-                let high = high.replace("int.max", "9223372036854775807");
-                let what = literal(&described(*int));
-                self.line(&format!(
-                    "let key = whole_name(name, {low}i128, {high}i128) else {{\n\
-                     parser.wrong(parser.name_at, 28u8, {what})\nreturn none\n}}"
-                ));
-                cast = format!(" as {}", int.as_str());
-            }
-            // The name comes as a pointer to a `&str`, like every item in code for many types.
-            _ => self.line("let key = (*name).copy()"),
-        }
+        let key = self.read_key(key).expect("`problem` finds this type");
         self.line("let at = parser.name_at");
         let read = self.read(value, 1);
         self.line("let count = all.len()");
-        self.line(&format!("all[key{cast}] = {read}"));
+        self.line(&format!("all[{key}] = {read}"));
         self.line("if all.len() == count {\nparser.wrong(at, 23u8, \"\")\nreturn none\n}");
         self.line("}");
         self.line("if parser.err_code != 0u8 { return none }");
@@ -858,8 +1135,83 @@ impl<'r> Code<'r> {
         }
     }
 
+    /// The comma before every value but the first, or the start of its line.
+    fn next_one(&mut self) {
+        self.line(if self.is_pretty { "out.push_str(is_first ? first : line)" } else { "if !is_first { out.push(',') }" });
+        self.far("line");
+        self.line("is_first = false");
+    }
+
+    /// The line of the bracket at the end, if there was a value before it.
+    fn last_line(&mut self) {
+        if self.is_pretty {
+            self.line("if !is_first {\nout.push_str(last)");
+            self.far("last");
+            self.line("}");
+        }
+    }
+
+    /// The whole body that writes a type with its own `encode`.
+    fn write_own(&mut self, name: &str, half: &OwnHalf, shape: &Shape) {
+        if contains_itself(self.registry, name) {
+            self.line(&format!("if level > {MOST_LEVELS} {{ too_deep() }}"));
+        }
+        let own = self.own(half);
+        self.line(&format!("let given = value.{own}()"));
+        let brackets = match shape {
+            Shape::Value(ty) => return self.write(ty, "given", 0),
+            Shape::Items(_) => ["[", "]"],
+            Shape::Members { .. } => ["{", "}"],
+        };
+        self.name_lines();
+        self.add(brackets[0]);
+        self.flush();
+        self.line("let mut is_first = true");
+        let is_map = matches!(shape, Shape::Members { is_map: true, .. });
+        self.line(if is_map { "for key, item in given.values {" } else { "for item in given.values {" });
+        self.next_one();
+        match shape {
+            Shape::Members { key, value, .. } => {
+                let (name, place) = if is_map { ("key", "item") } else { ("item.key", "item.value") };
+                self.write_key(key, name);
+                self.add(if self.is_pretty { ": " } else { ":" });
+                self.write(value, place, 1);
+            }
+            Shape::Items(ty) | Shape::Value(ty) => self.write(ty, "item", 1),
+        }
+        self.flush();
+        self.line("}");
+        self.last_line();
+        self.add(brackets[1]);
+    }
+
+    /// Writes the key at `place` as a name.
+    fn write_key(&mut self, key: &Type, place: &str) {
+        match key {
+            Type::Ref { inner, .. } => self.write_key(inner, &format!("(*{place})")),
+            Type::Struct(name) | Type::Enum(name) => {
+                if let Some(Own::By(half, Shape::Value(text))) = own(self.registry, name, Way::Write) {
+                    let own = self.own(half);
+                    self.call(&format!("let name = {place}.{own}()"));
+                    self.write(&text, "name", 0);
+                }
+            }
+            Type::Str | Type::StrView => self.write(key, place, 0),
+            _ => {
+                self.add("\"");
+                self.write(key, place, 0);
+                self.add("\"");
+            }
+        }
+    }
+
     /// The whole body that writes a value of the type `ty`.
     fn write_whole(&mut self, ty: &Type) {
+        if let Type::Struct(name) | Type::Enum(name) = ty
+            && let Some(Own::By(half, shape)) = own(self.registry, name, Way::Write)
+        {
+            return self.write_own(name, half, &shape);
+        }
         match ty {
             Type::Struct(name) => self.write_struct(name),
             Type::Array(_, 0) => self.add("[]"),
@@ -885,10 +1237,7 @@ impl<'r> Code<'r> {
                 self.line("out.push('{')");
                 self.line("let mut is_first = true");
                 self.line("for key, item in value {");
-                let line = if self.is_pretty { "out.push_str(is_first ? first : line)" } else { "if !is_first { out.push(',') }" };
-                self.line(line);
-                self.far("line");
-                self.line("is_first = false");
+                self.next_one();
                 match &**key {
                     Type::Str => self.line("write_text(out, key)"),
                     Type::StrView => self.line("write_text(out, *key)"),
@@ -927,16 +1276,12 @@ impl<'r> Code<'r> {
             }
             for member in &fields {
                 self.write_if(member, |me, ty, place| {
-                    me.line(if me.is_pretty { "out.push_str(is_first ? first : line)" } else { "if !is_first { out.push(',') }" });
-                    me.far("line");
-                    me.line("is_first = false");
+                    me.next_one();
                     me.write_member(member.name, ty, place);
                 });
             }
-            if !fields.is_empty() && self.is_pretty {
-                self.line("if !is_first {\nout.push_str(last)");
-                self.far("last");
-                self.line("}");
+            if !fields.is_empty() {
+                self.last_line();
             }
             return self.add("}");
         };
@@ -1005,8 +1350,8 @@ impl<'r> Code<'r> {
             Type::Str => self.call(&format!("write_text(out, &{place})")),
             Type::StrView => self.call(&format!("write_text(out, {place})")),
             Type::Ref { inner, .. } => self.write(inner, &format!("(*{place})"), depth),
-            Type::Enum(_) if self.is_pretty => self.call(&format!("write_pretty(out, &{place}, level + {depth})")),
-            Type::Enum(_) => self.call(&format!("write_compact(out, &{place}, 0)")),
+            Type::Enum(_) if is_json(ty) && self.is_pretty => self.call(&format!("write_pretty(out, &{place}, level + {depth})")),
+            Type::Enum(_) if is_json(ty) => self.call(&format!("write_compact(out, &{place}, 0)")),
             Type::Optional(inner) => {
                 self.flush();
                 let name = self.new_name();
