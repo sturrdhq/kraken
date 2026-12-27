@@ -392,8 +392,8 @@ impl<'a> FnChecker<'a> {
                 self.check_still_free(&place, &moving, false, index.span.merge(value.span));
                 self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
-                self.record_place_write(&place, &k_info, index.span, "assign");
-                self.record_place_write(&place, &v_info, value.span, "assign");
+                self.record_place_write(&place, &k_ty, &k_info, index.span, "assign");
+                self.record_place_write(&place, &v_ty, &v_info, value.span, "assign");
                 return v_info.diverges;
             }
             // Fall through for list/array index assignment — re-check via standard path below.
@@ -566,7 +566,7 @@ impl<'a> FnChecker<'a> {
                     self.vars[root].holds_borrows = new_borrows;
                 }
             } else {
-                self.record_place_write(&place, &val_info, value.span, "assign");
+                self.record_place_write(&place, &target_info.ty, &val_info, value.span, "assign");
             }
         } else {
             self.unlock_to(lock_start);
@@ -945,8 +945,12 @@ impl<'a> FnChecker<'a> {
             (Type::Map(..), 1) if mutable => {
                 Some(("the keys of a map cannot be changed: write `for key, value in` to change the values, or loop over a `&`".to_string(), "loop-item-change"))
             }
-            (Type::Map(..), _) | (_, 1) => None,
-            _ => Some((format!("only a map loop can take two variables, found `{}`", iter.ty), "loop-names")),
+            (Type::Map(..) | Type::List(_) | Type::Array(..), _) | (_, 1) => None,
+            (Type::Str, _) => {
+                let counted = "it could be the number of the character or its place in bytes";
+                Some((format!("a loop over text can't count, because {counted}: count with a variable of your own"), "loop-names"))
+            }
+            _ => Some(("a range only gives one number in each round, so its loop has one variable".to_string(), "loop-names")),
         };
         if let Some((problem, code)) = problem {
             self.report(Diagnostic::error(problem, span).with_code(code));
@@ -963,6 +967,10 @@ impl<'a> FnChecker<'a> {
         let flat = !self.registry.contains_borrow(inside);
         let locks = self.loop_locks(iter, mutable, is_pointer, flat, span);
         let mut items = Vec::new();
+        if names.len() > 1 && !matches!(inside, Type::Map(..)) {
+            // The number of the item, with the type that `for i in 0..list.len()` gives.
+            items.push(plain(Type::Int(IntType::Usize)));
+        }
         for ((part, can_change), site) in parts.into_iter().zip(sites) {
             let mutable = mutable && can_change;
             let is_copy = !mutable && self.copies_item(part, site);

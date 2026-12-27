@@ -27,7 +27,7 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
     let mut lints = Vec::new();
     let mut look = |node: Node| {
         let Node::Stmt(stmt) = node else { return };
-        let StmtKind::For { binding, value: None, iter, body } = &stmt.kind else { return };
+        let StmtKind::For { binding, value, iter, body } = &stmt.kind else { return };
         let (borrow, list) = match &iter.kind {
             ExprKind::Unary { op: UnaryOp::Ref, expr } => (Some(Span::new(iter.span.start, expr.span.start)), &**expr),
             _ => (None, iter),
@@ -44,6 +44,8 @@ pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
         };
         let Some((regex, _)) = root_of(object).filter(|_| args.iter().all(|arg| is_kept(&arg.value))) else { return };
         let is_whole = object.span == regex;
+        // The first of two names is the number of the item.
+        let binding = value.as_ref().unwrap_or(binding);
         let found = Loop { binding, body, borrow, regex, is_whole, called: field.span, other };
         lints.extend(found.lint(analysis));
     };
@@ -213,6 +215,10 @@ pub fn go(text: &str, re: &Regex, last: Regex) {
         for code in safe {
             check(code, Some((&code.replace("find_all", "matches"), true)));
         }
+        check(
+            "for i, m in re.find_all(text) { print(i, m.end) }",
+            Some(("for i, m in re.matches(text) { print(i, m.end) }", true)),
+        );
         check("for m in &re.find_all(text) { print(m.end) }", Some(("for m in re.matches(text) { print(m.end) }", true)));
         // Here `m` was a pointer into the list, so somebody has to look at it.
         check(

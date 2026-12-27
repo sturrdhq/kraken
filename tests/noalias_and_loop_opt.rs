@@ -958,3 +958,64 @@ fn main() {
     assert_eq!(out, "true 5 1.5\nfalse 2 0.5\ntrue false\n-7 6\nn\n");
     assert!(c_src.contains("kr_loop_"), "no loop became a function of its own");
 }
+
+/// `for i, x in xs` reads `xs[i]` without a check, and other lists only have one check in front of the loop. None of that
+/// may count for a name that stands for something else in the loop.
+#[test]
+fn numbers_of_items_only_leave_out_checks_that_cannot_fail() {
+    let list = "list index out of bounds: index";
+    let three = "let xs = [1, 2, 3]";
+    let programs = [
+        ("item_hides_list", "let xs = [[1], [2], [3]]\nfor i, xs in xs { print(xs[i]) }".to_string(), "1\n", "1, len 1"),
+        ("number_hidden", format!("{three}\nfor i, x in xs {{ let i = i + x as usize * 5\nprint(xs[i]) }}"), "", "5, len 3"),
+        ("number_hidden_in_a_block", format!("{three}\nfor i, x in xs {{ if x == 3 {{ let i = 9\nprint(xs[i]) }} }}"), "", "9, len 3"),
+        ("list_hidden", format!("{three}\nfor i, x in xs {{ let xs = [x]\nprint(xs[i]) }}"), "1\n", "1, len 1"),
+        ("pointer_changes", format!("{three}\nlet one = [7]\nlet mut r = &xs\nfor i, x in r {{ print(x, r[i])\nr = &one }}"), "1 1\n", "1, len 1"),
+        ("shorter", format!("{three}\nlet ys = [1, 2]\nlet mut s = 0\nfor i, x in xs {{ s += x * ys[i] }}\nprint(s)"), "", "2, len 2"),
+        ("after", format!("{three}\nlet mut s = 0\nfor i, x in xs {{ s += x * xs[i + 1] }}\nprint(s)"), "", "3, len 3"),
+        ("outer_name", "let x = [1, 2, 3, 4]\nlet rows = [[1], [2, 3], [4]]\nlet mut s = 0\nfor i, x in rows { s += x[i] }\nprint(s, x.len())".to_string(), "", "2, len 1"),
+        ("number_of_the_inner_loop", format!("{three}\nlet ys = [1, 2, 3, 4]\nfor i, x in xs {{ for i, y in ys {{ if i == 3 {{ print(x, y, xs[i]) }} }} }}"), "", "3, len 3"),
+        ("changed_items", format!("let mut {}\nlet ys = [1, 2]\nfor i, x in &mut xs {{ *x += ys[i] }}\nprint(xs[0])", &three[4..]), "", "2, len 2"),
+    ];
+    for (label, body, stdout, panic) in programs {
+        assert_panics_both_modes(label, &format!("fn main() {{\n{body}\n}}\n"), stdout, &format!("{list} {panic}"));
+    }
+}
+
+#[test]
+fn numbers_of_items_are_sanitizer_clean() {
+    let source = r#"
+struct Named { name: str, tags: [str] }
+
+fn numbered(all: &mut [Named]) {
+    for i, one in all {
+        one.name = f"{i}{one.name}"
+        for j, tag in &mut one.tags { tag.push_str(f"{i}{j}") }
+        one.tags.push(f"{one.tags.len()}")
+    }
+}
+
+fn main() {
+    let mut all: [Named] = []
+    for i in 0..5 { all.push(Named(name: f"n{i}", tags: [str("a"), str("b")])) }
+    numbered(&mut all)
+    let mut kept: [&str] = []
+    for i, one in all {
+        if i % 2 == 1 { continue }
+        for j, tag in one.tags {
+            if j == 2 && i == 4 { break }
+            kept.push(tag)
+        }
+    }
+    for i, tag in kept { print(i, tag) }
+    for i, line in f"x\ny{kept.len()}\n".lines() { if i == 1 { print(line) } }
+    for i, part in str("a, b, c").split(f", ") { if part == "b" { print(i) } }
+    let xs = [3, 1, 2]
+    let mut sum = 0
+    for i, x in xs { sum += x * xs[xs.len() - 1 - i] }
+    print(sum)
+}
+"#;
+    let (out, _) = run_release_debug_san("numbers_of_items", source);
+    assert_eq!(out, "0 a00\n1 b01\n2 2\n3 a20\n4 b21\n5 2\n6 a40\n7 b41\ny8\n1\n13\n");
+}

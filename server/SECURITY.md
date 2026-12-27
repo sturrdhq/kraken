@@ -19,7 +19,7 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 
 ## Running a program
 
-1. **No C.** A program with the word `extern` anywhere, also in a comment, is refused before the compiler starts (`has_extern` in `runner.kr`). So a program can only do what Kraken and its library allow.
+1. **No C.** A program with the word `extern` anywhere, also in a comment, is refused before the compiler starts (`has_extern` in `runner.kr`). So a program can only do what Kraken and its library allow. That is only as good as the borrow checker: with a mistake in it, a program could do anything also without this word. So don't rely on this step. The sandbox has to hold alone.
 2. **Two at a time.** Others wait up to 10 seconds, and then get `503`. One visitor can have 2 programs that run or wait, and all together 20.
 3. **The sandbox** (`docker/sandbox/sandbox.c`) assumes that step 1 has failed and the program does what it wants:
    - Each job has a Linux user of its own, and everything of that user is killed at the end.
@@ -39,6 +39,7 @@ A request can have 448 KB, 32 KB of headers, and 15 seconds to arrive. The JSON 
 - **Searches wait for each other.** Hundreds at once make the search slow, but not the pages.
 - **A server that is ended hard leaves the folder of a running job behind** until the next version of the website.
 - **All jobs share the kernel of the server.** A hole in Linux itself could let a job out into the container, which runs as root, next to other apps on the same machine. A virtual machine for each job would be stronger, but Pier has none.
+- **A program can ask whether a file exists**, also outside of its folder, with `fs.exists`. Landlock only stops it from opening files, listing folders and changing anything.
 - **Threads make it larger.** With them, a program can try races in the kernel that a single thread can't.
 - **The disk during a compile job.** A compiler that was taken over could write many files of 32 MB in 10 seconds. The folder is deleted afterwards. The server doesn't look at the free space.
 - **`KRAKEN_SANDBOX` has to be set.** Without it, programs run without a sandbox, which is for a developer's own computer. The image sets it.

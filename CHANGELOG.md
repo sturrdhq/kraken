@@ -17,6 +17,22 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `try` turns an error into the one of the function. With `fails str`, it takes a `&str` and every error with an `impl Debug`: `fn load(text: &str) -> [int] fails str { return try json.parse(text) }`. For an own error type, write the way once: `impl From[json.ParseError] for AppError { fn from(error: json.ParseError) -> Self { return AppError.Json(error) } }`.
 - Functions that can fail need fewer instructions while nothing fails.
 
+## 0.2.2
+
+### New
+
+- Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
+- `for i, x in list` gives the number of each item too. It works for lists, arrays, slices, lines and parts of a text, and types with their own `next`.
+- `kraken build --cpu=native` makes a program for the processor in this computer, which can be faster there, and `--cpu=<name>` one for another. The results stay the same. `kraken run` has it too.
+
+### Faster
+
+- Threads that build and free many small values at the same time get faster: trees on 8 threads need a third less processor time, with the same memory.
+
+### Repaired
+
+- More wrong programs are refused that take a struct with two `&mut` out of a list, an optional or a map, and store one pointer behind the other. A few correct programs are refused with them: give each struct to the function by value instead of the whole list.
+
 ## 0.2.1
 
 - `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
