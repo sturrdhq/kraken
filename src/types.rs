@@ -2920,8 +2920,7 @@ impl TypeRegistry {
         (template == TASK).then(|| &args[0])
     }
 
-    /// The error that a task in a value of the type `ty` can fail with, if that would get lost with the value. A type
-    /// with a `close` of its own can look at it there.
+    /// The error that a task in a value of the type `ty` can fail with. It gets lost with the value.
     pub fn error_of_task_in<'t>(&'t self, ty: &'t Type) -> Option<&'t Type> {
         let mut seen = HashSet::new();
         let mut parts = vec![ty];
@@ -2931,7 +2930,7 @@ impl TypeRegistry {
                 (_, Some(result)) => parts.push(result),
                 (Type::List(item) | Type::Array(item, _) | Type::Optional(item), _) => parts.push(item),
                 (Type::Map(key, value), _) => parts.extend([&**key, &**value]),
-                (Type::Struct(name), _) if !self.closes_itself(name) && seen.insert(name) => {
+                (Type::Struct(name), _) if seen.insert(name) => {
                     parts.extend(self.structs.get(name).into_iter().flat_map(|def| &def.fields).map(|(_, ty, _)| ty));
                 }
                 (Type::Enum(name), _) if seen.insert(name) => {

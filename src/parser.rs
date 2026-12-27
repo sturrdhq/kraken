@@ -2011,7 +2011,8 @@ impl<'a> Parser<'a> {
             self.parse_block()?
         } else {
             let stmt = self.parse_expr_or_assign()?;
-            Block { span: stmt.span, stmts: vec![stmt] }
+            // With the place of its only statement, the checker would take one for the other: see `FnChecker::skip_spans`.
+            Block { span: start.merge(stmt.span), stmts: vec![stmt] }
         };
         self.expr_height += 1;
         self.check_expr_height(self.expr_height)?;
@@ -4186,8 +4187,8 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             ("for i in 1.. { print(i) }", "expected `{`, found `}`"),
             ("let r = [1..];", "expected `,` or `]`, found `..`"),
             ("go(|x| -> int { return x })", "a closure has no written result"),
-            ("go(|x, 1| x)", "expected parameter name, found `1`"),
-            ("go(|x x)", "expected `,` or `|`, found identifier `x`"),
+            ("go(|x, 1| x)", "expected parameter name, found integer literal"),
+            ("go(|x x)", "expected `,` or `|`, found `x`"),
         ];
         for (body, want) in refused {
             assert_eq!(first_error(&format!("fn main() {{ {body} }}")), want, "{body}");

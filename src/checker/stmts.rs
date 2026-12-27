@@ -128,7 +128,14 @@ impl<'a> FnChecker<'a> {
             return extra_ref(&Type::StrView, false, expr.span);
         }
         let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
-        let Some(id) = self.short_lived_source(&info.borrowed_vars, self.result_depth()) else {
+        let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
+        if source.is_none() && self.registry.holds_closure(&info.ty) {
+            let ty = info.ty.in_sum().as_closure().map_or("fn(int) -> int".to_string(), |(_, f)| f.to_string());
+            return Diagnostic::error(format!("this closure is gone when {name} returns"), expr.span)
+                .with_code("closure-place")
+                .with_help(format!("give back a `{ty}` without the `&`, which can hold a function or a closure"));
+        }
+        let Some(id) = source else {
             return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
                 .with_code("return-local-borrow")
                 .with_some_help(copy);
@@ -194,6 +201,8 @@ impl<'a> FnChecker<'a> {
                             .with_help("remove the `&str` annotation so `let` owns the `str`")
                     } else if closures::is_in(value) {
                         closures::kept(value.span)
+                    } else if self.registry.holds_closure(&final_ty) {
+                        closures::kept_function(&final_ty, value.span)
                     } else if value.behind_ref().is_some_and(Expr::is_part) {
                         extra_ref(&Type::StrView, false, value.span)
                     } else {
@@ -1287,6 +1296,7 @@ impl<'a> FnChecker<'a> {
         wanted: Wanted,
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
+            self.becomes_closure(expected, actual, span);
             return expected.clone();
         }
         let after = ExprInfo {
@@ -1303,8 +1313,8 @@ impl<'a> FnChecker<'a> {
     /// wanted there, if that is known.
     pub(super) fn merge_branch_expr_infos(
         &mut self,
-        a: ExprInfo,
-        b: ExprInfo,
+        mut a: ExprInfo,
+        mut b: ExprInfo,
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
@@ -1316,6 +1326,10 @@ impl<'a> FnChecker<'a> {
         }
         if a.ty.is_error() || b.ty.is_error() {
             return ExprInfo::error();
+        }
+        // At the end of a closure, this is a statement if a branch has no value. Then the closure gives nothing.
+        if self.gives_nothing_yet() && (a.ty == Type::Void) != (b.ty == Type::Void) {
+            return if a.ty == Type::Void { a } else { b };
         }
 
         // `none` fits any optional type, whichever branch comes first.
@@ -1343,13 +1357,17 @@ impl<'a> FnChecker<'a> {
         } else if let Some(ty) = self.pointer_for_both(&a.ty, &b.ty, expected) {
             ty.clone()
         } else {
-            self.report(Diagnostic::error(
-                format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty),
-                span,
-            ).with_code("branch-types"));
+            let is_last = self.is_at_the_end(span);
+            let found = Diagnostic::error(format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty), span)
+                .with_code("branch-types")
+                .with_some_help(is_last.then_some("if the closure gives nothing, write `return` after this"));
+            self.report(found);
             return ExprInfo::error();
         };
 
+        for branch in [&mut a, &mut b] {
+            self.becomes_closure(&ty, branch, span);
+        }
         let mut borrows = a.borrowed_vars;
         borrows.extend(b.borrowed_vars);
         ExprInfo {
@@ -1494,6 +1512,9 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
             _ => inner == actual,
         },
         (Type::Optional(inner), Type::Ref { .. }) if matches!(**inner, Type::Ref { mutable: false, .. }) => {
+            is_assignable(registry, inner, actual)
+        }
+        (Type::Optional(inner), Type::Ref { .. } | Type::Fn(_)) if inner.as_closure().is_some() => {
             is_assignable(registry, inner, actual)
         }
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,

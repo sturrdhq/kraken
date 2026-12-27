@@ -255,6 +255,18 @@ impl<'a> FnChecker<'a> {
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
             let mut fname = fname.as_str();
+            if let ("std/sync::catch_panic", None, [arg, more @ ..]) = (fname, &types, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let [value, ..] = more {
+                    let found = Diagnostic::error("a closure can use this value where it is", value.span)
+                        .with_code("argument-count")
+                        .with_help("write only `sync.catch_panic(|| ..)`");
+                    self.report(found);
+                    return ExprInfo::error();
+                }
+                return self.check_caught_closure(closure, arg.value.span, callee.span);
+            }
             if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
                 match self.results_of(&function.value) {
                     (_, true) => {
@@ -2982,6 +2994,8 @@ impl<'a> FnChecker<'a> {
         match self.registry.closers(ty).first() {
             Some(name) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
                 .with_note(format!("`{name}` has `auto fn close(self)`, so copying it would close it twice")),
+            None if self.registry.holds_closure(shown) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
+                .with_note("a `&fn(..)` is only there for one call, but it can be given on to another function"),
             None => Diagnostic::error(format!("cannot copy exclusive borrow `{shown}`"), span),
         }
         .with_code("cannot-copy")

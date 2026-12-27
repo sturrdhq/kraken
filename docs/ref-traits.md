@@ -406,6 +406,53 @@ fn main() {
 
 In the `impl`, the type parameter can have another name and fewer limits, but no other ones.
 
+## Debug
+
+The trait `Debug` says how a type is shown. Every type has it: without an `impl`, a struct shows its name and fields. Every file knows it without an import.
+
+```kraken
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self.x}/{self.y}" }
+}
+
+struct Line { start: Point, end: Point }
+
+fn main() {
+    let start = Point(x: 1, y: 2)
+    print(start, f"at {start}", start.string().len())
+    print([start.copy()])
+    print(Line(start: start, end: Point(x: 3, y: 4)))
+}
+//> 1/2 at 1/2 3
+//> [1/2]
+//> Line(start: 1/2, end: 3/4)
+```
+
+- It counts wherever the value is shown: with `print`, in formatted text, in a list, and as a field of another type.
+- `return f"..."` is fast, because its parts go straight to where they are shown. Another way, such as `push_str`, makes a text of its own first.
+- Numbers, `bool`, `char`, text, lists and maps can't have an own one.
+- The limit `[T: Debug]` fits every type. A `T` without it can be shown too.
+- `string` can't show `self`, because it would call itself forever:
+
+```kraken error
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"point {self}" }
+}
+
+fn main() { print(Point(x: 1, y: 2)) }
+```
+
+```text
+error: `string` shows `self`, so it calls itself forever
+  = help: show the fields: `{self.x}`
+```
+
+A type without an `impl Debug` can have a function `string` of its own. `print` doesn't use that one.
+
 ## In other modules
 
 A trait has to be in the file of the call: declared in its module, or [imported](ref-modules.md#imports). Importing the module of the trait is enough too.
@@ -490,4 +537,4 @@ fn main() {
 ## Not there yet
 
 - Type parameters for a trait itself, such as `trait From[T]`
-- Traits that change `==`, `print` and loops. For `==` and loops, there are [`equals`](ref-methods.md#equals) and [`next`](ref-iterators.md)
+- Traits that change `==`, `<`, the keys of a map, and loops. For `==` and loops, there are [`equals`](ref-methods.md#equals) and [`next`](ref-iterators.md)

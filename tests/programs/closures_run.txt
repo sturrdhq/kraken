@@ -422,3 +422,366 @@ fn main() {
 }
 //> 20
 //> 5 4
+
+=== a_closure_changes_a_list_and_gives_a_pointer_into_it
+fn use(f: &mut fn() -> &str) {
+    print(f())
+    let a = f()
+    print(a)
+}
+
+fn last(f: &mut fn() -> &str) -> &str { return f() }
+
+fn main() {
+    let mut l = [str("a")]
+    use(|| {
+        l.push(f"b{l.len()}")
+        &l[l.len() - 1]
+    })
+    let first = last(|| {
+        l.push(str("c"))
+        &l[0]
+    })
+    print(first, l.len())
+}
+//> b1
+//> b2
+//> a 4
+
+=== many_kinds_of_values_from_outside
+fn twice(f: &mut fn()) {
+    f()
+    f()
+}
+
+struct P { a: [int], n: int }
+
+fn main() {
+    let parts = "a,bb,ccc".split(",")
+    twice(|| print(parts[1], parts.len()))
+    let mut p = P(a: [1, 2, 3], n: 0)
+    twice(|| {
+        for x in &p.a { p.n += x }
+        p.a.push(p.n)
+    })
+    print(p.a, p.n)
+    let xs = [3, 1, 2]
+    let mut grid = [[0; 3]; 3]
+    twice(|| {
+        for i in 0..xs.len() { grid[i][xs[i] as usize - 1] += xs[i] }
+    })
+    print(grid)
+    let mut i = 0
+    while i < 3 { twice(|| i += 1) }
+    let mut o: int? = none
+    twice(|| o = (o else 0) + 1)
+    let mut m: [str: int] = [:]
+    twice(|| m[str("k")] = *(m.get("k") else &0) + 1)
+    let mut text = str("")
+    twice(|| text.push_str("ab"))
+    let mut arr = [1, 2, 3]
+    twice(|| arr[0] += 1)
+    print(i, o, m["k"], text, arr)
+}
+//> bb 3
+//> bb 3
+//> [1, 2, 3, 6, 18] 18
+//> [[0, 0, 6], [2, 0, 0], [0, 4, 0]]
+//> 4 2 2 abab [3, 2, 3]
+
+=== functions_that_become_closures
+fn one() -> int { return 1 }
+
+fn two() -> int { return 2 }
+
+struct S { f: &fn() -> int }
+
+fn use(f: &fn() -> int) -> int { return f() }
+
+fn of(s: &S) -> int { return (s.f)() }
+
+fn maybe(f: (&fn() -> int)?) -> int {
+    let g = f else { return -1 }
+    return g()
+}
+
+fn sum(l: &[&fn() -> int]) -> int {
+    let mut n = 0
+    for f in l { n += f() }
+    return n
+}
+
+fn name(f: &fn() -> &str) -> &str { return f() }
+
+fn a_name() -> &str { return "name" }
+
+fn first(f: &fn(&[str]) -> &str, l: &[str]) -> &str { return f(l) }
+
+fn get(l: &[str]) -> &str { return &l[0] }
+
+fn main() {
+    let b = two
+    let p = &b
+    print(use(one), use(&b), use(p), use(b() == 2 ? one : &b), use(b() == 2 ? &b : one))
+    print(of(&S(f: one)), of(&S(f: &b)))
+    print(maybe(one), maybe(&b), maybe(none), maybe(|| 7))
+    print(sum(&[one, &b, || 40]))
+    let n = name(a_name)
+    print(n)
+    let l = [str("x")]
+    let x = first(get, &l)
+    print(x)
+    for f in &[one, two] { print(use(f)) }
+}
+//> 1 2 2 1 2
+//> 1 2
+//> 1 2 -1 7
+//> 43
+//> name
+//> x
+//> 1
+//> 2
+
+=== closures_made_in_loops
+fn one() -> int { return 1 }
+
+fn two() -> int { return 2 }
+
+fn use(f: &fn() -> int) -> int { return f() }
+
+fn sum(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut n = 0
+    for x in xs { n += f(x) }
+    return n
+}
+
+fn main() {
+    for f in &[one, two] { print(use(f)) }
+    let xs = [1, 2, 3, 4]
+    for x in &xs { print(sum(&xs, |y| x * y)) }
+    let mut total = 0
+    for i in 0..10 { total += sum(&xs, |y| y + i) }
+    print(total)
+    let mut i = 0
+    while i < 3 {
+        total += sum(&xs, |y| {
+            let mut n = 0
+            for x in &xs { n += x * y }
+            return n
+        })
+        i += 1
+    }
+    print(total)
+    for i in 0..3 {
+        for k in 0..3 { total += use(|| i * k) }
+    }
+    print(total)
+    let mut names: [str] = []
+    for i in 0..3 { names.push(f"{use(|| i * 2)}") }
+    print(names)
+    let fs = [one, two]
+    let mut n = 0
+    for f in &fs { n += use(f) }
+    for i in 0..2 { n += use(&fs[i]) }
+    print(n)
+}
+//> 1
+//> 2
+//> 10
+//> 20
+//> 30
+//> 40
+//> 280
+//> 580
+//> 589
+//> ["0", "2", "4"]
+//> 6
+
+=== closures_with_everything_else
+const LIMIT: int = 7
+
+enum Shape { Circle(int), Named(str, int), Nothing }
+
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Acc {
+    n: int
+
+    fn finish(self) -> int { return sum(&[1, 2], |x| x * self.n) }
+}
+
+fn sum(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut n = 0
+    for x in xs { n += f(x) }
+    return n
+}
+
+fn call(f: &mut fn()) { f() }
+
+fn is_so(f: &fn() -> bool) -> bool { return f() }
+
+fn area(s: &Shape) -> int {
+    when s {
+        Circle(r) { return sum(&[1, 2], |x| x * r) }
+        Named(name, k) {
+            call(|| print("named", name, k))
+            return sum(&[1], |x| x + k + name.len() as int)
+        }
+        Nothing { return 0 }
+    }
+}
+
+fn change(s: &mut Shape) {
+    when s {
+        Circle(r) { call(|| *r += 1) }
+        Named(name, k) {
+            call(|| {
+                name.push_str("!")
+                *k = 9
+            })
+        }
+        Nothing {}
+    }
+}
+
+fn show_all[T](xs: &[T], f: &fn(&T) -> str) -> str {
+    let mut out = str("")
+    let count = xs.len()
+    for x in xs {
+        let mut part = str("")
+        call(|| part = f"{f(x)}/{count} ")
+        out.push_str(&part)
+    }
+    return out
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    let k = 2
+    print(f"{sum(&xs, |x| x * k)} and {sum(&xs, |x| { return x + k })}")
+    print(sum(&xs, |x| x * LIMIT))
+    let mut i = 0
+    while is_so(|| i < 3) { i += 1 }
+    print(i)
+    if is_so(|| i == 3) && !is_so(|| i == 4) { print("yes") }
+    let mut c = Shape.Circle(3)
+    change(&mut c)
+    print(area(&c))
+    let mut n = Shape.Named(str("abc"), 1)
+    change(&mut n)
+    print(area(&n), area(&Shape.Nothing))
+    print(show_all(&xs, |x| f"{x}").len(), show_all(&["a", "b"], |x| f"<{x}>").len())
+    print(Acc(n: 5).finish())
+    let o: str? = str("text")
+    if let t = &o { call(|| print(t)) }
+    let r = when sum(&xs, |x| x) {
+        6 { "six" }
+        _ { "other" }
+    }
+    print(r)
+    let mut held: Noisy? = Noisy(name: str("one"))
+    call(|| held = none)
+    print("after")
+    call(|| held = Noisy(name: str("two")))
+    let l = [sum(&xs, |x| x), sum(&xs, |x| -x)]
+    print(l)
+    let v = sum(&xs, |x| sum(&xs, |y| sum(&xs, |z| x * y * z)))
+    print(v)
+    let y = is_so(|| xs.len() == 3) ? sum(&xs, |x| x) : 0
+    print(y)
+}
+//> 12 and 12
+//> 42
+//> 3
+//> yes
+//> 12
+//> named abc! 9
+//> 14 0
+//> 12 12
+//> 15
+//> text
+//> six
+//> close one
+//> after
+//> [6, -6]
+//> 216
+//> 6
+//> close two
+
+=== parameters_are_new_in_each_call
+fn give(f: &mut fn(str)) {
+    f("a")
+    f("b")
+}
+
+fn main() {
+    let mut l: [str] = []
+    give(|x| l.push(x))
+    give(|x| {
+        let y = x
+        if l.len() > 2 { l.push(y) }
+    })
+    print(l)
+}
+//> ["a", "b"]
+
+=== a_closure_puts_another_one_into_a_variable
+fn now(f: &mut fn()) { f() }
+
+fn one(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    now(|| { g = b })
+    return g()
+}
+
+fn two(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    now(|| { now(|| { g = b }) })
+    return g()
+}
+
+fn put(g: &mut (&fn() -> int) from b, b: &fn() -> int) { *g = b }
+
+fn three(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    let x = g()
+    put(&mut g, b)
+    return x * 10 + g()
+}
+
+fn four(a: &fn() -> int, b: &fn() -> int) -> int {
+    let mut g = a
+    let mut h = b
+    let mut t = 0
+    for _ in 0..2 {
+        t = t * 10 + h()
+        let k = g
+        g = h
+        h = k
+    }
+    return t
+}
+
+fn five(a: &fn() -> int, b: &fn() -> int, n: int) -> int {
+    let mut g = a
+    if n > 0 { now(|| { if n > 1 { g = b } }) }
+    return g()
+}
+
+fn main() {
+    let x = 1
+    let y = 6
+    print(
+        one(|| x, || y / 3),
+        two(|| x, || y / 3),
+        three(|| x, || y / 3),
+        four(|| x, || y / 3),
+        five(|| x, || y / 3, 2),
+        five(|| x, || y / 3, 1),
+    )
+}
+//> 2 2 12 21 2 1

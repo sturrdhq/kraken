@@ -14,7 +14,7 @@ print(f"{{braces}}")
 ```
 
 - **What goes between the braces:** any expression on one line, also a call, `try` or `? :`.
-- **What can be shown:** numbers, `bool`, `char`, text and pointers to them. For an [optional](ref-optionals.md), say what to show for `none`: `{port else 80}`.
+- **What can be shown:** every value, in the same way as with [`print`](ref-built-in-functions.md#print). Only an [optional](#optionals) needs an `else`.
 - **`{{` and `}}`** are the braces themselves.
 - **`f"""`** does the same for [text over several lines](ref-text.md#over-several-lines).
 - The values are only read, from left to right. One of them can't change another one: `f"{s} {change(&mut s)}"` is an error.
@@ -80,20 +80,35 @@ print(out)
 //> 1,2,3,
 ```
 
-## Values that can't be shown
+## Lists, structs and other values
 
-```kraken error
-struct User { name: str }
+They look as they do with [`print`](ref-built-in-functions.md#print). Text and characters have quotes when they are inside of another value:
+
+```kraken
+struct User { name: str, age: int }
 
 fn main() {
-    let user = User(name: str("Ada"))
-    print(f"user: {user}")
+    let users = [User(name: str("Ada"), age: 36)]
+    print(f"{users.len()} user: {users}")
+}
+//> 1 user: [User(name: "Ada", age: 36)]
+```
+
+- `x.string()` is short for `f"{x}"`. Every type has it, also numbers: `5.string()`.
+- A type can say itself how it is shown, with [`impl Debug`](ref-traits.md#debug).
+
+## Optionals
+
+An [optional](ref-optionals.md) can be `none`, so say what to show then: `{port else 80}`. Without the `else`, it is an error:
+
+```kraken error
+fn main() {
+    let port: int? = none
+    print(f"port {port}")
 }
 ```
 
 ```text
-error: cannot format `User` in formatted text
-  = help: only numbers, `bool`, `char` and text can go there
+error: cannot format `i64?` in formatted text
+  = help: it can be `none`: write `{x else ...}`, or handle the `none` first
 ```
-
-[`print`](ref-built-in-functions.md#print) can show every type, also structs and lists. For formatted text, give the type a method such as `to_text`.

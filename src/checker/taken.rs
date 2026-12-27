@@ -5,10 +5,13 @@
 //! else, such as a number, is copied into it. It can't take a pointer, because what that points at can be gone before the
 //! closure runs.
 //!
+//! `sync.catch_panic(|| ..)` runs its closure right away, and only once. So it has pointers to what it uses, as any closure
+//! of a call, and only what it gives away moves in.
+//!
 //! The body is checked where it stands, so that its mistakes are the same as anywhere else. Then everything outside goes
 //! back to how it was, and each place that the body uses moves into the closure like an argument into a function.
 
-use super::closures::{Around, head_of};
+use super::closures::{Around, GivenAway, Gives, head_of};
 use super::generics::is_known;
 use super::*;
 use crate::ast::Taken;
@@ -145,11 +148,7 @@ impl<'a> FnChecker<'a> {
         callee: Span,
     ) -> ExprInfo {
         let is_kept = self.statement != Some(call);
-        if let (Some(first), Some(last)) = (closure.params.first(), closure.params.last()) {
-            let found = Diagnostic::error("the closure of a task has no parameters", first.name.span.merge(last.name.span))
-                .with_code("closure-params")
-                .with_help("write `|| ..`: it can use the variables around it");
-            self.report(found);
+        if self.has_parameters(closure, "the closure of a task") {
             return ExprInfo::error();
         }
         let wanted = open_type(Vec::new(), gives.unwrap_or(Type::Unknown));
@@ -191,6 +190,132 @@ impl<'a> FnChecker<'a> {
         ExprInfo { ty, ..ExprInfo::error() }
     }
 
+    /// Reports the parameters of a closure that has to have none.
+    fn has_parameters(&mut self, closure: &Closure, what: &str) -> bool {
+        let (Some(first), Some(last)) = (closure.params.first(), closure.params.last()) else {
+            return false;
+        };
+        let found = Diagnostic::error(format!("{what} has no parameters"), first.name.span.merge(last.name.span))
+            .with_code("closure-params")
+            .with_help("write `|| ..`: it can use the variables around it");
+        self.report(found);
+        true
+    }
+
+    /// Checks `sync.catch_panic(|| ..)`, where `at` is the closure. It can't change anything outside, because that could be
+    /// half changed after a panic.
+    pub(super) fn check_caught_closure(&mut self, closure: &'a Closure, at: Span, callee: Span) -> ExprInfo {
+        let head = head_of(closure, at);
+        if self.has_parameters(closure, "the closure of `catch_panic`") {
+            return ExprInfo::error();
+        }
+        let before = self.diagnostics.len();
+        let Some((mut f, around)) = self.check_own_body(closure, at, Runs::Once, open_type(Vec::new(), Type::Unknown), head) else {
+            return ExprInfo::error();
+        };
+        if f.error_type.is_some() {
+            let found = Diagnostic::error("the closure of `catch_panic` can't fail", head)
+                .with_code("fails-in-catch")
+                .with_help("handle the failure in the closure, for example with `else err { .. }`");
+            self.report(found);
+        }
+        for (place, _, change) in around.used.iter().filter(|(_, changes, _)| *changes) {
+            let is_own = |given: &GivenAway| place.root == Some(given.root) && is_related(&fields_of(place), &given.path);
+            if around.given_away.iter().any(is_own) {
+                continue;
+            }
+            let name = fields_of(place).iter().fold(self.vars[place.root.unwrap()].name.clone(), |name, f| format!("{name}.{f}"));
+            let found = Diagnostic::error(format!("this closure can't change `{name}`"), *change)
+                .with_code("borrow-in-catch")
+                .with_label(head, "stops in the middle if there is a panic")
+                .with_note(format!("after a panic, `{name}` could be half changed"))
+                .with_help("give the new value back as the result of the closure");
+            self.report(found);
+        }
+        for given in &around.given_away {
+            if let Some(changed) = self.registry.mut_ref_inner_types(&given.ty).first() {
+                let found = Diagnostic::error(format!("this closure can't change the `{changed}` behind this `&mut`"), given.at)
+                    .with_code("borrow-in-catch")
+                    .with_label(head, "stops in the middle if there is a panic")
+                    .with_note(format!("after a panic, the `{changed}` could be half changed"))
+                    .with_help("give the new value back as the result of the closure");
+                self.report(found);
+            }
+        }
+        if self.diagnostics.len() > before {
+            return ExprInfo::error();
+        }
+        f.is_closure = true;
+        let ty = match f.return_type.clone() {
+            Type::Void => Type::Bool,
+            result => Type::Optional(Box::new(result)),
+        };
+        let own = Type::make_ref(false, Type::Fn(Box::new(f)));
+        let Some(gives) = self.take_what_goes_away(closure, at, head, own.clone(), around) else {
+            return ExprInfo::error();
+        };
+        self.findings.types_in_brackets.push(ty.clone());
+        self.findings.expr_types.insert(at, own);
+        self.findings.expr_types.insert(callee, ty.clone());
+        ExprInfo { ty, value_depth: gives.depth, borrowed_vars: gives.borrows, ..ExprInfo::error() }
+    }
+
+    /// Moves what the body of a closure gives away into it, and makes a closure of the type `ty` with pointers to all else
+    /// that it uses. It has to run once before the end of the statement. Gives what its result leads to.
+    fn take_what_goes_away(
+        &mut self,
+        closure: &'a Closure,
+        at: Span,
+        head: Span,
+        ty: Type,
+        around: Around,
+    ) -> Option<Gives> {
+        let uses = self.uses_outside(closure, &around);
+        let goes_away = |one: &Use| around.given_away.iter().any(|given| given.root == one.root && is_related(&one.path, &given.path));
+        let mut along = TakenAlong::default();
+        let mut taken: Vec<&Use> = Vec::new();
+        for one in outermost(&uses).filter(|one| goes_away(one)) {
+            let name = self.name_of(one);
+            name_inside(one, &name, &uses, &mut along.names);
+            along.taken.push(Taken { name, place: one.place().clone() });
+            taken.push(one);
+        }
+        self.findings.taken.insert(at, along);
+
+        let is_taken = |root: VarId, path: &[String]| taken.iter().find(|one| one.root == root && is_related(&one.path, path));
+        let mut used = around.used;
+        used.retain(|(place, _, _)| is_taken(place.root.unwrap(), &fields_of(place)).is_none());
+        for (id, at) in around.named {
+            if !used.iter().any(|(place, _, _)| place.root == Some(id)) && !taken.iter().any(|one| one.root == id) {
+                used.extend(self.variable(id).place.map(|place| (place, false, at)));
+            }
+        }
+        // All of this is in use at the same time, like the arguments of one call.
+        let before = self.diagnostics.len();
+        let held = self.held();
+        let pointers = self.value_of_closure(ty, used, head);
+        self.hold_argument(&pointers);
+        for one in &taken {
+            let info = self.check_expr(one.place(), None);
+            if !info.ty.is_error() {
+                self.consume_value(&info, one.place().span);
+            }
+        }
+        self.unlock_to(held);
+        let gives = around.leads_to;
+        for b in &gives.borrows {
+            let path: Vec<String> = b.fields.iter().filter(|step| *step != HOP).cloned().collect();
+            let Some(one) = is_taken(b.target, &path) else { continue };
+            let name = self.name_of(one);
+            let found = Diagnostic::error(format!("this closure can't give something that points at `{name}`"), b.span)
+                .with_code("closure-gives")
+                .with_label(one.place().span, format!("`{name}` moves into the closure"))
+                .with_note(format!("the closure gives `{name}` away, so it owns it, and it is gone afterwards"));
+            self.report(found);
+        }
+        (self.diagnostics.len() == before).then_some(gives)
+    }
+
     /// Checks a closure that owns what it uses, and moves that into it. Where `wanted` has unknown results, the body tells
     /// what they are. Gives its type, and what was found in the body.
     pub(super) fn check_owning_closure(
@@ -204,6 +329,21 @@ impl<'a> FnChecker<'a> {
         if !self.check_closure_params(closure, &wanted, head) {
             return None;
         }
+        let (f, around) = self.check_own_body(closure, at, runs, wanted, head)?;
+        self.take_along(closure, at, head, &around);
+        (!f.return_type.is_error()).then_some((f, around))
+    }
+
+    /// Checks the body of a closure that can own what it uses, and works out what `wanted` doesn't know about it. What it
+    /// uses is still outside after this.
+    fn check_own_body(
+        &mut self,
+        closure: &'a Closure,
+        at: Span,
+        runs: Runs,
+        wanted: FnType,
+        head: Span,
+    ) -> Option<(FnType, Around)> {
         let wanted = self.with_results(closure, at, runs, wanted, head);
         if wanted.return_type != Type::Void && !wanted.return_type.is_error() && !is_known(&wanted.return_type) {
             let ty = &wanted.return_type;
@@ -214,9 +354,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
             return None;
         }
-        let (f, around) = self.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head);
-        self.take_along(closure, at, head, &around);
-        (!f.return_type.is_error()).then_some((f, around))
+        Some(self.check_closure_body(closure, wanted, runs == Runs::Once, Some(runs), head))
     }
 
     /// Fills in the results of `wanted` that are unknown, by looking at what the body gives.
@@ -242,16 +380,9 @@ impl<'a> FnChecker<'a> {
     fn take_along(&mut self, closure: &'a Closure, at: Span, head: Span, around: &Around) {
         let uses = self.uses_outside(closure, around);
         let mut along = TakenAlong::default();
-        let covers = |a: &Use, b: &Use| a.root == b.root && b.path.starts_with(&a.path);
-        for (i, one) in uses.iter().enumerate() {
-            let is_first = |(j, other): (usize, &Use)| i == j || !covers(other, one) || j > i && covers(one, other);
-            if !uses.iter().enumerate().all(is_first) {
-                continue;
-            }
+        for one in outermost(&uses) {
             let name = self.name_of(one);
-            for (step, _) in uses.iter().filter(|b| covers(one, b)).flat_map(|b| &b.steps).filter(|s| s.1 == one.path.len()) {
-                along.names.insert(step.span, name.clone());
-            }
+            name_inside(one, &name, &uses, &mut along.names);
             if self.takes(one, &name, head, around) {
                 along.taken.push(Taken { name, place: one.place().clone() });
             }
@@ -448,6 +579,34 @@ impl<'a> FnChecker<'a> {
         }
         let own = own(ty);
         (own != *ty && !self.registry.contains_borrow(&own)).then(|| format!("make it a `{own}`: a text of its own is `str(\"..\")`"))
+    }
+}
+
+/// True if `a` is `b`, or if one of them is a part of the other.
+fn is_related(a: &[String], b: &[String]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn fields_of(place: &PlaceInfo) -> Vec<String> {
+    place.fields.iter().filter(|step| *step != HOP).cloned().collect()
+}
+
+fn covers(a: &Use, b: &Use) -> bool {
+    a.root == b.root && b.path.starts_with(&a.path)
+}
+
+/// The uses that are no part of another one, each place once.
+fn outermost<'u, 'a>(uses: &'u [Use<'a>]) -> impl Iterator<Item = &'u Use<'a>> {
+    uses.iter().enumerate().filter_map(move |(i, one)| {
+        let is_first = |(j, other): (usize, &Use)| i == j || !covers(other, one) || j > i && covers(one, other);
+        uses.iter().enumerate().all(is_first).then_some(one)
+    })
+}
+
+/// Writes down that `one` is called `name` wherever the body of the closure uses it or a part of it.
+fn name_inside(one: &Use, name: &str, uses: &[Use], names: &mut HashMap<Span, String>) {
+    for (step, _) in uses.iter().filter(|b| covers(one, b)).flat_map(|b| &b.steps).filter(|s| s.1 == one.path.len()) {
+        names.insert(step.span, name.to_string());
     }
 }
 

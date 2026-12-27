@@ -13,7 +13,12 @@ fn a_task_gives_its_result() {
 
 #[test]
 fn a_closure_takes_what_it_uses_into_its_task() {
-    must_run(include_str!("programs/task_closures_run.txt"), 15);
+    must_run(include_str!("programs/task_closures_run.txt"), 12);
+}
+
+#[test]
+fn catch_panic_takes_a_closure() {
+    must_run(include_str!("programs/caught_closures_run.txt"), 2);
 }
 
 #[test]
@@ -24,6 +29,38 @@ fn wrong_uses_of_a_task_are_refused() {
 #[test]
 fn wrong_closures_of_a_task_are_refused() {
     must_be_refused(include_str!("programs/task_closures_refused.txt"), 35);
+}
+
+/// A large program is built in parts. The function that runs a closure for the runtime is in another part than the closure.
+#[test]
+fn closures_of_tasks_work_in_a_large_program() {
+    let mut code = String::from("import \"std/sync\"\n\nfn at(i: int) -> int {\n    let list = [1, 2]\n    return list[i]\n}\n");
+    let mut calls = String::new();
+    for i in 0..40 {
+        code += &format!(
+            "fn f{i}(k: int) -> int {{
+    return sync.spawn(|| {{
+        let inner = sync.catch_panic(|| sync.spawn(|| at(k)).wait() + {i}) else 0
+        inner + (sync.catch_panic(|| at(k + 1)) else 100)
+    }}).wait()
+}}
+"
+        );
+        calls += &format!("    sum += f{i}(0) + f{i}(1)\n");
+    }
+    code += &format!("fn main() {{\n    let mut sum = 0\n{calls}    print(sum)\n}}\n");
+    let source = Source::new("large", &code);
+    // For each of the 40: 1 + i + 2, and 2 + i + 100.
+    let want = (0..40).map(|i| 105 + 2 * i).sum::<i64>();
+    for way in [&["run"][..], &["run", "--release"]] {
+        let out = source.kraken(way);
+        assert_eq!(text(&out.stdout), format!("{want}\n"), "{way:?}: {}", text(&out.stderr));
+    }
+}
+
+#[test]
+fn wrong_closures_of_catch_panic_are_refused() {
+    must_be_refused(include_str!("programs/caught_closures_refused.txt"), 20);
 }
 
 /// Tasks whose result somebody takes, or nobody, with long texts, lists and errors. Losing any kind of them in every

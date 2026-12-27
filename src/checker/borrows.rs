@@ -12,8 +12,12 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let live = self.live_vars(&[]);
-        for (v, live) in self.vars.iter_mut().zip(live) {
-            if !live && !v.holds_borrows.is_empty() {
+        // What a closure stores in a parameter is checked by what the parameter points at. That has to stay known, no
+        // matter if anything reads the parameter later.
+        let of_closures = &self.params[1..];
+        let of_closure = |id: VarId| of_closures.iter().any(|p| (p.first..p.first + p.count).contains(&id));
+        for (id, (v, live)) in self.vars.iter_mut().zip(live).enumerate() {
+            if !live && !v.holds_borrows.is_empty() && !of_closure(id) {
                 v.holds_borrows.clear();
             }
         }
@@ -476,7 +480,7 @@ impl<'a> FnChecker<'a> {
         if self.in_closure()
             && let Some((param, _)) = used.iter().find(missing)
         {
-            self.closure_gives_other(&sig, *param, span);
+            self.closure_gives_other(*param, span);
             return;
         }
         let Some(bad) = used.iter().find(missing).map(label) else {

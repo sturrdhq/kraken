@@ -33,6 +33,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 
 - [Safety and Proofs](safety-and-proofs.md) — how memory safety is checked and proven.
 - [Status and Roadmap](status-and-roadmap.md) — what works today and what comes next.
+- [Changelog](changelog.md) — what is new in each version, and what to change in your programs.
 
 ## Look it up
 

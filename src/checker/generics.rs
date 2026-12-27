@@ -2443,9 +2443,17 @@ impl<'a> FnChecker<'a> {
         if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
             let what = short(what);
+            let open = args.iter().find_map(|arg| match &arg.value.kind {
+                ExprKind::Closure(closure) => closure.params.iter().find(|param| param.ty.is_none()),
+                _ => None,
+            });
+            let help = match open {
+                Some(param) => format!("write what type `{0}` has: `|{0}: int| ..`", param.name.name),
+                None => format!("specify it in brackets: `{what}[{blanks}]`"),
+            };
             let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
                 .with_code("unknown-type-argument")
-                .with_help(format!("specify it in brackets: `{what}[{blanks}]`"));
+                .with_help(help);
             self.report(found);
         }
         None

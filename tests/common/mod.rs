@@ -102,7 +102,7 @@ pub fn blocks_left(code: &str) -> (String, i64) {
     fs::write(at("main.c"), &made.stdout).expect("the C code");
     fs::write(at("count.h"), COUNT_BLOCKS).expect("the counter");
     let mut clang = Command::new("clang");
-    clang.args(["-std=c11", "-fwrapv", "-w", "-O1", "-DKR_PLAIN_MALLOC", "-include"]).arg(at("count.h")).arg(at("main.c"));
+    clang.args(["-std=c11", "-fwrapv", "-w", "-O1", "-fexceptions", "-DKR_PLAIN_MALLOC", "-include"]).arg(at("count.h")).arg(at("main.c"));
     let built = clang.arg("-o").arg(at("main")).args(["-lm", "-pthread"]).output().expect("clang");
     assert!(built.status.success(), "{}", text(&built.stderr));
     let ran = Command::new(at("main")).output().expect("the program");

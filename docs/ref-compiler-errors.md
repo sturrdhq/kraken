@@ -334,18 +334,19 @@ error: `print` is built in, so it can only be called
 
 ### cannot-format
 
-Formatted text can't show this type.
+Formatted text can't show an optional, because it can be `none`.
 
 ```kraken body error
-print(f"{[1, 2]}")
+let port: int? = none
+print(f"port {port}")
 ```
 
 ```text
-error: cannot format `[i64]` in formatted text
-  = help: only numbers, `bool`, `char` and text can go there
+error: cannot format `i64?` in formatted text
+  = help: it can be `none`: write `{x else ...}`, or handle the `none` first
 ```
 
-**Fix:** Show a field, or use [`print`](ref-built-in-functions.md#print).
+**Fix:** Say what to show for `none`: `{port else 80}`.
 
 ### map-key-type
 
