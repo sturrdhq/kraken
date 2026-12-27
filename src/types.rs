@@ -1773,6 +1773,7 @@ impl TypeRegistry {
 
     fn can_explicit_copy_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
+            Type::Fn(f) if f.is_closure => false,
             Type::Int(_)
             | Type::Float(_)
             | Type::Char
@@ -1895,6 +1896,7 @@ impl TypeRegistry {
     fn contains_borrow_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
             Type::StrView | Type::Ref { .. } => true,
+            Type::Fn(f) => f.is_closure,
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.contains_borrow_inner(inner, visited)
             }
@@ -1950,6 +1952,9 @@ impl TypeRegistry {
             Type::Ref { inner, .. } => {
                 add_slot(inner, out);
                 self.reachable_borrowable_targets(inner, out, visited);
+            }
+            Type::Fn(f) if f.is_closure => {
+                out.insert(Type::Unknown);
             }
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 add_slot(ty, out);
@@ -2012,6 +2017,9 @@ impl TypeRegistry {
                 out.insert((**inner).clone());
                 self.borrow_targets_in(inner, out, visited);
             }
+            Type::Fn(f) if f.is_closure => {
+                out.insert(Type::Unknown);
+            }
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.borrow_targets_in(inner, out, visited);
             }
@@ -2064,7 +2072,8 @@ impl TypeRegistry {
         let mut in_targets = HashSet::new();
         self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
         // A type that couldn't be worked out might fit.
-        in_targets.contains(&Type::Unknown) || out_borrows.iter().any(|t| t.is_error() || in_targets.contains(t))
+        let unsure = |t: &Type| t.is_error() || *t == Type::Unknown && self.holds_closure(output_ty);
+        in_targets.contains(&Type::Unknown) || out_borrows.iter().any(|t| unsure(t) || in_targets.contains(t))
     }
 
     /// Can a borrow inside `holder` point into memory that only `owner` gives access to?
@@ -2714,8 +2723,18 @@ impl TypeRegistry {
         });
     }
 
+    /// True if a value of type `ty` can hold a pointer to a closure, or lead to one.
+    fn holds_closure(&self, ty: &Type) -> bool {
+        let mut pointees = HashSet::new();
+        self.pointees(ty, &mut pointees, &mut HashSet::new());
+        pointees.iter().any(|t| matches!(t, Type::Fn(f) if f.is_closure))
+    }
+
     /// Calls `visit` on the types directly inside `ty`, entering each named type once.
     /// Pointers have no parts here.
+    ///
+    /// A closure is a hidden struct with pointers to what it uses from outside. Nobody else knows their types, so the
+    /// only part here is a `&mut` to anything. Behind a `&fn`, that can't change anything, like in any other struct.
     fn for_each_part(
         &self,
         ty: &Type,
@@ -2734,6 +2753,7 @@ impl TypeRegistry {
                 visit(ok, visited);
                 visit(err, visited);
             }
+            Type::Fn(f) if f.is_closure => visit(&Type::make_ref(true, Type::Unknown), visited),
             Type::Struct(name) => {
                 if visited.insert(name.clone())
                     && let Some(def) = self.structs.get(name)
@@ -2946,11 +2966,9 @@ impl TypeRegistry {
         self.limited = limited;
     }
 
-    /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit, or a
-    /// closure, which can hold a pointer to anything.
+    /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit.
     fn add_unknown_slot(&self, ty: &Type, slots: &mut HashSet<Type>) {
-        let is_closure = matches!(ty, Type::Fn(f) if f.is_closure);
-        if is_closure || matches!(ty, Type::Struct(name) if self.limited.contains(name)) {
+        if matches!(ty, Type::Struct(name) if self.limited.contains(name)) {
             slots.insert(Type::Unknown);
         }
     }
@@ -3047,6 +3065,7 @@ impl TypeRegistry {
                 self.mut_ref_inner_types_rec(inner, out, visited);
             }
             Type::Ref { mutable: false, .. } => {}
+            Type::Fn(f) if f.is_closure => out.push(Type::Unknown),
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
                 self.mut_ref_inner_types_rec(inner, out, visited);
             }

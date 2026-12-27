@@ -207,32 +207,13 @@ impl<'a> FnChecker<'a> {
 
             StmtKind::Assign { target, op, value } => self.check_assign_stmt(target, *op, value, stmt.span),
 
-            StmtKind::Return(expr_opt) => {
-                if let Some(expr) = expr_opt {
-                    let expected = self.return_type.clone();
-                    let mut info = self.check_expr(expr, Some(&expected));
-                    if expected == Type::Void {
-                        self.reject_unhandled_fallible(&info.ty, expr);
-                        let found = self.returns_nothing(expr.span);
-                        self.report(found);
-                    } else {
-                        self.needs_value(&mut info, expr);
-                        let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-                        self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
-                        self.consume_value(&info, expr.span);
-                        self.check_given(&info, expr);
-                        self.leave_with(&info.borrowed_vars, expr.span);
-                        return true;
-                    }
-                } else if self.return_type != Type::Void && !self.return_type.is_error() {
-                    let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
-                    let message = format!("missing return value: expected `{}`", self.return_type);
-                    let found = Diagnostic::error(message, stmt.span)
-                        .with_code("missing-return-value")
-                        .with_label(result, format!("expected `{}` here", self.return_type));
-                    self.report(found);
-                }
-                self.leave_with(&[], stmt.span);
+            StmtKind::Return(value) => {
+                self.check_return(value.as_ref(), stmt.span);
+                true
+            }
+
+            StmtKind::Expr { expr, has_semi: false } if self.is_result_of_closure(stmt) => {
+                self.check_return(Some(expr), stmt.span);
                 true
             }
 
@@ -333,6 +314,44 @@ impl<'a> FnChecker<'a> {
                 info.diverges
             }
         }
+    }
+
+    /// Checks a `return`, or the value at the end of a closure.
+    fn check_return(&mut self, value: Option<&'a Expr>, span: Span) {
+        let expected = self.return_type.clone();
+        let Some(expr) = value else {
+            if expected != Type::Void && !expected.is_error() {
+                let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+                let found = Diagnostic::error(format!("missing return value: expected `{expected}`"), span)
+                    .with_code("missing-return-value")
+                    .with_label(result, format!("expected `{expected}` here"));
+                self.report(found);
+            }
+            self.leave_with(&[], span);
+            return;
+        };
+        let mut info = self.check_expr(expr, Some(&expected));
+        if info.diverges {
+            return;
+        }
+        if expected == Type::Void {
+            self.reject_unhandled_fallible(&info.ty, expr);
+            let found = self.returns_nothing(expr.span);
+            self.report(found);
+            self.leave_with(&[], span);
+            return;
+        }
+        self.needs_value(&mut info, expr);
+        self.closure_gives(&info.ty);
+        let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+        self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
+        self.consume_value(&info, expr.span);
+        if info.value_depth > self.result_depth() {
+            let found = self.returned_borrow(expr, &info);
+            self.report(found);
+        }
+        self.check_result_sources(false, &info.borrowed_vars, expr.span);
+        self.leave_with(&info.borrowed_vars, expr.span);
     }
 
     /// The error for an assignment to `target`, a part of a new value.

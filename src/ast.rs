@@ -1651,3 +1651,98 @@ impl fmt::Display for Program {
         f.write_str(&self.format_tree())
     }
 }
+
+/// A statement or an expression in a function.
+#[derive(Clone, Copy)]
+pub enum Node<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+}
+
+pub fn in_block<'a>(block: &'a Block, look: &mut dyn FnMut(Node<'a>)) {
+    for stmt in &block.stmts {
+        look(Node::Stmt(stmt));
+        match &stmt.kind {
+            StmtKind::Let { value, .. } | StmtKind::Fail(value) => in_expr(value, look),
+            StmtKind::Expr { expr, .. } => in_expr(expr, look),
+            StmtKind::Return(value) => value.iter().for_each(|value| in_expr(value, look)),
+            StmtKind::Assign { target, value, .. } => {
+                in_expr(target, look);
+                in_expr(value, look);
+            }
+            StmtKind::While { cond: first, body }
+            | StmtKind::For {
+                iter: first, body, ..
+            } => {
+                in_expr(first, look);
+                in_block(body, look);
+            }
+            StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+}
+
+/// Looks at an expression and then at everything in it.
+pub fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
+    look(Node::Expr(expr));
+    let mut all = |parts: &[&'a Expr]| parts.iter().for_each(|part| in_expr(part, look));
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Ident(_) => {}
+        ExprKind::Format(parts) => {
+            for part in parts {
+                if let FormatPart::Value { expr, .. } = part {
+                    all(&[expr]);
+                }
+            }
+        }
+        ExprKind::List(items) => items.iter().for_each(|item| all(&[item])),
+        ExprKind::Map(entries) => entries.iter().for_each(|(key, value)| all(&[key, value])),
+        // Only constants can be in the length.
+        ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TypeArgs { object: inner, .. }
+        | ExprKind::Field { object: inner, .. }
+        | ExprKind::Let { value: inner, .. }
+        | ExprKind::Try(inner) => all(&[inner]),
+        ExprKind::Binary { left, right, .. } => all(&[left, right]),
+        ExprKind::Index { object, index } => all(&[object, index]),
+        ExprKind::ElseValue { expr, fallback } => all(&[expr, fallback]),
+        ExprKind::Range { start, end } => {
+            let ends = [start, end].into_iter().flatten();
+            ends.for_each(|end| all(&[end]));
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => all(&[cond, then_expr, else_expr]),
+        ExprKind::Call { callee, args } => {
+            all(&[callee]);
+            args.iter().for_each(|arg| all(&[&arg.value]));
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            all(&[cond]);
+            in_block(then_branch, look);
+            match else_branch.as_deref() {
+                Some(ElseBranch::If(other)) => in_expr(other, look),
+                Some(ElseBranch::Block(block)) => in_block(block, look),
+                None => {}
+            }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            all(&[scrutinee]);
+            arms.iter().for_each(|arm| in_block(&arm.body, look));
+        }
+        ExprKind::ElseBlock { expr, block, .. } => {
+            all(&[expr]);
+            in_block(block, look);
+        }
+        ExprKind::Block(block) => in_block(block, look),
+        ExprKind::Closure(closure) => in_block(&closure.body, look),
+    }
+}

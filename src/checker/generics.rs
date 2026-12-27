@@ -905,9 +905,14 @@ pub(super) fn is_known(ty: &Type) -> bool {
     match ty {
         Type::Unknown | Type::Error | Type::Never | Type::Void | Type::Range(_) => false,
         Type::List(t) | Type::Array(t, _) | Type::Optional(t) => is_known(t),
-        Type::Ref { inner, .. } => is_known(inner),
+        Type::Ref { inner, .. } => match &**inner {
+            Type::Fn(f) => f.types().all(|ty| *ty == Type::Void || is_known(ty)),
+            _ => is_known(inner),
+        },
         Type::Map(k, v) => is_known(k) && is_known(v),
         Type::Fallible { .. } => false,
+        // It has no size, so it can only be behind a pointer.
+        Type::Fn(f) if f.is_closure => false,
         Type::Fn(f) => {
             let has_result = f.return_type != Type::Void;
             f.params.iter().chain(has_result.then_some(&f.return_type)).chain(&f.error_type).all(is_known)
@@ -2023,6 +2028,11 @@ impl<'a> FnChecker<'a> {
     /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
     /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
     pub(super) fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
+        self.type_if(expr, None)
+    }
+
+    /// The same, where an `expected` is wanted.
+    fn type_if(&mut self, expr: &'a Expr, expected: Option<&Type>) -> (Type, bool) {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }
@@ -2037,7 +2047,7 @@ impl<'a> FnChecker<'a> {
             .map(|f| (f.break_states.len(), f.continue_states.len()))
             .collect();
         let guessed = std::mem::take(&mut self.guessed);
-        let ty = self.check_expr(expr, None).ty;
+        let ty = self.check_expr(expr, expected).ty;
         let result = (ty, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
@@ -2106,7 +2116,8 @@ impl<'a> FnChecker<'a> {
         for literals in [false, true] {
             for (written, arg) in args {
                 let open = |p: &str| params.iter().any(|q| q == p) && !found.contains_key(p);
-                if !mentions(written, &open) || !literals && fits_several_types(arg) {
+                let is_closure = matches!(arg.kind, ExprKind::Closure(_));
+                if !mentions(written, &open) || is_closure || !literals && fits_several_types(arg) {
                     continue;
                 }
                 let (ty, guess) = self.type_of(arg);
@@ -2122,9 +2133,37 @@ impl<'a> FnChecker<'a> {
         }
         for (written, arg) in args {
             if params.iter().any(|p| !found.contains_key(p)) {
-                self.solve_with_function(params, found, written, arg);
+                match &arg.kind {
+                    ExprKind::Closure(closure) => self.solve_with_closure(params, found, written, arg, closure),
+                    _ => self.solve_with_function(params, found, written, arg),
+                }
             }
         }
+    }
+
+    /// Goes on with a closure. What is known of its parameters is enough to check it, and that tells what it gives.
+    fn solve_with_closure(
+        &mut self,
+        params: &[String],
+        found: &mut HashMap<String, Type>,
+        written: &TypeExpr,
+        arg: &'a Expr,
+        closure: &Closure,
+    ) {
+        let TypeKind::Ref { mutable, inner } = &written.kind else { return };
+        let TypeKind::Fn(wanted) = &inner.kind else { return };
+        for (param, wanted) in closure.params.iter().zip(&wanted.params) {
+            if let Some(ty) = &param.ty {
+                let ty = self.resolve_value_type(ty);
+                self.fit(&wanted.ty, &ty, params, found);
+            }
+        }
+        let known: Option<Vec<Type>> = wanted.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
+        let (Some(known), Some(_)) = (known, &wanted.return_type) else { return };
+        let error = wanted.error_type.as_ref().map(|ty| self.filled_in(ty, found).unwrap_or(Type::Unknown));
+        let f = FnType::from_written(wanted, known, Type::Unknown, error);
+        let (ty, _) = self.type_if(arg, Some(&Type::make_ref(*mutable, Type::Fn(Box::new(f)))));
+        self.fit(written, &ty, params, found);
     }
 
     /// Goes on with an argument that is a generic function itself: `map(&xs, first)`. What is known of
@@ -2136,6 +2175,11 @@ impl<'a> FnChecker<'a> {
         written: &TypeExpr,
         arg: &Expr,
     ) {
+        // For a function that takes a `&fn(..)`, too.
+        let written = match &written.kind {
+            TypeKind::Ref { inner, .. } => inner,
+            _ => written,
+        };
         let (TypeKind::Fn(wanted), ExprKind::Ident(name)) = (&written.kind, &arg.kind) else {
             return;
         };
@@ -2312,6 +2356,10 @@ impl<'a> FnChecker<'a> {
     /// Checks a value where nothing says which type it should have, because of a mistake elsewhere.
     /// That it's missing for a `none` or `[]` in it isn't reported. True if another mistake was.
     pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
+        // Without the types of its parameters, there is nothing to say about a closure.
+        if matches!(value.kind, ExprKind::Closure(_)) {
+            return false;
+        }
         let outer = std::mem::replace(&mut self.in_open_call, true);
         let before = self.diagnostics.len();
         let mut info = self.check_expr(value, None);

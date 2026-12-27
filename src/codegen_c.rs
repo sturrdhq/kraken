@@ -1300,7 +1300,7 @@ impl<'a> CGenerator<'a> {
             Type::Fallible { ok, err } => format!("R_{}__{}", self.mangle(ok), self.mangle(err)),
             Type::Fn(f) => {
                 let name = escape(&f.to_string());
-                format!("F{}_{name}", name.len())
+                format!("{}{}_{name}", if f.is_closure { "Fc" } else { "F" }, name.len())
             }
             Type::Range(_) | Type::Unknown | Type::Error => "err".to_string(),
         }
@@ -1332,6 +1332,7 @@ impl<'a> CGenerator<'a> {
             Type::List(i) => format!("KrList_{}", self.mangle(i)),
             Type::Array(_, _) => format!("KrArr_{}", self.mangle(ty)),
             Type::Map(k, v) => format!("KrMap_{}__{}", self.mangle(k), self.mangle(v)),
+            closure if closure.as_closure().is_some() => format!("{} const*", self.c_type(closure.behind_pointers())),
             Type::Ref { mutable: true, inner } => format!("{}*", self.c_type(inner)),
             view if is_view(view) => self.view_type(view),
             // East-const ensures `&(&mut T)` is `T* const*`, compatible with `T**` without warnings.
@@ -1354,6 +1355,7 @@ impl<'a> CGenerator<'a> {
                     format!("KrRes_{}__{}", self.mangle(ok), self.mangle(err))
                 }
             }
+            Type::Fn(f) if f.is_closure => format!("KrClosure_{}", closure_key(f)),
             Type::Fn(f) => format!("KrFn_{}", escape(&f.to_string())),
             Type::Range(_) | Type::Unknown | Type::Error => "int64_t".into(),
         }
@@ -1472,7 +1474,7 @@ impl<'a> CGenerator<'a> {
             Type::Ref {
                 mutable: true,
                 inner,
-            } => format!("{}* restrict", self.c_type(inner)),
+            } if ty.as_closure().is_none() => format!("{}* restrict", self.c_type(inner)),
             other => self.c_type(other),
         }
     }
@@ -1543,14 +1545,34 @@ impl<'a> CGenerator<'a> {
             .unwrap();
         }
         // Every type that a function can take or give has a name by now.
+        let mut closures = HashSet::new();
         for ty in &self.fn_types {
             let Type::Fn(f) = ty else {
                 continue;
             };
-            let params: Vec<String> = f.params.iter().map(|ty| self.c_type(ty)).collect();
+            let mut params: Vec<String> = f.params.iter().map(|ty| self.c_type(ty)).collect();
+            if f.is_closure {
+                let name = self.c_type(ty);
+                if closures.insert(name.clone()) {
+                    params.insert(0, format!("{name} const*"));
+                    let result = self.c_type(&fn_result(f));
+                    writeln!(self.out, "typedef struct {name} {name};").unwrap();
+                    writeln!(self.out, "typedef {result} (*{name}_code)({});", params.join(", ")).unwrap();
+                    writeln!(self.out, "struct {name} {{ {name}_code code; }};").unwrap();
+                }
+                continue;
+            }
             let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
             let result = self.c_type(&fn_result(f));
             writeln!(self.out, "typedef {result} (*{})({params});", self.c_type(ty)).unwrap();
+        }
+        // A closure is a struct that starts with its code. After that come pointers to the variables outside.
+        for f in self.all_functions() {
+            let Some(closure) = &f.closure else { continue };
+            let captured: String =
+                closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
+            let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
+            writeln!(self.out, "typedef struct {{ {head} head;{captured} }} KrOutside_{};", c_fn_name(&f.name)).unwrap();
         }
         self.out.push('\n');
     }
@@ -6001,7 +6023,7 @@ impl<'a> CGenerator<'a> {
 
     fn fn_sig_string(&self, f: &IrFunction) -> String {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
-        let mut params = Vec::new();
+        let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
             params.push(format!("{} v{id}", self.c_param_type(ty)));
         }
@@ -6013,9 +6035,15 @@ impl<'a> CGenerator<'a> {
         format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
     }
 
+    /// The closure itself, as the first parameter of its code.
+    fn closure_param(&self, f: &IrFunction) -> Vec<String> {
+        let closure = f.closure.iter();
+        closure.map(|c| format!("{} const* closure", self.c_type(&Type::Fn(Box::new(c.ty.clone()))))).collect()
+    }
+
     fn fn_decl_sig_string(&self, f: &IrFunction) -> String {
         let ret_ct = self.c_type(&Self::fn_ret_type(f));
-        let mut params = Vec::new();
+        let mut params = self.closure_param(f);
         for (id, _, ty) in &f.params {
             params.push(format!("{} v{id}", self.c_param_type(ty)));
         }
@@ -6356,7 +6384,7 @@ impl<'a> CGenerator<'a> {
 
         let cname = c_fn_name(&f.name);
         self.checks_of.clone_from(&cname);
-        let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
+        let param_ids: HashSet<LocalId> = f.given().collect();
 
         // Only consider basic blocks actually targeted by a jump/branch/switch (plus entry `bb0`).
         let mut targeted_bbs: HashSet<usize> = HashSet::new();
@@ -6394,7 +6422,7 @@ impl<'a> CGenerator<'a> {
 
         // Analyze function-entry hoistable `&[T]` / `&mut [T]` / `&str` parameters,
         // loop-region hoistable local buffers, and intra-block single-use expression folding.
-        let fn_hoists = analyze_fn_hoistable_params(f);
+        let fn_hoists = if f.closure.is_some() { Vec::new() } else { analyze_fn_hoistable_params(f) };
         let fn_hoist_map: HashMap<LocalId, &HoistEntry> = fn_hoists
             .iter()
             .map(|h| (h.root_local, h))
@@ -6429,6 +6457,8 @@ impl<'a> CGenerator<'a> {
         }
 
         self.addr_taken = collect_fn_addr_taken(f, &targeted_bbs);
+        // Something outside has a pointer to each of these.
+        self.addr_taken.extend(f.captured());
         let fold_plan = analyze_fn_folding(
             f,
             &targeted_bbs,
@@ -6604,6 +6634,7 @@ impl<'a> CGenerator<'a> {
 
         let (guard_types, guards) = self.guards_of(f, &guards);
         self.out.push_str(&guard_types);
+        let outside = f.captured();
 
         let use_noalias_worker = !fn_hoists.is_empty();
         let radix_dispatch = if !use_noalias_worker {
@@ -6655,6 +6686,14 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    (void)v{id};").unwrap();
                 }
             }
+            if f.closure.is_some() && !outside.iter().any(|id| live_locals[*id]) {
+                self.out.push_str("    (void)closure;\n");
+            }
+        }
+        for id in outside.iter().filter(|id| live_locals[**id]) {
+            let ct = self.c_type(&f.locals[*id].ty);
+            writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap();
+            writeln!(self.out, "#define v{id} (*c{id})").unwrap();
         }
 
         // Declare live non-folded locals, packing non-pointer locals of the same C type up to 12 per line.
@@ -6698,6 +6737,13 @@ impl<'a> CGenerator<'a> {
         }
         for promo in &fn_loop_promos {
             self.emit_promo_var_decls(promo);
+        }
+        for block in f.blocks.iter().filter(|block| block.id == 0 || targeted_bbs.contains(&block.id)) {
+            for inst in &block.insts {
+                if let IrInst::MakeClosure { dst, function, .. } = inst {
+                    writeln!(self.out, "    KR_UNUSED KrOutside_{} k{dst};", c_fn_name(function)).unwrap();
+                }
+            }
         }
         self.out.push_str(&guards);
 
@@ -6833,6 +6879,9 @@ impl<'a> CGenerator<'a> {
             }
         }
 
+        for id in outside.iter().filter(|id| live_locals[**id]) {
+            writeln!(self.out, "#undef v{id}").unwrap();
+        }
         writeln!(self.out, "}}\n").unwrap();
 
         if use_noalias_worker {
@@ -8288,6 +8337,14 @@ impl<'a> CGenerator<'a> {
                 (Some(m), at) => writeln!(self.out, "    kr_panic_assert(v{m}, {at});").unwrap(),
                 (None, at) => writeln!(self.out, "    kr_panic_at(\"assertion failed\", {at});").unwrap(),
             },
+            IrInst::MakeClosure { dst, function, captured } => {
+                writeln!(self.out, "    k{dst}.head.code = {};", c_fn_name(function)).unwrap();
+                let made = self.module.functions.iter().find(|f| f.name == *function).unwrap();
+                for (inside, pointer) in made.captured().iter().zip(captured) {
+                    writeln!(self.out, "    k{dst}.c{inside} = {};", self.val_expr(*pointer)).unwrap();
+                }
+                writeln!(self.out, "    v{dst} = &k{dst}.head;").unwrap();
+            }
             IrInst::NullFail { function, at } => {
                 let message = format!("the C function `{function}` gave null, but its type has no `?`");
                 let at = self.at(*at);
@@ -8296,6 +8353,10 @@ impl<'a> CGenerator<'a> {
             IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
                 let is_c = matches!(callee, IrCallee::Function(name) if self.registry.c_functions.contains(name));
+                let closure = match callee {
+                    IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
+                    _ => None,
+                };
                 let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
                 let parts: Vec<String> = args.iter().map(value).collect();
                 let callee = match callee {
@@ -8303,6 +8364,14 @@ impl<'a> CGenerator<'a> {
                     IrCallee::Value(f) => format!("v{f}"),
                     IrCallee::Text(_) => unreachable!("written out above"),
                 };
+                // The code of the closure is read first, so that the C compiler can see where the call goes.
+                if let Some(value) = closure {
+                    let ty = self.c_type(self.local_type(value).behind_pointers());
+                    let parts: String = parts.iter().map(|part| format!(", {part}")).collect();
+                    let to = dst.map_or(String::new(), |d| format!("v{d} = "));
+                    writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}code(v{value}{parts}); }}").unwrap();
+                    return;
+                }
                 let call = format!("{callee}({})", parts.join(", "));
                 match dst {
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
@@ -11654,7 +11723,8 @@ pub(crate) fn c_fn_name(name: &str) -> String {
     if let Some(idx) = name.strip_prefix("test#") {
         return format!("kr_test_{idx}");
     }
-    if needs_escape(name) {
+    // `closure 1 in main` has spaces.
+    if needs_escape(name) || name.contains(' ') {
         return format!("kr_g_{}", escape(name));
     }
     match name.split_once('.') {
@@ -12539,7 +12609,9 @@ fn classify_inst_for_hoist(
             disq!(*left);
             disq!(*right);
         }
-        IrInst::MakeStruct { dst, fields, .. } | IrInst::MakeEnum { dst, fields, .. } => {
+        IrInst::MakeStruct { dst, fields, .. }
+        | IrInst::MakeEnum { dst, fields, .. }
+        | IrInst::MakeClosure { dst, captured: fields, .. } => {
             disq!(*dst);
             for f in fields {
                 disq!(*f);
@@ -12758,7 +12830,7 @@ fn classify_term_for_hoist(
 
 fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
     let mut defs = vec![0usize; f.locals.len()];
-    for &(pid, _, _) in &f.params {
+    for pid in f.given() {
         defs[pid] += 1;
     }
     for bb in &f.blocks {
@@ -12780,6 +12852,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::AddrOf { dst, .. }
         | IrInst::LoadPlace { dst, .. }
         | IrInst::MakeStruct { dst, .. }
+        | IrInst::MakeClosure { dst, .. }
         | IrInst::MakeEnum { dst, .. }
         | IrInst::EnumTag { dst, .. }
         | IrInst::EnumField { dst, .. }
@@ -13149,7 +13222,7 @@ fn plan_loop_outline(
 
     let mut reads_out: HashSet<LocalId> = HashSet::new();
     let mut defs_out: HashSet<LocalId> = HashSet::new();
-    for &(pid, _, _) in &f.params {
+    for pid in f.given() {
         defs_out.insert(pid);
     }
     for bb in &f.blocks {
@@ -14003,7 +14076,9 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             }
             on_read(*val);
         }
-        IrInst::MakeStruct { fields, .. } | IrInst::MakeEnum { fields, .. } => {
+        IrInst::MakeStruct { fields, .. }
+        | IrInst::MakeEnum { fields, .. }
+        | IrInst::MakeClosure { captured: fields, .. } => {
             for f in fields {
                 on_read(*f);
             }
@@ -14282,7 +14357,7 @@ fn analyze_fn_folding(
     let mut signed_neg_uses = vec![false; n];
     let mut signed_arith_partners: Vec<Vec<LocalId>> = vec![Vec::new(); n];
 
-    for &(pid, _, _) in &f.params {
+    for pid in f.given() {
         def_count[pid] += 1;
     }
 
@@ -14521,6 +14596,13 @@ fn analyze_fn_folding(
         fn_const_locals,
         fn_const_ints,
     }
+}
+
+/// The name of a closure's type in C. What `from` says in it makes no difference there, and a closure can go where its
+/// type has another one.
+fn closure_key(f: &FnType) -> String {
+    let nothing = vec![Vec::new(); f.params.len()];
+    escape(&FnType { param_from: nothing, return_from: None, error_from: None, ..f.clone() }.to_string())
 }
 
 #[cfg(test)]

@@ -86,6 +86,10 @@ impl<'a> Search<'a> {
                     self.function(name);
                     continue;
                 }
+                IrInst::MakeClosure { function, .. } => {
+                    self.function(function);
+                    continue;
+                }
                 IrInst::Const { value, .. } => std::slice::from_ref(value),
                 IrInst::ListConst { values, .. } | IrInst::ArrayConst { values, .. } => values,
                 _ => continue,

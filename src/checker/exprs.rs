@@ -740,6 +740,10 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_place_no_lock(inner);
                 self.needs_value(&mut info, inner);
                 match info.ty.clone() {
+                    Type::Ref { inner: pointee, .. } if matches!(&*pointee, Type::Fn(f) if f.is_closure) => {
+                        self.report(closures::has_to_be_called(span));
+                        ExprInfo::error()
+                    }
                     Type::Ref {
                         mutable,
                         inner: pointee,

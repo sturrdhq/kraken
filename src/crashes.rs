@@ -209,6 +209,7 @@ impl<'a> Crashes<'a> {
             | IrInst::UnwrapOk { .. }
             | IrInst::UnwrapErr { .. }
             | IrInst::ListNew { .. }
+            | IrInst::MakeClosure { .. }
             | IrInst::ListConst { .. }
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }

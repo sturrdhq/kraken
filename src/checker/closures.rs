@@ -5,6 +5,7 @@
 //! those places, so that all rules for pointers go for it as well: nothing else can change what it reads as long as it is
 //! in use, and afterwards everything is free again.
 
+use super::generics::is_known;
 use super::*;
 use crate::types::SigPlaces;
 
@@ -24,6 +25,10 @@ pub(super) struct Around {
     used: Vec<(PlaceInfo, bool, Span)>,
     /// The variables outside that are named in it.
     named: Vec<(VarId, Span)>,
+    /// Where the value at the end of its body is.
+    result: Option<Span>,
+    /// The type of what it gives.
+    gives: Option<Type>,
 }
 
 /// The parameters of a function, or of a closure in it: their variables, and right after those one hidden variable for
@@ -201,11 +206,16 @@ impl<'a> FnChecker<'a> {
             head,
             used: Vec::new(),
             named: Vec::new(),
+            result: match closure.body.stmts.last() {
+                Some(Stmt { kind: StmtKind::Expr { has_semi: false, .. }, span, .. }) => Some(*span),
+                _ => None,
+            },
+            gives: None,
         });
 
         self.check_closure_rounds(closure, &wanted);
 
-        let Around { mut used, named, .. } = self.closures.pop().unwrap();
+        let Around { mut used, named, gives, .. } = self.closures.pop().unwrap();
         // Whatever is only named still has to stay as it is.
         for (id, at) in named {
             if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
@@ -216,7 +226,11 @@ impl<'a> FnChecker<'a> {
         self.params.pop();
         self.pop_scope();
         self.pop_scope();
-        self.value_of_closure(expected.map(Type::in_sum).unwrap().clone(), used)
+        let mut f = wanted;
+        if f.return_type == Type::Unknown {
+            f.return_type = gives.unwrap_or(Type::Unknown);
+        }
+        self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head)
     }
 
     /// The pointers that a parameter of the type `ty` starts with: to the hidden variable `data`.
@@ -243,7 +257,9 @@ impl<'a> FnChecker<'a> {
             call_before_else: self.call_before_else.take(),
         };
         // The parameters of the function around it stay what they are. A result can point at anything outside.
-        if let Some(sig) = &mut self.sig {
+        {
+            let nothing = FnSig { params: Vec::new(), param_from: Vec::new(), ..own.clone() };
+            let sig = self.sig.get_or_insert(nothing);
             let outer = (0..shift).map(|param| FromSource { param, fields: Vec::new() });
             let of_result = |ty: Option<&Type>, written: Option<&[FromSource]>| -> Option<Vec<FromSource>> {
                 ty?;
@@ -300,13 +316,17 @@ impl<'a> FnChecker<'a> {
             self.vars[own.clone()].clone_from_slice(&entry_snap[own.clone()]);
             self.start_round();
             self.loop_frames.last_mut().unwrap().first_var = own.start;
-            let has_value = wanted.return_type != Type::Void;
-            let (mut info, diverges) = self.check_block(body, Some(&wanted.return_type).filter(|_| has_value), has_value);
+            let (_, diverges) = self.check_block(body, None, false);
             if !diverges {
-                if has_value {
-                    self.closure_gives(&mut info, wanted, body);
+                if wanted.return_type != Type::Void {
+                    let ty = &wanted.return_type;
+                    let at = body.stmts.last().map_or(body.span, |stmt| stmt.span);
+                    let found = Diagnostic::error(format!("this closure has to give a `{ty}`"), at)
+                        .with_code("missing-return")
+                        .with_help("end it with the value, or with `return` and the value");
+                    self.report(found);
                 }
-                self.leave(own.start, &info.borrowed_vars, Way::End, body.span);
+                self.leave(own.start, &[], Way::End, body.span);
             }
             let mut frame = self.loop_frames.pop().unwrap();
             let mut states = std::mem::take(&mut frame.continue_states);
@@ -334,30 +354,19 @@ impl<'a> FnChecker<'a> {
         self.restore_vars(post);
     }
 
-    /// Checks the value at the end of a closure's body.
-    fn closure_gives(&mut self, info: &mut ExprInfo, wanted: &FnType, body: &'a Block) {
-        let last = body.stmts.last();
-        let Some(Stmt { kind: StmtKind::Expr { expr, has_semi: false }, .. }) = last else {
-            let ty = &wanted.return_type;
-            let at = last.map_or(body.span, |stmt| stmt.span);
-            let found = Diagnostic::error(format!("this closure has to give a `{ty}`"), at)
-                .with_code("missing-return")
-                .with_help("end it with the value, or with `return` and the value");
-            self.report(found);
-            return;
-        };
-        self.needs_value(info, expr);
-        self.check_assignable_type(&wanted.return_type, info, expr.span);
-        self.check_given(info, expr);
+    /// True if `stmt` is the value at the end of the closure that is checked: the `x + n` of `|x| x + n`.
+    pub(super) fn is_result_of_closure(&self, stmt: &Stmt) -> bool {
+        self.closures.last().is_some_and(|c| c.result == Some(stmt.span)) && self.return_type != Type::Void
     }
 
-    /// Checks what a value given back by a closure points at.
-    pub(super) fn check_given(&mut self, info: &ExprInfo, expr: &'a Expr) {
-        if info.value_depth > self.result_depth() {
-            let found = self.returned_borrow(expr, info);
-            self.report(found);
+    /// Writes down the type of what a closure gives, for a generic function that works out its types from that.
+    pub(super) fn closure_gives(&mut self, ty: &Type) {
+        if let Some(closure) = self.closures.last_mut()
+            && closure.gives.is_none()
+            && is_known(ty)
+        {
+            closure.gives = Some(ty.clone());
         }
-        self.check_result_sources(false, &info.borrowed_vars, expr.span);
     }
 
     /// Checks what a closure stores in the data of its own parameter `target`. That data can be used after the call, when
@@ -399,30 +408,31 @@ impl<'a> FnChecker<'a> {
         self.report(found);
     }
 
-    /// The closure as a value: a pointer to every place that its body uses.
-    fn value_of_closure(&mut self, ty: Type, used: Vec<(PlaceInfo, bool, Span)>) -> ExprInfo {
-        let mut info = ExprInfo { ty, value_depth: 0, write_depth: usize::MAX, ..ExprInfo::error() };
-        let first_inside = self.vars.len();
+    /// The closure as a value: a pointer to a new struct, with a pointer to every place that its body uses.
+    fn value_of_closure(&mut self, ty: Type, used: Vec<(PlaceInfo, bool, Span)>, span: Span) -> ExprInfo {
+        let Type::Ref { mutable, inner } = &ty else {
+            return ExprInfo::error();
+        };
+        let mut held = ExprInfo { ty: (**inner).clone(), write_depth: usize::MAX, ..ExprInfo::error() };
         for (place, changes, span) in used {
-            let ty = place.root.map(|root| self.vars[root].ty.clone()).unwrap_or(Type::Unknown);
-            // Everything that can be read through the place counts, not only the place.
-            let flat = !self.registry.contains_borrow(&ty);
+            let root = place.root.unwrap();
+            let flat = !self.registry.contains_borrow(&self.vars[root].ty);
             for b in self.derive_place_borrows(&place, changes, flat, false, span) {
-                if b.target < first_inside {
-                    push_borrow_unique(&mut info.borrowed_vars, b);
-                }
+                push_borrow_unique(&mut held.borrowed_vars, b);
             }
-            if let Some(root) = place.root {
-                // The variable itself has to stay as well, also if the closure only follows a pointer in it.
-                let itself = BorrowEntry { fields: place.fields.clone(), ..whole(root, changes && !place.through_ref, span) };
-                push_borrow_unique(&mut info.borrowed_vars, itself);
-                info.value_depth = info.value_depth.max(self.vars[root].declared_depth).max(self.vars[root].value_depth);
-                if changes {
-                    info.write_depth = info.write_depth.min(place.write_depth);
-                }
-            }
+            let of_place = ExprInfo { ty: self.vars[root].ty.clone(), ..self.variable(root) };
+            let depth = place.place_depth.max(self.place_content_depth(&place, &of_place));
+            held.value_depth = held.value_depth.max(depth);
         }
-        info
+        let borrowed_vars = self.to_new_value(&held, *mutable, span);
+        ExprInfo {
+            ty,
+            beyond_depth: Some(held.value_depth),
+            value_depth: self.block_depth + 1,
+            borrowed_vars,
+            write_depth: usize::MAX,
+            ..ExprInfo::error()
+        }
     }
 
     /// The error for a closure where none can be.
@@ -437,6 +447,13 @@ impl<'a> FnChecker<'a> {
                 .with_help("write a function with a name, or put the closure right into the call"),
         }
     }
+}
+
+/// The error for `*f`, where `f` is a closure.
+pub(super) fn has_to_be_called(span: Span) -> Diagnostic {
+    Diagnostic::error("the function behind a `&fn(..)` can only be called", span)
+        .with_code("closure-place")
+        .with_help("call it without the `*`")
 }
 
 /// A pointer to the variable `target`.
