@@ -7129,6 +7129,15 @@ pub(crate) mod tests {
                 if is_nameless(s, &ty) {
                     continue;
                 }
+                // After `let parts = text.split(",")`, there is no variable in the compiler if only one loop uses it.
+                let is_same = |other: &&Symbol| {
+                    other.name == s.name && f.span.start <= other.span.start && other.span.end <= f.span.end
+                };
+                let variables = analysis.symbols.iter().filter(is_same).filter(|s| s.kind.is_local()).count();
+                let is_left_out = variables > lowered.locals.iter().filter(|l| l.name == s.name).count();
+                if is_left_out && matches!(&ty, Ty::List(item) if **item == Ty::view()) {
+                    continue;
+                }
                 let nth = seen.entry(&s.name).or_default();
                 let real = lowered.locals.iter().filter(|l| l.name == s.name).nth(*nth);
                 *nth += 1;

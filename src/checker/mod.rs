@@ -40,7 +40,7 @@ pub(crate) use generics::bracket_types;
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
 use temporary::CHANGED_TEMPORARY;
-pub use uses::{block_reads, reads};
+pub use uses::{block_reads, reads, stmts_read};
 use uses::{Jump, NextUse, Search, Uses};
 use wording::{
     BUILTIN_TYPES, Change, NONE_NEEDS_TYPE, OptionalUse, Wanted, count, extra_ref, how_to_fit, in_module_of,
