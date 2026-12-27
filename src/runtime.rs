@@ -1406,10 +1406,44 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
     s->cap = 0;
 }
 
+KR_UNUSED static inline uint64_t kr_differ_8(const void* a, const void* b, size_t at) {
+    uint64_t x, y;
+    memcpy(&x, (const char*)a + at, 8);
+    memcpy(&y, (const char*)b + at, 8);
+    return x ^ y;
+}
+
+KR_UNUSED static inline uint32_t kr_differ_4(const void* a, const void* b, size_t at) {
+    uint32_t x, y;
+    memcpy(&x, (const char*)a + at, 4);
+    memcpy(&y, (const char*)b + at, 4);
+    return x ^ y;
+}
+
+/* Whether two places have the same `n` bytes. If the compiler knows `n`, as for a text in the program, this compares up to
+ * 32 bytes without a call. `clang` does that for `memcmp` too, but at `-O3` often not: it puts a step between the call and
+ * its `== 0`, and then it doesn't see that only this matters. Two loads can have some bytes in common. */
+KR_UNUSED static inline bool kr_same_bytes(const void* a, const void* b, size_t n) {
+#if defined(__OPTIMIZE__)
+    if (__builtin_constant_p(n) && n > 0 && n <= 32) {
+        if (n > 16) {
+            uint64_t first = kr_differ_8(a, b, 0) | kr_differ_8(a, b, 8);
+            return (first | kr_differ_8(a, b, n - 16) | kr_differ_8(a, b, n - 8)) == 0;
+        }
+        if (n >= 8) return (kr_differ_8(a, b, 0) | kr_differ_8(a, b, n - 8)) == 0;
+        if (n >= 4) return (kr_differ_4(a, b, 0) | kr_differ_4(a, b, n - 4)) == 0;
+        const uint8_t* x = (const uint8_t*)a;
+        const uint8_t* y = (const uint8_t*)b;
+        return ((x[0] ^ y[0]) | (x[n / 2] ^ y[n / 2]) | (x[n - 1] ^ y[n - 1])) == 0;
+    }
+#endif
+    return n == 0 || memcmp(a, b, n) == 0;
+}
+
 KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
     if (a.len == 0 || a.ptr == b.ptr) return true;
-    return memcmp(a.ptr, b.ptr, a.len) == 0;
+    return kr_same_bytes(a.ptr, b.ptr, b.len);
 }
 
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {

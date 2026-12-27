@@ -636,3 +636,79 @@ fn main() {
 //> one p.q.r
 //> 6 6
 //> not a number: x
+
+=== what is left of a text without its start or end, and when over a str
+fn name() -> str { return str("a name long enough for the heap") }
+
+fn kind(m: &mut str) -> int {
+    let n = when m {
+        "show" { 1 }
+        "" { 2 }
+        _ { 3 }
+    }
+    m.push_str("!")
+    return n
+}
+
+struct User { name: str, tags: [str] }
+
+fn main() {
+    let t = str("--name=kraken")
+    let rest = t.strip_prefix("--name=") else { return }
+    print(rest, rest.strip_suffix("ken") else "none")
+    print(t.strip_prefix("x"), t.strip_suffix("x"), t.strip_prefix(""), t.strip_suffix(""))
+    print(
+        "".strip_prefix(""),
+        "".strip_suffix(""),
+        str("").strip_prefix(""),
+        "".strip_prefix("a"),
+        "a".strip_prefix("a"),
+        "a".strip_suffix("a"),
+    )
+    if let v = "żółw".strip_prefix("ż") { print(v) }
+    when name() {
+        "a name long enough for the heap" { print("new value") }
+        _ { print("other") }
+    }
+    let mut u = User(name: str("show"), tags: [str("a"), str("b")])
+    when u.name {
+        "show" { u.name = str("changed inside the arm, long enough") }
+        _ {}
+    }
+    print(u.name)
+    print(kind(&mut u.name))
+    print(u.name)
+    for tag in &u.tags {
+        when tag {
+            "b" { print("b!") }
+            _ { print("not b") }
+        }
+    }
+    when u.tags[1] {
+        "a" | "b" { u.tags.push(str("c")) }
+        _ {}
+    }
+    print(
+        when u.tags[2] {
+            "c" { "is c" }
+            _ { "no" }
+        },
+    )
+    let moved = u.name
+    when moved {
+        "x" { print(1) }
+        _ { print(moved) }
+    }
+}
+//> kraken kra
+//> none none "--name=kraken" "--name=kraken"
+//> "" "" "" none "" ""
+//> ółw
+//> new value
+//> changed inside the arm, long enough
+//> 3
+//> changed inside the arm, long enough!
+//> not b
+//> b!
+//> is c
+//> changed inside the arm, long enough!

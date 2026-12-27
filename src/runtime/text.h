@@ -282,13 +282,12 @@ KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
 }
 
 KR_UNUSED static inline bool kr_text_starts_with(KrStrView s, KrStrView start) {
-    if (start.len == 0) return true;
-    return start.len <= s.len && memcmp(s.ptr, start.ptr, start.len) == 0;
+    return start.len <= s.len && kr_same_bytes(s.ptr, start.ptr, start.len);
 }
 
 KR_UNUSED static inline bool kr_text_ends_with(KrStrView s, KrStrView end) {
     if (end.len == 0) return true;
-    return end.len <= s.len && memcmp(s.ptr + (s.len - end.len), end.ptr, end.len) == 0;
+    return end.len <= s.len && kr_same_bytes(s.ptr + (s.len - end.len), end.ptr, end.len);
 }
 
 /* Goes through the parts between separators:

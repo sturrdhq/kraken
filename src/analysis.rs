@@ -182,6 +182,20 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::Text,
+        "strip_prefix",
+        "strip_prefix(text: &str) -> &str?",
+        false,
+        "What comes after the other text, or `none` if this text doesn't start with it.",
+    ),
+    method(
+        On::Text,
+        "strip_suffix",
+        "strip_suffix(text: &str) -> &str?",
+        false,
+        "What comes before the other text, or `none` if this text doesn't end with it.",
+    ),
+    method(
+        On::Text,
         "find",
         "find(text: &str) -> usize?",
         false,
