@@ -596,3 +596,118 @@ fn main() {
 //> 589
 //> ["0", "2", "4"]
 //> 6
+
+=== closures_with_everything_else
+const LIMIT: int = 7
+
+enum Shape { Circle(int), Named(str, int), Nothing }
+
+struct Noisy {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Acc {
+    n: int
+
+    fn finish(self) -> int { return sum(&[1, 2], |x| x * self.n) }
+}
+
+fn sum(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut n = 0
+    for x in xs { n += f(x) }
+    return n
+}
+
+fn call(f: &mut fn()) { f() }
+
+fn is_so(f: &fn() -> bool) -> bool { return f() }
+
+fn area(s: &Shape) -> int {
+    when s {
+        Circle(r) { return sum(&[1, 2], |x| x * r) }
+        Named(name, k) {
+            call(|| print("named", name, k))
+            return sum(&[1], |x| x + k + name.len() as int)
+        }
+        Nothing { return 0 }
+    }
+}
+
+fn change(s: &mut Shape) {
+    when s {
+        Circle(r) { call(|| *r += 1) }
+        Named(name, k) {
+            call(|| {
+                name.push_str("!")
+                *k = 9
+            })
+        }
+        Nothing {}
+    }
+}
+
+fn show_all[T](xs: &[T], f: &fn(&T) -> str) -> str {
+    let mut out = str("")
+    let count = xs.len()
+    for x in xs {
+        let mut part = str("")
+        call(|| part = f"{f(x)}/{count} ")
+        out.push_str(&part)
+    }
+    return out
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    let k = 2
+    print(f"{sum(&xs, |x| x * k)} and {sum(&xs, |x| { return x + k })}")
+    print(sum(&xs, |x| x * LIMIT))
+    let mut i = 0
+    while is_so(|| i < 3) { i += 1 }
+    print(i)
+    if is_so(|| i == 3) && !is_so(|| i == 4) { print("yes") }
+    let mut c = Shape.Circle(3)
+    change(&mut c)
+    print(area(&c))
+    let mut n = Shape.Named(str("abc"), 1)
+    change(&mut n)
+    print(area(&n), area(&Shape.Nothing))
+    print(show_all(&xs, |x| f"{x}").len(), show_all(&["a", "b"], |x| f"<{x}>").len())
+    print(Acc(n: 5).finish())
+    let o: str? = str("text")
+    if let t = &o { call(|| print(t)) }
+    let r = when sum(&xs, |x| x) {
+        6 { "six" }
+        _ { "other" }
+    }
+    print(r)
+    let mut held: Noisy? = Noisy(name: str("one"))
+    call(|| held = none)
+    print("after")
+    call(|| held = Noisy(name: str("two")))
+    let l = [sum(&xs, |x| x), sum(&xs, |x| -x)]
+    print(l)
+    let v = sum(&xs, |x| sum(&xs, |y| sum(&xs, |z| x * y * z)))
+    print(v)
+    let y = is_so(|| xs.len() == 3) ? sum(&xs, |x| x) : 0
+    print(y)
+}
+//> 12 and 12
+//> 42
+//> 3
+//> yes
+//> 12
+//> named abc! 9
+//> 14 0
+//> 12 12
+//> 15
+//> text
+//> six
+//> close one
+//> after
+//> [6, -6]
+//> 216
+//> 6
+//> close two
