@@ -469,9 +469,9 @@ fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
 fn main() {
     let u = user()
     eat(u.name)
-    sync.spawn(|| { eat(u.tag) })
+    sync.spawn(|| { print(u.tag) }).wait()
 }
-//>
+//> b
 
 === closer_number
 import "std/sync"
@@ -548,14 +548,13 @@ fn user() -> User { return User(name: str("a"), tag: str("b"), age: 1) }
 fn main() {
     let mut s = str("a")
     for i in 0..3 {
-        sync.spawn(|| { print(s) })
+        sync.spawn(|| { print(s) }).wait()
         s = f"{i}"
     }
-    sync.wait_all(-1)
 }
+//> a
 //> 0
 //> 1
-//> a
 
 === fixed_changed
 import "std/sync"

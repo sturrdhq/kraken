@@ -73,6 +73,11 @@ fn a_closure_takes_what_it_uses_into_its_task() {
     must_run(include_str!("programs/task_closures_run.txt"), 12);
 }
 
+#[test]
+fn catch_panic_takes_a_closure() {
+    must_run(include_str!("programs/caught_closures_run.txt"), 2);
+}
+
 fn must_run(file: &str, at_least: usize) {
     let all = programs(file);
     assert!(all.len() > at_least);
@@ -92,6 +97,11 @@ fn wrong_uses_of_a_task_are_refused() {
 #[test]
 fn wrong_closures_of_a_task_are_refused() {
     must_be_refused(include_str!("programs/task_closures_refused.txt"), 35);
+}
+
+#[test]
+fn wrong_closures_of_catch_panic_are_refused() {
+    must_be_refused(include_str!("programs/caught_closures_refused.txt"), 20);
 }
 
 fn must_be_refused(file: &str, at_least: usize) {
