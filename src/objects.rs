@@ -298,6 +298,8 @@ impl Binary {
                 let len = match what as u32 {
                     1 | 257 => 8,
                     10 | 258 => 4,
+                    // Where a variable of a thread is, on x86-64 and ARM. Nothing here needs that.
+                    17 | 21 | 1029 => continue,
                     _ => return None,
                 };
                 found.push((target.bytes.start.checked_add(at)?, len, value));
@@ -860,6 +862,19 @@ int alone(int x) { return x + 1; }
             assert_eq!(first.pieces.last().unwrap().end, first.size, "{system}");
             let col = CODE.lines().nth(4).unwrap().find("second").unwrap() as u32 + 1;
             assert!(first.pieces.iter().any(|piece| short(piece) == [("first", 5, col)]), "{system}: {first:#?}");
+        }
+    }
+
+    /// On Linux, clang describes where such a variable is in another way than all else. The runtime has some.
+    #[test]
+    fn code_with_a_variable_of_a_thread_can_be_read() {
+        let code = format!("{CODE}static _Thread_local int depth;\nint deeper(int x) {{ depth += x; return first(depth); }}\n");
+        for system in SYSTEMS {
+            for flags in [&["-O0", "-gdwarf-4"][..], &described()] {
+                let binary = Binary::read(compile(system, flags, &code)).unwrap_or_else(|| panic!("{system} {flags:?}"));
+                let all = binary.functions().unwrap();
+                assert!(!function(&all, "deeper").pieces.is_empty(), "{system} {flags:?}");
+            }
         }
     }
 
