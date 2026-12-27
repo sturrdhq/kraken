@@ -148,3 +148,31 @@ test "before somebody loses an answer, the system is asked whether more of it ha
         return
     }
 }
+
+/// An answer waits again, and there was no progress that proves something.
+fn waits(waiting: &mut Waiting, stream: net.Sending, sent: usize, left: usize, now_ms: int) {
+    let change = Change(
+        place: SIZES,
+        stream: stream,
+        sent: sent,
+        left: left,
+        size: 8_000_000,
+        moved: false,
+        now: now_ms * 1000000,
+    )
+    assert(put_back(waiting, change).place == SIZES)
+}
+
+test "what has arrived in the first moment still counts at the end of it" {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else { return }
+    let stream = net.TcpStream.connect("127.0.0.1", listener.port(), 10_000) else { return }
+    let mut waiting = Waiting.new(20_000_000)
+    assert(comes(&mut waiting, 8_000_000, 0, 0).place == SIZES)
+    waits(&mut waiting, stream.sending(), 300_000, 300_000, 0)
+    // 100,000 more were sent, and 330,000 are left. So 70,000 have arrived, and in truth nothing is left any more.
+    waits(&mut waiting, stream.sending(), 400_000, 330_000, 2000)
+    assert(waiting.entries[SIZES].left == 400_000)
+    assert(waiting.entries[SIZES].moved_at == 0)
+    assert(comes(&mut waiting, 13_000_000, 10_000, 10_000).place == 0)
+    assert(waiting.entries[SIZES].moved_at == 10_000 * 1000000)
+}

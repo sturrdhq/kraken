@@ -26,6 +26,11 @@ struct Load {
         let unsent = &self.unsent else { return self.reader.size() }
         return self.reader.size() + unsent.own_size()
     }
+
+    fn sent(&self) -> usize {
+        let unsent = &self.unsent else { return 0 }
+        return unsent.sent
+    }
 }
 
 /// Where the load of a connection is while it waits.
@@ -71,6 +76,7 @@ struct Waiting {
             starts.push(Entry(
                 load: none,
                 stream: none,
+                sent: 0,
                 left: 0,
                 size: 0,
                 moved_at: 0,
@@ -186,9 +192,10 @@ struct Waiting {
 struct Entry {
     // The connection has it too. It has a place of its own, because a load is large, and the list moves its items.
     load: Mutex[Load?]?
-    // The connection, if an answer waits, and how much of it hadn't arrived at the last look. Nothing is sent while it
-    // waits, so this only gets smaller.
+    // The connection, if an answer waits, and how much of the answer has been sent.
     stream: net.Sending?
+    sent: usize
+    // What the system would have left now if nothing had arrived since the last progress.
     left: usize
     size: usize
     // When there was progress the last time, in nanoseconds, and the size then.
@@ -237,9 +244,11 @@ fn keep(
     let ticket = ticket else reserve(waiting, size, since) else { return none }
     let mut left: usize = 0
     if let stream = &stream { left = stream.unconfirmed() else 0 }
+    let sent = load.sent()
     let change = Change(
         place: ticket.place,
         stream: stream,
+        sent: sent,
         left: left,
         size: size,
         moved: moved,
@@ -295,6 +304,7 @@ struct New {
 struct Change {
     place: usize
     stream: net.Sending?
+    sent: usize
     left: usize
     size: usize
     moved: bool
@@ -317,6 +327,7 @@ fn enter(waiting: &mut Waiting, new: New) -> Entered {
     let entry = Entry(
         load: new.load,
         stream: none,
+        sent: 0,
         left: 0,
         size: 0,
         moved_at: 0,
@@ -350,8 +361,16 @@ fn put_back(waiting: &mut Waiting, change: Change) -> Entered {
             return Entered(place: 0, dropped: dropped)
         }
     }
-    waiting.entries[place].stream = change.stream
-    waiting.entries[place].left = change.left
+    let before = &mut waiting.entries[place]
+    if moved || before.stream.is_none() || change.sent < before.sent {
+        before.left = change.left
+    } else {
+        // At the end of the first moment, there was no progress yet that proves something. But if the list forgot what has
+        // arrived until then, somebody who reads would look silent right after it.
+        before.left += change.sent - before.sent
+    }
+    before.stream = change.stream
+    before.sent = change.sent
     if moved {
         waiting.take_out(place)
         waiting.put_last(place, change.size, change.now)
