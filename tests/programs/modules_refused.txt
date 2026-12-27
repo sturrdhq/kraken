@@ -677,11 +677,6 @@ fn main() {
 //> main.kr:11:7 cannot send `std/http.Taking[std/http.ServerWith[App]]` across tasks
 
 === pointers_in_two_types_with_one_name
---- other.kr
-pub struct V { pub b: &str, pub a: &str }
-
-pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
-
 --- main.kr
 import "other"
 
@@ -722,6 +717,11 @@ fn main() {
     kept()
     made_there()
 }
+
+--- other.kr
+pub struct V { pub b: &str, pub a: &str }
+
+pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
 //> main.kr:13:5 cannot reassign `e` while it is borrowed
 //> main.kr:22:5 cannot reassign `e` while it is borrowed
 //> main.kr:31:5 cannot reassign `e` while it is borrowed

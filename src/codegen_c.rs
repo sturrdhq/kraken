@@ -13862,7 +13862,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     #[test]
     fn pointers_in_other_fields_do_not_count() {
-        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 19);
+        run_programs(include_str!("../tests/programs/pointer_fields_run.txt"), 18);
     }
 
     #[test]

@@ -627,11 +627,6 @@ pub enum Light {
 //> say 1
 
 === pointers_in_two_types_with_one_name
---- other.kr
-pub struct V { pub b: &str, pub a: &str }
-
-pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
-
 --- main.kr
 import "other"
 
@@ -662,5 +657,10 @@ fn main() {
     swapped()
     kept()
 }
+
+--- other.kr
+pub struct V { pub b: &str, pub a: &str }
+
+pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
 //> text number 1 that is long enough for the heap
 //> text number 1 that is long enough for the heap
