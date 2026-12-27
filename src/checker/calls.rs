@@ -611,7 +611,7 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        self.use_function(name, member, &by_trait);
         let asked = &member.name;
         let member = match &by_trait {
             Some(found) => &found.name,
@@ -2020,7 +2020,9 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
         };
-        by_trait.iter().for_each(|found| self.use_by_trait(found));
+        if let Some(owner) = TypeRegistry::owner_name(&recv.ty) {
+            self.use_function(owner, method, &by_trait);
+        }
         let method = match &by_trait {
             Some(found) => &found.name,
             None => method,

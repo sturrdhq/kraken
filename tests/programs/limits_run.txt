@@ -453,3 +453,87 @@ fn main() {
 //> 5 8
 //> 3 4 5 101
 //> 3 5 5
+
+=== its_own_function_or_the_one_of_the_trait
+trait Named {
+    fn name(&self) -> str
+}
+
+struct Dog {
+    n: int
+
+    fn name(&self) -> int { return self.n }
+}
+
+impl Named for Dog {
+    fn name(&self) -> str { return str("dog") }
+}
+
+struct Cat { n: int }
+
+impl Named for Cat {
+    fn name(&self) -> str { return str("cat") }
+}
+
+struct Cow {
+    n: int
+
+    fn name(&self) -> str { return str("cow") }
+}
+
+impl Named for Cow {}
+
+fn show_any[T](x: &T) { print(x.name()) }
+
+fn by_trait[T](x: &T) { print(Named.name(x)) }
+
+fn through[T: Named](x: &T) { show_any(x) }
+
+fn right[T: Named](x: &T) {
+    by_trait(x)
+    print(x.name())
+}
+
+// The second one has no limit, so its own function is meant.
+fn both[T: Named, U](x: &T, y: &U) {
+    print(x.name())
+    show_any(y)
+}
+
+trait Loud {
+    fn name(&self) -> str
+
+    fn twice(&self) -> str { return f"{self.name()}{self.name()}" }
+
+    fn by_helper(&self) { show_any(self) }
+}
+
+struct Hen { n: int }
+
+impl Loud for Hen {
+    fn name(&self) -> str { return str("hen") }
+}
+
+fn main() {
+    let d = Dog(n: 7)
+    show_any(&d)
+    right(&d)
+    through(&Cat(n: 1))
+    through(&Cow(n: 1))
+    both(&Cat(n: 1), &d)
+    both(&d, &d)
+    let h = Hen(n: 1)
+    print(h.twice())
+    h.by_helper()
+}
+//> 7
+//> dog
+//> dog
+//> cat
+//> cow
+//> cat
+//> 7
+//> dog
+//> 7
+//> henhen
+//> hen

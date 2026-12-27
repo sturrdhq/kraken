@@ -7,8 +7,9 @@
 //! That check also finds out which trait each call in the function means. The versions for the actual types use the
 //! same one, so another function `area` of a type never takes its place.
 
-use super::generics::{Origin, Template, TemplateOrigin, is_about, is_certain};
+use super::generics::{Need, Origin, Template, TemplateOrigin, is_about, is_certain};
 use super::json::{self, Problem, Way};
+use super::own_names::LimitedBody;
 use super::traits::LIMIT_HELP;
 use super::*;
 use crate::names::{is_std, name_in_trait, owner_of_impl};
@@ -285,10 +286,17 @@ impl<'p> ProgramChecker<'p> {
             let text = |limit: &Limit| format!("{}: {:?}", limit.name, limit.of_trait);
             let mut limits: Vec<String> = self.registry.limits_in(&template).iter().map(text).collect();
             limits.sort();
-            let known = known.entry(limits.join(", ")).or_default();
+            let limits = limits.join(", ");
+            let known = known.entry(limits.clone()).or_default();
             for (at, key) in called {
                 if self.over_limit.is_some() {
                     break;
+                }
+                if self.two_names
+                    && let Some(t) = self.templates.functions.get(&template)
+                {
+                    let start = || (limits.clone(), Vec::new());
+                    self.led_to.starts.entry(t.decl.name.span).or_insert_with(start).1.push(key.clone());
                 }
                 self.within = Some(template.clone());
                 let found = self.misfit(&key, known, &reported);
@@ -298,6 +306,10 @@ impl<'p> ProgramChecker<'p> {
                     self.by_limits.push(error);
                 }
             }
+        }
+        if self.two_names {
+            let of_limits = |known: Known| known.bodies.into_iter().map(|(key, body)| (key, body.led_to)).collect();
+            self.led_to.bodies = known.into_iter().map(|(limits, known)| (limits, of_limits(known))).collect();
         }
         self.registry.limit(HashSet::new());
         (self.in_types, self.in_versions, self.over_limit) = kept;
@@ -328,7 +340,7 @@ impl<'p> ProgramChecker<'p> {
                 path.push((key, 0));
             }
             let Some((key, looked_at)) = path.last_mut() else { break };
-            next = known.bodies[key.as_str()].called.get(*looked_at).cloned();
+            next = known.bodies[key.as_str()].led_to.called.get(*looked_at).cloned();
             *looked_at += 1;
             if next.is_none() {
                 path.pop();
@@ -366,7 +378,8 @@ impl<'p> ProgramChecker<'p> {
                 is_one && !NOT_ABOUT_LIMITS.contains(&code) && !ABOUT_BORROWS.contains(&code)
             });
             body.found = found.min_by_key(|d| d.span.start);
-            body.called = std::mem::take(&mut self.called).into_iter().map(|(_, key)| key).collect();
+            body.led_to.called = std::mem::take(&mut self.called).into_iter().map(|(_, key)| key).collect();
+            body.led_to.meant = std::mem::take(&mut self.meant);
         }
         self.waiting.insert(key.to_string(), v);
         body
@@ -400,7 +413,7 @@ impl<'p> ProgramChecker<'p> {
         let given = given.first().map_or(short(param), String::as_str);
         let (traits, param) = (listed(&traits), short(param));
         let template = self.registry.written_from.get(key).map_or(key, String::as_str);
-        let name = crate::names::without_impl(short(template)).to_string();
+        let name = shown_name(template);
         let mut words = found.message.split('`').skip(1).step_by(2);
         let used = match found.code.unwrap_or_default() {
             "cannot-apply" | "cannot-compare" => {
@@ -449,6 +462,10 @@ impl<'p> ProgramChecker<'p> {
     /// code that is checked by itself, so there are no limits around them.
     pub(super) fn check_early_types(&mut self) {
         self.impls_known = true;
+        for default in std::mem::take(&mut self.early_defaults) {
+            let found = default.unmet_limit(&self.registry);
+            found.into_iter().for_each(|found| self.report(found));
+        }
         for EarlyType { template, args, at, origin } in std::mem::take(&mut self.early_types) {
             let Some(mut found) = unmet_limit(&self.registry, &template, &args, 0, &[], at) else { continue };
             if let Some(origin) = origin {
@@ -477,8 +494,7 @@ struct Known {
 struct Body {
     /// The first mistake.
     found: Option<Diagnostic>,
-    /// The versions that it calls.
-    called: Vec<String>,
+    led_to: LimitedBody,
 }
 
 /// A type such as `Sorted[int]` in a signature or a field.
@@ -523,6 +539,35 @@ fn unmet_limit(
         }
     }
     None
+}
+
+/// The type `str` in `fn made[T: Shape = str]()`.
+pub(super) struct EarlyDefault {
+    pub(super) template: String,
+    pub(super) param: usize,
+    pub(super) ty: Type,
+    pub(super) at: Span,
+}
+
+impl EarlyDefault {
+    /// The error if this type doesn't have a trait that the function needs for it.
+    pub(super) fn unmet_limit(&self, registry: &TypeRegistry) -> Option<Diagnostic> {
+        let own = registry.limits_in(&self.template).iter().filter(|limit| limit.param == self.param);
+        let mut found = own.filter_map(|limit| {
+            let found = lacks_trait(registry, &self.ty, limit.of_trait.as_deref()?, &[], self.at)?;
+            let name = crate::names::without_impl(short(&self.template));
+            Some(found.with_label(limit.at, format!("`{name}` needs it for `{}`", short(&limit.name))))
+        });
+        found.next()
+    }
+}
+
+/// How an error names a function: `plus`, or `Two.area` for a method, also if it stands in an `impl`.
+pub(super) fn shown_name(template: &str) -> String {
+    match template.split_once('.') {
+        Some((owner, name)) => format!("{}.{}", short(owner), short(crate::names::without_impl(name))),
+        None => short(template).to_string(),
+    }
 }
 
 /// The advice to give the type parameter `param` one more limit.
@@ -599,7 +644,56 @@ impl FnChecker<'_> {
         let found = unmet_limit(self.registry, template, args, skip, self.limits, at);
         let fits = found.is_none();
         found.into_iter().for_each(|found| self.report(found));
+        if fits {
+            self.note_impls(template, args, skip, at);
+        }
         fits
+    }
+
+    /// True if there is a limited type parameter in `ty`.
+    fn mentions_limited(&self, ty: &Type) -> bool {
+        let limited = &self.registry.limited;
+        !limited.is_empty() && self.registry.mentions_one_of(ty, &|name| limited.contains(name))
+    }
+
+    /// Notes the functions of the `impl`s that give the types `args` the traits that `template` needs. An `impl` without a
+    /// limit could need more than what a limited type in its type has.
+    fn note_impls(&mut self, template: &str, args: &[Type], skip: usize, at: Span) {
+        let limits = self.registry.limits_in(template).iter().filter(|limit| limit.param >= skip);
+        let needed = limits.filter_map(|limit| Some((args.get(limit.param)?.clone(), limit.of_trait.as_deref()?)));
+        let mut waiting: Vec<(Type, &str)> = needed.collect();
+        while let Some((ty, of_trait)) = waiting.pop() {
+            let registry = self.registry;
+            let Some(owner) = TypeRegistry::owner_name(&ty).filter(|_| self.mentions_limited(&ty)) else { continue };
+            let Some(i) = registry.impl_of(owner, of_trait) else { continue };
+            for stored in i.functions.values() {
+                let template = format!("{}.{stored}", registry.declared_name(owner));
+                let key = format!("{owner}.{stored}");
+                // One with type parameters of its own is checked where it is called.
+                let is_ready = self.templates.functions.get(&template).is_some_and(|t| t.decl.type_params.is_empty());
+                if registry.functions.contains_key(&key) {
+                    self.findings.without_a_call.entry(key).or_insert(at);
+                } else if is_ready && !registry.refused.contains(&key) {
+                    let (owner, origin) = (Some(owner.to_string()), Origin::mention(at));
+                    self.needs.push(Need::Function { template, owner, args: Vec::new(), origin });
+                }
+            }
+            // The `impl` itself can need a trait for the types in the brackets.
+            let args = registry.instances.get(owner).map(|(_, args)| args.as_slice()).unwrap_or_default();
+            waiting.extend(i.limits.iter().filter_map(|(param, of)| Some((args.get(*param)?.clone(), of.as_str()))));
+        }
+    }
+
+    /// Notes the `close` of everything in a value of type `ty` that has a limited type in it. It runs by itself.
+    pub(super) fn note_closing(&mut self, ty: &Type, at: Span) {
+        if self.registry.auto_close.is_empty() || !self.mentions_limited(ty) || !self.closing.insert(ty.clone()) {
+            return;
+        }
+        for name in self.registry.closers(ty) {
+            if self.mentions_limited(&Type::Struct(name.clone())) {
+                self.findings.without_a_call.entry(format!("{name}.close")).or_insert(at);
+            }
+        }
     }
 
     /// The same for a generic function or method. The types of `owner` are checked where that type is written.
