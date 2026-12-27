@@ -1,0 +1,135 @@
+import "std/sync"
+
+extern "C" from "ends.h" {
+    fn keep(p: *mut i64)
+    fn note()
+    fn put()
+    fn take() -> i64
+}
+
+struct Ends {
+    to: sync.Sender[int]
+    back: sync.Receiver[int]
+}
+
+/// Another task, which calls C for each message.
+fn serve(r: sync.Receiver[int], s: sync.Sender[int]) {
+    while true {
+        let what = r.recv() else { break }
+        if what == 1 { note() } else { put() }
+        if !s.send(1) { break }
+    }
+}
+
+/// The loops know nothing of C: they only send a message and wait for the answer.
+fn tell(e: &Ends, what: int) {
+    if e.to.send(what) { let _ = e.back.recv() }
+}
+
+fn read_shared(l: &[i64], e: &Ends) -> i64 {
+    let mut t = 0i64
+    for _ in 0..3 {
+        tell(e, 2)
+        t = t * 10 + l[0]
+    }
+    return t
+}
+
+fn read_mut(l: &mut [i64], e: &Ends) -> i64 {
+    let mut t = 0i64
+    for _ in 0..3 {
+        tell(e, 2)
+        t = t * 10 + l[0]
+        l[0] += 1
+    }
+    return t
+}
+
+fn write_mut(l: &mut [i64], e: &Ends) {
+    for v in &mut *l {
+        *v += 4
+        tell(e, 1)
+    }
+}
+
+fn write_line(l: &mut [i64], e: &Ends) {
+    l[0] = 5
+    tell(e, 1)
+    l[0] = 6
+    tell(e, 1)
+    l[0] = 7
+}
+
+fn write_twice(l: &mut [i64], e: &Ends) {
+    for i in 0..3 {
+        for _ in 0..2 {
+            l[i] += 1
+            tell(e, 1)
+        }
+    }
+}
+
+struct Adds {
+    n: int
+
+    auto fn close(self) { put() }
+}
+
+fn number(a: &Adds) -> int {
+    return a.n
+}
+
+/// Closing a value calls C, also one that a closure owns.
+fn dropped(l: &[i64]) -> i64 {
+    let mut t = 0i64
+    let mut kept: [fn(int) -> int] = []
+    for i in 0..2 {
+        let adds = Adds(n: i)
+        kept.push(|x| x + number(&adds))
+    }
+    let mut more = [Adds(n: 1), Adds(n: 2), Adds(n: 3)]
+    for i in 0..2 {
+        t = t * 10 + l[0]
+        kept.truncate(1 - i)
+        t = t * 10 + l[0]
+        more.retain(|a| a.n != 1 + i)
+    }
+    return t * 10 + l[0]
+}
+
+fn own_list(e: &Ends) -> i64 {
+    let mut l = [1i64, 2, 3]
+    keep(&mut l)
+    let mut t = 0i64
+    for _ in 0..3 {
+        for _ in 0..2 {
+            l[0] += 1
+            tell(e, 2)
+        }
+        t = t * 100 + l[0]
+    }
+    return t
+}
+
+fn main() {
+    let ask = sync.channel[int](1)
+    let back = sync.channel[int](1)
+    sync.spawn2(serve, ask.receiver, back.sender)
+    let e = Ends(to: ask.sender, back: back.receiver)
+    let mut l = [1i64, 2, 3]
+    keep(&mut l)
+    print("read_shared:", read_shared(&l, &e))
+    l[0] = 1
+    print("read_mut:", read_mut(&mut l, &e))
+    l[0] = 1
+    write_mut(&mut l, &e)
+    print("write_mut:", take())
+    write_line(&mut l, &e)
+    print("write_line:", take())
+    l[0] = 1
+    write_twice(&mut l, &e)
+    print("write_twice:", take())
+    l[0] = 1
+    print("dropped:", dropped(&l))
+    print("own_list:", own_list(&e))
+}
