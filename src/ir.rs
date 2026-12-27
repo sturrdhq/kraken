@@ -5163,6 +5163,11 @@ impl<'a> FnLowerer<'a> {
             self.lower_expr(scrutinee, None)?
         };
         let scr_id = self.behind_optional_pointer(scr_id);
+        let has_values = || arms.iter().flat_map(WhenArm::patterns).any(|p| matches!(p, Pattern::Literal { lit, .. } if *lit != Literal::None));
+        let scr_id = match self.locals[scr_id].ty.clone() {
+            Type::Optional(inner) if has_values() => self.optional_to_compare(scr_id, *inner),
+            _ => self.value_to_compare(scr_id),
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let merge_bb = self.new_block();
 
@@ -5446,6 +5451,52 @@ impl<'a> FnLowerer<'a> {
             id = dst;
         }
         id
+    }
+
+    /// What the arms of a `when` are compared with: a text as a `&str`, and otherwise the number, `bool` or `char`
+    /// itself, however many pointers lead to it.
+    fn value_to_compare(&mut self, mut id: LocalId) -> LocalId {
+        match self.locals[id].ty.behind_pointers() {
+            Type::Str if self.locals[id].ty == Type::Str => return self.view_of_text(id),
+            Type::Str => return self.coerce_if_needed(id, &Type::StrView),
+            ty if is_const_scalar_elem_ty(ty) => {}
+            _ => return id,
+        }
+        while let Type::Ref { inner, .. } = self.locals[id].ty.clone() {
+            let dst = self.new_local("_when_load", *inner);
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(id) });
+            id = dst;
+        }
+        id
+    }
+
+    /// The same for an optional: a `&str?` for a `str?`, and an `int?` for a `&int?`.
+    fn optional_to_compare(&mut self, opt: LocalId, inner: Type) -> LocalId {
+        let compared = match inner.behind_pointers() {
+            Type::Str => Type::StrView,
+            ty if is_const_scalar_elem_ty(ty) => ty.clone(),
+            _ => return opt,
+        };
+        if compared == inner {
+            return opt;
+        }
+        let (opt_ty, new_ty) = (Type::Optional(Box::new(inner.clone())), Type::Optional(Box::new(compared)));
+        let dst = self.new_local("_when_opt", new_ty.clone());
+        let (some_bb, none_bb, done_bb) = (self.new_block(), self.new_block(), self.new_block());
+        let is_some = self.new_local("_is_some", Type::Bool);
+        self.emit(IrInst::IsSome { dst: is_some, opt, opt_ty: opt_ty.clone() });
+        self.terminate(IrTerm::Branch { cond: is_some, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let value = self.new_local("_when_value", inner);
+        self.emit(IrInst::UnwrapSome { dst: value, opt, opt_ty });
+        let value = self.value_to_compare(value);
+        self.emit(IrInst::MakeSome { dst, val: value, opt_ty: new_ty.clone() });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(none_bb);
+        self.emit(IrInst::MakeNone { dst, opt_ty: new_ty });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(done_bb);
+        dst
     }
 
     /// Copies one field of a variant into the variable that a `when` arm has for it.

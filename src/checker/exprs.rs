@@ -1371,11 +1371,7 @@ impl<'a> FnChecker<'a> {
                         lit,
                         span: pspan,
                     } => {
-                        let pat_target = match &scr_info.ty {
-                            Type::Optional(inner) => inner.as_ref(),
-                            Type::Ref { inner, .. } => inner.as_ref(),
-                            other => other,
-                        };
+                        let pat_target = scr_info.ty.compared_in_when();
                         let value = literal_value(*neg, lit);
                         if let Some(first) = literals.get(&value) {
                             let message = format!("duplicate `when` arm for `{value}`");
@@ -1393,7 +1389,9 @@ impl<'a> FnChecker<'a> {
                             }
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
-                            if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
+                            // A `when` only compares a text, so a `str` needs no `&` here.
+                            let is_text = lit_info.ty == Type::StrView && *pat_target == Type::Str;
+                            if !lit_info.ty.is_error() && lit_info.ty != *pat_target && !is_text {
                                 let message = format!(
                                     "pattern type `{}` does not match `when` scrutinee `{}`",
                                     lit_info.ty, scr_info.ty
@@ -1647,6 +1645,7 @@ impl<'a> FnChecker<'a> {
         }
 
         // Exhaustiveness check.
+        let covers_optional = covered_bools == (true, true) && literals.contains_key("none");
         if let Some(ename) = &enum_name
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1678,13 +1677,13 @@ impl<'a> FnChecker<'a> {
                 }
                 self.report(found);
             }
-        } else if scr_info.ty == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
+        } else if *scr_info.ty.behind_pointers() == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
         {
             let found = Diagnostic::error("`when` on `bool` does not cover both `true` and `false`", span)
                 .with_code("missing-cases")
                 .with_help("add the missing branch, or add a `_` arm");
             self.report(found);
-        } else if enum_name.is_none() && scr_info.ty != Type::Bool && !has_wildcard {
+        } else if enum_name.is_none() && *scr_info.ty.behind_pointers() != Type::Bool && !has_wildcard && !covers_optional {
             let found = Diagnostic::error(format!("`when` on `{}` is not exhaustive", scr_info.ty), span)
                 .with_code("missing-cases")
                 .with_help("add a `_` arm to match the rest");

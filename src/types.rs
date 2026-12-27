@@ -318,6 +318,15 @@ impl Type {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
 
+    /// What the arms of a `when` over a value of this type are compared with, unless it is an enum: the `int` in
+    /// `int?`, `&int` and `&int?`.
+    pub fn compared_in_when(&self) -> &Type {
+        match self.behind_pointers() {
+            Type::Optional(inner) => inner.behind_pointers(),
+            ty => ty,
+        }
+    }
+
     /// True if the type, or a type inside it, couldn't be worked out. That was reported.
     pub fn is_error(&self) -> bool {
         match self {
@@ -512,6 +521,9 @@ pub enum TextOp {
     Contains,
     StartsWith,
     EndsWith,
+    /// What is after a text at the start, or before one at the end, without copying it.
+    StripPrefix,
+    StripSuffix,
     Find,
     Split,
     Replace,
@@ -536,6 +548,8 @@ impl TextOp {
             "contains" => Self::Contains,
             "starts_with" => Self::StartsWith,
             "ends_with" => Self::EndsWith,
+            "strip_prefix" => Self::StripPrefix,
+            "strip_suffix" => Self::StripSuffix,
             "find" => Self::Find,
             "split" => Self::Split,
             "replace" => Self::Replace,
@@ -574,6 +588,8 @@ impl TextOp {
             Self::Contains => ("str.contains", vec![("text", Type::StrView)], Type::Bool),
             Self::StartsWith => ("str.starts_with", vec![("text", Type::StrView)], Type::Bool),
             Self::EndsWith => ("str.ends_with", vec![("text", Type::StrView)], Type::Bool),
+            Self::StripPrefix => ("str.strip_prefix", vec![("text", Type::StrView)], opt(Type::StrView)),
+            Self::StripSuffix => ("str.strip_suffix", vec![("text", Type::StrView)], opt(Type::StrView)),
             Self::Find => ("str.find", vec![("text", Type::StrView)], opt(Type::Int(IntType::Usize))),
             Self::Split => ("str.split", vec![("separator", Type::StrView)], list(Type::StrView)),
             Self::Replace => ("str.replace", vec![("from", Type::StrView), ("to", Type::StrView)], Type::Str),

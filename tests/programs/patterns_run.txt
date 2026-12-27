@@ -517,3 +517,218 @@ fn main() {
     }
 }
 //> close a text that is long enough for the heap 1
+=== values behind pointers and in optionals
+struct User { nick: str?, view: &str?, age: int? }
+
+enum Color { Red, Green }
+
+fn make(n: int) -> str? {
+    if n == 0 { return none }
+    return f"n{n}"
+}
+
+fn kind(s: &(str?)) -> int {
+    return when s {
+        "Ada" { 1 }
+        "Bo" | "Cy" { 2 }
+        none { 3 }
+        _ { 4 }
+    }
+}
+
+fn take(s: str?) -> str {
+    when s {
+        "a" { return str("was a") }
+        none { return str("nothing") }
+        _ {}
+    }
+    return s else str("never")
+}
+
+fn edit(s: &mut (str?)) {
+    when s {
+        "x" { *s = str("y") }
+        none { *s = str("new") }
+        _ { *s = none }
+    }
+}
+
+fn first(xs: &[int]) -> &str {
+    return when xs.get(0) {
+        5 { "five" }
+        -1 | -2 { "minus" }
+        none { "empty" }
+        _ { "other" }
+    }
+}
+
+fn main() {
+    let c = 'a'
+    let b = true
+    let n = 5
+    let f = 1.5
+    let u = 3u8
+    when &c {
+        'a' { print("c") }
+        _ { print("-") }
+    }
+    when &b {
+        true { print("b") }
+        false { print("-") }
+    }
+    when &n {
+        5 { print("n") }
+        _ { print("-") }
+    }
+    when &f {
+        1.5 { print("f") }
+        _ { print("-") }
+    }
+    when &u {
+        3 { print("u") }
+        _ { print("-") }
+    }
+    let pn = &n
+    when &pn {
+        4 { print("-") }
+        5 { print("pn") }
+        _ { print("-") }
+    }
+    let mut m = 7
+    let pm = &mut m
+    when pm {
+        7 { *pm = 8 }
+        _ { print("-") }
+    }
+    print(m)
+    let s: &str = "a"
+    let w = &s
+    when w {
+        "a" { print("w") }
+        _ { print("-") }
+    }
+    let on: int? = 5
+    when &on {
+        5 { print("&on") }
+        none { print("none") }
+        _ { print("-") }
+    }
+    let v: &str? = "v"
+    when v {
+        "v" { print("v") }
+        none { print("none") }
+        _ { print("-") }
+    }
+    when &v {
+        "v" { print("&v") }
+        none { print("none") }
+        _ { print("-") }
+    }
+    let user = User(nick: str("Ada"), view: none, age: 3)
+    print(
+        when user.nick {
+            "Ada" { "nick" }
+            none { "none" }
+            _ { "-" }
+        },
+    )
+    print(
+        when user.view {
+            "Ada" { "-" }
+            none { "none" }
+            _ { "-" }
+        },
+    )
+    print(
+        when user.age {
+            3 { "three" }
+            _ { "-" }
+        },
+    )
+    print(user.nick)
+    print(kind(&user.nick), kind(&none), kind(&make(1)))
+    for i in 0..3 {
+        print(
+            when make(i) {
+                "n1" { "one" }
+                none { "zero" }
+                _ { "more" }
+            },
+        )
+    }
+    print(take(str("a")), take(none), take(str("kept")))
+    let mut e: str? = str("x")
+    edit(&mut e)
+    print(e)
+    edit(&mut e)
+    print(e)
+    edit(&mut e)
+    print(e)
+    print(first(&[5]), first(&[-2]), first(&[]), first(&[7]))
+    let color = Color.Red
+    let pc = &color
+    print(
+        when pc {
+            Red { "red" }
+            Green { "green" }
+        },
+    )
+}
+//> c
+//> b
+//> n
+//> f
+//> u
+//> pn
+//> 8
+//> w
+//> &on
+//> v
+//> &v
+//> nick
+//> none
+//> three
+//> "Ada"
+//> 1 3 4
+//> zero
+//> one
+//> more
+//> was a nothing kept
+//> "y"
+//> none
+//> "new"
+//> five minus empty other
+//> red
+=== every value of a bool?
+fn f(o: bool?) -> int {
+    return when o {
+        true { 1 }
+        none { 2 }
+        false { 3 }
+    }
+}
+
+fn main() {
+    let yes = true
+    print(f(true), f(false), f(none), when &yes { false { "no" } true { "yes" } })
+}
+//> 1 3 2 yes
+=== texts in a list
+fn main() {
+    let xs = [str("a"), str("b")]
+    when xs.get(1) {
+        "a" { print(1) }
+        "b" { print(2) }
+        _ { print(3) }
+    }
+    let mut ys = [str("c"), str("d")]
+    for y in &mut ys {
+        when y {
+            "c" { y.push('+') }
+            _ {}
+        }
+    }
+    print(ys)
+}
+//> 2
+//> ["c+", "d"]

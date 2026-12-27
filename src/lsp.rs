@@ -9486,6 +9486,8 @@ fn main() {
             "contains",
             "starts_with",
             "ends_with",
+            "strip_prefix",
+            "strip_suffix",
             "find",
             "split",
             "replace",

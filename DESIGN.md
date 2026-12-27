@@ -133,7 +133,18 @@ let id = when event {
 }
 ```
 
+A `when` over text takes a `str` as well as a `&str`. It only reads the text, so there is no `&` to write, and the variable can be used afterwards:
+
+```kraken
+when args[1] {
+    "show" { show() }
+    "add" | "new" { add() }
+    _ { help() }
+}
+```
+
 - It works for numbers, text, characters, `bool` and enums, also with a line break around the `|`.
+- **Pointers and optionals make no difference to the arms.** They are compared with the value itself, so `5 { .. }` works for an `int`, a `&int`, an `int?` and a `&int?`, and `"Ada" { .. }` for a `str?`. `none { .. }` is there if the value is `none`. `true`, `false` and `none` are all there is for a `bool?`.
 - If one side names a field, every side needs the same names with the same types.
 - The same value can't be there twice, and `_` stands alone, because it matches everything.
 
@@ -293,6 +304,7 @@ Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `
 | `s.trim() -> &str` | The text without the white space at both ends, without copying. White space is what Unicode says, as in Rust, so also a no-break space. |
 | `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | All parts, without copying the text. `lines` leaves out each `\n` and one `\r` before it. It also leaves out one `\r` at the very end of the text, where no `\n` follows. |
 | `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
+| `s.strip_prefix(text: &str)`, `s.strip_suffix(text: &str)` | `&str?` with the rest of `s`, without copying it. `none` if `s` does not start or end with it |
 | `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |
 | `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New text. The last two only change `a` to `z` and `A` to `Z`. |
 | `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. `parse_float` also gives `none` for `inf`, for `nan` and for a number that is too large, such as `1e400`, so a number from outside never becomes NaN or infinity unnoticed. |
