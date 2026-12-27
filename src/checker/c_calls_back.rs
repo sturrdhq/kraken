@@ -86,7 +86,8 @@ impl ProgramChecker<'_> {
                         add(format!("`{0}` doesn't get `{0}.data`", of.name), param.span, help);
                     }
                     Some(Some((_, is_lent))) if is_lent && part.name == FREE => {
-                        let help = format!("if C calls it after this call, write `{}: fn(..)`, without the `&`", of.name);
+                        let help =
+                            format!("if C calls it after this call, write `{}: fn(..)`, without the `&`", of.name);
                         add(format!("C doesn't keep `{}`, so there is nothing to free", of.name), param.span, help);
                     }
                     _ => {}
@@ -102,7 +103,10 @@ impl ProgramChecker<'_> {
                 if of.name != name.name {
                     add(format!("this belongs to `{}`, and not to `{}`", of.name, name.name), at, about_data(name));
                 } else if part.name == FREE {
-                    let help = format!("write it as a parameter of `{}`, where C takes the function that frees `{}.data`", f.name.name, of.name);
+                    let help = format!(
+                        "write it as a parameter of `{}`, where C takes the function that frees `{}.data`",
+                        f.name.name, of.name
+                    );
                     add(format!("C doesn't give `{}.free` back", of.name), at, help);
                 } else if part.name != DATA {
                     add(no_part(of, part), part.span, about_parts(of));

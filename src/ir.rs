@@ -6584,7 +6584,9 @@ impl<'a> FnLowerer<'a> {
             _ => param_names(function, own.params.len()),
         };
         let params = names.into_iter().zip(own.params.iter().cloned()).collect();
-        self.add_way_from_c(way, params, &own.return_type, during_or_after(!f.is_closure), |_| IrCallee::Function(called));
+        self.add_way_from_c(way, params, &own.return_type, during_or_after(!f.is_closure), |_| {
+            IrCallee::Function(called)
+        });
         Some(value)
     }
 
@@ -6687,12 +6689,17 @@ impl<'a> FnLowerer<'a> {
         if frees {
             addresses.push((self.add_free_for_c(ty.clone()), Type::Fn(Box::new(free))));
         }
-        let mut given = self.addresses_for_c(addresses, (*value_ty == optional).then_some((value, &optional))).into_iter();
+        let mut given =
+            self.addresses_for_c(addresses, (*value_ty == optional).then_some((value, &optional))).into_iter();
         Some(KeptForC { way: given.next()?, value, free: given.next() })
     }
 
     /// The addresses of these functions, or for each one a null if the optional value `unless_none` is `none`.
-    fn addresses_for_c(&mut self, functions: Vec<(String, Type)>, unless_none: Option<(LocalId, &Type)>) -> Vec<LocalId> {
+    fn addresses_for_c(
+        &mut self,
+        functions: Vec<(String, Type)>,
+        unless_none: Option<(LocalId, &Type)>,
+    ) -> Vec<LocalId> {
         let address = |me: &mut Self, (name, ty): &(String, Type)| {
             let dst = me.new_local("_fn", ty.clone());
             me.emit(IrInst::Const { dst, value: IrConst::Function(name.clone()) });
@@ -6742,7 +6749,9 @@ impl<'a> FnLowerer<'a> {
             match inst {
                 IrInst::CopyLocal { dst, src } if *dst == value => value = *src,
                 IrInst::KeepClosure { dst, function, .. } if *dst == value => return Some((function.clone(), true)),
-                IrInst::Const { dst, value: IrConst::Function(name) } if *dst == value => return Some((name.clone(), false)),
+                IrInst::Const { dst, value: IrConst::Function(name) } if *dst == value => {
+                    return Some((name.clone(), false));
+                }
                 _ => {}
             }
         }

@@ -477,7 +477,11 @@ impl Function<'_> {
             false => format!("({})", self.decl.name.name),
         };
         let plain = |ty: &Type| {
-            if ty.is_c_pointer() || ty.in_sum().as_fn().is_some() { "void *".to_string() } else { guesses.c_type(ty, 0) }
+            if ty.is_c_pointer() || ty.in_sum().as_fn().is_some() {
+                "void *".to_string()
+            } else {
+                guesses.c_type(ty, 0)
+            }
         };
         let params: Vec<String> =
             self.sig.params.iter().enumerate().map(|(i, (_, ty, _))| format!("{} a{i}", plain(ty))).collect();

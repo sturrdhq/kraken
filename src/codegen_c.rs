@@ -10367,7 +10367,12 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         };
         // The list of a panic says `called by C code`. Only C knows the place.
         let calls = vec![Span::default()];
-        self.callers.push(Caller { c_name: c_fn_name(&f.name), name: "C code".to_string(), calls, uses: HashSet::new() });
+        self.callers.push(Caller {
+            c_name: c_fn_name(&f.name),
+            name: "C code".to_string(),
+            calls,
+            uses: HashSet::new(),
+        });
         let (callee, args) = match f.blocks[0].insts.first() {
             Some(IrInst::Call { callee, args, .. }) => (callee, args),
             // C lets go of a closure. If something in it crashes while it closes, that ends the program anyway.
@@ -10500,7 +10505,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             true => format!("    {};\n", put.trim_end().trim_end_matches('=').trim_end()),
             false => String::new(),
         };
-        writeln!(self.out, "{edge}{hold}{result}{code}{runs}{own}    {call}\n{end}{ran}{let_go}{left}{back}}}\n").unwrap();
+        writeln!(self.out, "{edge}{hold}{result}{code}{runs}{own}    {call}\n{end}{ran}{let_go}{left}{back}}}\n")
+            .unwrap();
     }
 
     /// Whether each part of the program could have this function of the library.
