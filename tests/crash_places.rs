@@ -44,6 +44,22 @@ const CRASHES: &[Crash] = &[
         printed: "",
     },
     Crash {
+        name: "part_of_a_text",
+        helper: r#"fn part_of_a_text(text: &str, i: int) -> &str { return text.split(",")[@i] }"#,
+        call: r#"print(part_of_a_text("a,b", 2))"#,
+        message: "list index out of bounds: index 2, len 2",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
+        name: "line_of_a_text",
+        helper: "fn line_of_a_text(text: &str, i: int) -> usize { return text.lines().len() + text.lines()[@i].len() }",
+        call: r#"print(line_of_a_text("a", 1))"#,
+        message: "list index out of bounds: index 1, len 1",
+        only_debug: false,
+        printed: "",
+    },
+    Crash {
         name: "store",
         helper: "fn store(xs: &mut [int], i: int) { xs[@i] = 4 }",
         call: r#"let mut xs = [1]

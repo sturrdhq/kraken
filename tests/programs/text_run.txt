@@ -636,3 +636,161 @@ fn main() {
 //> one p.q.r
 //> 6 6
 //> not a number: x
+
+=== the number of parts and one part, without a list
+struct Page { text: str, by: str }
+
+fn make(n: int) -> str { return f"a{n},b{n},c{n}" }
+
+fn second(text: &str) -> &str { return text.split(",")[1] }
+
+fn longer(by: &mut str) -> usize {
+    by.push_str(" and a text that needs other memory")
+    return 1
+}
+
+/// The same with a list that is used twice.
+fn check(text: &str, by: &str) {
+    let parts = text.split(by)
+    assert(text.split(by).len() == parts.len())
+    for i in 0..parts.len() { assert(text.split(by)[i] == parts[i]) }
+    let lines = text.lines()
+    assert(text.lines().len() == lines.len())
+    for i in 0..lines.len() { assert(text.lines()[i] == lines[i]) }
+}
+
+fn main() {
+    for by in [",", "", ", ", "\n", "é", "aa"] {
+        for text in [
+            "", ",", "a,b,,c", ",a,", "a\nb\r\nc", "\n", "\n\n", "é, é,é", "aaaa", "a\r", "b\n\r",
+        ] { check(text, by) }
+    }
+    print(make(1).split(",").len(), make(2).split(",")[2], make(3).lines().len(), second("x,y"))
+    print(
+        "a=1;b=22".split(";")[1].split("=")[1].len(),
+        "x y".split(" ")[0].to_upper(),
+        "k: v".split(":")[1].trim(),
+    )
+    let page = Page(text: str("p.q.r"), by: str("."))
+    let p = &page
+    print(
+        p.text.split(&p.by).len(),
+        p.text.split(&page.by)[0],
+        f"{page.text.split(".").len()} parts",
+    )
+    // The separator is worked out before the index.
+    let mut by = str("-")
+    print("1-2-3".split(&by)[longer(&mut by)], by.len())
+    let small: u8 = 2
+    print("a b c".split(" ")[small], "a b".split(" ").len() == 2 ? "two" : "more")
+    let mut n = 0usize
+    while n < "a b c".split(" ").len() { n += 1 }
+    print(n)
+}
+//> 3 c2 1 y
+//> 2 X v
+//> 3 p 3 parts
+//> 2 36
+//> c two
+//> 3
+
+=== the parts of a text in a variable for one loop
+struct Rows {
+    n: int
+
+    fn split(&self, by: int) -> [int] { return [self.n, self.n / by] }
+}
+
+fn first(text: &str, by: &str) -> &str {
+    let parts = text.split(by)
+    for part in parts { return part }
+    return "none"
+}
+
+fn sum(text: &str) -> int fails str {
+    let mut all = 0
+    let parts = text.split("+")
+    for part in &parts { all += part.parse_int() else { fail f"not a number: {part}" } }
+    return all
+}
+
+fn main() {
+    let text = str("a,bb,c")
+    // The separator changes before the loop, and the loop has what it was before.
+    let mut by = str(",")
+    let parts = text.split(&by)
+    by = str("another text that needs other memory")
+    print("first")
+    for part in parts { print(part, by.len()) }
+    for part in &text.split(",") { print("&", part) }
+
+    let lines = "x\r\ny".lines()
+    for line in lines { print(line, line.len()) }
+
+    // Another variable with the same name, inside and after.
+    let words = "one two".split(" ")
+    if text.len() == 6 {
+        let words = [1, 2]
+        for word in words { print(word) }
+    }
+    for word in words { print(word) }
+    let words = [3]
+    for word in words { print(word) }
+
+    // These are used more than once, or in a loop inside another loop.
+    let twice = "x y".split(" ")
+    print(twice.len())
+    for part in twice { print(part) }
+    let often = "x y".split(" ")
+    for i in 0..2 {
+        for part in &often { print(i, part) }
+        let inside = "v-w".split("-")
+        if i == 0 { continue }
+        for part in inside { print(part) }
+    }
+
+    // A method of the program itself with the same name.
+    let rows = Rows(n: 8)
+    let mine = rows.split(2)
+    for n in mine { print(n) }
+    for n in &rows.split(4) { print(n) }
+    print(rows.split(8).len(), rows.split(8)[1])
+
+    print(
+        first("q r", " "),
+        sum("1+2+3") else 0,
+        sum("1+x") else e {
+            print(e)
+            return
+        },
+    )
+}
+//> first
+//> a 36
+//> bb 36
+//> c 36
+//> & a
+//> & bb
+//> & c
+//> x 1
+//> y 1
+//> 1
+//> 2
+//> one
+//> two
+//> 3
+//> 2
+//> x
+//> y
+//> 0 x
+//> 0 y
+//> 1 x
+//> 1 y
+//> v
+//> w
+//> 8
+//> 4
+//> 8
+//> 2
+//> 2 1
+//> not a number: x

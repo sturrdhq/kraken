@@ -500,6 +500,24 @@ struct Parser {
         return self.quoted()
     }
 
+    /// Reads a text for a `decode` that takes a `&str`. It is only copied if there is an escape in it.
+    // lint: allow(unused-function)
+    fn part(&mut self) -> &str? from self {
+        if self.next_byte() != 34u8 {
+            self.expected("text")
+            return none
+        }
+        let text = self.text
+        let start = self.at + 1
+        let end = plain_end(text, start)
+        if (text.byte(end) else 0u8) == 34u8 {
+            self.at = end + 1
+            return text[start..end]
+        }
+        self.name_copy = self.quoted() else { return none }
+        return &self.name_copy
+    }
+
     /// Goes over a value that no field wants. It still has to be JSON.
     fn skip(&mut self, level: int) -> bool {
         let b = self.next_byte()
@@ -597,6 +615,15 @@ struct Parser {
         // `goes_on` starts at the comma.
         if (self.text.byte(self.name_at) else 0u8) == 44u8 { self.name_at += 1 }
         self.wrong(self.name_at, 23u8, "")
+    }
+
+    /// A `decode` refuses the value at `at`. If the text was wrong before, it only got a part of the value, and then
+    /// the first mistake counts.
+    // lint: allow(unused-function)
+    fn refuse(&mut self, at: usize, message: str) {
+        if self.err_code != 0u8 { return }
+        self.name_copy = message
+        self.record_error(at, REFUSED)
     }
 
     fn wrong(&mut self from what, at: usize, code: u8, what: &str) {
@@ -993,7 +1020,30 @@ struct Parser {
     fn error_without_values(&self) -> ParseError {
         return error_with_omitted(self.text, self.err_at, self.err_code, self.err_what, self.hidden)
     }
+
+    /// The same for a type with its own `decode` in it, which says itself what is wrong.
+    // lint: allow(unused-function)
+    fn error_of_decode(&self) -> ParseError {
+        if self.err_code != REFUSED { return self.make_error() }
+        let mut error = error_at(self.text, self.err_at, 27u8, "")
+        error.message = self.name_copy.copy()
+        return error
+    }
+
+    /// The same for a type that also has fields with `Omit`.
+    // lint: allow(unused-function)
+    fn error_of_decode_without_values(&self) -> ParseError {
+        if self.err_code != REFUSED { return self.error_without_values() }
+        if self.hidden == 0 { return self.error_of_decode() }
+        let mut error = error_with_omitted(self.text, self.err_at, 27u8, "", self.hidden)
+        // What `decode` says can have the value in it.
+        error.message = str("this value is wrong")
+        return error
+    }
 }
+
+/// The mistake that a `decode` found. `name_copy` says what it is.
+const REFUSED: u8 = 30u8
 
 /// The whole number that is written as a name, for the key of a map. There is only one way to write each number.
 // lint: allow(unused-function)

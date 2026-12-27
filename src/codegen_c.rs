@@ -1007,13 +1007,17 @@ impl<'a> CGenerator<'a> {
         self.out.push_str(PRINT_QUOTED_HELPERS);
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
-            IrInst::Format { .. } | IrInst::AddFormat { .. } | IrInst::SplitNext { .. } => true,
+            IrInst::Format { .. }
+            | IrInst::AddFormat { .. }
+            | IrInst::SplitNext { .. }
+            | IrInst::PartOf { separator: Some(_), .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => {
                 !matches!(op, TextOp::Bytes | TextOp::CharFrom | TextOp::FromUtf8)
             }
             _ => false,
         };
-        if uses_sys || insts.any(uses_text_inst) {
+        let is_in_text_h = |f: &IrFunction| in_text_h(self.template_of(f)).is_some();
+        if uses_sys || insts.any(uses_text_inst) || self.all_functions().any(is_in_text_h) {
             self.out.push_str(KRAKEN_TEXT_H);
         }
         if uses_sys {
@@ -2370,7 +2374,7 @@ impl<'a> CGenerator<'a> {
         {
             match inst {
                 IrInst::TextNext { .. } => has_text_next = true,
-                IrInst::LinesNext { .. } => has_lines_next = true,
+                IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. } => has_lines_next = true,
                 IrInst::ListContains { elem_ty, .. } => {
                     if !list_contains.contains(elem_ty) {
                         list_contains.push(elem_ty.clone());
@@ -2391,6 +2395,7 @@ impl<'a> CGenerator<'a> {
         if has_lines_next || self.list_set.contains(&Type::StrView) {
             self.out.push_str(LINES_NEXT);
         }
+        self.emit_parts_helpers();
         for elem in &list_contains {
             self.emit_list_find(elem);
         }
@@ -2403,6 +2408,18 @@ impl<'a> CGenerator<'a> {
             self.emit_map_lookups(k, v);
         }
         self.out.push('\n');
+    }
+
+    /// The functions that count parts or find one, if the program needs them.
+    fn emit_parts_helpers(&mut self) {
+        let insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let needed: BTreeSet<(bool, bool)> = insts
+            .filter_map(|inst| match inst {
+                IrInst::PartOf { separator, index, .. } => Some((separator.is_none(), index.is_none())),
+                _ => None,
+            })
+            .collect();
+        needed.into_iter().for_each(|(of_lines, counts)| self.out.push_str(&parts_helper(of_lines, counts)));
     }
 
     fn emit_sharded_non_inline_helper_defs(&mut self) {
@@ -2492,10 +2509,12 @@ impl<'a> CGenerator<'a> {
         }
 
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        let has_lines_next = insts.any(|inst| matches!(inst, IrInst::LinesNext { .. }));
+        let has_lines_next =
+            insts.any(|inst| matches!(inst, IrInst::LinesNext { .. } | IrInst::PartOf { separator: None, .. }));
         if has_lines_next || self.list_set.contains(&Type::StrView) {
             self.out.push_str(LINES_NEXT);
         }
+        self.emit_parts_helpers();
 
         // Emit `kr_strview_lines` whenever `List(StrView)` is used
         if self.list_set.contains(&Type::StrView) {
@@ -7961,6 +7980,15 @@ impl<'a> CGenerator<'a> {
             IrInst::SplitNext { found, part, pos, text, separator } => {
                 writeln!(self.out, "    v{found} = kr_split_part(v{text}, v{separator}, &v{pos}, &v{part});").unwrap();
             }
+            IrInst::PartOf { dst, text, separator, index, at } => {
+                let kind = if separator.is_some() { "split" } else { "lines" };
+                let separator = separator.map_or(String::new(), |separator| format!(", v{separator}"));
+                let call = match index {
+                    Some(index) => format!("kr_{kind}_at(v{text}{separator}, (size_t)v{index}, {})", self.at(*at)),
+                    None => format!("kr_{kind}_len(v{text}{separator})"),
+                };
+                writeln!(self.out, "    v{dst} = {call};").unwrap();
+            }
             IrInst::StrFromView { dst, view } => {
                 writeln!(self.out, "    v{dst} = kr_str_from_view(v{view});").unwrap();
             }
@@ -9117,25 +9145,20 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         .unwrap();
     }
 
+    /// The name that a function was written with: `std/json::parse` for each of its versions.
+    fn template_of<'f>(&'f self, f: &'f IrFunction) -> &'f str {
+        self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
+    }
+
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
     /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
         let ret_ty = Self::fn_ret_type(f);
         let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
-        let template = self
-            .registry
-            .written_from
-            .get(&f.name)
-            .map(String::as_str)
-            .unwrap_or(f.name.as_str());
+        let template = self.template_of(f);
 
-        let in_text_h = match template {
-            "std/json::plain_end" => Some("return kr_text_plain_end"),
-            "std/json::write_text" => Some("kr_text_add_quoted"),
-            _ => None,
-        };
-        if let Some(call) = in_text_h {
+        if let Some(call) = in_text_h(template) {
             writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
             return true;
         }
@@ -10924,6 +10947,15 @@ fn escape(name: &str) -> String {
     out
 }
 
+/// The function of `runtime/text.h` that a function of the library stands for.
+fn in_text_h(template: &str) -> Option<&'static str> {
+    Some(match template {
+        "std/json::plain_end" => "return kr_text_plain_end",
+        "std/json::write_text" => "kr_text_add_quoted",
+        _ => return None,
+    })
+}
+
 /// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an
 /// item of another module, such as `net/http::Client`.
 fn needs_escape(name: &str) -> bool {
@@ -11489,6 +11521,26 @@ const LINES_NEXT: &str = "KR_UNUSED static inline bool kr_lines_next(KrStrView s
     return true;
 }
 ";
+
+/// Counts the parts of a text or finds one of them, for `text.split(..).len()`, `text.lines()[0]` and so on.
+/// `clang -O3` can work for more than 20 minutes on a function with a few calls of these for fixed texts, if it is allowed to
+/// put their loops into it. So it isn't.
+fn parts_helper(of_lines: bool, counts: bool) -> String {
+    let (kind, separator, next) = match of_lines {
+        true => ("lines", "", "kr_lines_next(s, &pos, &part)"),
+        false => ("split", ", KrStrView separator", "kr_split_part(s, separator, &pos, &part)"),
+    };
+    let start = "    size_t pos = 0, n = 0;\n    KrStrView part = {NULL, 0};\n";
+    if counts {
+        return format!(
+            "KR_UNUSED KR_NOINLINE static size_t kr_{kind}_len(KrStrView s{separator}) {{\n{start}    while ({next}) n++;\n    return n;\n}}\n"
+        );
+    }
+    format!(
+        "KR_UNUSED KR_NOINLINE static KrStrView kr_{kind}_at(KrStrView s{separator}, size_t index, const KrAt* at) {{\n{start}\
+         \x20   while ({next}) if (n++ == index) return part;\n    kr_panic_oob(index, n, at);\n}}\n"
+    )
+}
 
 /// The parts point into `s`, never into `separator`.
 const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
@@ -12501,6 +12553,13 @@ fn classify_inst_for_hoist(
             disq!(*text);
             disq!(*separator);
         }
+        IrInst::PartOf { dst, text, separator, index, .. } => {
+            disq!(*dst);
+            disq!(*text);
+            for id in separator.iter().chain(index) {
+                disq!(*id);
+            }
+        }
         IrInst::StrFromView { dst, view } | IrInst::ViewAsStr { dst, view } => {
             disq!(*dst);
             disq!(*view);
@@ -12680,6 +12739,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::StrLen { dst, .. }
         | IrInst::StrTrim { dst, .. }
         | IrInst::StrLines { dst, .. }
+        | IrInst::PartOf { dst, .. }
         | IrInst::StrByte { dst, .. }
         | IrInst::StrSlice { dst, .. }
         | IrInst::ListSlice { dst, .. }
@@ -13963,6 +14023,9 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*text);
             on_read(*separator);
         }
+        IrInst::PartOf { text, separator, index, .. } => {
+            [Some(text), separator.as_ref(), index.as_ref()].into_iter().flatten().for_each(|id| on_read(*id));
+        }
         IrInst::StrFromView { view, .. } | IrInst::ViewAsStr { view, .. } => on_read(*view),
         IrInst::StrAsView { str_val, .. } => on_read(*str_val),
         IrInst::StrLen { s, .. } | IrInst::StrTrim { s, .. } | IrInst::StrLines { s, .. } => {
@@ -14519,6 +14582,62 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         let out = build_and_run(src, None);
         assert!(!out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
+    }
+
+    /// The parts of a text need no list for their number, for one of them, or for a single loop.
+    #[test]
+    fn parts_of_a_text_without_a_list() {
+        // With their loops in many places, `clang -O3` can take longer than anybody waits.
+        for (of_lines, counts) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(parts_helper(of_lines, counts).contains(" KR_NOINLINE "));
+        }
+        let lists = |body: &str| {
+            let src = format!("fn f(text: &str, by: &str, c: bool) {{\n{body}\n}}\nfn main() {{ f(\"a,b\", \",\", true) }}");
+            let prog = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let reg = checker::check(&prog).unwrap_or_else(|e| panic!("{body}: {e:?}"));
+            let c = emit_c(&ir::lower(&prog, &reg), &reg);
+            c.matches("= kr_strview_split(").count() + c.matches("= kr_strview_lines(").count()
+        };
+        for call in ["text.split(by)", "text.split(\",\")", "text.lines()"] {
+            let none = [
+                "print(PARTS.len())",
+                "print(PARTS[0], PARTS[1].len())",
+                "for w in PARTS { print(w) }",
+                "for w in &PARTS { print(w) }",
+                "let ws = PARTS\nfor w in ws { print(w) }",
+                "let ws = PARTS\nif c { return }\nfor w in &ws { print(w) }",
+                "for _ in 0..2 {\nlet ws = PARTS\nfor w in ws { print(w) }\n}",
+            ];
+            let one = [
+                "let ws = PARTS\nprint(ws[0], ws[1])",
+                "let ws = PARTS\nfor w in &ws { print(w) }\nprint(ws.len())",
+                "let ws = PARTS\nfor w in &ws { print(w, ws.len()) }",
+                "let ws = PARTS\nfor _ in 0..2 { for w in &ws { print(w) } }",
+                "let mut ws = PARTS\nws.push(\"c\")\nfor w in ws { print(w) }",
+                "print(PARTS)",
+            ];
+            for (bodies, wanted) in [(&none[..], 0), (&one[..], 1)] {
+                for body in bodies {
+                    let body = body.replace("PARTS", call);
+                    assert_eq!(lists(&body), wanted, "{body}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_after_the_last_one() {
+        for (part, wanted) in [
+            ("\"a,b\".split(\",\")[i]", "index 5, len 2"),
+            ("\"a\\nb\\nc\".lines()[i]", "index 5, len 3"),
+            ("\"\".lines()[0]", "index 0, len 0"),
+            ("\"a\".split(\",\")[i - 6]", "index 18446744073709551615, len 1"),
+        ] {
+            let out = build_and_run(&format!("fn main() {{\n    let i = 5\n    print(i)\n    print({part})\n}}"), None);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{part}");
+            assert!(error.contains(&format!("list index out of bounds: {wanted}")), "{part}: {error}");
+        }
     }
 
     /// `if let x = f(); x < 50 { .. }` costs nothing: it gives the same C code as the long form.
