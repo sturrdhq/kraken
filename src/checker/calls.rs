@@ -1409,17 +1409,10 @@ impl<'a> FnChecker<'a> {
         let owners = self.registry.types_at(&held.ty, &held.path[..at]);
         let [owner @ Type::Struct(name)] = &owners[..] else { return true };
         let Some(def) = self.registry.structs.get(name) else { return true };
-        // A `&mut` can only be moved as it is. The function's own check refuses to store a pointer to a part of its data
-        // there, or a `&` to it.
-        let kept = match &self.registry.types_at(&held.ty, &held.path)[..] {
-            [pointer @ Type::Ref { mutable: true, .. }] => Some(self.registry.aims(pointer)),
-            _ => None,
-        };
-        let others = def.fields.iter().filter(|(name, ..)| *name != held.path[at]);
-        others.map(|(name, ..)| self.registry.field_type(owner, name)).any(|ty| match &kept {
-            Some(kept) => self.registry.aims(&ty).iter().any(|aim| aim.1 == Type::Unknown || kept.contains(aim)),
-            None => self.borrow_or_lock(&ty, b).is_some(),
-        })
+        // A `&mut` can also become a `&`, or a pointer to a part of its data: a function that takes the whole struct out,
+        // with `replace` or out of a list, can use its fields like any others, and store them in the new one.
+        let mut others = def.fields.iter().filter(|(name, ..)| *name != held.path[at]);
+        others.any(|(name, ..)| self.borrow_or_lock(&self.registry.field_type(owner, name), b).is_some())
     }
 
     /// The shortest-lived data that may be stored through or in `id`.

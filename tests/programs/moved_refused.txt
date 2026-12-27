@@ -552,3 +552,127 @@ fn main() {
     print(a.text)
 }
 //> cannot mutate `b.kept` while it is mutably borrowed
+
+=== a_struct_taken_out_whole_gives_its_data_to_the_view
+struct W { view: &str, data: &mut str }
+
+fn f(w: &mut W from q, q: &mut str) {
+    let old = replace(w, W(view: "y", data: q))
+    w.view = old.data
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut w = W(view: "x", data: &mut s)
+    f(&mut w, &mut t)
+    let v = w.view
+    s = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot reassign `s` while it is mutably borrowed
+
+=== a_struct_taken_out_of_a_field_gives_its_data_to_the_view
+struct W { view: &str, data: &mut str }
+
+struct B { w: W }
+
+fn f(b: &mut B from q, q: &mut str) {
+    let old = replace(&mut b.w, W(view: "y", data: q))
+    b.w.view = old.data
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut b = B(w: W(view: "x", data: &mut s))
+    f(&mut b, &mut t)
+    let v = b.w.view
+    s = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot reassign `s` while it is mutably borrowed
+
+=== a_method_takes_its_whole_struct_out
+struct W {
+    view: &str
+    data: &mut str
+
+    fn f(&mut self from q, q: &mut str) {
+        let old = replace(self, W(view: "y", data: q))
+        self.view = old.data
+    }
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut w = W(view: "x", data: &mut s)
+    w.f(&mut t)
+    let v = w.view
+    s = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot reassign `s` while it is mutably borrowed
+
+=== a_struct_taken_out_for_one_that_was_moved
+struct W { view: &str, data: &mut str }
+
+fn f(w: &mut W from n, n: W) {
+    let mut k = n
+    let old = replace(w, k)
+    w.view = old.data
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut w = W(view: "x", data: &mut s)
+    f(&mut w, W(view: "y", data: &mut t))
+    let v = w.view
+    s = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot reassign `s` while it is mutably borrowed
+
+=== a_struct_taken_out_for_one_of_the_caller
+struct W { view: &str, data: &mut str }
+
+fn f(w: &mut W from n, n: W) {
+    let old = replace(w, n)
+    w.view = old.data
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut w = W(view: "x", data: &mut s)
+    f(&mut w, W(view: "y", data: &mut t))
+    let v = w.view
+    s = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot reassign `s` while it is mutably borrowed
+
+=== a_struct_taken_out_whole_gives_a_part_of_its_data
+struct A { name: str, n: int }
+
+struct W { view: &str, data: &mut A }
+
+fn name(w: W) -> &str from w { return &w.data.name }
+
+fn f(w: &mut W from q, q: &mut A) {
+    let old = replace(w, W(view: "y", data: q))
+    w.view = name(old)
+}
+
+fn main() {
+    let mut a = A(name: str("a text that is long enough for the heap"), n: 1)
+    let mut b = A(name: str("a text that is long enough for the heap"), n: 2)
+    let mut w = W(view: "x", data: &mut a)
+    f(&mut w, &mut b)
+    let v = w.view
+    a.name = str("another text, long enough for the heap too")
+    print(v)
+}
+//> cannot mutate `a.name` while it is mutably borrowed

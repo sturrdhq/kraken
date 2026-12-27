@@ -260,3 +260,48 @@ fn main() {
     print(mine.all)
 }
 //> ["one", "two"]
+
+=== a_struct_taken_out_whole_is_used_before_the_change
+struct W { view: &str, data: &mut str }
+
+fn f(w: &mut W from q, q: &mut str) {
+    let old = replace(w, W(view: "y", data: q))
+    w.view = old.data
+}
+
+fn main() {
+    let mut s = str("a text that is long enough for the heap")
+    let mut t = str("a text that is long enough for the heap")
+    let mut w = W(view: "x", data: &mut s)
+    f(&mut w, &mut t)
+    let v = w.view
+    print(v)
+    s = str("another text")
+    t.push_str(" and more")
+    print(s, t)
+}
+//> a text that is long enough for the heap
+//> another text a text that is long enough for the heap and more
+
+=== a_part_of_a_struct_taken_out_whole_is_used_before_the_change
+struct A { name: str, n: int }
+
+struct W { view: &str, data: &mut A }
+
+fn name(w: W) -> &str from w { return &w.data.name }
+
+fn f(w: &mut W from q, q: &mut A) {
+    let old = replace(w, W(view: "y", data: q))
+    w.view = name(old)
+}
+
+fn main() {
+    let mut a = A(name: str("a text that is long enough for the heap"), n: 1)
+    let mut b = A(name: str("a text that is long enough for the heap"), n: 2)
+    let mut w = W(view: "x", data: &mut a)
+    f(&mut w, &mut b)
+    let v = w.view
+    print(v)
+    a.name = str("another text, long enough for the heap too")
+}
+//> a text that is long enough for the heap
