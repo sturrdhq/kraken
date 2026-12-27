@@ -25,7 +25,7 @@ Each choice gives a wrong program, which the compiler has to refuse, and a safe 
 - changes: the function changes the data through the second pointer instead of storing it. The compiler accepts about three in four of
   these. For the others, it still takes the two pointers for one that leads to itself.
 
-Usage: pairfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for each of `count`. The options are those of forfuzz.py."""
+Usage: viewfuzz.py <kraken> <out> <seed> <count> [-v] [-s], with 40 choices for each of `count`. The options are those of forfuzz.py."""
 import re
 from forfuzz import main
 
