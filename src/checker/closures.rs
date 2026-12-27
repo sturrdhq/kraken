@@ -47,6 +47,8 @@ pub(super) struct Around {
     pub(super) leads_to: Gives,
     /// The variables outside that were given away before, and get a new value in here, which is reported.
     refilled: Vec<VarId>,
+    /// Where the values moved away that were gone before its body began. In a loop, that can be in its own body.
+    pub(super) gone: Vec<Span>,
     /// Whether it is called once, right where it stands, so that its parameters are ordinary variables.
     is_here: bool,
 }
@@ -76,6 +78,7 @@ impl Around {
             fails: None,
             leads_to: Gives::default(),
             refilled: Vec::new(),
+            gone: Vec::new(),
             is_here: false,
         }
     }
@@ -316,7 +319,8 @@ impl<'a> FnChecker<'a> {
         }
         self.params.push(Params { first: first_var, count: closure.params.len() });
         let outside = self.enter_closure(&wanted);
-        let around = Around { can_change, owns, ..Around::new(closure, first_var, data_depth, self.loop_frames.len(), head) };
+        let gone = if owns.is_some() { self.moved_places(first_var) } else { Vec::new() };
+        let around = Around { can_change, owns, gone, ..Around::new(closure, first_var, data_depth, self.loop_frames.len(), head) };
         self.closures.push(around);
 
         self.check_closure_rounds(closure, &wanted);

@@ -208,6 +208,14 @@ impl<'a> FnChecker<'a> {
         self.registry.stand_ins.contains(name) && !self.registry.limited.contains(name)
     }
 
+    /// Whether this is a type of the library that gives another handle to the same value with `clone_handle()`.
+    pub(super) fn has_handles(&self, ty: &Type) -> bool {
+        TypeRegistry::named(ty).is_some_and(|owner| {
+            let own = || self.registry.functions.contains_key(&format!("{owner}.clone_handle"));
+            self.registry.declared_name(owner).starts_with("std/") && (own() || self.method_template(owner, "clone_handle").is_some())
+        })
+    }
+
     /// `value.method()`, where the type of the value has no such method.
     pub(super) fn no_method(&self, ty: &Type, method: &Ident) -> Diagnostic {
         let name = &method.name;

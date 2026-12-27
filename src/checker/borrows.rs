@@ -1135,17 +1135,34 @@ impl<'a> FnChecker<'a> {
         found.with_help(help.unwrap_or_else(|| format!("borrow it with `&{name}`{copy}")))
     }
 
-    /// What helps if a closure took `name` at `moved_at`, and `span` outside of the closure uses it.
+    /// What helps if a closure took `name` at `moved_at`, and it is used at `span` after that. This is outside of the
+    /// closure, or in it if an earlier round of a loop made the closure too.
     fn help_after_closure(&self, name: &str, ty: &Type, moved_at: Span, span: Span) -> Option<String> {
-        let (moved_at, span) = (moved_at.shown(), span.shown());
-        let is_in = |closure: &Span, at: Span| closure.start <= at.start && at.end <= closure.end;
+        let is_in = |closure: &Span, at: Span| closure.start <= at.shown().start && at.shown().end <= closure.end;
+        let in_loop = self.closures.iter().any(|around| around.gone.contains(&moved_at));
         let mut closures = self.findings.taken.keys();
-        closures.any(|closure| is_in(closure, moved_at) && !is_in(closure, span)).then(|| {
-            match self.registry.can_explicit_copy(ty) {
-                true => format!("give the closure a copy, made before it: `let own = {name}.copy()`"),
-                false => "the closure owns it now: use it in there, or give it back as the result".to_string(),
-            }
+        if !closures.any(|closure| is_in(closure, moved_at) && (in_loop || !is_in(closure, span))) {
+            return None;
+        }
+        Some(if self.has_handles(ty) {
+            format!("give the closure a handle of its own, made before it: `let own = {name}.clone_handle()`")
+        } else if self.registry.can_explicit_copy(ty) {
+            format!("give the closure a copy, made before it: `let own = {name}.copy()`")
+        } else if in_loop {
+            "an earlier round moved it into its closure: make a new one in each round, or share one with `sync.shared`".to_string()
+        } else {
+            "the closure owns it now: use it in there, or give it back as the result".to_string()
         })
+    }
+
+    /// Where the values moved away that are gone now, of the variables before `end`.
+    pub(super) fn moved_places(&self, end: VarId) -> Vec<Span> {
+        let states = self.vars[..end].iter().flat_map(|var| var.moved_parts.iter().map(|part| part.state).chain([var.move_state]));
+        let places = states.filter_map(|state| match state {
+            MoveState::Moved(at) | MoveState::ConditionallyMoved(at) => Some(at),
+            MoveState::Available => None,
+        });
+        places.collect()
     }
 
     /// The type of the field at `path` in the variable `root`.

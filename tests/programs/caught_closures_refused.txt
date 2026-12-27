@@ -129,7 +129,7 @@ fn main() {
     for i in 0..2 { sync.catch_panic(|| eat(s)) }
 }
 //> `s` may have already been moved
-//> borrow it with `&s`, or copy it with `s.copy()`
+//> give the closure a copy, made before it: `let own = s.copy()`
 
 === maybe_used_after
 import "std/sync"
@@ -285,7 +285,7 @@ fn main() {
     }
 }
 //> `words` may have already been moved
-//> borrow it with `&words`, or copy it with `words.copy()`
+//> give the closure a copy, made before it: `let own = words.copy()`
 
 === given_away_before_a_return
 import "std/sync"
