@@ -67,6 +67,12 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        if let ExprKind::Closure(closure) = &callee.kind
+            && span.is_hidden()
+        {
+            return self.check_closure_here(callee, closure, args, expected);
+        }
+
         // The types in `first[int](xs)`, if there are any.
         let (callee, types) = self.split_callee(callee);
 
@@ -2286,6 +2292,9 @@ impl<'a> FnChecker<'a> {
             && let Some(op) = ListOp::method(&method.name)
         {
             return self.check_list_op(op, (**item).clone(), (object, recv), deref_place, args, span);
+        }
+        if let Some(found) = self.check_list_fn(method, (object, &recv), &base_ty, args, expected, span) {
+            return found;
         }
         if method.name == "reserve" && matches!(base_ty, Type::List(_) | Type::Str | Type::Map(..)) {
             return self.check_reserve((object, recv), deref_place, args, span);

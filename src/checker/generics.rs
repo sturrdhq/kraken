@@ -8,6 +8,7 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
+use super::chains::{Chains, ListCall, name_the_chain};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
@@ -148,6 +149,9 @@ pub(super) struct Findings {
     /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
     /// them has been checked: see `OwnLoops`.
     pub(super) own_loops: HashMap<Span, Hold>,
+    /// The calls of `filter`, `map` and the others like them, and the `for` loops over what they give. See `chains`.
+    pub(super) list_calls: HashMap<Span, ListCall>,
+    pub(super) chain_loops: HashMap<Span, bool>,
     /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter.
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
@@ -1449,6 +1453,7 @@ impl<'p> ProgramChecker<'p> {
             self.current = around;
             self.settle_new_types();
         }
+        let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1456,15 +1461,21 @@ impl<'p> ProgramChecker<'p> {
             }
             checker.two_names = self.two_names && kind == BodyKind::Version && self.registry.limited.is_empty();
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
-            if !checker.findings.own_loops.is_empty() {
-                let mut own_loops = OwnLoops(checker.findings.own_loops);
-                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut own_loops);
+            checker.findings.settled_sites.extend(settled_sites.drain());
+            checker.findings.open_sites.extend(open_sites.drain());
+            let mut found = checker.findings;
+            if !found.own_loops.is_empty() || !found.list_calls.is_empty() {
+                (settled_sites, open_sites) = (found.settled_sites, found.open_sites);
+                let body = &mut decl.get_or_insert_with(|| f.clone()).body;
+                walk_block(body, &mut OwnLoops(std::mem::take(&mut found.own_loops)));
+                walk_block(body, &mut Chains::new(found.list_calls, found.chain_loops));
                 continue;
             }
+            checker.findings = found;
             if checker.needs.is_empty() || !self.has_new_names() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
-                self.diagnostics.extend(found.into_iter().map(name_the_iterator));
+                self.diagnostics.extend(found.into_iter().map(name_the_iterator).map(name_the_chain));
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);

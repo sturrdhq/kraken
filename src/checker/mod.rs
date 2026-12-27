@@ -17,6 +17,7 @@ mod c_types;
 mod closing;
 mod closures;
 mod calls;
+mod chains;
 mod consts;
 mod decls;
 mod exprs;

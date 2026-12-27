@@ -886,6 +886,19 @@ pub struct FnType {
 }
 
 impl FnType {
+    /// The type of a closure whose result can point at anything.
+    pub fn of_closure(params: Vec<Type>, return_type: Type) -> Self {
+        Self {
+            param_from: vec![Vec::new(); params.len()],
+            params,
+            return_type,
+            return_from: None,
+            error_type: None,
+            error_from: None,
+            is_closure: true,
+        }
+    }
+
     /// The type that a function with this signature has as a value.
     pub fn new(sig: &FnSig) -> Self {
         let params: Vec<Type> = sig.params.iter().map(|(_, ty, _)| ty.clone()).collect();

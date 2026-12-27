@@ -5808,7 +5808,14 @@ impl<'a> FnLowerer<'a> {
         let known = self.registry.expr_types.get(&self.key).and_then(|types| types.get(&callee.span));
         if let Some(f) = known.and_then(Type::as_fn) {
             let sig = f.to_sig("");
-            let mut value = self.lower_expr(callee, None)?;
+            let mut value = match &callee.kind {
+                // The checker calls the closures of `filter` and the others right where they stand.
+                ExprKind::Closure(closure) => {
+                    let ty = known.cloned()?;
+                    self.lower_closure(closure, &ty)?
+                }
+                _ => self.lower_expr(callee, None)?,
+            };
             while let ty @ Type::Ref { inner, .. } = &self.locals[value].ty
                 && ty.as_closure().is_none()
             {
