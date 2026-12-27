@@ -8,7 +8,7 @@ use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
-    has_unknown_ty, is_nullable_pointer, is_view, item_expected, pointee_expected, version_name,
+    has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -716,9 +716,12 @@ pub enum IrInst {
     },
     /// Puts the parts at the end of a text that is there already, behind the `&mut str` in `text`. One of them can be
     /// a piece of that same text.
+    ///
+    /// If the text is going to be `printed`, it is written out and emptied whenever it is long.
     AddFormat {
         text: LocalId,
         parts: Vec<IrFormatPart>,
+        printed: bool,
     },
     Drop {
         local: LocalId,
@@ -1188,7 +1191,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                             check_local(*a, "print arg", &mut errors);
                         }
                     }
-                    IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+                    IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts, .. } => {
                         check_local(*text, "format text", &mut errors);
                         for part in parts {
                             if let IrFormatPart::Value(id, _, _) = part {
@@ -1641,7 +1644,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let ps: Vec<String> = args.iter().map(|(a, _)| format!("%{a}")).collect();
             format!("print({})", ps.join(", "))
         }
-        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts, .. } => {
             let show = |part: &IrFormatPart| match part {
                 IrFormatPart::Text(text) => format!("{text:?}"),
                 IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
@@ -4227,11 +4230,28 @@ impl<'a> FnLowerer<'a> {
         out
     }
 
+    /// Makes a new text of these parts one after the other. A part can call a function of the program that crashes,
+    /// so the text has an owner from the start.
+    fn lower_steps(&mut self, parts: Vec<IrFormatPart>, printed: bool) -> LocalId {
+        let made = self.new_local("_format", Type::Str);
+        self.emit(IrInst::Format { dst: made, parts: Vec::new() });
+        self.register_temp(made);
+        let text = self.new_local("_to", Type::Ref { mutable: true, inner: Box::new(Type::Str) });
+        self.emit(IrInst::AddrOf { dst: text, place: IrPlace::Local(made), mutable: true });
+        self.emit(IrInst::AddFormat { text, parts, printed });
+        made
+    }
+
     fn lower_format(&mut self, parts: &[FormatPart], expected: Option<&Type>) -> LocalId {
         let parts = self.lower_format_parts(parts);
-        let dst = self.new_local("_format", Type::Str);
-        self.emit(IrInst::Format { dst, parts });
-        self.register_temp(dst);
+        let dst = if has_steps(&parts) {
+            self.lower_steps(parts, false)
+        } else {
+            let dst = self.new_local("_format", Type::Str);
+            self.emit(IrInst::Format { dst, parts });
+            self.register_temp(dst);
+            dst
+        };
         if !wants_view(expected) {
             return dst;
         }
@@ -5557,6 +5577,19 @@ impl<'a> FnLowerer<'a> {
                     None => no_code(a.value.span),
                 }
             }
+            if pargs.iter().any(|(_, ty)| is_shown_in_steps(ty.behind_pointers())) {
+                let mut parts = Vec::with_capacity(2 * pargs.len());
+                for (id, ty) in pargs {
+                    if !parts.is_empty() {
+                        parts.push(IrFormatPart::Text(" ".to_string()));
+                    }
+                    parts.push(IrFormatPart::Value(id, ty, None));
+                }
+                let rest = self.lower_steps(parts, true);
+                self.emit(IrInst::Print { args: vec![(rest, Type::Str)] });
+                self.drop_temp_now(rest);
+                return None;
+            }
             self.emit(IrInst::Print { args: pargs });
             return None;
         }
@@ -5882,7 +5915,16 @@ impl<'a> FnLowerer<'a> {
             && let ExprKind::Format(parts) = &value.kind
         {
             let parts = self.lower_format_parts(parts);
-            self.emit(IrInst::AddFormat { text: out, parts });
+            if has_steps(&parts) {
+                // One of the values can hold the text itself, so all of them are shown before it changes.
+                let made = self.lower_steps(parts, false);
+                let view = self.new_local("_sview", Type::StrView);
+                self.emit(IrInst::StrAsView { dst: view, str_val: made, is_ref: false });
+                self.emit(IrInst::Call { dst: None, callee: IrCallee::Text(op), args: vec![out, view] });
+                self.drop_temp_now(made);
+                return None;
+            }
+            self.emit(IrInst::AddFormat { text: out, parts, printed: false });
             return None;
         }
         self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
@@ -8191,6 +8233,11 @@ fn stmt_may_mutate_var(stmt: &Stmt, var_name: &str) -> bool {
             expr_may_mutate_var(iter, var_name) || block_may_mutate_var(body, var_name)
         }
     }
+}
+
+/// True if one of these parts can't be added to a text in one step.
+fn has_steps(parts: &[IrFormatPart]) -> bool {
+    parts.iter().any(|part| matches!(part, IrFormatPart::Value(_, ty, _) if is_shown_in_steps(ty.behind_pointers())))
 }
 
 fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {

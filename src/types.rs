@@ -241,6 +241,12 @@ pub fn is_nullable_pointer(ty: &Type) -> bool {
     matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. } | Type::CPtr { .. }) && !is_view(inner))
 }
 
+/// True if showing a value of this type takes more than one step, so that the program needs a function for it.
+pub fn is_shown_in_steps(ty: &Type) -> bool {
+    use Type::{Array, Enum, List, Map, Optional, Struct};
+    matches!(ty, Struct(_) | Enum(_) | List(_) | Array(..) | Map(..) | Optional(_))
+}
+
 /// True for the data of a `&[u8]` or a `&u8`. Because of `text.bytes()`, such a pointer can also lead into
 /// a text.
 fn can_be_text(mutable: bool, data: &Type) -> bool {

@@ -30,7 +30,7 @@ use crate::runtime::{
 };
 use crate::span::Span;
 use crate::types::{
-    is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
+    is_nullable_pointer, is_shown_in_steps, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
 };
 
 /// How a value of a type lies in memory.
@@ -555,6 +555,8 @@ struct CGenerator<'a> {
     fallibles: Vec<(Type, Type)>,
     fallible_set: HashSet<(Type, Type)>,
     all_value_types: Vec<Type>,
+    /// The types that have a function to show their values.
+    shown_types: Vec<Type>,
     all_value_set: HashSet<Type>,
 }
 
@@ -690,6 +692,7 @@ impl<'a> CGenerator<'a> {
             fallibles: Vec::new(),
             fallible_set: HashSet::new(),
             all_value_types: Vec::new(),
+            shown_types: Vec::new(),
             all_value_set: HashSet::new(),
         }
     }
@@ -772,6 +775,7 @@ impl<'a> CGenerator<'a> {
         tasks_shard_preamble: &str,
     ) -> ShardedC {
         self.collect_types();
+        self.shown_types = self.find_shown_types();
 
         let uses_os = self.uses_std_os();
         let uses_clock_mod = self.uses_std_clock();
@@ -952,6 +956,7 @@ impl<'a> CGenerator<'a> {
 
     fn generate(&mut self) {
         self.collect_types();
+        self.shown_types = self.find_shown_types();
 
         let uses_os = self.uses_std_os();
         let uses_clock_mod = self.uses_std_clock();
@@ -977,7 +982,6 @@ impl<'a> CGenerator<'a> {
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
-        self.out.push_str(PRINT_QUOTED_HELPERS);
         let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } | IrInst::AddFormat { .. } | IrInst::SplitNext { .. } => true,
@@ -988,6 +992,9 @@ impl<'a> CGenerator<'a> {
         };
         if uses_sys || insts.any(uses_text_inst) {
             self.out.push_str(KRAKEN_TEXT_H);
+        }
+        if !self.shown_types.is_empty() {
+            self.out.push_str(SHOW_HELPERS);
         }
         if uses_sys {
             self.out.push_str(KRAKEN_SYS_H);
@@ -2180,13 +2187,9 @@ impl<'a> CGenerator<'a> {
             if needs_eq_helper(ty) {
                 writeln!(self.out, "{};", self.eq_helper_decl_sig(ty)).unwrap();
             }
-            if needs_print_helper(ty) {
-                writeln!(
-                    self.out,
-                    "{decl}void kr_print_{m}({ct} const* v);"
-                )
-                .unwrap();
-            }
+        }
+        for ty in &self.shown_types {
+            writeln!(self.out, "{decl}{};", self.show_helper_sig(ty)).unwrap();
         }
         if self.sharded {
             if self.list_set.contains(&Type::StrView) {
@@ -2228,11 +2231,12 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
         } else {
-            // Freeing a value that closes itself calls its `close`, and comparing one can call its `equals`.
+            // Freeing a value that closes itself calls its `close`, comparing one can call its `equals`, and showing one its `string`.
             for f in &self.module.functions {
                 let is_used = match f.name.rsplit_once('.') {
                     Some((owner, "close")) => self.registry.closes_itself(owner),
                     Some((owner, "equals")) => self.registry.has_equals(owner),
+                    Some((owner, name)) => self.registry.own_string(owner) == Some(name),
                     _ => false,
                 };
                 if is_used {
@@ -2346,9 +2350,9 @@ impl<'a> CGenerator<'a> {
             if needs_eq_helper(ty) && !scc_dispatch.eq_emitted.contains(ty) {
                 self.emit_eq_helper(ty);
             }
-            if needs_print_helper(ty) {
-                self.emit_print_helper(ty);
-            }
+        }
+        for ty in self.shown_types.clone() {
+            self.emit_show_helper(&ty);
         }
         let mut list_joins: Vec<Type> = Vec::new();
         for inst in self
@@ -2444,9 +2448,9 @@ impl<'a> CGenerator<'a> {
             if needs_eq_helper(ty) && !scc_dispatch.eq_emitted.contains(ty) {
                 self.emit_eq_helper(ty);
             }
-            if needs_print_helper(ty) {
-                self.emit_print_helper(ty);
-            }
+        }
+        for ty in self.shown_types.clone() {
+            self.emit_show_helper(&ty);
         }
 
         // 5. On-demand list/array `.contains()` and `[str]`/`[&str]` `.join()` helpers
@@ -8173,7 +8177,13 @@ impl<'a> CGenerator<'a> {
             IrInst::Format { dst, parts } => {
                 self.emit_format(&format!("&v{dst}"), true, parts);
             }
-            IrInst::AddFormat { text, parts } => self.emit_format(&format!("v{text}"), false, parts),
+            IrInst::AddFormat { text, parts, printed } => {
+                if parts.iter().any(|part| matches!(part, IrFormatPart::Value(_, ty, _) if is_shown_in_steps(behind_refs(ty)))) {
+                    self.emit_show_parts(*text, parts, *printed);
+                } else {
+                    self.emit_format(&format!("v{text}"), false, parts);
+                }
+            }
             IrInst::Drop { local, flag } => {
                 let ty = &f.locals[*local].ty;
                 if let Some(dc) = self.emit_drop_call(ty, &format!("&v{local}")) {
@@ -8459,6 +8469,10 @@ impl<'a> CGenerator<'a> {
 
     /// Puts the parts at the end of the text behind the pointer `to`, or makes a new text of them there.
     fn emit_format(&mut self, to: &str, is_new: bool, parts: &[IrFormatPart]) {
+        if is_new && parts.is_empty() {
+            writeln!(self.out, "    *{to} = (KrStr){{NULL, 0, 0}};").unwrap();
+            return;
+        }
         /// More than this doesn't go on the stack first.
         const MOST_ON_STACK: usize = 256;
         // What the parts need at most: the bytes that are known here, and the lengths of the texts among them.
@@ -8562,152 +8576,229 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_print_value(&mut self, id: LocalId, ty: &Type) {
-        self.emit_print_expr(&format!("v{id}"), ty, false);
+        self.emit_print_expr(&format!("v{id}"), ty);
     }
 
-    fn emit_print_helper(&mut self, ty: &Type) {
-        let m = self.mangle(ty);
-        let ct = self.c_type(ty);
-        let link = self.linkage();
-        writeln!(
-            self.out,
-            "{link}void kr_print_{m}({ct} const* v) {{"
-        )
-        .unwrap();
-        match ty {
-            Type::List(elem) => {
-                writeln!(
-                    self.out,
-                    "    fputc('[', stdout);\n\
-                     \x20   for (size_t i = 0; i < v->len; i++) {{\n\
-                     \x20       if (i > 0) fputs(\", \", stdout);"
-                )
-                .unwrap();
-                self.emit_print_expr("v->data[i]", elem, true);
-                writeln!(self.out, "    }}\n    fputc(']', stdout);").unwrap();
-            }
-            Type::Array(elem, len) => {
-                writeln!(self.out, "    (void)v;").unwrap();
-                if *len == 0 {
-                    writeln!(self.out, "    fputs(\"[]\", stdout);").unwrap();
-                } else {
-                    writeln!(
-                        self.out,
-                        "    fputc('[', stdout);\n\
-                         \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
-                         \x20       if (i > 0) fputs(\", \", stdout);"
-                    )
-                    .unwrap();
-                    self.emit_print_expr("v->data[i]", elem, true);
-                    writeln!(self.out, "    }}\n    fputc(']', stdout);").unwrap();
+    /// Adds the parts to the text behind the pointer `text` one after the other. None of them is a piece of that text.
+    fn emit_show_parts(&mut self, text: LocalId, parts: &[IrFormatPart], printed: bool) {
+        writeln!(self.out, "    {{ KrStr* to = v{text}; const bool prints = {printed}; (void)prints;").unwrap();
+        if printed {
+            writeln!(self.out, "    kr_text_reserve(to, KR_SHOW_FIRST);").unwrap();
+        }
+        for part in parts {
+            match part {
+                IrFormatPart::Text(text) => self.emit_show_text(text),
+                IrFormatPart::Value(id, ty, None) => self.emit_show_expr(&format!("v{id}"), ty, false),
+                IrFormatPart::Value(id, ty, spec) => {
+                    let value = self.behind(ty, &format!("v{id}"));
+                    let Some((writer, most)) = Self::format_writer(&value, behind_refs(ty), *spec) else { continue };
+                    writeln!(self.out, "    {{ uint8_t t[{most}]; size_t n = {writer}t); kr_text_add(to, (KrStrView){{t, n}}); }}")
+                        .unwrap();
                 }
             }
+        }
+        writeln!(self.out, "    }}").unwrap();
+    }
+
+    /// The types that need a function to show them: the ones that the program shows, and what is inside of these.
+    fn find_shown_types(&self) -> Vec<Type> {
+        let mut found: Vec<Type> = Vec::new();
+        let mut waiting: Vec<&Type> = Vec::new();
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+            match inst {
+                IrInst::AddFormat { parts, .. } => waiting.extend(parts.iter().filter_map(|part| match part {
+                    IrFormatPart::Value(_, ty, _) => Some(ty),
+                    IrFormatPart::Text(_) => None,
+                })),
+                _ => {}
+            }
+        }
+        let mut seen: HashSet<&Type> = HashSet::new();
+        waiting.reverse();
+        while let Some(ty) = waiting.pop() {
+            if let Type::Ref { inner, .. } = ty {
+                waiting.push(inner);
+                continue;
+            }
+            if !is_shown_in_steps(ty) || !seen.insert(ty) {
+                continue;
+            }
+            found.push(ty.clone());
+            match ty {
+                Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => waiting.push(inner),
+                Type::Map(k, v) => waiting.extend([&**v, &**k]),
+                Type::Struct(name) | Type::Enum(name) if self.registry.own_string(name).is_some() => {}
+                Type::Struct(name) => {
+                    let fields = self.structs_by_name.get(name).into_iter().flat_map(|s| &s.fields);
+                    waiting.extend(fields.map(|(_, ty)| ty));
+                }
+                Type::Enum(name) => {
+                    let variants = self.enums_by_name.get(name).into_iter().flat_map(|e| &e.variants);
+                    waiting.extend(variants.flat_map(|v| &v.fields).map(|(_, ty)| ty));
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn show_helper_sig(&self, ty: &Type) -> String {
+        format!("void kr_show_{}({} const* v, KrStr* to, bool prints)", self.mangle(ty), self.c_type(ty))
+    }
+
+    /// Adds a text that is known here to the text behind the pointer `to`.
+    fn emit_show_text(&mut self, text: &str) {
+        let (literal, len) = (escape_c_str(text), text.len());
+        writeln!(self.out, "    kr_text_add(to, kr_strview_lit(\"{literal}\", {len}u));").unwrap();
+    }
+
+    fn emit_show_helper(&mut self, ty: &Type) {
+        writeln!(self.out, "{}{} {{", self.linkage(), self.show_helper_sig(ty)).unwrap();
+        if let Type::Struct(name) | Type::Enum(name) = ty
+            && let Some(string) = self.registry.own_string(name)
+        {
+            let key = format!("{name}.{string}");
+            if self.module.functions.iter().any(|f| f.name == key) {
+                writeln!(self.out, "    KrStr text = {}(v);", c_fn_name(&key)).unwrap();
+                writeln!(self.out, "    kr_show_str(to, kr_str_as_view(&text), prints);\n    kr_str_drop(&text);").unwrap();
+            } else {
+                // The program never shows a value of this type, so the function was never written out.
+                writeln!(self.out, "    (void)v; (void)to; (void)prints; kr_fatal(\"`{key}` is missing\");").unwrap();
+            }
+            writeln!(self.out, "}}").unwrap();
+            return;
+        }
+        writeln!(self.out, "    (void)v; kr_show_room(to, prints);").unwrap();
+        match ty {
+            Type::List(elem) => {
+                self.emit_show_text("[");
+                writeln!(self.out, "    for (size_t i = 0; i < v->len; i++) {{").unwrap();
+                self.emit_show_item("v->data[i]", elem);
+                writeln!(self.out, "    }}").unwrap();
+                self.emit_show_text("]");
+            }
+            Type::Array(elem, len) => {
+                self.emit_show_text("[");
+                if *len > 0 {
+                    writeln!(self.out, "    for (size_t i = 0; i < {len}ULL; i++) {{").unwrap();
+                    self.emit_show_item("v->data[i]", elem);
+                    writeln!(self.out, "    }}").unwrap();
+                }
+                self.emit_show_text("]");
+            }
             Type::Map(k, val_ty) => {
+                self.emit_show_text("{");
                 writeln!(
                     self.out,
-                    "    fputc('{{', stdout);\n\
-                     \x20   bool first = true;\n\
+                    "    bool first = true;\n\
                      \x20   KrMapLoop loop = {{ 0, 0 }};\n\
                      \x20   while (kr_map_go(v->entries, sizeof(*v->entries), v->cap, &loop)) {{\n\
                      \x20       size_t i = kr_map_at(loop);\n\
-                     \x20       if (!first) fputs(\", \", stdout);\n\
+                     \x20       if (!first) kr_text_add(to, kr_strview_lit(\", \", 2u));\n\
                      \x20       first = false;"
                 )
                 .unwrap();
-                self.emit_print_expr("v->entries[i].key", k, true);
-                writeln!(self.out, "            fputs(\": \", stdout);").unwrap();
-                self.emit_print_expr(&self.entry_val(k, val_ty, "v->entries[i]"), val_ty, true);
-                writeln!(self.out, "    }}\n    fputc('}}', stdout);").unwrap();
+                self.emit_show_expr("v->entries[i].key", k, true);
+                self.emit_show_text(": ");
+                self.emit_show_expr(&self.entry_val(k, val_ty, "v->entries[i]"), val_ty, true);
+                writeln!(self.out, "    kr_show_room(to, prints);\n    }}").unwrap();
+                self.emit_show_text("}");
             }
             Type::Optional(inner) => {
-                if is_nullable_pointer(ty) {
-                    writeln!(
-                        self.out,
-                        "    if (*v == NULL) {{ fputs(\"none\", stdout); return; }}"
-                    )
-                    .unwrap();
-                    self.emit_print_expr("(*v)", inner, true);
+                let (is_there, value) = if is_nullable_pointer(ty) {
+                    ("*v != NULL".to_string(), "(*v)")
                 } else if self.is_opt_boxed(ty) {
-                    writeln!(
-                        self.out,
-                        "    if (*v == NULL) {{ fputs(\"none\", stdout); return; }}"
-                    )
-                    .unwrap();
-                    self.emit_print_expr("(**v)", inner, true);
+                    ("*v != NULL".to_string(), "(**v)")
                 } else {
-                    writeln!(
-                        self.out,
-                        "    if (!{}) {{ fputs(\"none\", stdout); return; }}",
-                        self.holds(ty, "(*v)")
-                    )
-                    .unwrap();
-                    self.emit_print_expr("v->val", inner, true);
-                }
+                    (self.holds(ty, "(*v)"), "v->val")
+                };
+                writeln!(self.out, "    if (!({is_there})) {{").unwrap();
+                self.emit_show_text("none");
+                writeln!(self.out, "    return; }}").unwrap();
+                self.emit_show_expr(value, inner, true);
             }
             Type::Struct(name) => {
-                writeln!(self.out, "    (void)v;").unwrap();
+                let shown = display_type_name(name);
                 if let Some(&s) = self.structs_by_name.get(name) {
-                    let sname = escape_c_str(&display_type_name(&s.name));
                     let fields = s.fields.clone();
-                    writeln!(self.out, "    fputs(\"{sname}(\", stdout);").unwrap();
-                    for (i, (fname, fty)) in fields.iter().enumerate() {
-                        if i > 0 {
-                            writeln!(self.out, "    fputs(\", \", stdout);").unwrap();
-                        }
-                        let esc_field = escape_c_str(fname);
-                        writeln!(self.out, "    fputs(\"{esc_field}: \", stdout);").unwrap();
-                        self.emit_print_expr(&format!("v->f_{fname}"), fty, true);
+                    let mut before = format!("{shown}(");
+                    for (fname, fty) in &fields {
+                        self.emit_show_text(&format!("{before}{fname}: "));
+                        self.emit_show_expr(&format!("v->f_{fname}"), fty, true);
+                        before = ", ".to_string();
                     }
-                    writeln!(self.out, "    fputc(')', stdout);").unwrap();
+                    self.emit_show_text(if fields.is_empty() { &before } else { "" });
+                    self.emit_show_text(")");
                 } else {
-                    let sname = escape_c_str(&display_type_name(name));
-                    writeln!(self.out, "    fputs(\"<{sname}>\", stdout);").unwrap();
+                    self.emit_show_text(&format!("<{shown}>"));
                 }
             }
-            Type::Enum(name) => {
-                writeln!(self.out, "    (void)v;").unwrap();
-                if let Some(&e) = self.enums_by_name.get(name) {
-                    let variants = e.variants.clone();
-                    let enum_name = e.name.clone();
-                    writeln!(self.out, "    switch ({}) {{", self.tag(name, "(*v)")).unwrap();
-                    for (vidx, var) in variants.iter().enumerate() {
-                        let vname = escape_c_str(&var.name);
-                        writeln!(self.out, "        case {vidx}:").unwrap();
-                        if var.fields.is_empty() {
-                            writeln!(self.out, "            fputs(\"{vname}\", stdout);").unwrap();
-                        } else {
-                            writeln!(self.out, "            fputs(\"{vname}(\", stdout);").unwrap();
-                            for (fidx, (_, fty)) in var.fields.iter().enumerate() {
-                                if fidx > 0 {
-                                    writeln!(self.out, "            fputs(\", \", stdout);")
-                                        .unwrap();
-                                }
-                                let field_expr =
-                                    if self.registry.is_boxed_enum_field(&enum_name, fty) {
-                                        format!("(*v->u.v{vidx}.f{fidx})")
-                                    } else {
-                                        format!("v->u.v{vidx}.f{fidx}")
-                                    };
-                                self.emit_print_expr(&field_expr, fty, true);
-                            }
-                            writeln!(self.out, "            fputc(')', stdout);").unwrap();
-                        }
-                        writeln!(self.out, "            break;").unwrap();
-                    }
-                    writeln!(self.out, "        default: break;\n    }}").unwrap();
-                } else {
-                    let ename = escape_c_str(&display_type_name(name));
-                    writeln!(self.out, "    fputs(\"<{ename}>\", stdout);").unwrap();
-                }
-            }
-            _ => {
-                writeln!(self.out, "    (void)v;").unwrap();
-            }
+            Type::Enum(name) => self.emit_show_enum(name),
+            _ => {}
         }
         writeln!(self.out, "}}").unwrap();
     }
 
-    fn emit_print_expr(&mut self, expr: &str, ty: &Type, in_container: bool) {
+    fn emit_show_enum(&mut self, name: &str) {
+        let Some(&e) = self.enums_by_name.get(name) else {
+            self.emit_show_text(&format!("<{}>", display_type_name(name)));
+            return;
+        };
+        let variants = e.variants.clone();
+        writeln!(self.out, "    switch ({}) {{", self.tag(name, "(*v)")).unwrap();
+        for (vidx, var) in variants.iter().enumerate() {
+            writeln!(self.out, "    case {vidx}:").unwrap();
+            self.emit_show_text(&format!("{}{}", var.name, if var.fields.is_empty() { "" } else { "(" }));
+            for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                if fidx > 0 {
+                    self.emit_show_text(", ");
+                }
+                let field = format!("v->u.v{vidx}.f{fidx}");
+                let is_boxed = self.registry.is_boxed_enum_field(name, fty);
+                self.emit_show_expr(&if is_boxed { format!("(*{field})") } else { field }, fty, true);
+            }
+            if !var.fields.is_empty() {
+                self.emit_show_text(")");
+            }
+            writeln!(self.out, "    break;").unwrap();
+        }
+        writeln!(self.out, "    default: break;\n    }}").unwrap();
+    }
+
+    /// Shows the item `i` of a list. What comes before it in the list stands in front of it already.
+    fn emit_show_item(&mut self, expr: &str, ty: &Type) {
+        writeln!(self.out, "    if (i > 0) kr_text_add(to, kr_strview_lit(\", \", 2u));").unwrap();
+        self.emit_show_expr(expr, ty, true);
+        writeln!(self.out, "    kr_show_room(to, prints);").unwrap();
+    }
+
+    /// Adds a value of type `ty` to the text behind the pointer `to`, in quotes if it is a text inside of something.
+    fn emit_show_expr(&mut self, expr: &str, ty: &Type, is_inside: bool) {
+        let call = match ty {
+            Type::Int(IntType::I128) => format!("kr_text_add_i128(to, {expr})"),
+            Type::Int(IntType::U128) => format!("kr_text_add_u128(to, {expr})"),
+            Type::Int(it) if it.is_signed() => format!("kr_text_add_i64(to, {expr})"),
+            Type::Int(_) => format!("kr_text_add_u64(to, {expr})"),
+            Type::Float(FloatType::F32) => format!("kr_text_add_f32(to, {expr})"),
+            Type::Float(FloatType::F64) => format!("kr_text_add_f64(to, {expr})"),
+            Type::Bool => format!("kr_text_add_bool(to, {expr})"),
+            Type::Char if is_inside => format!("kr_show_quoted_char(to, {expr})"),
+            Type::Char => format!("kr_text_add_char(to, {expr})"),
+            Type::Str | Type::StrView => {
+                let view = if *ty == Type::Str { format!("kr_str_as_view(&({expr}))") } else { expr.to_string() };
+                format!("kr_show_{}(to, {view}, prints)", if is_inside { "quoted" } else { "str" })
+            }
+            ty if is_shown_in_steps(ty) => format!("kr_show_{}(&({expr}), to, prints)", self.mangle(ty)),
+            Type::Ref { inner, .. } => {
+                return self.emit_show_expr(&self.behind(ty, &format!("({expr})")), inner, is_inside);
+            }
+            Type::Fn(_) => return self.emit_show_text("<fn>"),
+            _ => return self.emit_show_text(&format!("<{}>", crate::names::without_modules(&ty.to_string()))),
+        };
+        writeln!(self.out, "    {call};").unwrap();
+    }
+
+    fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
         match ty {
             Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
                 writeln!(self.out, "    kr_print_i64({expr});").unwrap();
@@ -8728,38 +8819,22 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    kr_print_f64({expr});").unwrap();
             }
             Type::Char => {
-                if in_container {
-                    writeln!(self.out, "    kr_print_quoted_char({expr});").unwrap();
-                } else {
-                    writeln!(self.out, "    kr_print_char({expr});").unwrap();
-                }
+                writeln!(self.out, "    kr_print_char({expr});").unwrap();
             }
             Type::Bool => {
                 writeln!(self.out, "    kr_print_bool({expr});").unwrap();
             }
             Type::Str => {
-                if in_container {
-                    writeln!(self.out, "    kr_print_quoted_str({expr});").unwrap();
-                } else {
-                    writeln!(self.out, "    kr_print_str({expr});").unwrap();
-                }
+                writeln!(self.out, "    kr_print_str({expr});").unwrap();
             }
             Type::StrView => {
-                if in_container {
-                    writeln!(self.out, "    kr_print_quoted_strview({expr});").unwrap();
-                } else {
-                    writeln!(self.out, "    kr_print_strview({expr});").unwrap();
-                }
-            }
-            t if needs_print_helper(t) => {
-                let m = self.mangle(t);
-                writeln!(self.out, "    kr_print_{m}(&({expr}));").unwrap();
+                writeln!(self.out, "    kr_print_strview({expr});").unwrap();
             }
             Type::Fn(_) => {
                 writeln!(self.out, "    fputs(\"<fn>\", stdout);").unwrap();
             }
             Type::Ref { inner, .. } => {
-                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner, in_container);
+                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner);
             }
             _ => {
                 let name = escape_c_str(&crate::names::without_modules(&ty.to_string()));
@@ -11304,47 +11379,69 @@ KR_UNUSED static inline unsigned kr_shift_wide(kr_u128 bits, const KrAt* at) {
 #undef KR_DEFINE_SIGNED_NEG_OVF
 ";
 
-/// Quoted string and char printing helpers used when printing values inside containers.
-pub(crate) const PRINT_QUOTED_HELPERS: &str = "
-KR_UNUSED static void kr_print_quoted_bytes(const uint8_t* ptr, size_t len) {
-    fputc('\"', stdout);
-    for (size_t i = 0; i < len; i++) {
-        uint8_t b = ptr[i];
-        switch (b) {
-            case '\"': fputs(\"\\\\\\\"\", stdout); break;
-            case '\\\\': fputs(\"\\\\\\\\\", stdout); break;
-            case '\\n': fputs(\"\\\\n\", stdout); break;
-            case '\\r': fputs(\"\\\\r\", stdout); break;
-            case '\\t': fputs(\"\\\\t\", stdout); break;
-            case '\\0': fputs(\"\\\\0\", stdout); break;
-            default: fputc((int)b, stdout); break;
-        }
+/// What the functions that show a value are made of. They add it to the text `to`. If that text is going to be
+/// printed, they write it out and empty it whenever it is long, so that a large value never is in memory as a text.
+pub(crate) const SHOW_HELPERS: &str = r#"
+#define KR_SHOW_MOST 4096u
+/* A line that is printed gets this much room at once. */
+#define KR_SHOW_FIRST 256u
+
+KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
+        fwrite(to->ptr, 1, to->len, stdout);
+        to->len = 0;
     }
-    fputc('\"', stdout);
 }
 
-KR_UNUSED static inline void kr_print_quoted_str(KrStr s) {
-    kr_print_quoted_bytes(s.ptr, s.len);
-}
-
-KR_UNUSED static inline void kr_print_quoted_strview(KrStrView v) {
-    kr_print_quoted_bytes(v.ptr, v.len);
-}
-
-KR_UNUSED static void kr_print_quoted_char(uint32_t v) {
-    fputc('\\'', stdout);
-    switch (v) {
-        case '\\'': fputs(\"\\\\'\", stdout); break;
-        case '\\\\': fputs(\"\\\\\\\\\", stdout); break;
-        case '\\n': fputs(\"\\\\n\", stdout); break;
-        case '\\r': fputs(\"\\\\r\", stdout); break;
-        case '\\t': fputs(\"\\\\t\", stdout); break;
-        case '\\0': fputs(\"\\\\0\", stdout); break;
-        default: kr_print_char(v); break;
+KR_UNUSED static void kr_show_str(KrStr* to, KrStrView s, bool prints) {
+    if (prints && KR_UNLIKELY(s.len >= KR_SHOW_MOST)) {
+        if (to->len > 0) fwrite(to->ptr, 1, to->len, stdout);
+        to->len = 0;
+        fwrite(s.ptr, 1, s.len, stdout);
+        return;
     }
-    fputc('\\'', stdout);
+    kr_text_add(to, s);
 }
-";
+
+/* What stands in the text for a character that can't be there as it is, or NULL. */
+KR_UNUSED static inline const char* kr_show_escape(uint32_t c, char quote) {
+    if (KR_LIKELY(c > '\\' || (c >= ' ' && c != '\\' && c != (uint8_t)quote))) return NULL;
+    switch (c) {
+        case '"': return "\\\"";
+        case '\'': return "\\'";
+        case '\\': return "\\\\";
+        case '\n': return "\\n";
+        case '\r': return "\\r";
+        case '\t': return "\\t";
+        case '\0': return "\\0";
+        default: return NULL;
+    }
+}
+
+/* Texts inside of other values have quotes. */
+KR_UNUSED static void kr_show_quoted(KrStr* to, KrStrView s, bool prints) {
+    kr_text_add_char(to, '"');
+    size_t from = 0;
+    for (size_t i = 0; i < s.len; i++) {
+        const char* instead = kr_show_escape(s.ptr[i], '"');
+        if (KR_LIKELY(instead == NULL)) continue;
+        kr_show_str(to, (KrStrView){s.ptr + from, i - from}, prints);
+        kr_text_add(to, (KrStrView){(const uint8_t*)instead, 2});
+        kr_show_room(to, prints);
+        from = i + 1;
+    }
+    if (from < s.len) kr_show_str(to, (KrStrView){s.ptr + from, s.len - from}, prints);
+    kr_text_add_char(to, '"');
+}
+
+KR_UNUSED static void kr_show_quoted_char(KrStr* to, uint32_t c) {
+    const char* instead = kr_show_escape(c, '\'');
+    kr_text_add_char(to, '\'');
+    if (instead != NULL) kr_text_add(to, (KrStrView){(const uint8_t*)instead, 2});
+    else kr_text_add_char(to, c);
+    kr_text_add_char(to, '\'');
+}
+"#;
 
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
@@ -11574,18 +11671,6 @@ fn needs_eq_helper(ty: &Type) -> bool {
         ty,
         Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
     ) || matches!(ty, Type::Optional(_) if !is_nullable_pointer(ty))
-}
-
-fn needs_print_helper(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Struct(_)
-            | Type::Enum(_)
-            | Type::List(_)
-            | Type::Array(_, _)
-            | Type::Map(_, _)
-            | Type::Optional(_)
-    )
 }
 
 fn display_type_name(name: &str) -> String {
@@ -12453,7 +12538,7 @@ fn classify_inst_for_hoist(
             disq!(*arr_ptr);
             disq!(*val);
         }
-        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts } => {
+        IrInst::Format { dst: text, parts } | IrInst::AddFormat { text, parts, .. } => {
             disq!(*text);
             for p in parts {
                 if let IrFormatPart::Value(v, _, _) = p {

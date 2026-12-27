@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
-use crate::ir::{BlockId, DropPart, IrCallee, IrConst, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId};
+use crate::ir::{BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId};
 use crate::names::module_of;
 use crate::types::{ListOp, Type, TypeRegistry};
 
@@ -72,6 +72,14 @@ impl<'a> Crashes<'a> {
                     IrInst::Call { callee: IrCallee::Function(name), .. } if found.calm.contains(name.as_str()) => {
                         callers.entry(name).or_default().push(&f.name);
                     }
+                    IrInst::AddFormat { parts, .. } => {
+                        for name in found.strings_called(parts) {
+                            match found.calm.get(name.as_str()) {
+                                Some(&name) => callers.entry(name).or_default().push(f.name.as_str()),
+                                None => open.push(f.name.as_str()),
+                            }
+                        }
+                    }
                     inst if found.can_crash(f, inst) => open.push(f.name.as_str()),
                     _ => {}
                 }
@@ -80,6 +88,19 @@ impl<'a> Crashes<'a> {
         while let Some(name) = open.pop() {
             if found.calm.remove(name) {
                 open.extend(callers.remove(name).into_iter().flatten());
+            }
+        }
+        found
+    }
+
+    /// The functions of the program that are called to show these parts.
+    fn strings_called(&self, parts: &[IrFormatPart]) -> Vec<String> {
+        let mut found = Vec::new();
+        for part in parts {
+            let IrFormatPart::Value(_, ty, _) = part else { continue };
+            for owner in self.registry.shown(ty) {
+                let string = self.registry.own_string(&owner).unwrap_or_default();
+                found.push(format!("{owner}.{string}"));
             }
         }
         found
@@ -178,6 +199,9 @@ impl<'a> Crashes<'a> {
                 _ => false,
             },
             IrInst::EqBehind { ty, .. } => own_equals(ty),
+            IrInst::AddFormat { parts, .. } => {
+                self.strings_called(parts).iter().any(|name| !self.calm.contains(name.as_str()))
+            }
             IrInst::ListContains { elem_ty, .. } | IrInst::ArrayContains { elem_ty, .. } => own_equals(elem_ty),
             IrInst::ListChange { op, list, .. } => *op == ListOp::Insert || is_checked(list),
             IrInst::AddrOf { place, .. }
@@ -242,7 +266,6 @@ impl<'a> Crashes<'a> {
             | IrInst::IntMath { .. }
             | IrInst::Print { .. }
             | IrInst::Format { .. }
-            | IrInst::AddFormat { .. }
             | IrInst::Drop { .. }
             | IrInst::DropParts { .. } => false,
         }
