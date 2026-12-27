@@ -1339,10 +1339,13 @@ The libraries and C files come from `kraken.toml`:
 ```toml
 [c]
 link = ["sqlite3"]             # libraries
-sources = ["c/helper.c"]       # C files that are built with the program
+sources = ["c/helper.c"]       # C and Objective-C files that are built with the program
 include = ["vendor/include"]   # folders with headers
 folders = ["vendor/lib"]       # folders with libraries
+frameworks = ["CoreGraphics"]  # frameworks of macOS
 ```
+
+A `.m` file is Objective-C. It is built with ARC and with clang's modules, so clang writes into the object file which frameworks it imports, and the linker takes them from there. `frameworks` is only needed for what a `.c` file or an `extern "C"` block uses. The header that Kraken reads has to be C: Objective-C in it goes between `#ifdef __OBJC__` and `#endif`. `main` always runs in the first thread of the program, also after it has waited for a task, as windows need it. On Linux, building a project with a `.m` file or a framework is an error, and `kraken check` works. C++ and Objective-C++ (`.mm`) aren't supported.
 
 A header can also be in the folder of the Kraken file. Structs with fields and constants of C aren't there yet. A small C file in `sources` can cover them.
 
