@@ -8,14 +8,14 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Faster
+
+- In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
+
 ## 0.2.5
 
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
 - `sync.spawn(f)` and `sync.spawn_os(f)` give a task, and `task.wait()` gives the result of `f`: `let n = sync.spawn(count).wait()`. If `f` can fail, so does `wait`: `try task.wait()`. `sync.wait_each(tasks)` waits for a whole list and gives all results in order. The type is `sync.Task[int]`, `sync.Task[int fails str]` or, for a function without a result, `sync.Task[void]`. Programs that don't wait are the same machine code as before.
-
-### Faster
-
-- In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
 
 ### Repaired
 
