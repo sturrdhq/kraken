@@ -143,6 +143,18 @@ fn moved_fields_are_checked() {
     }
 }
 
+/// Each field has its own pointers, but a pointer can move from one field to another in many ways.
+#[test]
+fn pointers_that_move_between_fields_are_checked() {
+    let all = programs(include_str!("../../tests/programs/pointer_fields_refused.txt"));
+    assert!(all.len() > 28);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// Something that may not have run, and pointers made after their target was checked.
 #[test]
 fn parts_that_run_sometimes_or_later_are_checked() {
@@ -331,6 +343,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/methods_refused.txt"),
         include_str!("../../tests/programs/order_refused.txt"),
         include_str!("../../tests/programs/parts_refused.txt"),
+        include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
     ];
@@ -344,6 +357,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/methods_run.txt"),
         include_str!("../../tests/programs/order_run.txt"),
         include_str!("../../tests/programs/parts_run.txt"),
+        include_str!("../../tests/programs/pointer_fields_run.txt"),
         include_str!("../../tests/programs/taken_run.txt"),
     ];
     let translated = |files: &[&'static str]| -> Vec<_> {

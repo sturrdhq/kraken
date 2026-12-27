@@ -625,3 +625,42 @@ pub enum Light {
 }
 //> 1 2 a name on the heap, 2
 //> say 1
+
+=== pointers_in_two_types_with_one_name
+--- main.kr
+import "other"
+
+struct V { a: &str, b: &str }
+
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+
+fn swapped() {
+    let d = long(1)
+    let mut e = long(2)
+    let v = V(a: &d, b: &e)
+    let w = other.V(a: v.b, b: v.a)
+    let x = w.b
+    e = long(9)
+    print(x)
+}
+
+fn kept() {
+    let d = long(1)
+    let mut e = long(2)
+    let w = other.V(a: &d, b: &e)
+    let x = w.a
+    e = long(9)
+    print(x)
+}
+
+fn main() {
+    swapped()
+    kept()
+}
+
+--- other.kr
+pub struct V { pub b: &str, pub a: &str }
+
+pub fn crossed(a: &str, b: &str) -> V { return V(b: a, a: b) }
+//> text number 1 that is long enough for the heap
+//> text number 1 that is long enough for the heap

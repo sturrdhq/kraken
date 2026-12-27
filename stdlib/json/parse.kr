@@ -1,31 +1,59 @@
-/// What is wrong with a text that isn't JSON, and where. Lines and columns start at 1, and a column is
-/// one character.
+/// What is wrong with a text, and where. Lines and columns start at 1, and a column is one character.
+///
+/// `path` is the value that doesn't fit its type, such as `users[3].age`. It is empty if the text isn't JSON,
+/// or if the whole value is wrong.
 pub struct ParseError {
     pub message: str
+    pub path: str
     pub line: int
     pub column: int
 
     pub fn to_text(&self) -> str {
-        return f"line {self.line}, column {self.column}: {self.message}"
+        if self.path == "" { return f"line {self.line}, column {self.column}: {self.message}" }
+        return f"{self.path}: {self.message} (line {self.line}, column {self.column})"
     }
 }
 
-/// Reads a JSON value, which has to be the whole text. It follows RFC 8259, so there are no comments and
-/// no comma after the last value.
+/// Reads JSON into the type that the result goes to, such as a struct, a list or a `Json`. Without such a
+/// type, it is a `Json`. The value has to be the whole text.
 ///
-/// These are refused as well, because a `Json` can't hold them or to protect the program:
+///     let team: Team = json.parse(text) else err { fail err.to_text() }
+///
+/// It follows RFC 8259, so there are no comments and no comma after the last value. For a struct:
+/// - Names have to be the same as those of the fields. Other names are skipped.
+/// - A field that is missing is an error, unless it is a `T?`. Then it is `none`, and so is `null`.
+/// - A name that is there twice is an error.
+/// - A number has to fit the type of the field. `7.0` is a whole number, and `7.5` is not.
+///
+/// These are refused as well, because no type can hold them or to protect the program:
 /// - more than 128 arrays and objects inside each other
-/// - a number with a `.` or an `e` that is too large for a float, such as `1e999`
+/// - a number that is too large for a float, such as `1e999`
 /// - an escape such as `\ud800` that is only half of a character
-pub fn parse(text: &str) -> Json fails ParseError {
-    let mut parser = Parser(text: text, at: 0, err_at: 0, err_code: 0u8)
-    let value = parser.value(0) else { fail parser.make_error() }
-    parser.skip_spaces()
-    if parser.at < text.len() {
-        parser.record_error(parser.at, 1u8)
-        fail parser.make_error()
-    }
-    return value
+pub fn parse[T = Json](text: &str) -> T fails ParseError {
+    // The compiler writes the rest for each type. See `src/checker/json.rs`.
+    fail reader(text).make_error()
+}
+
+/// Reads a value inside of another one. `none` if it is wrong, and then the parser knows what the mistake is.
+/// `level` is how many arrays and objects are around it.
+// lint: allow(unused-function, unused-parameter)
+fn read_value[T](parser: &mut Parser, level: int) -> T? {
+    // The compiler writes this for each type too.
+    return none
+}
+
+fn reader(text: &str) -> Parser {
+    return Parser(
+        text: text,
+        at: 0,
+        err_at: 0,
+        err_code: 0u8,
+        err_what: "",
+        name_at: 0,
+        name_copy: str(""),
+        hidden: 0,
+        spare: [],
+    )
 }
 
 /// Reads a whole number, or returns `none` if the text is anything else.
@@ -33,13 +61,25 @@ fn whole_number(text: &str) -> Json? {
     let first = text.byte(0) else { return none }
     // Without this, it would also take spaces at the start.
     if first != 45u8 && (first < 48u8 || first > 57u8) { return none }
-    let mut parser = Parser(text: text, at: 0, err_at: 0, err_code: 0u8)
+    let mut parser = reader(text)
     let number = parser.value(0) else { return none }
     if parser.at < text.len() { return none }
     when &number {
         Num(_) { return text == "-0" ? Json.Int(0) : none }
         _ { return number }
     }
+}
+
+/// What a hexadecimal digit stands for, or 255 for any other byte.
+fn hex_value(b: u8) -> u8 {
+    let digit = b.wrapping_sub(48u8)
+    let letter = (b | 32u8).wrapping_sub(97u8)
+    return digit <= 9u8 ? digit : letter <= 5u8 ? letter + 10u8 : 255u8
+}
+
+fn is_there(text: &str, start: usize, end: usize, wanted: &str) -> bool {
+    let part = text.slice(start, end) else { return false }
+    return part == wanted
 }
 
 struct Parser {
@@ -49,6 +89,16 @@ struct Parser {
     // Error details recorded on the cold failure path so hot methods return compact optionals.
     err_at: usize
     err_code: u8
+    // The type that was expected, or the name of a field.
+    err_what: &str
+    // Where the last name of a member is.
+    name_at: usize
+    // The last name with an escape in it. Without one, a name is a part of `text`.
+    name_copy: str
+    // Where the value starts that a message can't show, see `hide`. 0 without one.
+    hidden: usize
+    // At most one empty text. `quoted_escaped` makes each text in it.
+    spare: [str]
 
     /// Reads a value and the spaces before it. `level` is how many arrays and objects are around it.
     fn value(&mut self, level: int) -> Json? {
@@ -67,7 +117,7 @@ struct Parser {
                 return Json.Object(members)
             }
             116u8 {
-                if !self.word4(114u8, 117u8, 101u8, 8u8) { return none }
+                if !self.word4(114u8, 117u8, 101u8) { return none }
                 return Json.Bool(true)
             }
             102u8 {
@@ -75,7 +125,7 @@ struct Parser {
                 return Json.Bool(false)
             }
             110u8 {
-                if !self.word4(117u8, 108u8, 108u8, 10u8) { return none }
+                if !self.word4(117u8, 108u8, 108u8) { return none }
                 return Json.Null
             }
             _ {
@@ -87,6 +137,474 @@ struct Parser {
             }
         }
     }
+
+    // ---- What the code for a type calls ----
+    // A large program is built in several files. Each file gets its own copy of a short function, so the ones that
+    // are called for each value are short: what is rare is in a function of its own.
+
+    /// Reads the bracket at the start of an array or object. `level` is how many are around it.
+    fn open(&mut self from what, bracket: u8, level: int, what: &str) -> bool {
+        if self.next_byte() != bracket || level >= 128 { return self.not_open(bracket, what) }
+        self.at += 1
+        return true
+    }
+
+    fn not_open(&mut self from what, bracket: u8, what: &str) -> bool {
+        if (self.text.byte(self.at) else 0u8) == bracket {
+            self.record_error(self.at, 7u8)
+        } else {
+            self.expected(what)
+        }
+        return false
+    }
+
+    /// Goes over `wanted`, if the text goes on with exactly that.
+    // lint: allow(unused-function)
+    fn goes_on(&mut self, wanted: &str) -> bool {
+        let end = self.at + wanted.len()
+        if !is_there(self.text, self.at, end, wanted) { return false }
+        self.name_at = self.at
+        self.at = end
+        return true
+    }
+
+    /// Goes to the next item of an array. False after the last one.
+    fn more(&mut self, is_first: bool) -> bool? {
+        let b = self.next_byte()
+        if is_first || b != 44u8 { return self.first_or_last(b, is_first) }
+        self.at += 1
+        return true
+    }
+
+    fn first_or_last(&mut self, b: u8, is_first: bool) -> bool? {
+        if b == 93u8 {
+            self.at += 1
+            return false
+        }
+        if is_first { return true }
+        self.record_error(self.at, 3u8)
+        return none
+    }
+
+    /// The next name in an object, and goes to its value. `none` after the last one, or after a mistake.
+    fn name(&mut self, is_first: bool) -> &str? from self {
+        let mut b = self.next_byte()
+        if b == 125u8 {
+            self.at += 1
+            return none
+        }
+        if !is_first {
+            if b != 44u8 {
+                self.record_error(self.at, 6u8)
+                return none
+            }
+            self.at += 1
+            b = self.next_byte()
+        }
+        if b != 34u8 {
+            self.record_error(self.at, 4u8)
+            return none
+        }
+        self.name_at = self.at
+        let text = self.text
+        let start = self.at + 1
+        let end = plain_end(text, start)
+        let is_plain = (text.byte(end) else 0u8) == 34u8
+        if is_plain {
+            self.at = end + 1
+        } else {
+            self.name_copy = self.quoted() else { return none }
+        }
+        if self.next_byte() != 58u8 {
+            self.record_error(self.at, 5u8)
+            return none
+        }
+        self.at += 1
+        if is_plain { return text[start..end] }
+        return &self.name_copy
+    }
+
+    /// Reads a whole number from `low` to `high`. `what` is the type, for the message.
+    // lint: allow(unused-function)
+    fn whole(&mut self from what, low: int, high: int, what: &str) -> int? {
+        let text = self.text
+        let b = self.next_byte()
+        let is_negative = b == 45u8
+        let start = is_negative ? self.at + 1 : self.at
+        let mut i = start
+        let mut acc = 0u64
+        while true {
+            let digit = (text.byte(i) else { break }).wrapping_sub(48u8)
+            if digit > 9u8 { break }
+            acc = acc.wrapping_mul(10u64).wrapping_add(digit as u64)
+            i += 1
+        }
+        let count = i - start
+        let next = text.byte(i) else 0u8
+        let starts_with_0 = count > 1 && (text.byte(start) else 0u8) == 48u8
+        if count > 0 &&
+            count <= 19 && // this always fits into a `u64`
+            next != 46u8 &&
+            next != 101u8 &&
+            next != 69u8 &&
+            !starts_with_0
+        {
+            let most = is_negative ? 0u64.wrapping_sub(low as u64) : high as u64
+            if acc <= most {
+                self.at = i
+                return (is_negative ? 0u64.wrapping_sub(acc) : acc) as int
+            }
+        }
+        let exact = self.exact_whole(what) else { return none }
+        if exact.is_negative {
+            // `low` may be the smallest `int`, which has no counterpart above 0.
+            if exact.size == 0u128 { return 0 }
+            if low < 0 && exact.size <= (-(low + 1)) as u128 + 1u128 {
+                return -((exact.size - 1u128) as int) - 1
+            }
+        } else if exact.size <= high as u128 {
+            return exact.size as int
+        }
+        self.wrong(exact.at, 20u8, what)
+        return none
+    }
+
+    /// The same for a type that has numbers above the largest `int`, but not below 0.
+    // lint: allow(unused-function)
+    fn natural(&mut self from what, high: u64, what: &str) -> u64? {
+        let text = self.text
+        let b = self.next_byte()
+        let start = self.at
+        let mut i = start
+        let mut acc = 0u64
+        while true {
+            let digit = (text.byte(i) else { break }).wrapping_sub(48u8)
+            if digit > 9u8 { break }
+            acc = acc.wrapping_mul(10u64).wrapping_add(digit as u64)
+            i += 1
+        }
+        let count = i - start
+        let next = text.byte(i) else 0u8
+        // With 20 digits, a number that is too large for a `u64` starts with a 2 or more, or `acc` is small.
+        if count > 0 &&
+            (count <= 19 || count == 20 && b == 49u8 && acc >= 10000000000000000000u64) &&
+            next != 46u8 &&
+            next != 101u8 &&
+            next != 69u8 &&
+            (count == 1 || b != 48u8)
+        {
+            self.at = i
+            return acc
+        }
+        let exact = self.exact_whole(what) else { return none }
+        if exact.size <= high as u128 && (!exact.is_negative || exact.size == 0u128) {
+            return exact.size as u64
+        }
+        self.wrong(exact.at, 20u8, what)
+        return none
+    }
+
+    /// The same for `u128`.
+    // lint: allow(unused-function)
+    fn large_natural(&mut self from what, what: &str) -> u128? {
+        let exact = self.exact_whole(what) else { return none }
+        if !exact.is_negative || exact.size == 0u128 { return exact.size }
+        self.wrong(exact.at, 20u8, what)
+        return none
+    }
+
+    /// The same for `i128`.
+    // lint: allow(unused-function)
+    fn large_whole(&mut self from what, what: &str) -> i128? {
+        let exact = self.exact_whole(what) else { return none }
+        if exact.size <= i128.max as u128 {
+            let size = exact.size as i128
+            return exact.is_negative ? -size : size
+        }
+        if exact.is_negative && exact.size == i128.max as u128 + 1u128 { return i128.min }
+        self.wrong(exact.at, 20u8, what)
+        return none
+    }
+
+    /// Reads any number that is whole, also `7.0` and `1e3`, without rounding it.
+    fn exact_whole(&mut self from what, what: &str) -> Exact? {
+        let text = self.text
+        let b = self.next_byte()
+        if b != 45u8 && (b < 48u8 || b > 57u8) {
+            self.expected("a number")
+            return none
+        }
+        let start = self.at
+        let end = self.number_end() else { return none }
+        let mut power = 0
+        let mut last = end
+        for i in start..end {
+            if (text.byte(i) else 0u8) | 32u8 == 101u8 {
+                last = i
+                let digits_at = (text.byte(i + 1) else 0u8) < 48u8 ? i + 2 : i + 1
+                for k in digits_at..end {
+                    // Far more than any text has digits.
+                    if power < 100000000000 {
+                        power = power * 10 + ((text.byte(k) else 48u8) - 48u8) as int
+                    }
+                }
+                if (text.byte(i + 1) else 0u8) == 45u8 { power = -power }
+                break
+            }
+        }
+        // How many of the digits are before the point once `power` has moved it.
+        let mut before = power
+        let first = b == 45u8 ? start + 1 : start
+        for i in first..last {
+            if (text.byte(i) else 0u8) == 46u8 { break }
+            before += 1
+        }
+        let mut size = 0u128
+        for i in first..last {
+            let digit = (text.byte(i) else 0u8).wrapping_sub(48u8)
+            if digit > 9u8 { continue }
+            if before <= 0 {
+                if digit > 0u8 {
+                    self.wrong(start, 21u8, what)
+                    return none
+                }
+                continue
+            }
+            before -= 1
+            size = self.with_digit(size, digit as u128, start, what) else { return none }
+        }
+        while before > 0 && size > 0u128 {
+            before -= 1
+            size = self.with_digit(size, 0u128, start, what) else { return none }
+        }
+        return Exact(is_negative: b == 45u8, size: size, at: start)
+    }
+
+    fn with_digit(&mut self from what, size: u128, digit: u128, start: usize, what: &str) -> u128? {
+        let most = 34028236692093846346337460743176821145u128
+        if size > most || size == most && digit > 5u128 {
+            self.wrong(start, 20u8, what)
+            return none
+        }
+        return size * 10u128 + digit
+    }
+
+    /// Goes over a number, and returns where it ends. The parser has to be at its first character.
+    fn number_end(&mut self) -> usize? {
+        let text = self.text
+        let mut i = self.at
+        if (text.byte(i) else 0u8) == 45u8 { i += 1 }
+        let first = text.byte(i) else 0u8
+        let digits_at = i
+        i = self.digits_end(i) else { return none }
+        if first == 48u8 && i > digits_at + 1 {
+            self.record_error(digits_at + 1, 11u8)
+            return none
+        }
+        if (text.byte(i) else 0u8) == 46u8 { i = self.digits_end(i + 1) else { return none } }
+        if (text.byte(i) else 0u8) | 32u8 == 101u8 {
+            let sign = text.byte(i + 1) else 0u8
+            i = self.digits_end(sign == 43u8 || sign == 45u8 ? i + 2 : i + 1) else { return none }
+        }
+        self.at = i
+        return i
+    }
+
+    /// Where the digits that start at `from` end. There has to be at least one.
+    fn digits_end(&mut self, from: usize) -> usize? {
+        let mut i = from
+        while true {
+            let b = self.text.byte(i) else { break }
+            if b < 48u8 || b > 57u8 { break }
+            i += 1
+        }
+        if i > from { return i }
+        self.record_error(i, 12u8)
+        return none
+    }
+
+    fn float(&mut self) -> float? {
+        let b = self.next_byte()
+        if b != 45u8 && (b < 48u8 || b > 57u8) {
+            self.expected("a number")
+            return none
+        }
+        let text = self.text
+        let start = self.at
+        let mut i = b == 45u8 ? start + 1 : start
+        let digits_at = i
+        let mut acc = 0u64
+        while true {
+            let digit = (text.byte(i) else { break }).wrapping_sub(48u8)
+            if digit > 9u8 { break }
+            acc = acc.wrapping_mul(10u64).wrapping_add(digit as u64)
+            i += 1
+        }
+        let whole = i - digits_at
+        if whole == 0 {
+            self.record_error(i, 12u8)
+            return none
+        }
+        if whole > 1 && (text.byte(digits_at) else 0u8) == 48u8 {
+            self.record_error(digits_at + 1, 11u8)
+            return none
+        }
+        return self.rest_of_float(start, i, acc, whole)
+    }
+
+    // lint: allow(unused-function)
+    fn float32(&mut self) -> f32? {
+        self.next_byte()
+        let start = self.at
+        let value = self.float() else { return none }
+        let small = closest_f32(self.text[start..self.at], value)
+        if !small.is_finite() {
+            self.wrong(start, 20u8, "an f32")
+            return none
+        }
+        return small
+    }
+
+    /// Reads one character, written as text.
+    // lint: allow(unused-function)
+    fn character(&mut self) -> char? {
+        self.next_byte()
+        let start = self.at
+        let text = self.written() else { return none }
+        let mut found: char? = none
+        for c in &text {
+            if found != none {
+                self.record_error(start, 24u8)
+                return none
+            }
+            found = c
+        }
+        if found == none { self.record_error(start, 24u8) }
+        return found
+    }
+
+    // lint: allow(unused-function)
+    fn truth(&mut self) -> bool? {
+        let b = self.next_byte()
+        if b == 116u8 { return self.word4(114u8, 117u8, 101u8) ? true : none }
+        if b == 102u8 { return self.word_false() ? false : none }
+        self.expected("`true` or `false`")
+        return none
+    }
+
+    fn written(&mut self) -> str? {
+        if self.next_byte() != 34u8 {
+            self.expected("text")
+            return none
+        }
+        return self.quoted()
+    }
+
+    /// Goes over a value that no field wants. It still has to be JSON.
+    fn skip(&mut self, level: int) -> bool {
+        let b = self.next_byte()
+        when b {
+            34u8 { return self.skip_text() }
+            116u8 { return self.word4(114u8, 117u8, 101u8) }
+            102u8 { return self.word_false() }
+            110u8 { return self.word4(117u8, 108u8, 108u8) }
+            91u8 {
+                if !self.open(91u8, level, "") { return false }
+                let mut is_first = true
+                while self.more(is_first) else { return false } {
+                    if !self.skip(level + 1) { return false }
+                    is_first = false
+                }
+                return true
+            }
+            123u8 {
+                if !self.open(123u8, level, "") { return false }
+                let mut is_first = true
+                while true {
+                    if self.name(is_first) == none { return self.err_code == 0u8 }
+                    if !self.skip(level + 1) { return false }
+                    is_first = false
+                }
+            }
+            _ {
+                if b != 45u8 && (b < 48u8 || b > 57u8) {
+                    self.record_error(self.at, 2u8)
+                    return false
+                }
+                return self.number_end() != none
+            }
+        }
+    }
+
+    fn skip_text(&mut self) -> bool {
+        self.at += 1
+        while true {
+            self.at = plain_end(self.text, self.at)
+            let b = self.text.byte(self.at) else {
+                self.record_error(self.at, 14u8)
+                return false
+            }
+            if b == 34u8 { break }
+            if b < 32u8 {
+                self.record_error(self.at, 15u8)
+                return false
+            }
+            if self.escape() == none { return false }
+        }
+        self.at += 1
+        return true
+    }
+
+    /// The end of the whole text.
+    // lint: allow(unused-function)
+    fn is_done(&mut self) -> bool {
+        self.next_byte()
+        if self.at == self.text.len() { return true }
+        self.record_error(self.at, 1u8)
+        return false
+    }
+
+    fn expected(&mut self from what, what: &str) { self.wrong(self.at, 25u8, what) }
+
+    /// The object at `start` ended without some of its members. They have a 1 in `gone`, and `names` has the names
+    /// of all, each on its own line.
+    // lint: allow(unused-function)
+    fn missing(&mut self from names, start: usize, gone: u64, names: &str) {
+        let mut rest = gone
+        for name in names.split("\n") {
+            if rest & 1u64 != 0u64 {
+                self.wrong(start, 22u8, name)
+                return
+            }
+            rest >>= 1u64
+        }
+    }
+
+    /// The same for fields that have `Omit`.
+    // lint: allow(unused-function)
+    fn missing_omitted(&mut self from names, start: usize, gone: u64, names: &str) {
+        self.missing(start, gone, names)
+        self.err_code = 29u8
+    }
+
+    /// The mistake is in the value of a field with `Omit`, which starts at `at`. The message can't show that value.
+    // lint: allow(unused-function)
+    fn hide(&mut self, at: usize) { self.hidden = at }
+
+    /// The last name was there before.
+    // lint: allow(unused-function)
+    fn twice(&mut self) {
+        // `goes_on` starts at the comma.
+        if (self.text.byte(self.name_at) else 0u8) == 44u8 { self.name_at += 1 }
+        self.wrong(self.name_at, 23u8, "")
+    }
+
+    fn wrong(&mut self from what, at: usize, code: u8, what: &str) {
+        self.record_error(at, code)
+        self.err_what = what
+    }
+
+    // ---- Any value ----
 
     fn items(&mut self, level: int) -> [Json]? {
         if level > 128 {
@@ -156,7 +674,7 @@ struct Parser {
         return members
     }
 
-    fn word4(&mut self, b1: u8, b2: u8, b3: u8, err: u8) -> bool {
+    fn word4(&mut self, b1: u8, b2: u8, b3: u8) -> bool {
         let text = self.text
         let i = self.at
         if (i + 4 <= text.len() &&
@@ -166,18 +684,7 @@ struct Parser {
             self.at = i + 4
             return true
         }
-        self.at += 1
-        if (text.byte(self.at) else 0u8) == b1 {
-            self.at += 1
-            if (text.byte(self.at) else 0u8) == b2 {
-                self.at += 1
-                if (text.byte(self.at) else 0u8) == b3 {
-                    self.at += 1
-                    return true
-                }
-            }
-        }
-        self.record_error(self.at, err)
+        self.record_error(i, 2u8)
         return false
     }
 
@@ -192,21 +699,7 @@ struct Parser {
             self.at = i + 5
             return true
         }
-        self.at += 1
-        if (text.byte(self.at) else 0u8) == 97u8 {
-            self.at += 1
-            if (text.byte(self.at) else 0u8) == 108u8 {
-                self.at += 1
-                if (text.byte(self.at) else 0u8) == 115u8 {
-                    self.at += 1
-                    if (text.byte(self.at) else 0u8) == 101u8 {
-                        self.at += 1
-                        return true
-                    }
-                }
-            }
-        }
-        self.record_error(self.at, 9u8)
+        self.record_error(i, 2u8)
         return false
     }
 
@@ -247,7 +740,7 @@ struct Parser {
             self.record_error(i, 12u8)
             return none
         }
-        let mut digits = i - digits_at
+        let digits = i - digits_at
         let b = text.byte(i) else 0u8
         if b != 46u8 && b != 101u8 && b != 69u8 {
             self.at = i
@@ -260,9 +753,25 @@ struct Parser {
             if neg && digits == 19 && acc == 9223372036854775808u64 { return Json.Int(int.min) }
             return Json.BigInt(BigInt(digits: text[start..i].copy()))
         }
+        let v = self.rest_of_float(start, i, acc, digits) else { return none }
+        return Json.Num(v)
+    }
+
+    /// Reads the rest of a number, after its `digits` whole digits, which end at `end`. `acc` is what they are.
+    fn rest_of_float(
+        &mut self,
+        start: usize,
+        end: usize,
+        whole: u64,
+        whole_digits: usize,
+    ) -> float? {
+        let text = self.text
+        let mut i = end
+        let mut acc = whole
+        let mut digits = whole_digits
         let mut frac_digits: usize = 0
         let mut has_exp = false
-        if b == 46u8 {
+        if (text.byte(i) else 0u8) == 46u8 {
             i += 1
             let f0 = text.byte(i) else 0u8
             if f0 < 48u8 || f0 > 57u8 {
@@ -301,73 +810,68 @@ struct Parser {
         // A float holds both of these exactly, so the division gives the nearest float.
         if !has_exp && digits <= 19 && acc <= 9007199254740992u64 && frac_digits <= 15 {
             let v = (acc as float) / pow10(frac_digits)
-            return Json.Num(neg ? -v : v)
+            return (text.byte(start) else 0u8) == 45u8 ? -v : v
         }
         let v = text[start..i].parse_float() else {
             self.record_error(start, 13u8)
             return none
         }
-        return Json.Num(v)
+        return v
     }
 
     /// Reads text in double quotes.
     fn quoted(&mut self) -> str? {
         let text = self.text
         let start = self.at + 1
-        let mut i = start
-        while true {
-            let b = text.byte(i) else {
-                self.record_error(i, 14u8)
-                return none
-            }
-            if b >= 32u8 && b != 34u8 && b != 92u8 {
-                i += 1
-                continue
-            }
-            if b == 34u8 {
-                self.at = i + 1
-                if i == start { return str("") }
-                return text[start..i].copy()
-            }
-            if b == 92u8 { return self.quoted_escaped(start, i) }
-            self.record_error(i, 15u8)
+        let end = plain_end(text, start)
+        let b = text.byte(end) else {
+            self.record_error(end, 14u8)
             return none
         }
+        if b == 34u8 {
+            self.at = end + 1
+            if end == start { return str("") }
+            return text[start..end].copy()
+        }
+        if b == 92u8 { return self.quoted_escaped(start, end) }
+        self.record_error(end, 15u8)
+        return none
     }
 
     fn quoted_escaped(&mut self, first_start: usize, first_escape: usize) -> str? {
         let text = self.text
-        let mut out = first_escape > first_start ? text[first_start..first_escape].copy() : str("")
+        // The text is made in one that is used again, so the result only gets as much memory as it has bytes.
+        let mut out = self.spare.pop() else str("")
+        out.push_str(text[first_start..first_escape])
         self.at = first_escape
         let first_char = self.escape() else { return none }
         out.push(first_char)
-        let mut start = self.at
-        let mut i = start
         while true {
-            let b = text.byte(i) else {
-                self.record_error(i, 14u8)
+            let start = self.at
+            let end = plain_end(text, start)
+            let b = text.byte(end) else {
+                self.record_error(end, 14u8)
                 return none
             }
-            if b >= 32u8 && b != 34u8 && b != 92u8 {
-                i += 1
-                continue
+            if b < 32u8 {
+                self.record_error(end, 15u8)
+                return none
             }
+            if end > start { out.push_str(text[start..end]) }
             if b == 34u8 {
-                if i > start { out.push_str(text[start..i]) }
-                self.at = i + 1
-                return out
+                self.at = end + 1
+                // A long one isn't copied, because that needs the memory twice.
+                if out.len() > 4096 { return out }
+                let made = take_copy(&mut out)
+                self.spare.push(out)
+                return made
             }
-            if b == 92u8 {
-                if i > start { out.push_str(text[start..i]) }
-                self.at = i
+            self.at = end
+            // Often there are several in a row.
+            while (text.byte(self.at) else 0u8) == 92u8 {
                 let ch = self.escape() else { return none }
                 out.push(ch)
-                start = self.at
-                i = start
-                continue
             }
-            self.record_error(i, 15u8)
-            return none
         }
     }
 
@@ -426,33 +930,30 @@ struct Parser {
     }
 
     fn four_digits(&mut self) -> u32? {
-        let text = self.text
+        let start = self.at
         let mut code = 0u32
-        for _ in 0..4 {
-            let b = text.byte(self.at) else {
-                self.record_error(self.at, 19u8)
-                return none
-            }
-            let digit = if b >= 48u8 && b <= 57u8 {
-                b - 48u8
-            } else if b >= 97u8 && b <= 102u8 {
-                b - 87u8
-            } else if b >= 65u8 && b <= 70u8 {
-                b - 55u8
-            } else {
-                self.record_error(self.at, 19u8)
-                return none
-            }
-            code = code * 16 + digit as u32
-            self.at += 1
+        let mut all = 0u8
+        for i in 0usize..4 {
+            let value = hex_value(self.text.byte(start + i) else 0u8)
+            code = code << 4 | value as u32
+            all = all | value
         }
-        return code
+        self.at = start + 4
+        if all <= 15u8 { return code }
+        self.at = start
+        while hex_value(self.text.byte(self.at) else 0u8) <= 15u8 { self.at += 1 }
+        self.record_error(self.at, 19u8)
+        return none
     }
-
-    fn skip_spaces(&mut self) { self.next_byte() }
 
     /// Advances past JSON whitespace and returns the next byte, or 0 at the end of input.
     fn next_byte(&mut self) -> u8 {
+        let b = self.text.byte(self.at) else { return 0u8 }
+        if b > 32u8 { return b }
+        return self.after_spaces()
+    }
+
+    fn after_spaces(&mut self) -> u8 {
         let text = self.text
         let mut i = self.at
         while true {
@@ -477,47 +978,49 @@ struct Parser {
         self.err_code = code
     }
 
+    /// The error for a text that was read into a `Json`: it can only be wrong JSON.
+    // lint: allow(unused-function)
+    fn json_error(&self) -> ParseError {
+        return syntax_error(self.text, self.err_at, self.err_code)
+    }
+
     fn make_error(&self) -> ParseError {
-        let at = self.err_at
-        let mut line = 1
-        let mut column = 1
-        for i in 0..at {
-            let b = self.text.byte(i) else 0u8
-            if b == 10u8 {
-                line += 1
-                column = 1
-            } else if (b & 0xc0u8) != 0x80u8 {
-                column += 1
-            }
-        }
-        let message = error_message(self.err_code)
-        let end = at == self.text.len() ? ", but the text ended" : ""
-        return ParseError(message: f"{message}{end}", line: line, column: column)
+        return error_at(self.text, self.err_at, self.err_code, self.err_what)
+    }
+
+    /// The same for a type that has fields with `Omit`.
+    // lint: allow(unused-function)
+    fn error_without_values(&self) -> ParseError {
+        return error_with_omitted(self.text, self.err_at, self.err_code, self.err_what, self.hidden)
     }
 }
 
-fn error_message(code: u8) -> &str {
-    when code {
-        1u8 { return "expected nothing after the value" }
-        2u8 { return "expected a value" }
-        3u8 { return "expected `,` or `]`" }
-        4u8 { return "expected a name in double quotes" }
-        5u8 { return "expected `:`" }
-        6u8 { return "expected `,` or `}`" }
-        7u8 { return "more than 128 arrays and objects inside each other" }
-        8u8 { return "expected `true`" }
-        9u8 { return "expected `false`" }
-        10u8 { return "expected `null`" }
-        11u8 { return "a number can't start with `0`" }
-        12u8 { return "expected a digit" }
-        13u8 { return "this number is too large" }
-        14u8 { return "expected `\"`" }
-        15u8 { return "a control character in text has to be written as an escape such as `\\n`" }
-        16u8 { return "this is not a character" }
-        17u8 { return "this escape is only half of a character" }
-        18u8 { return "expected one of `\"\\/bfnrtu` after the backslash" }
-        _ { return "expected four digits or letters from `a` to `f` after `\\u`" }
+/// The whole number that is written as a name, for the key of a map. There is only one way to write each number.
+// lint: allow(unused-function)
+fn whole_name(name: &str, low: i128, high: i128) -> i128? {
+    let is_negative = name.starts_with("-")
+    let digits = is_negative ? name[1..name.len()] : name
+    if digits.is_empty() ||
+        digits.len() > 20 ||
+        digits.starts_with("0") && (is_negative || digits.len() > 1)
+    {
+        return none
     }
+    let mut size = 0i128
+    for i in 0..digits.len() {
+        let digit = (digits.byte(i) else 0u8).wrapping_sub(48u8)
+        if digit > 9u8 { return none }
+        size = size * 10i128 + digit as i128
+    }
+    let value = is_negative ? -size : size
+    return value >= low && value <= high ? value : none
+}
+
+/// A whole number, and where it starts in the text.
+struct Exact {
+    is_negative: bool
+    size: u128
+    at: usize
 }
 
 fn pow10(n: usize) -> float {

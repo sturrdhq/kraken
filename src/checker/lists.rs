@@ -103,7 +103,7 @@ impl<'a> FnChecker<'a> {
             self.report(found.with_code("read-only-borrow"));
         }
         if let Some(p) = &place {
-            self.check_place_not_locked(p, true, "make room in", span);
+            self.check_place_not_locked(p, true, "reserve room in", span);
         }
         if args.len() != 1 || args[0].name.is_some() {
             self.error("`.reserve(n)` expects 1 positional argument", span);

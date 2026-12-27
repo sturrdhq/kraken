@@ -214,6 +214,9 @@ impl<'a> FnChecker<'a> {
                 ..ExprInfo::error()
             };
             let targets = self.reachable_mut_targets(&info);
+            // No program is known that needs this line: without it, the next one also refused all that we tried.
+            // The proof has the same rule for a `close` as for a call.
+            self.can_be_moved_in(&targets);
             self.share_borrows_between("", ty, &info, &targets, Span::default());
         }
         self.closing_now = outer;

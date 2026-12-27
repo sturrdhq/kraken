@@ -174,6 +174,7 @@ impl<'a> FnChecker<'a> {
             // used any longer than the value.
             in_new: u8::from(self.registry.closing_of(&info.ty).changes()),
             new_value: Some(Rc::new(NewValue { ty: info.ty.clone(), depth: self.block_depth + 1 })),
+            held_in: None,
             // Nothing else can point at it, so it needs no lock.
             mutable: false,
             span,
@@ -812,6 +813,7 @@ impl<'a> FnChecker<'a> {
                         came_in: None,
                         in_new: 0,
                         new_value: None,
+                        held_in: None,
                         mutable,
                         span,
                     },
@@ -832,6 +834,7 @@ impl<'a> FnChecker<'a> {
                         came_in: None,
                         in_new: 0,
                         new_value: None,
+                        held_in: None,
                         mutable,
                         span,
                     },
@@ -859,6 +862,7 @@ impl<'a> FnChecker<'a> {
                         came_in: None,
                         in_new: 0,
                         new_value: None,
+                        held_in: None,
                         mutable,
                         span,
                     },
@@ -957,16 +961,18 @@ impl<'a> FnChecker<'a> {
             }
             return out;
         }
+        let var = &self.vars[b.target];
+        let is_there = |e: &&BorrowEntry| paths_overlap(e.path_in(&var.ty), b.path_in_target());
         // Nothing can be changed through a `&`, whatever pointers are kept behind it.
-        let held = self.vars[b.target].holds_borrows.iter();
-        let seen = held.map(|e| BorrowEntry { mutable: e.mutable && b.mutable, ..e.kept() });
+        let held = var.holds_borrows.iter().filter(is_there);
+        let seen = held.map(|e| BorrowEntry { held_in: None, mutable: e.mutable && b.mutable, ..e.kept() });
         seen.collect()
     }
 
     /// The caller's data one pointer further in than `b`, or `None` if `b` holds no pointers.
     pub(super) fn stand_in_content(&self, param: usize, b: &BorrowEntry) -> Option<BorrowEntry> {
         // `came_in` is about the pointer to `b`, and not about the ones kept there.
-        let mut further = BorrowEntry { deep: true, came_in: None, ..b.clone() };
+        let mut further = BorrowEntry { deep: true, came_in: None, held_in: None, ..b.clone() };
         if hops(&b.fields) >= MAX_HOPS {
             return Some(further);
         }
@@ -1028,9 +1034,19 @@ impl<'a> FnChecker<'a> {
         if var.move_state == MoveState::Available {
             return true;
         }
-        let found = self.moved_value(&var.name, &var.ty, var.move_state, span);
-        self.report(found);
+        let name = var.name.clone();
+        let found = self.moved_value(&name, &var.ty, var.move_state, span);
+        self.report_moved(&name, found);
         false
+    }
+
+    /// Reports that `name` moved away, but only once for each place. In a loop, one round can know that it did, and the
+    /// next one only that it may have.
+    fn report_moved(&mut self, name: &str, found: Diagnostic) {
+        let ways = [format!("`{name}` was already moved"), format!("`{name}` may have already been moved")];
+        if !ways.iter().any(|way| *way != found.message && self.same_error(way, found.span).is_some()) {
+            self.report(found);
+        }
     }
 
     /// The error for using `name`, of the type `ty`, after it moved away.
@@ -1086,7 +1102,7 @@ impl<'a> FnChecker<'a> {
         let ty = self.type_of_part(*root, &part.path);
         if fields.starts_with(&part.path) {
             let found = self.moved_value(&moved, &ty, part.state, span);
-            self.report(found);
+            self.report_moved(&moved, found);
             return;
         }
         let (moved_at, was, label) = match part.state {
@@ -1258,6 +1274,7 @@ impl<'a> FnChecker<'a> {
                 came_in: None,
                 in_new: 0,
                 new_value: None,
+                held_in: None,
                 mutable: true,
                 span: Span::default(),
             });
@@ -1383,7 +1400,7 @@ fn action_words(action: &str, label: &str) -> (&'static str, String) {
         "match on" => ("matched here", "matching on"),
         "iterate over" => ("iterated over here", "iterating over"),
         "mutate" => ("modified here", "modifying"),
-        // `push into` is the method `push`.
+        // `push into` is the method `push`, and `reserve room in` is `reserve`.
         _ => {
             let method = action.split(' ').next().unwrap_or(action);
             return ("modified here", format!("calling `{label}.{method}`"));
