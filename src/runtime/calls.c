@@ -352,10 +352,14 @@ KR_LISTS void kr_calls_list(bool has_place, uintptr_t stack_end) {
 #if defined(KR_CLEANS_UP)
     _Unwind_Backtrace(kr_calls_step, &l);
 #elif defined(__GLIBC__)
-    /* Such a program has only one thread. As long as nothing writes to this, it needs no memory. */
-    static void* found[64 * 1024];
-    int count = backtrace(found, (int)(sizeof(found) / sizeof(found[0])));
+    /* Such a program has only one thread. Each function takes 16 bytes of the stack or more, so this is enough for
+     * 8 MB, as much as Linux usually gives. As long as nothing writes to this, it needs no memory. */
+    static void* found[512 * 1024];
+    const int most = (int)(sizeof(found) / sizeof(found[0]));
+    int count = backtrace(found, most);
     for (int i = 0; i < count; i++) (void)kr_calls_at(&l, (uintptr_t)found[i], true);
+    /* The rest is missing. */
+    if (count == most) kr_calls_add(&l, (KrCall){.name = 0});
 #endif
     kr_calls_finish(&l);
 }
