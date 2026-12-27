@@ -72,8 +72,8 @@ fn main() {
 
 - **What is `pub` needs `pub` types.** Here, `area` has a `Box` in it, so `Box` is `pub` too. All fields of such a struct can be used everywhere.
 - **A pointer to a `pub` struct** can also be in a `pub` function or field of Kraken: `*mut shapes.Box`. No other C pointer can.
-- **A block can use a struct of another file:** `fn draw(box: *shapes.Box)`. `clang` checks that both headers mean the same struct.
-- **One name for a struct and a function**, such as `struct stat` and `stat()`, needs two modules, one for each.
+- **A block can use a struct of another file:** `fn draw(box: *shapes.Box)`. If the header here has this struct too, `clang` compares the two.
+- **One name for a struct and a function**, such as `struct stat` and `stat()`, needs two files. If one of them is `pub`, it needs two modules.
 
 Often a small Kraken module around the library is better than `pub`. It can hide the pointers, [close what C has made](#close-a-c-value), and take a `&str` instead of a C text.
 
