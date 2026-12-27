@@ -23,6 +23,26 @@ pub struct Guard {
     pub parts: Option<Vec<DropPart>>,
 }
 
+/// The values in `f` that change in place, like a list that grows. All others are only set as a whole.
+pub fn changed_in_place(f: &IrFunction) -> HashSet<LocalId> {
+    let place = |inst: &IrInst| match inst {
+        IrInst::StorePlace { place, .. }
+        | IrInst::AddrOf { place, mutable: true, .. }
+        | IrInst::UnwrapSomeRef { place, mutable: true, .. }
+        | IrInst::TakeOptional { place, .. }
+        | IrInst::ListPush { list: place, .. }
+        | IrInst::ListPop { list: place, .. }
+        | IrInst::ListChange { list: place, .. }
+        | IrInst::ListSwap { list: place, .. }
+        | IrInst::Reserve { object: place, .. }
+        | IrInst::ArraySwap { arr: place, .. }
+        | IrInst::MapSet { map: place, .. }
+        | IrInst::MapRemove { map: place, .. } => place.path_in_local().map(|(local, _)| local),
+        _ => None,
+    };
+    f.blocks.iter().flat_map(|block| &block.insts).filter_map(place).collect()
+}
+
 pub struct Crashes<'a> {
     registry: &'a TypeRegistry,
     check_overflow: bool,

@@ -2701,31 +2701,62 @@ impl<'a> CGenerator<'a> {
 
     /// Writes the guards of the function `f`, which close its values if the task crashes. The ones of
     /// values that can lose parts have a type of their own, which goes to `before`.
+    ///
+    /// Usually a guard copies its value, so that this can stay in registers. But then clang joins each part of each
+    /// value for every call that could crash. With 100 texts and 300 calls that took 7 seconds. So if there are many,
+    /// they stay in memory, where most of them would be anyway. Only the first ones that change in place don't, because
+    /// a loop that fills a list would get slower.
     fn guards_of(&mut self, f: &IrFunction, guards: &[Guard]) -> (String, String) {
+        const MANY: usize = 32;
+        let changed = if guards.len() > MANY { crate::crashes::changed_in_place(f) } else { HashSet::new() };
+        let mut in_registers = 0;
+        let lost = "KR_UNUSED static __attribute__((noinline, cold, nothrow)) void kr_lost_";
         let cname = c_fn_name(&f.name);
         let mut inside = String::new();
+        let mut in_memory = BTreeSet::new();
         let body = std::mem::take(&mut self.out);
         for Guard { local, flag, parts } in guards {
+            let change = changed.contains(local) && in_registers < MANY;
+            in_registers += usize::from(change);
+            let stays = guards.len() > MANY && !change;
             let (ty, ct) = (&f.locals[*local].ty, self.c_type(&f.locals[*local].ty));
             let Some(parts) = parts else {
                 let m = self.mangle(ty);
-                writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{m}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
+                let mut close = m.clone();
+                if stays && let Some(drop) = self.emit_drop_call(ty, "&lost") {
+                    close = format!("{cname}_{m}");
+                    if in_memory.insert(m.clone()) {
+                        writeln!(
+                            self.out,
+                            "{lost}{close}(const {ct}* v) {{ {ct} lost = *v; {drop}; }}\n\
+                             KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{close}(KrGuard_{m}* g) {{\n\
+                             \x20   if (KR_UNLIKELY(*g->on)) kr_lost_{close}(g->v);\n\
+                             }}"
+                        )
+                        .unwrap();
+                    }
+                }
+                writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{close}))) KrGuard_{m} g{local} = {{ &v{local}, &v{flag} }};").unwrap();
                 continue;
             };
             let gone: BTreeSet<LocalId> = parts.iter().flat_map(|part| &part.unless).copied().collect();
             let name = format!("{cname}_{local}");
             let fields: String = gone.iter().map(|id| format!(" const bool* v{id};")).collect();
-            let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
-            write!(
-                self.out,
-                "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};\n\
-                 KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{\n\
-                 \x20   if (KR_LIKELY(!*g->on)) return;\n\
-                 \x20   {ct} v{local} = *g->v;{copies}\n"
-            )
-            .unwrap();
+            writeln!(self.out, "typedef struct {{ const {ct}* v; const bool* on;{fields} }} KrGuard_{name};").unwrap();
+            let head = format!("KR_UNUSED static inline __attribute__((always_inline)) void kr_guard_{name}(KrGuard_{name}* g) {{");
+            if stays {
+                let flags: String = gone.iter().map(|id| format!(", const bool v{id}")).collect();
+                writeln!(self.out, "{lost}{name}(const {ct}* v{flags}) {{\n    {ct} v{local} = *v;").unwrap();
+            } else {
+                let copies: String = gone.iter().map(|id| format!(" const bool v{id} = *g->v{id};")).collect();
+                writeln!(self.out, "{head}\n    if (KR_LIKELY(!*g->on)) return;\n    {ct} v{local} = *g->v;{copies}").unwrap();
+            }
             self.emit_inst(f, &IrInst::DropParts { flag: None, parts: parts.clone() });
             self.out.push_str("}\n");
+            if stays {
+                let flags: String = gone.iter().map(|id| format!(", *g->v{id}")).collect();
+                writeln!(self.out, "{head}\n    if (KR_UNLIKELY(*g->on)) kr_lost_{name}(g->v{flags});\n}}").unwrap();
+            }
             let addresses: String = gone.iter().map(|id| format!(", &v{id}")).collect();
             writeln!(inside, "    KR_UNUSED __attribute__((cleanup(kr_guard_{name}))) KrGuard_{name} g{local} = {{ &v{local}, &v{flag}{addresses} }};").unwrap();
         }
