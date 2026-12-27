@@ -248,7 +248,17 @@ pub fn load_all(path: &Path, unsaved: &Unsaved) -> io::Result<Project> {
     Ok(loader.finish())
 }
 
-/// All files of the libraries from git, without a program that uses them. The first file is an empty one.
+/// Reads the same files as `load_all`, and then all files of the libraries.
+pub fn load_with_libraries(path: &Path, unsaved: &Unsaved) -> io::Result<Project> {
+    let mut loader = start(path, unsaved)?;
+    loader.follow_imports();
+    loader.add_the_rest();
+    loader.look_for_libraries();
+    loader.add_libraries(|_| true);
+    Ok(loader.finish())
+}
+
+/// All files of the ones from git, without a program that uses them. The first file is an empty one.
 pub fn load_libraries(libraries: Vec<Library>) -> Project {
     let unsaved = Unsaved::new();
     let mut loader = Loader::new(&unsaved);
@@ -257,16 +267,8 @@ pub fn load_libraries(libraries: Vec<Library>) -> Project {
     let opened = loader.parse(PathBuf::new(), String::new(), 0);
     loader.project.files.push(opened);
     loader.add_module(Place::of_project(String::new()), Vec::new());
-    for library in 0..loader.project.libraries.len() {
-        let Library { folder, texts, release: Some(_), .. } = &loader.project.libraries[library] else { continue };
-        let top = folder.join(manifest::SOURCES);
-        let folders: BTreeSet<PathBuf> = texts.keys().filter_map(|path| path.parent()).map(Path::to_path_buf).collect();
-        for folder in folders {
-            let files = loader.sources_in(&top.join(&folder));
-            let path = folder.to_string_lossy().into_owned();
-            loader.add_module(Place { home: Home::Library(library), path }, files);
-        }
-    }
+    // Somebody can still be working on one in a folder.
+    loader.add_libraries(|library| library.release.is_some());
     loader.finish()
 }
 
@@ -1149,6 +1151,24 @@ impl Loader<'_> {
     }
 
     // --- everything below the top folder ---
+
+    /// Adds all files of the libraries that count.
+    fn add_libraries(&mut self, counts: impl Fn(&Library) -> bool) {
+        for library in 0..self.project.libraries.len() {
+            let Some(Library { folder, texts, .. }) = Some(&self.project.libraries[library]).filter(|library| counts(library)) else {
+                continue;
+            };
+            let top = folder.join(manifest::SOURCES);
+            let folders: BTreeSet<PathBuf> = texts.keys().filter_map(|path| path.parent()).map(Path::to_path_buf).collect();
+            for folder in folders {
+                let place = Place { home: Home::Library(library), path: folder.to_string_lossy().into_owned() };
+                if !self.by_path.contains_key(&self.full_path(&place)) {
+                    let files = self.sources_in(&top.join(&folder));
+                    self.add_module(place, files);
+                }
+            }
+        }
+    }
 
     fn add_the_rest(&mut self) {
         let top = self.project.top.clone();

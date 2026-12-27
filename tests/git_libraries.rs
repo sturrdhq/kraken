@@ -1131,6 +1131,23 @@ fn a_lock_that_hides_what_a_library_can_reach() {
     }
 }
 
+/// The lock says nothing about folders, and they can need libraries from git themselves.
+#[test]
+fn folders_can_reach_everything() {
+    let computer = libraries_that_reach_things();
+    let needs = "[dependencies]\nnames = { git = \"github.com/ada/names\", version = \"1.1.0\" }\n";
+    computer.write("paint/kraken.toml", &format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{THIS}\"\n{needs}"));
+    computer.write("paint/src/p.kr", "import \"names\"\nimport \"std/os\"\npub fn red() -> int { return if os.env(\"NONE_OF_THESE\") == none { names.one() } else { 0 } }\n");
+    computer.write("paint/src/later/l.kr", "pub fn b() -> int { return \"not yet\" }\n");
+    computer.write("shop/src/main.kr", "import \"paint\"\nfn main() { print(paint.red()) }\n");
+    computer.kraken("add ../paint").has(&["added github.com/ada/names 1.1.0, which can reach files (std/fs, in src/n.kr:3:", "`import \"paint\"` leads to it"]);
+    assert_eq!(computer.lock().matches("uses = ").count(), 1);
+    computer.kraken("run").is("1\n");
+    computer.kraken("reach").says(&["paint/src/later/l.kr:1:28"]);
+    computer.write("paint/src/later/l.kr", "");
+    computer.kraken("reach").has(&["paint 1.0.0  files and environment variables", "names 1.1.0"]);
+}
+
 /// With a mistake in a library, nobody can say what it reaches.
 #[test]
 fn a_library_with_a_mistake() {
