@@ -28,6 +28,11 @@ int takes_flag(bool flag);
 int takes_rest(int count, ...);
 int takes_old();
 #define takes_macro(any) ((any) != 0)
+// It makes the function fit, whatever it is. And there is a function with nearly the same name.
+static inline void call_with(void (*f)(int), int n) { f(n); }
+static inline void casts2(void (*f)(int64_t), int n) { f(n); }
+#define casts(f, n) call_with((void (*)(int))(f), n)
+#define calls_twice(f, n) do { call_with(f, n); call_with(f, n); } while (0)
 
 // Finds a function by its address, as libraries do that can forget one.
 void keep(plain f);

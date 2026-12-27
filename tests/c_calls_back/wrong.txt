@@ -151,3 +151,17 @@ error: "calls.h" doesn't say which parameters `takes_macro` has
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
+error: "calls.h" doesn't say which parameters `casts` has
+  --> src/main.kr:24:8
+   |
+24 |     fn casts(f: fn(i64), n: i32)
+   |        ^^^^^
+   = note: one of them is a function that C calls, so its type has to be compared
+   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `calls_twice` is different in "calls.h"
+  --> src/main.kr:25:26
+   |
+25 |     fn calls_twice(f: fn(i64), n: i32)
+   |                          ^^^ C gives `int`
+

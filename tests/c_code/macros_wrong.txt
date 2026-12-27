@@ -1,0 +1,69 @@
+error: the macro `add_one` in "macros.h" has a result
+ --> src/main.kr:2:8
+  |
+2 |     fn add_one(n: i32)
+  |        ^^^^^^^ C gives `int`
+  = help: write `-> i32` behind the parameters
+
+error: the macro `say` in "macros.h" has no result
+ --> src/main.kr:3:23
+  |
+3 |     fn say(n: i32) -> i32
+  |                       ^^^
+  = help: leave out the `-> i32`
+
+error: the macro `say_value` in "macros.h" has no result
+ --> src/main.kr:4:29
+  |
+4 |     fn say_value(n: i32) -> i32
+  |                             ^^^
+  = help: leave out the `-> i32`
+
+error: the macro `leaves` in "macros.h" has a `return`
+ --> src/main.kr:5:8
+  |
+5 |     fn leaves(n: i32)
+  |        ^^^^^^
+  = note: it leaves the C function that uses the macro, so it can't be used in Kraken
+  = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: the macro `needs_more` in "macros.h" uses `not_in_any_header`, which isn't there
+ --> src/main.kr:6:8
+  |
+6 |     fn needs_more(n: i32)
+  |        ^^^^^^^^^^
+  = help: if another header has it, add an empty block for that one before it: `extern "C" from "stdio.h" {}`
+
+error: the macro `takes_two` in "macros.h" has another number of parameters
+ --> src/main.kr:7:8
+  |
+7 |     fn takes_two(n: i32)
+  |        ^^^^^^^^^
+
+error: the macro `say_hello` in "macros.h" has another number of parameters
+ --> src/main.kr:8:8
+  |
+8 |     fn say_hello(n: i32)
+  |        ^^^^^^^^^
+
+error: the macro `reads_field` in "macros.h" can't be used like this
+ --> src/main.kr:9:8
+  |
+9 |     fn reads_field(n: i32)
+  |        ^^^^^^^^^^^
+  = note: clang: member reference type 'int' is not a pointer
+
+error: the macro `other_names` in "macros.h" has no result
+  --> src/main.kr:10:31
+   |
+10 |     fn other_names(n: i32) -> i32
+   |                               ^^^
+   = help: leave out the `-> i32`
+
+error: C has no function `not_there` in "macros.h"
+  --> src/main.kr:11:8
+   |
+11 |     fn not_there(n: i32)
+   |        ^^^^^^^^^
+   = help: check its name, and which header the C documentation names for it
+

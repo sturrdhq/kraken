@@ -1,0 +1,16 @@
+extern "C" from "macros.h" {
+    fn add_one(n: i32)
+    fn say(n: i32) -> i32
+    fn say_value(n: i32) -> i32
+    fn leaves(n: i32)
+    fn needs_more(n: i32)
+    fn takes_two(n: i32)
+    fn say_hello(n: i32)
+    fn reads_field(n: i32)
+    fn other_names(n: i32) -> i32
+    fn not_there(n: i32)
+}
+
+fn main() {
+    say(1)
+}

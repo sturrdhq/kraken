@@ -21,6 +21,8 @@ extern "C" from "calls.h" {
     fn takes_flag(f: &fn()) -> i32
     fn takes_old(f: fn()) -> i32
     fn takes_macro(f: fn()) -> bool
+    fn casts(f: fn(i64), n: i32)
+    fn calls_twice(f: fn(i64), n: i32)
 }
 
 fn main() {}
