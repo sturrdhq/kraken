@@ -6,7 +6,7 @@ use super::*;
 use crate::analysis::{METHODS, On};
 use crate::diagnostics::suggest_similar;
 use crate::names::{IN_MODULE, module_of};
-use crate::types::{SigPlaces, TraitDef, built_in_members};
+use crate::types::{IntType, SigPlaces, TraitDef, built_in_members};
 
 /// A name that can be used, and where it is declared. Something built in has no place.
 pub(super) type Known<'n> = (&'n str, Span);
@@ -64,8 +64,11 @@ pub(super) fn listed(names: &[&str]) -> String {
     }
 }
 
-/// How to make two numbers fit together, if they are of different types.
+/// How to make two values fit together, if their types are different.
 pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
+    if a != b && a.behind_pointers() == b.behind_pointers() && a.behind_pointers().is_numeric() {
+        return Some("read the value behind the pointer with `*`");
+    }
     (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
 }
 
@@ -231,12 +234,13 @@ impl<'a> FnChecker<'a> {
         found.with_label(def.span, "the trait is defined here").with_help(help)
     }
 
-    /// The help for programs from before a channel had two ends, where `c.send(1)` was right.
-    pub(super) fn end_of_channel(&self, ty: &Type, channel: &Expr, method: &Ident) -> Option<String> {
+    /// The help for programs from before a change of the library, where this call was right. `CHANGELOG.md` has these
+    /// changes.
+    pub(super) fn form_since_change(&self, ty: &Type, object: &Expr, method: &Ident) -> Option<String> {
         if self.registry.declared_name(TypeRegistry::named(ty)?) != "std/sync::Channel" {
             return None;
         }
-        let channel = simple_place(channel).unwrap_or_else(|| "c".to_string());
+        let channel = simple_place(object).unwrap_or_else(|| "c".to_string());
         let name = &method.name;
         let form = match name.as_str() {
             "send" | "try_send" | "send_timeout" => format!("`{channel}.sender.{name}(...)`"),
@@ -558,6 +562,26 @@ impl<'a> FnChecker<'a> {
         found.with_some_help(help)
     }
 
+    /// The same as `form_since_change`, for a value that had the right type before the change.
+    fn type_since_change(&self, expected: &Type, actual: &Type, value: Option<&Expr>) -> Option<String> {
+        let declared = |ty| TypeRegistry::named(ty).map(|name| self.registry.declared_name(name));
+        let is_bytes = |ty: &Type| *ty.behind_pointers() == Type::List(Box::new(Type::Int(IntType::U8)));
+        let place = value.map(|value| value.behind_ref().unwrap_or(value)).and_then(simple_place);
+        let place = place.unwrap_or_else(|| "...".to_string());
+        match (declared(expected), declared(actual)) {
+            (Some("std/sync::Channel"), Some("std/sync::Sender" | "std/sync::Receiver")) => {
+                Some(format!("a channel has two ends now: the function can take `{actual}`"))
+            }
+            (Some("std/http::Body"), None) if is_bytes(actual) => {
+                Some(format!("many responses can share a body now: `Body.Bytes(content: {place})`"))
+            }
+            (None, Some("std/http::Body")) if is_bytes(expected) => {
+                Some(format!("many responses can share a body now: `{place}.bytes()`"))
+            }
+            _ => None,
+        }
+    }
+
     /// How to turn a value into one of the type that is expected, if there is a short way.
     fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
         if *expected == Type::Str && actual.ty == Type::StrView {
@@ -573,6 +597,9 @@ impl<'a> FnChecker<'a> {
         }
         if expected.is_numeric() && actual.ty.is_numeric() {
             return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if let Some(help) = self.type_since_change(expected, &actual.ty, value) {
+            return Some(help);
         }
         if is_json(&actual.ty) && json::problem(self.registry, expected, Way::Read, self.limits).is_none() {
             let help = "say the type where the text is read, and it becomes that: `let value: ";

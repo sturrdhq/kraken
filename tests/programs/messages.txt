@@ -1918,6 +1918,83 @@ fn main() {
 //>    |                              ^^^^^^^^^^^^
 //>    = help: a channel has two ends now: `all.jobs.receiver.recv_timeout(...)`
 
+=== the last step to a channel with two ends
+import { Channel, channel, spawn1 } from "std/sync"
+
+fn work(out: Channel[int]) { let _ = out.sender.send(1) }
+
+fn main() {
+    let c = channel[int](4)
+    spawn1(work, c.sender)
+}
+//> error: type mismatch: expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>  --> main.kr:7:18
+//>   |
+//> 7 |     spawn1(work, c.sender)
+//>   |                  ^^^^^^^^ expected `std/sync.Channel[i64]`, found `std/sync.Sender[i64]`
+//>   |
+//>  ::: <std>/sync/sync.kr:8:28
+//>   |
+//> 8 | pub fn spawn1[A](f: fn(A), arg: A) {}
+//>   |                            ------ parameter takes `std/sync.Channel[i64]`
+//>   = help: a channel has two ends now: the function can take `std/sync.Sender[i64]`
+
+=== a body from before many responses could share one
+import { Response, Status, to_text } from "std/http"
+
+fn main() {
+    let mut r = Response.text(Status.Ok, "a")
+    let bytes = "b".bytes().copy()
+    print(to_text(&r.body).is_some())
+    r.body = bytes
+}
+//> error: type mismatch: expected `&[u8]`, found `&std/http.Body`
+//>  --> main.kr:6:19
+//>   |
+//> 6 |     print(to_text(&r.body).is_some())
+//>   |                   ^^^^^^^ expected `&[u8]`, found `&std/http.Body`
+//>   |
+//>  ::: <std>/http/bytes.kr:9:16
+//>   |
+//> 9 | pub fn to_text(bytes: &[u8]) -> str? { return str.from_utf8(bytes) }
+//>   |                ------------ parameter takes `&[u8]`
+//>   = help: many responses can share a body now: `r.body.bytes()`
+//>
+//> error: type mismatch: expected `std/http.Body`, found `[u8]`
+//>  --> main.kr:7:14
+//>   |
+//> 7 |     r.body = bytes
+//>   |              ^^^^^
+//>   = help: many responses can share a body now: `Body.Bytes(content: ...)`
+
+=== numbers behind a pointer that changes them
+enum Step { Go(n: int, by: &int), Done }
+
+fn next(step: &mut Step, limit: int) -> bool {
+    when step {
+        Go(n, _) { return n > limit || n + 1 == limit }
+        Done { return false }
+    }
+}
+
+fn main() {
+    let mut step = Step.Done
+    print(next(&mut step, 3))
+}
+//> error: cannot compare `&mut i64` and `i64` with `>`
+//>  --> main.kr:5:27
+//>   |
+//> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
+//>   |                           ^^^^^^^^^
+//>   = help: read the value behind the pointer with `*`
+//>
+//> error: cannot apply `+` to `&mut i64` and `i64`
+//>  --> main.kr:5:40
+//>   |
+//> 5 |         Go(n, _) { return n > limit || n + 1 == limit }
+//>   |                                        ^^^^^
+//>   = help: read the value behind the pointer with `*`
+
 === changing a new value
 struct Dice {
     seed: int

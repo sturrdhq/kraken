@@ -283,8 +283,13 @@ mod install {
     use std::thread;
 
     const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install.sh");
-    const VERSION: &str = concat!("kraken ", env!("CARGO_PKG_VERSION"));
     const UNVERIFIED: &str = "No checksum was given, so the download was not verified.\n";
+
+    /// `kraken 0.2.0 (d9cdaff0, 2026-12-27)`. What is in it is tested in `tests/version.rs`.
+    fn shown_version() -> String {
+        let said = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("--version").output().expect("kraken runs");
+        String::from_utf8(said.stdout).expect("is text").trim_end().to_string()
+    }
 
     fn program(folder: &Folder, name: &str, text: &str) {
         folder.write(name, text);
@@ -380,13 +385,14 @@ mod install {
         assert_eq!((said.code, said.err.as_str()), (Some(0), ""), "{}", said.out);
 
         let bin = folder.0.join("home/.kraken/bin");
+        let version = shown_version();
         let shown = bin.display();
         let system = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
         let processor = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
         let start = format!(
             "Downloading Kraken for {system} {processor} from {url}...
 Checksum verified.
-Installed {VERSION} to {shown}/kraken
+Installed {version} to {shown}/kraken
 
 `{shown}` is not in your PATH. Add it to ~/.zshrc:
 
@@ -395,7 +401,7 @@ Installed {VERSION} to {shown}/kraken
 Then run `source ~/.zshrc` or open a new terminal.
 
 Running kraken doctor...
-  ok  {VERSION}
+  ok  {version}
 "
         );
         assert!(said.out.starts_with(&start), "{}\n--- instead of\n{start}", said.out);

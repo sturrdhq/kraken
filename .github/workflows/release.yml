@@ -102,7 +102,10 @@ jobs:
           sh scripts/install.sh
 
           PATH="$KRAKEN_INSTALL_DIR:$PATH"
-          test "$(kraken --version)" = "kraken ${GITHUB_REF_NAME#v}"
+          case "$(kraken --version)" in
+            "kraken ${GITHUB_REF_NAME#v} (${GITHUB_SHA:0:8}, "*) ;;
+            *) kraken --version; exit 1 ;;
+          esac
           cd "$RUNNER_TEMP"
           kraken new hello
           cd hello
