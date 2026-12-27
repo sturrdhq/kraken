@@ -35,6 +35,8 @@ fn main() {
 
 Built-in functions, enum variants and `main` can only be called.
 
+In an `extern "C"` block, a function type is for a function that [C calls](ref-c-callbacks.md).
+
 A parameter with the type `&fn(int) -> int` or `&mut fn(int)` is for a [closure that is used during the call](ref-closures.md#what-it-may-do). A [pointer to a variable that holds a function](ref-closures.md#a-pointer-to-a-function-variable) has parentheses: `&(fn(int) -> int)`.
 
 ## In a field

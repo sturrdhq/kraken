@@ -10,7 +10,8 @@ Kraken is at version 0.3. The [changelog](changelog.md) says what is new. The la
 | Library | The [modules](std-overview.md) of `std` |
 | Tools | [Building, testing, formatting, checking](tool-overview.md) and [editors](tool-editors.md) |
 | Systems | macOS and Linux |
-| C | [Calling C functions](ref-c.md), and C files in a project |
+| C | [Functions and constants of C](ref-c.md), [structs with fields](ref-c-structs.md), [functions that C calls](ref-c-callbacks.md), and C and Objective-C files in a project |
+| Libraries | [Code that several programs share](libraries.md), in a folder |
 | Memory safety | Checked by the compiler, with [proven rules](safety-and-proofs.md) |
 
 ## Being built
@@ -19,7 +20,8 @@ Kraken is at version 0.3. The [changelog](changelog.md) says what is new. The la
 
 ## Not there yet
 
-- Packages from other people, and a place to publish them.
+- Downloading [libraries](libraries.md) of other people.
+- A [`union` of C](ref-c-structs.md#not-there-yet), and structs of C without a pointer.
 - `select`, to wait for several channels at once.
 - Windows.
 
@@ -29,4 +31,4 @@ Kraken is at version 0.3. The [changelog](changelog.md) says what is new. The la
 | :--- | :--- |
 | A list with values of different types | An [enum](ref-traits.md#different-types-in-one-list) with one variant for each type |
 | `select` | One channel, with an enum for the different messages |
-| Packages | The source files in a folder of your program |
+| Downloading libraries | `git clone`, and its folder in [`kraken.toml`](libraries.md#from-other-people) |

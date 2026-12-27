@@ -99,6 +99,7 @@ search target-cpu, march, native, avx, simd, cpu -> tool-cli.html#for-one-proces
 search iterator, generator -> ref-iterators.html
 search lambda, closure, anonymous function, arrow function, capture, move closure, fnmut -> ref-closures.html
 search callback, function pointer -> ref-function-types.html
+search c callback, qsort, atexit -> ref-c-callbacks.html
 search list comprehension, where, select items, collect -> ref-lists.html#with-a-function
 search template, type parameter, generic -> ref-generics.html
 Debug = ref-traits.html#debug
@@ -115,6 +116,10 @@ search destructor, drop, defer, finally, raii, with -> ref-closing.html
 search cast, type conversion, casting -> ref-conversions.html
 search namespace, package, module, use, include, require, export, private, public -> ref-modules.html
 search ffi, c interop, c library -> ref-c.html
+search c macro, define, c constant -> ref-c.html#constants
+search objective-c, objc, framework, macos -> ref-c.html#objective-c
+search dependency, dependencies, crate, cargo, workspace -> libraries.html
+search c struct, struct layout, repr -> ref-c-structs.html
 search async, await, goroutine, thread, threads, promise, future, parallel -> concurrency.html
 search lock, atomic -> std-sync.html#mutex-1
 search arc, rc, shared pointer -> std-sync.html#shared-1
