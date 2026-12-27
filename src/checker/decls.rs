@@ -2,6 +2,7 @@ use super::consts::Consts;
 use super::generics::{Origin, Template, Templates, Version, type_params_of, wrong_count};
 use super::json::PrivateInJson;
 use super::library::{Calls, InVersion};
+use super::limits::EarlyType;
 use super::traits::Traits;
 use super::*;
 use crate::types::{SigPlaces, version_name};
@@ -56,6 +57,18 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) traits: Traits<'p>,
     /// Functions of an `impl` for a generic type that don't fit their trait.
     pub(super) in_impls: Vec<Diagnostic>,
+    /// Mistakes in generic code that are certain because of a limit (see `take_certain_by_limits`).
+    pub(super) by_limits: Vec<Diagnostic>,
+    /// The generic declaration that is written out or checked now. Its limits count there.
+    pub(super) current: String,
+    /// The function whose limits count in the body that is checked now, if that belongs to another function (see
+    /// `check_what_is_called`).
+    pub(super) within: Option<String>,
+    /// The versions that a function with limits calls, each with the place of the call.
+    pub(super) called: Vec<(Span, String)>,
+    /// True once every `impl` is declared. Until then, `early_types` has the types whose limits have to be checked.
+    pub(super) impls_known: bool,
+    pub(super) early_types: Vec<EarlyType>,
     /// True while generic code is checked by itself, with stand-ins for its type parameters.
     pub(super) alone: bool,
     pub(super) impossible: Impossible,
@@ -227,6 +240,7 @@ impl<'p> ProgramChecker<'p> {
 
     pub(super) fn resolve_declarations(&mut self, program: &'p Program) {
         let mut seen_fns: HashMap<String, Span> = HashMap::new();
+        self.collect_limits(program);
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
@@ -278,6 +292,7 @@ impl<'p> ProgramChecker<'p> {
                 self.declare_impl(i, &mut seen_fns);
             }
         }
+        self.check_early_types();
     }
 
     /// Works out the types of a struct's fields.

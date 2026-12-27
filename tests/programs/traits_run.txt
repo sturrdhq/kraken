@@ -532,3 +532,46 @@ fn main() {
     print(w.Near(), h.Here(), Way.Here.Near())
 }
 //> 5 6 5
+
+=== names_of_arguments
+trait Shape {
+    fn grow(&mut self, by: int, times: int)
+
+    fn area(&self) -> int
+}
+
+struct Good { n: int }
+
+impl Shape for Good {
+    fn grow(&mut self, by: int, _times: int) { self.n += by }
+
+    fn area(&self) -> int { return self.n }
+}
+
+struct Own {
+    n: int
+
+    fn grow(&mut self, _by: int, times: int) { self.n += times }
+
+    fn area(&self) -> int { return self.n }
+}
+
+impl Shape for Own {}
+
+fn f[T: Shape](x: &mut T) {
+    x.grow(by: 3, times: 2)
+    Shape.grow(x, by: 1, times: 1)
+}
+
+fn main() {
+    let mut g = Good(n: 1)
+    f(&mut g)
+    g.grow(by: 3, times: 1)
+    Shape.grow(&mut g, by: 1, times: 5)
+    let mut o = Own(n: 1)
+    f(&mut o)
+    o.grow(by: 3, times: 1)
+    Shape.grow(&mut o, by: 1, times: 5)
+    print(g.area(), o.area())
+}
+//> 9 10

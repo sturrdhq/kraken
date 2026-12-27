@@ -40,6 +40,9 @@ itself:
 1. Run `./install.sh` in this folder.
 2. In Zed, run `zed: install dev extension` and choose the folder that the script printed.
 
+After `kraken` was installed again, the editor uses the new version by itself a few seconds later, also
+for files that aren't saved. If that isn't possible, a message says so. Then run `editor: restart language server`.
+
 ## Changing the grammar
 
 The syntax is in `tree-sitter-kraken/grammar.js`. After a change, run these in `tree-sitter-kraken`:

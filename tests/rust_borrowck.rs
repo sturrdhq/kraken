@@ -36,7 +36,7 @@ const FILES: [(&str, &str, [usize; 3]); 6] = [
     (
         "traits",
         include_str!("rust_borrowck/traits.txt"),
-        [38, 43, 43],
+        [39, 44, 44],
     ),
 ];
 

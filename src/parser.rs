@@ -88,6 +88,8 @@ struct Parser<'a> {
     unfinished: Option<Stmt>,
     /// The lengths of arrays that are made of constants.
     lengths: Vec<Arc<ConstLen>>,
+    /// Only there where a type parameter of an `impl` can have limits: the `Shape` in `Pair[T: Shape]`.
+    impl_limits: Option<TypeLimits>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -105,6 +107,7 @@ impl<'a> Parser<'a> {
             left_over: HashSet::new(),
             unfinished: None,
             lengths: Vec::new(),
+            impl_limits: None,
             diagnostics: Vec::new(),
         }
     }
@@ -766,7 +769,7 @@ impl<'a> Parser<'a> {
     fn parse_c_struct(&mut self) -> Result<StructDecl, ()> {
         let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
         let name = self.expect_ident("struct name")?;
-        let type_params = self.parse_type_params(None)?;
+        let (type_params, _) = self.parse_type_params(None)?;
         if let Some(first) = type_params.first() {
             self.error("a struct of C has no type parameters", first.span);
         }
@@ -784,6 +787,7 @@ impl<'a> Parser<'a> {
             span: start.merge(name.span),
             name,
             type_params: Vec::new(),
+            type_limits: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
             is_c: true,
@@ -881,7 +885,7 @@ impl<'a> Parser<'a> {
         let word = self.expect(&TokenKind::Struct, "`struct`")?.span;
         let start = public.unwrap_or(word);
         let name = self.expect_ident("struct name")?;
-        let type_params = self.parse_type_params(None)?;
+        let (type_params, type_limits) = self.parse_type_params(None)?;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
@@ -932,6 +936,7 @@ impl<'a> Parser<'a> {
             is_pub: public.is_some(),
             name,
             type_params,
+            type_limits,
             fields,
             methods,
             is_c: false,
@@ -972,7 +977,10 @@ impl<'a> Parser<'a> {
             self.error_with_help(message, tok.span, "write `impl Shape for Circle { ... }`");
             return Err(());
         }
-        let ty = self.parse_type()?;
+        self.impl_limits = Some(Vec::new());
+        let ty = self.parse_type();
+        let type_limits = self.impl_limits.take().unwrap_or_default();
+        let ty = ty?;
         let mut type_params: Vec<Ident> = Vec::new();
         let written = if let TypeKind::Qualified { item, .. } = &ty.kind { item } else { &ty };
         if let TypeKind::Generic { args, .. } = &written.kind {
@@ -999,7 +1007,7 @@ impl<'a> Parser<'a> {
             parser.parse_fn(Some((&owner, &type_params)), None, None)
         })?;
         let span = word.merge(end);
-        let mut found = ImplDecl { of_trait, ty, type_params, functions, module: String::new(), span };
+        let mut found = ImplDecl { of_trait, ty, type_params, type_limits, functions, module: String::new(), span };
         found.set_self_type();
         Ok(found)
     }
@@ -1113,7 +1121,7 @@ impl<'a> Parser<'a> {
         let word = self.expect(&TokenKind::Enum, "`enum`")?.span;
         let start = public.unwrap_or(word);
         let name = self.expect_ident("enum name")?;
-        let type_params = self.parse_type_params(None)?;
+        let (type_params, type_limits) = self.parse_type_params(None)?;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
@@ -1200,6 +1208,7 @@ impl<'a> Parser<'a> {
             is_pub: public.is_some(),
             name,
             type_params,
+            type_limits,
             variants,
             methods,
             span: start.merge(end),
@@ -1232,7 +1241,7 @@ impl<'a> Parser<'a> {
 
         let name = self.expect_ident("function name")?;
         let mut type_defaults = Vec::new();
-        let type_params = self.parse_type_params(Some(&mut type_defaults))?;
+        let (type_params, type_limits) = self.parse_type_params(Some(&mut type_defaults))?;
         self.expect(&TokenKind::LParen, "`(`")?;
 
         let mut params = Vec::new();
@@ -1296,6 +1305,7 @@ impl<'a> Parser<'a> {
             is_auto: auto.is_some(),
             name,
             type_params,
+            type_limits,
             type_defaults,
             owner: owner.map(|(name, _)| name.to_string()),
             has_self,
@@ -1310,12 +1320,15 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses the optional `[T, U]` after the name of a struct, enum or function.
+    /// Parses the optional `[T, U: Shape]` after the name of a struct, enum or function.
     /// Only a function can have `defaults`: the `Json` in `[T = Json]`.
-    fn parse_type_params(&mut self, mut defaults: Option<&mut Vec<(usize, TypeExpr)>>) -> Result<Vec<Ident>, ()> {
-        let mut params: Vec<Ident> = Vec::new();
+    fn parse_type_params(
+        &mut self,
+        mut defaults: Option<&mut Vec<(usize, TypeExpr)>>,
+    ) -> Result<(Vec<Ident>, TypeLimits), ()> {
+        let (mut params, mut limits): (Vec<Ident>, TypeLimits) = (Vec::new(), Vec::new());
         if !matches!(self.peek_kind(), TokenKind::LBracket) {
-            return Ok(params);
+            return Ok((params, limits));
         }
         let start = self.bump().span;
         while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
@@ -1326,6 +1339,7 @@ impl<'a> Parser<'a> {
             } else {
                 params.push(param);
             }
+            self.parse_limits(params.len() - 1, &mut limits)?;
             if matches!(self.peek_kind(), TokenKind::Eq) {
                 let sign = self.bump().span;
                 let ty = self.parse_type()?;
@@ -1346,19 +1360,36 @@ impl<'a> Parser<'a> {
         if params.is_empty() {
             self.error("empty type parameter list", start.merge(end));
         }
-        Ok(params)
+        Ok((params, limits))
+    }
+
+    /// Parses `: Shape + Debug` after the type parameter at the place `param`, or nothing.
+    fn parse_limits(&mut self, param: usize, limits: &mut TypeLimits) -> Result<(), ()> {
+        if !self.eat(&TokenKind::Colon) {
+            return Ok(());
+        }
+        limits.push((param, self.parse_type()?));
+        while self.eat(&TokenKind::Plus) {
+            limits.push((param, self.parse_type()?));
+        }
+        Ok(())
     }
 
     /// Parses the types in `Stack[int]` or `Pair[int, str]`, from the `[` on.
     fn parse_type_args(&mut self) -> Result<(Vec<TypeExpr>, Span), ()> {
         self.expect(&TokenKind::LBracket, "`[`")?;
-        let mut args = vec![self.parse_type()?];
-        while self.eat(&TokenKind::Comma) {
-            if matches!(self.peek_kind(), TokenKind::RBracket) {
+        let mut limits = self.impl_limits.take();
+        let mut args = Vec::new();
+        loop {
+            args.push(self.parse_type()?);
+            if let Some(limits) = &mut limits {
+                self.parse_limits(args.len() - 1, limits)?;
+            }
+            if !self.eat(&TokenKind::Comma) || matches!(self.peek_kind(), TokenKind::RBracket) {
                 break;
             }
-            args.push(self.parse_type()?);
         }
+        self.impl_limits = limits;
         let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
         Ok((args, end))
     }
@@ -4057,20 +4088,22 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
     /// Only a function can say what a type parameter is if nothing else decides it.
     #[test]
     fn defaults_of_type_parameters() {
-        let (program, found) = parse_with_recovery(&lexer::lex("fn f[A, B = [int], C, D = m.Json]() {}").unwrap());
+        let (program, found) = parse_with_recovery(&lexer::lex("fn f[A, B = [int], C, D: Shape = m.Json]() {}").unwrap());
         assert!(found.is_empty(), "{found:?}");
         let Some(Item::Fn(f)) = program.items.first() else {
             panic!("it is one function");
         };
         assert_eq!(f.type_params.len(), 4);
         assert_eq!(f.type_defaults.iter().map(|(i, _)| *i).collect::<Vec<usize>>(), [1, 3]);
+        assert_eq!(f.type_limits.iter().map(|(i, _)| *i).collect::<Vec<usize>>(), [3]);
 
         let not_here = "only a type parameter of a function can have a default";
         for (src, want) in [
             ("struct Box[T = int] { x: T }", not_here),
             ("enum Tree[A, T = int] { Leaf(x: T), Other(a: A) }", not_here),
             ("fn f[T = ]() {}", "expected type, found `]`"),
-            ("fn f[T: int]() {}", "expected `,` or `]`, found `:`"),
+            ("struct Box[T: Shape = Circle] { x: T }", not_here),
+            ("fn f[T = int: Shape]() {}", "expected `,` or `]`, found `:`"),
             ("fn f[T = 5]() {}", "expected type, found integer literal"),
         ] {
             assert_eq!(first_error(src), want, "{src}");

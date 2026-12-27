@@ -87,15 +87,17 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
 
 /// The same for the opened file of a project, which has to be free of syntax errors.
 pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
-    check_again(project, analysis, None).0
+    check_again(project, analysis, None, false).0
 }
 
 /// The same, with what an earlier check of this file found. Returns what the next one can use, unless
-/// something in the program can't be read.
+/// something in the program can't be read. With `each_place`, a mistake that is in several places is
+/// there once for each of them, because an editor only underlines one.
 pub fn check_again(
     project: &Project,
     analysis: &Analysis,
     earlier: Option<&Checked>,
+    each_place: bool,
 ) -> (Vec<Lint>, Option<Checked>) {
     let file = &project.files[0];
     let src = &file.source.src;
@@ -113,7 +115,8 @@ pub fn check_again(
     // Only the mistakes in this file. The other files start after this one ends.
     let is_here = |span: Span| span.start <= src.len();
     let checked = recheck::errors(project, earlier);
-    let errors = checked.errors().iter().cloned();
+    let split = |error: &Diagnostic| if each_place { places(error) } else { vec![error.clone()] };
+    let errors = checked.errors().iter().flat_map(split);
     let (here, elsewhere): (Vec<_>, Vec<_>) = errors.partition(|error| is_here(error.span));
     let items = || project.files.iter().flat_map(|f| &f.program.items);
     let is_known = project.files.iter().all(|f| f.errors.is_empty())
@@ -166,6 +169,23 @@ pub fn check_again(
     lints.extend(twice);
     lints.sort_by_key(|l| (l.span.start, l.span.end));
     (lints, Some(checked))
+}
+
+/// A mistake for each place that has it, with the same text next to it.
+fn places(error: &Diagnostic) -> Vec<Diagnostic> {
+    let is_other = |label: &Label| label.style == LabelStyle::Primary && label.span != error.span;
+    let mut first = error.clone();
+    first.labels.retain(|label| !is_other(label));
+    let others = error.labels.iter().filter(|label| is_other(label)).map(|other| {
+        let mut error = first.clone();
+        let own = error.labels.iter_mut().filter(|label| label.span == first.span);
+        own.for_each(|label| label.span = other.span);
+        error.span = other.span;
+        error.origin = error.origin.map(|_| other.span);
+        error
+    });
+    let others: Vec<Diagnostic> = others.collect();
+    std::iter::once(first).chain(others).collect()
 }
 
 fn without_lines(mut tokens: Vec<Token>) -> Vec<Token> {
@@ -2782,6 +2802,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
@@ -2968,6 +2989,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/if_let_run.txt"),
             include_str!("../tests/programs/lengths_run.txt"),
             include_str!("../tests/programs/traits_run.txt"),
+            include_str!("../tests/programs/limits_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/fields_run.txt"),
         ];
