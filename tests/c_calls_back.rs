@@ -47,6 +47,13 @@ extern "C" from "calls.h" {
     fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
     fn stays_with(f: &mut fn(f.data), f.data) -> bool
     fn stays_until_freed(f: fn(f.data), f.data, f.free) -> bool
+    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
+    fn is_event(f: fn(f.data, i32) -> i32, f.data) -> bool
+    fn event(n: i32) -> i32
+    fn no_event()
+    fn a_thread_frees()
+    fn tell()
+    fn is_freed() -> i32
 }
 "#;
 
@@ -125,18 +132,6 @@ fn c_can_keep_closures_and_free_them() {
     }
 }
 
-const EVENTS: &str = r#"
-extern "C" from "calls.h" {
-    fn on_event(f: (fn(f.data, i32) -> i32)?, f.data, f.free)
-    fn is_event(f: fn(f.data, i32) -> i32, f.data) -> bool
-    fn event(n: i32) -> i32
-    fn no_event()
-    fn a_thread_frees()
-    fn tell()
-    fn is_freed() -> i32
-}
-"#;
-
 /// Another thread frees the closure as soon as it knows that it may. The closure is only gone when it is done.
 #[test]
 fn a_closure_stays_until_it_is_done() {
@@ -175,7 +170,7 @@ fn a_closure_stays_until_it_is_done() {
         for way in ways {
             let end = "print(got == 43 ? \"done\" : \"wrong\")";
             let main = format!(
-                "{EVENTS}\nfn main() {{\n    let name = f\"{{5}} is long enough for a block of memory\"\n    {way}\n    {end}\n}}\n"
+                "\nfn main() {{\n    let name = f\"{{5}} is long enough for a block of memory\"\n    {way}\n    {end}\n}}\n"
             );
             scope.spawn(move || check_with("address", &main));
         }
@@ -187,18 +182,18 @@ fn a_closure_stays_until_it_is_done() {
 fn only_a_closure_that_others_can_see_has_one_more_owner() {
     let start = "import \"std/exec\"\nimport \"std/fs\"\nimport \"std/os\"\n";
     let calls = [
-        ("print(n * 2 + name.len() as i32 == 3 && false)", true),
-        ("let mut all = [n, name.len() as i32]; all.push(3)", false),
+        ("print(n)", true),
+        ("let mut all = [n]; all.push(3)", false),
         ("let twice = double(n)", false),
-        ("says(name)", true),
-        ("os.eprint(name)", true),
+        ("says(&name)", true),
+        ("os.eprint(&name)", true),
         ("total.update(|x| { *x += 1 })", true),
         ("sender.send(1)", true),
         ("sync.yield_now()", true),
         ("sync.sleep_ms(1)", true),
         ("sync.spawn(|| 1).wait()", true),
-        ("fs.exists(name)", true),
-        ("exec.run(name, &[str(name)], 100) else { return 1 }", true),
+        ("fs.exists(&name)", true),
+        ("exec.run(&name, &[str(\"x\")], 100) else { return 1 }", true),
         ("event(1)", true),
         ("call_now(nothing_at_all)", true),
     ];
@@ -206,7 +201,7 @@ fn only_a_closure_that_others_can_see_has_one_more_owner() {
         for (call, has_owner) in calls {
             scope.spawn(move || {
                 let main = format!(
-                    "{start}{DECLARED}{EVENTS}
+                    "{start}{DECLARED}
 fn double(n: i32) -> i32 {{ return n * 2 }}
 
 fn nothing_at_all() {{}}
@@ -220,7 +215,7 @@ fn main() {{
     let sender = messages.sender
     on_event(|n| {{
         {call}
-        return n
+        return n + name.len() as i32
     }})
 }}
 "
@@ -258,7 +253,7 @@ fn main() {
     no_event()
 }
 ";
-    must_print(&format!("{EVENTS}{main}"), "true false 6\nfalse 7\nclosed second\n");
+    must_print(main, "true false 6\nfalse 7\nclosed second\n");
 }
 
 /// While it runs, nothing else can change what it changes. So C can't call it a second time.
