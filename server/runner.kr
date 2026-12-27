@@ -250,7 +250,7 @@ struct Tools {
             return Ran(
                 outcome: Outcome.CompileError,
                 output: str(""),
-                error: non_empty_error(&compiled.stderr, &compiled.stdout),
+                error: compile_error(&compiled),
                 cut: compiled.cut,
             )
         }
@@ -301,7 +301,7 @@ struct Tools {
             )
         }
         if compiled.code != 0 {
-            let raw_err = non_empty_error(&compiled.stderr, &compiled.stdout)
+            let raw_err = compile_error(&compiled)
             let shown_err = program.file == "main.kr" ?
                 raw_err :
                 raw_err.replace("main.kr", &program.file)
@@ -413,6 +413,29 @@ fn resolve_tool(bin: &str) -> str {
     return fs.real_path(bin) else _ { return str(bin) }
 }
 
+/// The code of a program in Rust that crashed. The compiler is one.
+const CRASHED: int = 101
+
+const COMPILER_BUG: &str = "error: the compiler has a bug, and crashed with this program\n  = help: it isn't your mistake. Write the part that you changed last in another way\n"
+
+/// What the compiler has said about the program of a visitor. If the compiler itself crashed, that is only for
+/// people who work on it, so the visitor gets another message, and the log says where it was.
+fn compile_error(compiled: &Output) -> str {
+    if compiled.code != CRASHED { return non_empty_error(&compiled.stderr, &compiled.stdout) }
+    os.eprint(f"the compiler crashed at {crash_place(&compiled.stderr)}")
+    return str(COMPILER_BUG)
+}
+
+/// The place in the compiler, and nothing of the program of the visitor.
+fn crash_place(said: &str) -> &str from said {
+    for line in said.lines() {
+        let at = line.find(" panicked at src/") else { continue }
+        let place = line[at + " panicked at ".len()..]
+        return place.strip_suffix(":") else place
+    }
+    return "an unknown place"
+}
+
 fn non_empty_error(stderr: &str, stdout: &str) -> str {
     if !stderr.is_empty() { return str(stderr) }
     return str(stdout)
@@ -492,6 +515,22 @@ fn shown(code: int, cut: bool) -> str {
         Code(text) { text }
         Wrong(text) { text }
     }
+}
+
+test "a crash of the compiler gets a message for visitors" {
+    let crash = "\nthread 'main' (23002113) panicked at src/codegen_c.rs:8607:22:\ncompiler bug: `fn(i64) -> i64` in formatted text\n"
+    assert(crash_place(crash) == "src/codegen_c.rs:8607:22")
+    assert(crash_place("out of memory") == "an unknown place")
+    let mut out = Output(
+        code: CRASHED,
+        stdout: str(""),
+        stderr: str(crash),
+        timed_out: false,
+        cut: false,
+    )
+    assert(compile_error(&out) == COMPILER_BUG)
+    out.code = 1
+    assert(compile_error(&out) == crash)
 }
 
 test "a visitor only sees what the formatter itself has said" {
