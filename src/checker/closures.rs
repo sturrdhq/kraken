@@ -49,6 +49,8 @@ pub(super) struct Around {
     pub(super) leads_to: Gives,
     /// The variables outside that were given away before, and get a new value in here, which is reported.
     refilled: Vec<VarId>,
+    /// Where the values moved away that were gone before its body began. In a loop, that can be in its own body.
+    pub(super) gone: Vec<Span>,
     /// Whether it is called once, right where it stands, so that its parameters are ordinary variables.
     is_here: bool,
 }
@@ -79,6 +81,7 @@ impl Around {
             fails: None,
             leads_to: Gives::default(),
             refilled: Vec::new(),
+            gone: Vec::new(),
             is_here: false,
         }
     }
@@ -342,7 +345,8 @@ impl<'a> FnChecker<'a> {
         let data_depth = self.block_depth;
         self.push_scope();
         for (param, ty) in closure.params.iter().zip(&wanted.params) {
-            let holds = self.params_data(ty, first_var + closure.params.len() + (self.vars.len() - first_var), param.name.span);
+            let data = self.vars.len() + closure.params.len();
+            let holds = first_borrows(self.registry, ty, data, param.name.span);
             self.define_var(&param.name, ty.clone(), false, data_depth, data_depth, holds);
         }
         for id in first_var..first_var + closure.params.len() {
@@ -355,8 +359,9 @@ impl<'a> FnChecker<'a> {
         self.params.push(Params { first: first_var, count: closure.params.len() });
         let outside = self.enter_closure(&wanted);
         let once = owns == Some(Runs::Once) || owns.is_none() && self.runs_once.contains(&closure.body.span);
+        let gone = if owns.is_some() || once { self.moved_places(first_var) } else { Vec::new() };
         let around = Around::new(closure, first_var, data_depth, self.loop_frames.len(), head);
-        self.closures.push(Around { can_change, owns, once, ..around });
+        self.closures.push(Around { can_change, owns, once, gone, ..around });
 
         self.check_closure_rounds(closure, &wanted);
 
@@ -442,14 +447,6 @@ impl<'a> FnChecker<'a> {
             self.leave(first_var, &[], Way::End, body.span);
         }
         diverges
-    }
-
-    /// The pointers that a parameter of the type `ty` starts with: to the hidden variable `data`.
-    fn params_data(&self, ty: &Type, data: VarId, span: Span) -> Vec<BorrowEntry> {
-        if !self.registry.contains_borrow(ty) {
-            return Vec::new();
-        }
-        vec![first_borrow(self.registry, ty, data, span)]
     }
 
     fn enter_closure(&mut self, wanted: &FnType) -> Outside {
@@ -838,21 +835,27 @@ fn whole(target: VarId, mutable: bool, span: Span) -> BorrowEntry {
     }
 }
 
-/// What a parameter of the type `ty` points at when the function starts: something in the hidden variable `data`.
-pub(super) fn first_borrow(registry: &TypeRegistry, ty: &Type, data: VarId, span: Span) -> BorrowEntry {
+/// What the pointers in a parameter of the type `ty` point at when the function starts: something in the hidden variable
+/// `data`. Each place with a pointer has an entry of its own.
+pub(super) fn first_borrows(registry: &TypeRegistry, ty: &Type, data: VarId, span: Span) -> Vec<BorrowEntry> {
     // The path starts at what a pointer parameter points at. The pointers kept in any other parameter are one hop
     // further.
     let is_pointer = matches!(ty, Type::Ref { .. } | Type::StrView);
-    BorrowEntry {
-        fields: if is_pointer { Vec::new() } else { vec![HOP.to_string()] },
+    let first_borrow = |(place, kept): (Vec<String>, Type)| BorrowEntry {
+        fields: match is_pointer {
+            true => Vec::new(),
+            false => place.iter().map(String::as_str).chain([HOP]).map(str::to_string).collect(),
+        },
         deep: !is_pointer,
         flat: match ty {
             Type::Ref { inner, .. } => !registry.contains_borrow(inner),
             other => *other == Type::StrView,
         },
-        several: !is_pointer && registry.keeps_several_pointers(ty),
-        ..whole(data, !registry.mut_ref_inner_types(ty).is_empty(), span)
-    }
+        several: !is_pointer && registry.keeps_several_pointers(&kept),
+        held_in: HeldIn::new(ty, place),
+        ..whole(data, !registry.mut_ref_inner_types(&kept).is_empty(), span)
+    };
+    registry.pointer_places(ty).into_iter().map(first_borrow).collect()
 }
 
 /// The `|x|` of a closure.

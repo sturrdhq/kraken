@@ -185,8 +185,8 @@ fn save() fails str { fail str("no") }
 fn main() {
     sync.spawn(|| save())
 }
-//> nothing says what type this closure gives
-//> give the value a type first: `let items: [int] = []`
+//> unhandled error from `save`
+//> handle the error with `else err { ... }`
 
 === part_changed
 import "std/sync"
@@ -991,3 +991,47 @@ fn main() {
     }
 }
 //> cannot move `words` while it is borrowed
+
+=== a_file_in_a_loop
+import "std/sync"
+
+struct File {
+    path: str
+
+    pub auto fn close(self) { print("close", self.path) }
+}
+
+fn main() {
+    let f = File(path: str("a"))
+    for n in 0..3 {
+        sync.spawn_os(|| print(f.path, n))
+    }
+}
+//> `f` may have already been moved
+//> an earlier round moved it into its closure: make a new one in each round, or share one with `sync.shared`
+
+=== a_shared_value_in_a_loop
+import "std/sync"
+
+fn main() {
+    let words = sync.shared([str("a")])
+    for n in 0..3 {
+        sync.spawn(|| print(words.get().len(), n))
+    }
+}
+//> `words` may have already been moved
+//> give the closure a handle of its own, made before it: `let own = words.clone_handle()`
+
+=== a_loop_in_the_closure
+import "std/sync"
+
+fn eat(_s: str) {}
+
+fn main() {
+    let key = str("k")
+    sync.spawn(|| {
+        for n in 0..3 { eat(key) }
+    })
+}
+//> `key` may have already been moved
+//> borrow it with `&key`, or copy it with `key.copy()`

@@ -15,6 +15,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.
 - `update` and `with_lock` of a `Mutex` take a closure, too, and it can use, change and give away what is around it: `users.update(|all| all.push(user))`. `update_with` and `with_lock_with` still work, but are hardly needed any more.
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
+- A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
+
+### Faster
+
+- In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
+
+### Repaired
+
+- In release, a crash in `task.wait()` or `sync.wait_all(..)` named the wrong line, or none, if the call was the last thing in its function.
 
 ## 0.2.5
 

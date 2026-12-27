@@ -546,3 +546,53 @@ fn main() {
 //> close 2
 //> end
 //> close 1
+
+=== functions_with_open_types_in_a_lock
+import "std/sync"
+
+trait Shape { fn area(&self) -> int }
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n * self.n }
+}
+
+fn area_of_mut[U: Shape](u: &mut U) -> int { return u.area() }
+
+fn nothing[T](x: &mut T) {}
+
+fn size[T](xs: &mut [T]) -> usize { return xs.len() }
+
+fn drop_some[T](xs: &mut [T], keep: usize) { while xs.len() > keep { xs.pop() } }
+
+fn size_and[T](xs: &mut [T], more: usize) -> usize { return xs.len() + more }
+
+fn main() {
+    let m = sync.mutex(Sq(n: 3))
+    print(m.with_lock(area_of_mut))
+    m.update(nothing)
+    let list = sync.mutex([1, 2, 3])
+    let keep: usize = 2
+    list.update_with(keep, drop_some)
+    print(list.with_lock(size), list.with_lock_with(keep, size_and), list.with_lock(size[int]))
+}
+//> 9
+//> 2 4 2
+
+=== functions_with_open_types_as_closures
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn on[T](x: &T, f: &fn(&T) -> int) -> int { return f(x) }
+
+fn show[T](x: T) { print("shown") }
+
+fn one[T](x: &T) -> int { return 1 }
+
+fn main() {
+    each(&[1, 2], show)
+    print(on(&"a", one), on(&3, one))
+}
+//> shown
+//> shown
+//> 1 1

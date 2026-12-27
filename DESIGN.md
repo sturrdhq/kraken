@@ -850,6 +850,8 @@ fn main() {
 
 A `fn(int) -> int` always has 8 bytes. The compiler sees the whole program, so it knows which function types a closure with variables goes into. Values of these types say in their top bit whether they are a function or a closure: a call looks at that bit first, which is one instruction. No address of a program has this bit, because x86-64 and arm64 keep the upper half of all addresses for the kernel. All other function types are plain addresses, and cost nothing more.
 
+A closure that never leaves its function has no block and no counter. In `let large = |u: &User| u.age > least; users.filter(large)`, `large` is only passed to something that calls it, so it costs the same as `users.filter(|u| u.age > least)`, as in Rust. It gets a block if it goes into a list, a field, a result, a task or a parameter `fn(..)`, if its variable gets another value, or if it owns two or more values that have to be closed. And where a function always gives the same closure, as `adder` does, `add(1)` calls it directly.
+
 While a closure runs, something else could take it out of its place: `app.handler(&mut app)` can put another function into `app.handler`. Where an argument makes that possible, the call is an owner of its own, so the closure is there until it ends.
 
 ### Lists with closures (`filter`, `map`, `find`, `any`, `all`, `count`, `retain`, `sort_by`)
@@ -994,7 +996,7 @@ kraken panic: list index out of bounds: index 5, len 2
 - **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-`, `*` or `-x` whose result doesn't fit panics too, and so does a shift by a negative number or by as many bits as the type has. With `--release` the result wraps, and `x << 8` is `x << 0` for a `u8`.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
 - **The functions** are listed in debug and in release, without a flag or a variable to set. The list ends with `main`, or with the function that the task began with. If more than 32 calls led there, the ones in the middle are only counted, and a call that repeats itself is one line with `(500 times)`.
-  - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way.
+  - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way. That never happens to a call of a function in the standard library that is written in C, such as `task.wait()`: a panic in there has no place of its own, so the first line is the one of the call.
   - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
   - The list needs no memory, so it also works if there is none left or if the stack is full.
   - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
@@ -1481,7 +1483,28 @@ Four simple compile-time rules enforce full memory safety:
 3. **Local borrow locking (non-lexical end at last use, per struct field)**:
    - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Only what can still run from here counts: after `if stop { eat(users); return }`, `users` was never moved. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop, or in every branch of an `if`), unless a `break` or `continue` could skip that.
    - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
-   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
+   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach and whose type can hold them. If no other field can hold a pointer, it stays where it was. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
+   - **Structs with pointers can be passed on.** The pointer fields of a parameter count one by one, as they do for a struct that the function made itself. So a function can take a struct with several pointers, change it, lend it, put it into another struct and give it away. That also works if the data has pointers itself. Here a `Reader` has a `text` that could point at its own `kept`:
+   ```kraken
+   struct Reader { text: &str, at: usize, kept: str }
+
+   struct Words { reader: &mut Reader, count: &mut int }
+
+   fn skip(words: &mut Words) {
+       words.reader.at += 1
+       *words.count += 1
+   }
+
+   fn rest(words: Words) -> &str from words.reader { return words.reader.text[words.reader.at..] }
+
+   fn after_two(words: Words) -> &str from words.reader {
+       let mut words = words
+       skip(&mut words)
+       skip(&mut words)
+       return rest(words)
+   }
+   ```
+     Three things are refused that can be safe, because a signature doesn't say enough about them. A function that gets `&mut two` could exchange two `&mut` fields of one type. So if their data has pointers, `two` can be given away as a whole after that, but not as a new `Two(a: two.a, b: two.b)`. And a call that gets `Two(a: &mut *x.a, b: &mut *x.b)` could store a pointer to the data of `b` in the data of `a`, if there is a field for it. So `x.a` and `x.b` can't be used after it. The third one is `fn f(p: &mut P)` with `let mut i = One(a: &mut *p, s: &mut s)`, where `P` has a text, a view that could point at it, and an `int` like `s`. After `i.next()`, which takes `&mut self`, `i` can't be given away by value, because the call could have put its pointers into other fields.
    - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
    - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
    ```kraken
@@ -1788,6 +1811,8 @@ fn main() {
       |
       +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
+
+**What closes after a panic in a task** is written into the C code as guards. `clang` runs them on the way out of each function (`__attribute__((cleanup))`), and they cost nothing while nothing panics. Usually each value has its own guard, so it can stay in registers. But `clang` writes out the closing for each call that can panic. So with more than 16 parts to close in one function, all values and their flags are in one struct with one guard, and one function closes them, the last one first. The size and the time of `clang` then grow with the length of the function and not with its square. Only lists and maps that change in place keep a guard of their own there, so that a loop that fills a list stays fast.
 
 **The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That makes the code of most programs less than 0.3 % larger, and 0.6 % in a very large one. They run no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. Only functions that the program uses are in the table: the C code of each function says which others it uses, so the table has the right size before the linker runs. The notes themselves don't go into the program.
 

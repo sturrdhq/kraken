@@ -8,7 +8,7 @@ const RUN: &str = include_str!("programs/lock_closures_run.txt");
 
 #[test]
 fn a_closure_can_use_what_is_outside_of_the_lock() {
-    must_run(RUN, 18);
+    must_run(RUN, 20);
 }
 
 /// Another task can change the value as soon as the lock is free, so no pointer into it may get out.

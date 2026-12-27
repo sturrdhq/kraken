@@ -4,7 +4,7 @@
 //! closed on the way out. For that, a value needs a guard in the C code, but only if something can crash
 //! while the value is there. This file finds these values, so that all others cost nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
@@ -23,6 +23,33 @@ pub struct Guard {
     pub flag: LocalId,
     /// What is left to close if parts of the value can be moved away.
     pub parts: Option<Vec<DropPart>>,
+}
+
+impl Guard {
+    /// The flags that say which parts are moved away already.
+    pub fn gone(&self) -> BTreeSet<LocalId> {
+        self.parts.iter().flatten().flat_map(|part| &part.unless).copied().collect()
+    }
+}
+
+/// The values in `f` that change in place, like a list that grows. All others are only set as a whole.
+pub fn changed_in_place(f: &IrFunction) -> HashSet<LocalId> {
+    let place = |inst: &IrInst| match inst {
+        IrInst::StorePlace { place, .. }
+        | IrInst::AddrOf { place, mutable: true, .. }
+        | IrInst::UnwrapSomeRef { place, mutable: true, .. }
+        | IrInst::TakeOptional { place, .. }
+        | IrInst::ListPush { list: place, .. }
+        | IrInst::ListPop { list: place, .. }
+        | IrInst::ListChange { list: place, .. }
+        | IrInst::ListSwap { list: place, .. }
+        | IrInst::Reserve { object: place, .. }
+        | IrInst::ArraySwap { arr: place, .. }
+        | IrInst::MapSet { map: place, .. }
+        | IrInst::MapRemove { map: place, .. } => place.path_in_local().map(|(local, _)| local),
+        _ => None,
+    };
+    f.blocks.iter().flat_map(|block| &block.insts).filter_map(place).collect()
 }
 
 pub struct Crashes<'a> {
@@ -56,7 +83,8 @@ fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
     registry.written_from.get(name).map_or(name, String::as_str)
 }
 
-fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
+/// Whether a function is in a module of the standard library that is written in C.
+pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
     let module = module_of(template_of(registry, name)).strip_prefix("std/");
     module.is_some_and(|module| IN_C.contains(&module))
 }
@@ -291,7 +319,7 @@ fn is_checked(place: &IrPlace) -> bool {
     }
 }
 
-fn targets(term: &IrTerm) -> Vec<BlockId> {
+pub fn targets(term: &IrTerm) -> Vec<BlockId> {
     match term {
         IrTerm::Jump(next) => vec![*next],
         IrTerm::Branch { then_bb, else_bb, .. } | IrTerm::BranchLikely { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],

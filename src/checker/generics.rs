@@ -2931,7 +2931,10 @@ impl<'a> FnChecker<'a> {
     fn solve_from_type(&self, decl: &FnDecl, params: &[String], expected: Option<&Type>) -> HashMap<String, Type> {
         let mut found = HashMap::new();
         let written = fn_type_of(decl);
-        if let Some(expected) = expected {
+        // A parameter `&mut fn(&mut T)` also takes a function with a name.
+        let closure = expected.and_then(Type::as_closure);
+        let function = closure.map(|(_, f)| Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() })));
+        if let Some(expected) = function.as_ref().or(expected) {
             self.fit(&written, inside_optional(&written, expected), params, &mut found);
         }
         found
