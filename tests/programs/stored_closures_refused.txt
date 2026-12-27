@@ -1,0 +1,309 @@
+// Programs that keep a wrong closure, each with the first error and its help after `//>`.
+=== used_after
+fn main() {
+    let title = str("Notes")
+    let show = || title.len()
+    print(show(), title)
+}
+//> `title` was already moved
+//> give the closure a copy, made before it: `let own = title.copy()`
+
+=== changes_a_number
+fn main() {
+    let mut n = 0
+    let add = |x: int| { n += x }
+    add(1)
+    print(n)
+}
+//> this closure can't change `n`
+//> a `Mutex` can be changed by all of them: `let n = sync.mutex(..)`
+
+=== changes_a_list
+fn main() {
+    let mut list = [1]
+    let add = |x: int| { list.push(x) }
+    add(1)
+}
+//> this closure can't change `list`
+//> a `Mutex` can be changed by all of them: `let list = sync.mutex(..)`
+
+=== gives_it_away
+fn main() {
+    let list = [1]
+    let give = || list
+    print(give().len())
+}
+//> this closure can't give `list` away
+//> use a pointer to it, or a `.copy()`
+
+=== takes_a_borrowed_text
+fn starts(with: &str) -> (fn(&str) -> bool) { return |text| text.starts_with(with) }
+
+fn main() { print(starts("a")("abc")) }
+//> this closure can't take `with` along
+//> make a text of its own first: `let with = str(with)`
+
+=== takes_a_pointer
+fn main() {
+    let list = [1, 2]
+    let p = &list
+    let len = || p.len()
+    print(len())
+}
+//> this closure can't take `p` along
+//> make a copy first: `let own = p.copy()`
+
+=== takes_a_struct_with_a_pointer
+struct Part { text: &str }
+
+fn all(name: &str) -> (fn() -> usize) {
+    let part = Part(text: name)
+    return || part.text.len()
+}
+
+fn main() { print(all("a")()) }
+//> this closure can't take `part.text` along
+//> make a text of its own first: `let text = str(part.text)`
+
+=== takes_what_is_behind_a_pointer
+struct User { name: str }
+
+fn greet(user: &User) -> (fn() -> str) { return || f"Hi {user.name}" }
+
+fn main() { print(greet(&User(name: str("Ada")))()) }
+//> this closure can't take `user.name` along
+//> make a copy first: `let name = user.name.copy()`
+
+=== takes_a_c_pointer
+struct Memory { p: *mut u8 }
+
+fn use(m: &Memory) -> int { return 1 }
+
+fn keep(m: Memory) -> (fn() -> int) {
+    let f = || use(&m)
+    return f
+}
+
+fn main() {}
+//> this closure can't take `m` along
+//> let it use a value without C pointers
+
+=== text_that_was_borrowed_once
+fn show(name: &str) -> (fn() -> usize) {
+    let mut title = "Notes"
+    if name.len() > 3 { title = name }
+    return || title.len()
+}
+
+fn main() { print(show("abcd")()) }
+//> this closure can't take `title` along
+//> make a text of its own first: `let title = str(title)`
+
+=== text_from_one_of_two
+fn show(name: &str) -> (fn() -> usize) {
+    let title = name.len() > 3 ? name : "Notes"
+    return || title.len()
+}
+
+fn main() { print(show("abcd")()) }
+//> this closure can't take `title` along
+//> make a text of its own first: `let title = str(title)`
+
+=== text_from_a_loop
+fn show(names: &[str]) -> (fn() -> usize) {
+    let mut title = "Notes"
+    for name in names { title = name }
+    return || title.len()
+}
+
+fn main() { print(show(&[str("abcd")])()) }
+//> this closure can't take `title` along
+//> make a text of its own first: `let title = str(title)`
+
+=== text_from_a_function
+fn first(a: &str, b: &str) -> &str from a { return a }
+
+fn show(name: &str) -> (fn() -> usize) {
+    let title = first(name, "b")
+    return || title.len()
+}
+
+fn main() { print(show("abcd")()) }
+//> this closure can't take `title` along
+//> make a text of its own first: `let title = str(title)`
+
+=== gives_what_it_owns
+fn make(name: str) -> (fn() -> &str) { return || &name }
+
+fn main() {
+    let f = make(str("Ada"))
+    print(f())
+}
+//> this closure can't give a pointer to what it owns
+//> give a text of its own: `str(..)`
+
+=== gives_a_pointer_to_what_it_owns
+fn main() {
+    let list = [1, 2]
+    let f = || &list
+    print(f().len())
+}
+//> this closure can't give a pointer to what it owns
+//> give a copy instead
+
+=== no_type
+fn main() {
+    let f = |x| x + 1
+    print(f(1))
+}
+//> nothing says what type `x` has
+//> write it after the name: `x: int`
+
+=== calls_itself
+fn main() {
+    let f = |n: int| n == 0 ? 0 : f(n - 1)
+    print(f(3))
+}
+//> cannot find function `f`
+//> a closure can't call itself: write a function with a name for that
+
+=== not_a_function
+fn main() {
+    let n: int = |x: int| x
+    print(n)
+}
+//> expected `i64`, found a closure
+
+=== other_parameters
+fn main() {
+    let f: fn(int) -> int = |x, y| x + y
+    print(f(1))
+}
+//> this closure has 2 parameters, but it gets 1
+//> it has to fit `fn(i64) -> i64`
+
+=== other_result
+fn main() {
+    let word = str("a")
+    let f: fn(int) -> int = |x| word.len() > 0
+    print(f(1))
+}
+//> type mismatch: expected `i64`, found `bool`
+
+=== moved_in_a_loop
+fn main() {
+    let word = str("a")
+    let mut all: [fn() -> usize] = []
+    for i in 0..2 { all.push(|| word.len()) }
+    print(all.len())
+}
+//> `word` may have already been moved
+//> give the closure a copy, made before it: `let own = word.copy()`
+
+=== two_take_one
+fn main() {
+    let word = str("a")
+    let f = || word.len()
+    let g = || word.len()
+    print(f(), g())
+}
+//> `word` was already moved
+//> give the closure a copy, made before it: `let own = word.copy()`
+
+=== other_functions_in_one_list
+fn main() {
+    let n = 1
+    let all = [|x: int| x + n, |x: int, y: int| x + y]
+    print(all.len())
+}
+//> this closure has 2 parameters, but it gets 1
+//> it has to fit `fn(i64) -> i64`
+
+=== stores_what_it_owns
+struct Holder { text: &str }
+
+fn main() {
+    let word = str("a")
+    let put = |h: &mut Holder| { h.text = &word }
+    let mut h = Holder(text: "b")
+    put(&mut h)
+    print(h.text)
+}
+//> this closure can't store a pointer to `word` in its parameter
+//> store a copy, or do it in a loop instead of a closure
+
+=== a_kept_closure_with_a_pointer_to_an_item
+struct User { name: str }
+
+fn main() {
+    let users = [User(name: "Ada")]
+    let fs: [fn() -> usize] = users.map(|u| || u.name.len())
+    print(fs.len())
+}
+//> this closure can't take `u.name` along
+//> make a copy first: `let name = u.name.copy()`
+
+=== a_kept_closure_takes_what_all_need
+fn main() {
+    let name = f"n{1}"
+    let fs: [fn(int) -> bool] = [1, 2].map(|n| |m| name.len() as int + n > m)
+    print(fs.len())
+}
+//> this closure can't give `name` away
+//> use a pointer to it, or a `.copy()`
+
+=== a_kept_closure_that_counts
+fn main() {
+    let mut n = 0
+    let f = |x: int| {
+        n += 1
+        x > 1
+    }
+    print([1, 2].filter(f), n)
+}
+//> this closure can't change `n`
+//> a `Mutex` can be changed by all of them: `let n = sync.mutex(..)`
+
+=== the_list_is_read_in_its_own_closure
+fn main() {
+    let mut fs: [fn(int) -> bool] = [|n| n > 1]
+    fs.retain(|f| f(1) || fs.len() > 1)
+}
+//> cannot borrow `fs` while `.retain()` mutably borrows it
+
+=== the_list_changes_in_the_loop
+fn main() {
+    let mut fs: [fn(int) -> bool] = [|n| n > 1]
+    for f in fs.filter(|f| f(2)) { fs.push(f) }
+}
+//> cannot push into `fs` while it is borrowed
+
+=== the_wrong_type
+fn main() {
+    let least = f"{1}"
+    let f = |x: &str| x.len() > least.len()
+    print([1, 2].filter(f))
+}
+//> type mismatch: expected `&str`, found `i64`
+
+=== a_kept_closure_that_can_fail
+fn main() {
+    let least = f"{1}"
+    let f = |x: int| {
+        if x > 1 { fail least.copy() }
+        return true
+    }
+    print([1, 2].filter(f))
+}
+//> this function can fail, but `filter` doesn't expect an error
+//> handle the error in a closure: `filter(|x| f(x) else ..)`
+
+=== gives_a_pointer_to_a_closure_that_is_gone
+struct Named { name: str, f: fn() -> int }
+
+fn main() {
+    let first = [Named(name: "a", f: || 1)].filter(|n| (n.f)() == 1)
+    print(first.len(), first)
+}
+//> the result of `filter` would point into a value that is gone by then
+//> give that value a name in a line before this one, or copy what you need from it

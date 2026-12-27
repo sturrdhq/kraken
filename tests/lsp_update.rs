@@ -136,7 +136,8 @@ fn a_broken_program_changes_nothing() {
     let mut editor = Editor::new("broken");
     editor.open("fn unsaved() {}");
     let program = fs::read(KRAKEN).expect("reads kraken");
-    editor.install(&program[..program.len() / 2]);
+    // On Linux, the last three quarters of a debug build are only for debuggers, so half of it still runs.
+    editor.install(&program[..program.len() / 100]);
     editor.wait_for("was installed again, but it doesn't run");
     let answer = editor.hover(10);
     assert!(answer.contains("fn unsaved()"), "{answer}");

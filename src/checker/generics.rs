@@ -9,11 +9,13 @@
 
 use super::*;
 use super::calls::results;
+use super::chains::{Chains, ListCall, Places, name_the_chains};
 use super::json::{self, Made, PrivateInJson, Way};
 use super::library::{InVersion, number};
 use super::limits::EarlyDefault;
 use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
+use super::taken::TakenAlong;
 use super::traits::type_named;
 use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
 use crate::token::IntSuffix;
@@ -43,6 +45,13 @@ const VERSION_SIZE: usize = 500;
 pub(super) const CATCH_PANIC_ONLY: &str = "std/sync::catch_panic_only";
 
 pub(super) const WAIT_EACH: &str = "std/sync::wait_each";
+/// The methods that always call the function that they get, once, as their last argument.
+pub(super) const RUNS_ONCE: [&str; 4] = [
+    "std/sync::Mutex.update",
+    "std/sync::Mutex.update_with",
+    "std/sync::Mutex.with_lock",
+    "std/sync::Mutex.with_lock_with",
+];
 
 /// `sync.spawn` and `sync.spawn_os`, whose type parameter is all that a function gives.
 pub(super) fn starts_task(template: &str) -> bool {
@@ -157,6 +166,9 @@ pub(super) struct Findings {
     /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
     /// them has been checked: see `OwnLoops`.
     pub(super) own_loops: HashMap<Span, Hold>,
+    /// The calls of `filter`, `map` and the others like them, and the `for` loops over what they give. See `chains`.
+    pub(super) list_calls: HashMap<Span, ListCall>,
+    pub(super) chain_loops: HashMap<Span, bool>,
     /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter.
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
@@ -164,6 +176,8 @@ pub(super) struct Findings {
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
     /// called.
     pub(super) expr_types: HashMap<Span, Type>,
+    /// Every expression with a `&str` that is copied, because a `str` is needed there.
+    pub(super) text_copies: HashSet<Span>,
     /// Every `p.a` that moves the field out of `p`.
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
@@ -181,6 +195,10 @@ pub(super) struct Findings {
     pub(super) own_names: Vec<OwnName>,
     /// JSON for types with private fields, in a version whose own module can't see them.
     pub(super) private_in_json: Vec<PrivateInJson>,
+    /// What moves into each closure that owns what it uses, by where the closure is.
+    pub(super) taken: HashMap<Span, TakenAlong>,
+    /// The types of the closures that are kept and have variables of their own.
+    pub(super) counted: Vec<Type>,
 }
 
 // =============================================================================
@@ -193,6 +211,12 @@ pub(super) trait Rewrite {
     fn expr(&mut self, _expr: &mut Expr) {}
     /// Called after everything inside the statement.
     fn stmt(&mut self, _stmt: &mut Stmt) {}
+    /// Called after everything inside the block.
+    fn block(&mut self, _stmts: &mut Vec<Stmt>) {}
+    /// False if the bodies of loops and closures stay as they are.
+    fn goes_into_loops(&self) -> bool {
+        true
+    }
 }
 
 pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
@@ -218,7 +242,7 @@ pub(super) fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     r.type_expr(ty);
 }
 
-fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
+pub(super) fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
     for stmt in &mut block.stmts {
         match &mut stmt.kind {
             StmtKind::Let { ty, value, .. } => {
@@ -237,18 +261,23 @@ fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body } => {
                 walk_expr(cond, r);
-                walk_block(body, r);
+                if r.goes_into_loops() {
+                    walk_block(body, r);
+                }
             }
             StmtKind::For { iter, body, .. } => {
                 walk_expr(iter, r);
-                walk_block(body, r);
+                if r.goes_into_loops() {
+                    walk_block(body, r);
+                }
             }
         }
         r.stmt(stmt);
     }
+    r.block(&mut block.stmts);
 }
 
-fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
+pub(super) fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
     match &mut expr.kind {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         ExprKind::Format(parts) => {
@@ -327,6 +356,13 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
             walk_block(block, r);
         }
         ExprKind::Block(block) => walk_block(block, r),
+        ExprKind::Closure(closure) => {
+            closure.params.iter_mut().filter_map(|p| p.ty.as_mut()).for_each(|ty| walk_type(ty, r));
+            closure.taken.iter_mut().for_each(|taken| walk_expr(&mut taken.place, r));
+            if r.goes_into_loops() {
+                walk_block(&mut closure.body, r);
+            }
+        }
     }
     r.expr(expr);
 }
@@ -710,7 +746,24 @@ impl Rewrite for Findings {
                 expr.kind =
                     ExprKind::Format(value.into_iter().map(|expr| FormatPart::Value { expr, spec: None }).collect());
             }
+            ExprKind::Closure(closure) => {
+                if let Some(along) = self.taken.get(&span) {
+                    walk_block(&mut closure.body, &mut NamesInside(&along.names));
+                    closure.taken.clone_from(&along.taken);
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+/// Writes the names that places outside have in the body of a closure that owns them.
+struct NamesInside<'a>(&'a HashMap<Span, String>);
+
+impl Rewrite for NamesInside<'_> {
+    fn expr(&mut self, expr: &mut Expr) {
+        if let Some(name) = self.0.get(&expr.span) {
+            expr.kind = ExprKind::Ident(name.clone());
         }
     }
 }
@@ -772,6 +825,7 @@ fn fn_type_to_expr(f: &FnType, span: Span) -> FnTypeExpr {
         return_from: of_result(&f.return_from),
         error_type: f.error_type.as_ref().map(|ty| type_to_expr(ty, span)),
         error_from: of_result(&f.error_from),
+        is_closure: f.is_closure,
     }
 }
 
@@ -790,6 +844,7 @@ fn fn_type_of(decl: &FnDecl) -> TypeExpr {
             return_from: decl.return_from.clone(),
             error_type: decl.error_type.clone(),
             error_from: decl.error_from.clone(),
+            is_closure: false,
         })),
         span: decl.span,
     }
@@ -881,7 +936,7 @@ fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
 }
 
 /// The errors for the types whose values can't go to another task.
-fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
+pub(super) fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span) -> Vec<Diagnostic> {
     let known = types.iter().filter(|ty| !ty.is_error() && !registry.mentions_stand_in(ty));
     known
         .filter_map(|ty| match ty {
@@ -950,9 +1005,14 @@ pub(super) fn is_known(ty: &Type) -> bool {
     match ty {
         Type::Unknown | Type::Error | Type::Never | Type::Void | Type::Range(_) => false,
         Type::List(t) | Type::Array(t, _) | Type::Optional(t) => is_known(t),
-        Type::Ref { inner, .. } => is_known(inner),
+        Type::Ref { inner, .. } => match &**inner {
+            Type::Fn(f) => f.types().all(|ty| *ty == Type::Void || is_known(ty)),
+            _ => is_known(inner),
+        },
         Type::Map(k, v) => is_known(k) && is_known(v),
         Type::Fallible { .. } => false,
+        // It has no size, so it can only be behind a pointer.
+        Type::Fn(f) if f.is_closure => false,
         Type::Fn(f) => {
             let has_result = f.return_type != Type::Void;
             f.params.iter().chain(has_result.then_some(&f.return_type)).chain(&f.error_type).all(is_known)
@@ -1427,7 +1487,10 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        let args: Vec<Type> = args.iter().flat_map(Type::results).cloned().collect();
+        // A task only gives a `&str` that is written in the program: a function without parameters has no other one, and
+        // what a closure gives is checked where it is.
+        let is_fixed_text = |ty: &&Type| template == TASK && **ty == Type::StrView;
+        let args: Vec<Type> = args.iter().flat_map(Type::results).filter(|ty| !is_fixed_text(ty)).cloned().collect();
         let found = wrong_to_send(&self.registry, &args, origin);
         found.into_iter().for_each(|d| self.report(d));
     }
@@ -1489,6 +1552,8 @@ impl<'p> ProgramChecker<'p> {
             self.current = around;
             self.settle_new_types();
         }
+        let (mut settled_sites, mut open_sites) = (HashSet::new(), HashSet::new());
+        let mut places = Places::new();
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             if let Some(within) = &self.within {
@@ -1496,23 +1561,35 @@ impl<'p> ProgramChecker<'p> {
             }
             checker.two_names = self.two_names && kind == BodyKind::Version && self.registry.limited.is_empty();
             checker.check_body(&decl.as_ref().unwrap_or(f).body);
-            if !checker.findings.own_loops.is_empty() {
-                let mut own_loops = OwnLoops(checker.findings.own_loops);
-                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut own_loops);
+            checker.findings.settled_sites.extend(settled_sites.drain());
+            checker.findings.open_sites.extend(open_sites.drain());
+            let mut found = checker.findings;
+            if !found.own_loops.is_empty() || !found.list_calls.is_empty() {
+                (settled_sites, open_sites) = (found.settled_sites, found.open_sites);
+                let body = &mut decl.get_or_insert_with(|| f.clone()).body;
+                walk_block(body, &mut OwnLoops(std::mem::take(&mut found.own_loops)));
+                walk_block(body, &mut Chains::new(found.list_calls, found.chain_loops, &mut places));
                 continue;
             }
+            checker.findings = found;
             if checker.needs.is_empty() || !self.has_new_names() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
-                self.diagnostics.extend(found.into_iter().map(name_the_iterator));
+                let found = found.into_iter().map(name_the_iterator).collect();
+                self.diagnostics.extend(name_the_chains(found, &places));
                 self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
+                self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
+                if kind != BodyKind::Alone {
+                    let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
+                    self.registry.counted.extend(counted);
+                }
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !findings.shown.is_empty() {
+                } else if !findings.shown.is_empty() || !findings.taken.is_empty() {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -2087,9 +2164,21 @@ impl<'a> FnChecker<'a> {
     /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
     /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
     pub(super) fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
+        self.type_if(expr, None)
+    }
+
+    /// The same, where an `expected` is wanted.
+    fn type_if(&mut self, expr: &'a Expr, expected: Option<&Type>) -> (Type, bool) {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }
+        let result = self.try_out(|me| me.check_expr(expr, expected).ty);
+        self.probed.insert(expr.span, result.clone());
+        result
+    }
+
+    /// Does `check` without any effect on the function, apart from what it gives. That can be a guess.
+    pub(super) fn try_out<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let vars = self.vars.clone();
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
@@ -2101,8 +2190,8 @@ impl<'a> FnChecker<'a> {
             .map(|f| (f.break_states.len(), f.continue_states.len()))
             .collect();
         let guessed = std::mem::take(&mut self.guessed);
-        let ty = self.check_expr(expr, None).ty;
-        let result = (ty, std::mem::replace(&mut self.guessed, guessed));
+        let found = check(self);
+        let result = (found, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
         self.take_errors_after(reported);
@@ -2112,7 +2201,6 @@ impl<'a> FnChecker<'a> {
             frame.break_states.truncate(breaks);
             frame.continue_states.truncate(continues);
         }
-        self.probed.insert(expr.span, result.clone());
         result
     }
 
@@ -2171,7 +2259,8 @@ impl<'a> FnChecker<'a> {
         for literals in [false, true] {
             for (written, arg) in args {
                 let open = |p: &str| params.iter().any(|q| q == p) && !found.contains_key(p);
-                if !mentions(written, &open) || !literals && fits_several_types(arg) {
+                let is_closure = matches!(arg.kind, ExprKind::Closure(_));
+                if !mentions(written, &open) || is_closure || !literals && fits_several_types(arg) {
                     continue;
                 }
                 let (ty, guess) = self.type_of(arg);
@@ -2185,11 +2274,64 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
-        for (written, arg) in args {
-            if params.iter().any(|p| !found.contains_key(p)) {
-                self.solve_with_function(params, found, written, arg);
+        // What one closure gives can be what the next one takes.
+        let mut before = usize::MAX;
+        while before != found.len() && params.iter().any(|p| !found.contains_key(p)) {
+            before = found.len();
+            for (written, arg) in args {
+                match &arg.kind {
+                    ExprKind::Closure(closure) => self.solve_with_closure(params, found, written, arg, closure),
+                    _ => self.solve_with_function(params, found, written, arg),
+                }
             }
         }
+    }
+
+    /// Goes on with a closure. What is known of its parameters is enough to check it, and that tells what it gives.
+    fn solve_with_closure(
+        &mut self,
+        params: &[String],
+        found: &mut HashMap<String, Type>,
+        written: &TypeExpr,
+        arg: &'a Expr,
+        closure: &Closure,
+    ) {
+        // `borrowed` says if the closure is only used during the call, and if it may change something then.
+        let (borrowed, wanted) = match &written.kind {
+            TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => {
+                (Some(*mutable), &**inner)
+            }
+            TypeKind::Optional(inner) if matches!(inner.kind, TypeKind::Fn(_)) => (None, &**inner),
+            TypeKind::Fn(_) => (None, written),
+            _ => {
+                if closure.params.iter().all(|param| param.ty.is_some()) {
+                    let (ty, _) = self.type_of(arg);
+                    self.fit(written, &ty, params, found);
+                }
+                self.closure_types.insert(arg.span, None);
+                return;
+            }
+        };
+        let TypeKind::Fn(wanted) = &wanted.kind else { return };
+        for (param, wanted) in closure.params.iter().zip(&wanted.params) {
+            if let Some(ty) = &param.ty {
+                let ty = self.resolve_value_type(ty);
+                self.fit(&wanted.ty, &ty, params, found);
+            }
+        }
+        let known: Option<Vec<Type>> = wanted.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
+        let Some(known) = known else { return };
+        let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
+        let error = wanted.error_type.as_ref().map(|ty| self.filled_in(ty, found).unwrap_or(Type::Unknown));
+        let f = FnType::from_written(wanted, known, result, error);
+        let f = Type::Fn(Box::new(f));
+        let expected = match borrowed {
+            Some(mutable) => Type::make_ref(mutable, f),
+            None => f,
+        };
+        let (ty, _) = self.type_if(arg, Some(&expected));
+        self.closure_types.insert(arg.span, Some(expected));
+        self.fit(written, &ty, params, found);
     }
 
     /// Goes on with an argument that is a generic function itself: `map(&xs, first)`. What is known of
@@ -2201,6 +2343,11 @@ impl<'a> FnChecker<'a> {
         written: &TypeExpr,
         arg: &Expr,
     ) {
+        // For a function that takes a `&fn(..)`, too.
+        let written = match &written.kind {
+            TypeKind::Ref { inner, .. } => inner,
+            _ => written,
+        };
         let (TypeKind::Fn(wanted), ExprKind::Ident(name)) = (&written.kind, &arg.kind) else {
             return;
         };
@@ -2250,17 +2397,18 @@ impl<'a> FnChecker<'a> {
             self.solve(params, found, args, result, expected);
             return;
         };
-        let fits = |me: &Self, found: &HashMap<String, Type>| {
+        // With `copied`, a `&str` fits a `str` too.
+        let fits = |me: &Self, found: &HashMap<String, Type>, copied: bool| {
             let ty = match me.filled_in(result, found) {
                 Some(Type::Optional(inner)) if before != Before::Nothing => Some(*inner),
                 ty => ty,
             };
-            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty) || copied && becomes_str(expected, &ty))
         };
         if before != Before::Nothing {
             let guessed = self.guessed;
             self.solve(params, found, args, None, None);
-            if params.iter().all(|p| found.contains_key(p)) && fits(self, found) {
+            if params.iter().all(|p| found.contains_key(p)) && fits(self, found, false) {
                 return;
             }
             self.guessed = guessed;
@@ -2274,20 +2422,31 @@ impl<'a> FnChecker<'a> {
             expected = inner;
         }
         self.solve(params, found, args, Some(result), Some(expected));
-        if fits(self, found) {
+        if fits(self, found, false) {
             return;
         }
         let mut other = known;
         self.fit(result, inside_optional(result, expected), params, &mut other);
         self.solve(params, &mut other, args, None, None);
+        if !fits(self, &other, false) || !params.iter().all(|p| other.contains_key(p)) {
+            return;
+        }
+        let mut has_copies = false;
         let args_fit = args.iter().all(|(written, arg)| {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in(written, &other);
-                wanted.is_none_or(|wanted| quoted_fits(arg, &wanted) || is_assignable(self.registry, &wanted, &actual))
+                wanted.is_none_or(|wanted| {
+                    if is_assignable(self.registry, &wanted, &actual) || quoted_fits(arg, &wanted) {
+                        return true;
+                    }
+                    has_copies = true;
+                    becomes_str(&wanted, &actual)
+                })
             }
         });
-        if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {
+        // In `let one: str = first(&name, &other)`, only the text that comes back is copied, not both before.
+        if args_fit && !(has_copies && fits(self, found, true)) {
             *found = other;
         }
     }
@@ -2357,9 +2516,17 @@ impl<'a> FnChecker<'a> {
         if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
             let what = short(what);
+            let open = args.iter().find_map(|arg| match &arg.value.kind {
+                ExprKind::Closure(closure) => closure.params.iter().find(|param| param.ty.is_none()),
+                _ => None,
+            });
+            let help = match open {
+                Some(param) => format!("write what type `{0}` has: `|{0}: int| ..`", param.name.name),
+                None => format!("specify it in brackets: `{what}[{blanks}]`"),
+            };
             let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
                 .with_code("unknown-type-argument")
-                .with_help(format!("specify it in brackets: `{what}[{blanks}]`"));
+                .with_help(help);
             self.report(found);
         }
         None
@@ -2378,12 +2545,19 @@ impl<'a> FnChecker<'a> {
     /// Checks a value where nothing says which type it should have, because of a mistake elsewhere.
     /// That it's missing for a `none` or `[]` in it isn't reported. True if another mistake was.
     pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
+        let reported = self.diagnostics.len();
+        // Without the types of its parameters, there is nothing to say about a closure.
+        if matches!(value.kind, ExprKind::Closure(_)) {
+            let Some(expected) = self.closure_types.get(&value.span).cloned() else {
+                return false;
+            };
+            return self.check_expr(value, expected.as_ref()).ty.is_error() || self.diagnostics.len() > reported;
+        }
         let outer = std::mem::replace(&mut self.in_open_call, true);
-        let before = self.diagnostics.len();
         let mut info = self.check_expr(value, None);
         self.needs_value(&mut info, value);
         let wrong = info.ty.is_error();
-        let found = self.take_errors_after(before);
+        let found = self.take_errors_after(reported);
         let known = |d: &Diagnostic| d.code != Some("cannot-infer") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
         self.diagnostics.extend(found.into_iter().filter(known));
@@ -2434,7 +2608,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Like `written_type`, and with `is_result` also for what a function gives.
-    fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
+    pub(super) fn written_result(&mut self, ty: &TypeExpr, is_result: bool) -> Type {
         match &ty.kind {
             TypeKind::Fails { ok, err } if is_result => Type::Fallible {
                 ok: Box::new(self.written_result(ok, true)),
@@ -2471,7 +2645,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The full name of one version of a generic type, if it is written out. Asks for it if not.
-    fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
+    pub(super) fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
         let name = version_name(template, &args);
         if self.registry.is_type_name(&name) {
             return Some(name);
@@ -2772,7 +2946,10 @@ impl<'a> FnChecker<'a> {
     fn solve_from_type(&self, decl: &FnDecl, params: &[String], expected: Option<&Type>) -> HashMap<String, Type> {
         let mut found = HashMap::new();
         let written = fn_type_of(decl);
-        if let Some(expected) = expected {
+        // A parameter `&mut fn(&mut T)` also takes a function with a name.
+        let closure = expected.and_then(Type::as_closure);
+        let function = closure.map(|(_, f)| Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() })));
+        if let Some(expected) = function.as_ref().or(expected) {
             self.fit(&written, inside_optional(&written, expected), params, &mut found);
         }
         found

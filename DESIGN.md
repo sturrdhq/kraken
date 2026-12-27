@@ -54,7 +54,7 @@ let ratio: f64 = 0.5
   - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
   - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
-  - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [Text in quotes as a `str`](#text-in-quotes-as-a-str).
+  - **String literals**: `"hello"` is a `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). Where a `str` is needed, it is a `str` of its own: `User(name: "Ada")`. See [A `&str` where a `str` is needed](#a-str-where-a-str-is-needed).
 - **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
 - **Built-in numeric constants**:
   - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
@@ -253,35 +253,37 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, parts such as `s[0..5]`, `s[5..]` and `s[..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
-### Text in Quotes as a `str`
-A text in quotes works wherever a `str` is needed. There, `"Ada"` means `str("Ada")`:
+### A `&str` Where a `str` Is Needed
+A `&str` works wherever a `str` is needed, and so does a text in quotes. There, `word` means `str(word)`: a copy, a text of its own.
 
 ```kraken
 struct User { name: str, nick: str?, tags: [str] }
 
 fn title(user: &User) -> str {
     if user.tags.is_empty() { return "guest" }
-    return user.tags[0].copy()
+    return &user.tags[0]
 }
 
 fn main() {
-    let mut user = User(name: "Ada", nick: "A", tags: ["admin"])
-    user.tags.push("editor")
-    user.name = "Ada Lovelace"
+    let line = str("Ada admin editor")
+    let mut user = User(name: "Ada", nick: "A", tags: [])
+    for word in line.split(" ") { user.tags.push(word) }
+    user.name = user.name[1..]
     let shown = user.nick else "no nickname"
     let ages: [str: int] = ["Ada": 36]
-    print(user.name, user.tags, shown, ages) // Ada Lovelace ["admin", "editor"] A {"Ada": 36}
+    print(user.name, user.tags, shown, ages) // da ["Ada", "admin", "editor"] A {"Ada": 36}
     print(title(&User(name: "Bo", nick: none, tags: []))) // guest
 }
 ```
 
 - **Where:** arguments, fields, enum values, `let x: str = ..` and other assignments, `return`, `fail`, `push`, the items of a list, the keys and values of a map, the value after `else`, and every branch of `? :`, `if` and `when`. A `str?` and a `T!E` work too, and so does text over several lines (`"""`).
-- **Only for a text written in quotes in that place.** A variable or a constant with a `&str` still needs `str(name)`. That makes a copy, and a copy of a text always shows in the code.
+- **Only a `&str`,** also behind another pointer, and a `&mut str`. Lists, maps and structs still need `.copy()`, because those copies can be large. So does a `&str?` for a `str?`, because the text can be missing.
+- **A `str` is never copied.** `greet(name)` with a `str` still gives it away, so using `name` later is an error. `greet(&name)` makes a copy.
+- **It costs the same as `str(word)`:** one copy, made at the same place. `str(word)` still works everywhere, and gives the same program. `kraken lint` says where a copy isn't needed.
 - **Without a type, it stays a `&str`:** `let x = "a"`, `["a", "b"]`, and `id("a")` in `fn id[T](x: T)`. So to change a text later, write `let mut out = str("")` or `let mut out: str = ""`.
 - **The other branch or item can decide too.** `known ? "none" : name` is a `str` if `name` is one, and so is `["none", name]` a `[str]`.
-- **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is in the program. Only `names == ["Ada"]` makes the list first.
-- **A `&&str` works too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
-- `str("Ada")` still works everywhere, and gives the same program.
+- **Where the text is only read, nothing is copied:** `name == "Ada"`, `ages["Ada"]`, `names.contains("Ada")` and `when &name { "Ada" { .. } }` use the text where it is. Only `names == ["Ada"]` makes the list first.
+- **A text in quotes works as a `&&str` too, and copies nothing:** `line.split(" ").get(0) else "none"`. The text lasts as long as the program.
 
 ### Text Over Several Lines (`"""`)
 ```kraken
@@ -761,8 +763,8 @@ fn main() {
 ```
 
 - **The type.** `fn(int, &str) -> bool fails str`. The parameters can have names, which don't change the type. `?`, `fails` and `from` belong to the nearest function type, so an optional function is `(fn(int) -> int)?`.
-- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. There are no functions without a name, and a function value can't bring variables along.
-- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` and formatted text show `<fn>`.
+- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. One that brings variables along is a [closure](#closures-that-are-kept).
+- **It is copied like a number** and holds no borrow. Functions can't be compared with `==`. `print` and formatted text show `<fn>`.
 - **Calling.** Every expression that gives a function can be called: `f(2)`, `handlers[i](&req)`, `route.handler(&req)`, `pick("x")(2)`. The arguments have no names. The function is read before the arguments. An optional one has to be unwrapped first.
 - **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
 
@@ -770,7 +772,127 @@ fn main() {
 
 The rule for values moved out of a `&mut` goes for function types as well, so a function that returns `-> Pair from q.name` doesn't fit in a `fn(&mut Queue) -> Pair`.
 
-A function can be used where its parameters and results are the same, and it borrows and stores no more than the type says. This only goes for the function itself. A `[fn(...)]` or a `&mut fn(...)` needs exactly the same type, because a list that is filled through one type could otherwise be called through another.
+A function can be used where its parameters and results are the same, and it borrows and stores no more than the type says. This only goes for the function itself. A `[fn(...)]` or a `&mut (fn(...))` needs exactly the same type, because a list that is filled through one type could otherwise be called through another.
+
+### Closures (`|x| x + n`)
+A closure is a function without a name, written right where it is needed. It can use the variables around it.
+
+```kraken
+fn sum(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut total = 0
+    for x in xs { total += f(x) }
+    return total
+}
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let k = 10
+    print(sum(&xs, |x| x * k))
+
+    let mut large: [int] = []
+    each(&xs, |x| {
+        if x < 2 { return }
+        large.push(x * k)
+    })
+    print(large)
+}
+```
+
+- **The form.** `|x| x * 2`, `|a, b| a + b`, `|| count(&text)`, or a block: `|x| { ... return x }`. A block gives its value with `return`, or as its last line. `return` only ends this one call of the closure. `break` and `continue` can't leave it.
+- **The types** come from the function that is called. `|x: int|` is allowed, and has to be the same type. In a call of a generic function, the other arguments are read first, and what the closure gives can decide the rest: `conv(&names, |n| n.len())` with `f: &fn(&T) -> R` finds `R`.
+- **The function that takes the closure says what it may do**, in its signature:
+
+| Parameter | What it is |
+| --- | --- |
+| `f: &fn(int) -> bool` | A closure that is used during the call. It can only read the variables around it. |
+| `f: &mut fn(int)` | The same, and it can change them. |
+| `f: fn(int) -> bool` | A function value that can be kept: a function with a name, or a closure that owns what it uses (next part). |
+
+  There is no word like `move`, and no list of the variables.
+- **Borrows.** A closure points at the variables that it uses, for as long as the call takes, as if they were arguments: `&x` for what it only reads, `&mut x` for what it changes. So `each(&xs, |x| xs.push(x))` is refused. After the call, they are free again. Only the field that is used is borrowed, not the whole struct.
+- **Everything outside has to be there when the closure is made.** A closure can't give a variable from outside away, because it can run more than once. It can't fill one that was given away before, either. A closure in a lock can (see below).
+- **What it gives** can point at the variables outside, and these stay borrowed for as long as the result is used. It can't point at the closure's own variables. What the parameters point at can only be put outside if the signature says so.
+- **A function with a name fits, too:** `sum(&xs, double)`. So does a `&f` of a variable that holds a function. `&fn` fits where a `&mut fn` is needed, but not the other way round. A pointer to a variable that holds a function is written with parentheses: `&(fn(int) -> int)`, or `&mut (fn(int) -> int)` to put another function in there.
+- **Errors.** `try` and `fail` work if the type says so: `f: &fn(&str) -> int fails str`.
+- **Closures in closures** work. What the inner one changes, the outer one changes as well, so it needs a `&mut fn`, too.
+- **Passing it on.** A function can give its `f` to another function. It can't be put into a field or a list: that takes a `fn(..)` without the `&`.
+- **In a lock.** `update`, `update_with`, `with_lock` and `with_lock_with` of a `Mutex` take a `&mut fn(&mut T)`, and run it exactly once. So a closure that is written right into the call can also give away what is outside: `m.update(|users| users.push(user))`. `user` moves into the closure, and is gone after the call, also if the closure only gives it away in one of its branches. Nothing that points into the locked value can get out, because another task can change that value after the lock: not as the result, and not in a variable outside.
+
+**What it costs.** Nothing is copied, and no memory is requested. A closure is a small struct on the stack with one pointer for each variable that it uses. The compiler writes a version of the called function for each closure that it gets, so the calls in there are direct and often disappear. This stops if the versions of one function get too large, or are nested more than four deep. Then the closure is called through a pointer.
+
+### Closures that are kept
+Where a `fn(int) -> int` is wanted, without a `&`, a closure is a function value like any other. It can be in a variable, a field, a list or a map, be given back by a function, and go to another task.
+
+```kraken
+struct Button { name: str, pressed: fn(&str) -> str }
+
+fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }
+
+fn main() {
+    let add = adder(3)
+    let twice = |x: int| x * 2
+    print(add(1), twice(4))                          // 4 8
+
+    let title = f"Notes {1}"
+    let button = Button(name: "save", pressed: |by| f"{title}, saved by {by}")
+    print(button.pressed("Ada"))                     // Notes 1, saved by Ada
+}
+```
+
+- **It owns what it uses.** `title` moves into the closure, as into a function that takes a `str`. Using it afterwards is an error that shows both lines. If only `user.name` is used, only that field moves. The whole value moves if its type has a `close`. Numbers, `bool`, functions and texts of the program are copied.
+- **It can't take a pointer along,** because it can be there longer than what the pointer points at. `str(text)` or a `.copy()` before the closure makes a value of its own. C pointers can't go in either: a function value can go to another task. This is the same rule as for `sync.shared(x)`.
+- **It can only read what it owns,** because all copies of the closure share that. A closure that counts takes a `Mutex`: `let count = sync.mutex(0)`. It can't give anything away, and its result can't point into what it owns.
+- **Types.** They come from the place that the closure goes into. In `let twice = |x: int| x * 2` nothing says them, so the parameters need theirs. The result never does.
+- **It can't call itself.** That takes a function with a name.
+- **It closes what it owns** when the last copy is gone. If it owns a `Shared` or a `Mutex` that it is in itself, that never happens, as with an `Arc` in Rust.
+
+**What it costs.** A closure without variables is an ordinary function. One with variables is a block of memory with a counter, its code and the variables, and the function value is the address of that block. A copy adds one to the counter. The counter only has to work for several tasks at once if the program starts some.
+
+A `fn(int) -> int` always has 8 bytes. The compiler sees the whole program, so it knows which function types a closure with variables goes into. Values of these types say in their top bit whether they are a function or a closure: a call looks at that bit first, which is one instruction. No address of a program has this bit, because x86-64 and arm64 keep the upper half of all addresses for the kernel. All other function types are plain addresses, and cost nothing more.
+
+A closure that never leaves its function has no block and no counter. In `let large = |u: &User| u.age > least; users.filter(large)`, `large` is only passed to something that calls it, so it costs the same as `users.filter(|u| u.age > least)`, as in Rust. It gets a block if it goes into a list, a field, a result, a task or a parameter `fn(..)`, if its variable gets another value, or if it owns two or more values that have to be closed. And where a function always gives the same closure, as `adder` does, `add(1)` calls it directly.
+
+While a closure runs, something else could take it out of its place: `app.handler(&mut app)` can put another function into `app.handler`. Where an argument makes that possible, the call is an owner of its own, so the closure is there until it ends.
+
+### Lists with closures (`filter`, `map`, `find`, `any`, `all`, `count`, `retain`, `sort_by`)
+```kraken
+struct User { name: str, age: int }
+
+fn main() {
+    let users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9), User(name: "Cy", age: 51)]
+    let adults = users.filter(|u| u.age > 17)
+    print(adults.len(), adults[0].name)
+    print(users.map(|u| u.name.len()))
+    if let first = users.find(|u| u.name.starts_with("C")) { print(first.name) }
+    print(users.any(|u| u.age > 50), users.all(|u| u.age > 17), users.count(|u| u.age > 17))
+    for name in users.filter(|u| u.age > 17).map(|u| &u.name) { print(name) }
+
+    let mut team = users
+    team.sort_by(|a, b| a.age < b.age)
+    team.retain(|u| u.age > 17)
+    print(team.len(), team[0].name)
+}
+```
+
+| Method | What it gives |
+| --- | --- |
+| `xs.filter(f)` | A list with the items that `f` says yes to: `[&User]`, or `[int]` for types that are copied. |
+| `xs.map(f)` | A list with what `f` gives for each item. |
+| `xs.find(f)` | The first item that `f` says yes to, or `none`. |
+| `xs.any(f)`, `xs.all(f)` | A `bool`. They stop as soon as it is clear. |
+| `xs.count(f)` | How many items `f` says yes to. |
+| `xs.retain(f)` | Nothing. The list itself keeps the items that `f` says yes to, and the others close at once. |
+| `xs.sort_by(f)` | Nothing. The list or array itself is sorted: `f` says whether its first item comes before its second one. |
+
+- They work with `[T]`, `&[T]`, a part of a list and `[T; N]`. The closure gets what a `for` loop would get: a copy of a number, and a `&User` of a struct.
+- **One after the other.** In `users.filter(..).map(..)`, each item goes through both closures before the next one starts, as in Rust. This makes one list. With a `for` loop, `.len()`, `any`, `all`, `count` or `find` at the end, it makes none.
+- **Borrows.** The list, and everything that the closures use, stays borrowed until the last item. What `filter` and `find` give points into the list. So `load().filter(..)` is refused if the list from `load()` would be gone by then, but `load().map(|u| u.age)` works: it gives new values.
+- **`sort_by` keeps the order of equal items**, as in Rust. If `f` contradicts itself, such as `|a, b| true`, the order can be any, but each item stays in the list once.
+- The closures can change variables outside, such as a counter.
+- **`try` doesn't work in these closures yet.** Write the loop for that.
+- They are a loop in the compiled program, and cost the same as one written by hand. `retain` and `sort_by` are written out for each closure, so no call goes through a pointer.
 
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
@@ -876,7 +998,7 @@ kraken panic: list index out of bounds: index 5, len 2
 - **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-`, `*` or `-x` whose result doesn't fit panics too, and so does a shift by a negative number or by as many bits as the type has. With `--release` the result wraps, and `x << 8` is `x << 0` for a `u8`.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
 - **The functions** are listed in debug and in release, without a flag or a variable to set. The list ends with `main`, or with the function that the task began with. If more than 32 calls led there, the ones in the middle are only counted, and a call that repeats itself is one line with `(500 times)`.
-  - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way.
+  - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way. That never happens to a call of a function in the standard library that is written in C, such as `task.wait()`, unless it is called through a variable: a panic in there has no place of its own, so the first line is the one of the call.
   - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
   - The list needs no memory, so it also works if there is none left or if the stack is full.
   - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
@@ -884,7 +1006,7 @@ kraken panic: list index out of bounds: index 5, len 2
 - **Before the message**, everything that the program has printed comes out.
 - **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended. If another task waits for its result with `task.wait()`, there is none, so that is a panic too.
 - **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task and of `catch_panic`, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
-- **To go on after a panic**, call the function with `sync.catch_panic(f, value) -> R?`. It gives the result of `f(value)`, or `none` after a panic. If `f` has no result, it gives a `bool` instead: `true` if there was no panic. Everything that `f` owned closes, as in a task. The value can't have a `&mut` in it, because what is behind it could be half changed. `std/http` answers with `500` in this way.
+- **To go on after a panic**, run it with `sync.catch_panic(|| ..) -> R?`, or with `sync.catch_panic(f, value)`. It gives the result, or `none` after a panic. Without a result, it gives a `bool` instead: `true` if there was no panic. Everything that the function owned closes, as in a task. A closure can use what is around it but not change it, and the value can't have a `&mut` in it, because what is behind it could be half changed. `std/http` answers with `500` in this way.
 - **The exit code** isn't 0 if there was any panic, also if the program went on to its end.
 - **It costs almost nothing.** A check has only the address of its place, and only a check that fails uses it. In a program that starts tasks, the code that closes everything after a panic is beside the normal code and only runs then.
 - Where the mistake is expected, use a form that gives `none` instead: `xs.get(i)`, `m.get(key)`, `s.slice(a, b)`, `xs.slice(a, b)` or `a.checked_add(b)`.
@@ -1363,7 +1485,28 @@ Four simple compile-time rules enforce full memory safety:
 3. **Local borrow locking (non-lexical end at last use, per struct field)**:
    - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Only what can still run from here counts: after `if stop { eat(users); return }`, `users` was never moved. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop, or in every branch of an `if`), unless a `break` or `continue` could skip that.
    - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
-   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
+   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach and whose type can hold them. If no other field can hold a pointer, it stays where it was. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
+   - **Structs with pointers can be passed on.** The pointer fields of a parameter count one by one, as they do for a struct that the function made itself. So a function can take a struct with several pointers, change it, lend it, put it into another struct and give it away. That also works if the data has pointers itself. Here a `Reader` has a `text` that could point at its own `kept`:
+   ```kraken
+   struct Reader { text: &str, at: usize, kept: str }
+
+   struct Words { reader: &mut Reader, count: &mut int }
+
+   fn skip(words: &mut Words) {
+       words.reader.at += 1
+       *words.count += 1
+   }
+
+   fn rest(words: Words) -> &str from words.reader { return words.reader.text[words.reader.at..] }
+
+   fn after_two(words: Words) -> &str from words.reader {
+       let mut words = words
+       skip(&mut words)
+       skip(&mut words)
+       return rest(words)
+   }
+   ```
+     Three things are refused that can be safe, because a signature doesn't say enough about them. A function that gets `&mut two` could exchange two `&mut` fields of one type. So if their data has pointers, `two` can be given away as a whole after that, but not as a new `Two(a: two.a, b: two.b)`. And a call that gets `Two(a: &mut *x.a, b: &mut *x.b)` could store a pointer to the data of `b` in the data of `a`, if there is a field for it. So `x.a` and `x.b` can't be used after it. The third one is `fn f(p: &mut P)` with `let mut i = One(a: &mut *p, s: &mut s)`, where `P` has a text, a view that could point at it, and an `int` like `s`. After `i.next()`, which takes `&mut self`, `i` can't be given away by value, because the call could have put its pointers into other fields.
    - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
    - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
    ```kraken
@@ -1671,6 +1814,8 @@ fn main() {
       +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
 
+**What closes after a panic in a task** is written into the C code as guards. `clang` runs them on the way out of each function (`__attribute__((cleanup))`), and they cost nothing while nothing panics. Usually each value has its own guard, so it can stay in registers. But `clang` writes out the closing for each call that can panic. So with more than 16 parts to close in one function, all values and their flags are in one struct with one guard, and one function closes them, the last one first. The size and the time of `clang` then grow with the length of the function and not with its square. Only lists and maps that change in place keep a guard of their own there, so that a loop that fills a list stays fast. A function that never returns, such as a worker with `while true`, has guards as well, although it has no place where it closes its values.
+
 **The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That makes the code of most programs less than 0.3 % larger, and 0.6 % in a very large one. They run no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. Only functions that the program uses are in the table: the C code of each function says which others it uses, so the table has the right size before the linker runs. The notes themselves don't go into the program.
 
 ### Version Numbers
@@ -1729,7 +1874,7 @@ These features are agreed on and scheduled in implementation order:
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
 - Done: `f"{name} is {age}"` (Section 3), also with digits as in `{x:.2}`, with zeros in front as in `{n:05}`, and in hexadecimal as in `{n:x}`. Left for later: a width with spaces.
-- Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
+- Done: functions as values, such as `fn(&str) -> bool`, and closures (Section 4). Left for later: closures that are kept and point at something, with `from`.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.

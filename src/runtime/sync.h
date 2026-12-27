@@ -109,19 +109,24 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
     }
 }
 
+/* Takes the lock if it is free. All that matters here is `holder`, and that whoever has the lock sees what the
+ * last one did with it. So this only has to be an "acquire", and the unlock a "release". The full order of
+ * `atomic_compare_exchange_strong` costs half as much again on ARM. */
+KR_UNUSED static bool kr_mutex_take(KrLock* l, uintptr_t me) {
+    uintptr_t nobody = 0;
+    return atomic_compare_exchange_strong_explicit(&l->holder, &nobody, me, memory_order_acquire,
+                                                   memory_order_relaxed);
+}
+
 KR_UNUSED static void kr_mutex_lock(KrMutex m) {
     uintptr_t me = kr_lock_me();
-    uintptr_t nobody = 0;
-    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, me)) {
-        kr_mutex_lock_slow(m.lock, me);
-    }
+    if (!kr_mutex_take(m.lock, me)) kr_mutex_lock_slow(m.lock, me);
     kr_crash_off(); /* the value could be half changed */
 }
 
 /* Returns false if somebody else has it. */
 KR_UNUSED static bool kr_mutex_try(KrMutex m) {
-    uintptr_t nobody = 0;
-    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, kr_lock_me())) return false;
+    if (!kr_mutex_take(m.lock, kr_lock_me())) return false;
     kr_crash_off();
     return true;
 }
@@ -158,7 +163,10 @@ KR_UNUSED static void kr_mutex_unlock(KrMutex m) {
     kr_crash_on();
     uintptr_t me = kr_lock_me();
     uintptr_t holder = me;
-    if (atomic_compare_exchange_strong(&m.lock->holder, &holder, 0)) return;
+    if (atomic_compare_exchange_strong_explicit(&m.lock->holder, &holder, 0, memory_order_release,
+                                                memory_order_relaxed)) {
+        return;
+    }
     if (holder != (me | KR_LOCK_WAITED)) kr_fatal("could not unlock");
     kr_mutex_unlock_slow(m.lock);
 }
@@ -276,7 +284,7 @@ typedef enum KrChannelResult {
     KR_CHANNEL_TIMED_OUT,
 } KrChannelResult;
 
-KR_UNUSED static KrChannel* kr_channel_new(size_t most, size_t size) {
+KR_UNUSED KR_KEEPS_CALLER static KrChannel* kr_channel_new(size_t most, size_t size) {
     if (most == 0) kr_panic("a channel needs room for at least one value");
     KrChannel* c = (KrChannel*)kr_xmalloc(sizeof(KrChannel));
     memset(c, 0, sizeof(*c));
@@ -672,7 +680,7 @@ KR_UNUSED static int kr_select_in(KrSelectCase* s, KrCase* cases, size_t n, int6
  * with less than 0 there is no limit. A closed channel is also ready, and then `result`
  * is KR_CHANNEL_CLOSED. Only if it is KR_CHANNEL_OK, a value has moved, and only that of
  * this case. The same channel can be there more than once. */
-KR_UNUSED static int kr_select(KrCase* cases, size_t n, int64_t timeout_ms, KrChannelResult* result) {
+KR_UNUSED KR_KEEPS_CALLER static int kr_select(KrCase* cases, size_t n, int64_t timeout_ms, KrChannelResult* result) {
     if (n == 0 && timeout_ms < 0) kr_panic("a `select` without channels would wait forever");
     if (n > INT32_MAX / 4) kr_fatal("out of memory");
     KrSelectCase small[KR_SELECT_SMALL];

@@ -1,9 +1,9 @@
 //! Advice for a loop that makes a list only to go over it once.
 
-use super::repair::{Node, in_block, root_of};
+use super::repair::root_of;
 use super::{Fix, Lint, Severity};
 use crate::analysis::{Analysis, Kind, METHODS, On, SymbolId, Ty};
-use crate::ast::{BinaryOp, Block, Expr, ExprKind, FormatPart, Ident, Item, Program, StmtKind, UnaryOp};
+use crate::ast::{BinaryOp, Block, Expr, ExprKind, FormatPart, Ident, Item, Node, Program, StmtKind, UnaryOp, in_block};
 use crate::span::Span;
 
 /// A loop over `regex.find_all(text)` or `regex.split(text)`, and what gives the same items one by one.
@@ -116,7 +116,7 @@ impl Loop<'_> {
 }
 
 /// Collects the values that this expression looks at, but which are in no way a part of what it gives.
-fn only_read(expr: &Expr, found: &mut Vec<Span>) {
+pub(super) fn only_read(expr: &Expr, found: &mut Vec<Span>) {
     match &expr.kind {
         ExprKind::Format(parts) => {
             for part in parts {

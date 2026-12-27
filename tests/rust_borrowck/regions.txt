@@ -1217,7 +1217,7 @@ struct S { f: &int, g: &int }
 
 fn use_(c: S, _s: &int, _l: &int) -> S from c.f {               //-
 fn use_(c: S, _s: &int, _l: &int) -> S from c {                 //+
-    return c                                                    //= - `use_` can return a borrow from `c`
+    return c                                                    //= - `use_` can return a borrow from `c.g`
 }
 
 fn main() {

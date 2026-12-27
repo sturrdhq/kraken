@@ -68,6 +68,16 @@ typedef unsigned __int128 kr_u128;
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
 #endif
+/* A call of such a function never becomes a jump, also not if it is the last thing that a function does. So the function
+   that called it is still there for the message of a crash. */
+#if defined(__has_attribute)
+#if __has_attribute(not_tail_called)
+#define KR_KEEPS_CALLER __attribute__((not_tail_called))
+#endif
+#endif
+#if !defined(KR_KEEPS_CALLER)
+#define KR_KEEPS_CALLER
+#endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
 #define KR_ALWAYS(c) do { if (!(c)) __builtin_unreachable(); } while (0)
@@ -2498,6 +2508,9 @@ pub static KRAKEN_OS_H: &str = include_str!("runtime/os.h");
 /// `std/time`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
+
+/// Function values that can be a closure with variables of its own.
+pub static KRAKEN_CLOSURES_H: &str = include_str!("runtime/closures.h");
 
 /// `std/os.exec`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.

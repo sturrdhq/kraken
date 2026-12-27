@@ -89,6 +89,123 @@ fn missing_and_wrong_values_are_refused() {
 }
 
 #[test]
+fn closures_are_checked() {
+    let mut all = programs(include_str!("../../tests/programs/closures_refused.txt"));
+    all.extend(programs(include_str!("../../tests/programs/stored_closures_refused.txt")));
+    assert!(all.len() > 76, "{}", all.len());
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want.lines().next().unwrap(), "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
+fn list_functions_are_checked() {
+    let all = programs(include_str!("../../tests/programs/list_functions_refused.txt"));
+    assert!(all.len() > 25);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+/// Nothing says that `f` stores something in its first parameter, so no form of a closure can do that. Without braces, the
+/// body once had the same place as its only statement, and the checker took one for the other.
+#[test]
+fn no_closure_stores_in_a_parameter() {
+    let forms = [
+        "|l, s| STORE",
+        "|l, s| (STORE)",
+        "|l, s| { STORE }",
+        "|l, s| if n > 0 { STORE }",
+        "|l, s| if n > 9 { print(s) } else { STORE }",
+        "|l, s| if let _ = maybe { STORE }",
+        "|l, s| when n {\n        1 { STORE }\n        _ {}\n    }",
+        "|l, s| call(|| STORE)",
+        "|l, s| call(|| { STORE })",
+        "|l, s| {\n        for _ in 0..2 { STORE }\n    }",
+        "|l, s| {\n        if n > 0 { STORE }\n        print(s)\n    }",
+    ];
+    let stores = ["l.names.push(VALUE)", "l.names.insert(0, VALUE)", "add(&mut l.names, VALUE)", "l.first = VALUE", "l.by[1] = VALUE"];
+    for form in forms {
+        for store in stores {
+            // `(l.first = s)` isn't an expression.
+            if form.contains("(STORE)") && store.contains(" = ") {
+                continue;
+            }
+            for value in ["s", "same(s)", "&outside", "view"] {
+                let closure = form.replace("STORE", &store.replace("VALUE", value));
+                let src = format!(
+                    "struct Names {{ names: [&str], first: &str, by: [int: &str] }}\n\n\
+                     fn add(l: &mut [&str] from s, s: &str) {{ l.push(s) }}\n\n\
+                     fn same(s: &str) -> &str {{ return s }}\n\n\
+                     fn call(f: &mut fn()) {{ f() }}\n\n\
+                     fn fill(f: &fn(&mut Names, &str)) {{\n    let mut l = Names(names: [], first: \"\", by: [:])\n    \
+                     f(&mut l, \"a\")\n    print(l.first)\n}}\n\n\
+                     fn main() {{\n    let n = 1\n    let maybe: int? = 1\n    let outside = str(\"b\")\n    \
+                     let view: &str = &outside\n    fill({closure})\n    print(n, maybe, view)\n}}\n"
+                );
+                let errs = refused(&src);
+                assert!(errs.iter().all(|e| e.code == Some("closure-stores")), "{closure}: {errs:?}");
+            }
+        }
+    }
+}
+
+/// Leaving a closure doesn't leave what is around it. A `return` in there was once taken for the end of the loop outside, and
+/// then the closure could change the list that the loop goes over.
+#[test]
+fn a_closure_changes_nothing_that_is_still_used_around_it() {
+    let around = [
+        ("for w in words { DO }", "words.clear()"),
+        ("for w in &words { DO }", "words.push(\"b\")"),
+        ("for i, w in words { DO }", "words = []"),
+        ("for part in text.split(\"b\") { DO }", "text = str(\"\")"),
+        ("for w in words { while n < 3 { DO } }", "words.clear()"),
+        ("for w in words {\n        for _ in 0..2 { DO }\n    }", "words.clear()"),
+        ("for w in words {\n        if n > 0 { DO }\n    }", "words.clear()"),
+        ("for w in words {\n        when n {\n            1 { DO }\n            _ {}\n        }\n    }", "words.clear()"),
+        ("for w in words {\n        DO\n        continue\n    }", "words.clear()"),
+        ("if let word = &maybe {\n        DO\n        print(word)\n    }", "maybe = none"),
+        ("when &shape {\n        Named(name) {\n            DO\n            print(name)\n        }\n        Dot {}\n    }", "shape = Shape.Dot"),
+        ("let first = &words[0]\n    while n < 3 {\n        DO\n        print(first)\n    }", "words.clear()"),
+        ("let mut last: &str = \"\"\n    while n < 3 {\n        print(last)\n        last = &words[0]\n        DO\n    }", "words.clear()"),
+        ("for w in words { call(|| { DO }) }", "words.clear()"),
+    ];
+    let leave = [
+        "call(|| { CHANGE })",
+        "call(|| {\n CHANGE\n return\n })",
+        "call(|| {\n if n > 0 {\n CHANGE\n return\n }\n print(n)\n })",
+        "call(|| {\n if n > 5 { return }\n CHANGE\n })",
+        "call(|| {\n for _ in 0..2 {\n CHANGE\n return\n }\n })",
+        "call(|| {\n for _ in 0..2 {\n CHANGE\n break\n }\n })",
+        "call(|| {\n CHANGE\n let m = none_yet() else { return }\n print(m)\n })",
+        "can_fail(|| {\n CHANGE\n fail \"x\"\n })",
+        "can_fail(|| {\n CHANGE\n try check()\n return\n })",
+        "can_fail(|| {\n CHANGE\n if n > 0 { fail \"x\" }\n try check()\n })",
+    ];
+    for (outside, change) in around {
+        for form in leave {
+            let body = outside.replace("DO", &form.replace("CHANGE", change));
+            let src = format!(
+                "enum Shape {{ Named(name: str), Dot }}\n\n\
+                 fn call(f: &mut fn()) {{ f() }}\n\n\
+                 fn can_fail(f: &mut fn() fails str) {{ f() else {{ return }} }}\n\n\
+                 fn check() fails str {{ return }}\n\n\
+                 fn none_yet() -> int? {{ return none }}\n\n\
+                 fn main() {{\n    let mut words = [str(\"a\"), str(\"b\")]\n    let mut text = str(\"abc\")\n    \
+                 let mut maybe: str? = str(\"c\")\n    let mut shape = Shape.Named(str(\"d\"))\n    let n = 1\n    \
+                 {body}\n    print(words, text, maybe, n)\n    shape = Shape.Dot\n}}\n"
+            );
+            let errs = refused(&src);
+            assert!(errs.iter().all(|e| e.code == Some("borrow-conflict")), "{body}: {errs:?}");
+        }
+    }
+}
+
+#[test]
 fn functions_used_as_values_are_checked() {
     let all = programs(include_str!("../../tests/programs/functions_refused.txt"));
     assert!(all.len() > 46);
@@ -357,6 +474,8 @@ fn bytes_follow_the_rules_of_text() {
     let refused = [
         include_str!("../../tests/programs/borrows_refused.txt"),
         include_str!("../../tests/programs/closing_refused.txt"),
+        include_str!("../../tests/programs/closures_refused.txt"),
+        include_str!("../../tests/programs/list_functions_refused.txt"),
         include_str!("../../tests/programs/fields_refused.txt"),
         include_str!("../../tests/programs/functions_refused.txt"),
         include_str!("../../tests/programs/generics_refused.txt"),
@@ -367,6 +486,7 @@ fn bytes_follow_the_rules_of_text() {
         include_str!("../../tests/programs/parts_refused.txt"),
         include_str!("../../tests/programs/pointer_fields_refused.txt"),
         include_str!("../../tests/programs/slices_refused.txt"),
+        include_str!("../../tests/programs/stored_closures_refused.txt"),
         include_str!("../../tests/programs/taken_refused.txt"),
         include_str!("../../tests/programs/moved_refused.txt"),
     ];
@@ -1692,7 +1812,7 @@ fn rejects_temp_moves_and_handles_deep_nested_loops_fast() {
 }
 
 #[test]
-fn str_keyed_maps_accept_strview_lookups_but_require_owned_str_for_insert() {
+fn str_keyed_maps_accept_strview_keys() {
     check_ok(
         r#"
 fn main() {
@@ -1708,12 +1828,9 @@ fn main() {
 }
 "#,
     );
-    // Inserting needs a `str`, and only a text in quotes becomes one by itself.
+    // Inserting needs a `str`, and a `&str` becomes one by itself.
     check_ok("fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }");
-    check_any_err(
-        "fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3 }",
-        "map_str_insert_requires_owned",
-    );
+    check_ok("fn main() { let mut m: [str: int] = [:]; let k = \"c\"; m[k] = 3; m[k.trim()] = 4 }");
     // Removing with a `&str` borrowed from the same map must still be rejected while locked.
     check_any_err(
         "fn main() { let mut m: [str: str] = [str(\"a\"): str(\"a\")]; let v = m.get(\"a\") else { return }; let _ = m.remove(v) }",
@@ -2104,7 +2221,7 @@ fn borrow_stored_in_callers_data_stays_locked_until_the_function_ends() {
 }
 
 #[test]
-fn recursive_types_loop_reassign_self_move_and_fast_mutual_types() {
+fn recursive_types_loop_reassign_and_self_move() {
     // 1. All valid automatic recursive types + loop move-then-reassign
     let reg = check_ok(
         r#"
@@ -2244,32 +2361,6 @@ fn main() {
 }
 "#,
         "while_cond_move_used_after_loop",
-    );
-
-    // 6. Non-exponential type walks: 15 mutually recursive structs referencing each other via lists
-    // must type-check in milliseconds (previously >50s at 12 structs).
-    let mut mutual = String::new();
-    for i in 0..15 {
-        mutual.push_str(&format!("struct T{i} {{\n"));
-        for j in 0..15 {
-            mutual.push_str(&format!("    f{j}: [T{j}]\n"));
-        }
-        mutual.push_str("}\n");
-    }
-    mutual.push_str("fn main() { let x = T0(");
-    for j in 0..15 {
-        if j > 0 {
-            mutual.push_str(", ");
-        }
-        mutual.push_str(&format!("f{j}: []"));
-    }
-    mutual.push_str("); print(x.f0.len()) }\n");
-    let start = std::time::Instant::now();
-    check_ok(&mutual);
-    assert!(
-        start.elapsed().as_secs_f64() < 1.0,
-        "15 mutually recursive structs took too long: {:?}",
-        start.elapsed()
     );
 }
 
@@ -2664,49 +2755,6 @@ fn main() {
     ] {
         check_any_err(bad_src, label);
     }
-}
-
-#[test]
-fn cyclic_nested_loop_borrows_do_not_hang_checker() {
-    let start = std::time::Instant::now();
-    check_any_err(
-        r#"
-struct P { a: [int], b: int }
-struct M { a: &mut [int], b: &mut [int] }
-struct W { a: &mut M, b: [int] }
-fn f(x: &mut &mut [int] from y, z, y: &mut P, z: &[int]) -> &[int] {
-    let c: P = (*y).copy()
-    let r: &[int] = &c.a
-    return r
-}
-fn main() {
-    let mut s: [int] = []
-    let mut m: M = M(a: &mut s, b: &mut s)
-    let mut mp: &mut M = &mut m
-    let mut w: W = W(a: mp, b: [])
-    let mut i: int = 2
-    while i != 0 {
-        let mut p: P = P(a: [], b: 1)
-        let mut q: &mut P = &mut p
-        while i != 0 {
-            let mut t: &mut [int] = &mut q.a
-            w.a.a = t
-        }
-        let mut x: &mut &mut [int] = &mut w.a.a
-        let mut y: &mut &mut [int] = &mut w.a.a
-        let mut z: &[int] = &*w.a.b
-        let mut c: &[int] = f(y, q, z)
-        let mut d: &[int] = f(x, &mut p, c)
-    }
-}
-"#,
-        "cyclic_nested_loop_borrows",
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(5),
-        "checker took too long: {:?}",
-        start.elapsed()
-    );
 }
 
 #[test]

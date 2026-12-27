@@ -148,7 +148,8 @@ impl FnChecker<'_> {
             at_borrow.iter().map(|ty| self.number_of(ty)).collect()
         } else {
             let mut data = Vec::new();
-            self.add_with_pointees(self.ty_of_target(b), &mut data);
+            let field = self.locked_field(b);
+            self.add_with_pointees(field.as_ref().unwrap_or_else(|| self.ty_of_target(b)), &mut data);
             data
         };
         BorrowTypes { data, owners }
