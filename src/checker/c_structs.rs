@@ -67,7 +67,7 @@ impl FnChecker<'_> {
         } else if *has_more && rest.is_none() {
             Diagnostic::error(format!("`{shown}` has more fields in C"), span)
                 .with_code("missing-field")
-                .with_help("write `..` at the end, and they are zero")
+                .with_help("write `..` at the end, and the rest is zero")
         } else {
             return true;
         };

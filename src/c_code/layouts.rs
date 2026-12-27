@@ -18,7 +18,22 @@ pub const RULES: &[&str] = &[
     "#pragma clang diagnostic warning \"-Wmissing-field-initializers\"",
     "#pragma clang diagnostic warning \"-Wexcess-initializers\"",
     "#pragma clang diagnostic warning \"-Wgnu-variable-sized-type-not-at-end\"",
+    SHOW,
 ];
+
+/// clang calls a function like this one for each field that it shows, and says in a note which field that is. An old clang
+/// can't do that. Then it isn't an error if a union has more fields in C.
+const SHOW: &str = "#if __clang_major__ >= 16
+#pragma clang diagnostic warning \"-Wuser-defined-warnings\"
+__attribute__((overloadable)) int kr_show(const char *, ...);
+__attribute__((overloadable)) int kr_show(const char *, const char *in, const char *, const char *, ...)
+    __attribute__((diagnose_if(__builtin_strcmp(in, \"  \") == 0, \"a field\", \"warning\")));
+#else
+#define __builtin_dump_struct(at, show) ((void)0)
+#endif";
+
+/// What the note about a field starts with. After that comes `(\"%s%s %s = %d\n\", \"  \", \"int\", \"kind\", (p)->kind)`.
+pub const SHOWN: &str = ": note: in call to printing function with arguments '";
 
 const BY_HAND: &str = "read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
@@ -30,11 +45,14 @@ const STRUCT: usize = 12;
 const UNION: usize = 13;
 
 /// What the warnings say.
+#[derive(Default)]
 pub struct Texts {
     /// The type of each field, as it is written in the header, and without other names for types.
     types: HashMap<(usize, usize), [String; 2]>,
     /// The name of the field after the first ones. The second number is how many come before it.
     after: HashMap<(usize, usize), String>,
+    /// The names of the fields of a union.
+    in_union: HashMap<usize, Vec<String>>,
     /// The structs with an array without a length at their end.
     open: HashSet<usize>,
     /// The structs that have fewer parts than fields in Kraken.
@@ -43,8 +61,7 @@ pub struct Texts {
 
 impl Texts {
     pub fn new(warnings: &[CError]) -> Texts {
-        let mut texts =
-            Texts { types: HashMap::new(), after: HashMap::new(), open: HashSet::new(), fewer: HashSet::new() };
+        let mut texts = Texts::default();
         for warning in warnings {
             let text = &warning.message;
             match warning.place {
@@ -53,6 +70,10 @@ impl Texts {
                     let types = types.strip_suffix("')").or_else(|| types.strip_suffix('\'')).unwrap_or(types);
                     let (written, plain) = types.split_once("' (aka '").unwrap_or((types, types));
                     texts.types.entry((i, k)).or_insert_with(|| [written.to_string(), plain.to_string()]);
+                }
+                Some(Place::Count(i, _)) if text.starts_with("(\"") => {
+                    let name = text.split("\", \"").nth(3).and_then(|name| name.split('"').next());
+                    texts.in_union.entry(i).or_default().extend(name.map(str::to_string));
                 }
                 Some(Place::Count(i, _)) if text.starts_with("excess elements") => _ = texts.fewer.insert(i),
                 Some(Place::Count(i, _)) if text.contains("variable sized type") => _ = texts.open.insert(i),
@@ -134,8 +155,12 @@ impl OneStruct<'_> {
         }
         lines.add(None, "} };");
         // What C has more is only a question if the program says that this is everything.
-        if self.known().is_union || self.known().has_more {
+        if self.known().has_more {
             return;
+        }
+        if self.known().is_union {
+            let line = format!("void kr_show_{i}(kr_struct_{i} *p) {{ __builtin_dump_struct(p, kr_show); }}");
+            return lines.add(Some(Place::Count(i, 0)), &line);
         }
         for count in 1..=self.fields.len() {
             let values = vec!["{0}"; count].join(", ");
@@ -259,6 +284,18 @@ impl OneStruct<'_> {
         let name = &self.decl.name;
         let start = |message: String| Diagnostic::error(message, name.span).with_code("c-declaration");
         let is_here = |name: &str| self.fields.iter().any(|(own, ..)| own == name);
+        const LEAVE_OUT: &str = "write `..` after the last field if the program doesn't need them";
+        if self.known().is_union {
+            let all = texts.in_union.get(&i).map_or(&[][..], |all| all);
+            let mut more: Vec<String> = all.iter().filter(|name| !is_here(name)).map(|n| format!("`{n}`")).collect();
+            if more.len() > 3 {
+                more.splice(2.., [format!("{} more", more.len() - 2)]);
+            }
+            let last = more.pop()?;
+            let before = if more.is_empty() { String::new() } else { format!("{} and ", more.join(", ")) };
+            let found = start(format!("`{}` has more fields in C: {before}{last}", name.name));
+            return Some(found.with_help(LEAVE_OUT));
+        }
         let after: Vec<&String> = (1..=self.fields.len()).filter_map(|count| texts.after.get(&(i, count))).collect();
         let is_nameless = |name: &&String| name.is_empty() || name.contains("::(") || name.contains(" at ");
         if texts.fewer.contains(&i) || after.iter().any(is_nameless) {
@@ -279,7 +316,7 @@ impl OneStruct<'_> {
             return None;
         };
         let found = start(format!("`{}` has more fields in C: {what}", name.name));
-        Some(found.with_help("write `..` after the last field if the program doesn't need them"))
+        Some(found.with_help(LEAVE_OUT))
     }
 
     /// Fields in places where Kraken can't have them.

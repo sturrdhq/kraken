@@ -17,7 +17,7 @@ use super::own_names::{KnownVersion, OwnName};
 use super::stmts::is_assignable;
 use super::taken::TakenAlong;
 use super::traits::type_named;
-use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl};
+use crate::names::{IN_MODULE, is_std, name_in_trait, owner_of_impl, without_modules};
 use crate::token::IntSuffix;
 use crate::types::{ConstArm, ImplDef, NOTHING, TASK, TEXT_OF, version_name};
 use std::collections::BTreeSet;
@@ -931,10 +931,14 @@ pub(crate) fn bracket_types(expr: &Expr) -> Option<(&Expr, Vec<TypeExpr>)> {
     }
 }
 
-fn cannot_send_c(ty: &Type, span: Span) -> Diagnostic {
+fn cannot_send_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
+    let what = match registry.only_unknown_parts(ty) {
+        Some(name) => format!("only C knows all parts of `{}`, and one of them could be a C pointer", without_modules(&name)),
+        None => format!("`{ty}` contains a C pointer"),
+    };
     Diagnostic::error(format!("cannot send `{ty}` across tasks"), span)
         .with_code("c-pointer-in-task")
-        .with_note(format!("`{ty}` contains a C pointer, and many C libraries don't work with several tasks at once"))
+        .with_note(format!("{what}, and many C libraries don't work with several tasks at once"))
         .with_help("make the value in the task that uses it")
 }
 
@@ -944,7 +948,7 @@ pub(super) fn wrong_to_send(registry: &TypeRegistry, types: &[Type], span: Span)
     known
         .filter_map(|ty| match ty {
             _ if registry.contains_borrow(ty) => Some(cannot_send(ty, span)),
-            _ if registry.holds_c_pointer(ty) => Some(cannot_send_c(ty, span)),
+            _ if registry.holds_c_pointer(ty) => Some(cannot_send_c(registry, ty, span)),
             _ => None,
         })
         .collect()

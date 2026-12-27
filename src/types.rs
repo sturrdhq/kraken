@@ -3413,23 +3413,39 @@ impl TypeRegistry {
         self.c_layouts.get(name).is_some_and(|c| c.is_union)
     }
 
+    /// The first struct in a value of type `ty` that has parts only C knows, if there is no C pointer that the program
+    /// can name.
+    pub fn only_unknown_parts(&self, ty: &Type) -> Option<String> {
+        let mut unknown = None;
+        let is_known = self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown);
+        unknown.filter(|_| !is_known)
+    }
+
     /// Whether only C knows everything that is in this struct. One of its parts could be a pointer.
     pub fn has_unknown_parts(&self, name: &str) -> bool {
         self.c_layouts.get(name).is_some_and(|c| c.is_union || c.has_more)
     }
 
     pub fn holds_c_pointer(&self, ty: &Type) -> bool {
-        self.finds_c_pointer(ty, &mut HashSet::new())
+        let mut unknown = None;
+        self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown) || unknown.is_some()
     }
 
-    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+    /// Whether there is a C pointer in it. `unknown` is the first struct that could have another one.
+    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>, unknown: &mut Option<String>) -> bool {
         match ty {
             Type::CPtr { .. } => true,
-            Type::Struct(name) if self.has_unknown_parts(name) => true,
-            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited),
+            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited, unknown),
             _ => {
+                if let Type::Struct(name) = ty
+                    && self.has_unknown_parts(name)
+                {
+                    unknown.get_or_insert_with(|| name.clone());
+                }
                 let mut found = false;
-                self.for_each_part(ty, visited, &mut |part, visited| found |= self.finds_c_pointer(part, visited));
+                self.for_each_part(ty, visited, &mut |part, visited| {
+                    found |= self.finds_c_pointer(part, visited, unknown);
+                });
                 found
             }
         }

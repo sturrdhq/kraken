@@ -61,17 +61,16 @@ fn over_pointer(registry: &TypeRegistry, change: &UnionChange) -> Option<Diagnos
     }
     let mut pointers = Vec::new();
     add_pointers(registry, start(), &mut pointers);
-    let same = |other: &Part| {
-        pointers.iter().any(|own| own.is_in(&changed) && own.at == other.at && own.ty == other.ty)
-    };
-    let over = pointers.iter().find(|other| !other.is_in(&changed) && other.overlaps(&changed) && !same(other))?;
+    // The pointer that the change puts in the place of another one.
+    let instead = |other: &Part| pointers.iter().find(|own| own.is_in(&changed) && own.at == other.at);
+    let is_same = |other: &Part| instead(other).is_some_and(|own| own.ty == other.ty);
+    let over = pointers.iter().find(|other| !other.is_in(&changed) && other.overlaps(&changed) && !is_same(other))?;
     let (name, other) = (changed.name(), over.name());
-    let is_pointer = matches!(changed.ty, Type::Optional(_));
-    let note = match is_pointer {
-        true => format!("`{other}` is in the same place, and it is another type of pointer"),
-        false => format!("the pointer `{other}` is in the same place, so this could make a pointer out of a number"),
+    let note = match instead(over) {
+        Some(own) => format!("`{}` and `{other}` are in the same place, and they are two types of pointers", own.name()),
+        None => format!("the pointer `{other}` is in the same place, so this could make a pointer out of a number"),
     };
-    let message = format!("only C can change `{name}` in a `{}`", without_modules(&change.union));
+    let message = format!("only C can change `{name}` in the union `{}`", without_modules(&change.union));
     let found = Diagnostic::error(message, change.span).with_code("union-pointer").with_note(note);
     Some(found.with_help(OWN_FUNCTION.replace("gives it", "changes it")))
 }

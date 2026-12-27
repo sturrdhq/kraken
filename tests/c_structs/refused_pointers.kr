@@ -1,0 +1,50 @@
+extern "C" from "unions.h" {
+    struct common { type: u32, window: u32 }
+    struct text_event { window: u32, text: *u8?, .. }
+    struct user_event { code: i32, data: *mut u8?, .. }
+    union event { type: u32, common: common, text: text_event, user: user_event, padding: [u8; 128], .. }
+    fn set(to: *mut u8)
+}
+
+fn zero(all: &mut [u8; 128]) {
+    for byte in all { *byte = 0 }
+}
+
+fn change(e: &mut event) {
+    e.padding[20] = 1
+}
+
+fn twice(f: &mut fn()) {
+    f()
+    f()
+}
+
+fn allowed(e: &mut event) {
+    e.type = 1
+    e.common = common(type: 1, window: 2)
+    e.user.code = 5
+    e.padding[15] = 1
+    e.padding[24] = 1
+    e.text.text = none
+    e.text = text_event(..)
+    *e = event(type: 3)
+}
+
+fn main() {
+    let mut e = event(..)
+    allowed(&mut e)
+    change(&mut e)
+    let place = 3
+    e.padding[place] = 1
+    e.padding = [0; 128]
+    e.user.data = none
+    e.user = user_event(..)
+    zero(&mut e.padding)
+    set(&mut e.padding)
+    let there = &mut e.user
+    there.code = 1
+    twice(|| { e.padding[16] += 1 })
+    let mut all = [event(user: user_event(code: 1, ..)), event(padding: [1; 128])]
+    all[0].padding[23] = 1
+    for one in &mut all { one.padding.swap(0, 17) }
+}

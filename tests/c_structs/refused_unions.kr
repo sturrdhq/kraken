@@ -1,0 +1,39 @@
+import "std/sync"
+
+extern "C" from "unions.h" {
+    struct partly { a: u8, b: u32, .. }
+    struct key_event { key: i32, down: bool }
+    union number { i: i64, f: f64, bytes: [u8; 8] }
+    union event { type: u32, key: key_event, .. }
+}
+
+struct Own {
+    a: int
+    inside: number
+}
+
+fn both(_i: &mut i64, _f: &mut f64) {}
+
+fn take[T](x: T) -> T { return x }
+
+fn main() {
+    let a = partly(a: 1, b: 2)
+    let b = partly(a: 1)
+    let c = partly(1, ..)
+    let d = key_event(key: 1)
+    let e = number(5)
+    let f = number(i: 1, f: 2.0)
+    let g = number()
+    let h = Own(a: 1, ..)
+    let i = take(..)
+    let j = [1, 2, 3][..]
+    let mut n = number(..)
+    both(&mut n.i, &mut n.f)
+    let there = &n.i
+    n.f = 1.0
+    print(there)
+    print(partly(..) == partly(..), [n.copy()].contains(&n), Own(a: 1, inside: n.copy()) == Own(a: 1, inside: n.copy()))
+    let own = Own(a: 1, inside: n)
+    let _t = sync.spawn(|| own.copy().a)
+    let _c = sync.channel[partly](1)
+}

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 use super::compare::{CConst, CError, CFile, Guesses, Lines, Place, read_errors, read_messages};
-use super::layouts::{RULES, Texts};
+use super::layouts::{RULES, SHOWN, Texts};
 use super::unions::changes_over_pointers;
 use super::{Problem, Settings, Temporary, flags, in_parallel, settings_of};
 use crate::checker::duplicate_arm;
@@ -135,7 +135,7 @@ impl CFile<'_> {
         }
         if self.has_fields() {
             self.add_structs(&mut lines, guesses);
-            RULES.iter().for_each(|rule| lines.add(None, rule));
+            RULES.iter().flat_map(|rule| rule.lines()).for_each(|rule| lines.add(None, rule));
             for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| s.layout.is_some()) {
                 let number = self.consts.len() + i;
                 if !wrong.contains_key(&number) {
@@ -408,7 +408,7 @@ fn run(lines: &Lines, flags: &[String]) -> Result<Made, String> {
     clang.args(flags).args(["-fno-color-diagnostics", "-c"]).arg(&source.0).arg("-o").arg(&object.0);
     let output = clang.output().map_err(|err| clang_not_run(&err))?;
     let said = String::from_utf8_lossy(&output.stderr);
-    let warnings = read_messages(&said, &source, lines, &[": warning: "]);
+    let warnings = read_messages(&said, &source, lines, &[": warning: ", SHOWN]);
     if output.status.success() {
         let object = std::fs::read(&object.0).map_err(|err| not_written(&object.0, &err))?;
         return Ok(Made { object, errors: Vec::new(), warnings });
