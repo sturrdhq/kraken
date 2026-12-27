@@ -16,10 +16,15 @@
  *
  * Whoever unlocks wakes up the one who has waited the longest. Somebody else can still be
  * faster than that one, which saves a lot of time if a lock is often in use. But after
- * 1 ms of waiting, the lock is handed over directly. So nobody waits forever. */
+ * 1 ms of waiting, the lock is handed over directly. So nobody waits forever.
+ *
+ * Whoever is given the lock runs before the new tasks, see KR_GIVEN. But that takes time from the others. So
+ * if nearly everybody has the lock for long, they wait for their turn like all others. */
 
 #define KR_LOCK_WAITED ((uintptr_t)2) /* somebody is in the list */
 #define KR_LOCK_PATIENCE_NS 1000000
+#define KR_LOCK_SLOW_NS 20000 /* this is long */
+#define KR_LOCK_SLOW_MOST 8u
 
 typedef enum KrLockWin {
     KR_LOCK_TRY = 1, /* the lock was free a moment ago */
@@ -40,6 +45,8 @@ typedef struct KrLock {
     pthread_mutex_t lock; /* for the list */
     KrLockWait* first;
     KrLockWait* last;
+    _Atomic int64_t from; /* while somebody is in the list: the holder has had it at least since then */
+    unsigned slow;        /* goes up when somebody has had it for long, and down when not */
 } KrLock;
 
 /* Others keep the address of the lock, but a Kraken value can move in memory. So the lock
@@ -75,12 +82,16 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
             uintptr_t next = free ? me | waited : holder | KR_LOCK_WAITED;
             if (!atomic_compare_exchange_weak(&l->holder, &holder, next)) continue;
             if (!free) break;
+            if (waited) atomic_store_explicit(&l->from, kr_time_timer_ns(), memory_order_relaxed);
             kr_sys_unlock(&l->lock);
             return;
         }
+        int64_t now = kr_time_timer_ns();
+        /* Nobody was in the list when the other one got the lock, so that one has not noted when it was. */
+        if (!(holder & KR_LOCK_WAITED)) atomic_store_explicit(&l->from, now, memory_order_relaxed);
         kr_wait_start(&w.wait);
         if (w.since == 0) {
-            w.since = kr_time_timer_ns();
+            w.since = now;
             w.next = NULL;
             if (l->first == NULL) l->first = &w;
             else l->last->next = &w;
@@ -91,7 +102,10 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
             l->first = &w;
         }
         kr_sys_unlock(&l->lock);
-        if (kr_wait(&w.wait, KR_TIME_NEVER) == KR_LOCK_GIVEN) return;
+        if (kr_wait(&w.wait, KR_TIME_NEVER) == KR_LOCK_GIVEN) {
+            atomic_store_explicit(&l->from, kr_time_timer_ns(), memory_order_relaxed);
+            return;
+        }
     }
 }
 
@@ -117,10 +131,25 @@ KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
     KrLockWait* w = l->first;
     l->first = w->next;
     uintptr_t waited = l->first != NULL ? KR_LOCK_WAITED : 0;
-    bool give = kr_time_timer_ns() - w->since > KR_LOCK_PATIENCE_NS;
+    int64_t now = kr_time_timer_ns();
+    bool give = now - w->since > KR_LOCK_PATIENCE_NS;
+    bool slow = now - atomic_load_explicit(&l->from, memory_order_relaxed) > KR_LOCK_SLOW_NS;
+    if (slow && l->slow < KR_LOCK_SLOW_MOST) l->slow++;
+    else if (!slow && l->slow > 0) l->slow--;
     atomic_store(&l->holder, give ? w->who | waited : 0);
     kr_wait_win(&w->wait, give ? KR_LOCK_GIVEN : KR_LOCK_TRY);
+    bool in_turn = l->slow >= KR_LOCK_SLOW_MOST / 2u;
     kr_sys_unlock(&l->lock);
+    KrTask* t = w->wait.task;
+    if (in_turn) {
+        KrReady ready = {{NULL, NULL, 0}};
+        kr_wait_wake_with(&w->wait, &ready);
+        kr_ready_end(&ready);
+        return;
+    }
+    if (give && t != NULL && atomic_load_explicit(&t->hurried, memory_order_relaxed) < KR_TASK_HURRIES) {
+        atomic_store_explicit(&t->hurries, true, memory_order_relaxed);
+    }
     kr_wait_wake(&w->wait);
 }
 

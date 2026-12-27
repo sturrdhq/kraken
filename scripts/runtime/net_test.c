@@ -13,6 +13,8 @@
  *   net_test park         visitors without a task, which starts when something arrives
  *   net_test room         visitors who don't read, without a task until there is room to write
  *   net_test pollers      who waits for connections, with few visitors and with many
+ *   net_test turns        with one processor, visitors who come back do not overtake the others
+ *   net_test quick        visitors who need no lock do not wait for many others who do
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
@@ -2189,6 +2191,164 @@ static void calls_arrive(int fd) {
     }
 }
 
+/* Like a web server: it calculates, answers, and keeps the task for a moment, because the next request
+ * often comes at once. Otherwise it parks the connection. */
+static void serves(void* args) {
+    Answers x;
+    memcpy(&x, args, sizeof(x));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    int err = kr_net_read(x.fd, &got, 1, 60000, &n);
+    while (err == 0 && n > 0) {
+        int64_t from = kr_time_timer_ns();
+        while (kr_time_timer_ns() - from < 200000) {}
+        CHECK(kr_net_write(x.fd, lit("x"), 60000) == 0, "write");
+        err = kr_net_read(x.fd, &got, 1, 1, &n);
+    }
+    kr_str_drop(&got);
+    if (err == 0) kr_net_close(&x.fd);
+    else CHECK(kr_net_park(x.fd, 60000, serves, &x, sizeof(x)) == 0, "park");
+}
+
+#define VISITORS 16
+
+/* Returns how many answers more than the last visitor somebody had, at any time. */
+static int most_ahead(struct pollfd* all, int answers) {
+    int had[VISITORS] = {0};
+    int ahead = 0;
+    for (int i = 0; i < VISITORS; i++) CHECK(write(all[i].fd, "x", 1) == 1, "write");
+    for (int sum = 0; sum < answers;) {
+        CHECK(poll(all, VISITORS, 20000) > 0, "somebody gets an answer");
+        for (int i = 0; i < VISITORS; i++) {
+            char byte;
+            if (all[i].revents == 0) continue;
+            CHECK(read(all[i].fd, &byte, 1) == 1, "read");
+            had[i]++;
+            sum++;
+            CHECK(write(all[i].fd, "x", 1) == 1, "write");
+        }
+        int least = had[0];
+        for (int i = 1; i < VISITORS; i++) least = had[i] < least ? had[i] : least;
+        for (int i = 0; i < VISITORS; i++) ahead = had[i] - least > ahead ? had[i] - least : ahead;
+    }
+    /* Every one still gets an answer to its last request. */
+    for (int i = 0; i < VISITORS; i++) {
+        char byte;
+        CHECK(poll(&all[i], 1, 20000) == 1 && read(all[i].fd, &byte, 1) == 1, "the last answer");
+    }
+    return ahead;
+}
+
+static void visitors_take_turns(void) {
+    kr_tasks_lock();
+    kr_tasks.processors = 1;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+    struct pollfd all[VISITORS];
+    for (int i = 0; i < VISITORS; i++) {
+        int fd;
+        pair(&fd, &all[i].fd);
+        all[i].events = POLLIN;
+        Answers x = {0, fd};
+        CHECK(kr_net_park(fd, 60000, serves, &x, sizeof(x)) == 0, "park");
+    }
+    /* If the computer is busy, it can stop one of the threads here in the middle of a round. So what counts
+     * is the round in the middle. */
+    int rounds[17] = {0}; /* how many rounds had so many */
+    for (int round = 0; round < 41; round++) {
+        int ahead = most_ahead(all, 5 * VISITORS);
+        rounds[ahead < 16 ? ahead : 16]++;
+    }
+    int middle = 0;
+    for (int n = rounds[0]; n <= 20; n += rounds[middle]) middle++;
+    if (getenv("SHOW") != NULL) printf("somebody was %d answers ahead\n", middle);
+    CHECK(middle <= 7, "a visitor who comes back does not overtake the others");
+    for (int i = 0; i < VISITORS; i++) kr_net_close(&all[i].fd);
+    others_end();
+}
+
+/* ---- quick ---- */
+
+#define QUICK_VISITORS 20
+static KrMutex visits_lock;
+static atomic_int visits_locked; /* visitors who have had the lock */
+static atomic_int visits_quick;  /* visitors who needed none and have their answer */
+static int visits_before;        /* how many of the first there were at the last of the second */
+
+/* All visitors run this function. */
+static void is_visited(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(fd, &got, 1, 60000, &n) == 0 && n == 1, "read");
+    if (got.ptr[0] == 'l') {
+        kr_mutex_lock(visits_lock);
+        int64_t from = kr_time_timer_ns();
+        while (kr_time_timer_ns() - from < 5000000) {}
+        atomic_fetch_add(&visits_locked, 1);
+        kr_mutex_unlock(visits_lock);
+    } else if (atomic_fetch_add(&visits_quick, 1) == QUICK_VISITORS - 1) {
+        visits_before = atomic_load(&visits_locked);
+    }
+    CHECK(kr_net_write(fd, view(&got), 60000) == 0, "write");
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+}
+
+typedef struct Accepts {
+    int listener;
+    int visitors;
+} Accepts;
+
+static void accepts(void* args) {
+    Accepts a;
+    memcpy(&a, args, sizeof(a));
+    for (int i = 0; i < a.visitors; i++) {
+        int fd;
+        KrNetAddress from;
+        CHECK(kr_net_accept(a.listener, 60000, &fd, &from) == 0, "accept");
+        kr_spawn(is_visited, &fd, sizeof(fd));
+    }
+}
+
+static int visits(uint16_t port, const char* what) {
+    int fd;
+    CHECK(kr_net_connect(lit("127.0.0.1"), port, 60000, &fd) == 0, "connect");
+    CHECK(kr_net_write(fd, lit(what), 60000) == 0, "write");
+    return fd;
+}
+
+/* A server that accepts its visitors itself, and starts the same function for each. Many want a lock, and
+ * each of them has it for 5 ms. Those who need no lock come after them. */
+static void quick_visitors(void) {
+    enum { MOST = 1000 };
+    static int all[MOST];
+    int want = (int)kr_tasks.processors + 40;
+    if (want + QUICK_VISITORS > MOST) return;
+    visits_lock = kr_mutex_new();
+    /* If the computer is busy, it can stop a thread for longer than that. So the best round counts. */
+    int least = want;
+    for (int round = 0; round < 5 && least > 10; round++) {
+        uint16_t port;
+        Accepts a = {.listener = listen_on("127.0.0.1", &port), .visitors = want + QUICK_VISITORS};
+        atomic_store(&visits_locked, 0);
+        atomic_store(&visits_quick, 0);
+        kr_spawn(accepts, &a, sizeof(a));
+        for (int i = 0; i < want; i++) all[i] = visits(port, "l");
+        while (atomic_load(&visits_locked) == 0) kr_time_sleep_ms(1);
+        int before = atomic_load(&visits_locked);
+        for (int i = 0; i < QUICK_VISITORS; i++) all[want + i] = visits(port, "q");
+        others_end();
+        if (getenv("SHOW") != NULL) printf("%d of %d had the lock before\n", visits_before - before, want - before);
+        if (visits_before - before < least) least = visits_before - before;
+        for (int i = 0; i < want + QUICK_VISITORS; i++) kr_net_close(&all[i]);
+        kr_net_close(&a.listener);
+    }
+    CHECK(least <= 10, "those who need no lock do not wait for all the others");
+    kr_mutex_drop(&visits_lock);
+}
+
 static void pollers(void) {
     int a;
     int b;
@@ -3560,6 +3720,8 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "park") == 0) park();
     else if (strcmp(mode, "room") == 0) room();
     else if (strcmp(mode, "pollers") == 0) pollers();
+    else if (strcmp(mode, "turns") == 0) visitors_take_turns();
+    else if (strcmp(mode, "quick") == 0) quick_visitors();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();

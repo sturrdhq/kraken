@@ -326,7 +326,7 @@ KR_UNUSED static void kr_poll_get(KrPollEvents* e, int ms) {
 }
 
 KR_UNUSED static void kr_poll_handle(KrPollEvents* e) {
-    KrReady ready = {NULL, NULL, 0};
+    KrReady ready = {{NULL, NULL, 0}};
     e->stop = false;
     for (int i = 0; i < e->len; i++) {
 #if defined(__linux__)
@@ -645,6 +645,7 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
     n->task.run = run;
     n->task.args = n->args;
     n->task.size = size;
+    n->task.is_note = true;
     n->place.wait.task = &n->task;
     n->place.wait.limit = limit;
     n->poll.wait = &n->place.wait;
@@ -679,7 +680,7 @@ KR_UNUSED static int kr_poll_note(int fd, unsigned what, int64_t limit, const at
 
 /* Wakes up everybody who waits with a `stop`, because it is set now. */
 KR_UNUSED static void kr_poll_stop_all(void) {
-    KrReady ready = {NULL, NULL, 0};
+    KrReady ready = {{NULL, NULL, 0}};
     for (size_t i = 0; i < KR_POLL_PARTS; i++) {
         KrPollFile* part = atomic_load(&kr_poll_all.parts[i]);
         for (size_t k = 0; part != NULL && k < KR_POLL_PART; k++) {
@@ -745,7 +746,7 @@ KR_UNUSED static KrTask* kr_note_start(KrTask* t) {
         kr_sys_unlock(&p->lock);
         if (!has_place) return NULL;
     }
-    KrTask* started = kr_task_new(t->run, t->args, t->size);
+    KrTask* started = kr_task_new(kr_worker_here(), t->run, t->args, t->size);
     kr_free(n, sizeof(KrNote) + t->size);
     return started;
 }
