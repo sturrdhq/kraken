@@ -3442,10 +3442,10 @@ impl TypeRegistry {
         }
     }
 
-    /// The same for a result. A large one is always in memory, and the one who calls says where.
+    /// The same for a result. One that is larger than four vectors is always in memory, and the one who calls says where.
     pub fn way_from_c(&self, name: &str) -> CWay {
         let size = self.c_layouts[name].size;
-        if size > 2 * IN_REGISTERS || self.is_all_known(name) { CWay::Itself } else { CWay::Words(size.div_ceil(8)) }
+        if size > 4 * IN_REGISTERS || self.is_all_known(name) { CWay::Itself } else { CWay::Words(size.div_ceil(8)) }
     }
 
     /// Whether everything in a struct is an `f32` or an `f64`.

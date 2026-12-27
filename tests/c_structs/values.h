@@ -59,6 +59,19 @@ static int first(large *a, large b) { return a->last + b.last; }
 static int own(large a, large b) { a.last++; return a.last * 1000 + b.last; }
 static void odd(struct answer *a) { *(unsigned char *)a = 7; }
 static int byte(struct answer a) { return *(unsigned char *)&a; }
+// Four vectors are in registers, although this is large.
+typedef float four __attribute__((vector_size(16)));
+typedef struct { four rows[4]; } matrix;
+static matrix make(float x) {
+    matrix m;
+    for (int i = 0; i < 16; i++) m.rows[i / 4][i % 4] = x * i;
+    return m;
+}
+static float sum(matrix m, float by) {
+    float all = 0;
+    for (int i = 0; i < 16; i++) all += m.rows[i / 4][i % 4] * by;
+    return all;
+}
 #define LENGTH(v) ((v).x * (v).x + (v).y * (v).y)
 
 static pair *point(pair *p) { return p; }

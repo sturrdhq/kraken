@@ -279,7 +279,7 @@ impl CFile<'_> {
                 lines.add(None, &format!("_Static_assert({same}, \"the header has changed\");"));
             }
         }
-        for count in 1..=4 {
+        for count in 1..=8 {
             if self.structs.iter().any(|s| s.ways.contains(&CWay::Words(count))) {
                 lines.add(None, &format!("typedef struct {{ __UINT64_TYPE__ all[{count}]; }} kr_words_{count};"));
             }

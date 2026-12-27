@@ -17,6 +17,7 @@ extern "C" from "values.h" {
     union number { f: f32, d: f64 }
     struct tagged { kind: i32, value: number }
     struct div_t { quot: i32, rem: i32 }
+    struct matrix { .. }
 
     fn add(a: vec2, b: vec2) -> vec2
     fn grow(r: rect, by: f64) -> rect
@@ -54,6 +55,8 @@ extern "C" from "values.h" {
         p: i32,
     ) -> f64
     fn LENGTH(v: vec2) -> f32
+    fn make(x: f32) -> matrix
+    fn sum(m: matrix, by: f32) -> f32
     fn two(a: large, n: i32) -> i32
     fn both(n: i32, a: large) -> i32
     fn own(a: large, b: large) -> i32
@@ -99,6 +102,7 @@ fn unknown() {
     let name = c.text("some") else { return }
     print(last(name_it(&name)), last(many(..)))
     print(twice(number(d: 1.25)).d, tag(tagged(kind: 1, value: number(d: 0.5)), 2.0).value.d)
+    print(sum(make(1.0), 2.0), sum(matrix(..), 1.0))
     let some: hidden? = hide(4.0)
     if let h = some { print(h.x, secret(h)) }
     let v = vec2(x: 1.0, y: 2.0)
