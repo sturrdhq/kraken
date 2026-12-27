@@ -300,42 +300,16 @@ fn main() {
 === formatted_text_in_a_generic_function
 struct U { a: int }
 
-fn show[T](x: T, u: U) -> str { return f"{u}" }
+fn show[T](x: T, u: U?) -> str { return f"{u}" }
 
 fn main() {}
-//> cannot format `U` in formatted text
+//> cannot format `U?` in formatted text
 
 === formatted_text_as_a_changeable_str
 fn f(s: &mut str) {}
 
 fn main() { f(f"a") }
 //> type mismatch: expected `&mut str`, found `str`
-
-=== formatted_text_of_a_list
-struct U { a: int }
-
-fn v() {}
-
-fn l() -> int fails str { return 1 }
-
-fn main() {
-    let xs = [1]
-    print(f"{xs}")
-}
-//> cannot format `[i64]` in formatted text
-
-=== formatted_text_of_a_struct
-struct U { a: int }
-
-fn v() {}
-
-fn l() -> int fails str { return 1 }
-
-fn main() {
-    let u = U(1)
-    print(f"{&u}")
-}
-//> cannot format `&U` in formatted text
 
 === formatted_text_of_an_optional
 struct U { a: int }

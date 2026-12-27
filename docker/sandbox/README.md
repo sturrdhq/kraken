@@ -3,7 +3,8 @@
 This lets Pier safely run code that strangers write. It is only the sandbox and its
 tests. The playground is in `server/`, and uses it if `KRAKEN_SANDBOX` is set.
 
-**Nothing here is deployed. Deploying needs Jeremiah's approval first.**
+The website uses it since December 2026. What the whole server lets visitors do is in
+`server/SECURITY.md`. Deploying needs Jeremiah's approval first.
 
 ```
 scripts/sandbox-test.sh
@@ -49,8 +50,8 @@ ends with 1.
 | Can read | `/usr` (compiler, C headers, libraries) and its own folder | the program itself, `libc` and `libm` | `/usr` and the code |
 | Can write | its own folder | nothing | nothing |
 | Network | no | no | no |
-| Can start processes | up to 32 | no | up to 32 |
-| Memory | 1 GB for each process | 256 MB | 1 GB for each process |
+| Can start processes | up to 32 | no, but up to 63 threads | up to 32 |
+| Memory | 1 GB for each process | 384 MB | 1 GB for each process |
 | Time | 10 s, or 8 s of CPU | 5 s, or 3 s of CPU | 5 s, or 3 s of CPU |
 | Output | 64 KB | 256 KB | 1 MB |
 
@@ -97,8 +98,9 @@ resource limits. If one of them is missing, the sandbox does not run the job.
 
 ## Results on the real Pier server
 
-`scripts/pier-probe.sh --deploy` ran these tests there once, on 24 December 2026,
-and the project was deleted afterwards.
+On 27 December 2026, all 104 tests passed there, with the task system of `d9cdaff0`. The
+numbers below are from 24 December 2026, when `scripts/pier-probe.sh --deploy` ran the first
+42 tests there.
 
 - The server has an x86-64 processor and Linux 6.8.
 - Landlock is on, at version 4. That version cannot limit signals, so only the
@@ -120,5 +122,17 @@ the slow side.
 
 All jobs share the server's Linux kernel, so a bug
 in Linux itself could let a job out. A separate virtual machine for each job would
-be stronger, but Pier does not offer that. And if Kraken gets `spawn`, the run
-stage has to allow threads, which needs a small change in `sandbox.c`.
+be stronger, but Pier does not offer that.
+
+The run stage may start threads, because tasks need them. With threads, a program can
+try races inside Linux that a single thread cannot. So seccomp only lets three calls
+through in one form:
+
+- `clone` with the flags of `pthread_create`. It can't be used for a new process or namespace.
+- `futex` for waiting and waking up, without the kinds that had holes in Linux before.
+- `execve` once, for the start of the program. Otherwise a thread could start the program
+  again and outlive a sandbox that was killed, or use memory that no limit counts.
+
+All threads of a job share its limits for memory and CPU time, and a job has the lowest
+priority, so many threads don't take the processor from the server. On the real server, a
+program could have 1,444 waiting tasks at once before its memory was full.

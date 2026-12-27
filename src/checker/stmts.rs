@@ -507,7 +507,7 @@ impl<'a> FnChecker<'a> {
 
         if op == AssignOp::Assign && place.kind == PlaceKind::DirectVar {
             if let Some(root) = place.root {
-                self.note_use(&place, true, target.span);
+                self.note_place(&place, true, target.span);
                 self.check_not_pinned(root, target.span);
                 self.check_not_locked_path(
                     root,

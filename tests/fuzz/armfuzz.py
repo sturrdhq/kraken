@@ -5,7 +5,8 @@
 This takes the programs of other tests, right and wrong ones: storefuzz, deepfuzz, forfuzz, newfuzz, libfuzz, jumpfuzz and letfuzz. It also
 writes some itself: a `when` with a value that holds pointers, and arms that change, move or close what they point at. Then it puts arms into
 them that can never run: variants after `_`, a second `_`, a number or a text after `_`, or a `_` after all variants. Such an arm is empty or
-has the same body as another one. If an earlier arm takes something out of the value, the new one does it too.
+has the same body as another one. A new arm only takes something out of the value if another arm does that too, and leaves the value without it.
+Else the value would be gone after the `when`, or in the next round of a loop, and that is an error, in Rust too.
 - No version of a wrong program loses an error, and no version of a right one gets one.
 - What is right prints the same, closes the same values in the same order, and frees everything.
 
@@ -106,7 +107,7 @@ def whens(t):
 
 
 def variants(t):
-    """The place of each enum, and its variants with the number of values that each one has."""
+    """The place of each enum, and its variants with the types of the values that each one has."""
     out = []
     for m in re.finditer(r'^enum \w+(?:\[[^\]]*\])? \{', t, re.M):
         a = m.end() - 1; b = close_of(t, a); i = a + 1; vs = {}
@@ -116,11 +117,21 @@ def variants(t):
                 while t[i] != '{': i = skip(t, i)
                 i = skip(t, i); continue
             if not w: i = skip(t, i); continue
-            i = w.end(); n = 0
-            if t[i] == '(': n = len(split(t, i + 1, close_of(t, i))); i = skip(t, i)
-            vs[w[0]] = n
+            i = w.end(); vs[w[0]] = []
+            if t[i] == '(': vs[w[0]] = [t[x:y] for x, y in split(t, i + 1, close_of(t, i))]; i = skip(t, i)
         out.append((m.start(), vs))
     return out
+
+
+COPIED = re.compile(r'&(?!mut\b).*|int|uint|bool|char|byte|float|[iu]size|[iuf]\d+', re.S)
+
+
+def leaves_a_hole(t, value, arm, vs):
+    """Does this arm take something out of the variable `value`, so that a part of it is missing after the `when`?"""
+    p, b, e = arm; m = re.fullmatch(r'([A-Z]\w*)\((.*)\)', t[p:b].strip(), re.S); body = t[b:e]
+    if not m or m[1] not in vs or re.search(rf'\b{value}\b|\b(?:return|break|continue|fail|try)\b', body): return False
+    names = [t[x:y] for x, y in split(t, p + m.start(2), p + m.end(2))]
+    return any(re.fullmatch(r'[a-z]\w*', x) and not COPIED.fullmatch(kind) and re.search(rf'\blet \w+ = {x}\b(?!\.)', body) for x, kind in zip(names, vs[m[1]]))
 
 
 def loosen(t, r):
@@ -138,7 +149,8 @@ class Dead(Version):
         self.t, self.out, self.src, self.exact, self.starts, self.size = t, [], [], [], [], 0; self.names = set(); self.kinds = collections.Counter(); enums = variants(t); i = 0; self.new = []
         for a, end, arms in sorted(whens(t), key=lambda w: w[1]):
             if r.random() > share: continue
-            kind, new = self.arms(r, arms, enums)
+            value = t[a:arms[0][0]].rstrip(' \n{') if arms else ''
+            kind, new = self.arms(r, value, arms, enums)
             if not new: continue
             self.kinds[kind] += 1; self.put(t[i:end], i, True); i = end; at = self.size
             for pattern, first, body in new:
@@ -154,7 +166,7 @@ class Dead(Version):
         at = self.lines[line - 1] + column - 1
         return any(a <= at < b for a, b in self.new)
 
-    def arms(self, r, arms, enums):
+    def arms(self, r, value, arms, enums):
         """What kind of arms come to this `when`, and for each one its pattern, what stands before the copied body, and the arm that has this body."""
         t = self.t; patterns = [t[p:b].strip() for p, b, _ in arms]
         if not patterns: return '', []
@@ -168,9 +180,12 @@ class Dead(Version):
         elif re.match(r'["\d-]', patterns[0]) and r.random() < .5: rest = r.choice(plain)
         if seen and r.random() < .8:
             # The last enum before this place that has all of them.
-            fits = [vs for at, vs in enums if seen <= set(vs) and at < arms[0][0]]; free = [(v, n) for v, n in (fits[-1] if fits else {}).items() if v not in seen]; out = []; took = False
+            fits = [vs for at, vs in enums if seen <= set(vs) and at < arms[0][0]]; free = [(v, len(kinds)) for v, kinds in (fits[-1] if fits else {}).items() if v not in seen]; out = []; took = False
+            may_take = len(plain) < len(arms)
+            if may_take and (m := re.fullmatch(r'([a-z]\w*)(?:\.\w+)*', value)):
+                may_take = any(leaves_a_hole(t, m[1], x, fits[-1]) for x in arms) and not (rest and re.search(rf'\b{m[1]}\b', t[rest[1]:rest[2]])) if fits else False
             for v, n in free if r.random() < .6 else r.sample(free, min(1, len(free))):
-                names = [f'zd{k}' if len(plain) < len(arms) and r.random() < .8 else '_' for k in range(n)]; used = [x for x in names if x != '_']; took |= bool(used)
+                names = [f'zd{k}' if may_take and r.random() < .8 else '_' for k in range(n)]; used = [x for x in names if x != '_']; took |= bool(used)
                 out.append((v + (f'({", ".join(names)})' if n else ''), ''.join(f'let _ = {x}; ' if r.random() < .3 else f'let zq{x} = {x}; ' for x in used), rest))
             if out: return 'variants that take' if took else 'variants', out
         if re.fullmatch(r'-?\d+(?: \| -?\d+)*', patterns[0]): return 'a number', [(str(r.randrange(50, 99)), '', rest)]

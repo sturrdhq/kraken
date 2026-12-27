@@ -724,7 +724,7 @@ impl<'a> FnChecker<'a> {
         action: &str,
         span: Span,
     ) -> bool {
-        self.note_use(place, need_mut, span);
+        self.note_place(place, need_mut, span);
         if let Some(r) = place.root {
             self.check_not_locked_path(r, &place.fields, need_mut, false, action, span)
         } else {

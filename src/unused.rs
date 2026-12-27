@@ -7,12 +7,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{IrCallee, IrConst, IrFunction, IrInst, IrModule};
+use crate::ir::{IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, SHOW};
 use crate::names::is_std;
 use crate::types::{Type, TypeRegistry};
 
 /// Finds what is used, beginning with the code of the program itself.
 struct Search<'a> {
+    registry: &'a TypeRegistry,
     functions: HashMap<&'a str, &'a IrFunction>,
     /// The types in the fields of each struct and enum.
     fields: HashMap<&'a str, Vec<&'a Type>>,
@@ -27,6 +28,16 @@ impl<'a> Search<'a> {
             && self.used.insert(&function.name)
         {
             self.open.push(function);
+        }
+    }
+
+    /// The functions that show a value of this type.
+    fn shown(&mut self, ty: &Type) {
+        for owner in self.registry.shown(ty) {
+            let Some(string) = self.registry.own_string(&owner) else { continue };
+            let first = format!("{owner}.{string}");
+            let second = format!("{first}{SHOW}");
+            self.function(if self.functions.contains_key(&second[..]) { &second } else { &first });
         }
     }
 
@@ -90,6 +101,10 @@ impl<'a> Search<'a> {
                     self.function(function);
                     continue;
                 }
+                IrInst::AddFormat { parts, .. } => {
+                    parts.iter().filter_map(IrFormatPart::value).for_each(|(_, ty)| self.shown(ty));
+                    continue;
+                }
                 IrInst::Const { value, .. } => std::slice::from_ref(value),
                 IrInst::ListConst { values, .. } | IrInst::ArrayConst { values, .. } => values,
                 _ => continue,
@@ -120,6 +135,7 @@ pub fn remove_unused_std(module: &mut IrModule, registry: &TypeRegistry) {
         (&e.name[..], fields.map(|(_, ty)| ty).collect())
     });
     let mut search = Search {
+        registry,
         functions: module.functions.iter().map(|f| (&f.name[..], f)).collect(),
         fields: structs.chain(enums).collect(),
         used: HashSet::new(),

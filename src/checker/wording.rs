@@ -95,7 +95,8 @@ pub(super) fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> 
         Type::Int(_) => &[On::UnsignedInt, On::Int],
         _ => &[],
     };
-    METHODS.iter().filter(move |m| m.on == On::Any || on.contains(&m.on)).map(|m| m.name)
+    let on_all: &[On] = if on == [On::Optional] { &[On::Any] } else { &[On::Any, On::Value] };
+    METHODS.iter().filter(move |m| on_all.contains(&m.on) || on.contains(&m.on)).map(|m| m.name)
 }
 
 /// True if the language gives the built-in type `owner` something with this name: a constant such as `int.max`, a
@@ -194,7 +195,7 @@ impl<'a> FnChecker<'a> {
 
     /// True for a type parameter without a limit. Only the versions for actual types tell what it has, so nobody sees
     /// an error about the parameter itself, and it needs no help. Finding similar names takes long in a large program.
-    fn is_open_param(&self, name: &str) -> bool {
+    pub(super) fn is_open_param(&self, name: &str) -> bool {
         self.registry.stand_ins.contains(name) && !self.registry.limited.contains(name)
     }
 

@@ -6,416 +6,400 @@
   <title>Ownership and Borrowing · Kraken</title>
   <link rel="icon" href="../img/mark.svg" type="image/svg+xml">
   <link rel="preload" href="../fonts/titan-one-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="../js/theme.js"></script>
   <link rel="stylesheet" href="../css/site.css">
   <link rel="stylesheet" href="../css/docs.css">
   <script src="../js/site.js" defer></script>
   <script src="../js/code.js" defer></script>
   <script src="../js/docs.js" defer></script>
+  <script src="../js/docs-search.js" defer></script>
 </head>
 <body class="docs">
-  <a class="skip" href="#main">Skip to content</a>
+  <a class="skip" href="#docs-main">Skip to content</a>
 
   <header class="top">
     <div class="in">
-      <div class="left">
-        <a class="logo" href="../index.html"><img src="../img/logo.svg" width="186" height="40" alt="Kraken"></a>
-        <nav class="nav" id="nav" aria-label="Site">
-          <a href="../index.html#why">Why Kraken</a>
-          <a href="../index.html#compare">Compare</a>
-          <a href="../playground.html">Playground</a>
-          <a href="getting-started.html" aria-current="true">Docs</a>
-          <a href="../index.html#proofs">Proofs</a>
-          <a href="{{github}}">GitHub</a>
-        </nav>
-      </div>
+      <a class="logo" href="../index.html"><img src="../img/logo.svg" width="186" height="40" alt="Kraken"></a>
+      <nav class="tabs" aria-label="Parts of the docs">
+        <a href="getting-started.html">Guide</a>
+        <a href="ref-overview.html">Reference</a>
+        <a href="std-overview.html">Library</a>
+        <a href="tool-overview.html">Tools</a>
+      </nav>
       <div class="tools">
-        <button class="find-btn" type="button" data-opens aria-label="Search the docs" aria-expanded="false" aria-controls="find"></button>
-        <form class="find" id="find" action="../search" method="get" role="search">
-          <input type="search" name="q" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">
+        <button class="find-btn" type="button" data-opens aria-label="Search the docs" aria-expanded="false" aria-controls="docs-find"></button>
+        <form class="find" id="docs-find" action="../search" method="get" role="search">
+          <input type="search" name="q" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" spellcheck="false">
           <kbd>/</kbd>
         </form>
-        <button class="menu-btn" type="button" data-opens aria-label="Menu" aria-expanded="false" aria-controls="nav"></button>
+        <a class="play" href="../playground.html">Playground</a>
+        <button class="theme-btn" type="button" aria-label="Switch between light and dark"></button>
       </div>
     </div>
   </header>
 
   <div class="cols">
     <div class="side">
-      <button class="where" type="button" data-opens aria-expanded="false" aria-controls="pages">Core Language</button>
-      <nav id="pages" aria-label="Docs">
+      <button class="where" type="button" data-opens aria-expanded="false" aria-controls="docs-pages"><span>Learn the language</span> Ownership and Borrowing</button>
+      <nav id="docs-pages" aria-label="Pages">
         <h2>Start</h2>
-        <ul>
-          <li><a href="getting-started.html">Getting Started</a></li>
-          <li><a href="tour.html">A 5-Minute Tour</a></li>
-        </ul>
-        <h2>Core Language</h2>
-        <ul>
-          <li><a href="types-and-collections.html">Types, Text, and Collections</a></li>
-          <li><a href="ownership-and-borrowing.html" aria-current="page">Ownership and Borrowing</a></li>
-          <li><a href="from-clauses.html">Where Borrows Come From (<code>from</code>)</a></li>
-          <li><a href="optionals-and-errors.html">Optionals and Error Handling</a></li>
-          <li><a href="structs-enums-and-recursion.html">Structs, Enums, and Recursive Types</a></li>
-        </ul>
-        <h2>Structure and Reuse</h2>
-        <ul>
-          <li><a href="methods-iterators-and-closing.html">Methods, Iterators, and Automatic Closing</a></li>
-          <li><a href="generics.html">Generics (<code>[T]</code>)</a></li>
-          <li><a href="modules-and-imports.html">Modules and Imports</a></li>
-          <li><a href="function-values.html">Function Values</a></li>
-        </ul>
-        <h2>Tools and Libraries</h2>
-        <ul>
-          <li><a href="cli-and-editors.html">CLI and Editor Setup</a></li>
-          <li><a href="standard-library.html">Standard Library</a></li>
-          <li><a href="status-and-roadmap.html">Status, Proofs, and Roadmap</a></li>
-        </ul>
+<ul>
+<li><a href="getting-started.html">Getting Started</a></li>
+<li><a href="tour.html">Tour</a></li>
+<li><a href="cheat-sheet.html">Cheat Sheet</a></li>
+<li><a href="for-rust-go-cpp-devs.html">For Rust, Go and C++ Developers</a></li>
+</ul>
+<h2>Learn the language</h2>
+<ul>
+<li><a href="types-and-collections.html">Types and Collections</a></li>
+<li><a href="structs-enums-and-recursion.html">Structs and Enums</a></li>
+<li><a href="optionals-and-errors.html">Optionals and Errors</a></li>
+<li><a href="ownership-and-borrowing.html" aria-current="page">Ownership and Borrowing</a></li>
+<li><a href="from-clauses.html">Where Borrows Come From</a></li>
+<li><a href="methods-iterators-and-closing.html">Methods, Iterators and Closing</a></li>
+<li><a href="generics.html">Generics</a></li>
+<li><a href="function-values.html">Function Values</a></li>
+<li><a href="modules-and-imports.html">Modules and Imports</a></li>
+</ul>
+<h2>Build something</h2>
+<ul>
+<li><a href="cookbook.html">Cookbook</a></li>
+<li><a href="testing.html">Testing</a></li>
+<li><a href="concurrency.html">Concurrency</a></li>
+<li><a href="building-web-apps.html">Web Apps</a></li>
+<li><a href="performance.html">Performance</a></li>
+</ul>
+<h2>About Kraken</h2>
+<ul>
+<li><a href="safety-and-proofs.html">Safety and Proofs</a></li>
+<li><a href="status-and-roadmap.html">Status and Roadmap</a></li>
+</ul>
+<h2>Look it up</h2>
+<ul>
+<li><a href="ref-overview.html">Overview</a></li>
+<li><a href="ref-a-to-z.html">A to Z</a></li>
+<li><a href="ref-compiler-errors.html">Compiler Errors</a></li>
+</ul>
+<h2>Basics</h2>
+<ul>
+<li><a href="ref-syntax.html">Syntax</a></li>
+<li><a href="ref-keywords.html">Keywords</a></li>
+<li><a href="ref-operators.html">Operators</a></li>
+<li><a href="ref-variables.html">Variables and Constants</a></li>
+</ul>
+<h2>Types</h2>
+<ul>
+<li><a href="ref-integers.html">Integers</a></li>
+<li><a href="ref-floats.html">Floats</a></li>
+<li><a href="ref-bool-and-char.html">Booleans and Characters</a></li>
+<li><a href="ref-conversions.html">Conversions</a></li>
+<li><a href="ref-text.html">Text</a></li>
+<li><a href="ref-formatted-text.html">Formatted Text</a></li>
+<li><a href="ref-lists.html">Lists</a></li>
+<li><a href="ref-arrays.html">Fixed Arrays</a></li>
+<li><a href="ref-list-parts.html">Parts of Lists</a></li>
+<li><a href="ref-maps.html">Maps</a></li>
+<li><a href="ref-optionals.html">Optionals</a></li>
+<li><a href="ref-structs.html">Structs</a></li>
+<li><a href="ref-enums.html">Enums</a></li>
+<li><a href="ref-function-types.html">Function Types</a></li>
+<li><a href="ref-all-methods.html">All Methods</a></li>
+</ul>
+<h2>Control flow</h2>
+<ul>
+<li><a href="ref-if.html">If</a></li>
+<li><a href="ref-when.html">When</a></li>
+<li><a href="ref-loops.html">Loops</a></li>
+<li><a href="ref-iterators.html">Iterators</a></li>
+</ul>
+<h2>Functions and errors</h2>
+<ul>
+<li><a href="ref-functions.html">Functions</a></li>
+<li><a href="ref-methods.html">Methods</a></li>
+<li><a href="ref-generics.html">Generics</a></li>
+<li><a href="ref-errors.html">Errors</a></li>
+<li><a href="ref-panics.html">Panics</a></li>
+<li><a href="ref-built-in-functions.html">Built-in Functions</a></li>
+</ul>
+<h2>Memory</h2>
+<ul>
+<li><a href="ref-ownership.html">Ownership</a></li>
+<li><a href="ref-borrowing.html">Borrowing</a></li>
+<li><a href="ref-from.html">From</a></li>
+<li><a href="ref-closing.html">Automatic Closing</a></li>
+</ul>
+<h2>Whole programs</h2>
+<ul>
+<li><a href="ref-modules.html">Modules</a></li>
+<li><a href="ref-tests.html">Tests</a></li>
+<li><a href="ref-c.html">Calling C</a></li>
+<li><a href="ref-grammar.html">Grammar</a></li>
+</ul>
+<h2>Library</h2>
+<ul>
+<li><a href="std-overview.html">Overview</a></li>
+</ul>
+<h2>Data</h2>
+<ul>
+<li><a href="std-collections.html">collections</a></li>
+<li><a href="std-math.html">math</a></li>
+<li><a href="std-regex.html">regex</a></li>
+</ul>
+<h2>Files and formats</h2>
+<ul>
+<li><a href="std-compress.html">compress</a></li>
+<li><a href="std-csv.html">csv</a></li>
+<li><a href="std-encoding.html">encoding</a></li>
+<li><a href="std-fs.html">fs</a></li>
+<li><a href="std-json.html">json</a></li>
+<li><a href="std-path.html">path</a></li>
+<li><a href="std-toml.html">toml</a></li>
+</ul>
+<h2>Web and network</h2>
+<ul>
+<li><a href="std-docs.html">docs</a></li>
+<li><a href="std-http.html">http</a></li>
+<li><a href="std-markdown.html">markdown</a></li>
+<li><a href="std-net.html">net</a></li>
+<li><a href="std-template.html">template</a></li>
+<li><a href="std-tls.html">tls</a></li>
+</ul>
+<h2>System</h2>
+<ul>
+<li><a href="std-c.html">c</a></li>
+<li><a href="std-clock.html">clock</a></li>
+<li><a href="std-exec.html">exec</a></li>
+<li><a href="std-os.html">os</a></li>
+<li><a href="std-sync.html">sync</a></li>
+</ul>
+<h2>Storage and security</h2>
+<ul>
+<li><a href="std-crypto.html">crypto</a></li>
+<li><a href="std-hash.html">hash</a></li>
+<li><a href="std-sqlite.html">sqlite</a></li>
+</ul>
+<h2>Tools</h2>
+<ul>
+<li><a href="tool-overview.html">Overview</a></li>
+<li><a href="tool-cli.html">Commands</a></li>
+<li><a href="tool-project.html">Project File</a></li>
+<li><a href="tool-fmt.html">Formatter</a></li>
+<li><a href="tool-lint.html">Linter</a></li>
+<li><a href="tool-editors.html">Editors</a></li>
+</ul>
+
       </nav>
     </div>
 
-    <main class="page" id="main">
+    <main class="page" id="docs-main">
       <div class="body start">
         <h1 id="ownership-and-borrowing">Ownership and Borrowing</h1>
-        <p>Kraken gives you compile-time memory safety with no garbage collector and no <code>'a</code> lifetime syntax.</p>
-        <p>The whole memory model comes down to two ideas:</p>
-        <ol>
-          <li>Every value has <strong>one owner</strong>, and its memory is freed the moment that owner's block ends.</li>
-          <li>You can <strong>borrow</strong> a value with <code>&amp;</code> (read-only) or <code>&amp;mut</code> (exclusive edit) without giving up ownership.</li>
-        </ol>
-        <p>That's the rule everywhere in Kraken — for local variables, function parameters, struct fields, and collections.</p>
-        <hr>
+<p>Kraken frees memory by itself, without a garbage collector. This works with two ideas:</p>
+<ol>
+<li>Every value has one <strong>owner</strong>. When the owner goes away, the value is freed.</li>
+<li>Others can <strong>borrow</strong> a value to use it, without becoming its owner.</li>
+</ol>
+<p>The compiler checks both. So a program never reads memory that is already freed, and never frees it twice.</p>
+
       </div>
-      <nav class="toc" aria-labelledby="toc-title">
-        <div class="stick">
-          <h2 id="toc-title">On this page</h2>
-          <ol>
-            <li class="on"><a href="#one-owner-freed-at-scope-exit">One owner, freed at scope exit</a></li>
-            <li><a href="#look-change-or-take-t-mut-t-t">Look, change, or take (<code>&amp;T</code>, <code>&amp;mut T</code>, <code>T</code>)</a></li>
-            <li><a href="#many-readers-or-one-writer">Many readers, or one writer</a></li>
-            <li><a href="#borrows-end-at-their-last-use">Borrows end at their last use</a></li>
-            <li><a href="#separate-struct-fields-borrow-independently">Separate struct fields borrow independently</a></li>
-            <li><a href="#moving-out-of-containers-and-optional-fields">Moving out of containers and optional fields</a></li>
-            <li><a href="#block-depth-lifetimes-no-a-syntax">Block-depth lifetimes (no <code>'a</code> syntax)</a></li>
-            <li><a href="#coming-from-rust">Coming from Rust?</a></li>
-          </ol>
-        </div>
+      <nav class="toc" aria-label="On this page">
+        <button type="button" data-opens aria-expanded="false" aria-controls="docs-toc">On this page</button>
+        <ol id="docs-toc">
+          <li class="on"><a href="#one-owner">One owner</a></li>
+<li><a href="#look-change-or-take">Look, change or take</a></li>
+<li><a href="#many-readers-or-one-writer">Many readers, or one writer</a></li>
+<li><a href="#get-a-value-out-of-a-list">Get a value out of a list</a></li>
+<li><a href="#a-borrow-cant-live-longer-than-its-owner">A borrow can&#39;t live longer than its owner</a></li>
+<li><a href="#clean-up-more-than-memory">Clean up more than memory</a></li>
+<li><a href="#next">Next</a></li>
+
+        </ol>
       </nav>
       <div class="body rest">
-        <h2 id="one-owner-freed-at-scope-exit">One owner, freed at scope exit</h2>
-        <p>When you create a value that owns heap memory (like a <code>str</code>, a list <code>[T]</code>, a map <code>[K: V]</code>, a struct, or an enum), the variable you bind it to owns it. Once that variable leaves its <code>{ ... }</code> block, the compiler frees it automatically.</p>
-        <p>Passing an owned value to a function <strong>moves</strong> ownership into that function. After a move, the original variable is done — trying to use it again is a compile error, not a runtime crash.</p>
-<pre data-arms="own 11-12"><code class="language-kraken">struct User {
-    name: str
-    age: int
-}
+        <h2 id="one-owner">One owner</h2>
+<p>Giving a value to a function makes the function its new owner. The value <strong>moves</strong>. After that, the old variable can&#39;t be used:</p>
+<pre><code class="language-kraken">struct User { name: str, age: int }
 
-fn save(u: User) {
-    print("saved", u.name)
-}
+fn save(user: User) { print(&quot;saved&quot;, user.name) }
 
 fn main() {
-    let alice = User(name: str("Alice"), age: 25)
-    save(alice)
-    print(alice.age)
+    let ada = User(name: str(&quot;Ada&quot;), age: 36)
+    save(ada)
+    print(ada.age)
 }
 </code></pre>
-<pre><code class="language-text">error: use of moved value `alice`
-  --&gt; moved.kr:13:11
-   |
-13 |     print(alice.age)
-   |           ^^^^^
-
-1 error, 0 warnings
-</code></pre>
-        <p><code>save</code> took ownership of <code>alice</code> and freed it when <code>save</code> returned, so line 13 would have read freed memory. Kraken stops you before the program ever compiles.</p>
-        <h3 id="what-copies-automatically-vs-what-moves">What copies automatically vs. what moves</h3>
-        <p>Small, cheap values copy automatically on assignment or function calls:</p>
-        <ul>
-          <li>All integers (<code>int</code>, <code>i8</code>..<code>i128</code>, <code>u8</code>..<code>u128</code>, <code>isize</code>, <code>usize</code>) and floats (<code>float</code>, <code>f32</code>, <code>f64</code>)</li>
-          <li><code>bool</code> and <code>char</code></li>
-          <li>Read-only views and borrows (<code>&amp;str</code>, <code>&amp;T</code>)</li>
-          <li>Function values (<code>fn(...)</code>)</li>
-          <li>Fixed arrays <code>[T; N]</code> and optionals <code>T?</code> whose element type auto-copies</li>
-        </ul>
-        <p>Everything that owns dynamic data — <code>str</code>, <code>[T]</code>, <code>[K: V]</code>, structs, enums — <strong>moves</strong> by default. <code>&amp;mut T</code> also moves (an exclusive pointer can never be duplicated).</p>
-        <p>If you actually want a full copy of a struct, string, or list, say so with <code>.copy()</code>:</p>
-<pre data-arms="own 11-14"><code class="language-kraken">struct User {
-    name: str
-    age: int
-}
-
-fn save(u: User) {
-    print("saved", u.name)
-}
-
-fn main() {
-    let alice = User(name: str("Alice"), age: 25)
-    save(alice.copy())
-    print("still here:", alice.name, alice.age)
-}
-//&gt; saved Alice
-//&gt; still here: Alice 25
-</code></pre>
-        <p>Because copies are explicit, you never accidentally clone a giant list or struct in a hot loop without noticing.</p>
-        <hr>
-        <h2 id="look-change-or-take-t-mut-t-t">Look, change, or take (<code>&amp;T</code>, <code>&amp;mut T</code>, <code>T</code>)</h2>
-        <p>You can always tell what a function is going to do with your value right from the call site — you don't have to open its definition to check:</p>
-        <table>
-          <thead>
-            <tr><th>Parameter type</th><th>Call site</th><th>What happens</th></tr>
-          </thead>
-          <tbody>
-            <tr><td><code>u: &amp;User</code></td><td><code>show(&amp;alice)</code></td><td><strong>Read-only borrow.</strong> Zero copy. Many callers can read at once.</td></tr>
-            <tr><td><code>u: &amp;mut User</code></td><td><code>birthday(&amp;mut alice)</code></td><td><strong>Mutable borrow.</strong> Zero copy. Edits your <code>let mut</code> value in place. Exclusive.</td></tr>
-            <tr><td><code>u: User</code></td><td><code>save(alice)</code></td><td><strong>Move.</strong> Gives ownership to <code>save</code>. <code>alice</code> is gone after the call.</td></tr>
-          </tbody>
-        </table>
-        <p>Here are all three in one program:</p>
-<pre data-arms="own 14-16, own 19-23 20 21 22"><code class="language-kraken">struct User {
-    name: str
-    age: int
-}
-
-fn show(u: &amp;User) {
-    print(u.name, "is", u.age)
-}
-
-fn birthday(u: &amp;mut User) {
-    u.age += 1
-}
-
-fn save(u: User) {
-    print("saved", u.name)
-}
-
-fn main() {
-    let mut alice = User(name: str("Alice"), age: 25)
-    show(&amp;alice)           // read-only borrow
-    birthday(&amp;mut alice)   // mutable borrow, edits in place
-    show(&amp;alice)           // still owned by main
-    save(alice)            // moved to save, freed when save ends
-}
-//&gt; Alice is 25
-//&gt; Alice is 26
-//&gt; saved Alice
-</code></pre>
-        <p>Field access through a borrow (<code>u.name</code>, <code>u.age</code>) auto-dereferences, so you don't have to write <code>(*u).age</code>. For primitives or replacing a whole value through a pointer, use <code>*p</code>:</p>
-<pre><code class="language-kraken">fn bump(n: &amp;mut int) {
-    *n += 10
-}
-
-fn main() {
-    let mut score = 5
-    bump(&amp;mut score)
-    print(score)
-}
-//&gt; 15
-</code></pre>
-        <blockquote>
-          <p><strong>Quick note on <code>==</code> with pointers:</strong> <code>&amp;str == &amp;str</code> compares text content (and <code>str == &amp;str</code> works directly too). For other pointer types (<code>&amp;User</code>, <code>&amp;int</code>), <code>pa == pb</code> compares memory addresses; write <code>*pa == *pb</code> to compare the pointed-to values.</p>
-        </blockquote>
-        <hr>
-        <h2 id="many-readers-or-one-writer">Many readers, or one writer</h2>
-        <p>The core aliasing rule is simple: a value can have <strong>as many <code>&amp;</code> readers as you want</strong>, OR <strong>one <code>&amp;mut</code> writer</strong>, never both at the same time.</p>
-        <ul>
-          <li>To take <code>&amp;mut x</code>, the variable has to be declared <code>let mut</code>.</li>
-          <li>You can't take <code>&amp;mut</code> through an immutable <code>&amp;</code> (behind a <code>&amp;</code>, everything is read-only).</li>
-          <li>You can't pass the same variable twice to a call if either argument is <code>&amp;mut</code>:</li>
-        </ul>
-<pre><code class="language-kraken">fn add_both(a: &amp;mut int, b: &amp;mut int) {
-    *a += 1
-    *b += 1
-}
-
-fn main() {
-    let mut n = 10
-    add_both(&amp;mut n, &amp;mut n)
-}
-</code></pre>
-<pre><code class="language-text">error: cannot borrow `n` multiple times in the same call when one borrow is `&amp;mut`
- --&gt; alias.kr:8:22
+<pre><code class="language-text">error: `ada` was already moved
+ --&gt; main.kr:8:11
   |
-8 |     add_both(&amp;mut n, &amp;mut n)
-  |                      ^^^^^^
-  = help: a value being changed with `&amp;mut` can only be passed once
-
-1 error, 0 warnings
+7 |     save(ada)
+  |          --- moved here
+8 |     print(ada.age)
+  |           ^^^ used here after move
+  = help: borrow it with `&amp;ada`, or copy it with `ada.copy()`
 </code></pre>
-        <p>This rule isn't just for safety — it also helps performance. Because the compiler proves <code>&amp;mut</code> pointers never alias, Kraken emits C11 <code>restrict</code> pointers so <code>clang -O3</code> can optimize and vectorize loops aggressively.</p>
-        <hr>
-        <h2 id="borrows-end-at-their-last-use">Borrows end at their last use</h2>
-        <p>While a borrow is active, the owner is <strong>locked</strong> so nothing can move it or reallocate its memory out from under the pointer.</p>
-        <p>For example, <code>first</code> borrows an item inside <code>names</code>. Pushing to <code>names</code> might resize the backing buffer and invalidate <code>first</code>, so the compiler refuses it:</p>
-<pre data-arms="lent 3-5"><code class="language-kraken">fn main() {
-    let mut names = [str("Ada"), str("Alan")]
+<p><code>save</code> was the owner, so <code>ada</code> was freed at its end. Line 8 would read memory that isn&#39;t there any more.</p>
+<p>There are two ways out. Most often, <code>save</code> should only borrow the user, as in the next part. If it really needs one of its own, give it a copy with <code>save(ada.copy())</code>.</p>
+<p>Small values, such as numbers, <code>bool</code>, <code>char</code> and <code>&amp;str</code>, are copied by themselves. They never move.</p>
+<p>All details: <a href="ref-ownership.html">Ownership</a></p>
+<h2 id="look-change-or-take">Look, change or take</h2>
+<p>The type of a parameter says what a function does with a value:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left">Parameter</th>
+<th style="text-align:left">Call</th>
+<th style="text-align:left">The function can</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left"><code>user: &amp;User</code></td>
+<td style="text-align:left"><code>show(&amp;ada)</code></td>
+<td style="text-align:left">Look at it</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>user: &amp;mut User</code></td>
+<td style="text-align:left"><code>birthday(&amp;mut ada)</code></td>
+<td style="text-align:left">Change it</td>
+</tr>
+<tr>
+<td style="text-align:left"><code>user: User</code></td>
+<td style="text-align:left"><code>save(ada)</code></td>
+<td style="text-align:left">Keep it</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-kraken">struct User { name: str, age: int }
+
+fn show(user: &amp;User) { print(user.name, user.age) }
+fn birthday(user: &amp;mut User) { user.age += 1 }
+fn save(user: User) { print(&quot;saved&quot;, user.name) }
+
+fn main() {
+    let mut ada = User(name: str(&quot;Ada&quot;), age: 36)
+    show(&amp;ada)
+    birthday(&amp;mut ada)
+    show(&amp;ada)
+    save(ada)
+}
+//&gt; Ada 36
+//&gt; Ada 37
+//&gt; saved Ada
+</code></pre>
+<p>When in doubt, start with <code>&amp;</code>. Neither <code>&amp;</code> nor <code>&amp;mut</code> copies anything.</p>
+<p>For a number behind a <code>&amp;mut</code>, write <code>*</code> to change the number itself:</p>
+<pre><code class="language-kraken">fn add_one(n: &amp;mut int) { *n += 1 }
+
+fn main() {
+    let mut count = 1
+    add_one(&amp;mut count)
+    print(count)
+}
+//&gt; 2
+</code></pre>
+<h2 id="many-readers-or-one-writer">Many readers, or one writer</h2>
+<p>At any moment, a value can have many <code>&amp;</code> borrows, or a single <code>&amp;mut</code>. Never both.</p>
+<p>Why? <code>first</code> points into the list. <code>push</code> may have to move the whole list to a larger place in memory, and then <code>first</code> would point to nothing:</p>
+<pre><code class="language-kraken">fn main() {
+    let mut names = [str(&quot;Ada&quot;)]
     let first = &amp;names[0]
-    names.push(str("Grace"))
+    names.push(str(&quot;Grace&quot;))
     print(first)
 }
 </code></pre>
 <pre><code class="language-text">error: cannot push into `names` while it is borrowed
- --&gt; locked.kr:4:5
+ --&gt; main.kr:4:5
   |
-4 |     names.push(str("Grace"))
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^
-
-1 error, 0 warnings
+3 |     let first = &amp;names[0]
+  |                 --------- borrow starts here
+4 |     names.push(str(&quot;Grace&quot;))
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^ modified here
+5 |     print(first)
+  |           ----- borrow is still used here
+  = help: finish using `first` before calling `names.push`
 </code></pre>
-        <p>The nice part is that locks are <strong>non-lexical</strong>: they end at the borrow's <strong>last use</strong>, not at the end of the <code>{ ... }</code> block. Swap lines 4 and 5, and <code>names</code> unlocks right after <code>print(first)</code>:</p>
-<pre data-arms="lent 3-4"><code class="language-kraken">fn main() {
-    let mut names = [str("Ada"), str("Alan")]
+<p>A borrow ends when it is used for the last time, and not at the end of the block. So it is enough to swap two lines:</p>
+<pre><code class="language-kraken">fn main() {
+    let mut names = [str(&quot;Ada&quot;)]
     let first = &amp;names[0]
-    print(first)                // last use of `first` -&gt; `names` unlocks here
-    names.push(str("Grace"))    // totally fine now
+    print(first)
+    names.push(str(&quot;Grace&quot;))
     print(names.len())
 }
 //&gt; Ada
-//&gt; 3
+//&gt; 2
 </code></pre>
-        <p>The same applies to conditions: if a borrow is only used inside an <code>if</code>, ternary, or <code>when</code> condition, it releases before the body runs:</p>
-<pre data-arms="lent 3-4"><code class="language-kraken">fn main() {
-    let mut xs = [1, 2]
-    let first = &amp;xs[0]
-    if *first == 1 {
-        xs.push(3)
-    }
-    print(xs.len())
-}
-//&gt; 3
-</code></pre>
-        <p>Inside a <code>for</code> loop over a collection (<code>for x in &amp;names { ... }</code>), the collection stays locked until the loop finishes, so you can't push or remove entries mid-iteration.</p>
-        <hr>
-        <h2 id="separate-struct-fields-borrow-independently">Separate struct fields borrow independently</h2>
-        <p>Kraken tracks borrows by <code>(variable, field path)</code>, not just whole variables. You can borrow one field of a struct while mutating another field of the same struct — directly or through a <code>&amp;mut</code> pointer:</p>
-<pre><code class="language-kraken">struct Stats {
-    items: [int]
-    total: int
-}
-
-fn bump_both(a: &amp;mut int, b: &amp;mut int) {
-    *a += 1
-    *b += 10
-}
-
-struct Pair {
-    left: int
-    right: int
-}
-
-fn main() {
-    let mut s = Stats(items: [2, 4, 6], total: 0)
-    for x in &amp;s.items {
-        s.total += x        // `s.items` is locked, `s.total` is free
-    }
-    print(s.total)
-
-    let mut p = Pair(left: 1, right: 2)
-    bump_both(&amp;mut p.left, &amp;mut p.right)
-    print(p.left, p.right)
-}
-//&gt; 12
-//&gt; 2 12
-</code></pre>
-        <p>Paths stop at collections (<code>[T]</code>, <code>[T; N]</code>, <code>[K: V]</code>) and boxed optionals (<code>T?</code>), so two elements of the same list count as one place. If you need to swap two slots in a list or array without taking two <code>&amp;mut</code> borrows, use <code>.swap(i, j)</code>.</p>
-        <hr>
-        <h2 id="moving-out-of-containers-and-optional-fields">Moving out of containers and optional fields</h2>
-        <p>You can't move a non-copy value straight out of a list, map, or behind a pointer with <code>let x = list[0]</code> — leaving a half-empty slot behind would cause a double-free when the container drops:</p>
+<p>Two fields of a struct count as two values. You can change one while something borrows the other.</p>
+<p>All details: <a href="ref-borrowing.html">Borrowing</a></p>
+<h2 id="get-a-value-out-of-a-list">Get a value out of a list</h2>
+<p>A list owns its items. You can&#39;t take one out and leave a hole:</p>
 <pre><code class="language-kraken">fn main() {
-    let names = [str("Ada"), str("Alan")]
+    let names = [str(&quot;Ada&quot;), str(&quot;Grace&quot;)]
     let first = names[0]
     print(first)
 }
 </code></pre>
-<pre><code class="language-text">error: cannot move non-copy value of type `str` out of a container (borrow with `&amp;`, copy with `.copy()`, or use `.pop()` / `.take()`)
- --&gt; move_out.kr:3:17
+<pre><code class="language-text">error: cannot move `str` out of a container
+ --&gt; main.kr:3:17
   |
 3 |     let first = names[0]
   |                 ^^^^^^^^
-
-1 error, 0 warnings
+  = help: borrow it with `&amp;`, copy it with `.copy()`, or use `.pop()`, `.remove(...)`, or `replace(...)`
 </code></pre>
-        <p>Instead, pick whichever one you actually mean:</p>
-        <ul>
-          <li><strong>Borrow it:</strong> <code>let first = &amp;names[0]</code> (or <code>names.get(0)</code>)</li>
-          <li><strong>Copy it:</strong> <code>let first = names[0].copy()</code></li>
-          <li><strong>Remove it:</strong> <code>names.pop()</code>, <code>map.remove(key)</code>, or <code>.take()</code> on a <code>T?</code></li>
-        </ul>
-        <p>For an optional owned field like <code>node.next: Node?</code>, <code>.take()</code> moves the value out and leaves <code>none</code> in its place:</p>
-<pre><code class="language-kraken">struct Node {
-    value: int
-    next: Node?
+<p>Say what you want instead:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left">Want to</th>
+<th style="text-align:left">Write</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">Look at it</td>
+<td style="text-align:left"><code>&amp;names[0]</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Have a copy</td>
+<td style="text-align:left"><code>names[0].copy()</code></td>
+</tr>
+<tr>
+<td style="text-align:left">Take it out of the list</td>
+<td style="text-align:left"><code>names.remove(0)</code>, or <code>names.pop()</code> for the last one</td>
+</tr>
+<tr>
+<td style="text-align:left">Put something else there</td>
+<td style="text-align:left"><code>replace(&amp;mut names[0], str(&quot;Alan&quot;))</code>, which gives the old one</td>
+</tr>
+</tbody>
+</table>
+<h2 id="a-borrow-cant-live-longer-than-its-owner">A borrow can&#39;t live longer than its owner</h2>
+<p><code>text</code> is freed when <code>make</code> ends, so nothing may point to it after that:</p>
+<pre><code class="language-kraken">fn make() -&gt; &amp;str {
+    let text = str(&quot;hello&quot;)
+    return &amp;text
 }
 
-fn main() {
-    let mut head = Node(value: 1, next: Node(value: 2, next: none))
-
-    let peek = head.next else { return }          // borrows `&amp;Node`
-    print("peek:", peek.value)
-
-    let mut owned = head.next.take() else { return } // moves `Node` out, leaves `none`
-    owned.value = 99
-    print("detached:", owned.value, "remaining:", head.next.is_some())
-}
-//&gt; peek: 2
-//&gt; detached: 99 remaining: false
+fn main() { print(make()) }
 </code></pre>
-        <h3 id="moving-and-reassigning-in-a-loop">Moving and reassigning in a loop</h3>
-        <p>If a loop moves an outer variable, Kraken allows it as long as every path gives the variable a fresh value before the next iteration. Building a linked list in a loop just works:</p>
-<pre><code class="language-kraken">struct Node {
-    value: int
-    next: Node?
-}
-
-fn main() {
-    let mut head: Node? = none
-    for i in 1..4 {
-        head = Node(value: i, next: head)
-    }
-    let top = head else { return }
-    print(top.value)
-}
-//&gt; 3
-</code></pre>
-        <hr>
-        <h2 id="block-depth-lifetimes-no-a-syntax">Block-depth lifetimes (no <code>'a</code> syntax)</h2>
-        <p>Instead of making you annotate lifetimes with <code>&lt;'a, 'b&gt;</code>, Kraken tracks the <strong>lexical block depth</strong> of every variable and borrow:</p>
-        <ul>
-          <li><strong>Depth <code>0</code>:</strong> static data (like string literals <code>"hello"</code>) and caller parameters inside a function body.</li>
-          <li><strong>Depth <code>1, 2, 3, ...</code>:</strong> each nested <code>{ ... }</code> block (<code>fn</code>, <code>if</code>, <code>while</code>, <code>for</code>, <code>{ ... }</code>).</li>
-        </ul>
-        <p>A borrow can never be stored into a variable at a shallower depth, and a function can never return a borrow of one of its own local variables:</p>
-<pre data-arms="own 2-4"><code class="language-kraken">fn bad_ref() -&gt; &amp;str {
-    let s = str("temporary")
-    return &amp;s
-}
-
-fn main() {
-    print(bad_ref())
-}
-</code></pre>
-<pre><code class="language-text">error: cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
- --&gt; escape.kr:3:12
+<pre><code class="language-text">error: cannot return a borrow of local variable `text`
+ --&gt; main.kr:3:12
   |
-3 |     return &amp;s
-  |            ^^
-
-1 error, 0 warnings
+2 |     let text = str(&quot;hello&quot;)
+  |         ---- dropped when `make` returns
+3 |     return &amp;text
+  |            ^^^^^ returns a borrow of `text`
+  = help: return an owned `str` instead: change the return type to `-&gt; str` and write `return text`
 </code></pre>
-        <p>String literals like <code>"hello"</code> live in static read-only memory at depth <code>0</code>, so returning <code>"ok"</code> as a <code>&amp;str</code> always works with zero allocation.</p>
-        <p>When a function returns a borrow derived from its parameters (or stores a borrow into an <code>&amp;mut</code> parameter), Kraken propagates the caller's depths and locks automatically — and when you want to narrow which input a borrow came from, you write a plain-English <code>from</code> clause. That is covered in full on the next page: <a href="from-clauses.html">Where Borrows Come From (<code>from</code>)</a>.</p>
-        <hr>
-        <h2 id="coming-from-rust">Coming from Rust?</h2>
-        <p>If you already know Rust, almost all of your intuition transfers straight over:</p>
-        <ul>
-          <li><strong>Same core model:</strong> single owner, moves by default, <code>&amp;T</code> shared borrows, <code>&amp;mut T</code> exclusive borrows, non-lexical borrow release at last use, 1-bit drop flags for conditional moves, null-pointer optimization on <code>&amp;T?</code> and boxed <code>T?</code>.</li>
-          <li><strong>No <code>'a</code> annotations:</strong> block-depth tracking + optional <code>from</code> clauses replace named lifetimes.</li>
-          <li><strong>No <code>Copy</code> / <code>Clone</code> trait boilerplate:</strong> small primitives auto-copy; everything else moves unless you call <code>.copy()</code> (which is built in for every type that doesn't hold <code>&amp;mut</code> or an <code>auto fn close</code>).</li>
-          <li><strong>No <code>Box&lt;T&gt;</code> for recursive types:</strong> <code>Node?</code> and recursive enum payloads are boxed automatically and dropped iteratively (so deep trees don't overflow the stack).</li>
-        </ul>
-        <h3 id="mathematically-verified-in-lean-4">Mathematically verified in Lean 4</h3>
-        <p>Kraken's borrow and ownership rules aren't just tested by hand — the memory model and its formal checker are proven sound in Lean 4 (<code>proofs/KrakenProofs/Soundness.lean</code>) with zero <code>sorry</code>s and only Lean's standard axioms. Any program accepted by the proven checker never uses freed or moved memory, never double-frees, and frees everything it allocated before exit, and randomized differential tests (<code>proofs/compare/</code>) check the Rust compiler against the proven checker.</p>
+<p>Return the value itself: <code>-&gt; str</code> and <code>return text</code>. It moves to the caller, and nothing is copied.</p>
+<h2 id="clean-up-more-than-memory">Clean up more than memory</h2>
+<p>Files and sockets have to be closed. That happens in the same way: when the owner goes away. See <a href="methods-iterators-and-closing.html#clean-up-at-the-end">Automatic closing</a>.</p>
+<h2 id="next">Next</h2>
+<p><a href="from-clauses.html">Where Borrows Come From</a>: functions that return a borrow.</p>
+
         <div class="turn">
-          <a href="types-and-collections.html" rel="prev"><span>Previous</span>Types, Text, and Collections</a>
-          <a href="from-clauses.html" rel="next"><span>Next</span>Where Borrows Come From (<code>from</code>)</a>
+          <a href="optionals-and-errors.html" rel="prev"><span>Previous</span>Optionals and Errors</a>
+          <a href="from-clauses.html" rel="next"><span>Next</span>Where Borrows Come From</a>
         </div>
       </div>
     </main>
@@ -424,10 +408,9 @@ fn main() {
   <footer class="foot">
     <div class="us"><img src="../img/mark.svg" width="28" height="32" alt=""><span>A systems language that respects your time (and your RAM).</span></div>
     <ul>
-      <li><a href="getting-started.html">Guide</a></li>
-      <li><a href="types-and-collections.html">Reference</a></li>
-      <li><a href="../playground.html">Playground</a></li>
-      <li><a href="../index.html#proofs">Lean Proofs</a></li>
+      <li><a href="../index.html">Start page</a></li>
+      <li><a href="ref-a-to-z.html">A to Z</a></li>
+      <li><a href="safety-and-proofs.html">Proofs</a></li>
       <li><a href="status-and-roadmap.html">Roadmap</a></li>
       <li><a href="{{github}}">GitHub</a></li>
     </ul>

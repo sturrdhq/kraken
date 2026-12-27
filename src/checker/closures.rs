@@ -86,7 +86,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Writes down that something uses `place`, for every closure that it is outside of.
-    pub(super) fn note_use(&mut self, place: &PlaceInfo, changes: bool, span: Span) {
+    pub(super) fn note_place(&mut self, place: &PlaceInfo, changes: bool, span: Span) {
         let Some(root) = place.root else {
             return;
         };
