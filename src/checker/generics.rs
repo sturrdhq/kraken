@@ -2476,7 +2476,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
             return;
         }
-        for (owner, field) in json::private_fields(self.registry, ty) {
+        for (owner, field) in json::private_fields(self.registry, ty, way) {
             if self.registry.is_private(&self.fn_name, &owner, &field, false) {
                 let private = PrivateInJson { way, owner, field, call };
                 match self.kind {

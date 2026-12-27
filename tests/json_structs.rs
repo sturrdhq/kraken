@@ -278,6 +278,135 @@ fn main() {{\n    let h = Hidden(secret: save.key())\n    print({code})\n}}\n"
     }
 }
 
+/// Each struct with a list that can't be right, and what `kraken check` says about it.
+#[test]
+fn wrong_lists_of_fields() {
+    let written_out = "this has to be written out | help: write it like this: `return [\"id\": [Field.Name(\"user_id\")]]`";
+    let nothing = |flag: &str, why: &str| format!("this `{flag}` does nothing | the field is here | {why}");
+    let fields = "name: str, note: str?, on: bool, at: [int; 3], sub: Sub, other: str";
+    for (list, want) in [
+        ("\"nam\": []", "`User` has no field `nam` | declared here | help: did you mean `name`?".to_string()),
+        ("\"note\": [], \"note\": []", "the field `note` is there twice | the first one is here".to_string()),
+        ("\"name\": [Field.OmitNone]", nothing("OmitNone", "`name` is never `none`")),
+        ("\"note\": [Field.OmitNone, Field.Omit]", nothing("OmitNone", "`note` is never written, because of `Omit`")),
+        ("\"note\": [Field.OmitNone, Field.OmitEmpty]", nothing("OmitNone", "`OmitEmpty` leaves out `none` too")),
+        ("\"on\": [Field.OmitEmpty]", nothing("OmitEmpty", "`on` is never empty")),
+        ("\"at\": [Field.OmitEmpty]", nothing("OmitEmpty", "`at` is never empty")),
+        ("\"sub\": [Field.OmitEmpty]", nothing("OmitEmpty", "`sub` is never empty")),
+        ("\"note\": [Field.Omit, Field.Omit]", nothing("Omit", "`note` has it already")),
+        ("\"note\": [Field.Name(\"a\"), Field.Name(\"b\")]", nothing("Name", "`note` has it already")),
+        ("\"name\": [Field.Name(\"on\")]", "two fields of `User` have the name `on` in JSON | the other one is here".to_string()),
+        (
+            "\"name\": [Field.Name(\"x\")], \"on\": [Field.Name(\"x\")]",
+            "two fields of `User` have the name `x` in JSON | the other one is here".to_string(),
+        ),
+        ("\"name\": [Field.Name(NAME)]", written_out.to_string()),
+        ("NAME: []", written_out.to_string()),
+        ("\"name\": none_of_them()", written_out.to_string()),
+        ("\"name\": [OMIT[0]]", written_out.to_string()),
+        // Every way that is right. Two fields can swap their names.
+        ("\"name\": [], \"note\": [Field.Omit, Field.OmitEmpty]", String::new()),
+        ("\"name\": [Field.Name(\"other\")], \"other\": [json.Field.Name(\"name\"), Field.OmitEmpty]", String::new()),
+    ] {
+        // One field on each line, so that each line has at most one label.
+        let lines = list.replace("], \"", "],\n\"");
+        let main = format!(
+            "import \"std/json\"\nimport {{ Codable, Field }} from \"std/json\"
+const NAME: &str = \"name\"
+const OMIT: [int; 1] = [1]
+fn none_of_them() -> [Field] {{ return [] }}
+struct Sub {{ x: int }}
+struct User {{ {fields} }}
+impl Codable for User {{\n    fn fields() -> [&str: [Field]] {{\n        return [{lines}]\n    }}\n}}
+fn main() {{ print(NAME, OMIT, none_of_them()) }}\n"
+        );
+        let mut found = Folder::new(&[("main.kr", &main)]).errors();
+        // `OMIT[0]` isn't a `Field` either.
+        found.retain(|error| !error.starts_with("type mismatch"));
+        assert_eq!(found, Vec::from_iter((!want.is_empty()).then_some(want)), "{list}");
+    }
+
+    for (code, want) in [
+        ("return same()", written_out),
+        ("let all: [&str: [Field]] = [:]\n        return all", written_out),
+        ("return []", "type mismatch: expected `[&str: [std/json.Field]]`, found `[_]`"),
+    ] {
+        let main = format!(
+            "import {{ Codable, Field }} from \"std/json\"\nstruct User {{ id: int }}\nfn same() -> [&str: [Field]] {{ return [:] }}
+impl Codable for User {{\n    fn fields() -> [&str: [Field]] {{\n        {code}\n    }}\n}}\nfn main() {{ print(same()) }}\n"
+        );
+        let found = Folder::new(&[("main.kr", &main)]).errors();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with(want), "{found:?}");
+    }
+
+    let main = "import { Codable, Field } from \"std/json\"
+enum Light { Red, Green }
+impl Codable for Light { fn fields() -> [&str: [Field]] { return [:] } }
+impl Codable for int { fn fields() -> [&str: [Field]] { return [:] } }
+fn main() {}\n";
+    let want = |name: &str| format!("`{name}` has no fields that `fields` could say something about | help: only a struct can have an `impl Codable` with `fields`");
+    assert_eq!(Folder::new(&[("main.kr", main)]).errors(), [want("Light"), want("int")]);
+}
+
+/// A name in `fields()` opens a private field for JSON in every module. And the function itself is only in the program
+/// if something calls it.
+#[test]
+fn private_fields_in_the_list() {
+    const USERS: &str = "import { Codable, Field } from \"std/json\"
+
+pub struct User { pub id: int, email: str, password: str
+    pub fn new(id: int) -> User { return User(id: id, email: str(\"a@b\"), password: str(\"p\")) }
+}
+impl Codable for User { fn fields() -> [&str: [Field]] { return [\"email\": [], \"password\": [Field.Omit]] } }
+
+pub struct Half { a: str, b: str
+    pub fn new() -> Half { return Half(a: str(\"a\"), b: str(\"b\")) }
+}
+impl Codable for Half { fn fields() -> [&str: [Field]] { return [\"a\": []] } }
+
+pub struct Key { code: int
+    pub fn new() -> Key { return Key(code: 5) }
+}
+pub struct Door { pub name: str, pub key: Key, pub open: fn() -> int }
+impl Codable for Door { fn fields() -> [&str: [Field]] { return [\"key\": [Field.Omit], \"open\": [Field.Omit]] } }
+
+pub struct Shut { pub id: int, code: int }
+";
+    let program = |rest: &str| {
+        let main = format!("import \"std/json\"\nimport {{ Codable, Field }} from \"std/json\"\nimport \"users\"\nfn one() -> int {{ return 1 }}\n{rest}");
+        Folder::new(&[("main.kr", &main), ("users/users.kr", USERS)])
+    };
+    let read = "let u: users.User = json.parse(\"{\\\"id\\\":4,\\\"email\\\":\\\"x\\\",\\\"password\\\":\\\"q\\\"}\") else { return }";
+    let door = "users.Door(name: str(\"n\"), key: users.Key.new(), open: one)";
+    let main = format!("fn main() {{\n    {read}\n    print(u, json.stringify(&users.User.new(3)), json.stringify(&{door}))\n}}\n");
+    let right = program(&main);
+    let want = "User(id: 4, email: \"x\", password: \"q\") {\"id\":3,\"email\":\"a@b\"} {\"name\":\"n\"}\n";
+    assert_eq!(right.output("--debug"), (want.to_string(), String::new()));
+    let code = |folder: &Folder| String::from_utf8(folder.kraken(&["emit-c", "main.kr"]).stdout).expect("text");
+    assert!(!code(&right).contains("Kfields"));
+    let calls = program(&format!("{main}fn all() -> int {{ return users.User.fields().len() as int }}\n"));
+    assert!(code(&calls).contains("Kfields"));
+
+    let open = "add `\"b\": []` to the list if everybody can see it, or `Field.Omit`";
+    let not_named = "`b` is private | `fields` doesn't name `b`";
+    for (code, want) in [
+        ("print(json.stringify(&users.Half.new()))", format!("`users.Half` can't be written as JSON here | {not_named} | help: {open}")),
+        ("let h: [users.Half] = json.parse(\"\") else { return }", format!("`users.Half` can't be read from JSON here | {not_named} | help: {open}")),
+        ("let k: users.Key = json.parse(\"\") else { return }", "`users.Key` can't be read from JSON here | `code` is private".to_string()),
+        (
+            "let d: users.Door = json.parse(\"\") else { return }",
+            "`users.Door` can't be read from JSON because of its field `open` | JSON has nothing for a `fn() -> i64`".to_string(),
+        ),
+    ] {
+        assert_eq!(program(&format!("fn main() {{\n    {code}\n}}\n")).errors(), [want], "{code}");
+    }
+    // Only the module of the struct can open a field.
+    let other = "impl Codable for users.Shut { fn fields() -> [&str: [Field]] { return [\"code\": [], \"id\": [Field.Name(\"x\")]] } }\nfn main() {}\n";
+    let want = "field `code` of `users.Shut` is private | defined here without `pub` | help: only an `impl` in the same module can say how it is written";
+    assert_eq!(program(other).errors(), [want]);
+}
+
 /// More fields than one number has bits: each one can be missing, and each one can be there twice.
 #[test]
 fn structs_with_many_fields() {

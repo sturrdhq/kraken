@@ -254,6 +254,18 @@ fn plain_end(_text: &str, start: usize) -> usize { return start }
 /// A copy that only has as much memory as it needs. Then `out` is empty, but keeps its own memory.
 fn take_copy(out: &mut str) -> str { return (*out).copy() }
 
+/// True for a value that `OmitEmpty` leaves out.
+// lint: allow(unused-function)
+fn is_blank(value: &Json) -> bool {
+    when value {
+        Null { return true }
+        Str(text) { return text.is_empty() }
+        Array(items) { return items.is_empty() }
+        Object(members) { return members.is_empty() }
+        _ { return false }
+    }
+}
+
 /// Writes one character as text.
 // lint: allow(unused-function)
 fn write_character(out: &mut str, value: char) {

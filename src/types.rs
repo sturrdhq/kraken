@@ -1136,6 +1136,8 @@ pub struct TypeRegistry {
     pub traits: HashMap<String, TraitDef>,
     /// The `impl`s for each type, by the name it is declared with, or `i64` for a built-in one.
     pub impls: HashMap<String, Vec<ImplDef>>,
+    /// What `fields()` of an `impl Codable` says, by the name that the struct is declared with.
+    pub json_fields: HashMap<String, JsonFields>,
     /// Where the name of each struct, enum and trait is declared, also of generic ones.
     pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
@@ -1189,6 +1191,29 @@ pub struct ImplDef {
     /// The functions of the trait that are missing in the `impl` or that don't fit. That is reported at the `impl`,
     /// so calls of them report nothing more.
     pub wrong: HashSet<String>,
+}
+
+/// What `fields()` of an `impl Codable` says about a struct.
+#[derive(Debug, Clone)]
+pub struct JsonFields {
+    /// The `impl`, up to the `{`.
+    pub at: Span,
+    /// The name of the function in the program, without the type.
+    pub function: String,
+    /// Only the fields that are in the list.
+    pub fields: HashMap<String, JsonField>,
+}
+
+/// What is different about a field in JSON.
+#[derive(Debug, Clone, Default)]
+pub struct JsonField {
+    pub name: Option<String>,
+    /// Never written, but still read.
+    pub omit: bool,
+    /// Only written with a value.
+    pub omit_none: bool,
+    /// Only written if it isn't empty, and empty if it is missing.
+    pub omit_empty: bool,
 }
 
 /// See `TypeRegistry::compared`.

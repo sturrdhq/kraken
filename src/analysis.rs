@@ -1451,6 +1451,8 @@ pub struct Analysis {
     pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
+    /// Each `fields()` of an `impl Codable` in the open file: the struct, and the body of the function.
+    pub json_fields: Vec<(SymbolId, Span)>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1508,6 +1510,7 @@ impl Analysis {
             called: walker.called,
             held: walker.held,
             filled: walker.filled,
+            json_fields: walker.json_fields,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2233,6 +2236,7 @@ struct Walker {
     /// The type parameters that can be used here, innermost last.
     type_params: Vec<SymbolId>,
     filled: HashMap<usize, Types>,
+    json_fields: Vec<(SymbolId, Span)>,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -3246,6 +3250,53 @@ impl Walker {
             | Item::Impl(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
+        let owner = match item {
+            Item::Struct(s) => self.globals.get(&s.name.name).copied(),
+            Item::Impl(i) => self.item_of_type(&i.ty),
+            _ => None,
+        };
+        let f = item.functions().iter().find(|f| f.name.name == "fields");
+        if let (Some(owner), Some(f)) = (owner, f) {
+            self.names_in_json(owner, f);
+        }
+    }
+
+    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields.
+    fn names_in_json(&mut self, owner: SymbolId, f: &FnDecl) {
+        let is_codable = |&wanted: &SymbolId| {
+            let of_trait = self.symbols[wanted].parent;
+            of_trait.is_some_and(|id| self.is_from(id, "std/json", "Codable"))
+        };
+        let is_it = |id: &&SymbolId| {
+            let s = &self.symbols[**id];
+            s.span == f.name.span && s.stands_for.iter().any(is_codable)
+        };
+        if !self.symbols[owner].children.iter().any(|id| is_it(&id)) {
+            return;
+        }
+        if self.file == 0 {
+            self.json_fields.push((owner, f.body.span));
+        }
+        let values = f.body.stmts.iter().filter_map(|stmt| match &stmt.kind {
+            StmtKind::Return(value) => value.as_ref(),
+            StmtKind::Expr { expr, .. } => Some(expr),
+            _ => None,
+        });
+        for value in values {
+            let ExprKind::Map(entries) = &value.kind else {
+                continue;
+            };
+            for (key, _) in entries {
+                let ExprKind::Literal(Literal::Str(name)) = &key.kind else {
+                    continue;
+                };
+                // With the quotes, but not in `"""`, and without an escape.
+                let is_plain = key.span.end - key.span.start == name.len() + 2;
+                if let Some(id) = self.member(owner, name).filter(|_| is_plain) {
+                    self.use_symbol(id, Span::new(key.span.start + 1, key.span.end - 1));
+                }
+            }
+        }
     }
 
     fn test_body(&mut self, t: &TestDecl) {

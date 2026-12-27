@@ -51,6 +51,7 @@ fn reader(text: &str) -> Parser {
         err_what: "",
         name_at: 0,
         name_copy: str(""),
+        hidden: 0,
         spare: [],
     )
 }
@@ -94,6 +95,8 @@ struct Parser {
     name_at: usize
     // The last name with an escape in it. Without one, a name is a part of `text`.
     name_copy: str
+    // Where the value starts that a message can't show, see `hide`. 0 without one.
+    hidden: usize
     // At most one empty text. `quoted_escaped` makes each text in it.
     spare: [str]
 
@@ -114,7 +117,7 @@ struct Parser {
                 return Json.Object(members)
             }
             116u8 {
-                if !self.word4(114u8, 117u8, 101u8, 8u8) { return none }
+                if !self.word4(114u8, 117u8, 101u8) { return none }
                 return Json.Bool(true)
             }
             102u8 {
@@ -122,7 +125,7 @@ struct Parser {
                 return Json.Bool(false)
             }
             110u8 {
-                if !self.word4(117u8, 108u8, 108u8, 10u8) { return none }
+                if !self.word4(117u8, 108u8, 108u8) { return none }
                 return Json.Null
             }
             _ {
@@ -483,7 +486,7 @@ struct Parser {
     // lint: allow(unused-function)
     fn truth(&mut self) -> bool? {
         let b = self.next_byte()
-        if b == 116u8 { return self.word4(114u8, 117u8, 101u8, 8u8) ? true : none }
+        if b == 116u8 { return self.word4(114u8, 117u8, 101u8) ? true : none }
         if b == 102u8 { return self.word_false() ? false : none }
         self.expected("`true` or `false`")
         return none
@@ -502,9 +505,9 @@ struct Parser {
         let b = self.next_byte()
         when b {
             34u8 { return self.skip_text() }
-            116u8 { return self.word4(114u8, 117u8, 101u8, 8u8) }
+            116u8 { return self.word4(114u8, 117u8, 101u8) }
             102u8 { return self.word_false() }
-            110u8 { return self.word4(117u8, 108u8, 108u8, 10u8) }
+            110u8 { return self.word4(117u8, 108u8, 108u8) }
             91u8 {
                 if !self.open(91u8, level, "") { return false }
                 let mut is_first = true
@@ -564,11 +567,11 @@ struct Parser {
     fn expected(&mut self from what, what: &str) { self.wrong(self.at, 25u8, what) }
 
     /// The object at `start` ended without some of its members. They have a 1 in `gone`, and `names` has the names
-    /// of all.
+    /// of all, each on its own line.
     // lint: allow(unused-function)
     fn missing(&mut self from names, start: usize, gone: u64, names: &str) {
         let mut rest = gone
-        for name in names.split(" ") {
+        for name in names.split("\n") {
             if rest & 1u64 != 0u64 {
                 self.wrong(start, 22u8, name)
                 return
@@ -576,6 +579,17 @@ struct Parser {
             rest >>= 1u64
         }
     }
+
+    /// The same for fields that have `Omit`.
+    // lint: allow(unused-function)
+    fn missing_omitted(&mut self from names, start: usize, gone: u64, names: &str) {
+        self.missing(start, gone, names)
+        self.err_code = 29u8
+    }
+
+    /// The mistake is in the value of a field with `Omit`, which starts at `at`. The message can't show that value.
+    // lint: allow(unused-function)
+    fn hide(&mut self, at: usize) { self.hidden = at }
 
     /// The last name was there before.
     // lint: allow(unused-function)
@@ -660,7 +674,7 @@ struct Parser {
         return members
     }
 
-    fn word4(&mut self, b1: u8, b2: u8, b3: u8, err: u8) -> bool {
+    fn word4(&mut self, b1: u8, b2: u8, b3: u8) -> bool {
         let text = self.text
         let i = self.at
         if (i + 4 <= text.len() &&
@@ -670,19 +684,7 @@ struct Parser {
             self.at = i + 4
             return true
         }
-        self.at += 1
-        if (text.byte(self.at) else 0u8) == b1 {
-            self.at += 1
-            if (text.byte(self.at) else 0u8) == b2 {
-                self.at += 1
-                if (text.byte(self.at) else 0u8) == b3 {
-                    self.at += 1
-                    return true
-                }
-            }
-        }
-        // An optional can also have another value there.
-        self.record_error(err == 2u8 ? i : self.at, err)
+        self.record_error(i, 2u8)
         return false
     }
 
@@ -697,21 +699,7 @@ struct Parser {
             self.at = i + 5
             return true
         }
-        self.at += 1
-        if (text.byte(self.at) else 0u8) == 97u8 {
-            self.at += 1
-            if (text.byte(self.at) else 0u8) == 108u8 {
-                self.at += 1
-                if (text.byte(self.at) else 0u8) == 115u8 {
-                    self.at += 1
-                    if (text.byte(self.at) else 0u8) == 101u8 {
-                        self.at += 1
-                        return true
-                    }
-                }
-            }
-        }
-        self.record_error(self.at, 9u8)
+        self.record_error(i, 2u8)
         return false
     }
 
@@ -998,6 +986,12 @@ struct Parser {
 
     fn make_error(&self) -> ParseError {
         return error_at(self.text, self.err_at, self.err_code, self.err_what)
+    }
+
+    /// The same for a type that has fields with `Omit`.
+    // lint: allow(unused-function)
+    fn error_without_values(&self) -> ParseError {
+        return error_with_omitted(self.text, self.err_at, self.err_code, self.err_what, self.hidden)
     }
 }
 

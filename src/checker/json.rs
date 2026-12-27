@@ -16,9 +16,9 @@ use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::types::{FloatType, IntType, Type, TypeRegistry};
 
-const JSON: &str = "std/json::Json";
+pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 16] = [
+const OF_LIBRARY: [&str; 17] = [
     "Json",
     "reader",
     "read_value",
@@ -35,6 +35,7 @@ const OF_LIBRARY: [&str; 16] = [
     "write_character",
     "whole_name",
     "too_deep",
+    "is_blank",
 ];
 /// The bits of one `seen`.
 const MARKS: usize = 64;
@@ -83,6 +84,76 @@ impl Way {
             _ => return None,
         })
     }
+}
+
+/// A field of a struct, and what `fields()` says about it.
+struct Member<'r> {
+    field: &'r str,
+    ty: &'r Type,
+    at: Span,
+    /// Its name in JSON.
+    name: &'r str,
+    is_omitted: bool,
+    leave_out: LeaveOut,
+}
+
+/// When a field isn't written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaveOut {
+    Never,
+    IfNone,
+    IfEmpty,
+}
+
+impl Member<'_> {
+    /// True if a text without this field is wrong.
+    fn is_needed(&self) -> bool {
+        self.leave_out != LeaveOut::IfEmpty && !matches!(self.ty, Type::Optional(_))
+    }
+}
+
+/// The fields of the struct `name`, in their order.
+fn members<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Member<'r>> {
+    let said = registry.json_fields.get(registry.declared_name(name));
+    let fields = registry.structs.get(name).into_iter().flat_map(|def| &def.fields);
+    let member = |(field, ty, at): &'r (String, Type, Span)| {
+        let one = said.and_then(|said| said.fields.get(field));
+        let leave_out = match one {
+            Some(one) if one.omit_empty && can_be_empty(ty) => LeaveOut::IfEmpty,
+            Some(one) if one.omit_none && matches!(ty, Type::Optional(_)) => LeaveOut::IfNone,
+            _ => LeaveOut::Never,
+        };
+        let name = one.and_then(|one| one.name.as_deref()).unwrap_or(field);
+        Member { field, ty, at: *at, name, is_omitted: one.is_some_and(|one| one.omit), leave_out }
+    };
+    fields.map(member).collect()
+}
+
+/// True for the types where `OmitEmpty` leaves out some values.
+fn can_be_empty(ty: &Type) -> bool {
+    match ty {
+        Type::Str | Type::StrView | Type::List(_) | Type::Map(..) | Type::Optional(_) => true,
+        Type::Ref { inner, .. } => can_be_empty(inner),
+        _ => is_json(ty),
+    }
+}
+
+/// `name` as it stands between the quotes in JSON, in the way that `write_text` writes it.
+fn escaped(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c < ' ' => write!(out, "\\u{:04x}", u32::from(c)).expect("a string"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Why a type has no JSON.
@@ -154,9 +225,12 @@ impl Search<'_> {
                 if let Some(found) = self.of_library(name) {
                     return Some(found);
                 }
-                for (field, ty, span) in &self.registry.structs.get(name)?.fields {
-                    let outer = self.field.replace((name.clone(), field.clone(), *span));
-                    if let Some(found) = self.problem(ty) {
+                for member in members(self.registry, name) {
+                    if member.is_omitted && !is_read {
+                        continue;
+                    }
+                    let outer = self.field.replace((name.clone(), member.field.to_string(), member.at));
+                    if let Some(found) = self.problem(member.ty) {
                         return Some(found);
                     }
                     self.field = outer;
@@ -208,37 +282,46 @@ impl PrivateInJson {
         let Self { way, owner, field, call } = self;
         let key = format!("{}.{field}", registry.declared_name(owner));
         let does = if *way == Way::Read { "read from JSON" } else { "written as JSON" };
-        let found = Diagnostic::error(format!("`{owner}` can't be {does} here"), at)
+        let mut found = Diagnostic::error(format!("`{owner}` can't be {does} here"), at)
             .with_code("private-field-in-json")
             .with_label(registry.private[&key], format!("`{field}` is private"));
+        if let Some(said) = registry.json_fields.get(registry.declared_name(owner)) {
+            found = found
+                .with_label(said.at, format!("`fields` doesn't name `{field}`"))
+                .with_help(format!("add `\"{field}\": []` to the list if everybody can see it, or `Field.Omit`"));
+        }
         if at == *call { found } else { found.with_label(*call, format!("{does} here")) }
     }
 }
 
-/// The structs in `ty` with a private field, and that field.
-pub(super) fn private_fields(registry: &TypeRegistry, ty: &Type) -> Vec<(String, String)> {
+/// The structs in `ty` with a private field that `fields()` doesn't name, and that field.
+pub(super) fn private_fields(registry: &TypeRegistry, ty: &Type, way: Way) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    each_struct(registry, ty, &mut seen, &mut |name| {
+    each_struct(registry, ty, way, &mut seen, &mut |name| {
         let declared = registry.declared_name(name);
+        let said = registry.json_fields.get(declared);
         let fields = registry.structs.get(name).into_iter().flat_map(|def| &def.fields);
+        let fields = fields.filter(|(field, _, _)| said.is_none_or(|said| !said.fields.contains_key(field)));
         let mut private = fields.filter(|(field, _, _)| registry.private.contains_key(&format!("{declared}.{field}")));
         found.extend(private.next().map(|(field, _, _)| (name.to_string(), field.clone())));
     });
     found
 }
 
-/// Calls `f` for each struct in `ty`, also inside of another one.
-fn each_struct(registry: &TypeRegistry, ty: &Type, seen: &mut HashSet<String>, f: &mut impl FnMut(&str)) {
+/// Calls `f` for each struct in `ty` that is read or written, also inside of another one.
+fn each_struct(registry: &TypeRegistry, ty: &Type, way: Way, seen: &mut HashSet<String>, f: &mut impl FnMut(&str)) {
     match ty {
         Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) | Type::Ref { inner, .. } => {
-            each_struct(registry, inner, seen, f);
+            each_struct(registry, inner, way, seen, f);
         }
-        Type::Map(_, value) => each_struct(registry, value, seen, f),
+        Type::Map(_, value) => each_struct(registry, value, way, seen, f),
         Type::Struct(name) if seen.insert(name.clone()) => {
             f(name);
-            for (_, ty, _) in registry.structs.get(name).into_iter().flat_map(|def| &def.fields) {
-                each_struct(registry, ty, seen, f);
+            for member in members(registry, name) {
+                if way == Way::Read || !member.is_omitted {
+                    each_struct(registry, member.ty, way, seen, f);
+                }
             }
         }
         _ => {}
@@ -249,8 +332,8 @@ fn each_struct(registry: &TypeRegistry, ty: &Type, seen: &mut HashSet<String>, f
 fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
     let mut seen = HashSet::new();
     let mut found = false;
-    for (_, ty, _) in registry.structs.get(name).into_iter().flat_map(|def| &def.fields) {
-        each_struct(registry, ty, &mut seen, &mut |inner| found |= inner == name);
+    for member in members(registry, name).iter().filter(|member| !member.is_omitted) {
+        each_struct(registry, member.ty, Way::Write, &mut seen, &mut |inner| found |= inner == name);
     }
     found
 }
@@ -258,7 +341,16 @@ fn contains_itself(registry: &TypeRegistry, name: &str) -> bool {
 /// True if there can be any number of levels in a value of the type `ty`.
 fn has_no_end(registry: &TypeRegistry, ty: &Type) -> bool {
     let mut found = false;
-    each_struct(registry, ty, &mut HashSet::new(), &mut |name| found |= contains_itself(registry, name));
+    each_struct(registry, ty, Way::Write, &mut HashSet::new(), &mut |name| found |= contains_itself(registry, name));
+    found
+}
+
+/// True if a value of the type `ty` can have a field with `Omit` in it. A message never shows what is in such a field.
+fn has_omitted(registry: &TypeRegistry, ty: &Type) -> bool {
+    let mut found = false;
+    each_struct(registry, ty, Way::Read, &mut HashSet::new(), &mut |name| {
+        found |= members(registry, name).iter().any(|member| member.is_omitted);
+    });
     found
 }
 
@@ -279,7 +371,11 @@ pub(super) fn body(
     match made {
         Made::Parse => {
             // A text for a `Json` can't have the wrong types, so it doesn't need the messages about them.
-            code.fail = if is_json(ty) { "fail parser.json_error()" } else { "fail parser.make_error()" };
+            code.fail = match is_json(ty) {
+                true => "fail parser.json_error()",
+                false if has_omitted(registry, ty) => "fail parser.error_without_values()",
+                false => "fail parser.make_error()",
+            };
             code.line("let mut state = reader(text)");
             code.line("let parser = &mut state");
             code.line("let level = 0");
@@ -438,7 +534,7 @@ impl<'r> Code<'r> {
             let (name, of) = (self.new_name(), self.ty(ty));
             self.line(&format!("let mut {name}: {of} = none"));
             self.line("if parser.next_byte() == 110u8 {");
-            self.line(&format!("if !parser.word4(117u8, 108u8, 108u8, 2u8) {{ {fail} }}"));
+            self.line(&format!("if !parser.word4(117u8, 108u8, 108u8) {{ {fail} }}"));
             self.line("} else {");
             let value = self.read(inner, depth);
             self.line(&format!("{name} = {value}\n}}"));
@@ -561,14 +657,17 @@ impl<'r> Code<'r> {
     /// Each way out of the function closes every field again, so there are only a few: after a mistake, the loop
     /// ends, and `parser` knows what it was.
     fn read_struct(&mut self, name: &str) {
-        let fields = self.registry.structs[name].fields.clone();
+        let registry = self.registry;
+        let mut fields = members(registry, name);
+        // A text that this program wrote doesn't have the fields with `Omit`, so they aren't expected between others.
+        fields.sort_by_key(|member| member.is_omitted);
         self.line("parser.next_byte()");
         self.line("let start = parser.at");
         self.line("if !parser.open(123u8, level, \"an object\") { return none }");
-        for (i, (_, ty, _)) in fields.iter().enumerate() {
+        for (i, Member { ty, .. }) in fields.iter().enumerate() {
             let (ty, value) = match empty(ty) {
-                Some(value) => (ty.clone(), value),
-                None => (Type::Optional(Box::new(ty.clone())), "none".to_string()),
+                Some(value) => ((*ty).clone(), value),
+                None => (Type::Optional(Box::new((*ty).clone())), "none".to_string()),
             };
             let of = self.ty(&ty);
             self.line(&format!("let mut f{i}: {of} = {value}"));
@@ -582,15 +681,15 @@ impl<'r> Code<'r> {
         self.line("while true {");
         if !fields.is_empty() {
             self.line("let is_next = when next {");
-            for (i, (field, _, _)) in fields.iter().enumerate() {
+            for (i, member) in fields.iter().enumerate() {
                 let comma = if i == 0 { "" } else { "," };
-                self.line(&format!("{i} {{ parser.goes_on({}) }}", literal(&format!("{comma}\"{field}\":"))));
+                self.line(&format!("{i} {{ parser.goes_on({}) }}", literal(&format!("{comma}\"{}\":", escaped(member.name)))));
             }
             self.line("_ { false }\n}");
             self.line("if !is_next {");
         }
         self.line("let name = parser.name(is_first) else { break }");
-        let names: Vec<(String, usize)> = fields.iter().enumerate().map(|(i, (field, _, _))| (field.clone(), i)).collect();
+        let names: Vec<(&str, usize)> = fields.iter().enumerate().map(|(i, member)| (member.name, i)).collect();
         self.find_name(&names, fields.len());
         if !fields.is_empty() {
             self.line("}");
@@ -604,28 +703,37 @@ impl<'r> Code<'r> {
             self.line(&format!("if {is_here} {{\nlet mark = 1u64 << (next % {MARKS}) as u64"));
             self.line(&format!("if seen{i} & mark != 0u64 {{\nparser.twice()\nbreak\n}}\nseen{i} |= mark\n}}"));
         }
-        self.fail = "break";
         self.line("when next {");
-        for (i, (_, ty, _)) in fields.iter().enumerate() {
+        for (i, member) in fields.iter().enumerate() {
             self.line(&format!("{i} {{"));
-            let value = self.read(ty, 1);
+            self.fail = "break";
+            if member.is_omitted {
+                self.line("let hidden = parser.at");
+                self.fail = "parser.hide(hidden)\nbreak";
+            }
+            let value = self.read(member.ty, 1);
             self.line(&format!("f{i} = {value}\n}}"));
         }
         self.line("_ { if !parser.skip(level + 1) { break } }\n}");
         self.line("next += 1");
         self.line("}");
         for (i, group) in groups.iter().enumerate() {
-            let needed = group.iter().enumerate().filter(|(_, (_, ty, _))| !matches!(ty, Type::Optional(_)));
-            let needed: u64 = needed.map(|(at, _)| 1 << at).sum();
-            if needed != 0 {
-                let names: Vec<&str> = group.iter().map(|(field, _, _)| &field[..]).collect();
-                self.line(&format!("if parser.err_code == 0u8 && seen{i} & {needed}u64 != {needed}u64 {{"));
-                self.line(&format!("parser.missing(start, {needed}u64 & ~seen{i}, \"{}\")\n}}", names.join(" ")));
+            for (is_omitted, missing) in [(false, "missing"), (true, "missing_omitted")] {
+                let is_one = |member: &Member| member.is_needed() && member.is_omitted == is_omitted;
+                let needed = group.iter().enumerate().filter(|(_, member)| is_one(member));
+                let needed: u64 = needed.map(|(at, _)| 1 << at).sum();
+                if needed != 0 {
+                    // No name has a new line in it, because it would be an escape.
+                    let names: Vec<String> = group.iter().map(|member| escaped(member.name)).collect();
+                    let names = literal(&names.join("\n"));
+                    self.line(&format!("if parser.err_code == 0u8 && seen{i} & {needed}u64 != {needed}u64 {{"));
+                    self.line(&format!("parser.{missing}(start, {needed}u64 & ~seen{i}, {names})\n}}"));
+                }
             }
         }
         self.line("if parser.err_code != 0u8 { return none }");
         let mut parts = Vec::new();
-        for (i, (field, ty, _)) in fields.iter().enumerate() {
+        for (i, Member { field, ty, .. }) in fields.iter().enumerate() {
             if empty(ty).is_none() {
                 self.line(&format!("let g{i} = f{i} else {{ return none }}"));
                 parts.push(format!("{field}: g{i}"));
@@ -638,9 +746,9 @@ impl<'r> Code<'r> {
     }
 
     /// Sets `next` to the number of the field that is called `name`, or to `other`.
-    fn find_name(&mut self, names: &[(String, usize)], other: usize) {
-        let arms = |names: &[&(String, usize)]| {
-            let arm = |(name, i): &&(String, usize)| format!("{} {{ {i} }}\n", literal(name));
+    fn find_name(&mut self, names: &[(&str, usize)], other: usize) {
+        let arms = |names: &[&(&str, usize)]| {
+            let arm = |(name, i): &&(&str, usize)| format!("{} {{ {i} }}\n", literal(name));
             format!("when name {{\n{}_ {{ {other} }}\n}}", names.iter().map(arm).collect::<String>())
         };
         if names.len() <= MOST_NAMES {
@@ -719,27 +827,8 @@ impl<'r> Code<'r> {
 
     /// The whole body that writes a value of the type `ty`.
     fn write_whole(&mut self, ty: &Type) {
-        let after_name = if self.is_pretty { ": " } else { ":" };
         match ty {
-            Type::Struct(name) => {
-                if contains_itself(self.registry, name) {
-                    self.line(&format!("if level > {MOST_LEVELS} {{ too_deep() }}"));
-                }
-                let fields = self.registry.structs[name].fields.clone();
-                if !fields.is_empty() {
-                    self.name_lines();
-                }
-                self.add("{");
-                for (i, (field, ty, _)) in fields.iter().enumerate() {
-                    self.between(if i > 0 { "line" } else { "first" });
-                    self.add(&format!("\"{field}\"{after_name}"));
-                    self.write(ty, &format!("value.{field}"), 1);
-                }
-                if !fields.is_empty() {
-                    self.between("last");
-                }
-                self.add("}");
-            }
+            Type::Struct(name) => self.write_struct(name),
             Type::Array(_, 0) => self.add("[]"),
             Type::List(inner) | Type::Array(inner, _) => {
                 self.line("let len = value.len()\nif len == 0 {\nout.push_str(\"[]\")\nreturn\n}");
@@ -776,7 +865,7 @@ impl<'r> Code<'r> {
                         self.add("\"");
                     }
                 }
-                self.add(after_name);
+                self.add(if self.is_pretty { ": " } else { ":" });
                 self.write(inner, "(*item)", 1);
                 self.flush();
                 self.line("}");
@@ -785,6 +874,89 @@ impl<'r> Code<'r> {
             }
             _ => self.write(ty, "(*value)", 0),
         }
+    }
+
+    fn write_struct(&mut self, name: &str) {
+        let registry = self.registry;
+        if contains_itself(registry, name) {
+            self.line(&format!("if level > {MOST_LEVELS} {{ too_deep() }}"));
+        }
+        let mut fields = members(registry, name);
+        fields.retain(|member| !member.is_omitted);
+        if !fields.is_empty() {
+            self.name_lines();
+        }
+        self.add("{");
+        let Some(certain) = fields.iter().position(|member| member.leave_out == LeaveOut::Never) else {
+            // Any of them can be the first one, or none is there.
+            if !fields.is_empty() {
+                self.line("let mut is_first = true");
+            }
+            for member in &fields {
+                self.write_if(member, |me| {
+                    me.line(if me.is_pretty { "out.push_str(is_first ? first : line)" } else { "if !is_first { out.push(',') }" });
+                    me.far("line");
+                    me.line("is_first = false");
+                    me.write_member(member);
+                });
+            }
+            if !fields.is_empty() && self.is_pretty {
+                self.line("if !is_first {\nout.push_str(last)");
+                self.far("last");
+                self.line("}");
+            }
+            return self.add("}");
+        };
+        for (i, member) in fields.iter().enumerate() {
+            if member.leave_out == LeaveOut::Never {
+                self.between(if i > certain { "line" } else { "first" });
+                self.write_member(member);
+                continue;
+            }
+            // One that is always there comes later, so there can be a comma after this one.
+            self.write_if(member, |me| {
+                me.between(if i > certain { "line" } else { "first" });
+                me.write_member(member);
+                if i < certain {
+                    me.add(",");
+                }
+            });
+        }
+        self.between("last");
+        self.add("}");
+    }
+
+    /// The name and the value of a field. For an optional that can be left out, `write_if` has named the value `there`.
+    fn write_member(&mut self, member: &Member) {
+        self.add(&format!("\"{}\"{}", escaped(member.name), if self.is_pretty { ": " } else { ":" }));
+        let place = format!("value.{}", member.field);
+        match (member.leave_out, member.ty) {
+            (LeaveOut::IfNone | LeaveOut::IfEmpty, Type::Optional(inner)) => self.write(inner, "(*there)", 1),
+            _ => self.write(member.ty, &place, 1),
+        }
+    }
+
+    /// Writes with `f` if the field isn't left out.
+    fn write_if(&mut self, member: &Member, f: impl FnOnce(&mut Self)) {
+        self.flush();
+        let mut place = format!("value.{}", member.field);
+        let mut ty = member.ty;
+        let mut open = 0;
+        if let Type::Optional(inner) = ty {
+            self.line(&format!("if let there = &{place} {{"));
+            (place, ty, open) = ("(*there)".to_string(), &**inner, 1);
+        }
+        if member.leave_out == LeaveOut::IfEmpty && can_be_empty(ty) {
+            while let Type::Ref { inner, .. } = ty {
+                (place, ty) = (format!("(*{place})"), &**inner);
+            }
+            let is_empty = if is_json(ty) { format!("is_blank(&{place})") } else { format!("{place}.is_empty()") };
+            self.line(&format!("if !{is_empty} {{"));
+            open += 1;
+        }
+        f(self);
+        self.flush();
+        self.line(&"}\n".repeat(open));
     }
 
     /// Writes the value at `place`, which has the type `ty`.

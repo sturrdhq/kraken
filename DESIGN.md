@@ -716,9 +716,43 @@ fn main() {
 - **Reading is strict.** Names have to be the same to the letter. A field that is missing is an error, unless its type is a `T?`. Then it is `none`, and so is `null`. The same name twice is an error, also in a map. Members that the struct doesn't have are skipped, but they have to be right JSON too. `7.0` is a whole number, and `7.5` isn't. A number that doesn't fit in the type is an error.
 - **A mistake** gives a `ParseError` with the place: `users[3].age: expected a number, found "x" (line 1, column 84)`. What a stranger wrote is cut after 40 characters, and control characters are shown as `\u000a`.
 - **Writing** puts the fields in the order of the struct. An empty optional is `null`, and so are `nan` and infinite numbers. The members of a map can come in another order in each run. Sorting them would cost two to three times the work. A `BTreeMap` will be the way to a fixed order, as soon as it has JSON. `json.pretty` writes the same over several lines.
-- **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there.
+- **Private fields.** JSON shows and sets every field. So it only works where the program could also write `User(..)` itself, or in a generic function that is called from there. A private field that `fields()` names is open to every module (see below).
 - **Levels.** Text can have at most 128 arrays and objects inside each other. A struct that contains itself can be written up to 5,000 levels deep; more is a panic.
 - **What it costs.** The compiler writes a function for each type that is read or written, so nothing about the type has to be found out while the program runs. Types that never become JSON add nothing.
+
+**Other names, and fields that aren't always written.** An `impl Codable` says what is different, and only for the fields that need it:
+
+```kraken
+import { Codable, Field } from "std/json"
+
+struct Member { id: int, name: str, password: str?, nick: str?, tags: [str] }
+
+impl Codable for Member {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "id": [Field.Name("user_id")],
+            "password": [Field.Omit],
+            "nick": [Field.OmitNone],
+            "tags": [Field.OmitEmpty],
+        ]
+    }
+}
+```
+
+A new `Member` with a password, but without a nick and tags, is written as `{"user_id":7,"name":"Ada"}`.
+
+| Flag | Writing | Reading |
+|---|---|---|
+| `Name("user_id")` | The name in JSON | The same name, and not the one of the field |
+| `Omit` | Never written | As every other field |
+| `OmitNone` | Left out if it is `none` | As every other field |
+| `OmitEmpty` | Left out if it is `none`, or an empty text, list or map | If it is missing, it is empty |
+
+- **The compiler reads the list**, so it has to be written out in one `return`, without variables and function calls. The program never looks into it: it is as fast as without a list, and `fields()` itself is only in the program if something calls it.
+- **0 and `false` are always written.** `OmitEmpty` on a number, a `bool`, an array or another struct is an error, because it would do nothing. So is every other flag without an effect, such as `OmitNone` for a field that isn't optional. For a `Json`, `null`, `""`, `[]` and `{}` are empty.
+- **A field with `Omit` can be read**, for example a password that comes from a form. If it isn't optional, it has to be there, so a program can't read its own text again without it. When its value is wrong, the message only says what kind of value was there, never the value: `password: expected text, found a number`.
+- **Names.** Two fields can't have the same name in JSON, but they can swap their names. In the editor, a name in the list is the field: renaming the field changes it too, and the name in JSON only changes if there is no `Name`.
+- **Private fields.** `fields()` opens the private fields that it names for JSON in every module. `"email": []` is enough for that. A private field that it doesn't name is an error in other modules, so a new field can't get into JSON by accident. Only an `impl` in the module of the struct can name its private fields.
 
 ### Channels (`std/sync`)
 

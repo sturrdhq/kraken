@@ -21,6 +21,7 @@ mod decls;
 mod exprs;
 mod generics;
 mod json;
+mod json_fields;
 mod library;
 mod lists;
 mod stmts;
