@@ -90,7 +90,7 @@ pub fn run(args: &[String]) {
             compile_errors += 1;
             continue;
         }
-        let (program, registry, check_errors) = project.check();
+        let (program, mut registry, check_errors) = project.check();
         if !check_errors.is_empty() {
             for error in &check_errors {
                 eprintln!("{}\n", project.render_with(error, &err_style));
@@ -99,6 +99,11 @@ pub fn run(args: &[String]) {
             continue;
         }
 
+        if let Err(problem) = c_code::ask(&project, &mut registry, opts.release) {
+            eprint!("{}", problem.render(&project, &err_style));
+            compile_errors += 1;
+            continue;
+        }
         let mut module = ir::lower_tests(&program, &registry);
         module.sources = project.shown_sources();
         if let Err(errs) = ir::verify(&module) {

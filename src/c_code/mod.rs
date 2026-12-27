@@ -4,6 +4,8 @@
 //! The program itself never includes a C header, because the names in it could be in the way. It calls the small
 //! functions, which only exist here. They include the header, so clang compares each declaration with the real one.
 
+mod ask;
+mod callbacks;
 mod compare;
 
 use std::borrow::Cow;
@@ -27,6 +29,8 @@ use crate::parallel_build::{APART, Sha256, clang_not_run, explain, not_written};
 use crate::span::Diagnostic;
 use crate::types::TypeRegistry;
 use crate::{cache, ir};
+
+pub use ask::ask;
 
 /// The folder with headers that a computer often has, but where clang doesn't look.
 const OTHER_FOLDERS: &[&str] = &["/opt/homebrew/include", "/usr/local/include", "/opt/local/include"];
@@ -110,16 +114,7 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
     if registry.c_functions.is_empty() && registry.c_structs.is_empty() {
         return Ok(CParts::default());
     }
-    let top = &project.files[0].path;
-    let settings = match manifest::root_of(top).map(manifest::load) {
-        Some(Ok(Manifest { c, root, .. })) if !cfg!(target_os = "macos") && !c.only_on_a_mac.is_empty() => {
-            return Err(Problem::InManifest(manifest::only_on_a_mac(root, c.only_on_a_mac)));
-        }
-        Some(Ok(Manifest { c, .. })) => c,
-        Some(Err(problem)) => return Err(Problem::InManifest(problem)),
-        None => Settings::default(),
-    };
-
+    let settings = settings_of(project)?;
     let used = functions_used(module, registry);
     let files = compare::files(project, registry, &used);
     let functions = files.iter().flat_map(compare::CFile::functions_used).collect();
@@ -140,6 +135,17 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
         objects.push(object?);
     }
     Ok(CParts { objects, settings, functions })
+}
+
+fn settings_of(project: &Project) -> Result<Settings, Problem> {
+    match manifest::root_of(&project.files[0].path).map(manifest::load) {
+        Some(Ok(Manifest { c, root, .. })) if !cfg!(target_os = "macos") && !c.only_on_a_mac.is_empty() => {
+            Err(Problem::InManifest(manifest::only_on_a_mac(root, c.only_on_a_mac)))
+        }
+        Some(Ok(Manifest { c, .. })) => Ok(c),
+        Some(Err(problem)) => Err(Problem::InManifest(problem)),
+        None => Ok(Settings::default()),
+    }
 }
 
 /// The full names of the C functions that something calls.

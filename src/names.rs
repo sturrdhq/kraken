@@ -33,6 +33,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         imports: Vec::new(),
         items: Vec::new(),
         lengths: Vec::new(),
+        file_starts: project.files.iter().map(|file| file.start).collect(),
     };
     let mut errors = Vec::new();
     let mut opened = BTreeMap::new();
@@ -599,7 +600,8 @@ impl Names<'_> {
             return;
         };
         if earlier.is_none() {
-            problem = problem.with_help("write a small C function with another name that calls it");
+            let does = if declared.kind == ItemKind::Const { "gives" } else { "calls" };
+            problem = problem.with_help(format!("write a small C function with another name that {does} it"));
         }
         self.errors.push(problem);
     }
@@ -848,7 +850,7 @@ impl Names<'_> {
                 }
                 s.methods.iter_mut().for_each(|m| self.function(m));
                 self.type_params.truncate(outer);
-                s.name.name = if s.is_c { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
+                s.name.name = if s.c.is_some() { self.c_full(&s.name.name) } else { self.full(self.module, &s.name.name) };
             }
             Item::Enum(e) => {
                 let outer = self.add_type_params(&mut e.type_params, &mut e.type_limits);
@@ -869,8 +871,13 @@ impl Names<'_> {
                 if let Some(ty) = &mut c.ty {
                     self.type_expr(ty);
                 }
-                self.expr(&mut c.value);
-                c.name.name = self.full(self.module, &c.name.name);
+                match &mut c.value {
+                    Some(value) => {
+                        self.expr(value);
+                        c.name.name = self.full(self.module, &c.name.name);
+                    }
+                    None => c.name.name = self.c_full(&c.name.name),
+                }
             }
             Item::Test(t) => {
                 self.block(&mut t.body);
@@ -1488,17 +1495,46 @@ impl Names<'_> {
         drop_brackets(expr);
     }
 
+    /// The full name that the constant `MAX`, or `limits.MAX` for the module `limits`, has or would have.
+    fn constant(&mut self, module: Option<&Ident>, name: &Ident) -> Option<String> {
+        match module {
+            Some(module) if self.is_local(&module.name) => None,
+            // A variant has the name of its enum in front of it, so this can only be a constant.
+            Some(module) => self.name_in(&module.name, name, Place::Value),
+            None if self.is_local(&name.name) => None,
+            None => {
+                let full = match self.imports.get(&name.name) {
+                    Some((Imported::Item(full, _), _)) => full.clone(),
+                    Some((Imported::Wrong, _)) => REPORTED.to_string(),
+                    _ => self.full(self.module, &name.name),
+                };
+                (full != name.name).then_some(full)
+            }
+        }
+    }
+
     /// Replaces the enum in a pattern such as `http.Status.Ok`, and returns the new variables.
     fn pattern(&mut self, pattern: &mut Pattern) -> Vec<Ident> {
         let Pattern::Variant {
             module,
             qualifier,
+            name,
             bindings,
+            constant,
             ..
         } = pattern
         else {
             return Vec::new();
         };
+        if module.is_none() && bindings.is_empty() {
+            *constant = self.constant(qualifier.as_ref(), name);
+            if let (Some(full), Some(module)) = (constant, qualifier.as_mut()) {
+                if full == REPORTED {
+                    module.name = REPORTED.to_string();
+                }
+                return Vec::new();
+            }
+        }
         if let Some(name) = qualifier {
             name.name = match module.take() {
                 Some(module) => {

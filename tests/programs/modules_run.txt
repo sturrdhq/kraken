@@ -1,5 +1,32 @@
 // Programs in several files that must run, each with its output after `//>`. The first file is run.
 
+=== constants_as_arms
+--- main.kr
+import "limits"
+import { LOW, NAME as OWN } from "limits"
+
+fn about(n: int) -> str {
+    return when n {
+        LOW { "low" }
+        limits.TOP { "top" }
+        _ { "between" }
+    }
+}
+
+fn main() {
+    print(about(1), about(90), about(5))
+    when "kraken" {
+        OWN { print("own") }
+        _ { print("other") }
+    }
+}
+--- limits.kr
+pub const LOW: int = 1
+pub const TOP: int = 90
+pub const NAME: &str = "kraken"
+//> low top between
+//> own
+
 === all_forms
 --- main.kr
 import "net/http"
