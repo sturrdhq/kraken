@@ -121,15 +121,40 @@ const OPTIONALS: &[(&str, usize)] = &[
     ("KrOpt_S_Holder", 8),
     ("KrOpt_F26_fn_Pi64_Q_S_x2d__x3e__Si64", 8),
     ("KrOpt_E_Color", 1),
-    ("KrOpt_E_Shape", 32), // 24 in Rust
-    ("KrOpt_O_E_Shape", 32), // 24 in Rust
+    ("KrOpt_E_Shape", 24),
+    ("KrOpt_O_E_Shape", 24),
+];
+
+/// The enums in `cases.kr`. For most of them the tag is a value that never occurs in the largest case.
+const ENUMS: &[(&str, usize)] = &[
+    ("KrE_Tree", 16),
+    ("KrE_Chain", 16),
+    ("KrE_Three", 24),
+    ("KrE_Json", 32), // 56 in Rust
+    ("KrE_Order", 32),
+    ("KrE_Tight", 32),
+    ("KrE_Full", 32),
+    ("KrE_Front", 16),
+    ("KrE_Letter", 8),
+    ("KrE_Only", 16),
+    ("KrE_Bare", 8),
+    ("KrE_Paint", 1),
+    ("KrE_Outer", 32), // 56 in Rust
+    ("KrE_Pointer", 8),
+    ("KrE_Call", 8),
+    ("KrE_Deep", 48),
+    ("KrE_Fixed", 48),
+    ("KrE_Maybe", 24),
+    ("KrE_Owner", 32),
 ];
 
 /// Programs that make a `T?` in each way there is: `places.kr` with a type that closes itself, so that a `none` that
-/// becomes a value prints a line too much, and `kinds.kr` with each kind of `T`. The number is the exit code.
+/// becomes a value prints a line too much, and `kinds.kr` with each kind of `T`. `cases.kr` does the same with many
+/// kinds of enums. The number is the exit code.
 const PROGRAMS: &[(&str, &str, &str, i32)] = &[
     ("places", include_str!("sizes/places.kr"), include_str!("sizes/places.txt"), 1),
     ("kinds", include_str!("sizes/kinds.kr"), include_str!("sizes/kinds.txt"), 0),
+    ("cases", include_str!("sizes/cases.kr"), include_str!("sizes/cases.txt"), 0),
 ];
 
 fn succeeds(command: &mut Command) -> String {
@@ -172,6 +197,11 @@ fn optionals_need_no_more_than_their_value() {
 }
 
 #[test]
+fn enums_need_no_more_than_their_largest_case() {
+    have_sizes("enums", PROGRAMS[2].1, ENUMS);
+}
+
+#[test]
 fn a_program_prints_compares_and_closes_in_the_order_of_its_source() {
     let dir = &TempDir::new("order").0;
     fs::write(dir.join("main.kr"), PROGRAM).unwrap();
@@ -184,25 +214,31 @@ fn a_program_prints_compares_and_closes_in_the_order_of_its_source() {
 }
 
 #[test]
-fn none_and_values_stay_what_they_are() {
-    for (program, source, want, code) in PROGRAMS {
-        let dir = &TempDir::new(program).0;
-        fs::write(dir.join("main.kr"), source).unwrap();
-        kraken(dir, &["build", "main.kr", "-o", "debug"]);
-        kraken(dir, &["build", "--release", "main.kr", "-o", "release"]);
-        fs::write(dir.join("main.c"), kraken(dir, &["emit-c", "main.kr"])).unwrap();
-        succeeds(
-            Command::new("clang")
-                .args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-O1", "-g"])
-                .args(["-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
-                .args(["main.c", "-lm", "-lpthread", "-o", "checked"])
-                .current_dir(dir),
-        );
-        for way in ["debug", "release", "checked"] {
-            let out = Command::new(dir.join(way)).stdin(Stdio::null()).output().unwrap();
-            let errors = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(String::from_utf8_lossy(&out.stdout), *want, "{program}, {way}: {errors}");
-            assert_eq!(out.status.code(), Some(*code), "{program}, {way}: {errors}");
+fn values_stay_what_they_are() {
+    std::thread::scope(|scope| {
+        for program in PROGRAMS {
+            scope.spawn(move || runs_in_each_way(program));
         }
+    });
+}
+
+fn runs_in_each_way((program, source, want, code): &(&str, &str, &str, i32)) {
+    let dir = &TempDir::new(program).0;
+    fs::write(dir.join("main.kr"), source).unwrap();
+    kraken(dir, &["build", "main.kr", "-o", "debug"]);
+    kraken(dir, &["build", "--release", "main.kr", "-o", "release"]);
+    fs::write(dir.join("main.c"), kraken(dir, &["emit-c", "main.kr"])).unwrap();
+    succeeds(
+        Command::new("clang")
+            .args(["-std=c11", "-fwrapv", "-fexceptions", "-Wall", "-Wextra", "-Werror", "-O1", "-g"])
+            .args(["-DKR_PLAIN_MALLOC", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+            .args(["main.c", "-lm", "-lpthread", "-o", "checked"])
+            .current_dir(dir),
+    );
+    for way in ["debug", "release", "checked"] {
+        let out = Command::new(dir.join(way)).stdin(Stdio::null()).output().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), *want, "{program}, {way}: {errors}");
+        assert_eq!(out.status.code(), Some(*code), "{program}, {way}: {errors}");
     }
 }
