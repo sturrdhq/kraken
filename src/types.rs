@@ -1271,6 +1271,8 @@ pub struct Limit {
 
 /// The trait of `std/json` that a type also has without an `impl`, if JSON can read and write it.
 pub const CODABLE: &str = "std/json::Codable";
+/// The trait of the language that says what `print(x)` and `f"{x}"` show. Every type has it, also without an `impl`.
+pub const DEBUG: &str = "std/traits::Debug";
 
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]
@@ -2586,6 +2588,33 @@ impl TypeRegistry {
         !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
     }
 
+    /// The name that the type `owner` has the function under that shows its values, if it has an `impl Debug`.
+    pub fn own_string(&self, owner: &str) -> Option<&str> {
+        let i = self.impl_of(owner, DEBUG)?;
+        let fits = matches!(self.fits_impl(owner, i, &[]), HasTrait::Yes);
+        i.functions.get("string").filter(|_| fits).map(String::as_str)
+    }
+
+    /// The types with a function of their own to show them that showing a value of type `ty` calls. It doesn't look
+    /// inside such a type. A pointer shows what is behind it.
+    pub fn shown(&self, ty: &Type) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        if !self.impls.is_empty() {
+            self.add_shown(ty, &mut HashSet::new(), &mut found);
+        }
+        found
+    }
+
+    fn add_shown(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut BTreeSet<String>) {
+        match ty {
+            Type::Struct(name) | Type::Enum(name) if self.own_string(name).is_some() => {
+                found.insert(name.clone());
+            }
+            Type::Ref { inner, .. } => self.add_shown(inner, visited, found),
+            _ => self.for_each_part(ty, visited, &mut |part, visited| self.add_shown(part, visited, found)),
+        }
+    }
+
     /// True if a pointer kept in a `holder` could point at data that a value of type `owner` holds
     /// itself, and not through a pointer.
     pub fn points_into(&self, holder: &Type, owner: &Type) -> bool {
@@ -2756,6 +2785,7 @@ impl TypeRegistry {
         let no = || HasTrait::No { inner: ty.clone(), needs: of_trait.to_string() };
         let owner = match ty {
             ty if ty.is_error() => return HasTrait::Open,
+            _ if of_trait == DEBUG => return HasTrait::Yes,
             Type::Struct(name) if self.stand_ins.contains(name) => {
                 let mut own = here.iter().filter(|limit| limit.name == *name).peekable();
                 let is_open = own.peek().is_none() || own.clone().any(|limit| limit.of_trait.is_none());

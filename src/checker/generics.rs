@@ -144,7 +144,7 @@ pub(super) struct Findings {
     /// The generic functions being called, by where their names are written.
     pub(super) calls: HashMap<Span, String>,
     /// The versions of a generic `equals` that an `==` uses.
-    pub(super) equals: BTreeSet<String>,
+    pub(super) by_itself: BTreeSet<String>,
     /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
     /// them has been checked: see `OwnLoops`.
     pub(super) own_loops: HashMap<Span, Hold>,
@@ -1504,14 +1504,14 @@ impl<'p> ProgramChecker<'p> {
         calls.sort_by_key(|(span, _)| span.start);
         match kind {
             BodyKind::Version => {
-                let called = calls.iter().map(|(_, key)| key).chain(&findings.equals);
+                let called = calls.iter().map(|(_, key)| key).chain(&findings.by_itself);
                 self.calls.add_inside(caller, called.map(String::as_str));
                 self.calls.add_in_generic(caller, &calls);
                 self.own_names.extend(findings.own_names.into_iter().map(|used| (caller.to_string(), used)));
             }
             BodyKind::Ordinary | BodyKind::Alone => self.calls.add(caller, &calls),
         }
-        for key in calls.into_iter().map(|(_, key)| key).chain(findings.equals) {
+        for key in calls.into_iter().map(|(_, key)| key).chain(findings.by_itself) {
             if let Some(version) = self.waiting.remove(&key) {
                 if version.env.values().any(|ty| self.registry.nesting(ty) > DEEP) {
                     self.used.push_front(version);
@@ -2846,17 +2846,28 @@ impl<'a> FnChecker<'a> {
         Some(decl.has_self && decl.params.len() == 1 && by_pointer(&decl.params[0].ty) && gives_item && plain)
     }
 
-    /// Makes sure that the `equals` of the type `owner` is written out, because an `==` at `span` uses it.
-    pub(super) fn use_equals(&mut self, owner: &str, span: Span) {
+    /// Makes sure that the functions are written out that showing a value of type `ty` at `span` calls.
+    pub(super) fn use_strings(&mut self, ty: &Type, span: Span) {
+        let registry = self.registry;
+        for owner in registry.shown(ty) {
+            if let Some(name) = registry.own_string(&owner) {
+                self.use_by_itself(&owner, name, span);
+            }
+        }
+    }
+
+    /// Makes sure that the function `name` of the type `owner` is written out, because something at `span` uses it
+    /// without a call: `==` uses `equals`, and `print` uses `string`.
+    pub(super) fn use_by_itself(&mut self, owner: &str, name: &str, span: Span) {
         let Some((template, _)) = self.registry.instances.get(owner) else {
             return;
         };
-        let key = format!("{owner}.equals");
+        let key = format!("{owner}.{name}");
         if self.registry.functions.contains_key(&key) {
-            self.findings.equals.insert(key);
+            self.findings.by_itself.insert(key);
         } else if !self.registry.refused.contains(&key) {
             self.needs.push(Need::Function {
-                template: format!("{template}.equals"),
+                template: format!("{template}.{name}"),
                 owner: Some(owner.to_string()),
                 args: Vec::new(),
                 origin: Origin::mention(span),

@@ -21,7 +21,7 @@ fn not_text(mut ty: &Type) -> Option<&'static str> {
         // These have been reported.
         Type::Error | Type::Never | Type::Fallible { .. } => None,
         Type::Optional(_) => Some("it can be `none`: write `{x else ...}`, or handle the `none` first"),
-        _ => Some("only numbers, `bool`, `char` and text can go there"),
+        _ => None,
     }
 }
 
@@ -181,6 +181,7 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
                 self.reject_open_none(&info.ty, arg.span, NONE_NEEDS_TYPE);
+                self.use_strings(&info.ty, arg.span);
                 self.lock_read_value(&info, true, arg.span);
             }
             self.unlock_to(lock_start);
@@ -482,6 +483,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
+            self.use_strings(&info.ty, value.span);
             self.lock_read_value(&info, false, value.span);
         }
         self.unlock_to(lock_start);
@@ -2777,7 +2779,7 @@ impl<'a> FnChecker<'a> {
                 );
             } else {
                 for owner in compared.by_equals {
-                    self.use_equals(&owner, span);
+                    self.use_by_itself(&owner, "equals", span);
                 }
             }
         }
