@@ -82,7 +82,10 @@ pub(super) fn only_c_reads(registry: &TypeRegistry, ty: &Type, span: Span) -> Di
     let (message, help) = match ty {
         Type::CPtr { inner, .. } if matches!(**inner, Type::Struct(_)) && !registry.is_c_value(inner) => (
             format!("only C can read what `{ty}` points to"),
-            format!("write the fields that you need in the `extern` block, such as `struct {inner} {{ .. }}`, or pass it to a C function"),
+            format!(
+                "write the fields that you need in the `extern` block, such as `struct {inner} {{ .. }}`, or pass it to a \
+                 C function"
+            ),
         ),
         _ => (
             format!("`{ty}` is a pointer of C, so the value has to be copied first"),
