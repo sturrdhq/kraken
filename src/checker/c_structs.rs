@@ -2,6 +2,7 @@
 
 use super::c_types::is_plain;
 use super::*;
+use crate::names::without_modules;
 
 impl TypeRegistry {
     /// Whether this is a struct of C without fields in Kraken, so that a program can only have a pointer to it.
@@ -12,6 +13,66 @@ impl TypeRegistry {
     /// Whether this is a struct of C with fields.
     pub(super) fn is_c_value(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name) if self.c_layouts.contains_key(name))
+    }
+}
+
+/// The help if a new value has too few fields.
+pub(super) const ZERO_REST: &str = "or write `..` at the end, and the rest is zero";
+
+impl FnChecker<'_> {
+    /// The error for a comparison of two values with a struct of C in them that has parts only C knows.
+    pub(super) fn unknown_compared(&self, name: &str, message: &str, span: Span) -> Diagnostic {
+        let shown = without_modules(name);
+        let note = match self.registry.is_c_union(name) {
+            true => format!("`{shown}` is a union, and only C knows which of its fields is in use"),
+            false => format!("`{shown}` has more fields in C than the program knows"),
+        };
+        Diagnostic::error(message, span).with_code("cannot-compare").with_note(note).with_help("compare its fields")
+    }
+
+    /// Whether these can be the values for a new `name(...)`, as far as only a struct of C has rules for it. `rest` is
+    /// the `..` at the end.
+    pub(super) fn check_c_values(&mut self, name: &str, args: &[CallArg], rest: Option<Span>, span: Span) -> bool {
+        let shown = without_modules(name);
+        let Some(CLayout { is_union, has_more, .. }) = self.registry.c_layouts.get(name) else {
+            let Some(rest) = rest else { return true };
+            let found = Diagnostic::error(format!("a new `{shown}` can't leave fields out with `..`"), rest);
+            let found = found.with_code("missing-field").with_help("write all of its fields");
+            self.report(found.with_note("only the fields of a struct of C can be zero by themselves"));
+            return false;
+        };
+        let without_name = args.iter().find(|arg| arg.name.is_none());
+        let found = if *is_union {
+            match (args, without_name) {
+                (_, Some(arg)) => Diagnostic::error(format!("which field of the union `{shown}` is this?"), arg.span)
+                    .with_code("argument-form")
+                    .with_help("write the name of the field before the value, and `:` between them"),
+                ([first, second, ..], _) => {
+                    Diagnostic::error(format!("a new `{shown}` can only have one field"), second.span)
+                        .with_code("argument-form")
+                        .with_label(first.span, "this one is in the same place")
+                        .with_note(format!("`{shown}` is a union"))
+                }
+                ([], _) if rest.is_none() => {
+                    Diagnostic::error(format!("a new `{shown}` needs one of its fields"), span)
+                        .with_code("missing-field")
+                        .with_help(format!("write `{shown}(..)` if everything in it can be zero"))
+                }
+                _ => return true,
+            }
+        } else if let (Some(arg), Some(_)) = (without_name, rest) {
+            Diagnostic::error("the values before `..` need names", arg.span)
+                .with_code("argument-form")
+                .with_help("write the name of the field before the value, and `:` between them")
+        } else if *has_more && rest.is_none() {
+            Diagnostic::error(format!("`{shown}` has more fields in C"), span)
+                .with_code("missing-field")
+                .with_help("write `..` at the end, and they are zero")
+        } else {
+            return true;
+        };
+        self.report(found);
+        false
     }
 }
 

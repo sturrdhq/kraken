@@ -79,6 +79,11 @@ KR_UNUSED static inline bool* kr_c_bool(const uint8_t* at) {
     if (__atomic_load_n(p, __ATOMIC_RELAXED) > 1) __atomic_store_n(p, 1, __ATOMIC_RELAXED);
     return (bool*)p;
 }
+static const uint8_t kr_c_true = 1;
+// The same for a pointer that only reads. In a union, that number can also be a part of something else, so it stays.
+KR_UNUSED static inline bool const* kr_c_bool_read(const uint8_t* at) {
+    return (bool const*)(__atomic_load_n(at, __ATOMIC_RELAXED) > 1 ? &kr_c_true : at);
+}
 #endif
 ";
 
@@ -661,6 +666,8 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// If the C code goes into several files, the functions that only one of them uses.
     in_one_file: HashSet<String>,
+    /// The structs of C that are a part of a union.
+    in_unions: HashSet<String>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -837,6 +844,7 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             in_one_file: HashSet::new(),
+            in_unions: registry.structs_in_unions(),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -2551,7 +2559,9 @@ impl<'a> CGenerator<'a> {
         match key {
             ValueDefKey::Struct(n) => {
                 if let Some(&s) = self.structs_by_name.get(n) {
-                    writeln!(self.out, "struct {} {{", c_type_name("KrS", &s.name)).unwrap();
+                    // clang then also knows that a field of a struct can be in the same place as something else.
+                    let in_union = if self.in_unions.contains(n) { "__attribute__((may_alias)) " } else { "" };
+                    writeln!(self.out, "struct {in_union}{} {{", c_type_name("KrS", &s.name)).unwrap();
                     if let Some(layout) = self.registry.c_layouts.get(n) {
                         self.emit_c_fields(s, layout);
                     } else if s.fields.is_empty() {
@@ -2702,6 +2712,16 @@ impl<'a> CGenerator<'a> {
 
     /// The fields of a struct of C, in the places that they have there.
     fn emit_c_fields(&mut self, s: &IrStruct, layout: &CLayout) {
+        if layout.is_union {
+            // The first one is as large as the union, so that `{0}` and a copy are about all of it.
+            writeln!(self.out, "    union {{\n        _Alignas({}) uint8_t all[{}];", layout.align, layout.size).unwrap();
+            for (name, ty) in &s.fields {
+                let ty = if *ty == Type::Bool { "uint8_t".to_string() } else { self.c_type(ty) };
+                writeln!(self.out, "        {ty} f_{name};").unwrap();
+            }
+            self.out.push_str("    };\n");
+            return;
+        }
         let mut order: Vec<_> = s.fields.iter().zip(&layout.fields).collect();
         order.sort_by_key(|(_, place)| place.at);
         let mut align = match order.iter().all(|(_, place)| place.align < layout.align) {
@@ -2710,7 +2730,9 @@ impl<'a> CGenerator<'a> {
         };
         let mut end = 0usize;
         for (i, ((name, ty), place)) in order.into_iter().enumerate() {
-            if end.next_multiple_of(place.align) < place.at {
+            // The room between two fields is no field that the program should know about, unless it wrote `..`.
+            let after = if layout.has_more { end } else { end.next_multiple_of(place.align) };
+            if after < place.at {
                 writeln!(self.out, "    {align}uint8_t gap{i}[{}];", place.at - end).unwrap();
                 align.clear();
             }
@@ -2720,7 +2742,8 @@ impl<'a> CGenerator<'a> {
             align.clear();
             end = place.at + place.size;
         }
-        if end.next_multiple_of(layout.align) < layout.size {
+        let after = if layout.has_more { end } else { end.next_multiple_of(layout.align) };
+        if after < layout.size {
             writeln!(self.out, "    uint8_t gap[{}];", layout.size - end).unwrap();
         }
     }
@@ -7869,6 +7892,27 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// If `place` is in a union of C, clang has to forget what it knows about the memory of the union. It expects that
+    /// pointers to two types never lead to the same place, but all fields of a union are in one place. This has no
+    /// instruction. Reading and writing a number as a field of the union needs no such line.
+    fn emit_union_seen(&mut self, place: &IrPlace) {
+        let mut at = place;
+        let mut whole = None;
+        while let IrPlace::Field { base, .. } | IrPlace::Index { base, .. } = at {
+            if let IrPlace::Field { struct_name, auto_deref_count, .. } = at
+                && self.registry.is_c_union(struct_name)
+            {
+                whole = Some((base, struct_name, auto_deref_count));
+            }
+            at = base;
+        }
+        if let Some((base, name, derefs)) = whole {
+            let (ty, stars) = (self.c_type(&Type::Struct(name.clone())), "*".repeat(*derefs));
+            let place = self.emit_place(base, false);
+            writeln!(self.out, "    __asm__(\"\" : \"+m\"(*({ty}*)&({stars}({place}))));").unwrap();
+        }
+    }
+
     fn emit_place(&self, place: &IrPlace, mutable: bool) -> String {
         match place {
             IrPlace::Local(id) => format!("v{id}"),
@@ -8219,6 +8263,7 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{dst} = &{};", sr.elem_var).unwrap();
                     return;
                 }
+                self.emit_union_seen(place);
                 let p = match (self.local_type(*dst), place) {
                     (view, IrPlace::Deref(id)) if is_view(view) && is_view(self.local_type(*id)) => format!("v{id}"),
                     (view, _) if is_view(view) => self.ref_to(behind_refs(view), &self.emit_place(place, *mutable)),
@@ -8227,7 +8272,8 @@ impl<'a> CGenerator<'a> {
                         format!("({})&({})", self.c_type(to), self.emit_place(place, *mutable))
                     }
                     (_, IrPlace::Field { struct_name, field_name, .. }) if self.is_c_bool(struct_name, field_name) => {
-                        format!("kr_c_bool(&({}))", self.emit_place(place, *mutable))
+                        let read = if *mutable { "" } else { "_read" };
+                        format!("kr_c_bool{read}(&({}))", self.emit_place(place, *mutable))
                     }
                     _ => format!("&({})", self.emit_place(place, *mutable)),
                 };
@@ -8236,6 +8282,9 @@ impl<'a> CGenerator<'a> {
             IrInst::LoadPlace { dst, place } => {
                 if matches!(place, IrPlace::Local(_)) && self.skipped_alias_defs.contains(dst) {
                     return;
+                }
+                if matches!(self.local_type(*dst), Type::Array(..)) {
+                    self.emit_union_seen(place);
                 }
                 let p = self.emit_place(place, false);
                 writeln!(self.out, "    v{dst} = {p};").unwrap();
@@ -8254,6 +8303,20 @@ impl<'a> CGenerator<'a> {
                 dst,
                 struct_name,
                 fields,
+                only: Some(only),
+            } => {
+                writeln!(self.out, "    __builtin_memset(&v{dst}, 0, sizeof(v{dst}));").unwrap();
+                if let Some(&s) = self.structs_by_name.get(struct_name) {
+                    for (&i, id) in only.iter().zip(fields) {
+                        writeln!(self.out, "    v{dst}.f_{} = {};", s.fields[i].0, self.val_expr(*id)).unwrap();
+                    }
+                }
+            }
+            IrInst::MakeStruct {
+                dst,
+                struct_name,
+                fields,
+                only: None,
             } => {
                 if let Some(&s) = self.structs_by_name.get(struct_name) {
                     if s.fields.is_empty() {
@@ -9849,7 +9912,9 @@ impl<'a> CGenerator<'a> {
             }
             Type::Struct(name) => {
                 let shown = display_type_name(name);
-                if let Some(&s) = self.structs_by_name.get(name) {
+                if self.registry.is_c_union(name) {
+                    self.emit_show_text(&format!("{shown}(..)"));
+                } else if let Some(&s) = self.structs_by_name.get(name) {
                     let fields = s.fields.clone();
                     let mut before = format!("{shown}(");
                     for (fname, fty) in &fields {
@@ -9857,8 +9922,9 @@ impl<'a> CGenerator<'a> {
                         self.emit_show_expr(&format!("v->f_{fname}"), fty, true);
                         before = ", ".to_string();
                     }
-                    self.emit_show_text(if fields.is_empty() { &before } else { "" });
-                    self.emit_show_text(")");
+                    let has_more = self.registry.has_unknown_parts(name);
+                    self.emit_show_text(if fields.is_empty() || has_more { &before } else { "" });
+                    self.emit_show_text(if has_more { "..)" } else { ")" });
                 } else {
                     self.emit_show_text(&format!("<{shown}>"));
                 }

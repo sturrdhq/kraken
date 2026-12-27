@@ -9,6 +9,7 @@ use std::process::Command;
 
 use super::compare::{CConst, CError, CFile, Guesses, Lines, Place, read_errors, read_messages};
 use super::layouts::{RULES, Texts};
+use super::unions::changes_over_pointers;
 use super::{Problem, Settings, Temporary, flags, in_parallel, settings_of};
 use crate::checker::duplicate_arm;
 use crate::modules::Project;
@@ -37,7 +38,7 @@ const KINDS: &str = "char *: 1, const char *: 1, _Bool: 2, char: (char)-1 < 0 ? 
 /// `KR_JUST(SIZE)` is `SIZE` in brackets. For `#define SIZE 800, 600` it is an error, where C would only take the 600.
 const JUST: [&str; 2] = ["#define KR_ONE(x) (x)", "#define KR_JUST(x) KR_ONE(x)"];
 
-const OWN_FUNCTION: &str =
+pub const OWN_FUNCTION: &str =
     "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
 
 /// What clang has said about the declarations of one file.
@@ -77,6 +78,7 @@ pub fn ask(project: &Project, registry: &mut TypeRegistry, release: bool) -> Res
     }
     if mistakes.is_empty() {
         mistakes = useless_arms(registry);
+        mistakes.extend(changes_over_pointers(registry));
     }
     if mistakes.is_empty() { Ok(()) } else { Err(Problem::InProgram(mistakes)) }
 }
@@ -120,7 +122,7 @@ fn useless_arms(registry: &TypeRegistry) -> Vec<Diagnostic> {
 
 impl CFile<'_> {
     fn has_fields(&self) -> bool {
-        self.structs.iter().any(|s| !s.fields.is_empty())
+        self.structs.iter().any(|s| s.layout.is_some())
     }
 
     /// All questions about this file, without the ones that are in `wrong`. The constants come first, then the structs.
@@ -134,7 +136,7 @@ impl CFile<'_> {
         if self.has_fields() {
             self.add_structs(&mut lines, guesses);
             RULES.iter().for_each(|rule| lines.add(None, rule));
-            for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| !s.fields.is_empty()) {
+            for (i, s) in self.structs.iter().enumerate().filter(|(_, s)| s.layout.is_some()) {
                 let number = self.consts.len() + i;
                 if !wrong.contains_key(&number) {
                     s.add_question(&mut lines, i, number, guesses, &self.structs);
@@ -218,7 +220,7 @@ impl CFile<'_> {
             mistakes.sort_by_key(|mistake| mistake.span.start);
             return Err(Problem::InProgram(mistakes));
         }
-        let structs = self.structs.iter().filter(|s| !s.fields.is_empty()).count();
+        let structs = self.structs.iter().filter(|s| s.layout.is_some()).count();
         if (found.consts.len(), found.layouts.len()) != (self.consts.len(), structs) {
             return Err(Problem::from("clang didn't answer the questions about C".to_string()));
         }

@@ -201,6 +201,7 @@ pub(super) struct Findings {
     pub(super) counted: Vec<Type>,
     /// The arms of each `when` with a constant of C.
     pub(super) c_arms: Vec<Vec<ConstArm>>,
+    pub(super) union_changes: Vec<UnionChange>,
 }
 
 // =============================================================================
@@ -1583,6 +1584,7 @@ impl<'p> ProgramChecker<'p> {
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
                 self.registry.c_arms.append(&mut findings.c_arms);
+                self.registry.union_changes.append(&mut findings.union_changes);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if kind != BodyKind::Alone {

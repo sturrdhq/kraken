@@ -1012,6 +1012,13 @@ pub struct CallArg {
     pub span: Span,
 }
 
+impl CallArg {
+    /// The `..` at the end of `SDL_Event(..)`: all other fields are zero. Only a struct of C can have it.
+    pub fn is_rest(&self) -> bool {
+        self.name.is_none() && matches!(self.value.kind, ExprKind::Range { start: None, end: None })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhenArm {
     pub pattern: Pattern,

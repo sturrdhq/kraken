@@ -805,13 +805,11 @@ impl<'a> Parser<'a> {
             c.has_fields = true;
             self.parse_c_fields(&mut fields, &mut c)?;
             end = self.expect(&TokenKind::RBrace, "`}`")?.span;
-            if c.is_union || c.more.is_some() {
-                let help = format!("write only `struct {}`, and read its fields with a small C function", name.name);
-                let what = if c.is_union { "a `union` can't be declared here yet" } else { "`..` can't be used here yet" };
-                self.error_with_help(what, c.more.filter(|_| !c.is_union).unwrap_or(start), help);
-            } else if fields.is_empty() {
-                let help = format!("write only `struct {}` if the program doesn't need its fields", name.name);
-                self.error_with_help("a struct of C needs a field between `{` and `}`", start.merge(end), help);
+            if fields.is_empty() && c.more.is_none() {
+                let word = if c.is_union { "union" } else { "struct" };
+                let help = format!("write only `{word} {}` if the program doesn't need its fields", name.name);
+                let message = format!("a {word} of C needs a field between `{{` and `}}`");
+                self.error_with_help(message, start.merge(end), help);
             }
         }
         Ok(StructDecl {
@@ -2877,6 +2875,12 @@ impl<'a> Parser<'a> {
                     value,
                     span,
                 }
+            } else if *self.peek_kind() == TokenKind::DotDot
+                && matches!(self.peek_at(1).kind, TokenKind::Comma | TokenKind::RParen)
+            {
+                let span = self.bump().span;
+                let value = Expr { kind: ExprKind::Range { start: None, end: None }, span };
+                CallArg { name: None, value, span }
             } else {
                 let value = self.parse_expr()?;
                 max_h = max_h.max(self.expr_height);
@@ -2887,6 +2891,10 @@ impl<'a> Parser<'a> {
                     span,
                 }
             };
+            if let Some(rest) = args.iter().find(|arg: &&CallArg| arg.is_rest()) {
+                self.error("`..` comes after the last field", rest.span);
+                return Err(());
+            }
             args.push(arg);
 
             if !self.eat(&TokenKind::Comma) {
