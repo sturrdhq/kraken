@@ -1958,11 +1958,12 @@ impl<'a> CGenerator<'a> {
         if self.empty_at_first.contains(&id) { "" } else { "={0}" }
     }
 
-    /// Declares the result `id` of a function that can fail, if that isn't done at the start of the function. It has no value
-    /// yet, but both of its parts are written right after this.
-    fn declare_result(&mut self, id: LocalId, ty: &Type) {
+    /// Declares the result `id` of a function that can fail, if that isn't done at the start of the function. It starts
+    /// without a value if both of its parts are written right after this.
+    fn declare_result(&mut self, id: LocalId, ty: &Type, has_value: bool) {
         if self.declared_later.contains(&id) {
-            writeln!(self.out, "    KR_UNUSED {} v{id};", self.c_type(ty)).unwrap();
+            let start = if has_value { "" } else { "={0}" };
+            writeln!(self.out, "    KR_UNUSED {} v{id}{start};", self.c_type(ty)).unwrap();
         }
     }
 
@@ -6510,6 +6511,7 @@ impl<'a> CGenerator<'a> {
                 && !hoisted_alias_ids.contains(id)
                 && !self.hoisted_bufs.contains_key(id)
                 && !guards.iter().any(|guard| guard.local == *id)
+                && !loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id))
         });
         // The values of a loop that is a function of its own are guarded there.
         let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
@@ -7606,18 +7608,17 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::MakeOk { dst, val, res_ty } => {
-                self.declare_result(*dst, res_ty);
+                let val = val.filter(|_| !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void));
+                self.declare_result(*dst, res_ty, val.is_some());
                 writeln!(self.out, "    v{dst}.is_ok = true;").unwrap();
-                if let Some(v) = val
-                    && !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void)
-                {
-                    let ve = self.val_expr(*v);
+                if let Some(v) = val {
+                    let ve = self.val_expr(v);
                     writeln!(self.out, "    v{dst}.u.ok = {ve};").unwrap();
                 }
             }
             IrInst::MakeErr { dst, err, res_ty } => {
                 let ee = self.val_expr(*err);
-                self.declare_result(*dst, res_ty);
+                self.declare_result(*dst, res_ty, true);
                 writeln!(self.out, "    v{dst}.is_ok = false;").unwrap();
                 if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
                     writeln!(self.out, "    v{dst}.err = {ee};").unwrap();
