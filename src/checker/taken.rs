@@ -277,7 +277,7 @@ impl<'a> FnChecker<'a> {
         let goes_away = |one: &Use| around.given_away.iter().any(|given| given.root == one.root && is_related(&one.path, &given.path));
         let mut along = TakenAlong::default();
         let mut taken: Vec<&Use> = Vec::new();
-        for one in outermost(&uses).filter(|one| goes_away(one)) {
+        for one in self.in_order(&uses).into_iter().filter(|one| goes_away(one)) {
             let name = self.name_of(one);
             name_inside(one, &name, &uses, &mut along.names);
             along.taken.push(Taken { name, place: one.place().clone() });
@@ -383,7 +383,7 @@ impl<'a> FnChecker<'a> {
     fn take_along(&mut self, closure: &'a Closure, at: Span, head: Span, around: &Around) {
         let uses = self.uses_outside(closure, around);
         let mut along = TakenAlong::default();
-        for one in outermost(&uses) {
+        for one in self.in_order(&uses) {
             let name = self.name_of(one);
             name_inside(one, &name, &uses, &mut along.names);
             if self.takes(one, &name, head, around) {
@@ -464,6 +464,29 @@ impl<'a> FnChecker<'a> {
         });
         assert!(roots.is_empty(), "a closure uses a variable from outside that isn't in its body");
         uses
+    }
+
+    /// The places that a closure takes along, in the order in which it closes them: one variable after the other as the
+    /// body names them, and the fields of a variable as its type lists them.
+    fn in_order<'u>(&self, uses: &'u [Use<'a>]) -> Vec<&'u Use<'a>> {
+        let mut all: Vec<&Use> = outermost(uses).collect();
+        let roots: Vec<VarId> = all.iter().map(|one| one.root).collect();
+        all.sort_by_cached_key(|one| (roots.iter().position(|root| *root == one.root), self.field_numbers(one)));
+        all
+    }
+
+    /// Which field of its struct each step of a place is.
+    fn field_numbers(&self, one: &Use) -> Vec<usize> {
+        let mut ty = &self.vars[one.root].ty;
+        let mut numbers = Vec::new();
+        for step in one.path.iter().filter(|step| *step != POINTER) {
+            let Type::Struct(name) = ty.behind_pointers() else { break };
+            let fields = &self.registry.structs[name].fields;
+            let Some(number) = fields.iter().position(|(field, ..)| field == step) else { break };
+            numbers.push(number);
+            ty = &fields[number].1;
+        }
+        numbers
     }
 
     /// The part of `steps` that is a place: `user`, `user.name` and `user.name.len` lead to `user.name`.
