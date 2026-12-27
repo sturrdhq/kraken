@@ -1635,9 +1635,9 @@ impl Names<'_> {
             return Vec::new();
         };
         if module.is_none() && bindings.is_empty() {
-            *constant = self.constant(qualifier.as_ref(), name);
+            *constant = self.constant(qualifier.as_ref(), name).map(String::into_boxed_str);
             if let (Some(full), Some(module)) = (constant, qualifier.as_mut()) {
-                if full == REPORTED {
+                if **full == *REPORTED {
                     module.name = REPORTED.to_string();
                 }
                 return Vec::new();

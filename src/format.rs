@@ -1669,7 +1669,7 @@ impl<'a> Printer<'a> {
                 ..
             } => {
                 let mut docs = Vec::new();
-                for _ in module.iter().chain(qualifier) {
+                for _ in module.as_deref().into_iter().chain(qualifier) {
                     docs.push(self.tok());
                     docs.push(self.tok());
                 }

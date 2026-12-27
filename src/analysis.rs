@@ -6779,7 +6779,7 @@ impl Walker {
                     module,
                     qualifier: Some(q),
                     ..
-                } => self.enum_named(module.as_ref(), q),
+                } => self.enum_named(module.as_deref(), q),
                 Pattern::Variant { name, .. } if all_known => {
                     let mut owners = self
                         .symbols
@@ -6852,7 +6852,7 @@ impl Walker {
         let owners = patterns().filter_map(|pattern| match pattern {
             Pattern::Variant {
                 module, qualifier, ..
-            } => Some(module.iter().chain(qualifier)),
+            } => Some(module.as_deref().into_iter().chain(qualifier)),
             _ => None,
         });
         let owner = owners.last();

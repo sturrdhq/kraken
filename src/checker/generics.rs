@@ -437,7 +437,7 @@ impl Rewrite for ReplaceSelf<'_> {
                     {
                         name.name = self.0.item_name().unwrap_or(REPORTED).to_string();
                         if let TypeKind::Qualified { module: of_type, .. } = &self.0.kind {
-                            *module = Some(Ident::new(of_type.name.clone(), name.span));
+                            *module = Some(Box::new(Ident::new(of_type.name.clone(), name.span)));
                         }
                     }
                 }

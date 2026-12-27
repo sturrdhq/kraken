@@ -3289,7 +3289,7 @@ impl<'a> Parser<'a> {
                 let first = module.as_ref().or(qualifier.as_ref()).unwrap_or(&name);
                 let start = first.span;
                 Ok(Pattern::Variant {
-                    module,
+                    module: module.map(Box::new),
                     qualifier,
                     name,
                     bindings,
@@ -3409,7 +3409,10 @@ fn c_part(of: Ident, part: Ident) -> Param {
     Param {
         name: Ident::new(name, span),
         ty: TypeExpr {
-            kind: TypeKind::CPart { of, part },
+            kind: TypeKind::CPart {
+                of: Box::new(of),
+                part: Box::new(part),
+            },
             span,
         },
         from: Vec::new(),
@@ -3434,8 +3437,8 @@ fn parts_of_functions(params: &mut [Param]) {
                 && names.contains(&module.name)
             {
                 given.ty.kind = TypeKind::CPart {
-                    of: module.clone(),
-                    part: Ident::new(part.clone(), item.span),
+                    of: Box::new(module.clone()),
+                    part: Box::new(Ident::new(part.clone(), item.span)),
                 };
             }
         }
