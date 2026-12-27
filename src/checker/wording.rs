@@ -531,7 +531,7 @@ impl<'a> FnChecker<'a> {
             Some(own) if own == err => {
                 "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
             }
-            None if self.fn_name != "main" && !self.is_test() => {
+            None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
                 format!("{handle}, or add `fails {err}` to `{}` and use `try`", self.short_name)
             }
             _ => handle.to_string(),
