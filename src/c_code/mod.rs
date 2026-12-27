@@ -478,7 +478,7 @@ impl CParts {
             return Some(Failure::new("c-link", format!("the framework `{name}` wasn't found")).with_help(help));
         }
         let is_undefined = |name: &str| {
-            has(&[format!("\"_{name}\", referenced"), format!("`{name}'"), format!("undefined symbol: {name}\n")])
+            has(&[format!("\"_{name}\", referenced"), format!("undefined reference to `{name}'"), format!("undefined symbol: {name}\n")])
         };
         let missing: Vec<&(String, String)> = self.functions.iter().filter(|(name, _)| is_undefined(name)).collect();
         let Some((_, header)) = missing.first() else {
