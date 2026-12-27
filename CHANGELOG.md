@@ -8,12 +8,14 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- Channels of `std/sync` need less processor time if a thread sends faster than the others take, up to a quarter less for many small values. With several senders and receivers at once, they wait less for each other.
-
 ### New
 
 - `try` turns an error into the one of the function. With `fails str`, it takes a `&str` and every error with an `impl Debug`: `fn load(text: &str) -> [int] fails str { return try json.parse(text) }`. For an own error type, write the way once: `impl From[json.ParseError] for AppError { fn from(error: json.ParseError) -> Self { return AppError.Json(error) } }`.
+
+### Faster
+
 - Functions that can fail need fewer instructions while nothing fails.
+- Channels of `std/sync` need less processor time if a thread sends faster than the others take, up to a quarter less for many small values. With several senders and receivers at once, they wait less for each other.
 
 ### Programs that do something else now
 
@@ -26,7 +28,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- One more kind of wrong program with pointers in a struct is refused now.
+- The compiler accepted some wrong programs that could read memory after it was freed. It refuses them now. If you have an older version, update. <!-- later -->
 
 ## 0.2.2
 
@@ -42,7 +44,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Repaired
 
-- More wrong programs are refused that take a struct with two `&mut` out of a list, an optional or a map, and store one pointer behind the other. A few correct programs are refused with them: give each struct to the function by value instead of the whole list.
+- More wrong programs are refused that take a struct with two `&mut` out of a list, an optional or a map, and store one pointer behind the other. A few correct programs are refused with them: give each struct to the function by value instead of the whole list. <!-- later -->
 
 ## 0.2.1
 

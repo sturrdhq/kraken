@@ -21,7 +21,7 @@ A `Set`, `Deque` or `BTreeMap` can also be read and written as [JSON](std-json.m
 import { sort, is_sorted, binary_search } from "std/collections"
 
 fn main() {
-    let mut names = [str("Grace"), str("Ada"), str("Alan")]
+    let mut names: [str] = ["Grace", "Ada", "Alan"]
     sort(&mut names)
 
     let pos = binary_search(&names, &str("Alan")) else 999
@@ -46,9 +46,9 @@ fn older(a: &Person, b: &Person) -> bool {
 
 fn main() {
     let mut people = [
-        Person(name: str("Ada"), age: 36),
-        Person(name: str("Grace"), age: 85),
-        Person(name: str("Ken"), age: 85),
+        Person(name: "Ada", age: 36),
+        Person(name: "Grace", age: 85),
+        Person(name: "Ken", age: 85),
     ]
     sort_by(&mut people, older)
     print(people[0].name, people[1].name, people[2].name)
@@ -87,19 +87,19 @@ import Deque from "std/collections"
 
 fn main() {
     let mut q = Deque[str].new()
-    q.push_back(str("second"))
-    q.push_front(str("first"))
-    q.push_back(str("third"))
+    q.push_back("second")
+    q.push_front("first")
+    q.push_back("third")
 
     for item in q.iter() {
         print(item)
     }
 
-    let head = q.pop_front() else str("empty")
-    let tail = q.pop_back() else str("empty")
+    let head = q.pop_front() else "empty"
+    let tail = q.pop_back() else "empty"
 
     let mut expected = Deque[str].new()
-    expected.push_back(str("second"))
+    expected.push_back("second")
     print(head, tail, q == expected)
 }
 //> first
@@ -115,9 +115,9 @@ import BTreeMap from "std/collections"
 
 fn main() {
     let mut ages = BTreeMap[str, int].new()
-    ages.insert(str("Grace"), 85)
-    ages.insert(str("Ada"), 36)
-    ages.insert(str("Alan"), 41)
+    ages.insert("Grace", 85)
+    ages.insert("Ada", 36)
+    ages.insert("Alan", 41)
 
     for e in ages.iter() {
         print(e.key, e.value)
@@ -129,9 +129,9 @@ fn main() {
     for _ in ages.range_iter(&low, &high) { in_range += 1 }
 
     let mut same = BTreeMap[str, int].new()
-    same.insert(str("Alan"), 41)
-    same.insert(str("Ada"), 36)
-    same.insert(str("Grace"), 85)
+    same.insert("Alan", 41)
+    same.insert("Ada", 36)
+    same.insert("Grace", 85)
     print("range:", in_range, "equal:", ages == same)
 }
 //> Ada 36
@@ -149,11 +149,11 @@ import Pool from "std/collections"
 
 fn main() {
     let mut pool = Pool[str].new()
-    let h1 = pool.insert(str("alpha"))
-    let h2 = pool.insert(str("beta"))
+    let h1 = pool.insert("alpha")
+    let h2 = pool.insert("beta")
 
     pool.remove(&h1)
-    let h3 = pool.insert(str("gamma"))   // reuses h1's slot with a bumped generation
+    let h3 = pool.insert("gamma")   // reuses h1's slot with a bumped generation
 
     print(pool.get(&h1) else "stale")
     print(pool.get(&h2) else "stale")

@@ -304,8 +304,11 @@ def a_to_z(index: dict) -> str:
 def changelog() -> str:
     """The programs under "Before:" are errors today, so they get a tag that check-docs.py knows.
 
-    What stands under "Next" isn't in any version yet, so it isn't on the page."""
+    What stands under "Next" isn't in any version yet, so it isn't on the page. An item with `<!-- later -->` at
+    its end isn't there either, until somebody takes that note out."""
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    text = re.sub(r"^- .*<!-- later -->\n", "", text, flags=re.M)
+    text = re.sub(r"^### .*\n+(?=^##|\Z)", "", text, flags=re.M)
     text = re.sub(r"^## Next\n.*?(?=^## |\Z)", "", text, flags=re.M | re.S)
     return re.sub(r"^(\s*Before:\n\n\s*```kraken)$", r"\1 old", text, flags=re.M)
 

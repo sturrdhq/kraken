@@ -40,7 +40,7 @@ fn main() {
     let c = shapes.Circle(radius: 2.0)
     print(shapes.area(&c))
 
-    let u = User.new(str("Ada"))
+    let u = User.new("Ada")
     print(u.name, find_user(&[u.copy()], "Ada"))
 }
 //> 12.56636
