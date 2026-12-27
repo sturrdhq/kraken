@@ -476,7 +476,7 @@ impl<'a> FnChecker<'a> {
         if self.in_closure()
             && let Some((param, _)) = used.iter().find(missing)
         {
-            self.closure_gives_other(&sig, *param, span);
+            self.closure_gives_other(*param, span);
             return;
         }
         let Some(bad) = used.iter().find(missing).map(label) else {

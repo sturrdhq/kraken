@@ -502,17 +502,15 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("this closure can't store a pointer to {what} in its parameter"), span)
             .with_code("closure-stores")
             .with_note("what the parameter points at can still be used after the closure is gone".to_string())
-            .with_help(format!("store a copy, or do it in a loop instead of a closure"));
-        let _ = name;
+            .with_help("store a copy, or do it in a loop instead of a closure");
         self.report(found);
     }
 
     /// The error for a closure that gives something from its parameter `param`, although its type doesn't say so.
-    pub(super) fn closure_gives_other(&mut self, sig: &FnSig, param: usize, span: Span) {
+    pub(super) fn closure_gives_other(&mut self, param: usize, span: Span) {
         let at = param - self.params[..self.params.len() - 1].iter().map(|p| p.count).sum::<usize>();
         let id = self.params.last().unwrap().first + at;
         let name = self.vars[id].name.clone();
-        let _ = sig;
         let found = Diagnostic::error(format!("this closure can't give something that points at `{name}`"), span)
             .with_code("closure-gives")
             .with_note(format!("the `from` in the type of the closure doesn't list its parameter {}", at + 1));
