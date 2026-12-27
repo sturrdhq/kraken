@@ -66,6 +66,35 @@ fn main() {
     let price = Regex.new(&escape("$1.50")) else _ { return }
     print(price.is_match("only $1.50"), price.is_match("only $1x50"))
 
+    print("- one after the other, without a list")
+    let digits = Regex.new("(\\d)\\d*") else _ { return }
+    let line = str("7 ab 42, 100")
+    let mut kept: [&str] = []
+    for found in digits.matches(&line) {
+        print(found.start, found.text(), found.group(1) else "")
+        kept.push(found.text())
+    }
+    print(kept)
+    for part in digits.parts(&line) { print(f"[{part}]") }
+    for part in digits.parts("") { print(f"[{part}]") }
+    let mut two = digits.matches(&line)
+    let mut other = digits.parts(&line)
+    two.next()
+    other.next()
+    print(
+        two.next().is_some(),
+        other.next() else "none",
+        two.next().is_some(),
+        two.next().is_none(),
+        two.next().is_none(),
+    )
+    print(
+        other.next() else "none",
+        other.next() else "none",
+        other.next() else "none",
+        other.next() else "none",
+    )
+
     print("- patterns that are slow in other programs")
     let mut long = str("")
     for _ in 0..100000 { long.push('a') }
@@ -172,6 +201,18 @@ fn repeated(text: &str, count: int) -> str {
 //> 1\.5 \(a\|b\) \[é\]\\
 //> [a\-c\]]+: [a-c]]
 //> true false
+//> - one after the other, without a list
+//> 0 7 7
+//> 5 42 4
+//> 9 100 1
+//> ["7", "42", "100"]
+//> []
+//> [ ab ]
+//> [, ]
+//> []
+//> []
+//> true  ab  true true true
+//> ,   none none
 //> - patterns that are slow in other programs
 //> true
 //> 100000

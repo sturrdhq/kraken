@@ -283,6 +283,7 @@ let at = "a=1".find("=") else 0           // 1
 ```
 
 - **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
+- **`split` and `lines` only make a list if somebody needs it.** `for part in s.split(",")`, `s.split(",").len()`, `s.split(",")[1]` and a variable that is only used in one `for` go from part to part and take no memory. For `parts[1]` and `parts[2]`, keep the list in a variable: each `s.split(",")[i]` starts at the front.
 - **Bytes point into the text:** `s.bytes()` keeps `s` locked, like any other pointer to it. So wherever a rule asks what a `&[u8]` or a `&u8` can point at, the answer includes text: `fn tail(s: &str) -> &[u8]` borrows from `s`.
 - **Text can't be added to itself:** `out.push_str(&out)` and `out.push_str(out[0..3])` are errors, because `out` can move to a larger place in memory while it grows. Write `out.push_str(&out.copy())`.
 - **Empty text is found at once:** `"abc".contains("")` is `true`, and `"abc".find("")` is 0. `split("")` gives the whole text as one part, and `replace("", x)` changes nothing.

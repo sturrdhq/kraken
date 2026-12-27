@@ -1453,6 +1453,9 @@ pub struct Analysis {
     pub filled: HashMap<usize, Types>,
     /// Each `fields()` of an `impl Codable` in the open file: the struct, and the body of the function.
     pub json_fields: Vec<(SymbolId, Span)>,
+    /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
+    /// same items one by one.
+    pub lists: Vec<(Span, &'static str)>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1511,6 +1514,7 @@ impl Analysis {
             held: walker.held,
             filled: walker.filled,
             json_fields: walker.json_fields,
+            lists: walker.lists,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2237,6 +2241,7 @@ struct Walker {
     type_params: Vec<SymbolId>,
     filled: HashMap<usize, Types>,
     json_fields: Vec<(SymbolId, Span)>,
+    lists: Vec<(Span, &'static str)>,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -3721,7 +3726,15 @@ impl Walker {
     }
 
     fn for_loop(&mut self, binding: &Ident, value: Option<&Ident>, iter: &Expr, body: &Block) {
+        let calls = self.called.len();
         let ty = self.expr(iter);
+        for &(id, name) in &self.called[calls..] {
+            for (list, other) in [("find_all", "matches"), ("split", "parts")] {
+                if self.is_from(id, "std/regex", list) {
+                    self.lists.push((name, other));
+                }
+            }
+        }
         let (mutable, inside) = match &ty {
             Ty::Ref { mutable, inner } => (*mutable, &**inner),
             other => (false, other),
