@@ -11,19 +11,20 @@ use crate::ast::fmt_type;
 use crate::span::Diagnostic;
 use crate::types::{CLayout, CPlace};
 
-/// These lines come before the questions, and after the headers.
+/// These lines come before the questions, and after the headers. A header can have macros with any name, so each name here
+/// starts with `kr_` or `__`.
 pub const RULES: &[&str] =
-    &["struct kr_type { int kr; };", "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"", SHOW];
+    &["struct kr_type { int kr_n; };", "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"", SHOW];
 
 /// clang calls a function like this one for each field that it shows, and says in a note which field that is. It also shows
 /// the fields of parts without a name. An older clang can't do that, and then no field is shown.
 const SHOW: &str = "#if __clang_major__ >= 16
 #pragma clang diagnostic warning \"-Wuser-defined-warnings\"
-__attribute__((overloadable)) int kr_show(const char *, ...);
-__attribute__((overloadable)) int kr_show(const char *, const char *in, const char *, const char *, ...)
-    __attribute__((diagnose_if(__builtin_strcmp(in, \"  \") == 0, \"a field\", \"warning\")));
+__attribute__((__overloadable__)) int kr_show(const char *, ...);
+__attribute__((__overloadable__)) int kr_show(const char *, const char *kr_in, const char *, const char *, ...)
+    __attribute__((__diagnose_if__(__builtin_strcmp(kr_in, \"  \") == 0, \"a field\", \"warning\")));
 #else
-#define __builtin_dump_struct(at, show) ((void)0)
+#define __builtin_dump_struct(kr_p, kr_show) ((void)0)
 #endif";
 
 /// What the note about a field starts with. After that comes `(\"%s%s %s = %d\n\", \"  \", \"int\", \"kind\", (p)->kind)`.
@@ -112,8 +113,8 @@ impl OneStruct<'_> {
             lines.add(Some(Place::Field(i, k)), &line);
         }
         let ty = format!(
-            "struct {{ char mark[16]; unsigned long long at, size, align, kind; \
-             struct {{ unsigned long long at, size, align, fits, kind; }} fields[{}]; }}",
+            "struct {{ char kr_mark[16]; unsigned long long kr_i, kr_size, kr_align, kr_kind; \
+             struct {{ unsigned long long kr_at, kr_size, kr_align, kr_fits, kr_kind; }} kr_fields[{}]; }}",
             self.fields.len()
         );
         let start = format!(
@@ -139,7 +140,7 @@ impl OneStruct<'_> {
         lines.add(None, "} };");
         // What C has more is only a question if the program says that this is everything.
         if !self.known().has_more {
-            let line = format!("void kr_show_{i}(kr_struct_{i} *p) {{ __builtin_dump_struct(p, kr_show); }}");
+            let line = format!("void kr_show_{i}(kr_struct_{i} *kr_p) {{ __builtin_dump_struct(kr_p, kr_show); }}");
             lines.add(Some(Place::Whole(i)), &line);
         }
     }

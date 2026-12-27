@@ -36,7 +36,7 @@ const KINDS: &str = "char *: 1, const char *: 1, _Bool: 2, char: (char)-1 < 0 ? 
                      unsigned long long: 4, float: 5, double: 6, long double: 7, default: 0";
 
 /// `KR_JUST(SIZE)` is `SIZE` in brackets. For `#define SIZE 800, 600` it is an error, where C would only take the 600.
-const JUST: [&str; 2] = ["#define KR_ONE(x) (x)", "#define KR_JUST(x) KR_ONE(x)"];
+const JUST: [&str; 2] = ["#define KR_ONE(kr_x) (kr_x)", "#define KR_JUST(kr_x) KR_ONE(kr_x)"];
 
 pub const OWN_FUNCTION: &str =
     "write a small C function that gives it, in a file that `sources` in `[c]` inside `kraken.toml` names";
@@ -236,9 +236,10 @@ impl CFile<'_> {
         }
         let mut lines = Lines::default();
         self.include(&mut lines);
-        lines.add(None, "struct kr_type { int kr; };");
+        lines.add(None, "struct kr_type { int kr_n; };");
         for (i, _) in &wrong {
-            let line = format!("void kr_type_{i}(struct kr_type v) {{ v = ({}); }}", self.consts[*i].decl.name.name);
+            let line =
+                format!("void kr_type_{i}(struct kr_type kr_v) {{ kr_v = ({}); }}", self.consts[*i].decl.name.name);
             lines.add(Some(Place::Const(*i)), &line);
         }
         let types: HashMap<usize, String> = run(&lines, flags)?
@@ -259,13 +260,16 @@ impl CConst<'_> {
     fn question(&self, i: usize) -> String {
         let name = &self.decl.name.name;
         if self.ty == Type::StrView {
-            let ty = format!("struct {{ char mark[16]; unsigned long long at, size; char text[sizeof({name})]; }}");
+            let ty = format!(
+                "struct {{ char kr_mark[16]; unsigned long long kr_i, kr_size; char kr_text[sizeof({name})]; }}"
+            );
             // C also takes a number there, as the first letter.
-            let check =
-                format!("_Static_assert(_Generic(KR_JUST({name}), char *: 1, const char *: 1, default: 0), \"a text\");");
+            let check = format!(
+                "_Static_assert(_Generic(KR_JUST({name}), char *: 1, const char *: 1, default: 0), \"a text\");"
+            );
             return format!("{check} const {ty} kr_answer_{i} = {{ \"{MARK}\", {i}, sizeof({name}), {name} }};");
         }
-        let ty = "struct { char mark[16]; unsigned long long at, kind, size, less, bits, fits; double decimal; }";
+        let ty = "struct { char kr_mark[16]; unsigned long long kr_i, kr_kind, kr_size, kr_less, kr_bits, kr_fits; double kr_decimal; }";
         let decimal =
             format!("_Generic(({name}), float: ({name}), double: ({name}), long double: ({name}), default: 0.0)");
         let fits = format!("_Generic(({name}), long double: (double)({name}) == ({name}), default: 1)");
