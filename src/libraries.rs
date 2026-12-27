@@ -199,7 +199,7 @@ fn wrong_names(mut names: Vec<String>) -> Option<String> {
     }
     // `names.kr` and `names/` would be the same module in a program.
     let module = |name: &str| name.strip_suffix(".kr").unwrap_or(name).to_ascii_lowercase();
-    names.sort_by_key(|name| module(name));
+    names.sort_by_key(|name| (module(name), name.clone()));
     let same = names.windows(2).find(|two| module(&two[0]) == module(&two[1]))?;
     Some(format!("a library can't have both `{}` and `{}`", same[0], same[1]))
 }
@@ -249,6 +249,8 @@ mod tests {
         for names in [&["a.kr", "A.kr"][..], &["names", "x.kr", "Names"], &["names.kr", "names"], &["B", "a", "b.kr"]] {
             assert!(wrong(names).is_some_and(|why| why.starts_with("a library can't have both")), "{names:?}");
         }
+        // The order on the disk doesn't matter.
+        assert_eq!(wrong(&["a.kr", "A.kr"]), wrong(&["A.kr", "a.kr"]));
         for name in ["é.kr", "e\u{301}.kr", "a b", "a\nb.kr", "a\\b.kr", "\u{202e}rk.a", "a\u{1b}[2J.kr"] {
             let why = wrong(&["a.kr", name]).expect(name);
             assert!(!why.contains(char::is_control) && why.contains("only letters, digits"), "{why}");
