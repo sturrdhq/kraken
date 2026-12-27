@@ -6939,8 +6939,9 @@ impl<'a> CGenerator<'a> {
 
         let test = f.name.strip_prefix("test#").and_then(|number| self.module.tests.get(number.parse::<usize>().ok()?));
         let name = test.map_or_else(|| calls::shown_name(&f.name), |test| format!("test \"{}\"", test.name));
-        self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take() });
         let mut checks: Vec<(Span, usize)> = self.checks.take().into_iter().collect();
+        let has_checks = !checks.is_empty();
+        self.callers.push(Caller { c_name: cname.clone(), name, calls: self.calls.take(), has_checks });
         if !checks.is_empty() {
             checks.sort_by_key(|(_, number)| *number);
             self.all_checks.push((cname, checks.into_iter().map(|(at, _)| at).collect()));

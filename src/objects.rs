@@ -6,7 +6,7 @@
 //! Object files have two formats: Mach-O on macOS and ELF on Linux. Only 64 bits and little-endian, like all processors
 //! that Kraken builds for. Each read checks its limits. Something unexpected gives `None`, and then a crash shows less.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// A function, with what is known about the calls in it.
@@ -31,6 +31,9 @@ pub struct Piece<'a> {
     /// Where the last instruction before `end` comes from. If clang put that function into another one, the place of
     /// that call is next, and so on.
     pub places: Vec<Place<'a>>,
+    /// clang can turn equal calls from several functions into one, and then it doesn't know the place. These are the
+    /// functions that it can be from, each with its places. If there are very many, some are missing.
+    pub maybe: Vec<Vec<Place<'a>>>,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -42,6 +45,9 @@ pub struct Place<'a> {
     pub line: u32,
     pub col: u32,
 }
+
+/// So many are in `Piece::maybe`, so that a very long function doesn't take very long.
+const MOST_MAYBE: usize = 200;
 
 /// A part of a file. For an object file, `addr` is unique in the file: in ELF each section starts at 0, so there the
 /// upper half of an address is the number of the section.
@@ -655,18 +661,35 @@ impl<'a> Open<'a> {
             while rows.get(row + 1).is_some_and(|next| next.addr <= at) {
                 row += 1;
             }
-            let mut place = rows.get(row).filter(|row| row.addr <= at && !row.is_end).map_or((0, 0, 0), |row| (row.file, row.line, row.col));
-            let mut next = inside.last().map(|(_, number)| *number);
-            let mut places = Vec::new();
-            loop {
-                let one = next.map(|number| &self.inlined[number]);
-                let function = one.map_or(self.name, |one| one.function);
-                places.push(Place { function, file: file(place.0), line: place.1, col: place.2 });
-                let Some(one) = one else { break };
-                place = (one.file, one.line, one.col);
-                next = one.parent;
+            let places_from = |mut next: Option<usize>, mut place: (u64, u32, u32)| {
+                let mut places = Vec::new();
+                loop {
+                    let one = next.map(|number| &self.inlined[number]);
+                    let function = one.map_or(self.name, |one| one.function);
+                    places.push(Place { function, file: file(place.0), line: place.1, col: place.2 });
+                    let Some(one) = one else { return places };
+                    place = (one.file, one.line, one.col);
+                    next = one.parent;
+                }
+            };
+            let row = rows.get(row).filter(|row| row.addr <= at && !row.is_end);
+            let place = row.map_or((0, 0, 0), |row| (row.file, row.line, row.col));
+            let around = inside.last().map(|(_, number)| *number);
+            let mut maybe = Vec::new();
+            if callee.is_some() && place.1 == 0 {
+                // Each one comes after the one that it is in.
+                let mut within: HashSet<usize> = around.into_iter().collect();
+                for (number, one) in self.inlined.iter().enumerate().skip(around.map_or(0, |number| number + 1)) {
+                    if around.is_none() || one.parent.is_some_and(|parent| within.contains(&parent)) {
+                        within.insert(number);
+                        maybe.push(places_from(Some(number), (0, 0, 0)));
+                    }
+                    if maybe.len() == MOST_MAYBE {
+                        break;
+                    }
+                }
             }
-            pieces.push(Piece { end: end - start, callee, places });
+            pieces.push(Piece { end: end - start, callee, places: places_from(around, place), maybe });
         }
         Function { name: self.name, size: end - start, is_exact: has_all_calls, pieces }
     }

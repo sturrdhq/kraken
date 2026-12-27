@@ -101,10 +101,11 @@ KR_CRASH_LINK _Noreturn void kr_crash(void);
 
 /* Shows the functions that led here, with the place of each call. `src/runtime/calls.c` does that, if the compiler has
    added it with the table that it needs. It is in a file of its own, so that not every build has to compile it.
-   `has_place` says if the message has the place of the crash already. */
-KR_COLD static void kr_calls_show(bool has_place);
+   `at` is the place of the check that failed, if the message has one. */
+struct KrAt;
+KR_COLD static void kr_calls_show(const struct KrAt* at);
 #if defined(KR_SHOWS_CALLS)
-extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
+extern void kr_calls_list(const void* at, uintptr_t stack_end) KR_HIDDEN;
 extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
 #endif
 
@@ -113,7 +114,7 @@ KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg)
     fflush(stdout);
     flockfile(stderr);
     fprintf(stderr, "kraken panic: %s\n", msg);
-    kr_calls_show(false);
+    kr_calls_show(NULL);
     funlockfile(stderr);
 }
 
@@ -141,7 +142,7 @@ typedef struct KrAt {
     flockfile(stderr); \
     if ((at) == NULL) fprintf(stderr, "kraken panic: " format "\n", __VA_ARGS__); \
     else fprintf(stderr, "kraken panic: " format "\n  --> %s:%u:%u\n", __VA_ARGS__, (at)->file, (at)->line, (at)->col); \
-    kr_calls_show((at) != NULL); \
+    kr_calls_show(at); \
     funlockfile(stderr); \
     kr_crash(); \
 } while (0)
@@ -438,13 +439,13 @@ __attribute__((constructor)) static void kr_stack_guard_init(void) {
 #define KR_HAS_STACK_GUARD 1
 #endif
 
-KR_COLD static void kr_calls_show(bool has_place) {
+KR_COLD static void kr_calls_show(const KrAt* at) {
 #if !defined(KR_SHOWS_CALLS)
-    (void)has_place;
+    (void)at;
 #elif defined(KR_HAS_STACK_GUARD)
-    kr_calls_list(has_place, kr_stack_guard.high);
+    kr_calls_list(at, kr_stack_guard.high);
 #else
-    kr_calls_list(has_place, 0);
+    kr_calls_list(at, 0);
 #endif
 }
 
