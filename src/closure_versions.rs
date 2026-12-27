@@ -103,7 +103,9 @@ impl Versions {
                         IrInst::MakeClosure { function, captured, .. } => {
                             (function, captured.iter().map(|pointer| pointed_at(f, *pointer)).collect())
                         }
-                        IrInst::KeepClosure { function, taken, .. } => (function, taken.iter().copied().map(Some).collect()),
+                        IrInst::KeepClosure { function, taken, .. } => {
+                            (function, taken.iter().copied().map(Some).collect())
+                        }
                         _ => continue,
                     };
                     let Some(inside) = self.first.get(function) else { continue };
@@ -111,7 +113,10 @@ impl Versions {
                         if let Some(name) = local.and_then(|local| known.get(&local)) {
                             let known = outside.entry(function.clone()).or_default();
                             let before = known.insert(*id, name.clone());
-                            debug_assert!(before.as_ref().is_none_or(|old| old == name), "a closure is made in one place");
+                            debug_assert!(
+                                before.as_ref().is_none_or(|old| old == name),
+                                "a closure is made in one place"
+                            );
                             found |= before.is_none();
                         }
                     }

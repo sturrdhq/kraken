@@ -8459,8 +8459,11 @@ pub(crate) mod tests {
     /// In these programs, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
     /// that out yet, because it doesn't know the type of `w`.
     /// The last one has a closure with a `fail`, and more than its last statement tells what that one gives.
-    const OF_CLOSURES: [&str; 3] =
-        ["types_come_from_the_function", "in_generic_code", "can_fail_and_give_owned_values"];
+    const OF_CLOSURES: [&str; 3] = [
+        "types_come_from_the_function",
+        "in_generic_code",
+        "can_fail_and_give_owned_values",
+    ];
 
     /// Many programs without a mistake, with their names.
     fn programs_that_compile() -> Vec<(String, String)> {
