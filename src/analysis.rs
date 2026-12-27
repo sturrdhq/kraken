@@ -4230,7 +4230,10 @@ impl Walker {
                 let mut functions = self.params_of.iter();
                 let function = functions.find(|(_, params)| params.contains(&param));
                 function.is_some_and(|(id, _)| {
-                    !self.symbols[*id].is_pub && !self.passed_on.contains(id)
+                    let function = &self.symbols[*id];
+                    // A function of a trait can be called through it anywhere.
+                    let is_only_here = !function.is_pub && function.stands_for.is_empty();
+                    is_only_here && !self.passed_on.contains(id)
                 })
             };
             let given = slice.param.filter(|&param| is_known(param));
@@ -5573,8 +5576,10 @@ impl Walker {
                 .then_some(wanted)
         };
         let Some(id) = of_impl.or_else(has_limit) else {
+            self.name_args(wanted, &args[1..]);
             return Ty::Unknown;
         };
+        self.name_args(id, &args[1..]);
         self.called.push((id, name.span));
         self.result_of(id, name.span, &owner, None, &args[1..], values.to_vec())
     }

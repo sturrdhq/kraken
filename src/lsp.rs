@@ -2986,7 +2986,7 @@ impl Doc {
         let mut edits: Vec<(Span, String)> =
             places.iter().map(|&at| (at, name.to_string())).collect();
         if old.kind == Kind::Param {
-            self.keep_underscores(id, name, &mut edits);
+            self.keep_underscores(id, pos, name, &mut edits);
         }
         if let Some(origin) = &old.origin {
             // The other module keeps its name, so this file gives it another one with `as`.
@@ -3016,15 +3016,26 @@ impl Doc {
 
     /// A parameter that nothing uses can be called `_by`, where the trait and the calls have `by`. When one of them
     /// gets a new name, the others keep what they have in front.
-    fn keep_underscores(&self, param: SymbolId, new: &str, edits: &mut Vec<(Span, String)>) {
+    fn keep_underscores(
+        &self,
+        param: SymbolId,
+        pos: usize,
+        new: &str,
+        edits: &mut Vec<(Span, String)>,
+    ) {
         let old = &self.analysis.symbols[param];
-        let plain = match old.name.starts_with('_') {
+        let written = |at: Span| self.text_at(at.start).at(at);
+        let here = edits
+            .iter()
+            .find(|(at, _)| at.start <= pos && pos <= at.end);
+        let here = here.map_or("", |(at, _)| written(*at));
+        let plain = match here.starts_with('_') {
             true => new.strip_prefix('_').unwrap_or(new),
             false => new,
         };
         for (at, text) in edits.iter_mut() {
-            let written = self.text_at(at.start).at(*at);
-            let is_own = written == old.name && (*at == old.span || old.uses.contains(at));
+            let written = written(*at);
+            let is_own = written == here && (*at == old.span || old.uses.contains(at));
             if !is_own {
                 *text = match written.starts_with('_') {
                     true => format!("_{plain}"),
@@ -3032,7 +3043,7 @@ impl Doc {
                 };
             }
         }
-        edits.retain(|(at, text)| self.text_at(at.start).at(*at) != text);
+        edits.retain(|(at, text)| written(*at) != text);
     }
 
     /// Changes to one or more files.
@@ -12763,6 +12774,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         )));
         all.extend(programs_in(include_str!(
             "../tests/programs/traits_modules_run.txt"
+        )));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/limits_modules_run.txt"
         )));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
