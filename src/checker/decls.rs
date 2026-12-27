@@ -58,6 +58,8 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) in_impls: Vec<Diagnostic>,
     /// Mistakes in generic code that are certain because of a limit (see `take_certain_by_limits`).
     pub(super) by_limits: Vec<Diagnostic>,
+    /// See `Findings::lent_by_limits`.
+    pub(super) lent_by_limits: HashSet<Span>,
     /// The generic declaration that is written out or checked now. Its limits count there.
     pub(super) current: String,
     /// True once every `impl` is declared. Until then, `early_types` has the types whose limits have to be checked.
@@ -494,7 +496,9 @@ impl<'p> ProgramChecker<'p> {
     /// The same for a signature that isn't stored. False if there is a mistake in them.
     pub(super) fn resolve_from_in(&mut self, f: &FnDecl, sig: &mut FnSig) -> bool {
         let place = sig.name.clone();
-        let mut check = FromCheck::new(&self.registry, self.impossible, &place);
+        let impossible =
+            if self.traits.repeated_from.contains(&f.span) { Impossible::LeaveOut } else { self.impossible };
+        let mut check = FromCheck::new(&self.registry, impossible, &place);
         let params: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
         check.resolve(sig, &params, &f.return_from, &f.error_from);
         let is_right = check.found.is_empty();

@@ -154,6 +154,9 @@ pub(super) struct Findings {
     pub(super) moved_fields: HashSet<Span>,
     /// The trait that each call of a function means because of a limit, by where its name is written.
     pub(super) by_limit: HashMap<Span, String>,
+    /// The calls of a function that a type parameter has because of a limit, if the `from` of the trait says that the
+    /// result points into something, and the variables that it points into.
+    pub(super) lent_by_limits: HashSet<Span>,
 }
 
 // =============================================================================
@@ -1347,6 +1350,7 @@ impl<'p> ProgramChecker<'p> {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
                 self.diagnostics.extend(found.into_iter().map(name_the_iterator));
+                self.lent_by_limits.extend(findings.lent_by_limits.drain());
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));

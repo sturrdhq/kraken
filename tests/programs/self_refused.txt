@@ -1,0 +1,364 @@
+=== an_impl_that_keeps_more
+trait Read {
+    fn read(t: &str) -> Self
+}
+
+struct Own { t: str }
+
+impl Read for Own {
+    fn read(t: &str) -> Own { return Own(t: t.copy()) }
+}
+
+struct View { t: &str }
+
+impl Read for View {
+    fn read(t: &str) -> View { return View(t: t) }
+}
+
+fn main() {}
+//> main.kr:14:25 `read` doesn't fit the trait `Read`: its result can point into `t`, but the trait doesn't say that
+
+=== kept_text_goes_away
+trait Read {
+    fn read(t: &str) -> Self from t
+}
+
+fn all[T: Read](n: int) -> [T] {
+    let mut out: [T] = []
+    for i in 0..n {
+        let line = f"line {i}"
+        out.push(T.read(&line))
+    }
+    return out
+}
+
+fn main() {}
+//> main.kr:9:18 cannot push a shorter-lived borrow into `out`
+
+=== code_uses_a_field
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn bad(&self) -> int { return self.n }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn main() {}
+//> main.kr:6:40 `Self` has no field `n`
+
+=== code_uses_another_function
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn bad(&self) -> int { return self.volume() }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn main() {}
+//> main.kr:6:40 `&Self` has no method `volume`
+
+=== code_adds
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn bad(self, o: Self) -> Self { return self + o }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn main() {}
+//> main.kr:6:44 cannot apply `+` to `Self` and `Self`
+
+=== code_moves_twice
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn bad(self) -> int {
+        let a = self
+        return a.area() + self.area()
+    }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn main() {}
+//> main.kr:8:27 `self` was already moved
+
+=== code_returns_another_type
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn bad() -> Self { return 1 }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn main() {}
+//> main.kr:6:31 type mismatch: expected `Self`, found `i64`
+
+=== code_changes_through_a_view
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn up(&mut self)
+
+    fn bad(&self) { self.up() }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+
+    fn up(&mut self) {}
+}
+
+fn main() {}
+//> main.kr:8:21 cannot call `.up()` through a read-only `&` borrow
+
+=== code_makes_a_self
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn bad() -> Self { return Self(n: 1) }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn main() {}
+//> main.kr:6:31 a `Self` can't be made here
+
+=== wrong_impl_of_one_with_code
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+
+    fn twice(&self) -> int { return 2 }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+
+    fn twice(&self) -> str { return str("a") }
+}
+
+fn main() {}
+//> main.kr:16:24 `twice` doesn't fit the trait `Shape`: it gives `str`, but the trait says `i64`
+
+=== another_self
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn two[T: Shape, U: Shape](a: &T) -> T { return U.make(1) }
+
+fn main() {}
+//> main.kr:15:49 type mismatch: expected `T`, found `U`
+
+=== self_outside
+trait Shape {
+    fn area(&self) -> int
+
+    fn make(n: int) -> Self
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn make(n: int) -> Self { return Self(n: n) }
+}
+
+fn out(x: Self) {}
+
+fn main() {}
+//> main.kr:15:11 `Self` only stands for a type in a trait or an `impl`
+
+=== missing_one_without_code
+trait Shape {
+    fn area(&self) -> int
+
+    fn twice(&self) -> int { return self.area() * 2 }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {}
+
+fn main() {}
+//> main.kr:9:1 `area` of the trait `Shape` is missing in this `impl`
+
+=== called_without_the_trait
+trait A {
+    fn go(&self) -> int { return 1 }
+}
+
+struct Sq { n: int }
+
+fn main() { print(Sq(n: 1).go()) }
+//> main.kr:7:28 `Sq` has no method `go`
+
+=== kept_returned
+trait Read {
+    fn read(t: &str) -> Self from t
+
+    fn size(&self) -> int
+}
+
+struct Line { t: &str }
+
+impl Read for Line {
+    fn read(t: &str) -> Self from t { return Self(t: t) }
+
+    fn size(&self) -> int { return self.t.len() as int }
+}
+
+impl Read for int {
+    fn read(t: &str) -> Self from t { return t.len() as int }
+
+    fn size(&self) -> int { return *self }
+}
+
+fn one[T: Read](n: int) -> T {
+    let line = f"line {n}"
+    let made: T = T.read(&line)
+    return made
+}
+
+fn main() {}
+//> main.kr:24:12 cannot return a borrow of local variable `line`
+
+=== kept_in_an_optional
+trait Read {
+    fn read(t: &str) -> Self from t
+
+    fn size(&self) -> int
+}
+
+struct Line { t: &str }
+
+impl Read for Line {
+    fn read(t: &str) -> Self from t { return Self(t: t) }
+
+    fn size(&self) -> int { return self.t.len() as int }
+}
+
+impl Read for int {
+    fn read(t: &str) -> Self from t { return t.len() as int }
+
+    fn size(&self) -> int { return *self }
+}
+
+fn last[T: Read](n: int) -> int {
+    let mut last: T? = none
+    for i in 0..n {
+        let line = f"line {i}"
+        last = T.read(&line)
+    }
+    if let one = &last { return one.size() }
+    return 0
+}
+
+fn main() {}
+//> main.kr:25:16 cannot assign a shorter-lived borrow into `last`
+
+=== kept_while_changed
+trait Read {
+    fn read(t: &str) -> Self from t
+
+    fn size(&self) -> int
+}
+
+struct Line { t: &str }
+
+impl Read for Line {
+    fn read(t: &str) -> Self from t { return Self(t: t) }
+
+    fn size(&self) -> int { return self.t.len() as int }
+}
+
+impl Read for int {
+    fn read(t: &str) -> Self from t { return t.len() as int }
+
+    fn size(&self) -> int { return *self }
+}
+
+fn change[T: Read](n: int) -> int {
+    let mut line = f"line {n}"
+    let made: T = T.read(&line)
+    line.push_str("!")
+    return made.size()
+}
+
+fn main() {}
+//> main.kr:24:5 cannot mutably borrow `line` while it is borrowed

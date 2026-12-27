@@ -1,0 +1,420 @@
+=== self_everywhere
+trait Make {
+    fn make(n: int) -> Self
+
+    fn closer(&self, other: &Self) -> bool
+
+    fn parse(t: &str) -> Self fails str
+
+    fn some(n: int) -> Self?
+
+    fn many(n: int) -> [Self]
+}
+
+struct Sq { n: int }
+
+impl Make for Sq {
+    fn make(n: int) -> Self { return Self(n: n) }
+
+    fn closer(&self, other: &Self) -> bool { return self.n < other.n }
+
+    fn parse(t: &str) -> Self fails str {
+        if t.len() == 0 { fail str("empty") }
+        return Self.make(t.len() as int)
+    }
+
+    fn some(n: int) -> Self? { return n > 0 ? Sq(n: n) : none }
+
+    fn many(n: int) -> [Self] {
+        let mut out: [Self] = []
+        for i in 0..n { out.push(Self.make(i)) }
+        return out
+    }
+}
+
+impl Make for int {
+    fn make(n: int) -> int { return n }
+
+    fn closer(&self, other: &int) -> bool { return *self < *other }
+
+    fn parse(t: &str) -> int fails str { return t.parse_int() else { fail str("no number") } }
+
+    fn some(n: int) -> int? { return n }
+
+    fn many(n: int) -> [int] { return [n, n] }
+}
+
+fn first[T: Make](n: int) -> T { return T.make(n) }
+
+fn all[T: Make](texts: &[str]) -> [T] {
+    let mut out: [T] = []
+    for t in texts {
+        let one: T = T.parse(t) else { continue }
+        out.push(one)
+    }
+    return out
+}
+
+fn smallest[T: Make](all: &[T]) -> usize {
+    let mut at: usize = 0
+    for i in 1..all.len() {
+        if all[i].closer(&all[at]) { at = i }
+    }
+    return at
+}
+
+fn main() {
+    let a: Sq = first(3)
+    print(a.n, first[int](4), Sq.make(5).n, int.make(6))
+    let xs: [Sq] = all(&[str("abc"), str(""), str("a")])
+    let ys = all[int](&[str("7"), str("x"), str("5")])
+    print(xs.len(), smallest(&xs), ys, smallest(&ys))
+    if let s = Sq.some(2) { print(s.n) }
+    print(Sq.many(3).len(), int.many(1), int.some(8))
+}
+//> 3 4 5 6
+//> 2 1 [7, 5] 1
+//> 2
+//> 3 [1, 1] 8
+
+=== functions_with_code
+trait Shape {
+    fn area(&self) -> int
+
+    fn grow(&mut self, by: int)
+
+    fn twice(&self) -> int { return self.area() * 2 }
+
+    fn four(&self) -> int { return self.twice() + Shape.twice(self) }
+
+    fn grow_twice(&mut self) -> int {
+        self.grow(1)
+        self.grow(1)
+        return self.four()
+    }
+
+    fn largest(all: &[Self]) -> int {
+        let mut best = 0
+        for one in all { best = best.max(one.twice()) }
+        return best
+    }
+
+    fn done(self) -> int {
+        let me = self
+        return me.area() + 1000
+    }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n * self.n }
+
+    fn grow(&mut self, by: int) { self.n += by }
+}
+
+struct Odd {
+    n: int
+
+    fn twice(&self) -> int { return -1 }
+}
+
+impl Shape for Odd {
+    fn area(&self) -> int { return self.n }
+
+    fn grow(&mut self, by: int) { self.n += by }
+
+    fn done(self) -> int { return 7 }
+}
+
+struct Pair[T] {
+    a: T
+    b: T
+}
+
+impl Shape for Pair[T: Shape] {
+    fn area(&self) -> int { return self.a.area() + self.b.twice() }
+
+    fn grow(&mut self, by: int) {
+        self.a.grow(by)
+        self.b.grow(by)
+    }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+
+    fn grow(&mut self, by: int) { *self += by }
+}
+
+fn show[T: Shape](x: &mut T) -> str { return f"{x.twice()} {x.grow_twice()} {x.four()}" }
+
+fn main() {
+    let mut a = Sq(n: 2)
+    let mut b = Odd(n: 3)
+    let mut p = Pair(a: 1, b: Sq(n: 2).n)
+    let mut n = 5
+    print(show(&mut a), show(&mut b), show(&mut p), show(&mut n))
+    print(a.twice(), b.twice(), p.four(), 3.twice(), Shape.twice(&a))
+    print(Sq.largest(&[Sq(n: 1), Sq(n: 3)]), int.largest(&[4, 2]), Odd.largest(&[]))
+    print(a.done(), b.done(), p.done(), 1.done())
+}
+//> 8 64 64 -1 -2 -2 10 44 44 10 28 28
+//> 32 -1 44 6 32
+//> 18 8 0
+//> 1016 7 1011 1001
+
+=== own_function_with_another_signature
+trait Shape {
+    fn area(&self) -> int
+
+    fn twice(&self) -> int { return self.area() * 2 }
+}
+
+struct Odd {
+    n: int
+
+    fn twice(&self) -> str { return str("own") }
+}
+
+impl Shape for Odd {
+    fn area(&self) -> int { return self.n }
+}
+
+fn show[T: Shape](x: &T) -> int { return x.twice() }
+
+fn main() {
+    let o = Odd(n: 4)
+    print(o.twice(), show(&o), Shape.twice(&o))
+}
+//> own 8 8
+
+=== closing_and_moving_in_code
+trait Work {
+    fn name(&self) -> str
+
+    fn run(self) -> int {
+        print("runs", self.name())
+        return self.finish()
+    }
+
+    fn finish(self) -> int {
+        print("finishes", self.name())
+        return 1
+    }
+
+    fn swap(&mut self from other, other: Self) -> Self { return replace(self, other) }
+}
+
+struct Job {
+    n: int
+
+    auto fn close(self) { print("closes", self.n) }
+}
+
+impl Work for Job {
+    fn name(&self) -> str { return f"job {self.n}" }
+}
+
+fn main() {
+    print(Job(n: 1).run())
+    let mut a = Job(n: 2)
+    let old = a.swap(Job(n: 3))
+    print(a.name(), old.name())
+}
+//> runs job 1
+//> finishes job 1
+//> closes 1
+//> 1
+//> job 3 job 2
+//> closes 2
+//> closes 3
+
+=== a_result_that_keeps_nothing
+trait Read {
+    fn read(t: &str) -> Self
+}
+
+struct Own { t: str }
+
+impl Read for Own {
+    fn read(t: &str) -> Own { return Own(t: t.copy()) }
+}
+
+fn all[T: Read](n: int) -> [T] {
+    let mut out: [T] = []
+    for i in 0..n {
+        let line = f"line {i}"
+        out.push(T.read(&line))
+    }
+    return out
+}
+
+fn main() {
+    let xs: [Own] = all(2)
+    print(xs[1].t)
+}
+//> line 1
+
+=== a_trait_that_says_what_is_kept
+trait Read {
+    fn read(t: &str) -> Self from t
+
+    fn len(&self) -> usize
+}
+
+struct View { t: &str }
+
+impl Read for View {
+    fn read(t: &str) -> View { return View(t: t) }
+
+    fn len(&self) -> usize { return self.t.len() }
+}
+
+fn one[T: Read](t: &str) -> T from t { return T.read(t) }
+
+fn main() {
+    let s = str("heap text")
+    let v: View = one(&s)
+    print(v.t, v.len())
+}
+//> heap text 9
+
+=== type_parameters_of_a_function
+trait Sink {
+    fn put(&mut self, t: &str)
+}
+
+struct Buf { t: str }
+
+impl Sink for Buf {
+    fn put(&mut self, t: &str) { self.t.push_str(t) }
+}
+
+struct Count { n: int }
+
+impl Sink for Count {
+    fn put(&mut self, t: &str) { self.n += t.len() as int }
+}
+
+trait Write {
+    fn write_to[W: Sink](&self, out: &mut W)
+
+    fn twice_to[W: Sink](&self, out: &mut W) {
+        self.write_to(out)
+        self.write_to(out)
+    }
+}
+
+impl Write for int {
+    fn write_to[W: Sink](&self, out: &mut W) { out.put(&f"<{*self}>") }
+}
+
+fn all[T: Write, W: Sink](xs: &[T], out: &mut W) {
+    for x in xs { x.write_to(out) }
+    for x in xs { x.twice_to(out) }
+}
+
+fn main() {
+    let mut b = Buf(t: str(""))
+    let mut c = Count(n: 0)
+    all(&[1, 22], &mut b)
+    all(&[1, 22], &mut c)
+    print(b.t, c.n)
+}
+//> <1><22><1><1><22><22> 21
+
+=== kept_as_long_as_it_can
+trait Read {
+    fn read(t: &str) -> Self from t
+
+    fn size(&self) -> int
+}
+
+struct Line { t: &str }
+
+impl Read for Line {
+    fn read(t: &str) -> Self from t { return Self(t: t) }
+
+    fn size(&self) -> int { return self.t.len() as int }
+}
+
+impl Read for int {
+    fn read(t: &str) -> Self from t { return t.len() as int }
+
+    fn size(&self) -> int { return *self }
+}
+
+fn read_it[T: Read](t: &str) -> T from t { return T.read(t) }
+
+fn fixed[T: Read]() -> T { return T.read("fixed") }
+
+fn all[T: Read](lines: &[str]) -> [T] from lines {
+    let mut out: [T] = []
+    for line in lines { out.push(T.read(line)) }
+    return out
+}
+
+fn sizes[T: Read](n: int, first: &T) -> int {
+    let mut sum = first.size()
+    for i in 0..n {
+        let mut line = f"line {i}"
+        let one: T = T.read(&line)
+        sum += one.size()
+        line.push_str("!")
+        let other: T = T.read(&line)
+        sum += other.size()
+    }
+    return sum
+}
+
+fn main() {
+    let lines = [str("a"), str("bc"), str("def")]
+    let found: [Line] = all(&lines)
+    for one in &found { print(one.t, one.size()) }
+    let numbers: [int] = all(&lines)
+    print(numbers, sizes(3, &found[0]), sizes(2, &numbers[2]))
+    let one: Line = read_it(&lines[1])
+    let other: Line = fixed()
+    print(one.t, other.t)
+}
+//> a 1
+//> bc 2
+//> def 3
+//> [1, 2, 3] 40 29
+//> bc fixed
+
+=== made_from_a_text_that_goes_away
+trait Parse {
+    fn parse(t: &str) -> Self
+
+    fn joined(self, other: Self) -> Self
+}
+
+impl Parse for int {
+    fn parse(t: &str) -> Self { return t.len() as int }
+
+    fn joined(self, other: Self) -> Self { return self + other }
+}
+
+impl Parse for str {
+    fn parse(t: &str) -> Self { return str(t) }
+
+    fn joined(self, other: Self) -> Self { return f"{self}{other}" }
+}
+
+fn total[T: Parse](n: int) -> T {
+    let mut out: T = T.parse("start ")
+    for i in 0..n {
+        let line = f"line {i} "
+        out = out.joined(T.parse(&line))
+    }
+    return out
+}
+
+fn main() {
+    let n: int = total(2)
+    let s: str = total(2)
+    print(n, s)
+}
+//> 20 start line 0 line 1 

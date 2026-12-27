@@ -26,6 +26,9 @@ pub(super) struct Traits<'p> {
     /// The functions with a mistake after a `from`, as `Circle.name` and `Shape.name`. What they borrow from isn't
     /// known then.
     pub(super) wrong_from: HashSet<String>,
+    /// The functions of an `impl` whose trait has a `from` for them. They can repeat it, also if the type can't hold a
+    /// borrow: `fn read(text: &str) -> Self from text` for `int`.
+    pub(super) repeated_from: HashSet<Span>,
 }
 
 /// What a trait or an `impl` says about one of its functions, where the two differ.
@@ -249,7 +252,10 @@ impl<'p> ProgramChecker<'p> {
         let mut functions = HashMap::new();
         for f in &i.functions {
             let name = crate::names::without_impl(&f.name.name);
-            if t.functions.iter().any(|of| of.name.name == name) {
+            if let Some(of) = t.functions.iter().find(|of| of.name.name == name) {
+                if !of.return_from.is_empty() || !of.error_from.is_empty() {
+                    self.traits.repeated_from.insert(f.span);
+                }
                 functions.entry(name.to_string()).or_insert_with(|| f.name.name.clone());
                 self.declare_fn(f, &i.type_params, seen_fns);
             } else {
@@ -430,7 +436,9 @@ impl<'p> ProgramChecker<'p> {
             let is_own = stored == name;
             let own = self.own_function(owner, name, i);
             let fits = own.and_then(|_| self.compare(f, of_trait, owner, name, i));
-            if *stored == name_in_trait(of_trait, name) && f.has_body() {
+            let written = i.functions.iter().find(|of| of.name.name == *stored);
+            // An `impl` in the module of the trait has its functions under the same name.
+            if *stored == name_in_trait(of_trait, name) && f.has_body() && written.is_none() {
                 continue;
             }
             if is_own {
@@ -451,7 +459,6 @@ impl<'p> ProgramChecker<'p> {
                 }
                 continue;
             }
-            let written = i.functions.iter().find(|of| of.name.name == *stored);
             let at = written.map_or(i.head(), |f| f.name.span);
             if let (Some(own), Some(None)) = (own, fits) {
                 let message = format!("`{owner}` already has a function `{name}` that fits the trait `{of_trait}`");

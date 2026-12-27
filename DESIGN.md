@@ -458,13 +458,9 @@ trait Record {
 
     fn is_before(&self, other: &Self) -> bool
 
-    fn latest(all: [Self]) -> Self? {
-        let mut rest = all
-        let mut best = rest.pop() else return none
-        for one in rest {
-            if best.is_before(&one) { best = one }
-        }
-        return best
+    fn later(self, other: Self) -> Self {
+        if self.is_before(&other) { return other }
+        return self
     }
 }
 
@@ -472,16 +468,17 @@ struct Entry { day: int }
 
 impl Record for Entry {
     fn parse(line: &str) -> Self fails str {
-        return Self(day: line.parse_int() else fail f"not a day: {line}")
+        let day = line.parse_int() else { fail f"not a day: {line}" }
+        return Self(day: day)
     }
 
     fn is_before(&self, other: &Self) -> bool { return self.day < other.day }
 }
 
-fn read_all[T: Record](lines: &[str]) -> [T] fails str {
-    let mut all: [T] = []
-    for line in lines { all.push(try T.parse(line)) }
-    return all
+fn latest[T: Record](first: T, lines: &[str]) -> T fails str {
+    let mut found = first
+    for line in lines { found = found.later(try T.parse(line)) }
+    return found
 }
 ```
 

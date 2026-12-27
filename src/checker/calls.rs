@@ -802,6 +802,8 @@ impl<'a> FnChecker<'a> {
         }
         let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
+        self.note_lent(sig, Gives::Result, &ok.borrows, span);
+        self.note_lent(sig, Gives::Error, &err.borrows, span);
 
         ExprInfo {
             ty: ret_ty,

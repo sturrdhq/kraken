@@ -16,6 +16,17 @@ use crate::types::{HasTrait, ImplDef, Limit};
 /// The codes of mistakes that say nothing about the limits, although the message has a `T` in it.
 const NOT_ABOUT_LIMITS: &[&str] = &["cannot-format", "map-key-type", "type-size"];
 
+/// The mistakes where something is still used after the data it points into.
+const TOO_SHORT: &[&str] = &[
+    "block-borrows-local",
+    "borrow-conflict",
+    "borrow-out-of-lock",
+    "fail-borrows-local",
+    "return-local-borrow",
+    "short-lived-store",
+    "try-borrows-local",
+];
+
 /// The mistakes that are certain if every type parameter of a function has a limit. Without one, `T` could be a type
 /// that can be copied, a pointer, or one with another function of that name.
 const CERTAIN_WITH_LIMITS: &[&str] = &[
@@ -201,12 +212,16 @@ impl<'p> ProgramChecker<'p> {
         found
     }
 
-    /// Takes the mistakes after `before` where a function of a trait stores a borrow for too long. The plain stand-in
-    /// holds no borrow, so only the other one shows them.
-    pub(super) fn take_stored_by_limits(&self, before: usize) -> Vec<Diagnostic> {
+    /// Takes the mistakes after `before` where something that a function of a trait stores or gives points into data that
+    /// is gone too early. The plain stand-in holds no borrow, so only the other one shows them.
+    pub(super) fn take_stored_by_limits(&mut self, before: usize) -> Vec<Diagnostic> {
+        let lent = std::mem::take(&mut self.lent_by_limits);
         let is_by_limit = |d: &&Diagnostic| {
             let called = d.message.split('`').nth(1).and_then(|name| name.split_once('.'));
-            d.code == Some("short-lived-store") && called.is_some_and(|(of, _)| self.registry.limited.contains(of))
+            let stores = called.is_some_and(|(of, _)| self.registry.limited.contains(of));
+            let is_lent = lent.contains(&d.span) || d.labels.iter().any(|label| lent.contains(&label.span));
+            let code = d.code.unwrap_or_default();
+            code == "short-lived-store" && stores || TOO_SHORT.contains(&code) && is_lent
         };
         self.diagnostics[before..].iter().filter(is_by_limit).cloned().collect()
     }
@@ -334,6 +349,16 @@ pub(super) fn lacks_trait(
 }
 
 impl FnChecker<'_> {
+    /// Notes that a call at `span` gives something that points into `borrows`, if the limits alone say so.
+    pub(super) fn note_lent(&mut self, sig: &FnSig, what: Gives, borrows: &[BorrowEntry], span: Span) {
+        let by_limit = || sig.name.split_once('.').is_some_and(|(of, _)| self.registry.limited.contains(of));
+        if self.registry.limited.is_empty() || borrows.is_empty() || sig.gives_held.contains(&what) || !by_limit() {
+            return;
+        }
+        let into = borrows.iter().map(|borrow| self.vars[borrow.target].decl_span);
+        self.findings.lent_by_limits.extend(into.chain([span]).filter(|span| *span != Span::default()));
+    }
+
     /// False if the types `args` don't have the traits that `template` needs, which is reported then. The first
     /// `skip` of them were checked elsewhere.
     pub(super) fn fits_limits(&mut self, template: &str, args: &[Type], skip: usize, at: Span) -> bool {
