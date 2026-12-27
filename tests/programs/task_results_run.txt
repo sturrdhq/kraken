@@ -280,3 +280,24 @@ fn main() {
 }
 //> 1200
 //> []
+
+=== a_value_that_looks_at_the_error_itself
+import "std/sync"
+fn save() fails str { fail str("full") }
+struct Job {
+    task: (sync.Task[void fails str])?
+    auto fn close(mut self) {
+        let task = self.task.take() else { return }
+        task.wait() else err {
+            print("lost:", err)
+            return
+        }
+    }
+}
+fn job() -> Job { return Job(task: sync.spawn(save)) }
+fn main() {
+    job()
+    print("end")
+}
+//> lost: full
+//> end

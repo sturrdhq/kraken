@@ -2879,6 +2879,30 @@ impl TypeRegistry {
         (template == TASK).then(|| &args[0])
     }
 
+    /// The error that a task in a value of the type `ty` can fail with, if that would get lost with the value. A type
+    /// with a `close` of its own can look at it there.
+    pub fn error_of_task_in<'t>(&'t self, ty: &'t Type) -> Option<&'t Type> {
+        let mut seen = HashSet::new();
+        let mut parts = vec![ty];
+        while let Some(ty) = parts.pop() {
+            match (ty, self.result_of_task(ty)) {
+                (_, Some(Type::Fallible { err, .. })) => return Some(err),
+                (_, Some(result)) => parts.push(result),
+                (Type::List(item) | Type::Array(item, _) | Type::Optional(item), _) => parts.push(item),
+                (Type::Map(key, value), _) => parts.extend([&**key, &**value]),
+                (Type::Struct(name), _) if !self.closes_itself(name) && seen.insert(name) => {
+                    parts.extend(self.structs.get(name).into_iter().flat_map(|def| &def.fields).map(|(_, ty, _)| ty));
+                }
+                (Type::Enum(name), _) if seen.insert(name) => {
+                    let variants = self.enums.get(name).into_iter().flat_map(|def| &def.variants);
+                    parts.extend(variants.flat_map(|variant| &variant.fields).map(|(_, ty, _)| ty));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn named(ty: &Type) -> Option<&str> {
         let mut base = ty;
         while let Type::Ref { inner, .. } = base {

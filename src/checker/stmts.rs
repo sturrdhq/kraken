@@ -1189,9 +1189,9 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Reports a task that can fail, if nobody can ever see its error.
+    /// Reports a value that is thrown away, if it is or has a task that can fail. Nobody could ever see its error.
     fn reject_lost_task(&mut self, ty: &Type, span: Span) {
-        if let Some(Type::Fallible { err, .. }) = self.registry.result_of_task(ty) {
+        if let Some(err) = self.registry.error_of_task_in(ty) {
             self.report(taken::lost_error(err, span));
         }
     }
