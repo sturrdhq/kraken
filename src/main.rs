@@ -477,8 +477,8 @@ fn add(args: &[String]) {
     let project = open_project("add", ErrorFormat::Human);
     match releases::write_lock(&project) {
         Ok(changes) => {
-            for (what, names) in [("added", changes.added), ("removed", changes.removed), ("not needed, and has no tag:", changes.missing)] {
-                names.iter().for_each(|name| println!("{what} {name}"));
+            for (what, names) in [("added ", changes.added), ("removed ", changes.removed), ("", changes.missing)] {
+                names.iter().for_each(|name| println!("{what}{name}"));
             }
         }
         Err(problem) => stop_at(&problem, ErrorFormat::Human),

@@ -241,6 +241,18 @@ $ colors run src/a.kr
 $ colors run src/tools/t.kr
 62
 
+=== hidden_files_in_its_own_folder
+--- colors/kraken.toml
+library colors
+--- colors/src/.x.kr
+this is no code
+--- colors/src/._c.kr
+nor this
+--- colors/src/c.kr
+pub fn red() -> int { return 31 }
+$ colors check
+ok: src (0 structs, 0 enums, 1 function)
+
 === a_program_that_shows_the_library
 --- colors/kraken.toml
 library colors

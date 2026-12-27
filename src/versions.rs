@@ -129,7 +129,8 @@ impl Address {
             return wrong("the port in this address can't be right");
         }
         let host = host.to_ascii_lowercase();
-        // `127.0.0.1`, `0x7f000001` and `localhost` are computers in the own network.
+        // `127.0.0.1`, `0x7f000001` and `localhost` are the own computer, or one in its network. Other names can lead there
+        // too, so this is only against mistakes.
         let is_label = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !label.starts_with('-');
         let ends_well = host.rsplit_once('.').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_lowercase()));
         if !host.split('.').all(is_label) || !ends_well {

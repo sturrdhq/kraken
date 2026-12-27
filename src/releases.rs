@@ -83,7 +83,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
         if files.len() + new.len() > MAX_VERSIONS {
             return Err((any.clone(), stop(format!("this program needs more than {MAX_VERSIONS} versions of libraries"))));
         }
-        let got = at_once(&wanted, |(_, locked)| if locked.is_missing { Ok(None) } else { get(&store, locked).map(Some) });
+        let got = at_once(&wanted, |(_, locked)| if locked.is_missing { Ok(None) } else { get(&store, locked, locked.is_built).map(Some) });
         let mut all_needs = Vec::new();
         for ((release, (word, locked)), got) in new.iter().zip(&wanted).zip(got) {
             let got = got.map_err(|why| {
@@ -145,7 +145,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
 pub struct Changes {
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    /// Versions that somebody asks for, but that nobody gets, and whose tag is gone.
+    /// What to say about versions that are only read, and whose tag is gone.
     pub missing: Vec<String>,
 }
 
@@ -213,7 +213,7 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
                 open(PathBuf::from(&name), files, &release.0, &name)?;
             }
             None if is_built => return Err(failed(no_tag_for(address, &release.1, &chosen, &asked))),
-            None => changes.missing.push(name.clone()),
+            None => changes.missing.push(format!("{name} has no tag. What it needs doesn't count, so other libraries can be older than with it")),
             Some(_) => {}
         }
         if is_built && !old.iter().any(|locked| locked.is_built && locked.release() == *release) {
@@ -252,7 +252,7 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
 fn get_or_add(store: &Store, address: &Address, version: &Version, old: Option<&Locked>) -> Result<(Option<Content>, Option<Files>), String> {
     let known = old.and_then(|old| old.content.clone());
     if let Some(old) = old.filter(|old| old.content.is_some() && !old.is_missing) {
-        match get(store, old) {
+        match get(store, old, true) {
             Ok(files) => return Ok((known, Some(files))),
             Err(Refused::NoTag) => return Ok((known, None)),
             Err(Refused::Other(why)) => return Err(why),
@@ -331,8 +331,9 @@ fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R>
     found
 }
 
-/// The files of a version, from this computer or from its repository. They are always the ones that the lock says.
-fn get(store: &Store, locked: &Locked) -> Result<Files, Refused> {
+/// The files of a version, from this computer or from its repository. They are always the ones that the lock says. Only
+/// its `kraken.toml` counts if it isn't part of the program.
+fn get(store: &Store, locked: &Locked, is_built: bool) -> Result<Files, Refused> {
     let Locked { address, version, .. } = locked;
     let Some(content) = &locked.content else {
         return Err(Refused::NoTag);
@@ -342,7 +343,7 @@ fn get(store: &Store, locked: &Locked) -> Result<Files, Refused> {
         if checksum != content.checksum {
             return Err(Refused::Other(other_content(address, version)));
         }
-        if let Some(files) = store.read(&checksum).map_err(Refused::Other)? {
+        if let Some(files) = store.read(&checksum, Some(manifest::FILE).filter(|_| !is_built)).map_err(Refused::Other)? {
             return Ok(files);
         }
     }
@@ -380,13 +381,13 @@ fn other_content(address: &Address, version: &Version) -> String {
     format!("the files of {address} {version} are not the ones in `{}`. Somebody changed that file, so take it from git again", lock::FILE)
 }
 
-/// A tag that leads to another commit than before is a warning sign, so nothing here says how to go on quickly.
+/// This is a warning sign, so nothing here says how to go on quickly. Nobody knows which of the two was changed.
 pub fn moved(address: &Address, version: &Version, old: &str, new: &str) -> String {
     let (old, new) = (&old[..12], &new[..12]);
     format!(
-        "{address} {version} is not the same code as before: the tag `v{version}` led to the commit {old}, and now to {new}. A finished \
-         version should never change, so ask its author what happened. Only if you know that the new code is right, delete this version \
-         in `{}`",
+        "{address} {version} is not the code in `{0}`: the commit there is {old}, but the tag `v{version}` leads to {new}. Either its \
+         author moved the tag, which should never happen, or somebody changed `{0}`. Find out which one it was. Only if you know that \
+         the new code is right, delete this version in `{0}`",
         lock::FILE
     )
 }
@@ -412,9 +413,10 @@ pub fn download(store: &Store, address: &Address, version: &Version) -> Result<(
 
 /// Takes the files that count from a commit. All names and lengths are checked before a file is read.
 fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
-    let top = fetched.entries(None)?;
+    let unusable = |why: String| format!("{library} can't be used: {why}");
+    let top = fetched.entries(None).map_err(unusable)?;
     let find = |name: &str| top.iter().find(|entry| entry.path == name);
-    let is_wrong = |why: String| Err(format!("{library} can't be used: {why}"));
+    let is_wrong = |why: String| Err(unusable(why));
     let toml = match find(manifest::FILE) {
         Some(toml) if matches!(toml.kind, Kind::File(_)) => toml,
         Some(_) => return is_wrong(format!("`{}` is a link, and a library can't have links", manifest::FILE)),
@@ -425,7 +427,7 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
         Some(Kind::Link) => return is_wrong(format!("`{SOURCES}` is a link, and a library can't have links")),
         _ => return is_wrong(format!("it has no folder `{SOURCES}`")),
     }
-    let below = fetched.entries(Some(SOURCES))?;
+    let below = fetched.entries(Some(SOURCES)).map_err(unusable)?;
     let is_name = |part: &str| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git");
     if let Some(wrong) = below.iter().find(|entry| !entry.path.split('/').all(is_name)) {
         return is_wrong(format!("it has a file with the name `{}`", wrong.path.escape_debug()));
@@ -434,7 +436,7 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     let inside: Vec<Entry> = below.iter().map(|entry| Entry::new(entry.path[start.len()..].to_string(), entry.kind)).collect();
     let code = libraries::check_names(library, &inside).map_err(|(path, why)| {
         let path = if path.is_empty() { SOURCES.to_string() } else { format!("{start}{path}") };
-        format!("{library} can't be used: {}", why.replace(SHOWN, &path.escape_debug().to_string()))
+        unusable(why.replace(SHOWN, &path.escape_debug().to_string()))
     })?;
     // The license has to stay with the code. Everything else is left out.
     let is_license = |entry: &&Entry| {
@@ -452,7 +454,7 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
     if wanted.iter().map(length).sum::<u64>() > MAX_BYTES {
         return is_wrong(format!("it is larger than {} MB", MAX_BYTES / 1_000_000));
     }
-    let contents = fetched.read(&wanted)?;
+    let contents = fetched.read(&wanted).map_err(unusable)?;
     let files: Files = wanted.iter().map(|entry| entry.path.clone()).zip(contents).collect();
     if let Some((path, _)) = files.iter().find(|(_, content)| content.starts_with(b"version https://git-lfs.github.com/spec/")) {
         return is_wrong(format!("`{path}` is kept in another place (with git-lfs), so it isn't in the repository"));
