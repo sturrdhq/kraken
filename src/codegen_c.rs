@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
-use crate::cache;
+use crate::cache::{self, Needed};
 use crate::calls::{self, Caller, Known, Pieces, Table, functions_in, only_used};
 use crate::clang::clang;
 use crate::cpu::Cpu;
@@ -26,7 +26,7 @@ use crate::ir::{
     IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW,
 };
 use crate::kept_branches::kept_branches;
-use crate::parallel_build;
+use crate::parallel_build::{self, Mode};
 use crate::runtime::{
     KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H,
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
@@ -231,6 +231,7 @@ pub(crate) fn clang_version_string() -> Result<&'static str, String> {
 pub(crate) fn cached_sqlite_object(
     release: bool,
     extra_flags: &[&str],
+    needed: &Needed,
 ) -> Result<PathBuf, String> {
     static SQLITE_TMP_COUNT: AtomicUsize = AtomicUsize::new(0);
     let extra_flags = [if release { parallel_build::APART } else { &[] }, extra_flags].concat();
@@ -266,6 +267,7 @@ pub(crate) fn cached_sqlite_object(
     let tmp_obj = cache_dir.join(format!("sqlite3_tmp_{pid}_{seq}.o"));
 
     fs::write(&src_path, crate::runtime::sqlite::SOURCE).map_err(|e| {
+        needed.add_if_gone(&src_path);
         format!(
             "failed to write temporary SQLite source `{}`: {e}",
             src_path.display()
@@ -283,6 +285,7 @@ pub(crate) fn cached_sqlite_object(
         .arg("-o")
         .arg(&tmp_obj);
     let out = cmd.output();
+    needed.add_if_gone(&src_path);
     let _ = fs::remove_file(&src_path);
 
     let out = out.map_err(|e| {
@@ -296,6 +299,7 @@ pub(crate) fn cached_sqlite_object(
     }
 
     if let Err(err) = fs::rename(&tmp_obj, &obj_path) {
+        needed.add_if_gone(&tmp_obj);
         let _ = fs::remove_file(&tmp_obj);
         if !obj_path.is_file() {
             return Err(format!(
@@ -304,6 +308,7 @@ pub(crate) fn cached_sqlite_object(
             ));
         }
     }
+    cache::wrote(&obj_path);
     Ok(obj_path)
 }
 
@@ -337,23 +342,49 @@ pub fn compile_c(
     cpu: &Cpu,
     known: Option<Known>,
 ) -> Result<(), String> {
+    let mode = Mode { release, werror, cpu };
+    let once = |needed: &Needed| compile_c_once(c_source, out_bin, mode, c_parts, known, needed);
+    let has_library = ["SQLITE", "TLS", "COMPRESS"].iter().any(|name| c_source.contains(&format!("#define KR_STD_{name}\n")));
+    let needs_cache = has_library || !c_parts.is_empty();
+    if !needs_cache && known.is_none() {
+        return once(&Needed::default());
+    }
+    let root = match cache::folder() {
+        // Then only the list of a crash is missing.
+        Err(_) if !needs_cache => return once(&Needed::default()),
+        root => root?,
+    };
+    // Somebody who only builds small programs from now on still has the files of a large one.
+    let _tidying = cache::tidy(&root);
+    cache::again_if_gone(&root, once)
+}
+
+fn compile_c_once(
+    c_source: &str,
+    out_bin: &Path,
+    Mode { release, werror, cpu }: Mode,
+    c_parts: &CParts,
+    known: Option<Known>,
+    needed: &Needed,
+) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
     let sqlite_obj = if uses_sqlite {
-        Some(cached_sqlite_object(release, &[])?)
+        Some(cached_sqlite_object(release, &[], needed)?)
     } else {
         None
     };
     let tls_library = if parallel_build::uses_tls(c_source) {
-        Some(parallel_build::cached_tls_library(&cache::folder()?)?)
+        Some(parallel_build::cached_tls_library(&cache::folder()?, needed)?)
     } else {
         None
     };
     let compress_obj = if parallel_build::uses_compress(c_source) {
-        Some(parallel_build::cached_compress_object(&cache::folder()?)?)
+        Some(parallel_build::cached_compress_object(&cache::folder()?, needed)?)
     } else {
         None
     };
+    [&sqlite_obj, &tls_library, &compress_obj].into_iter().flatten().for_each(|path| needed.add(path));
 
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
@@ -395,7 +426,12 @@ pub fn compile_c(
     let pieces;
     let mut table = None;
     // Without a cache folder, the program still works.
-    let calls_object = known.and_then(|_| parallel_build::cached_calls_object(&cache::folder().ok()?, c_source.contains(CLEANS_UP)).ok());
+    let calls_object = known.and_then(|_| cache::folder().ok());
+    let calls_object = match calls_object.map(|root| parallel_build::cached_calls_object(&root, c_source.contains(CLEANS_UP), needed)) {
+        // Somebody has just emptied the folder, so the next run can make it.
+        Some(Err(problem)) if needed.is_one_gone() => return Err(problem),
+        made => made.and_then(Result::ok),
+    };
     if let (Some(known), Some(calls_object)) = (known, &calls_object) {
         // What the table needs is only in the object file.
         let object = temporary("o");
@@ -18799,14 +18835,14 @@ fn main() {
         let c_path = std::env::temp_dir().join(format!("kraken_netsql_{}_{id}.c", std::process::id()));
         fs::write(&c_path, &c_src).unwrap();
 
-        let fast_obj = cached_sqlite_object(true, &[]).expect("cached sqlite fast obj");
+        let fast_obj = cached_sqlite_object(true, &[], &Needed::default()).expect("cached sqlite fast obj");
         let asan_flags = &[
             "-O1",
             "-g",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=undefined",
         ];
-        let asan_obj = cached_sqlite_object(false, asan_flags).expect("cached sqlite asan obj");
+        let asan_obj = cached_sqlite_object(false, asan_flags, &Needed::default()).expect("cached sqlite asan obj");
 
         let modes: &[(&str, &[&str], &Path)] = &[
             (
