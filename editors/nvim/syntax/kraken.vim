@@ -19,7 +19,7 @@ syntax match krakenInclude /\<from\ze\s*"/
 syntax match krakenSelf /\%(\.\.\|\.\@1<!\)\@2<=\<self\>/
 syntax match krakenKeyword /\<const\ze\s\+\h\w*\s*\%(:\|==\@!\)/
 syntax match krakenKeyword /^\s*\zs\<test\ze\s*"/
-syntax match krakenStructure /\%(^\s*\%(pub\s\+\)\?\)\@<=\<trait\ze\s\+\h\w*\s*\%({\|$\)/
+syntax match krakenStructure /\%(^\s*\%(pub\s\+\)\?\)\@<=\<trait\ze\s\+\h\w*\s*\%([[{]\|$\)/
 syntax match krakenStructure /^\s*\zs\<impl\ze\s\+\h[^:=(]*\<for\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
 syntax match krakenConstantName /\%(\<\%(struct\|enum\|trait\)\s\+\)\@<!\<[A-Z][A-Z_][A-Z0-9_]*\>\%(\s*(\)\@!/

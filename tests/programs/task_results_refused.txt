@@ -243,3 +243,79 @@ fn main() {
     let t = true ? sync.spawn(work) : work()
 }
 //> branch types do not match: `std/sync.Task[void]` vs `void`
+
+=== no_text_for_the_error
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> int fails str { return try sync.spawn(plain).wait() }
+
+fn main() {}
+//> `try` error type `Plain` does not match `load`'s `fails str`
+//> write `impl Debug for Plain { fn string(&self) -> str { ... } }`, which says its text
+
+=== no_from_for_the_error
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> int fails Other { return try sync.spawn(plain).wait() }
+
+fn main() {}
+//> `try` error type `Plain` does not match `load`'s `fails Other`
+//> write `impl From[Plain] for Other { fn from(error: Plain) -> Self { ... } }`
+
+=== no_from_for_the_errors_of_a_list
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> [int] fails Other { return try sync.wait_each([sync.spawn(plain)]) }
+
+fn main() {}
+//> `try` error type `Plain` does not match `load`'s `fails Other`
+//> write `impl From[Plain] for Other { fn from(error: Plain) -> Self { ... } }`
+
+=== a_text_of_a_task_as_a_view
+import "std/sync"
+
+struct Plain { n: int }
+
+struct Other { n: int }
+
+fn plain() -> int fails Plain { fail Plain(n: 1) }
+
+fn text() -> int fails str { fail str("a") }
+
+fn view() -> int fails &str { fail "a" }
+
+fn load() -> int fails &str { return try sync.spawn(text).wait() }
+
+fn main() {}
+//> `try` error type `str` does not match `load`'s `fails &str`
+//> write `fails str`: a `&str` would point into a text that is gone

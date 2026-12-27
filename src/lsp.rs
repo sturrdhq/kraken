@@ -11843,10 +11843,12 @@ fn main() {
             assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
         }
         // Only the library itself can have a function with the name of a built-in one, or a public
-        // function that takes a pointer of C.
+        // function that takes a pointer of C. And only in `std/sync` itself, the task of a function without a
+        // result is `Task[void]` instead of `sync.Task[void]`, which the checker knows.
         let allowed = [
             "cannot redefine built-in function",
             "is `pub`, but it has a C pointer in it",
+            "`void` cannot be used as a value type",
         ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();
@@ -13257,6 +13259,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             "../tests/programs/limits_modules_run.txt"
         )));
         all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
+        all.extend(programs_in(include_str!("../tests/programs/try_run.txt")));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -13266,7 +13269,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         };
         // Names that mean something in every program can't be renamed.
         let is_built_in = |name: &str| {
-            ["self", "main", "_", "from", "void"].contains(&name)
+            ["self", "Self", "main", "_", "from", "void"].contains(&name)
                 || PRIMITIVES.contains(&name)
                 || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name)
                 || METHODS.iter().any(|m| m.name == name)
@@ -13286,7 +13289,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                         };
                         let pos = token.span.start;
                         let place = format!("{name}: {path}: {old} at {pos}");
-                        if doc.meaning_at(pos).is_none() || ["self", "main"].contains(&old.as_str())
+                        if doc.meaning_at(pos).is_none()
+                            || ["self", "Self", "main"].contains(&old.as_str())
                         {
                             let is_open =
                                 doc.analysis.unresolved.iter().any(|u| u.span.start == pos)

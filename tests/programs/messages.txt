@@ -700,6 +700,7 @@ fn main() {}
 //>   |                          ---          ^^^^^^^^^^
 //>   |                          |
 //>   |                          declared `fails i64` here
+//>   = help: handle the error here with `else err { ... }`
 
 === could be none
 struct User { age: int }
@@ -2663,3 +2664,47 @@ fn main() { print(sum() else 0) }
 //> 5 | fn sum() -> int fails str { return call(|n| try load(n)) }
 //>   |                                             ^^^^^^^^^^^
 //>   = help: handle the error with `else err { ... }`, or use a loop instead of the closure
+
+=== an error without a text of its own
+struct Late { minutes: int }
+fn train() fails Late { fail Late(minutes: 5) }
+fn travel() fails str { try train() }
+fn main() { travel() else err { print(err); return } }
+//> error: `try` error type `Late` does not match `travel`'s `fails str`
+//>  --> main.kr:3:25
+//>   |
+//> 3 | fn travel() fails str { try train() }
+//>   |                   ---   ^^^^^^^^^^^
+//>   |                   |
+//>   |                   declared `fails str` here
+//>   = help: write `impl Debug for Late { fn string(&self) -> str { ... } }`, which says its text
+
+=== an error without a from
+struct Late { minutes: int }
+struct Trouble { text: str }
+fn train() fails Late { fail Late(minutes: 5) }
+fn travel() fails Trouble { try train() }
+fn main() { travel() else err { print(err); return } }
+//> error: `try` error type `Late` does not match `travel`'s `fails Trouble`
+//>  --> main.kr:4:29
+//>   |
+//> 4 | fn travel() fails Trouble { try train() }
+//>   |                   -------   ^^^^^^^^^^^
+//>   |                   |
+//>   |                   declared `fails Trouble` here
+//>   = help: write `impl From[Late] for Trouble { fn from(error: Late) -> Self { ... } }`
+
+=== two froms for one error
+struct Late { minutes: int }
+struct Trouble { text: str }
+impl From[Late] for Trouble { fn from(error: Late) -> Self { return Trouble(text: str("a")) } }
+impl From[Late] for Trouble { fn from(error: Late) -> Self { return Trouble(text: str("b")) } }
+fn main() { print(1) }
+//> error: there are two `impl From[Late] for Trouble`
+//>  --> main.kr:4:1
+//>   |
+//> 3 | impl From[Late] for Trouble { fn from(error: Late) -> Self { return Trouble(text: str("a")) } }
+//>   | --------------------------- the first one is here
+//> 4 | impl From[Late] for Trouble { fn from(error: Late) -> Self { return Trouble(text: str("b")) } }
+//>   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+//>   = note: a type can have `From` only once for each type in brackets

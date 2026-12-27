@@ -14,7 +14,7 @@ import "std/sync"
 fn greet(name: str) { print(f"hello {name}") }
 
 fn main() {
-    sync.spawn1(greet, str("Ada"))
+    sync.spawn1(greet, "Ada")
     print(sync.wait_all(5000))
 }
 //> hello Ada
@@ -119,7 +119,7 @@ fn price(pricing: Shared[Pricing], amount: int, out: Sender[int]) {
 }
 
 fn main() {
-    let pricing = sync.shared(Pricing(currency: str("EUR"), tax: 10))
+    let pricing = sync.shared(Pricing(currency: "EUR", tax: 10))
     let prices = sync.channel[int](4)
     for amount in [50, 100, 200] {
         sync.spawn3(price, pricing.clone_handle(), amount, prices.sender.clone_handle())

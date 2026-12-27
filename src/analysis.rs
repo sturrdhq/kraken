@@ -2820,6 +2820,7 @@ impl Walker {
             self.symbols[of_self].limits = vec![id];
             // Nobody has to use it.
             self.symbols[of_self].reads = 1;
+            self.declare_type_params(&t.type_params, &TypeLimits::default(), t.span, id);
             for f in &t.functions {
                 let function = self.declare_function(f, id, &t.name.name);
                 self.symbols[function].is_pub = true;
@@ -2880,9 +2881,11 @@ impl Walker {
         }
         let ty = self.ty(&decl.ty);
         let owner = ty.fill(&types).to_string();
+        let mut written = Vec::new();
         for f in &decl.functions {
             let result = self.fn_result(f);
             let id = self.add(&f.name, Kind::Method, f.span, result);
+            written.push(id);
             self.check_case(id, false);
             self.declare_type_params(&f.type_params, &f.type_limits, f.span, id);
             self.describe_fn(id, f, &format!("{owner}.{}", f.name.name));
@@ -2913,12 +2916,17 @@ impl Walker {
                 let s = &self.symbols[id];
                 s.name == *name && s.kind == Kind::Method && s.of_trait == of
             };
+            // A type can have more than one `impl From`, so the functions of this one come first.
+            let here = written
+                .iter()
+                .find(|&&id| self.symbols[id].name == *name)
+                .copied();
             let all = match parent {
                 Some(parent) => Some(&self.symbols[parent].children),
                 None => built_in_name(&ty).and_then(|name| self.built_in.get(name)),
             };
             let find = |of| all.and_then(|all| all.iter().find(|id| is_it(id, of)).copied());
-            let found = find(of_trait).or_else(|| find(None));
+            let found = here.or_else(|| find(of_trait)).or_else(|| find(None));
             let is_given = self.with_body.contains(&wanted);
             // The function that the type has itself can be a different one. Then the trait uses its own.
             let found = found.filter(|&id| {
@@ -2974,8 +2982,11 @@ impl Walker {
     }
 
     /// Uses the name of the struct, enum or trait at the start of an `impl`. What is in the brackets after
-    /// it declares the type parameters, so that isn't a use.
+    /// a type declares the type parameters, so that isn't a use. After a trait, it is one.
     fn use_name(&mut self, ty: &TypeExpr, is_trait: bool) {
+        if let (true, TypeKind::Generic { args, .. }) = (is_trait, &ty.kind) {
+            args.iter().for_each(|arg| self.type_expr(arg));
+        }
         let name = match &ty.kind {
             TypeKind::Qualified { module, item } => {
                 let name = match &item.kind {
@@ -3440,7 +3451,13 @@ impl Walker {
             Item::Test(t) => return self.test_body(t),
             Item::Extern(block) => return block.items.iter().for_each(|item| self.item(item)),
             Item::Trait(t) => {
-                self.with_type_params(t.span, &[self_param(t)], |walker| {
+                let params: Vec<Ident> = t
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .chain([self_param(t)])
+                    .collect();
+                self.with_type_params(t.span, &params, |walker| {
                     t.functions.iter().for_each(|f| walker.function_of_trait(f));
                 });
                 return;

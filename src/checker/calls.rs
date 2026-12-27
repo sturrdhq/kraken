@@ -284,6 +284,10 @@ impl<'a> FnChecker<'a> {
             if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
                 && let ExprKind::Closure(closure) = &arg.value.kind
             {
+                if let Some(problem) = types.as_ref().and_then(|types| generics::wrong_count(fname, 1, types.len())) {
+                    self.report(Diagnostic::error(problem, callee.span).with_code("type-argument-count"));
+                    return ExprInfo::error();
+                }
                 let gives = match types.as_ref().and_then(|types| types.first()) {
                     Some(written) => Some(self.written_result(written, true)),
                     None => expected.and_then(|ty| self.registry.result_of_task(ty.in_sum())).cloned(),
@@ -726,7 +730,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         let is_enum = self.registry.enums.contains_key(name);
-        let by_trait = match self.by_trait(name, member) {
+        let by_trait = match self.which_from(name, member, args).map_or_else(|| self.by_trait(name, member), Ok) {
             Ok(found) => found,
             Err(problem) => {
                 problem.into_iter().for_each(|found| self.report(*found));
