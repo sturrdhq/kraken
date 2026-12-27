@@ -174,6 +174,18 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
     Ok(loader)
 }
 
+/// The module with the traits that belong to the language, and the names that every file knows from it. It is loaded if
+/// a file has one of these words.
+pub const LANGUAGE_MODULE: &str = "std/traits";
+pub const LANGUAGE_TRAITS: [&str; 1] = ["Debug"];
+
+/// True if `word` stands somewhere in this text by itself.
+fn has_word(text: &str, word: &str) -> bool {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let mut places = text.match_indices(word);
+    places.any(|(at, _)| !text[..at].ends_with(is_part) && !text[at + word.len()..].starts_with(is_part))
+}
+
 fn has_main(program: &Program) -> bool {
     let is_main = |item: &Item| matches!(item, Item::Fn(f) if f.name.name == "main");
     program.items.iter().any(is_main)
@@ -409,6 +421,10 @@ impl Loader<'_> {
                 let file = &mut self.project.files[i];
                 file.imports.push(found.as_ref().ok().copied());
                 file.errors.extend(found.err().map(|error| *error));
+            }
+            let text = &self.project.files[i].source.src;
+            if !self.by_path.contains_key(LANGUAGE_MODULE) && LANGUAGE_TRAITS.iter().any(|name| has_word(text, name)) {
+                self.add_std_module(LANGUAGE_MODULE.trim_start_matches("std/"));
             }
         }
     }

@@ -12,7 +12,7 @@ use std::fmt;
 use crate::ast::*;
 use crate::checker::{bracket_types, fits_several_types};
 use crate::lint::{Fix, Lint, Severity};
-use crate::modules::{LoadedFile, Project};
+use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::Span;
 use crate::types::built_in_members;
 
@@ -2529,6 +2529,7 @@ impl Walker {
                 }
             }
         }
+        self.know_language_traits(files);
         for &id in &ids {
             let shown = self.shown(id);
             let symbol = &mut self.symbols[id];
@@ -2583,10 +2584,27 @@ impl Walker {
         }
     }
 
+    /// Every file knows the traits of the language, such as `Debug`, if it has nothing else with that name.
+    fn know_language_traits(&mut self, files: &[File]) {
+        let Some(module) = self.paths.iter().position(|path| path == LANGUAGE_MODULE) else {
+            return;
+        };
+        for name in LANGUAGE_TRAITS {
+            let Some(&id) = self.modules[module].get(name) else {
+                continue;
+            };
+            for (file, imported) in files.iter().zip(&mut self.imported) {
+                if !self.modules[file.module].contains_key(name) {
+                    imported.entry(name.to_string()).or_insert(id);
+                }
+            }
+        }
+    }
+
     /// How the open file writes the name of an item.
     fn shown(&self, id: SymbolId) -> String {
         let Symbol { name, module, .. } = &self.symbols[id];
-        if *module == 0 {
+        if *module == 0 || self.paths.get(*module).is_some_and(|path| path == LANGUAGE_MODULE) {
             return name.clone();
         }
         // The open file is declared first, so its imports come before every other symbol.

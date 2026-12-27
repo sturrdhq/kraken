@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
-use crate::modules::{LoadedFile, Project};
+use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::{Diagnostic, Span};
 use crate::types::{FloatType, IntType, REPLACE};
 
@@ -54,6 +54,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         for item in c_items_in(&file.program) {
             names.add_c_item(file_idx, item);
         }
+        names.add_language_traits();
         for item in &file.program.items {
             // Only tests in the opened file belong to this compilation unit.
             if file_idx > 0 && matches!(item, Item::Test(_)) {
@@ -85,6 +86,9 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
         *text = shown_names(text, |module, name| {
             let is_built_in = module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}"));
             if is_built_in || is_c_name(module) {
+                return Some(name.to_string());
+            }
+            if module == LANGUAGE_MODULE {
                 return Some(name.to_string());
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
@@ -468,6 +472,20 @@ impl Names<'_> {
         }
     }
 
+    /// Adds the traits that every file knows, such as `Debug`. A name that the file has already comes first.
+    fn add_language_traits(&mut self) {
+        let Some(module) = self.project.modules.iter().position(|m| m.path == LANGUAGE_MODULE) else {
+            return;
+        };
+        for name in LANGUAGE_TRAITS {
+            let is_taken = self.items[self.module].contains_key(name) || self.imports.contains_key(name);
+            if let Some(found) = self.items[module].get(name).filter(|_| !is_taken) {
+                let item = Imported::Item(self.full(module, name), *found);
+                self.imports.insert(name.to_string(), (item, found.span));
+            }
+        }
+    }
+
     /// Adds a C function or struct that this file declares.
     fn add_c_item(&mut self, file: usize, item: &Item) {
         let Some((name, declared)) = declared(item) else { return };
@@ -796,6 +814,7 @@ impl Names<'_> {
         let has_it = |file: &&LoadedFile| {
             let mut imports = file.program.imports.iter().zip(&file.imports).filter(|(_, m)| **m == Some(self.module));
             file.module == self.module
+                || self.project.modules[self.module].path == LANGUAGE_MODULE
                 || imports.any(|(import, _)| match &import.kind {
                     ImportKind::Module { .. } => true,
                     ImportKind::Names { names, .. } => names.iter().any(|n| n.name.name == name),
