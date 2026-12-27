@@ -2106,9 +2106,9 @@ fn main() {
 //>   5 |     m.insert(Point(x: 1, y: 2), 3)
 //>     |       ^^^^^^ called here
 //>     |
-//>    ::: <std>/collections/btree.kr:467:27
+//>    ::: <std>/collections/btree.kr:496:27
 //>     |
-//> 467 |     while i + 8 <= len && keys[i + 7] < *key { i += 8 }
+//> 496 |     while i + 8 <= len && keys[i + 7] < *key { i += 8 }
 //>     |                           ------------------ needed here
 //>     = note: in `std/collections.search_ord[Point]` (`K` is `Point`)
 //>     = help: only numbers, `char` and text have an order, so a `BTreeMap` needs one of them as its key

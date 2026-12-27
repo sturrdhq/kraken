@@ -4,7 +4,7 @@
 //! types (`T?` and recursive enum payloads), stack-safe iterative drop/copy/eq,
 //! fast sized-free allocation, and bounds-check elision.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
@@ -100,6 +100,11 @@ enum Free {
     Byte(u64),
 }
 
+const DEQUE: &str = "std/collections::Deque";
+
+/// The type of the slots in `Deque`, see `bare_slots`.
+const RING_SLOT: &str = "std/collections::RingSlot";
+
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
     emit_c_with_overflow(module, registry, false)
@@ -112,7 +117,8 @@ pub fn emit_c_with_overflow(
     registry: &TypeRegistry,
     check_overflow: bool,
 ) -> String {
-    let mut cg = CGenerator::new(module, registry, check_overflow, false);
+    let slots = OnceCell::new();
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, false);
     cg.generate();
     cg.out
 }
@@ -124,7 +130,8 @@ pub fn emit_c_tests(
     registry: &TypeRegistry,
     check_overflow: bool,
 ) -> String {
-    let mut cg = CGenerator::new(module, registry, check_overflow, true);
+    let slots = OnceCell::new();
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, true);
     cg.generate();
     cg.out
 }
@@ -166,7 +173,8 @@ pub(crate) fn emit_c_sharded(
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
-    let mut cg = CGenerator::new(module, registry, check_overflow, test_mode);
+    let slots = OnceCell::new();
+    let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
     cg.generate_sharded(num_shards, runtime_header_prefix, tasks_shard_preamble)
 }
@@ -659,6 +667,7 @@ impl<'a> CGenerator<'a> {
     fn new(
         module: &'a IrModule,
         registry: &'a TypeRegistry,
+        slots: &'a OnceCell<Vec<IrStruct>>,
         check_overflow: bool,
         test_mode: bool,
     ) -> Self {
@@ -670,7 +679,7 @@ impl<'a> CGenerator<'a> {
         for e in &module.enums {
             enums_by_name.insert(e.name.clone(), e);
         }
-        Self {
+        let mut cg = Self {
             module,
             registry,
             checks: RefCell::default(),
@@ -718,7 +727,12 @@ impl<'a> CGenerator<'a> {
             fallible_set: HashSet::new(),
             all_value_types: Vec::new(),
             all_value_set: HashSet::new(),
+        };
+        for s in slots.get_or_init(|| cg.bare_slots()) {
+            cg.structs_by_name.insert(s.name.clone(), s);
         }
+        cg.layouts.take();
+        cg
     }
 
     fn all_functions(&self) -> impl Iterator<Item = &'a IrFunction> + use<'a> {
@@ -1997,6 +2011,89 @@ impl<'a> CGenerator<'a> {
             }
             _ => false,
         })
+    }
+
+    /// The type `RingSlot[T]` of `Deque` holds a `T?`, and `none` is an empty slot. If `none` has no place in the bytes of
+    /// `T`, it would need more room for that: an `int?` is twice as large as an `int`. But `Deque` knows from its length
+    /// which slots are empty. So such a slot is only a `T` in C, and an empty one has any bytes. A `T` that has to be
+    /// closed is left out, because closing the list goes through all slots.
+    ///
+    /// The bodies of the functions that use the field of a slot are in `emit_slot_fn`.
+    fn bare_slots(&self) -> Vec<IrStruct> {
+        let mut slots = Vec::new();
+        for s in &self.module.structs {
+            let Some((template, args)) = self.registry.instances.get(&s.name) else { continue };
+            let [item] = args.as_slice() else { continue };
+            if template == RING_SLOT && self.layout_of(item).free == 0 && !self.needs_drop(item) {
+                slots.push(IrStruct { name: s.name.clone(), fields: vec![("value".to_string(), item.clone())] });
+            }
+        }
+        slots
+    }
+
+    /// The `T` of this type, if it is a slot of `Deque` that is only a `T` in C.
+    fn bare_slot(&self, ty: &Type) -> Option<&Type> {
+        let Type::Struct(name) = ty else { return None };
+        self.registry.instances.get(name).filter(|(template, _)| template == RING_SLOT)?;
+        let (_, item) = self.structs_by_name.get(name)?.fields.first()?;
+        (*item != self.registry.structs.get(name)?.fields.first()?.1).then_some(item)
+    }
+
+    /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
+    /// large that clang makes a call out of it, and that takes more time than adding a value.
+    fn never_inline(&self, name: &str) -> &'static str {
+        let is_double = self.registry.written_from.get(name).is_some_and(|from| from == "std/collections::double");
+        if is_double { "KR_NOINLINE KR_COLD " } else { "" }
+    }
+
+    /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
+    fn emit_slot_fn(&mut self, f: &IrFunction, name: &str) -> bool {
+        let result = Self::fn_ret_type(f);
+        let slot = match (name, f.params.first().map(|(_, _, ty)| ty)) {
+            ("put_in" | "take_out" | "look_at" | "look_at_mut", Some(Type::Ref { inner, .. })) => &**inner,
+            ("open_slots", Some(Type::Ref { inner, .. })) => match &**inner {
+                Type::List(item) => &**item,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let is_bare = self.bare_slot(slot).is_some();
+        if !is_bare && name != "put_in" {
+            return false;
+        }
+        let (result_ct, first) = (self.c_type(&result), format!("v{}", f.params[0].0));
+        let body = match name {
+            "put_in" => {
+                let Type::Struct(slot) = slot else { unreachable!() };
+                let ty = &self.structs_by_name[slot].fields[0].1;
+                let (place, value) = (format!("{first}->f_value"), format!("v{}", f.params[1].0));
+                if is_bare {
+                    format!("{place} = {value};")
+                } else if is_nullable_pointer(ty) {
+                    format!("KR_EXPECTS_EMPTY({place} == NULL); {place} = {value};")
+                } else if self.is_opt_boxed(ty) {
+                    return false;
+                } else {
+                    format!("KR_EXPECTS_EMPTY(!{}); {}", self.holds(ty, &place), self.put_some(ty, &place, &value))
+                }
+            }
+            "take_out" => format!(
+                "{result_ct} _taken; {} KR_EMPTIED(&{first}->f_value, 1); return _taken;",
+                self.put_some(&result, "_taken", &format!("{first}->f_value"))
+            ),
+            "look_at" | "look_at_mut" => format!("return &{first}->f_value;"),
+            "open_slots" => {
+                let count = format!("v{}", f.params[1].0);
+                format!(
+                    "if ({first}->cap - {first}->len < {count}) kr_fatal(\"no room for the slots\");
+    KR_EMPTIED({first}->data + {first}->len, {count});
+    {first}->len += {count};"
+                )
+            }
+            _ => unreachable!(),
+        };
+        writeln!(self.out, "{} {{\n    {body}\n}}\n", self.fn_sig_string(f)).unwrap();
+        true
     }
 
     /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
@@ -6010,7 +6107,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
+        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.linkage(), c_fn_name(&f.name))
     }
 
     fn fn_decl_sig_string(&self, f: &IrFunction) -> String {
@@ -6024,7 +6121,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
+        format!("{}{}{ret_ct} {}({plist})", self.never_inline(&f.name), self.decl_linkage(), c_fn_name(&f.name))
     }
 
     /// The functions in C that this program calls. Each is a small one that calls the real one, see `c_code`.
@@ -8777,6 +8874,22 @@ impl<'a> CGenerator<'a> {
                     self.emit_print_expr("v->val", inner, true);
                 }
             }
+            // Only the values, because the other slots can have any bytes.
+            Type::Struct(name) if self.registry.instances.get(name).is_some_and(|(of, _)| of == DEQUE) => {
+                let slots = &self.structs_by_name[name].fields[0].1;
+                let Type::List(slot) = slots else { unreachable!() };
+                let Type::Struct(slot) = &**slot else { unreachable!() };
+                let value = self.structs_by_name[slot].fields[0].1.clone();
+                writeln!(
+                    self.out,
+                    "    fputc('[', stdout);\n\
+                     \x20   for (size_t i = 0; i < v->f_count; i++) {{\n\
+                     \x20       if (i > 0) fputs(\", \", stdout);"
+                )
+                .unwrap();
+                self.emit_print_expr("v->f_slots.data[(v->f_head + i) & (v->f_slots.len - 1)].f_value", &value, true);
+                writeln!(self.out, "    }}\n    fputc(']', stdout);").unwrap();
+            }
             Type::Struct(name) => {
                 writeln!(self.out, "    (void)v;").unwrap();
                 if let Some(&s) = self.structs_by_name.get(name) {
@@ -9161,6 +9274,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         if let Some(call) = in_text_h(template) {
             writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
             return true;
+        }
+        if let Some(name) = template.strip_prefix("std/collections::") {
+            let name = name.to_string();
+            return self.emit_slot_fn(f, &name);
         }
         if template == "std/json::take_copy" {
             let body = format!("KrStr made = kr_str_from_view(kr_str_as_view(v{0})); v{0}->len = 0; return made;", p(0));
