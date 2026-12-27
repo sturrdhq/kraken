@@ -3574,7 +3574,6 @@ impl Walker {
                         "`fail` only works in a function that declares `fails`",
                         word,
                     );
-                    self.help("add `fails &str` after the function's return type");
                 }
             }
             StmtKind::Break | StmtKind::Continue => {}
@@ -4433,7 +4432,6 @@ impl Walker {
                         "`try` only works in a function that declares `fails`",
                         Span::new(expr.span.start, expr.span.start + 3),
                     );
-                    self.help("handle the error here with `else err { ... }`, or add `fails` to the function");
                 }
                 match ty {
                     Ty::Fails(ok, _) => *ok,
