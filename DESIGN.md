@@ -1416,7 +1416,16 @@ fn main() {
   }
   ```
 
-  C can free the closure on any thread, and also while it runs, for example if a button takes itself away. Then it closes as soon as it is done. For this, the closure has one more owner during each call. That costs about 28 processor cycles on a Mac and 40 on a server with an AMD processor, the same as in Rust with an `Arc` that is cloned for each call. Without it, Rust needs 4 to 8 for a call, but then a closure that C frees while it runs is used after that. A closure that only computes doesn't have this owner, and a call takes 3 or 6 cycles, as in Rust. Others can't see how far it is: it doesn't wait, takes no lock, sends and prints nothing, starts no task and doesn't call C. So C must not free it on one thread while it runs on another. If C did that, it could just as well free it right before the call, as with every `void *`.
+  C can free the closure on any thread, and also while it runs, for example if a button takes itself away. Then it closes as soon as it is done. For this, the closure has one more owner during each call. Plain Rust doesn't have it, so there a closure that C frees while it runs is used after that. With an `Arc` that is cloned for each call, Rust is protected too, and costs about the same. A closure that only computes doesn't have this owner. Others can't see how far it is: it doesn't wait, takes no lock, sends and prints nothing, starts no task and doesn't call C. So C must not free it on one thread while it runs on another. If C did that, it could just as well free it right before the call, as with every `void *`.
+
+  | One call of a kept closure, processor cycles, Mac / Linux | without the owner | Kraken | Rust | Rust with an `Arc` cloned for each call |
+  | --- | --- | --- | --- | --- |
+  | only computes | 3.3 / 6.1 | 3.3 / 6.1 | 3.4 / 6.1 | 31 / 43 |
+  | calls C | 8.3 / 8.1 | 31 / 45 | 5.4 / 8.1 | 30 / 44 |
+  | takes a lock | 31 / 54 | 43 / 94 | 28 / 45 | 42 / 85 |
+  | takes a lock, in a program with tasks | 61 / 67 | 63 / 103 | 28 / 45 | 42 / 85 |
+  | could take a lock, but doesn't | 5.4 / 8.1 | 31 / 47 | 4.3 / 6.1 | 31 / 44 |
+  | the same, in a program with tasks | 13 / 15 | 31 / 49 | 4.3 / 6.1 | 31 / 44 |
 
   Without an `order.free` it is never closed, because only C knows when it is done with it. With the `?`, a call can also give `none`, and then C gets a null for all three.
 - **To take a closure back**, keep it in a variable, and give that to both functions of C: `on_event(k)`, and later `remove_event(k)`. C gets the same two addresses, also if only one of the declarations has a `.free`. Written out twice, it is two closures, and the name of a function has another address than a variable that contains this function. C owns the closure once more each time that it gets it as an `fn(..)`. It is closed when the program has let go of it, and C has freed it as often as it got it. So if `remove_event` has no `.free`, which is common, the closure is never closed after that, and its memory stays until the program ends.
