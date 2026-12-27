@@ -24,6 +24,7 @@ An import gives the module a name, or takes single things out of it. See [Import
 | [`std/math`](std-math.md) | Sine, powers, logarithms and constants such as pi |
 | [`std/random`](std-random.md) | Random numbers, and lists in a random order |
 | [`std/regex`](std-regex.md) | Finding patterns in text |
+| [`std/uuid`](std-uuid.md) | Ids that are different on all computers |
 
 ## Files and formats
 

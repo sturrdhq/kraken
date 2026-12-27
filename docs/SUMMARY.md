@@ -111,6 +111,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [math](std-math.md) — sine, powers, logarithms and constants.
 - [random](std-random.md) — random numbers.
 - [regex](std-regex.md) — patterns in text.
+- [uuid](std-uuid.md) — ids that are different everywhere.
 
 ## Files and formats
 
