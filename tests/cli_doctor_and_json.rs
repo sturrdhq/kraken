@@ -90,14 +90,18 @@ fn text<'a>(json: &'a Json, key: &str) -> &'a str {
     json.get(key).as_str().unwrap_or("none")
 }
 
-const VERSION: &str = concat!("kraken ", env!("CARGO_PKG_VERSION"));
+/// `kraken 0.2.0 (d9cdaff0, 2026-12-27)`. What is in it is tested in `tests/version.rs`.
+fn shown_version() -> String {
+    let said = Command::new(env!("CARGO_BIN_EXE_kraken")).arg("--version").output().expect("kraken runs");
+    String::from_utf8(said.stdout).expect("is text").trim_end().to_string()
+}
 
 #[test]
 fn the_version() {
     let folder = Folder::new();
     for flag in ["--version", "-V"] {
         let said = kraken(&folder.0, &[flag]);
-        assert_eq!((said.code, said.out), (Some(0), format!("{VERSION}\n")));
+        assert_eq!((said.code, said.out), (Some(0), format!("{}\n", shown_version())));
         assert_eq!(said.err, "");
     }
     let help = kraken(&folder.0, &["--help"]).out;
@@ -160,13 +164,14 @@ fn doctor_on_a_computer_with_everything() {
     assert_eq!(
         without_count(&said.out),
         format!(
-            "  ok  {VERSION}
+            "  ok  {}
   ok  clang: {version}
   ok  stdlib: N bundled modules
   ok  smoke test: compiled and ran a test program
 
 All checks passed. Ready to build and run Kraken programs.
-"
+",
+            shown_version()
         )
     );
     assert_eq!(said.code, Some(0));
@@ -181,11 +186,12 @@ fn doctor_without_clang() {
     assert_eq!(
         without_count(&said.out),
         format!(
-            "  ok  {VERSION}
+            "  ok  {}
 fail  clang: not found in PATH
   ok  stdlib: N bundled modules
 skip  smoke test: skipped because clang was not found
-{INSTALL}"
+{INSTALL}",
+            shown_version()
         )
     );
     assert_eq!(said.code, Some(1));
@@ -216,11 +222,12 @@ fn doctor_with_a_clang_that_does_not_work() {
     assert_eq!(
         without_count(&said.out),
         format!(
-            "  ok  {VERSION}
+            "  ok  {}
 fail  clang: could not run clang --version (xcrun: error: invalid active developer path)
   ok  stdlib: N bundled modules
 skip  smoke test: skipped because clang could not run
-{INSTALL}"
+{INSTALL}",
+            shown_version()
         )
     );
     assert_eq!(said.code, Some(1));
@@ -265,11 +272,12 @@ fn doctor_when_the_test_program_goes_wrong() {
         assert_eq!(
             without_count(&said.out),
             format!(
-                "  ok  {VERSION}
+                "  ok  {}
   ok  clang: clang version 18.1.3
   ok  stdlib: N bundled modules
 fail  smoke test: {problem}
-{LINKING}"
+{LINKING}",
+                shown_version()
             )
         );
         assert_eq!(said.code, Some(1));
