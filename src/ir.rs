@@ -5990,9 +5990,10 @@ impl<'a> FnLowerer<'a> {
     /// can be a closure that would be gone then while it still runs. So such a call counts as an owner.
     fn can_go_before_call(&self, callee: &Expr, args: &[CallArg]) -> bool {
         let mut names = HashSet::new();
-        in_expr(callee, &mut |node| match node {
-            Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) => _ = names.insert(name.as_str()),
-            _ => {}
+        in_expr(callee, &mut |node| {
+            if let Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) = node {
+                names.insert(name.as_str());
+            }
         });
         args.iter().any(|arg| self.can_change(&arg.value, &names))
     }
@@ -6015,9 +6016,10 @@ impl<'a> FnLowerer<'a> {
             }
             _ => {
                 let mut found = false;
-                in_expr(expr, &mut |node| match node {
-                    Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) => found |= names.contains(name.as_str()),
-                    _ => {}
+                in_expr(expr, &mut |node| {
+                    if let Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) = node {
+                        found |= names.contains(name.as_str());
+                    }
                 });
                 found
             }
