@@ -31,6 +31,7 @@ use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Checked, Fix, Lint, Severity};
 use crate::lsp_update::{self, News, Updates};
+use crate::libraries::{self, Words};
 use crate::manifest::{self, Problem};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -562,7 +563,18 @@ fn manifest_problems(folder: &Path) -> Vec<Json> {
     };
     let uri = uri_of(&folder.join(MANIFEST));
     match manifest::load(folder.to_path_buf()) {
-        Ok(_) => Vec::new(),
+        Ok(project) => {
+            let own = if project.entry.is_none() { libraries::check(&project).err() } else { None };
+            let in_library = || libraries::of(&project).err();
+            let Some((word, problem_there)) = own.map(|problem| (String::new(), problem)).or_else(in_library) else {
+                return Vec::new();
+            };
+            // The mistake is in another file, so this only says where.
+            let src = fs::read_to_string(folder.join(MANIFEST)).unwrap_or_default();
+            let line = project.dependencies.iter().find(|one| one.name == word).map(|one| one.span);
+            let mistake = Diagnostic::error(problem_there.message(), line.unwrap_or(Span::new(0, 0)));
+            vec![problem(&Text::new(uri, src, 0), mistake)]
+        }
         Err(Problem::InManifest(project, mistakes)) => {
             let text = Text::new(uri, project.files[0].source.src.clone(), 0);
             mistakes.into_iter().map(|m| problem(&text, m)).collect()
@@ -784,7 +796,13 @@ impl Server {
             let path = path_of(uri).map(|path| real_path(&path));
             path.is_some_and(|path| folders.iter().any(|folder| path.starts_with(folder)))
         };
-        let inside: Vec<String> = self.docs.keys().filter(is_inside).cloned().collect();
+        let has_changed = |library: &libraries::Library| folders.contains(&real_path(&library.folder));
+        let uses_library = |doc: &Doc| {
+            let mut projects = doc.project.iter();
+            projects.any(|project| project.library_problem.is_some() || project.libraries.iter().any(has_changed))
+        };
+        let changed = self.docs.iter().filter(|(uri, doc)| is_inside(uri) || uses_library(doc));
+        let inside: Vec<String> = changed.map(|(uri, _)| uri.clone()).collect();
         let mut sent = self.check_manifests();
         if !inside.is_empty() || !sent.is_empty() {
             sent.extend(self.ask_for_buttons());
@@ -847,7 +865,8 @@ impl Server {
     fn check_others_later(&mut self, uri: &str, path: &Path, any: bool) {
         let uses = |doc: &Doc| {
             doc.project.as_ref().is_some_and(|project| {
-                (any && path.starts_with(&project.top))
+                let mut folders = project.libraries.iter().map(|library| &library.folder).chain([&project.top]);
+                (any && folders.any(|folder| path.starts_with(folder)))
                     || project.files.iter().any(|file| file.path == path)
             })
         };
@@ -918,7 +937,7 @@ impl Server {
                     continue;
                 }
                 let text = Text::new(self.open.address(&path), file.source.src, file.start);
-                let module = &project.modules[file.module].path;
+                let module = project.modules[file.module].shown();
                 found.extend(names.map(|d| d.entry(&text, module)));
             }
         }
@@ -2305,23 +2324,24 @@ impl Doc {
         // Each module with its place in the project and its files. A module of the standard library that
         // the project doesn't use yet has no place.
         let modules = project.modules.iter().enumerate().skip(1);
-        let modules = modules.map(|(i, module)| {
+        let modules = modules.filter_map(|(i, module)| {
             let files = module
                 .files
                 .iter()
                 .map(|&file| &project.files[file].program);
-            (&module.path[..], Some(i), files.collect::<Vec<_>>())
+            // A library behind another one has no path here.
+            Some((project.import_path(0, i)?, Some(i), files.collect::<Vec<_>>()))
         });
         let mut found: Vec<_> = modules
-            .filter(|(path, ..)| *path != "main" && path.split('/').all(is_module_name))
+            .filter(|(path, ..)| path != "main" && path.split('/').all(is_module_name))
             .collect();
         for module in library_modules() {
             if !found.iter().any(|(path, ..)| *path == module.path) {
-                found.push((&module.path, None, module.programs.iter().collect()));
+                found.push((module.path.clone(), None, module.programs.iter().collect()));
             }
         }
         // The modules of the program come first.
-        found.sort_unstable_by_key(|(path, ..)| (path.starts_with("std/"), *path));
+        found.sort_unstable_by(|(a, ..), (b, ..)| (a.starts_with("std/"), a).cmp(&(b.starts_with("std/"), b)));
         let is_free =
             |module: Option<usize>| !module.is_some_and(|i| lint::leads_back(&project, i));
         // Something with this name is already there, such as a function where a type is needed.
@@ -2336,10 +2356,10 @@ impl Doc {
                 |files: &[&Program]| member.is_none_or(|item| has(files, item, is_type_member));
             let is_called = |path: &str| path.rsplit('/').next() == Some(name);
             let found = found.iter().filter(|(path, ..)| is_called(path));
-            for &(path, ..) in found.filter(|(_, i, files)| is_it(files) && is_free(*i)) {
+            for (path, ..) in found.filter(|(_, i, files)| is_it(files) && is_free(*i)) {
                 let mut imports = self.program.imports.iter();
                 let alias = imports.find_map(|import| match &import.kind {
-                    ImportKind::Module { alias } if import.path.name == path => alias.as_ref(),
+                    ImportKind::Module { alias } if import.path.name == *path => alias.as_ref(),
                     _ => None,
                 });
                 if let Some(alias) = alias {
@@ -2361,7 +2381,7 @@ impl Doc {
         let declared = lint.labels.iter().find(|l| l.span != lint.span)?;
         let module = project.file_at(declared.span.start).module;
         let mut ways = Vec::new();
-        self.import_item(&project.modules[module].path, name, lint.span, &mut ways);
+        self.import_item(&project.import_path(0, module)?, name, lint.span, &mut ways);
         Some(ways)
     }
 
@@ -2441,8 +2461,9 @@ impl Doc {
 
     /// The place of a module in the lists of the program, by how an import writes it.
     fn module_called(&self, path: &str) -> Option<usize> {
-        let modules = &self.project.as_ref()?.modules;
-        modules.iter().position(|module| module.path == path)
+        let project = self.project.as_ref()?;
+        let by_path = project.modules.iter().position(|module| module.path == path);
+        by_path.or_else(|| (0..project.modules.len()).find(|&i| project.import_path(0, i).as_deref() == Some(path)))
     }
 
     /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
@@ -2498,7 +2519,8 @@ impl Doc {
             }
             _ => return None,
         };
-        let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
+        let private: Vec<&Symbol> = (private.iter().filter(|&&id| self.library_of(id).is_none()))
+            .map(|&id| &symbols[id])
             .filter(|s| !s.is_pub && !self.is_in_library(s, open))
             .collect();
         let file = self.file_name(self.text_at(private.first()?.full.start));
@@ -2686,7 +2708,7 @@ impl Doc {
             return Vec::new().into();
         };
         let project = project_folder(&path).and_then(|folder| manifest::load(folder).ok());
-        let project = project.filter(|project| project.entry == path);
+        let project = project.filter(|project| project.entry.as_ref() == Some(&path));
         let project = project.map(|project| uri_of(&project.root));
         let button = |span: Span, title: &str, command: &str, name: Option<&str>| {
             let uri = self.text.uri.as_str();
@@ -2758,7 +2780,7 @@ impl Doc {
     fn hierarchy_item(&self, id: SymbolId) -> Json {
         let symbol = &self.analysis.symbols[id];
         let kind = if symbol.kind == Kind::Method { 6 } else { 12 };
-        let module = |project: &Project| project.modules[symbol.module].path.clone();
+        let module = |project: &Project| project.modules[symbol.module].shown().to_string();
         let module = self.project.as_ref().map(module).unwrap_or_default();
         Json::obj([
             ("name", self.full_name(id).into()),
@@ -3033,6 +3055,13 @@ impl Doc {
         project.is_some_and(|project| open.library.has(&project.files[symbol.file].path))
     }
 
+    /// The library that this is a part of, if the open file only uses it.
+    fn library_of(&self, id: SymbolId) -> Option<&str> {
+        let project = self.project.as_ref()?;
+        let library = project.modules.get(self.analysis.symbols[id].module)?.library?;
+        Some(&project.libraries[library].name)
+    }
+
     /// Why the name at this place can't be changed to anything else, if that is so.
     fn fixed_name(&self, pos: usize, open: &OpenFiles) -> Option<String> {
         let id = self.meaning_at(pos)?;
@@ -3043,6 +3072,10 @@ impl Doc {
                 "`{}` is part of the standard library, so it can't be renamed",
                 symbol.name
             ));
+        }
+        if let Some(library) = self.analysis.same_function(id).into_iter().find_map(|id| self.library_of(id)) {
+            let name = &symbol.name;
+            return Some(format!("`{name}` is part of the library `{library}`, and other programs can use it too"));
         }
         let mut loops = self.analysis.loops.iter();
         let reason = if symbol.is_auto {
@@ -3240,8 +3273,9 @@ impl Doc {
         let (Some(project), Some(i)) = (project, i) else {
             return String::new();
         };
-        let path = &project.files[i + 1].path;
-        let path = path.strip_prefix(&project.top).unwrap_or(path);
+        let file = &project.files[i + 1].path;
+        let path = project.in_library(&project.files[i + 1]);
+        let path = path.unwrap_or_else(|| file.strip_prefix(&project.top).unwrap_or(file).to_path_buf());
         format!(" of {}", path.display())
     }
 
@@ -3354,7 +3388,7 @@ impl Doc {
                 &file.program,
             )
         });
-        about_module(&module.path, files)
+        about_module(module.shown(), files)
     }
 
     fn token_at(&self, pos: usize) -> Option<usize> {
@@ -4316,6 +4350,13 @@ impl Doc {
         if before.starts_with("std/") {
             return Some(Vec::new());
         }
+        // The files of a library start from its own `src`. The ones directly in there are no modules by themselves.
+        let folder = path_of(&self.text.uri).and_then(|path| project_folder(&path));
+        let own = folder.and_then(|folder| manifest::load(folder).ok());
+        let own_is_library = own.as_ref().is_some_and(|own| own.entry.is_none());
+        let (words, libraries): (Words, Vec<libraries::Library>) = own.and_then(|own| libraries::of(&own).ok()).unwrap_or_default();
+        let (word, rest) = before.split_once('/').unwrap_or((before, ""));
+        let library = words.get(word).copied().flatten().map(|library| &libraries[library]);
         let has_code = |folder: &Path| {
             let names = names_in(folder, unsaved);
             names
@@ -4323,21 +4364,26 @@ impl Doc {
                 .any(|(name, is_folder)| !is_folder && name.ends_with(".kr"))
         };
         let mut items = Vec::new();
-        let names = |project: &Project| names_in(&project.top.join(before), unsaved);
+        let folder_in = |project: &Project| match library {
+            Some(library) => library.folder.join(manifest::SOURCES).join(rest),
+            None => project.top.join(before),
+        };
+        let is_library = library.is_some() || own_is_library;
+        let names = |project: &Project| names_in(&folder_in(project), unsaved);
         let names = self
             .project
             .iter()
             .flat_map(|p| names(p).into_iter().map(move |n| (p, n)));
         for (project, (name, is_folder)) in names {
             let module = if is_folder {
-                let folder = project.top.join(before).join(&name);
+                let folder = folder_in(project).join(&name);
                 let mut inside = names_in(&folder, unsaved).into_iter();
                 let has_module = has_code(&folder)
                     || inside.any(|(name, is_folder)| is_folder && has_code(&folder.join(name)));
-                Some(name.as_str()).filter(|_| has_module && name != "target")
+                Some(name.as_str()).filter(|_| has_module && (name != "target" || is_library))
             } else {
                 name.strip_suffix(".kr")
-                    .filter(|name| before.is_empty() && *name != "main")
+                    .filter(|name| before.is_empty() && *name != "main" && !is_library)
             };
             let Some(module) = module.filter(|name| is_module_name(name)) else {
                 continue;
@@ -4352,6 +4398,7 @@ impl Doc {
         if before.is_empty() {
             let doc = "The modules of the standard library.";
             items.push(item("std", 9, "std", doc));
+            items.extend(words.keys().map(|word| item(word, 9, word, "A library in `kraken.toml`.")));
         }
         let mut seen = HashSet::new();
         items.retain(|item| seen.insert(item.get("label").to_string()));
@@ -10417,7 +10464,12 @@ fn forgotten() {}
     }
 
     fn tell(server: &mut Server, method: &str, path: &str, text: &str) -> Vec<Json> {
-        let document = Json::obj([("uri", uri(path).as_str().into()), ("text", text.into())]);
+        tell_of(server, method, &uri(path), text)
+    }
+
+    /// The same for any file, also one on the disk.
+    fn tell_of(server: &mut Server, method: &str, uri: &str, text: &str) -> Vec<Json> {
+        let document = Json::obj([("uri", uri.into()), ("text", text.into())]);
         let change = Json::obj([("text", text.into())]);
         let params = Json::obj([
             ("textDocument", document),
@@ -10444,18 +10496,28 @@ fn forgotten() {}
     fn ask_in(
         server: &mut Server,
         path: &str,
+        at: (&str, &str),
+        method: &str,
+        extra: &[(&str, &str)],
+    ) -> Json {
+        ask_of(server, &uri(path), at, method, extra)
+    }
+
+    fn ask_of(
+        server: &mut Server,
+        uri: &str,
         (after, before): (&str, &str),
         method: &str,
         extra: &[(&str, &str)],
     ) -> Json {
-        let doc = &server.docs[&uri(path)];
+        let doc = &server.docs[uri];
         let src = &doc.text.src;
         let from = src.find(after).expect(after) + after.len();
         let at = from + src[from..].find(before).expect(before);
         let mut params = vec![
             (
                 "textDocument".to_string(),
-                Json::obj([("uri", uri(path).as_str().into())]),
+                Json::obj([("uri", uri.into())]),
             ),
             ("position".to_string(), doc.text.position(at)),
         ];
@@ -10957,7 +11019,8 @@ test \"second\" {
         // Something that isn't about a place in the file.
         fs::remove_file(folder.0.join("shop/src/main.kr")).expect("removed");
         let missing = "1 cannot find default entry file `src/main.kr`\nhelp: create `src/main.kr`, or set `entry` in `[package]` inside `kraken.toml`";
-        assert_eq!(on_the_disk(server), shop(&[missing]));
+        let missing = format!("{missing}. For a library, add `kraken = \"{}\"` there", this_middle());
+        assert_eq!(on_the_disk(server), shop(&[&missing]));
         assert_eq!(
             note(server, "didClose", "shop/src/web/web.kr", ""),
             shop(&[])
@@ -10976,6 +11039,99 @@ test \"second\" {
         assert_eq!(start.get("line").as_usize(), Some(1), "{first}");
         let message = first.get("message").as_str();
         assert_eq!(message, Some("duplicate key `name`\ndefined again here"));
+    }
+
+    fn this_middle() -> String {
+        manifest::THIS_KRAKEN.rsplit_once('.').expect("has three numbers").0.to_string()
+    }
+
+    #[test]
+    fn libraries_of_a_project() {
+        let folder = Folder::new("libraries");
+        let write = |path: &str, text: &str| {
+            let path = folder.0.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, text).expect("a file");
+        };
+        let at = |path: &str| uri_of(&folder.0.join(path));
+        let library = format!("[package]\nname = \"paint\"\nversion = \"1.0.0\"\nkraken = \"{}\"\n", this_middle());
+        write("shop/kraken.toml", "[package]\nname = \"shop\"\nversion = \"1.0.0\"\n[dependencies]\ncolors = { path = \"../paint\" }\n");
+        write("shop/src/web/w.kr", "");
+        write("paint/kraken.toml", &library);
+        write("paint/src/p.kr", "import \"names\"\n// A colour.\npub struct Color { pub n: int }\npub fn red() -> Color { return Color(n: names.find()) }\nfn own() {}\n");
+        write("paint/src/names/n.kr", "pub fn find() -> int { return 1 }\n");
+        let main = "import \"colors\"\n\nfn main() {\n    let c = colors.red()\n    print(c)\n    print(names.find())\n    colors.own()\n}\n";
+        write("shop/src/main.kr", main);
+        let server = &mut Server::default();
+        let uri = &at("shop/src/main.kr");
+        let messages = |sent: &[Json]| {
+            let own = sent.iter().map(|m| m.get("params")).filter(|p| p.get("uri").as_str() == Some(uri));
+            let all = own.flat_map(|p| p.get("diagnostics").as_arr().to_vec());
+            all.map(|d| d.get("message").as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()
+        };
+        let found = messages(&tell_of(server, "didOpen", uri, main));
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("`names`") && found[1].contains("function `own` is private to \"colors\""), "{found:?}");
+        assert!(!found[1].contains("public"), "{found:?}");
+
+        // What leads to the library.
+        let mut ask = |after: &str, before: &str, method: &str, extra: &[(&str, &str)]| {
+            ask_of(server, uri, (after, before), method, extra).get("result").clone()
+        };
+        let place = ask("colors.", "red", "definition", &[]);
+        assert_eq!(place.get("uri").as_str(), Some(&at("paint/src/p.kr")[..]), "{place}");
+        let hover = ask("let ", "c =", "hover", &[]).to_string();
+        assert!(hover.contains("Color") && !hover.contains("::"), "{hover}");
+        let labels = |reply: Json| {
+            let items = reply.as_arr().iter();
+            items.filter_map(|i| i.get("label").as_str().map(String::from)).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(ask("import \"", "colors", "completion", &[])), ["web", "std", "colors"]);
+
+        // Other programs can use it too, so nothing here changes its files.
+        let refused = ask_of(server, uri, ("colors.", "red"), "rename", &[("newName", "blue")]);
+        let refused = refused.get("error").get("message").as_str().unwrap_or_default().to_string();
+        assert_eq!(refused, "`red` is part of the library `colors`, and other programs can use it too");
+
+        // Only words that lead there are suggested.
+        let doc = &server.docs[uri];
+        let only: Json = vec!["quickfix".into()].into();
+        let ways = doc.code_actions(&doc.range(Span::new(0, main.len())), &only, &server.open);
+        let ways: Vec<&str> = ways.as_arr().iter().filter_map(|way| way.get("title").as_str()).collect();
+        assert_eq!(ways, ["Import \"colors/names\""]);
+
+        let inside = main.replace("import \"colors\"", "import \"colors/\"");
+        tell_of(server, "didChange", uri, &inside);
+        let reply = ask_of(server, uri, ("colors/", "\""), "completion", &[]);
+        assert_eq!(labels(reply.get("result").clone()), ["names"]);
+        tell_of(server, "didChange", uri, main);
+
+        // A mistake in the library is shown where the project names it, and everything is checked again after it.
+        let on_the_disk = |server: &mut Server| {
+            let change = Json::obj([("uri", at("paint/kraken.toml").as_str().into())]);
+            let params = Json::obj([("changes", vec![change].into())]);
+            let mut sent = server.handle(&notification("workspace/didChangeWatchedFiles", params));
+            sent.extend(std::iter::from_fn(|| server.check_next()));
+            sent
+        };
+        write("paint/kraken.toml", &format!("{library}licence = 1\n"));
+        let sent = on_the_disk(server);
+        let there = "paint/kraken.toml:5:1: unknown key `licence` in `[package]`";
+        let toml = about_manifests(&sent);
+        assert_eq!(toml.len(), 1, "{toml:?}");
+        assert!(toml[0].0 == "shop" && toml[0].1[0].starts_with("5 ") && toml[0].1[0].ends_with(there), "{toml:?}");
+        let found = messages(&sent);
+        assert!(found[0].starts_with("the libraries of this project can't be used") && found[0].contains(there), "{found:?}");
+        write("paint/kraken.toml", &library);
+        let sent = on_the_disk(server);
+        assert_eq!(about_manifests(&sent), [("shop".to_string(), Vec::new())]);
+        assert_eq!(messages(&sent).len(), 2);
+
+        // In the library itself, all files directly in `src` are one module.
+        let own = &at("paint/src/names/n.kr");
+        tell_of(server, "didOpen", own, "import \"\"\npub fn find() -> int { return 1 }\n");
+        let reply = ask_of(server, own, ("import \"", "\""), "completion", &[]);
+        assert_eq!(labels(reply.get("result").clone()), ["std"]);
     }
 
     /// The copies of the standard library belong to no project, wherever the cache is.
