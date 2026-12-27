@@ -21,6 +21,7 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 ### Faster
 
+- Programs with 60 and more functions can run faster: a loop over a `Deque` takes a third of the time there, the same as in a small program. A second build of a large program after a small change takes much less time.
 - In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
 
 ### Repaired
