@@ -3039,7 +3039,8 @@ impl<'a> FnChecker<'a> {
 
             _ => {
                 let mut found = self.no_method(&recv.ty, method);
-                if let Some(help) = self.form_since_change(&recv.ty, object, method) {
+                let form = self.form_since_change(&recv.ty, object, method);
+                if let Some(help) = form.or_else(|| self.only_with_lock(&recv.ty, object, method)) {
                     found = found.with_help(help);
                 }
                 self.report(found);

@@ -149,9 +149,9 @@ module.exports = grammar({
         "}",
       ),
 
-    c_struct: ($) => seq("struct", field("name", $.identifier), optional($._c_fields)),
+    c_struct: ($) => seq(optional("pub"), "struct", field("name", $.identifier), optional($._c_fields)),
 
-    c_union: ($) => seq("union", field("name", $.identifier), optional($._c_fields)),
+    c_union: ($) => seq(optional("pub"), "union", field("name", $.identifier), optional($._c_fields)),
 
     // `..` says that C has more fields.
     _c_fields: ($) =>
@@ -159,10 +159,12 @@ module.exports = grammar({
 
     c_field: ($) => seq(field("name", $.identifier), ":", field("type", $._type)),
 
-    c_constant: ($) => seq("const", field("name", $.identifier), ":", field("type", $._type)),
+    c_constant: ($) =>
+      seq(optional("pub"), "const", field("name", $.identifier), ":", field("type", $._type)),
 
     c_function: ($) =>
       seq(
+        optional("pub"),
         "fn",
         field("name", $.identifier),
         field("parameters", alias($.c_parameters, $.parameters)),

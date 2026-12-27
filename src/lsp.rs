@@ -24,7 +24,7 @@ use crate::analysis::{
 use crate::ast::{
     ArrayLen, Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident,
     Import, ImportKind, Item, Program, SELF, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
-    TypeLimits,
+    TypeLimits, with_c_items,
 };
 use crate::format::{self, Comment, block_comment_end, format_lines, format_source};
 use crate::json::Json;
@@ -438,7 +438,7 @@ fn about_module<'a>(
     let mut names: Vec<&str> = Vec::new();
     let mut doc = String::new();
     for (name, text, program) in files {
-        names.extend(program.items.iter().filter_map(public_name));
+        names.extend(with_c_items(&program.items).filter_map(public_name));
         if Some(&name[..]) == own_name {
             doc = comment_at_the_start(text);
         }
@@ -1305,7 +1305,7 @@ impl Declared<'_> {
 /// Everything in a file with a name like this one.
 fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Declared<'a>> {
     let query = query.trim().to_string();
-    let everything = program.items.iter().flat_map(|item| {
+    let everything = with_c_items(&program.items).flat_map(|item| {
         let (name, kind) = match item {
             Item::Struct(s) => (&s.name, 23),
             Item::Enum(e) => (&e.name, 10),
@@ -2323,7 +2323,7 @@ impl Doc {
         // The arm of a `when` over a number
         let is_constant = lint.rule == "unknown-constant";
         let has = |programs: &[&Program], name: &str, is_type: bool| {
-            let mut items = programs.iter().flat_map(|program| &program.items);
+            let mut items = programs.iter().flat_map(|program| with_c_items(&program.items));
             items.any(|item| {
                 if is_constant {
                     return matches!(item, Item::Const(c) if c.is_pub && c.name.name == name);
@@ -10247,6 +10247,36 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         // The names of parameters are only for Kraken.
         let marked = block.replace("(r:", "(|r:") + "fn main() {}\n";
         assert!(ask(&marked, "rename", vec![("newName", "rect".into())]).get("error").is_null());
+    }
+
+    /// What is `pub` in a block of C is known in the other files too, and the rest isn't.
+    #[test]
+    fn names_of_c_in_other_files() {
+        const C: &str = "extern \"C\" from \"a.h\" {\n    pub const MOST: i32\n    /// Where it is.\n    pub struct Rect { dstW: f32, type: i32 }\n    pub fn area(r: *Rect) -> f64\n    fn hidden()\n    fn used()\n}\npub fn go() { used() }\n";
+        let main = "import \"c\"\n\nfn main() {\n    let r = c.Rect(dstW: 1.0, type: 2)\n    print(c.area(&r), c.MOST, r.type)\n}\n";
+        let mut server = opened(&[("c.kr", C), ("main.kr", main)]);
+        assert_eq!(errors_in(&server, "main.kr"), [""; 0]);
+        let mut found = labels_in(&mut server, "main.kr", ("c.", "area"));
+        found.sort();
+        assert_eq!(found, ["MOST", "Rect", "area", "go"]);
+        let found = labels_in(&mut server, "main.kr", ("r.", "type"));
+        assert!(["dstW", "type"].iter().all(|name| found.contains(&name.to_string())), "{found:?}");
+        let mut shown = |at: (&str, &str)| ask_in(&mut server, "main.kr", at, "hover", &[]).get("result").to_string();
+        assert!(shown(("= c.", "Rect")).contains("Where it is."));
+        assert!(shown(("print(c.", "area")).contains("fn area(r: *Rect) -> f64"));
+        for (at, name) in [(("= c.", "Rect"), "Rect"), (("print(c.", "area"), "area"), (("), c.", "MOST"), "MOST"), (("r.", "type"), "type")] {
+            assert_eq!(places_in(&ask_in(&mut server, "main.kr", at, "definition", &[])).len(), 1, "{name}");
+            let reply = ask_in(&mut server, "main.kr", at, "rename", &[("newName", "other")]);
+            let why = format!("`{name}` has to keep this name, because C has it with this name");
+            assert_eq!(reply.get("error").get("message").as_str(), Some(&why[..]));
+        }
+        let unused = server.docs[&uri("c.kr")].analysis.lints.iter().map(|lint| lint.message.clone());
+        assert_eq!(unused.collect::<Vec<_>>(), ["`hidden` is never called"]);
+        let without = main.replace("import \"c\"\n\n", "").replace("c.", "");
+        let titles: Vec<String> = fixes(&[("main.kr", &without), ("c.kr", C)], "main.kr").into_iter().map(|(title, _)| title).collect();
+        for name in ["Rect", "area"] {
+            assert!(titles.contains(&format!("Import `{name}` from \"c\"")), "{titles:?}");
+        }
     }
 
     /// `encode` and `decode` aren't in the trait, because each type has other ones. JSON still calls them.

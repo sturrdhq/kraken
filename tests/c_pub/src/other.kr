@@ -1,0 +1,5 @@
+extern "C" from "other.h" {
+    pub struct Point { x: f64, y: f64, z: f64 }
+    pub const MOST_POINTS: i64
+    pub fn pen_draw(p: *Point) -> f64
+}
