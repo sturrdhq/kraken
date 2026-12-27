@@ -551,6 +551,7 @@ impl<'a> FnChecker<'a> {
                 format!("make a copy first: `let own = {name}.copy()`")
             }
             _ if what == POINTS => "let it use a value without pointers, such as a copy".to_string(),
+            _ if what == UNKNOWN => "let it use only the fields that it needs".to_string(),
             _ => "let it use a value without C pointers".to_string(),
         }))
     }
@@ -558,7 +559,11 @@ impl<'a> FnChecker<'a> {
     /// What is wrong with a value of the type `ty` in another task, if anything is.
     fn unsafe_to_send(&self, ty: &Type) -> Option<&'static str> {
         let found = generics::wrong_to_send(self.registry, std::slice::from_ref(ty), Span::default());
-        found.first().map(|_| if self.registry.contains_borrow(ty) { POINTS } else { "has a C pointer in it" })
+        found.first().map(|_| match self.registry.only_unknown_parts(ty) {
+            _ if self.registry.contains_borrow(ty) => POINTS,
+            Some(_) => UNKNOWN,
+            None => "has a C pointer in it",
+        })
     }
 
     /// The error for a place behind a pointer, which can't move into a closure.
@@ -636,6 +641,8 @@ fn name_inside(one: &Use, name: &str, uses: &[Use], names: &mut HashMap<Span, St
         names.insert(step.span, name.to_string());
     }
 }
+
+const UNKNOWN: &str = "has parts that only C knows, and one could be a pointer";
 
 const POINTS: &str = "points at something that can be gone by then";
 

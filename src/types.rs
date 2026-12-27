@@ -1312,6 +1312,8 @@ pub struct TypeRegistry {
     /// The arms of each `when` with a constant of C in it. Two arms can have the same value, and only the C header
     /// tells which ones, so `c_code::ask` looks for that.
     pub c_arms: Vec<Vec<ConstArm>>,
+    /// Which of these write over a pointer is only known when clang has said where the fields are.
+    pub union_changes: Vec<UnionChange>,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,
@@ -1405,6 +1407,10 @@ pub struct TypeRegistry {
 /// Where a struct of C has its fields, as clang says it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CLayout {
+    /// `union`: all fields are in the same place.
+    pub is_union: bool,
+    /// `..`: C has more fields than the program knows.
+    pub has_more: bool,
     pub size: usize,
     pub align: usize,
     /// In the order of the declaration.
@@ -1427,6 +1433,22 @@ pub enum CParam {
     Function { data: usize },
     /// The `data` of the parameter with this number. The call leaves it out.
     Data { of: usize },
+}
+
+/// A step from a union of C to a part of it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnionStep {
+    Field(String),
+    /// An item of an array. Without a number, only the running program knows which one.
+    Item(Option<u128>),
+}
+
+/// A place where the program changes a part of a union of C, or gets a pointer that can.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionChange {
+    pub union: String,
+    pub path: Vec<UnionStep>,
+    pub span: Span,
 }
 
 /// `trait Shape { ... }`.
@@ -1648,6 +1670,8 @@ pub struct Compared {
     pub by_equals: BTreeSet<String>,
     /// Function values can't be compared.
     pub has_function: bool,
+    /// A struct of C with fields that the program doesn't know, or a union.
+    pub unknown: Option<String>,
 }
 
 /// What a value does with its pointers when it closes itself.
@@ -2959,6 +2983,7 @@ impl TypeRegistry {
     fn add_compared(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut Compared) {
         match ty {
             Type::Fn(_) => found.has_function = true,
+            Type::Struct(name) if self.has_unknown_parts(name) => found.unknown = Some(name.clone()),
             Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
                 found.by_equals.insert(name.clone());
             }
@@ -3411,17 +3436,59 @@ impl TypeRegistry {
     }
 
     /// Whether a value of this type has a pointer of C in it, also behind a `&`.
-    pub fn holds_c_pointer(&self, ty: &Type) -> bool {
-        self.finds_c_pointer(ty, &mut HashSet::new())
+    /// The structs of C that a union has as a field, or in one.
+    pub fn structs_in_unions(&self) -> HashSet<String> {
+        let mut found = HashSet::new();
+        for (name, _) in self.c_layouts.iter().filter(|(_, c)| c.is_union) {
+            self.add_c_structs(&Type::Struct(name.clone()), &mut found);
+        }
+        found
     }
 
-    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+    fn add_c_structs(&self, ty: &Type, found: &mut HashSet<String>) {
+        self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| match part {
+            Type::Struct(name) if !found.insert(name.clone()) => {}
+            part => self.add_c_structs(part, found),
+        });
+    }
+
+    pub fn is_c_union(&self, name: &str) -> bool {
+        self.c_layouts.get(name).is_some_and(|c| c.is_union)
+    }
+
+    /// The first struct in a value of type `ty` that has parts only C knows, if there is no C pointer that the program
+    /// can name.
+    pub fn only_unknown_parts(&self, ty: &Type) -> Option<String> {
+        let mut unknown = None;
+        let is_known = self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown);
+        unknown.filter(|_| !is_known)
+    }
+
+    /// Whether only C knows everything that is in this struct. One of its parts could be a pointer.
+    pub fn has_unknown_parts(&self, name: &str) -> bool {
+        self.c_layouts.get(name).is_some_and(|c| c.is_union || c.has_more)
+    }
+
+    pub fn holds_c_pointer(&self, ty: &Type) -> bool {
+        let mut unknown = None;
+        self.finds_c_pointer(ty, &mut HashSet::new(), &mut unknown) || unknown.is_some()
+    }
+
+    /// Whether there is a C pointer in it. `unknown` is the first struct that could have another one.
+    fn finds_c_pointer(&self, ty: &Type, visited: &mut HashSet<String>, unknown: &mut Option<String>) -> bool {
         match ty {
             Type::CPtr { .. } => true,
-            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited),
+            Type::Ref { inner, .. } => self.finds_c_pointer(inner, visited, unknown),
             _ => {
+                if let Type::Struct(name) = ty
+                    && self.has_unknown_parts(name)
+                {
+                    unknown.get_or_insert_with(|| name.clone());
+                }
                 let mut found = false;
-                self.for_each_part(ty, visited, &mut |part, visited| found |= self.finds_c_pointer(part, visited));
+                self.for_each_part(ty, visited, &mut |part, visited| {
+                    found |= self.finds_c_pointer(part, visited, unknown);
+                });
                 found
             }
         }

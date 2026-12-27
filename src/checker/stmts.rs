@@ -503,6 +503,7 @@ impl<'a> FnChecker<'a> {
                         write_depth: var.declared_depth,
                         key_borrows: Vec::new(),
                         closer: None,
+                        unions: Vec::new(),
                     }),
                     ..ExprInfo::error()
                 }

@@ -71,7 +71,7 @@ pub struct OneStruct<'a> {
     /// The types of its fields. Without fields, only C knows what is in it.
     pub fields: &'a [(String, Type, Span)],
     /// Where C has them. Empty until clang has said it.
-    layout: Option<&'a CLayout>,
+    pub layout: Option<&'a CLayout>,
     pub header: &'a Ident,
 }
 
@@ -305,7 +305,7 @@ impl CFile<'_> {
         }
         self.add_structs(&mut lines, guesses);
         for (i, s) in self.structs.iter().enumerate() {
-            if let Some(CLayout { size, align, fields }) = s.layout.filter(|_| !s.fields.is_empty()) {
+            if let Some(CLayout { size, align, fields, .. }) = s.layout {
                 let places = s.fields.iter().zip(fields);
                 let places = places.map(|((name, ..), place)| format!(" && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at));
                 let places: String = places.collect();

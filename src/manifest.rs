@@ -16,6 +16,8 @@ use crate::scaffold;
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::versions::{Address, Version};
 
+pub mod edit;
+
 pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
 /// The folder with the code of a library.
@@ -42,6 +44,24 @@ pub struct Manifest {
     pub dependencies: Vec<Dependency>,
 }
 
+impl Manifest {
+    /// What a library is called in `import`, if nobody gives it another name.
+    pub fn word(&self) -> String {
+        word_of(&self.name)
+    }
+
+    /// The project for a file that is in the folder of a library, but not in `src`, such as `examples/show.kr`. It uses the
+    /// library as every program does, by its name. For all other files, it is this project itself.
+    pub fn for_file(mut self, is_in_library: bool) -> Manifest {
+        if self.entry.is_some() || is_in_library {
+            return self;
+        }
+        self.dependencies.push(Dependency { name: self.word(), from: From::Folder(self.root.clone()), span: Span::new(0, 0) });
+        self.entry = Some(PathBuf::new());
+        self
+    }
+}
+
 /// A library in `[dependencies]`.
 #[derive(Debug, Clone)]
 pub struct Dependency {
@@ -53,7 +73,7 @@ pub struct Dependency {
 }
 
 /// Where a library comes from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum From {
     Folder(PathBuf),
     /// At least this version.
@@ -102,6 +122,16 @@ pub enum Problem {
 }
 
 impl Problem {
+    /// The first mistake in a text that is not in the file, so nobody can look at its place. None if it isn't even TOML.
+    pub fn without_a_place(self, file: &Path) -> Option<Problem> {
+        let mistake = match self {
+            Problem::InManifest(_, mistakes) => mistakes.into_iter().next()?,
+            other => return Some(other),
+        };
+        let code = mistake.code.filter(|code| !matches!(*code, "invalid-toml" | "duplicate-key"))?;
+        Some(Problem::Other { code, file: file.display().to_string(), message: mistake.message, help: mistake.help })
+    }
+
     /// The same form as for mistakes in a program.
     pub fn render(&self, style: &Style) -> String {
         match self {
@@ -148,6 +178,11 @@ fn failure(code: &'static str, file: &str, message: &str, help: &Option<String>)
 /// Reads the `kraken.toml` in the folder that `find_root` found.
 pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
     load_as(root, Kind::Project)
+}
+
+/// Reads a text that is not in the `kraken.toml` of this folder yet.
+pub fn load_text(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
+    read(root, text, Kind::Project)
 }
 
 /// Reads the `kraken.toml` of a library that another one names. `word` is what it is called there.
@@ -386,9 +421,14 @@ fn needed_kraken(text: &str, toml: &[Table]) -> Option<(String, Span)> {
 }
 
 /// The path of a file in the project, without the `.` parts that `entry` can have.
-fn path_of(root: &Path, entry: &str) -> PathBuf {
+pub fn path_of(root: &Path, entry: &str) -> PathBuf {
     let parts = Path::new(entry).components().filter(|part| *part != Component::CurDir);
     root.join(parts.collect::<PathBuf>())
+}
+
+/// The same folder, but the current one is `.` and not empty.
+pub fn here(folder: &Path) -> &Path {
+    if folder.as_os_str().is_empty() { Path::new(".") } else { folder }
 }
 
 /// Leaves out every `..` with the folder in front of it, so that one folder has one path: `/a/c` for `/a/b/../c`. This is
@@ -405,8 +445,13 @@ fn short(path: &Path) -> PathBuf {
     if id(&out) == id(path) { out } else { path.to_path_buf() }
 }
 
+/// The name of a library can have a `-`, as `my-colors`. In a program, that would be a minus, so there it is `my_colors`.
+pub fn word_of(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 /// What is wrong with this word for a library, and what to write instead.
-fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
+pub fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
     if word == "std" || word == "main" {
         return Some((format!("a library can't be called `{word}`"), None));
     }
@@ -414,6 +459,12 @@ fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
         return Some((format!("the name of a library can have at most {MAX_WORD} letters"), None));
     }
     wrong_name(word).map(|(why, help)| (why, help.map(str::to_string)))
+}
+
+/// A word close to this one that a library can have.
+pub fn possible_word(word: &str) -> String {
+    let plain: String = word.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(MAX_WORD / 2).collect();
+    if plain != word && wrong_word(&plain).is_none() { plain } else { format!("my_{plain}") }
 }
 
 /// The longest word for a library. It is a part of many names in the program.
@@ -520,7 +571,7 @@ impl<'a> Reader<'a> {
             self.wrong("invalid-name", err, span);
         }
         if self.is_library {
-            self.check_own_name(root, name, &dependencies);
+            self.check_own_name(root, &word_of(name), &dependencies);
         }
         Some(Settings {
             name,
@@ -583,7 +634,7 @@ impl<'a> Reader<'a> {
         found
     }
 
-    /// `{ git = "github.com/ada/colors", version = "1.4.0" }`.
+    /// `{ git = "example.com/ada/colors", version = "1.4.0" }`.
     fn git_library(&mut self, library: &'a Table, entry: &Entry) -> Option<Dependency> {
         let name = &entry.name;
         self.check_keys(library, &format!("dependencies.{name}"), &["git", "version", "path"]);
@@ -591,7 +642,7 @@ impl<'a> Reader<'a> {
             self.wrong("wrong-value", format!("`{name}` can have `path` or `git`, but not both"), path.key);
             return None;
         }
-        for (key, example) in [("git", "github.com/ada/colors"), ("version", "1.4.0")] {
+        for (key, example) in [("git", "example.com/ada/colors"), ("version", "1.4.0")] {
             if library.get(key).is_none() {
                 let mistake = Diagnostic::error(format!("missing `{key}` in `{name}`"), entry.key).with_code("missing-key");
                 self.mistakes.push(mistake.with_help(format!("add `{key} = \"{example}\"`")));

@@ -1469,6 +1469,8 @@ pub struct Symbol {
     pub is_for_json: bool,
     /// Its name is from a C header.
     pub is_c: bool,
+    /// A `union` of C.
+    pub is_union: bool,
     /// The trait that a function is declared in, or that the `impl` around it is about.
     pub of_trait: Option<SymbolId>,
     /// The functions of traits that this one stands for. A function that is written in the type itself can
@@ -2110,6 +2112,7 @@ impl Analysis {
             _ => format!("{word}{}: {}", s.name, s.ty),
         };
         match s.kind {
+            Kind::Struct if self.symbols[id].is_union => format!("union {}", self.full_name(id)),
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
             Kind::Trait => format!("{public}trait {}", self.full_name(id)),
@@ -2580,6 +2583,7 @@ impl Walker {
             is_auto: false,
             is_for_json: false,
             is_c: false,
+            is_union: false,
             of_trait: None,
             stands_for: Vec::new(),
             limits: Vec::new(),
@@ -2945,6 +2949,7 @@ impl Walker {
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
         self.symbols[id].is_c = is_c;
+        self.symbols[id].is_union = matches!(item, Item::Struct(s) if s.c.as_ref().is_some_and(|c| c.is_union));
         let items = &mut self.modules[self.module];
         items.entry(name.name.clone()).or_insert(id);
         if kind != Kind::Const && !is_c {
@@ -6353,6 +6358,9 @@ impl Walker {
     fn check_struct_args(&mut self, id: SymbolId, span: Span, args: &[CallArg]) {
         let owner = self.symbols[id].name.clone();
         let fields = self.members(id);
+        // The rest is zero, in a struct of C. What such a struct needs otherwise is for the checker to say.
+        let has_rest = args.last().is_some_and(CallArg::is_rest);
+        let args = &args[..args.len() - usize::from(has_rest)];
         if args.iter().any(|a| a.name.is_none()) {
             if args.len() != fields.len() {
                 self.error(
@@ -6387,7 +6395,8 @@ impl Walker {
             .map(|&f| self.symbols[f].name.clone())
             .filter(|f| !seen.contains(&f.as_str()))
             .collect();
-        if !missing.is_empty() {
+        let is_union = self.symbols[id].is_union;
+        if !missing.is_empty() && !has_rest && !is_union {
             self.error(
                 "wrong-arguments",
                 format!("this `{owner}` is missing {}", list_names(&missing, "and")),

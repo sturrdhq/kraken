@@ -198,7 +198,9 @@ impl<'p> ProgramChecker<'p> {
                     if let Some(c) = &s.c {
                         self.registry.c_structs.insert(s.name.name.clone());
                         if c.has_fields {
-                            self.registry.c_layouts.insert(s.name.name.clone(), CLayout::default());
+                            let (is_union, has_more) = (c.is_union, c.more.is_some());
+                            let layout = CLayout { is_union, has_more, ..CLayout::default() };
+                            self.registry.c_layouts.insert(s.name.name.clone(), layout);
                         }
                     }
                     self.registry.structs.insert(

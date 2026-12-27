@@ -426,6 +426,8 @@ pub enum IrInst {
         dst: LocalId,
         struct_name: String,
         fields: Vec<LocalId>,
+        /// Which fields these are, if there are others. Everything else in the struct is zero then.
+        only: Option<Vec<usize>>,
     },
     MakeEnum {
         dst: LocalId,
@@ -1643,8 +1645,10 @@ fn fmt_inst(inst: &IrInst) -> String {
             dst,
             struct_name,
             fields,
+            only,
         } => {
-            let fs: Vec<String> = fields.iter().map(|f| format!("%{f}")).collect();
+            let mut fs: Vec<String> = fields.iter().map(|f| format!("%{f}")).collect();
+            fs.extend(only.iter().map(|only| format!("for {only:?}, zeros")));
             format!("%{dst} = struct {struct_name}({})", fs.join(", "))
         }
         IrInst::MakeEnum {
@@ -6340,7 +6344,8 @@ impl<'a> FnLowerer<'a> {
         // Struct constructor `User(name: ..., age: ...)`
         if let Some(sdef) = self.registry.structs.get(fname).cloned() {
             let mut ordered: Vec<Option<LocalId>> = vec![None; sdef.fields.len()];
-            for (i, arg) in args.iter().enumerate() {
+            let has_rest = args.last().is_some_and(CallArg::is_rest);
+            for (i, arg) in args[..args.len() - usize::from(has_rest)].iter().enumerate() {
                 let idx = if let Some(n) = &arg.name {
                     sdef.fields
                         .iter()
@@ -6353,6 +6358,8 @@ impl<'a> FnLowerer<'a> {
                 let v = self.lower_expr_move(&arg.value, Some(fty))?;
                 ordered[idx] = Some(self.coerce_if_needed(v, fty));
             }
+            let given = (0..ordered.len()).filter(|&i| ordered[i].is_some());
+            let only = (has_rest || self.registry.is_c_union(fname)).then(|| given.collect());
             let fields: Vec<LocalId> = ordered.into_iter().flatten().collect();
             for &fv in &fields {
                 self.consume_temp(fv);
@@ -6362,6 +6369,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 struct_name: fname.clone(),
                 fields,
+                only,
             });
             self.register_temp(dst);
             return Some(dst);
