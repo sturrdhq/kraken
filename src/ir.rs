@@ -6,10 +6,10 @@ use crate::checker::{BUILTIN_ASSERT, block_reads, index_has_parts, reads, stmts_
 use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
-use crate::types::{CParam, 
-    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
-    TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
-    version_name,
+use crate::types::{
+    CParam, ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ItemsOp, ListOp, REPLACE, SigPlaces, TEXT_OF,
+    TextOp, Type, TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected,
+    pointee_expected, version_name,
 };
 
 pub type LocalId = usize;

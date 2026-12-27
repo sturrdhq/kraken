@@ -41,6 +41,7 @@ extern "C" from "calls.h" {
     fn on_threads(f: fn(), count: i32)
     fn again(f: &mut fn(i32, f.data) -> i32, f.data) -> i32
     fn once_more(depth: i32) -> i32
+    fn repeats(f.data, times: i32, f: &mut fn(i32, f.data) -> i32) -> i32
 }
 "#;
 
@@ -171,33 +172,28 @@ fn calls() {
     print(\"never here\", mine.name)
 }
 ";
+    let line = |text: &str| 1 + format!("{DECLARED}{broken}").lines().position(|line| line.contains(text)).unwrap();
+    let start = format!(
+        "kraken panic: list index out of bounds: index 15, len 2\n  --> src/main.kr:{}:14\n     in broken\n     called by C code\n",
+        line("print(xs[")
+    );
+    let calls = format!("     called by calls at src/main.kr:{}:5\n", line("call_now(broken)"));
     let ways = [
-        ("main", "calls()", "called by calls at src/main.kr:27:5\n     called by main"),
-        (
-            "a catch",
-            "print(sync.catch_panic(|| calls()))",
-            "called by calls at src/main.kr:27:5\n     called by closure 1 in main",
-        ),
-        (
-            "a task",
-            "sync.spawn(|| calls()).wait()",
-            "called by calls at src/main.kr:27:5\n     called by task 1 in main",
-        ),
-        (
-            "a thread",
-            "sync.spawn_os(|| calls()).wait()",
-            "called by calls at src/main.kr:27:5\n     called by task 1 in main",
-        ),
+        ("main", "calls()", "called by main"),
+        ("a catch", "print(sync.catch_panic(|| calls()))", "called by closure 1 in main"),
+        ("a task", "sync.spawn(|| calls()).wait()", "called by task 1 in main"),
+        ("a thread", "sync.spawn_os(|| calls()).wait()", "called by task 1 in main"),
         ("a thread of C", "on_threads(broken, 1)", "called by C code\n"),
     ];
+    let (start, calls) = (start.as_str(), calls.as_str());
     thread::scope(|scope| {
         for (name, call, callers) in ways {
             scope.spawn(move || {
                 let (code, printed, wrong) = run(&format!("{broken}\nfn main() {{\n    {call}\n    print(\"never here\")\n}}\n"));
                 assert_ne!(code, Some(0), "{name}");
                 assert!(!printed.contains("never here") && !printed.contains("before C"), "{name}: {printed}");
-                let start = "kraken panic: list index out of bounds: index 15, len 2\n  --> src/main.kr:22:14\n     in broken\n     called by C code\n";
                 assert!(wrong.starts_with(start) && wrong.contains(callers), "{name}: {wrong}");
+                assert_eq!(wrong.contains(calls), name != "a thread of C", "{name}: {wrong}");
                 // Without tasks and `catch_panic`, a panic ends the program anyway.
                 let has_reason = wrong.ends_with("C called this function, so the whole program ends\n");
                 assert_eq!(has_reason, call.contains("sync."), "{name}: {wrong}");
@@ -397,6 +393,7 @@ fn check_with(checker: &str, main: &str) {
 void kr_g_____c0_K_Kcall__now(void* f) { call_now((plain)f); }
 void kr_g_____c0_K_Kcall__often(void* f, int32_t n) { call_often((plain)f, n); }
 void kr_g_____c0_K_Kon__threads(void* f, int32_t n) { on_threads((plain)f, n); }
+int32_t kr_g_____c0_K_Krepeats(void* data, int32_t n, void* f) { return repeats(data, n, (int (*)(int, const void*))f); }
 ";
     let at = |file: &str| project.0.join(file);
     fs::write(at("main.c"), made + small).expect("the C code");
@@ -428,6 +425,18 @@ fn works() {
     if count.with_lock(|n| *n) != 400 { print(\"never here\") }
 }
 
+fn adds(texts: &[str]) -> int {
+    let mut all: [str] = []
+    repeats(3, |depth| {
+        for text in texts { all.push(f\"{text} {depth}, which is long enough for a block\") }
+        let last = all.pop() else { return 0 }
+        sync.yield_now()
+        all.push(last)
+        return 1
+    })
+    return all.len() as int
+}
+
 fn main() {
     call_often(works, 3)
     let mut tasks: [sync.Task[int]] = []
@@ -436,7 +445,7 @@ fn main() {
             call_now(works)
             call_often(works, 2)
             on_threads(works, 2)
-            return 1
+            return adds(&[str(\"a\"), str(\"b\")])
         }))
     }
     on_threads(works, 8)

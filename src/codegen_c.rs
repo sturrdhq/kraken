@@ -23,7 +23,8 @@ use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
-    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrWay, IrTerm, IrVariant, LocalId, Printed, SHOW, is_way_from_c,
+    IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStart, IrStruct, IrTerm, IrVariant, IrWay, LocalId,
+    Printed, SHOW, is_way_from_c,
 };
 use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
@@ -10398,7 +10399,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             Some((id, _, _)) => {
                 let message = format!("C called {shown} again while it still runs");
                 let test = format!("    if (KR_UNLIKELY(v{id}->code == NULL)) kr_fatal(\"{message}\");\n");
-                let place = format!("(({}*)(uintptr_t)v{id})->code", self.c_type(self.local_type(*id).behind_pointers()));
+                let place =
+                    format!("(({}*)(uintptr_t)v{id})->code", self.c_type(self.local_type(*id).behind_pointers()));
                 let taken = format!("    __typeof__(v{id}->code) runs = v{id}->code;\n    {place} = NULL;\n");
                 (test + &taken, format!("    {place} = runs;\n"))
             }

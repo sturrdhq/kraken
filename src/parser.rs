@@ -3304,8 +3304,19 @@ impl<'a> Parser<'a> {
 
 /// The parameter `clicked.data` of a C function.
 fn c_part(of: Ident, part: Ident) -> Param {
-    let (name, span) = (format!("{}.{}", of.name, part.name), of.span.merge(part.span));
-    Param { name: Ident::new(name, span), ty: TypeExpr { kind: TypeKind::CPart { of, part }, span }, from: Vec::new(), span }
+    let (name, span) = (
+        format!("{}.{}", of.name, part.name),
+        of.span.merge(part.span),
+    );
+    Param {
+        name: Ident::new(name, span),
+        ty: TypeExpr {
+            kind: TypeKind::CPart { of, part },
+            span,
+        },
+        from: Vec::new(),
+        span,
+    }
 }
 
 /// Finds each `clicked.data` in the type of a function that C gets. It is read as the type `data` of a module `clicked`.
@@ -3318,11 +3329,16 @@ fn parts_of_functions(params: &mut [Param]) {
         };
         let TypeKind::Fn(f) = ty else { continue };
         for given in &mut f.params {
-            let TypeKind::Qualified { module, item } = &given.ty.kind else { continue };
+            let TypeKind::Qualified { module, item } = &given.ty.kind else {
+                continue;
+            };
             if let TypeKind::Named(part) = &item.kind
                 && names.contains(&module.name)
             {
-                given.ty.kind = TypeKind::CPart { of: module.clone(), part: Ident::new(part.clone(), item.span) };
+                given.ty.kind = TypeKind::CPart {
+                    of: module.clone(),
+                    part: Ident::new(part.clone(), item.span),
+                };
             }
         }
     }

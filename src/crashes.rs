@@ -104,7 +104,8 @@ pub fn called_by_c_that_wait<'m>(module: &'m IrModule, registry: &TypeRegistry) 
 /// The functions that C calls with a closure that can change something, and that can get C to call the same closure again
 /// before it is done.
 pub fn called_again_by_c<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
-    let can_change = |f: &&IrFunction| f.params.iter().any(|(_, _, ty)| ty.as_closure().is_some_and(|(mutable, _)| mutable));
+    let can_change =
+        |f: &&IrFunction| f.params.iter().any(|(_, _, ty)| ty.as_closure().is_some_and(|(mutable, _)| mutable));
     let called = module.functions.iter().filter(|f| f.is_called_by_c()).filter(can_change);
     let in_c = |name: &str| registry.c_functions.contains(name);
     called.filter(|f| reaches(module, registry, f, in_c)).map(|f| &f.name[..]).collect()

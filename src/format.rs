@@ -1095,7 +1095,11 @@ impl<'a> Printer<'a> {
             let what = if f.has_self && i == 0 {
                 p.self_param()
             } else {
-                let name = if param.ty.is_c_part() { Doc::Nil } else { p.name_colon() };
+                let name = if param.ty.is_c_part() {
+                    Doc::Nil
+                } else {
+                    p.name_colon()
+                };
                 concat(vec![name, p.type_expr(&param.ty)])
             };
             concat(vec![what, p.sources(&param.from)])

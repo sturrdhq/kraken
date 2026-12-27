@@ -72,7 +72,8 @@ impl ProgramChecker<'_> {
                     None => add(format!("there is no parameter `{}` here", of.name), of.span, about_data(of)),
                     Some(None) => add(format!("`{}` is no function", of.name), of.span, about_data(of)),
                     Some(Some((own, _))) if data_in(own).is_none() => {
-                        let help = format!("write `{0}.data` in its type too, where C gives it back: `fn({0}.data)`", of.name);
+                        let help =
+                            format!("write `{0}.data` in its type too, where C gives it back: `fn({0}.data)`", of.name);
                         add(format!("`{0}` doesn't get `{0}.data`", of.name), param.span, help);
                     }
                     _ => {}
@@ -93,10 +94,12 @@ impl ProgramChecker<'_> {
                 } else if i > 0 {
                     add(format!("`{}` gets its `data` twice", name.name), at, "C only gives it back once".to_string());
                 } else if !f.params.iter().any(takes) {
-                    let help = format!("write `{0}.data` as a parameter too, where C takes the `void *` for `{0}`", name.name);
+                    let help =
+                        format!("write `{0}.data` as a parameter too, where C takes the `void *` for `{0}`", name.name);
                     add(format!("C doesn't get `{}.data`", name.name), at, help);
                 } else if !is_lent {
-                    let help = format!("if C only calls it during this call, write `{}: &{}`", name.name, fmt_type(&param.ty));
+                    let help =
+                        format!("if C only calls it during this call, write `{}: &{}`", name.name, fmt_type(&param.ty));
                     add("C can't keep a closure with `data` yet".to_string(), at, help);
                 }
             }
@@ -210,7 +213,8 @@ impl<'a> FnChecker<'a> {
     fn only_addresses(&self, sig: &FnSig, args: &'a [CallArg]) -> Vec<(&'a Expr, String)> {
         let given = self.registry.given_to_c(sig);
         let given = given.iter().filter(|_| given.len() == args.len());
-        let is_address = |(i, kind): &(usize, CParam)| *kind == CParam::Given && called_by_c(&sig.params[*i].1).is_some();
+        let is_address =
+            |(i, kind): &(usize, CParam)| *kind == CParam::Given && called_by_c(&sig.params[*i].1).is_some();
         let all = args.iter().zip(given).filter(|(_, given)| is_address(given));
         all.map(|(arg, (i, _))| (&arg.value, sig.params[*i].0.clone())).collect()
     }
