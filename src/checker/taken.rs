@@ -10,6 +10,7 @@
 //! The body is checked where it stands, so that its mistakes are the same as anywhere else. Then everything outside goes
 //! back to how it was, and each place that the body uses moves into the closure like an argument into a function.
 
+use super::calls::results;
 use super::closures::{Around, GivenAway, Gives, head_of};
 use super::generics::is_known;
 use super::*;
@@ -85,7 +86,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         let mut is_right = true;
-        let is_fixed_text = |ty: &Type| std::ptr::eq(ty, &f.return_type) && *ty == Type::StrView && !around.leads_to.is_pointer();
+        let is_fixed_text = |ty: &Type| *ty == Type::StrView && !around.leads_to.is_pointer();
         for ty in f.types().filter(|ty| **ty != Type::Void && !is_fixed_text(ty)) {
             if let Some(found) = self.cannot_give(ty, closure, at) {
                 self.report(found);
@@ -95,13 +96,9 @@ impl<'a> FnChecker<'a> {
         if !is_right {
             return ExprInfo::error();
         }
-        let result = match &f.error_type {
-            Some(err) => Type::Fallible { ok: Box::new(f.return_type.clone()), err: Box::new(err.clone()) },
-            None => f.return_type.clone(),
-        };
         let mut ty = Type::Void;
         if is_kept {
-            let Some(name) = self.type_version(TASK, vec![result], callee) else {
+            let Some(name) = self.type_version(TASK, vec![results(&f)], callee) else {
                 return ExprInfo::error();
             };
             ty = Type::Struct(name);
