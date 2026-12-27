@@ -528,3 +528,28 @@ fn main() {
     print(r.a.len(), r.b[0])
 }
 //> 2 3
+
+=== choices_without_a_value
+fn work() { print("w") }
+
+fn stop(b: bool) {
+    if b { return }
+    print("s")
+}
+
+fn text() -> str { return "text" }
+
+fn pick(n: int) {
+    n == 0 ? work() : n == 1 ? stop(true) : n == 2 ? stop(false) : work()
+    n > 1 ? (n == 2 ? work() : stop(false)) : work()
+    n == 1 ? text() : n == 2 ? text() : text()
+}
+
+fn main() { for i in 0..4 { pick(i) } }
+//> w
+//> w
+//> w
+//> s
+//> w
+//> w
+//> s

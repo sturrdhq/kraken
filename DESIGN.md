@@ -863,17 +863,26 @@ let user = maybe else default_user     // unwraps `User?` -> `User`
 
 ### Panics
 
-Some mistakes can't be handled in a sensible way where they happen. The code stops there, and this is a panic. The message says what went wrong and where:
+Some mistakes can't be handled in a sensible way where they happen. The code stops there, and this is a panic. The message says what went wrong, where, and which functions led there:
 
 ```
 kraken panic: list index out of bounds: index 5, len 2
   --> src/main.kr:14:9
+     in total
+     called by receipt at src/main.kr:21:12
+     called by main at src/main.kr:30:5
 ```
 
 - **What can panic:** an index or a range outside its list, array or text, `m[key]` with a key that isn't in the map, `insert` and `swap` outside the list, a division by zero, `clamp` with `low` above `high`, and a failed `assert`. With `--debug`, an integer `+`, `-`, `*` or `-x` whose result doesn't fit panics too, and so does a shift by a negative number or by as many bits as the type has. With `--release` the result wraps, and `x << 8` is `x << 0` for a `u8`.
 - **The place** is the index, the operator, the range, the condition of the `assert` or the name of the method, so it is clear which one it was on a line with several. In a project, the name of the file starts from the folder of the project. A file of the standard library starts with `std/`.
+- **The functions** are listed in debug and in release, without a flag or a variable to set. The list ends with `main`, or with the function that the task began with. If more than 32 calls led there, the ones in the middle are only counted, and a call that repeats itself is one line with `(500 times)`.
+  - In release, a function can be missing if the call was the last thing that it did. `clang` can then jump to the other function, and nothing remembers the way.
+  - A `close` that runs by itself at the end of a block is not a call in the source, so that line has no place.
+  - The list needs no memory, so it also works if there is none left or if the stack is full.
+  - In release, a line can have no place, or it is only `...`. `clang` can make one call out of two that are the same, and then nobody knows which of them it was. With `...`, they were in different functions, and one or more can be missing there. Two panics never become one, so the first line always has its function and its place.
+  - While nothing panics, it costs no time. The program has a table with the places of the calls and about 3 KB of code to read it.
 - **Before the message**, everything that the program has printed comes out.
-- **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended.
+- **In a task** (`sync.spawn`, `sync.spawn_os` or `park`), only that task ends. Everything it owns closes, from the innermost function outwards. All other tasks go on. This is safe, because no other task can reach what the task owns. `wait_all` counts the task as ended. If another task waits for its result with `task.wait()`, there is none, so that is a panic too.
 - **The whole program ends**, and nothing closes, if the panic is in `main` outside of any task and of `catch_panic`, while the task holds a `Mutex`, or in a `close` that runs by itself. The same happens if there is no memory left or the stack is full. The value in a `Mutex` could be half changed, and a list could be half closed.
 - **To go on after a panic**, call the function with `sync.catch_panic(f, value) -> R?`. It gives the result of `f(value)`, or `none` after a panic. If `f` has no result, it gives a `bool` instead: `true` if there was no panic. Everything that `f` owned closes, as in a task. The value can't have a `&mut` in it, because what is behind it could be half changed. `std/http` answers with `500` in this way.
 - **The exit code** isn't 0 if there was any panic, also if the program went on to its end.
@@ -1661,6 +1670,8 @@ fn main() {
       |
       +--> (Later: direct LLVM / Cranelift backend from Middle IR)
 ```
+
+**The list of functions in a panic** comes from `clang` itself. It writes notes for debuggers into the object files (DWARF), also in release, and they change nothing in the machine code. The functions that end a program with a panic are marked with `nomerge`, or `clang` would make one call out of several, and nobody could say in which function it was. That makes the code of most programs less than 0.3 % larger, and 0.6 % in a very large one. They run no more instructions while nothing panics. `src/objects.rs` reads from them where each call ends, and through which functions `clang` has put into each other. `src/calls.rs` turns that into a small table in the program, and `src/runtime/calls.c` reads it after a crash. Only functions that the program uses are in the table: the C code of each function says which others it uses, so the table has the right size before the linker runs. The notes themselves don't go into the program.
 
 ### Version Numbers
 
