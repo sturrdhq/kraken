@@ -119,49 +119,73 @@ error: `both` is different in "calls.h"
    = note: in C: `void both(void (*)(void *), void *, void (*)(void *, double), void *)`
    = help: write `fn both(a: &fn(a.data), a.data, b: &fn(b.data, f64), b.data)`
 
-error: `takes_any` is different in "calls.h"
-  --> src/main.kr:20:21
+error: `walk` is different in "calls.h"
+  --> src/main.kr:20:48
    |
-20 |     fn takes_any(f: fn()) -> i32
+20 |     fn walk(path: *u8, f.data, f: &mut fn(*u8, f.data))
+   |                                                ^^^^^^ C gives `const char *`
+   = note: in C: `void walk(const char *, void *, void (*)(void *, const char *))`
+   = help: write `fn walk(path: *u8, f.data, f: &mut fn(f.data, *u8))`
+
+error: `each_name` is different in "calls.h"
+  --> src/main.kr:21:43
+   |
+21 |     fn each_name(f: &mut fn(f.data, *u8), f.data)
+   |                                           ^^^^^^ C has `const char *`
+   = note: in C: `void each_name(void (*)(void *, const char *), const char *)`
+   = help: write `fn each_name(f: &mut fn(*mut u8, *u8), p2: *u8)`
+
+error: `each_word` is different in "calls.h"
+  --> src/main.kr:22:29
+   |
+22 |     fn each_word(f: &mut fn(f.data), f.data)
+   |                             ^^^^^^ C gives `const char *`
+   = note: in C: `void each_word(void (*)(const char *), void *)`
+   = help: write `fn each_word(f: &mut fn(*u8), p2: *mut u8)`
+
+error: `takes_any` is different in "calls.h"
+  --> src/main.kr:23:21
+   |
+23 |     fn takes_any(f: fn()) -> i32
    |                     ^^^^ C has `void *`
    = note: in C: `int takes_any(void *)`
    = help: write `fn takes_any(f: *mut u8) -> i32`
 
 error: `takes_flag` is different in "calls.h"
-  --> src/main.kr:21:22
+  --> src/main.kr:24:22
    |
-21 |     fn takes_flag(f: &fn()) -> i32
+24 |     fn takes_flag(f: &fn()) -> i32
    |                      ^^^^^ C has `bool`
    = note: in C: `int takes_flag(bool)`
    = help: write `fn takes_flag(f: bool) -> i32`
 
 error: "calls.h" doesn't say which parameters `takes_old` has
-  --> src/main.kr:22:8
+  --> src/main.kr:25:8
    |
-22 |     fn takes_old(f: fn()) -> i32
+25 |     fn takes_old(f: fn()) -> i32
    |        ^^^^^^^^^
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: "calls.h" doesn't say which parameters `takes_macro` has
-  --> src/main.kr:23:8
+  --> src/main.kr:26:8
    |
-23 |     fn takes_macro(f: fn()) -> bool
+26 |     fn takes_macro(f: fn()) -> bool
    |        ^^^^^^^^^^^
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: "calls.h" doesn't say which parameters `casts` has
-  --> src/main.kr:24:8
+  --> src/main.kr:27:8
    |
-24 |     fn casts(f: fn(i64), n: i32)
+27 |     fn casts(f: fn(i64), n: i32)
    |        ^^^^^
    = note: one of them is a function that C calls, so its type has to be compared
    = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
 
 error: `calls_twice` is different in "calls.h"
-  --> src/main.kr:25:26
+  --> src/main.kr:28:26
    |
-25 |     fn calls_twice(f: fn(i64), n: i32)
+28 |     fn calls_twice(f: fn(i64), n: i32)
    |                          ^^^ C gives `int`
 

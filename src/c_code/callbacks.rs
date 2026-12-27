@@ -10,13 +10,15 @@ use crate::types::{FnType, Type};
 /// What clang calls the check that two values have the same form.
 const OTHER_FORM: &str = "kraken-other-form";
 
-/// A type that no function in a header has. So clang says what the type there is.
-const UNKNOWN: &str = "struct kr_unknown *";
+/// A type that no function in a header has. So clang says what the type there is. Only a `void *` takes it.
+pub const UNKNOWN: &str = "struct kr_unknown *";
 
 /// A parameter of a C function that is a function.
 pub struct Callback {
     pub params: Vec<Type>,
     pub result: Type,
+    /// Which parameter is the `clicked.data`. C has to have a `void *` there, because nothing else is what Kraken gave it.
+    data: Option<usize>,
 }
 
 impl Callback {
@@ -30,7 +32,8 @@ impl Callback {
                 *mutable = false;
             }
         }
-        Some(Callback { params, result: return_type.clone() })
+        let data = written.params.iter().position(|param| param.ty.is_c_part());
+        Some(Callback { params, result: return_type.clone(), data })
     }
 
     /// Which argument the small function gives to C for parameter `k`.
@@ -64,7 +67,10 @@ impl Callback {
         lines.add(None, &format!("__attribute__((unused)) static void kr_calls_{i}_{k}({params}) {{"));
         for (j, (ty, c)) in self.params.iter().zip(&c.params).enumerate() {
             let place = Place::Given(i, k, j);
-            let own = guesses.c_type_at(ty, place);
+            let own = match self.data == Some(j) {
+                true => format!("const {UNKNOWN}"),
+                false => guesses.c_type_at(ty, place),
+            };
             lines.add(Some(place), &format!("{{ {own} b = a{j}; (void)b; {} }}", same_form(ty, &own, c)));
         }
         let place = Some(Place::Gives(i, k));
@@ -139,15 +145,17 @@ fn fits_behind(ty: String, was: &TypeExpr, is_any: bool) -> String {
 }
 
 /// How the type of a function pointer has to be written. `own` is what stands there now, and `is_wrong` tells which
-/// parameters of it are wrong, or with `None` whether the result is.
+/// parameters of it are wrong, or with `None` whether the result is. Without `has_data`, C can't give a `clicked.data`.
 pub fn in_kraken(
     c: &CSignature,
     own: Option<&TypeExpr>,
+    has_data: bool,
     is_wrong: impl Fn(Option<usize>) -> bool,
     structs: &mut Vec<String>,
 ) -> Option<String> {
     let (sign, own) = own.and_then(written_parts).unzip();
-    let part = own.and_then(|f| f.params.iter().find(|param| param.ty.is_c_part())).map(|param| fmt_type(&param.ty));
+    let part = own.and_then(|f| f.params.iter().find(|param| has_data && param.ty.is_c_part()));
+    let part = part.map(|param| fmt_type(&param.ty));
     let own = own.filter(|f| f.params.len() == c.params.len());
     // A `clicked.data` goes where C has a `void *`. It stays where it is, if that is one.
     let is_right = |j: &usize| own.is_some_and(|f| f.params[*j].ty.is_c_part()) && is_any(&c.params[*j]);
@@ -159,7 +167,7 @@ pub fn in_kraken(
             continue;
         }
         params.push(match own {
-            Some(f) if !is_wrong(Some(j)) => fmt_type(&f.params[j].ty),
+            Some(f) if !is_wrong(Some(j)) && !f.params[j].ty.is_c_part() => fmt_type(&f.params[j].ty),
             Some(f) => fits_behind(kraken_type(c, c, false, structs)?, &f.params[j].ty, is_any(c)),
             None => kraken_type(c, c, false, structs)?,
         });

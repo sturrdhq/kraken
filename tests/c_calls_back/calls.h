@@ -48,6 +48,9 @@ void on_threads(plain f, int count);
 void clicks(void (*clicked)(void *data, int id), void *data);
 int repeats(void *user, int times, int (*f)(int n, const void *user));
 void both(void (*a)(void *), void *for_a, void (*b)(void *, double), void *for_b);
+void walk(const char *path, void *user, void (*f)(void *user, const char *name));
+void each_name(void (*f)(void *user, const char *name), const char *names);
+void each_word(void (*f)(const char *word), void *user);
 void sorts(int *items, size_t count, int (*compare)(const int *a, const int *b, void *data), void *data);
 // `once_more` calls the function that `again` has, while that still runs.
 int again(int (*f)(int depth, void *data), void *data);
