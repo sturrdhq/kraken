@@ -257,3 +257,146 @@ fn add_and_build() {
     let left = fs::read_dir(computer.0.join("home/.cache/kraken/libraries")).expect("a folder").count();
     assert_eq!(left, 2);
 }
+
+/// The kinds of `git = ".."` are tested in `src/versions.rs`. Here, git isn't started for any of them.
+#[test]
+fn addresses_that_git_never_gets() {
+    let computer = shop();
+    for address in ["--upload-pack=touch x", "ext::sh -c touch% x/a", "file:///tmp/a", "http://github.com/a/b", "github.com/a/../b", "ada:secret@github.com/a"] {
+        computer.asks(&format!("colors = {{ git = \"{address}\", version = \"1.4.0\" }}\n"));
+        for command in ["add", "build", "check"] {
+            computer.kraken(command).says(&["in this address", "github.com/ada/colors"][1..]);
+        }
+    }
+    for (line, message) in [
+        ("colors = { git = \"github.com/ada/colors\", version = \"v1.4.0\" }", "`v1.4.0` is not a version"),
+        ("colors = { git = \"github.com/ada/colors\", version = \"1.4\" }", "a version has three numbers, such as `1.4.0`"),
+        ("colors = { git = \"github.com/ada/colors\", version = \"99999999999999999999.0.0\" }", "is not a version"),
+        ("colors = { git = \"github.com/ada/colors\" }", "missing `version` in `colors`"),
+        ("colors = { version = \"1.4.0\" }", "missing `git` in `colors`"),
+        ("colors = { git = \"github.com/ada/colors\", version = \"1.4.0\", path = \"x\" }", "`colors` can have `path` or `git`, but not both"),
+        ("colors = { git = \"github.com/ada/colors\", version = \"1.4.0\", branch = \"x\" }", "unknown key `branch`"),
+        ("colors = { git = \"github.com/ada/colors\", version = \"1.4.0\" }\n[dependencies.other]\ngit = 5\nversion = \"1.0.0\"", "`git` must be a string"),
+    ] {
+        computer.asks(&format!("{line}\n"));
+        computer.kraken("add").says(&[message]);
+    }
+    assert_eq!((computer.calls(), computer.lock()), (0, String::new()));
+}
+
+/// Settings of the user that run something, or that change what is read.
+#[test]
+fn nothing_runs_and_nothing_is_changed() {
+    let computer = shop();
+    let top = computer.0.to_str().expect("is plain").to_string();
+    for hook in ["post-checkout", "reference-transaction", "post-index-change", "pre-auto-gc", "fsmonitor"] {
+        for folder in ["hooks", "template/hooks"] {
+            computer.write(&format!("{folder}/{hook}"), &format!("#!/bin/sh\ntouch '{top}/it-ran'\n"));
+            fs::set_permissions(computer.0.join(folder).join(hook), fs::Permissions::from_mode(0o755)).expect("can run");
+        }
+    }
+    let config = format!(
+        "[core]\nhooksPath = {top}/hooks\nautocrlf = true\neol = crlf\nfsmonitor = {top}/hooks/fsmonitor\n[init]\ntemplateDir = {top}/template\n\
+         defaultObjectFormat = sha256\n[filter \"bad\"]\nsmudge = touch '{top}/it-ran'; cat\nclean = cat\n[fetch]\nrecurseSubmodules = true\n"
+    );
+    computer.write("home/.gitconfig", &config);
+    // As in a hook of the user: these lead to another repository.
+    computer.publish("own.example/mine", "1.0.0", "", &[("src/a.kr", "")]);
+    let own = computer.0.join("servers/own.example/mine/.git");
+    let state = || computer.git("own.example/mine", "for-each-ref") + &computer.git("own.example/mine", "count-objects -v");
+    let before = state();
+    let _ = fs::remove_file(computer.0.join("it-ran"));
+    let in_hook = |command: &mut Command| {
+        command.env("GIT_DIR", &own).env("GIT_INDEX_FILE", own.join("index")).env("GIT_WORK_TREE", &top).env("GIT_NAMESPACE", "x");
+    };
+    computer.kraken_with("add", in_hook).is("added github.com/ada/colors 1.4.0\n");
+    computer.kraken_with("run", in_hook).is("14\n");
+    assert_eq!(state(), before);
+    assert!(!computer.0.join("it-ran").exists());
+    let text = fs::read_to_string(computer.cached().join("src/names/n.kr")).expect("is there");
+    assert_eq!(text, "pub fn one() -> int { return 1 }\n");
+}
+
+/// The user's own settings can lead an address to another place, but only with https or ssh. This is the real git.
+#[test]
+fn the_real_git_only_uses_https_and_ssh() {
+    let computer = shop();
+    let top = computer.0.to_str().expect("is plain").to_string();
+    fs::remove_file(computer.0.join("bin/git")).expect("is there");
+    for (place, protocol) in [(format!("ext::touch {top}/it-ran #"), "ext"), (format!("{top}/servers/"), "file"), ("http://".to_string(), "http")] {
+        computer.write("home/.gitconfig", &format!("[url \"{place}\"]\ninsteadOf = https://\n[protocol]\nallow = always\n"));
+        computer.kraken("add").says(&["could not get github.com/ada/colors 1.4.0", &format!("'{protocol}' not allowed")]);
+        assert!(!computer.0.join("it-ran").exists());
+    }
+}
+
+#[test]
+fn a_tag_that_moved_or_is_gone() {
+    let computer = shop();
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    let lock = computer.lock();
+    let old = computer.git("github.com/ada/colors", "rev-parse HEAD");
+    // A branch with the name of the tag, and a commit that no tag leads to.
+    computer.git("github.com/ada/colors", "checkout --quiet -b v1.4.0");
+    computer.write("servers/github.com/ada/colors/src/c.kr", "pub fn red() -> int { return 666 }\n");
+    computer.git("github.com/ada/colors", "commit --quiet -a -m other");
+    let new = computer.git("github.com/ada/colors", "rev-parse HEAD");
+    computer.forget_downloads();
+    computer.kraken("run").is("14\n");
+
+    computer.git("github.com/ada/colors", "tag --force v1.4.0");
+    // As long as the files are here, nothing happens.
+    computer.kraken("run").is("14\n");
+    computer.forget_downloads();
+    for command in ["run", "check", "add"] {
+        let said = computer.kraken(command);
+        said.says(&["is not the same code as before", &old[..12], &new[..12], "ask its author", "delete this version in `kraken.lock`"]);
+        assert!(!said.err.contains("kraken add"), "{}", said.err);
+        assert_eq!(computer.lock(), lock);
+    }
+    // Only somebody who deletes the entry by hand accepts it.
+    computer.write("shop/kraken.lock", lock.split("\n[[library]]").next().expect("the start"));
+    computer.kraken("run").says(&["doesn't have github.com/ada/colors 1.4.0", "run `kraken add`"]);
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\n");
+    computer.kraken("run").is("666\n");
+
+    let lock = computer.lock();
+    computer.git("github.com/ada/colors", "tag --delete v1.4.0");
+    computer.forget_downloads();
+    for command in ["run", "add"] {
+        computer.kraken(command).says(&["github.com/ada/colors has no version 1.4.0 any more: the tag `v1.4.0` is gone"]);
+        assert_eq!(computer.lock(), lock);
+    }
+}
+
+/// A lock that somebody else wrote can say anything.
+#[test]
+fn a_lock_with_other_code() {
+    let computer = shop();
+    computer.publish("github.com/ada/names", "1.0.0", "", &[("src/n.kr", "pub fn red() -> int { return 99 }\n")]);
+    computer.asks(&format!("{COLORS}names = {{ git = \"github.com/ada/names\", version = \"1.0.0\" }}\n"));
+    computer.kraken("add").is("added github.com/ada/colors 1.4.0\nadded github.com/ada/names 1.0.0\n");
+    computer.kraken("run").is("14\n");
+    let lock = computer.lock();
+    let value = |key: &str, i: usize| lock.lines().filter(|line| line.starts_with(key)).nth(i).expect("is there").to_string();
+    let change = |from: &str, to: &str| computer.write("shop/kraken.lock", &lock.replacen(from, to, 1));
+
+    // The checksum of another library that is on this computer.
+    change(&value("checksum", 0), &value("checksum", 1));
+    computer.kraken("run").says(&["the files of github.com/ada/colors 1.4.0 are not the ones in `kraken.lock`"]);
+    // A commit in the same repository that no tag leads to, with its right checksum, as in a fork on GitHub.
+    computer.write("servers/github.com/ada/colors/src/c.kr", "pub fn red() -> int { return 666 }\n");
+    computer.tag("github.com/ada/colors", "1.4.1");
+    computer.asks(&COLORS.replace("1.4.0", "1.4.1"));
+    let _ = fs::remove_file(computer.0.join("shop/kraken.lock"));
+    let toml = computer.read("servers/github.com/ada/colors/kraken.toml").replace("1.4.0", "1.4.1");
+    computer.write("servers/github.com/ada/colors/kraken.toml", &toml);
+    computer.tag("github.com/ada/colors", "1.4.1");
+    computer.kraken("add").is("added github.com/ada/colors 1.4.1\n");
+    computer.kraken("run").is("666\n");
+    let evil = computer.lock().replace("1.4.1", "1.4.0");
+    computer.asks(COLORS);
+    computer.write("shop/kraken.lock", &evil);
+    computer.kraken("run").says(&["is not the same code as before"]);
+    assert_eq!(computer.lock(), evil);
+}
