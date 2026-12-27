@@ -731,16 +731,20 @@ impl FnChecker<'_> {
         }
     }
 
-    /// Notes the `close` of everything in a value of type `ty` that has a limited type in it. It runs by itself. With
-    /// `two_names`, the other types count too.
+    /// True if a function of the type `ty` that runs by itself has to be checked within the limits: there is a limited type
+    /// in it, or a type has two functions with one name.
+    pub(super) fn counts_in_limits(&self, ty: &Type) -> bool {
+        self.two_names || self.mentions_limited(ty)
+    }
+
+    /// Notes the `close` of everything in a value of type `ty` that counts within the limits. It runs by itself.
     pub(super) fn note_closing(&mut self, ty: &Type, at: Span) {
-        let counts = |ty: &Type| self.two_names || self.mentions_limited(ty);
-        if self.registry.auto_close.is_empty() || !counts(ty) || self.closing.contains(ty) {
+        if self.registry.auto_close.is_empty() || !self.counts_in_limits(ty) || self.closing.contains(ty) {
             return;
         }
         self.closing.insert(ty.clone());
         for name in self.registry.closers(ty) {
-            if self.two_names || self.mentions_limited(&Type::Struct(name.clone())) {
+            if self.counts_in_limits(&Type::Struct(name.clone())) {
                 self.findings.without_a_call.entry(format!("{name}.close")).or_insert(at);
             }
         }

@@ -1,0 +1,51 @@
+// The ends of lists, slices, arrays and maps for each kind of T: `pop` of an empty list, `get` and `remove` where nothing is, and a value beside each.
+struct Named { name: str, n: int }
+
+enum Shape { Dot, Round(int), Word(str) }
+
+fn ends[T](what: &str, value: T) {
+    let mut list: [T] = [value.copy()]
+    let first = list.pop()
+    let second = list.pop()
+    print(what, &first, &second, first.is_some(), second.is_some(), first == second)
+    let mut twice: [T?] = [none, first]
+    print(&twice[..].get(0), &twice[..].get(5).is_some(), &twice.get(1), &twice.get(2).is_some())
+    let a = twice.pop()
+    let b = twice.pop()
+    let c = twice.pop()
+    print(a.is_some(), b.is_some(), c.is_some(), a, b)
+    let fixed: [T; 2] = [value.copy(), value.copy()]
+    print(fixed.get(1), fixed.get(2))
+    let kept: [T] = [value.copy()]
+    print(kept.get(0), kept.get(1), kept[..].get(0), kept[..].get(1), kept[1..].get(0))
+}
+
+fn maps[T](value: T) {
+    let mut map: [str: T] = [str("a"): value.copy()]
+    print(map.get("a"), map.get("b"))
+    print(map.remove("b").is_some(), map.remove("a"), map.remove("a").is_some(), map.len())
+}
+
+fn main() {
+    ends("str", str("x"))
+    ends("empty", str(""))
+    ends("bool", false)
+    ends("char", 'q')
+    ends("int", 0)
+    ends("list", [1, 2])
+    ends("nothing", [str("")])
+    ends("named", Named(name: str(""), n: 0))
+    ends("dot", Shape.Dot)
+    ends("word", Shape.Word(str("")))
+    ends("map", ["k": 1])
+    maps(str(""))
+    maps(true)
+    maps('c')
+    maps([1])
+    maps(Named(name: str("n"), n: 2))
+    maps(Shape.Round(3))
+    let text = str("a,b")
+    let views = [text.slice(0, 1), text.slice(0, 9), text.slice(2, 3), text.slice(3, 3)]
+    print(views)
+    print(char.from(97), char.from(1114112), char.from(1114111).is_some())
+}

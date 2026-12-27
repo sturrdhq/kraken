@@ -1,0 +1,71 @@
+import "std/os"
+
+// An interpreter whose jumps go one of three ways. Its program counts the primes below n with a sieve. vm_ways <n> <rounds>
+enum Op {
+    Put(to: u8, value: int)
+    Move(to: u8, from: u8)
+    Add(to: u8, a: u8, b: u8)
+    Sub(to: u8, a: u8, b: u8)
+    Mul(to: u8, a: u8, b: u8)
+    Less(to: u8, a: u8, b: u8)
+    Load(to: u8, at: u8)
+    Store(at: u8, value: u8)
+    Way(on: u8, less: int, same: int, more: int)
+    Jump(place: int)
+    Halt
+}
+
+struct Machine {
+    regs: [int]
+    memory: [int]
+    steps: int
+
+    fn run(&mut self, ops: &[Op]) {
+        let mut pc = 0
+        while true {
+            let op = &ops[pc]
+            pc += 1
+            self.steps += 1
+            when op {
+                Put(to, value) { self.regs[to as int] = value }
+                Move(to, from) { self.regs[to as int] = self.regs[from as int] }
+                Add(to, a, b) { self.regs[to as int] = self.regs[a as int] + self.regs[b as int] }
+                Sub(to, a, b) { self.regs[to as int] = self.regs[a as int] - self.regs[b as int] }
+                Mul(to, a, b) { self.regs[to as int] = self.regs[a as int] * self.regs[b as int] }
+                Less(to, a, b) { self.regs[to as int] = if self.regs[a as int] < self.regs[b as int] { 1 } else { 0 } }
+                Load(to, at) { self.regs[to as int] = self.memory[self.regs[at as int]] }
+                Store(at, value) {
+                    let i = self.regs[at as int]
+                    self.memory[i] = self.regs[value as int]
+                }
+                Way(on, less, same, more) {
+                    let r = self.regs[on as int]
+                    if r < 0 { pc = less } else if r == 0 { pc = same } else { pc = more }
+                }
+                Jump(place) { pc = place }
+                Halt { return }
+            }
+        }
+    }
+}
+
+fn main() {
+    let args = os.args()
+    let n = args[1].parse_int() else 0
+    let rounds = args[2].parse_int() else 0
+    // r0 zero, r1 one, r2 n, r3 i, r4 j, r5 test, r6 count, r7 value
+    let ops = [
+        Op.Put(0, 0), Op.Put(1, 1), Op.Put(2, n), Op.Put(3, 0),
+        Op.Sub(5, 3, 2), Op.Way(5, 6, 9, 9), Op.Store(3, 0), Op.Add(3, 3, 1), Op.Jump(4),
+        Op.Put(3, 2), Op.Put(6, 0),
+        Op.Sub(5, 3, 2), Op.Way(5, 13, 24, 24), Op.Load(7, 3), Op.Way(7, 22, 15, 22),
+        Op.Add(6, 6, 1), Op.Mul(4, 3, 3),
+        Op.Sub(5, 4, 2), Op.Way(5, 19, 22, 22), Op.Store(4, 1), Op.Add(4, 4, 3), Op.Jump(17),
+        Op.Add(3, 3, 1), Op.Jump(11),
+        Op.Halt
+    ]
+    let mut m = Machine(regs: [0, 0, 0, 0, 0, 0, 0, 0], memory: [], steps: 0)
+    for i in 0..n { m.memory.push(0) }
+    for r in 0..rounds { m.run(&ops) }
+    print(m.regs[6], m.steps)
+}

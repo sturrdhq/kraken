@@ -1950,8 +1950,8 @@ impl<'a> FnLowerer<'a> {
             me.params.push((id, name.to_string(), ty));
             id
         };
-        me.shows_to = Some(param("_to", text));
-        me.printed = Printed::If(param("_prints", Type::Bool));
+        let (to, prints) = (param("_to", text), param("_prints", Type::Bool));
+        (me.shows_to, me.printed) = (Some(to), Printed::If(prints));
         me.lower_fn(decl);
         // What a `close` prints comes before the text, so that one has to be ready first.
         let closes = |local: &IrLocal| !registry.closers(&local.ty).is_empty();

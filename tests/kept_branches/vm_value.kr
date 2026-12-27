@@ -1,0 +1,36 @@
+// The place is the value of an `if`, there is an inner loop, and an `if` behind the `when` starts again.
+enum Op { Skip(n: int), Go(on: int, place: int), Find(x: int), Halt }
+
+fn run(ops: &[Op], all: &[int]) -> int {
+    let mut pc = 0
+    let mut left = 20
+    let mut sum = 0
+    while left > 0 {
+        when ops[pc] {
+            Skip(n) {
+                sum += n
+                pc += 1
+            }
+            Go(on, place) { pc = if sum % on == 0 { place } else { pc + 1 } }
+            Find(x) {
+                let mut low = 0
+                let mut high = all.len() as int
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if all[mid] < x { low = mid + 1 } else { high = mid }
+                }
+                sum += low
+                pc += 1
+            }
+            Halt { return sum }
+        }
+        left -= 1
+        if pc >= ops.len() as int { pc = 0 }
+    }
+    return sum
+}
+
+fn main() {
+    print(run(&[Op.Skip(3), Op.Go(5, 0), Op.Find(7), Op.Go(2, 1)], &[1, 3, 5, 7, 9]))
+    print(run(&[Op.Skip(3), Op.Halt], &[]))
+}

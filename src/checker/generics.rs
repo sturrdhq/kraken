@@ -2878,7 +2878,7 @@ impl<'a> FnChecker<'a> {
             return;
         };
         let key = format!("{owner}.{name}");
-        if self.two_names || self.registry.limited.contains(owner) {
+        if self.counts_in_limits(&Type::Struct(owner.to_string())) {
             self.findings.without_a_call.entry(key.clone()).or_insert(span);
         }
         if self.registry.functions.contains_key(&key) {
