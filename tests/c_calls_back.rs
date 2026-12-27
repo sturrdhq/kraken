@@ -133,9 +133,21 @@ fn calls() {
 ";
     let ways = [
         ("main", "calls()", "called by calls at src/main.kr:27:5\n     called by main"),
-        ("a catch", "print(sync.catch_panic(|| calls()))", "called by calls at src/main.kr:27:5\n     called by closure 1 in main"),
-        ("a task", "sync.spawn(|| calls()).wait()", "called by calls at src/main.kr:27:5\n     called by task 1 in main"),
-        ("a thread", "sync.spawn_os(|| calls()).wait()", "called by calls at src/main.kr:27:5\n     called by task 1 in main"),
+        (
+            "a catch",
+            "print(sync.catch_panic(|| calls()))",
+            "called by calls at src/main.kr:27:5\n     called by closure 1 in main",
+        ),
+        (
+            "a task",
+            "sync.spawn(|| calls()).wait()",
+            "called by calls at src/main.kr:27:5\n     called by task 1 in main",
+        ),
+        (
+            "a thread",
+            "sync.spawn_os(|| calls()).wait()",
+            "called by calls at src/main.kr:27:5\n     called by task 1 in main",
+        ),
         ("a thread of C", "on_threads(broken, 1)", "called by C code\n"),
     ];
     thread::scope(|scope| {
@@ -183,7 +195,10 @@ fn main() {
 #[test]
 fn what_c_gives_is_checked() {
     let (code, _, wrong) = run("\nfn main() { print(nothing(|place| *place)) }\n");
-    assert!(code != Some(0) && wrong.starts_with("kraken panic: C gave null for `place`, but its type has no `?`\n"), "{wrong}");
+    assert!(
+        code != Some(0) && wrong.starts_with("kraken panic: C gave null for `place`, but its type has no `?`\n"),
+        "{wrong}"
+    );
 
     let add = "|a, b| { *a += *b }";
     let (code, _, wrong) = run(&format!("\nfn main() {{ print(two({add}, true)) }}\n"));

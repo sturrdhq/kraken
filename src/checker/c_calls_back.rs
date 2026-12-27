@@ -35,7 +35,9 @@ impl ProgramChecker<'_> {
         if SIGNALS.contains(&without_modules(&c.name).as_str()) {
             let found = Diagnostic::error("a function of Kraken can't handle a signal", written.span)
                 .with_code("c-function")
-                .with_note("a signal can come while a list grows or a text is printed, and then these are only half done")
+                .with_note(
+                    "a signal can come while a list grows or a text is printed, and then these are only half done",
+                )
                 .with_help("a server can use `net.stop_on_signals()`");
             self.report(found);
             return true;
@@ -111,7 +113,9 @@ impl<'a> FnChecker<'a> {
                 Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&name[..]) => names.push(name),
                 _ => {}
             });
-            names.retain(|name| self.lookup_var(name).is_some() && !closure.params.iter().any(|param| param.name.name == *name));
+            names.retain(|name| {
+                self.lookup_var(name).is_some() && !closure.params.iter().any(|param| param.name.name == *name)
+            });
             let used = names.iter().find_map(|name| {
                 let at = match Search::new(&Uses::default(), name, &[]).next_use(&closure.body.stmts) {
                     NextUse::Read(at) => at,

@@ -123,7 +123,9 @@ fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool 
             }
             called.extend(registry.closers(&local.ty).iter().map(|owner| format!("{owner}.close")));
             let shown = registry.shown(&local.ty);
-            called.extend(shown.iter().map(|owner| format!("{owner}.{}", registry.own_string(owner).unwrap_or_default())));
+            called.extend(
+                shown.iter().map(|owner| format!("{owner}.{}", registry.own_string(owner).unwrap_or_default())),
+            );
         }
         for name in called {
             if is_in_c(registry, &name) {

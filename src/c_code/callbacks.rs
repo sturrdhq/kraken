@@ -45,7 +45,8 @@ impl Callback {
 
     /// Adds a function that nobody calls. It has the parameters that C gives, and turns each into what Kraken gets.
     pub fn add_checks(&self, lines: &mut Lines, i: usize, k: usize, c: &CSignature, guesses: &Guesses) {
-        let mut params: Vec<String> = c.params.iter().enumerate().map(|(j, ty)| format!("__typeof__({ty}) a{j}")).collect();
+        let mut params: Vec<String> =
+            c.params.iter().enumerate().map(|(j, ty)| format!("__typeof__({ty}) a{j}")).collect();
         let has_result = self.result != Type::Void;
         let gives = guesses.c_type_at(&self.result, Place::Gives(i, k));
         if has_result {

@@ -115,7 +115,9 @@ pub enum IrWay {
     Caught,
     /// Called by C. It ends the program if there is a panic, because that can't go on through the functions of C. If C keeps
     /// it, C can call it whenever it likes. If not, only until the call that gives it to C is done.
-    FromC { is_kept: bool },
+    FromC {
+        is_kept: bool,
+    },
 }
 
 /// What the function of a closure gets besides its parameters.

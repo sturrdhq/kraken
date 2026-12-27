@@ -10361,7 +10361,8 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             .collect();
         for (i, (a, first, changes)) in pointers.iter().enumerate() {
             for (b, second, _) in pointers[i + 1..].iter().filter(|(_, _, other)| *changes || *other) {
-                let message = format!("C gave the same value for `{first}` and `{second}`, and one of them can change it");
+                let message =
+                    format!("C gave the same value for `{first}` and `{second}`, and one of them can change it");
                 let part = |a, b| format!("(uintptr_t)v{a} < (uintptr_t)v{b} + sizeof(*v{b})");
                 let test = format!("v{a} != NULL && {} && {}", part(a, b), part(b, a));
                 writeln!(self.out, "    if (KR_UNLIKELY({test})) kr_fatal(\"{message}\");").unwrap();
