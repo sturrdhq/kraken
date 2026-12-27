@@ -13,6 +13,7 @@ use crate::types::{
 
 mod answers;
 mod borrows;
+mod c_calls_back;
 mod c_types;
 mod closing;
 mod closures;
@@ -42,6 +43,7 @@ pub(crate) mod tests;
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
 use decls::wrong_map_key;
+pub(crate) use exprs::duplicate_arm;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;

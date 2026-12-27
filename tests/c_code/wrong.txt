@@ -97,8 +97,7 @@ error: `each` is different in "store.h"
 15 |     fn each(f: *u8)
    |                ^^^ C has `void (*)(int)`
    = note: in C: `void each(void (*)(int))`
-   = note: Kraken can't use it yet, because of the type `void (*)(int)`
-   = help: write a small C function for it, in a file that `sources` in `[c]` inside `kraken.toml` names
+   = help: write `fn each(f: fn(i32))`
 
 error: the C function `gone` can't be used here
   --> src/main.kr:16:8

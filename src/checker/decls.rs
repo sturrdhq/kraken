@@ -106,6 +106,7 @@ impl<'p> ProgramChecker<'p> {
     }
 
     pub(super) fn check_program(&mut self, program: &'p Program) {
+        self.registry.file_starts.clone_from(&program.file_starts);
         self.collect_type_names(program);
         // The types below can have a constant as the length of an array.
         self.collect_consts(program);
@@ -187,14 +188,14 @@ impl<'p> ProgramChecker<'p> {
                         continue;
                     }
                     // A second struct of C with the same name is reported with the imports.
-                    if s.is_c && self.registry.type_places.contains_key(&s.name.name) || !self.is_first_type(&s.name) {
+                    if s.c.is_some() && self.registry.type_places.contains_key(&s.name.name) || !self.is_first_type(&s.name) {
                         continue;
                     }
                     if !s.type_params.is_empty() {
                         self.add_generic_type(&s.name, &s.type_params, item);
                         continue;
                     }
-                    if s.is_c {
+                    if s.c.is_some() {
                         self.registry.c_structs.insert(s.name.name.clone());
                     }
                     self.registry.structs.insert(

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::names::REPORTED;
+use crate::names::{REPORTED, without_modules};
 use crate::span::{Diagnostic, Span};
 use crate::types::{ConstDef, ConstVal, FloatType, IntType, Type, is_const_type};
 
@@ -41,6 +41,10 @@ impl<'p> ProgramChecker<'p> {
             if is_builtin_type(name) || is_builtin_function(name) {
                 let what = if is_builtin_type(name) { "type" } else { "function" };
                 self.error(format!("cannot redefine built-in {what} `{name}`"), c.name.span);
+                continue;
+            }
+            if c.value.is_none() && self.consts.decls.contains_key(name) {
+                // `names::resolve` has reported it.
                 continue;
             }
             if let Some(first) = self.consts.decls.get(name) {
@@ -128,6 +132,10 @@ impl<'p> ProgramChecker<'p> {
 
     fn eval_const(&mut self, decl: &ConstDecl) -> Option<ConstDef> {
         let name = &decl.name.name;
+        let Some(value) = &decl.value else {
+            let ty = self.type_of_c_const(decl.ty.as_ref()?)?;
+            return Some(ConstDef { name: name.to_string(), ty, value: ConstVal::InC, span: decl.name.span });
+        };
         let mut expected: Option<Type> = None;
         let mut declared_invalid = false;
         if let Some(te) = &decl.ty {
@@ -146,7 +154,7 @@ impl<'p> ProgramChecker<'p> {
         let evaluated = if declared_invalid {
             None
         } else {
-            self.eval_const_expr(&decl.value, expected.as_ref())
+            self.eval_const_expr(value, expected.as_ref())
         };
 
         let (val_ty, val) = evaluated?;
@@ -154,13 +162,13 @@ impl<'p> ProgramChecker<'p> {
             if val_ty != exp {
                 let message = format!("type mismatch in constant `{name}`: expected `{exp}`, found `{val_ty}`");
                 let help = (exp.is_numeric() && val_ty.is_numeric()).then(|| format!("convert explicitly with `as {exp}`"));
-                self.report(Diagnostic::error(message, decl.value.span).with_some_help(help));
+                self.report(Diagnostic::error(message, value.span).with_some_help(help));
                 return None;
             }
             exp
         } else {
             if !is_const_type(&val_ty) {
-                self.report_non_const_type(&val_ty, decl.value.span);
+                self.report_non_const_type(&val_ty, value.span);
                 return None;
             }
             check_array_size_limits(&self.registry, &val_ty, decl.span, &mut self.diagnostics);
@@ -213,6 +221,12 @@ impl<'p> ProgramChecker<'p> {
                 }
                 if self.consts.decls.contains_key(name.as_str()) {
                     let def = self.resolve_one_const(name)?;
+                    if def.value == ConstVal::InC {
+                        let message = format!("the value of `{}` is in a C header, so it isn't known yet here", without_modules(name));
+                        let help = "work it out in a function, or write a constant with the number itself";
+                        self.report(Diagnostic::error(message, expr.span).with_code("c-constant").with_help(help));
+                        return None;
+                    }
                     return Some((def.ty, def.value));
                 }
                 if self.consts.is_function(name) {

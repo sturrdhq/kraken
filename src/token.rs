@@ -229,6 +229,12 @@ impl TokenKind {
         }
     }
 
+    /// The word itself, if it is one that no name in Kraken can have.
+    pub fn word(&self) -> Option<String> {
+        let shown = self.to_string();
+        shown.strip_prefix("kw(")?.strip_suffix(')').map(str::to_string)
+    }
+
     /// Human-readable token description for compiler diagnostics (distinct from `Display` used by `kraken lex`).
     pub fn describe(&self) -> String {
         match self {
