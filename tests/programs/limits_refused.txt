@@ -108,19 +108,17 @@ impl DoInAnImpl for InAnImpl[T: Named] {
 fn one_with_and_one_without[T: Named, U](x: &T, y: U) -> int { return x.volume() }
 
 fn main() {}
-//> main.kr:28:55 cannot apply `+` to `i64?` and `i64`
-//> main.kr:30:53 type mismatch: expected `i64`, found `i64?`
-//> main.kr:37:13 cannot move `T` through a pointer
-//> main.kr:43:40 cannot call `.grow()` through a read-only `&` borrow
-//> main.kr:45:56 `T.name` takes 0 arguments, found 1
-//> main.kr:90:33 cannot move `T` through a pointer
-//> main.kr:100:34 cannot move `T` through a pointer
 //> main.kr:13:59 `name` takes `self`
 //> main.kr:15:51 `.done()` takes `self` by value, not a borrow
 //> main.kr:19:26 `.done()` takes `self` by value, not a borrow
 //> main.kr:24:13 `grow` does not return a value
+//> main.kr:28:55 cannot apply `+` to `i64?` and `i64`
+//> main.kr:30:53 type mismatch: expected `i64`, found `i64?`
 //> main.kr:32:71 `&T` has no method `done2`
+//> main.kr:37:13 cannot move `T` through a pointer
 //> main.kr:41:34 cannot call `.grow()` on `x` because it is not mutable
+//> main.kr:43:40 cannot call `.grow()` through a read-only `&` borrow
+//> main.kr:45:56 `T.name` takes 0 arguments, found 1
 //> main.kr:47:55 type mismatch: expected `U`, found `T`
 //> main.kr:49:84 type mismatch: expected `U`, found `T`
 //> main.kr:51:39 type mismatch: expected `T`, found `i64`
@@ -136,6 +134,8 @@ fn main() {}
 //> main.kr:81:41 `T` has no field `n`
 //> main.kr:83:61 `T` has no method `make`
 //> main.kr:85:57 `&T` has no method `len`
+//> main.kr:90:33 cannot move `T` through a pointer
+//> main.kr:100:34 cannot move `T` through a pointer
 //> main.kr:103:73 `&T` has no method `volume`
 
 === a_type_without_the_trait
