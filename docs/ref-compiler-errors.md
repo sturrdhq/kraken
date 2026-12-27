@@ -46,6 +46,7 @@ fn main() {}
 
 ```text
 error: cannot find type `User`
+  = help: did you mean `str`?
 ```
 
 **Fix:** Check the spelling, or [import](ref-modules.md#imports) it. [`Self`](ref-traits.md#self) only works in a trait and an `impl`.
@@ -102,6 +103,7 @@ when n {
 
 ```text
 error: duplicate `when` arm for `1`
+  = help: remove one of the two
 ```
 
 **Fix:** Remove one.
@@ -493,6 +495,7 @@ fn main() { print(add(1)) }
 
 ```text
 error: `add` takes 2 arguments, found 1
+  = help: it is declared as `add(a: int, b: int)`
 ```
 
 **Fix:** Compare it with the signature.
@@ -626,6 +629,7 @@ fn main() { print(sign(1)) }
 
 ```text
 error: `sign` does not return a value on every path
+  = help: add a `return` with a value of type `int`
 ```
 
 **Fix:** Add one at the end.
@@ -674,6 +678,7 @@ fn main() { save() }
 
 ```text
 error: `save` returns nothing, so `return` cannot take a value
+  = help: add `-> Type` to the function, or return without a value
 ```
 
 **Fix:** Add `-> int` to the signature, or remove the value.
@@ -724,7 +729,7 @@ fn main() {
 
 ```text
 error: `when` does not cover every variant of `Light`
-  = help: add an arm for `Green`, or add a `_` arm to match the rest
+  = help: add a `Green { ... }` arm
 ```
 
 **Fix:** Add an arm for each missing one, or a `_`.
@@ -741,7 +746,7 @@ when 5 {
 
 ```text
 error: `when` on `i64` is not exhaustive
-  = help: add a `_` arm to match the rest
+  = help: add a `_ { ... }` arm for everything else
 ```
 
 **Fix:** Add a `_` arm for all others.
@@ -822,7 +827,7 @@ fn main() {
 
 ```text
 error: cannot access `.name` on optional value `user`
-  = help: handle `none` with `else`, such as `let user = ... else { return }`
+  = help: handle `none` first: `let value = ... else { return }`
 ```
 
 **Fix:** Get the value with `else` or `if let` first.
@@ -869,7 +874,7 @@ fn main() { print(load() else 0) }
 
 ```text
 error: ambiguous `else` on `i64? fails str`
-  = help: handle the error first with `else err { ... }`
+  = help: handle the error first with `else err { ... }`, then the `none`
 ```
 
 **Fix:** Handle the error first, then the [optional](ref-optionals.md#an-optional-and-an-error).
@@ -886,7 +891,7 @@ fn main() { save() }
 
 ```text
 error: unhandled error from `save`
-  = help: handle the error with `else err { ... }`
+  = help: add `else err { ... }` to handle the `str`
 ```
 
 **Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
@@ -958,6 +963,7 @@ fn main() {}
 
 ```text
 error: `try` error type `str` does not match `load`'s `fails i64`
+  = help: handle the error here with `else err { ... }`
 ```
 
 **Fix:** An error becomes a `str` if its type has an `impl Debug`, and an own type with an `impl From`. See [To another type of error](ref-errors.md#to-another-type-of-error).
@@ -990,6 +996,7 @@ n = 2
 
 ```text
 error: cannot assign to `n` because it is not mutable
+  = help: write `let mut n`
 ```
 
 **Fix:** Write `let mut`.
@@ -1075,6 +1082,7 @@ print(name.take())
 
 ```text
 error: cannot call `.take()` on `name` because it is not mutable
+  = help: write `let mut name`
 ```
 
 **Fix:** Write `let mut`.
@@ -1469,9 +1477,9 @@ print(name)
 ```
 
 ```text
-error: block result borrows data that is dropped at the end of this block
 error: cannot borrow a temporary value
   = help: bind the value to a variable with `let` first
+error: block result borrows data that is dropped at the end of this block
 ```
 
 **Fix:** Declare the variable before the block.
@@ -2104,6 +2112,7 @@ fn main() { print(Shape.area(&Circle(r: 1.0))) }
 
 ```text
 error: `Circle` doesn't have the trait `Shape`
+  = help: write `impl Shape for Circle { ... }`
 ```
 
 **Fix:** Write an `impl Shape for Circle`. For a [limit](ref-traits.md#in-generic-code) such as `[T: Shape]`, the `T` in the call needs it. A pointer doesn't have the traits of its value.
@@ -2330,6 +2339,7 @@ fn main() {}
 
 ```text
 error: a default can't use a type parameter
+  = help: write a type that doesn't depend on the call, such as `int`
 ```
 
 **Fix:** Write a type such as `int`, or leave the default out.
@@ -2446,6 +2456,178 @@ error: `users.User` can't be written as JSON here
 ```
 
 **Fix:** Name the field in [`fields()`](std-json.md#private-fields), or write the JSON in the module of the struct.
+
+## Closures
+
+### closure-changes
+
+The function only takes a [closure](ref-closures.md#what-it-may-do) that reads. A closure that is kept can't change what is around it either.
+
+```kraken error
+fn total(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut sum = 0
+    for x in xs { sum += f(x) }
+    return sum
+}
+
+fn main() {
+    let mut seen = 0
+    print(total(&[1, 2], |x| { seen += 1; return x }), seen)
+}
+```
+
+```text
+error: this closure can't change `seen`
+  = help: only a function that takes a `&mut fn(..)` lets a closure change something
+```
+
+**Fix:** If the function is yours, let it take a `&mut fn(..)`. For a closure that is kept, use a [`Mutex`](std-sync.md#mutex-1).
+
+### closure-changes-copy
+
+A task has its own copy of a number, so a change in there would be lost.
+
+```kraken error
+import "std/sync"
+
+fn main() {
+    let mut count = 1
+    let task = sync.spawn(|| { count += 1 })
+    task.wait()
+    print(count)
+}
+```
+
+```text
+error: this closure can't change `count`, because it has a copy of it
+  = help: give the new value back as the result of the closure
+```
+
+**Fix:** Give the new value back, `let count = sync.spawn(|| count + 1).wait()`, or share a [`Mutex`](std-sync.md#mutex-1).
+
+### closure-moves
+
+A closure can run more than once, but a value can only be given away once.
+
+```kraken error
+fn twice(f: &fn()) {
+    f()
+    f()
+}
+
+fn save(name: str) { print(name) }
+
+fn main() {
+    let name = str("Ada")
+    twice(|| save(name))
+}
+```
+
+```text
+error: this closure can't give `name` away
+  = help: use a pointer to it, or a `.copy()`
+```
+
+**Fix:** Pass a pointer or a `.copy()`. Only a closure [in a lock](ref-closures.md#in-a-lock) can give something away, because it runs once.
+
+### closure-gives
+
+What the closure gives doesn't fit. Here, it would point into a value that the closure owns.
+
+```kraken error
+fn main() {
+    let name = str("Ada")
+    let first: fn() -> &str = || name[0..1]
+    print(first())
+}
+```
+
+```text
+error: this closure can't give a pointer to what it owns
+  = help: give a text of its own: `str(..)`
+```
+
+**Fix:** Give a value of its own, such as `str(name[0..1])` with the type `fn() -> str`.
+
+### closure-stores
+
+The closure stores a pointer in the data that it was given. That data can be used after the closure is gone.
+
+```kraken error
+fn fill(f: &fn(&mut [&str])) {
+    let mut names: [&str] = []
+    f(&mut names)
+    print(names)
+}
+
+fn main() {
+    let name = str("Ada")
+    fill(|names| names.push(&name))
+}
+```
+
+```text
+error: this closure can't store a pointer to `name` in its parameter
+  = help: store a copy, or do it in a loop instead of a closure
+```
+
+**Fix:** Store a copy, or use a loop.
+
+### closure-params
+
+The closure has more or fewer parameters than the function gives it.
+
+```kraken error
+fn call(f: &fn(int) -> int) -> int { return f(1) }
+
+fn main() { print(call(|a, b| a + b)) }
+```
+
+```text
+error: this closure has 2 parameters, but it gets 1
+  = help: it has to fit `fn(i64) -> i64`
+```
+
+**Fix:** Write one name for each value.
+
+### closure-place
+
+A closure for a `&fn(..)` only lasts for the call, so it can't be kept there. This also comes for the old form of a [pointer to a function variable](ref-closures.md#a-pointer-to-a-function-variable).
+
+```kraken error
+fn half(n: int) -> int { return n / 2 }
+
+fn swap(f: &mut fn(int) -> int) { *f = half }
+
+fn main() {}
+```
+
+```text
+error: the function behind a `&fn(..)` can only be called
+  = help: call it without the `*`, or write `&mut (fn(i64) -> i64)` for a pointer to a variable that holds a function
+```
+
+**Fix:** Keep the closure itself, with the type `fn(int) -> int`. For a pointer to a variable, write `&mut (fn(int) -> int)`.
+
+### chain-points-into-nothing
+
+[`filter`](ref-lists.md#filter) and [`find`](ref-lists.md#find) point into the list, but nothing keeps this list.
+
+```kraken error
+fn load() -> [str] { return ["a", "bb"] }
+
+fn main() {
+    let long = load().filter(|x| x.len() > 1)
+    print(long)
+}
+```
+
+```text
+error: the result of `filter` would point into a value that is gone by then
+  = help: give that value a name in a line before this one, or copy what you need from it
+```
+
+**Fix:** Give the list a name first: `let all = load()`.
 
 ## Tasks
 

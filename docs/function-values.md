@@ -44,30 +44,45 @@ fn main() {
 
 Methods work as well. If a struct `User` has a method `text(&self) -> str`, then `User.text` is a value of the type `fn(&User) -> str`.
 
-## Give it more to work with
+## Write it where you need it
 
-A function value can't use variables from around it. There are no closures. Pass what it needs as one more argument:
+A closure is a function without a name. It stands right in the call, and can use the variables around it:
 
 ```kraken
-fn at_least(n: int, limit: int) -> bool { return n >= limit }
-
-fn keep(numbers: &[int], test: fn(int, int) -> bool, value: int) -> [int] {
+fn keep(numbers: &[int], test: &fn(int) -> bool) -> [int] {
     let mut out: [int] = []
     for n in numbers {
-        if test(n, value) { out.push(n) }
+        if test(n) { out.push(n) }
     }
     return out
 }
 
 fn main() {
-    print(keep(&[5, 12, 8, 20], at_least, 10))
+    let limit = 10
+    print(keep(&[5, 12, 8, 20], |n| n >= limit))
 }
 //> [12, 20]
 ```
 
-The library does the same. For example, [`Mutex.update_with`](std-sync.md#mutexupdate_with) takes a function and a value for it.
+`&fn` means that `keep` only uses the closure during the call. With `&mut fn`, the closure can change variables around it.
 
-All details: [Function Types](ref-function-types.md)
+## Keep a closure
+
+Without the `&`, a closure can be kept or given back. It then owns what it uses:
+
+```kraken
+fn greeter(greeting: str) -> (fn(&str) -> str) {
+    return |name| f"{greeting}, {name}"
+}
+
+fn main() {
+    let hello = greeter("Hello")
+    print(hello("Ada"), hello("Alan"))
+}
+//> Hello, Ada Hello, Alan
+```
+
+All details: [Closures](ref-closures.md), [Function Types](ref-function-types.md)
 
 ## Next
 

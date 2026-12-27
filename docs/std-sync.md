@@ -6,7 +6,7 @@ Runs functions at the same time, and lets them work together. The [Concurrency G
 
 | Need | Use |
 | :--- | :--- |
-| Run something at the same time | [`spawn`](#spawn), or [`spawn1`](#spawn1) to [`spawn3`](#spawn3) to pass values |
+| Run something at the same time | [`spawn`](#spawn) |
 | Run a function and get its result later | [`spawn`](#spawn) and [`wait`](#wait-for-a-result) |
 | Send values from one task to another | [`channel`](#channel) |
 | Change one value from several tasks | [`mutex`](#mutex) |
@@ -78,27 +78,41 @@ fn main() fails str {
 - A function that can fail needs a `wait`. `sync.spawn(names)` alone is [an error](ref-compiler-errors.md#lost-task-error), because nobody would see what went wrong. If you keep the task in a variable and never wait, the error is lost.
 - The type is `Task[int]`, or `Task[int fails str]` for a function that can fail, and `Task[void]` for one without a result.
 
-Only `spawn` and `spawn_os` give a task. A function that needs values, as with `spawn1`, sends its result through a [channel](#example).
+For a function that needs values, write a [closure](ref-closures.md). What it uses moves into the task, and numbers are copied:
+
+```kraken
+import "std/sync"
+
+fn letters(text: &str) -> int { return text.len() as int }
+
+fn main() {
+    let text = str("a long text")
+    let n = sync.spawn(|| letters(&text))
+    print(n.wait())
+}
+//> 11
+```
+
+If you still need the value outside, give the task a `.copy()` or a [`Shared`](#shared-1).
 
 ## Change a value from several tasks
 
 ```kraken
 import "std/sync"
-import Mutex from "std/sync"
-
-fn add(total: &mut int, n: int) { *total += n }
-fn read(total: &mut int) -> int { return *total }
-
-fn work(total: Mutex[int], n: int) { total.update_with(n, add) }
 
 fn main() {
     let total = sync.mutex(0)
-    for n in 1..5 { sync.spawn2(work, total.clone_handle(), n) }
+    for n in 1..5 {
+        let total = total.clone_handle()
+        sync.spawn(|| total.update(|all| *all += n))
+    }
     let _ = sync.wait_all(5000)
-    print(total.with_lock(read))
+    print(total.with_lock(|all| *all))
 }
 //> 10
 ```
+
+The value is locked while the closure runs. It can use, change and [give away](ref-closures.md#in-a-lock) what is around it.
 
 ## Tasks
 
@@ -142,7 +156,7 @@ Everything in `std/sync`:
 | [`spawn_os1`](#spawn_os1) | Runs `f(arg)` on its own dedicated OS thread, moving `arg` into the thread. |
 | [`spawn_os2`](#spawn_os2) | Runs `f(a, b)` on its own dedicated OS thread, moving `a` and `b` into the thread. |
 | [`spawn_os3`](#spawn_os3) | Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into the thread. |
-| [`catch_panic`](#catch_panic) | Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large. |
+| [`catch_panic`](#catch_panic) | Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. |
 | [`yield_now`](#yield_now) | Cooperatively yields the current task so other ready tasks can run. |
 | [`sleep_ms`](#sleep_ms) | Sleeps the current task for at least `ms` milliseconds without blocking a worker OS thread. |
 | [`wait_all`](#wait_all) | Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish. |
@@ -170,9 +184,12 @@ fn spawn[R](f: fn() -> R) -> Task[R]
 Runs `f` in a new lightweight M:N task on the worker pool. `wait` on the task gives its result:
 
 ```api
-let task = sync.spawn(count_words)
+let task = sync.spawn(|| count_words(&text))
 print(task.wait())
 ```
+
+What the closure uses moves into the task, and numbers are copied. For anything that is still needed outside, give it
+a `.copy()` or a `sync.shared(..)`.
 
 Without `wait`, the task still runs to its end.
 
@@ -238,10 +255,17 @@ Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into 
 fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R?
 ```
 
-Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large.
-If `f` has no result, this returns a `bool` instead: `true` if there was no panic.
+Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. If it has
+no result, this returns a `bool` instead: `true` if there was no panic.
 
-The message of the panic is still written. Everything that `f` owned is closed, and then the program goes on
+```api
+let answer = sync.catch_panic(|| answer_to(&request)) else { return }
+```
+
+The closure can use what is around it, but not change it, because that could be half changed after a panic. A
+function with one parameter gets its value after it: `sync.catch_panic(f, value)`.
+
+The message of the panic is still written. Everything that the function owned is closed, and then the program goes on
 after this call. In the end, its exit code is 1. A panic while a `Mutex` is locked still ends the program,
 because the value in it can be half changed.
 
@@ -528,15 +552,15 @@ Creates a new mutex guarding `val`.
 ### Mutex.update
 
 ```api
-fn update(&self, f: fn(&mut T))
+fn update(&self, f: &mut fn(&mut T))
 ```
 
-Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks.
+Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
 
 ### Mutex.update_with
 
 ```api
-fn update_with[A](&self, arg: A, f: fn(&mut T, A))
+fn update_with[A](&self, arg: A, f: &mut fn(&mut T, A))
 ```
 
 Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
@@ -544,15 +568,16 @@ Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, an
 ### Mutex.with_lock
 
 ```api
-fn with_lock[R](&self, f: fn(&mut T) -> R) -> R
+fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self
 ```
 
-Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result.
+Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
+`users.with_lock(|all| all.len())`. The result can't point into the value.
 
 ### Mutex.with_lock_with
 
 ```api
-fn with_lock_with[A, R](&self, arg: A, f: fn(&mut T, A) -> R) -> R
+fn with_lock_with[A, R](&self, arg: A, f: &mut fn(&mut T, A) -> R) -> R from f, arg, self
 ```
 
 Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.

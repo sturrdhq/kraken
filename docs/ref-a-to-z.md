@@ -46,6 +46,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | :--- | :--- |
 | [`.abs`](ref-all-methods.md#abs) |  |
 | [`acos`](std-math.md#acos) | `std/math` · Computes the arccosine of `x` (result in radians). |
+| [`.all`](ref-lists.md#all) | Whether f says yes to every item. |
+| [`.any`](ref-lists.md#any) | Whether f says yes to at least one item. |
 | [`.append`](ref-lists.md#append) | Moves all items of another list to the end of this one. |
 | [`append_bytes`](std-fs.md#append_bytes) | `std/fs` · Appends raw `data` bytes to the file at `path`, creating it if it does not exist. |
 | [`append_file`](std-fs.md#append_file) | `std/fs` · Appends `text` to the file at `path`, creating it if it does not exist. |
@@ -98,7 +100,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 
 | Name | What it is |
 | :--- | :--- |
-| [`catch_panic`](std-sync.md#catch_panic) | `std/sync` · Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large. |
+| [`catch_panic`](std-sync.md#catch_panic) | `std/sync` · Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. |
 | [`cbrt`](std-math.md#cbrt) | `std/math` · Computes the cube root of `x`. |
 | [`.ceil`](ref-floats.md#ceil) | The next whole number above, as a float. |
 | [`chacha20_poly1305_open`](std-crypto.md#chacha20_poly1305_open) | `std/crypto` · Verifies and decrypts an RFC 8439 ChaCha20-Poly1305 ciphertext-and-tag buffer. |
@@ -131,6 +133,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`cos`](std-math.md#cos) | `std/math` · Computes the cosine of `x` (in radians). |
 | [`cos_f32`](std-math.md#cos_f32) | `std/math` · Computes the 32-bit cosine of `x` (in radians). |
 | [`cosh`](std-math.md#cosh) | `std/math` · Computes the hyperbolic cosine of `x`. |
+| [`.count`](ref-lists.md#count) | How many items f says yes to. |
 | [`cpu_count`](std-os.md#cpu_count) | `std/os` · Returns the number of CPU cores available to this process (at least 1), respecting Linux CPU affinity and cgroup CPU limits (rounded down). |
 | [`cwd`](std-os.md#cwd) | `std/os` · Returns the current working directory as an absolute path. |
 
@@ -245,7 +248,8 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`FileInfo`](std-fs.md#fileinfo) | `std/fs` · Metadata about a file, directory, or symbolic link. |
 | [`FileKind`](std-fs.md#filekind) | `std/fs` · The kind of entry at a filesystem path. |
 | [`fill`](std-template.md#fill) | `std/template` · Puts the values into the places of a template. |
-| [`.find`](ref-text.md#find) | The position where text first starts, or none. |
+| [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
+| [`.find`](ref-all-methods.md#find) |  |
 | [`float`](ref-floats.md#types) | float is another name for f64. |
 | [`.floor`](ref-floats.md#floor) | The next whole number below, as a float. |
 | [`flush`](std-os.md#flush) | `std/os` · Flushes buffered standard output immediately. |
@@ -383,6 +387,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | :--- | :--- |
 | [`main`](ref-functions.md#main) | The program starts in fn main(). |
 | [`make_temp_dir`](std-fs.md#make_temp_dir) | `std/fs` · Creates a new temporary directory and returns its path. |
+| [`.map`](ref-lists.md#map) | A list with what f gives for each item. |
 | [`Match`](std-http.md#match) | `std/http` · What a router found for a request. |
 | [`Match`](std-regex.md#match) | `std/regex` · A place in a text where a pattern matches. |
 | [`Match.group`](std-regex.md#matchgroup) | `std/regex` · Returns what a group matched. |
@@ -415,9 +420,9 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Mutex.new`](std-sync.md#mutexnew) | `std/sync` · Creates a new mutex guarding `val`. |
 | [`Mutex.set`](std-sync.md#mutexset) | `std/sync` · Replaces the guarded value with `val` and drops the previous value after unlocking. |
 | [`Mutex.swap`](std-sync.md#mutexswap) | `std/sync` · Replaces the guarded value with `val` and returns the previous value. |
-| [`Mutex.update`](std-sync.md#mutexupdate) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks. |
+| [`Mutex.update`](std-sync.md#mutexupdate) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(\|all\| all.push(user))`. |
 | [`Mutex.update_with`](std-sync.md#mutexupdate_with) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks. |
-| [`Mutex.with_lock`](std-sync.md#mutexwith_lock) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result. |
+| [`Mutex.with_lock`](std-sync.md#mutexwith_lock) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result: `users.with_lock(\|all\| all.len())`. |
 | [`Mutex.with_lock_with`](std-sync.md#mutexwith_lock_with) | `std/sync` · Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result. |
 
 ## N
@@ -571,6 +576,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`Response.text`](std-http.md#responsetext) | `std/http` · A response with plain text. |
 | [`Response.to_bytes`](std-http.md#responseto_bytes) | `std/http` · Returns the bytes to send as the answer to `request`. |
 | [`Response.wrong_method`](std-http.md#responsewrong_method) | `std/http` · The error for a path that exists, but only for these methods. |
+| [`.retain`](ref-lists.md#retain) | Keeps the items that f says yes to, and removes the others. |
 | [`return`](ref-functions.md#return) | return value ends the function with a result, and return ends one without. |
 | [`.reverse`](ref-lists.md#reverse) | Turns the order around. |
 | [`.round`](ref-floats.md#round) | The nearest whole number, as a float. |
@@ -667,6 +673,7 @@ Every keyword, operator, type, function and method, with a link to where it is e
 | [`sleep_ms`](std-sync.md#sleep_ms) | `std/sync` · Sleeps the current task for at least `ms` milliseconds without blocking a worker OS thread. |
 | [`.slice`](ref-all-methods.md#slice) |  |
 | [`sort`](std-collections.md#sort) | `std/collections` · Sorts a list in place, from small to large. |
+| [`.sort_by`](ref-lists.md#sort_by) | Sorts the list itself. |
 | [`sort_by`](std-collections.md#sort_by) | `std/collections` · Sorts a list in place in an order of your own. |
 | [`spawn`](std-sync.md#spawn) | `std/sync` · Runs `f` in a new lightweight M:N task on the worker pool. |
 | [`spawn1`](std-sync.md#spawn1) | `std/sync` · Runs `f(arg)` in a new lightweight M:N task, moving `arg` into the task. |

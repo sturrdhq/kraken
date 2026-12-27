@@ -31,8 +31,11 @@ fn main() {
 | A function of a type | `User.new` |
 | A method | `User.greet` is a `fn(&User)` |
 | A generic function, with its types | `first[int]` |
+| A [closure](ref-closures.md#keep-a-closure) | `\|x\| x + n` |
 
-Built-in functions, enum variants and `main` can only be called. There are no functions without a name, and a function value can't bring variables along. Give it what it needs as a parameter.
+Built-in functions, enum variants and `main` can only be called.
+
+A parameter with the type `&fn(int) -> int` or `&mut fn(int)` is for a [closure that is used during the call](ref-closures.md#what-it-may-do). A [pointer to a variable that holds a function](ref-closures.md#a-pointer-to-a-function-variable) has parentheses: `&(fn(int) -> int)`.
 
 ## In a field
 
@@ -55,8 +58,8 @@ If the type has a method and a field with the same name, `route.handler(...)` ca
 
 ## Copy and compare
 
-A function value is copied like a number and points at no data. Two of them can't be compared with `==`. `print` shows `<fn>`.
+A function value is copied like a number, and holds no borrow. Two of them can't be compared with `==`. `print` shows `<fn>`.
 
 ## Borrows
 
-Without a `from`, the result can point into every parameter, as in a [signature](ref-from.md). To say less, name the parameters: `fn(names: &[str], key: &str) -> &str from names`. A function fits a type if it borrows and stores no more than the type says. This only goes for the function itself: a list of functions or a `&mut` to one needs exactly the same type.
+Without a `from`, the result can point into every parameter, as in a [signature](ref-from.md). To say less, name the parameters: `fn(names: &[str], key: &str) -> &str from names`. A function fits a type if it borrows and stores no more than the type says. This only goes for the function itself: a list of functions or a `&mut (fn(...))` needs exactly the same type.

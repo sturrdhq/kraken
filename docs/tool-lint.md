@@ -85,6 +85,10 @@ A division by a literal zero.
 
 `m[key] = (m.get(key).copy() else 0) + 1`, which searches the map twice. [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) searches once. `--fix` changes it.
 
+### needless-copy
+
+A text that is [copied by itself](ref-text.md#where-a-str-is-needed), but for nothing: the function takes a `str` and only reads it, or nothing uses the text afterwards, as in `User(name: &word)`. `--fix` takes a `&str` in the function, or gives the text away: `User(name: word)`. A copy that you wrote yourself, such as `str(word)`, isn't reported.
+
 ### split-character
 
 A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).

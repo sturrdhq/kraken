@@ -27,7 +27,7 @@ In a release build, the list can have gaps, because `clang` puts functions into 
 | A function is missing | Its last step was the call, so nothing had to come back to it |
 | Another line without a place, or `...` | Two calls that are the same became one |
 
-The first place is always right. For the whole list, run the program with `--debug`. A call that repeats itself is one line with `(500 times)`, and of more than 32 calls, the ones in the middle are only counted.
+The first place is always right. A closure is called `closure 1 in main`. For the whole list, run the program with `--debug`. A call that repeats itself is one line with `(500 times)`, and of more than 32 calls, the ones in the middle are only counted.
 
 ## What can panic
 
@@ -45,16 +45,15 @@ No memory left and a full stack end the program too.
 
 ## Go on after a panic
 
-[`sync.catch_panic(f, value)`](std-sync.md#catch_panic) calls `f(value)` and gives its result, or `none` after a panic. Everything that `f` owned is freed and [closed](ref-closing.md). The exit code of the program isn't 0 after that, also if it goes on to its end.
+[`sync.catch_panic`](std-sync.md#catch_panic) runs a [closure](ref-closures.md) and gives its result, or `none` after a panic. The closure can read the variables around it, but not change them. Everything that it owned is freed and [closed](ref-closing.md). The exit code of the program isn't 0 after that, also if it goes on to its end.
 
 ```kraken panic
 import "std/sync"
 
-fn third(xs: [int]) -> int { return xs[2] }
-
 fn main() {
-    print(sync.catch_panic(third, [1, 2, 3]))
-    print(sync.catch_panic(third, [1]))
+    let xs = [1, 2, 3]
+    print(sync.catch_panic(|| xs[2]))
+    print(sync.catch_panic(|| xs[3]))
 }
 //> 3
 //> none

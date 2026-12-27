@@ -120,6 +120,37 @@ error: cannot store a borrow of `page` into `page` itself
 
 Keep the position instead, such as `first: usize`. The same goes for a function that gets a `&mut Page`: it can't store a pointer to one part of the page in another part.
 
+## Structs with several pointers
+
+A struct can hold several pointers, also with `&mut`. A function can take it, change what is behind it, lend it to others and give it back:
+
+```kraken
+struct Out { lines: &mut [str], count: &mut int }
+
+fn add(out: &mut Out, line: &str) {
+    out.lines.push(line)
+    *out.count += 1
+}
+
+fn header(out: Out) -> Out {
+    let mut out = out
+    add(&mut out, "name")
+    add(&mut out, "----")
+    return out
+}
+
+fn main() {
+    let mut lines: [str] = []
+    let mut count = 0
+    let mut out = header(Out(lines: &mut lines, count: &mut count))
+    add(&mut out, "Ada")
+    print(lines, count)
+}
+//> ["name", "----", "Ada"] 3
+```
+
+The compiler counts each pointer on its own. In a call with `&mut out`, take a field out before: `let title = out.title`, then `add(&mut out, title)`.
+
 ## Solve a borrow error
 
 | Situation | Try |

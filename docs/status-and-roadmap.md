@@ -20,7 +20,6 @@ Kraken is at version 0.2. The [changelog](changelog.md) says what is new. The la
 ## Not there yet
 
 - Packages from other people, and a place to publish them.
-- Functions with values from around them (closures).
 - `select`, to wait for several channels at once.
 - Windows.
 
@@ -29,6 +28,5 @@ Kraken is at version 0.2. The [changelog](changelog.md) says what is new. The la
 | Missing | Use |
 | :--- | :--- |
 | A list with values of different types | An [enum](ref-traits.md#different-types-in-one-list) with one variant for each type |
-| Closures | A function with [one more argument](function-values.md#give-it-more-to-work-with) |
 | `select` | One channel, with an enum for the different messages |
 | Packages | The source files in a folder of your program |

@@ -9,7 +9,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | Rust | Kraken |
 | :--- | :--- |
 | `String`, `&str` | `str`, `&str` |
-| `"hi".to_string()` | [`"hi"`](ref-text.md#text-in-quotes) where a `str` is needed, and `str(name)` for a variable |
+| `name.to_string()`, `"hi".into()` | [Nothing](ref-text.md#where-a-str-is-needed): a `&str` becomes a `str` where one is needed |
 | `Vec<T>`, `&[T]` | `[T]`, `&[T]` |
 | `HashMap<K, V>` | `[K: V]` |
 | `Option<T>` | `T?` |
@@ -26,7 +26,7 @@ Ownership, moves, `&` and `&mut` work as you expect.
 | `impl Serialize`, `impl Deserialize` | `encode` and `decode` in an [`impl Codable`](std-json.md#a-form-of-its-own) |
 | `impl From<X> for AppError` | [`impl From[X] for AppError`](ref-errors.md#to-another-type-of-error), which `try` uses as `?` does. An error with a text goes into `fails str` without it |
 | `impl Drop` | `auto fn close(self)` |
-| `thread::spawn(f).join()` | [`sync.spawn(f).wait()`](std-sync.md#wait-for-a-result) |
+| `thread::spawn(move \|\| f(x)).join()` | [`sync.spawn(\|\| f(x)).wait()`](std-sync.md#wait-for-a-result) |
 | `RUST_BACKTRACE=1` | Nothing: a [panic](ref-panics.md#what-it-looks-like) always lists the functions |
 | `Arc<T>`, `Mutex<T>` | `Shared[T]`, `Mutex[T]` |
 | `format!("{x}")` | `f"{x}"` |
@@ -49,7 +49,7 @@ fn main() {
 
 **Limits are optional.** `fn larger[T](a: T, b: T)` can use `>` without saying so, and the compiler checks each version. With `[T: Shape]`, it can only use what the trait has, as in Rust. There is no `dyn`. A type's own methods stand inside it, without an `impl`.
 
-**No closures** yet. If a function needs values from outside, pass them as arguments.
+**Closures** look the same, but there is no `move`, and no `Fn`, `FnMut` or `Box<dyn Fn>`. The type of the parameter says it: `&fn(int)` only reads, `&mut fn(int)` can change, and `fn(int)` can be kept and owns what it uses. See [Closures](ref-closures.md).
 
 **No `async`.** Every function can wait. See [Concurrency](concurrency.md).
 
@@ -63,7 +63,7 @@ fn main() {
 | `(T, error)` and `if err != nil` | `-> T fails E` and `try` |
 | `nil` | `none`, only for types with a `?` |
 | `[]T`, `map[K]V` | `[T]`, `[K: V]` |
-| `go f(x)` | `sync.spawn1(f, x)` |
+| `go f(x)` | `sync.spawn(\|\| f(x))` |
 | `make(chan T, 8)` | `sync.channel[T](8)`, with a sender and a receiver |
 | `defer f.Close()` | Nothing: a file closes itself |
 | Capital letter to export | `pub` |

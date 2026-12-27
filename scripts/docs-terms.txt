@@ -73,7 +73,7 @@ search multiline string, multi-line string, multiline text, multi-line text, lon
 search string interpolation, format, format string, printf, template string -> ref-formatted-text.html
 search remove prefix, removeprefix, trimprefix, cut prefix, strip prefix -> ref-text.html#strip_prefix
 search remove suffix, removesuffix, trimsuffix, cut suffix, strip suffix, file extension -> ref-text.html#strip_suffix
-search string literal, to_string, tostring, string from literal, str to string, expected str found &str -> ref-text.html#text-in-quotes
+search string literal, to_string, tostring, string from literal, str to string, expected str found &str -> ref-text.html#where-a-str-is-needed
 search impl from, from trait, into, convert error, error conversion, map_err, wrap error, anyhow, question mark -> ref-errors.html#to-another-type-of-error
 search string to int, parse int, atoi, text to number -> ref-text.html#parse_int
 search int to string, tostring, to string, number to text -> ref-built-in-functions.html#str
@@ -97,7 +97,9 @@ search enumerate, index and value, loop with index, loop counter -> ref-loops.ht
 search foreach, loop, for each, iterate -> ref-loops.html
 search target-cpu, march, native, avx, simd, cpu -> tool-cli.html#for-one-processor
 search iterator, generator -> ref-iterators.html
-search lambda, closure, callback, anonymous function, function pointer -> ref-function-types.html
+search lambda, closure, anonymous function, arrow function, capture, move closure, fnmut -> ref-closures.html
+search callback, function pointer -> ref-function-types.html
+search list comprehension, where, select items, collect -> ref-lists.html#with-a-function
 search template, type parameter, generic -> ref-generics.html
 Debug = ref-traits.html#debug
 search tostring, to string, stringer, display, repr, print a struct, custom print, __str__, fmt -> ref-traits.html#debug

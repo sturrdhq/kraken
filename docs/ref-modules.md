@@ -36,7 +36,7 @@ pub fn area(circle: &Circle) -> float { return 3.0 * circle.radius * circle.radi
 pub struct User {
     pub name: str
 
-    pub fn new(name: &str) -> User { return User(name: str(name)) }
+    pub fn new(name: &str) -> User { return User(name: name) }
 }
 // file: app/users/find.kr
 pub fn find(users: &[User], name: &str) -> bool {

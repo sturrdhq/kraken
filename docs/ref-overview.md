@@ -38,6 +38,7 @@ Each page has the syntax, the rules, examples and the mistakes that the compiler
 | [Structs](ref-structs.md) | `struct User { name: str }` |
 | [Enums](ref-enums.md) | `enum Shape { Circle(r: float), Dot }` |
 | [Function Types](ref-function-types.md) | `fn(int) -> int` |
+| [Closures](ref-closures.md) | `\|x\| x + n`, a function without a name |
 
 ## Control flow
 

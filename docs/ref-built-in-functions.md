@@ -40,7 +40,7 @@ fn main() {
 fn str(text: &str) -> str
 ```
 
-Makes a `str` with a copy of the text. [Text in quotes](ref-text.md#text-in-quotes) becomes a `str` without it.
+Makes a `str` with a copy of the text. [Where a `str` is needed](ref-text.md#where-a-str-is-needed), a `&str` becomes one without it.
 
 ## assert
 

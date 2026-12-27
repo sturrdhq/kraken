@@ -33,7 +33,7 @@ fn main() {
     let mut counts: BTreeMap[str, int] = BTreeMap.new()
     for word in text.split(" ") {
         let before = counts.get(word).copy() else 0
-        let _ = counts.insert(str(word), before + 1)
+        let _ = counts.insert(word, before + 1)
     }
     for entry in counts.iter() { print(entry.key, entry.value) }
 }
@@ -49,22 +49,18 @@ A `BTreeMap` keeps its keys in order. If the order doesn't matter, use a normal 
 ## Sort your own types
 
 ```kraken
-import sort_by from "std/collections"
-
 struct Player { name: str, points: int }
-
-fn better(a: &Player, b: &Player) -> bool { return a.points > b.points }
 
 fn main() {
     let mut players = [Player(name: "Ada", points: 7), Player(name: "Kai", points: 12)]
-    sort_by(&mut players, better)
+    players.sort_by(|a, b| a.points > b.points)
     for player in &players { print(player.name, player.points) }
 }
 //> Kai 12
 //> Ada 7
 ```
 
-More: [`sort_by`](std-collections.md#sort_by)
+More: [`sort_by`](ref-lists.md#sort_by), and [`filter`](ref-lists.md#filter), [`map`](ref-lists.md#map) and others that take a [closure](ref-closures.md)
 
 ## Find patterns in text
 
