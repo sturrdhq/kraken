@@ -14839,7 +14839,8 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
     pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
-        let module = ir::lower(prog, reg);
+        let mut module = ir::lower(prog, reg);
+        crate::closure_versions::write_out(&mut module);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
         let mut clang = Command::new("clang")
@@ -14862,9 +14863,22 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     fn build_and_run_checked(prog: &Program, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
-        let module = ir::lower(prog, reg);
-        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
-        let c_src = emit_c(&module, reg);
+        let mut module = ir::lower(prog, reg);
+        let out = build_and_run_module(&module, reg, cwd);
+        // The same program, where each function has a version for the closures that it gets.
+        if module.functions.iter().any(|f| f.closure.is_some()) {
+            crate::closure_versions::write_out(&mut module);
+            let versions = build_and_run_module(&module, reg, cwd);
+            let shown = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(shown(&out), shown(&versions), "the versions for closures do something else");
+            assert_eq!(out.status, versions.status);
+        }
+        out
+    }
+
+    fn build_and_run_module(module: &IrModule, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
+        ir::verify(module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(module, reg);
 
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let bin = std::env::temp_dir().join(format!(
@@ -14916,7 +14930,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
 
     #[test]
     fn closures_run() {
-        run_programs(include_str!("../tests/programs/closures_run.txt"), 16);
+        run_programs(include_str!("../tests/programs/closures_run.txt"), 15);
     }
 
     #[test]

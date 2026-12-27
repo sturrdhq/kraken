@@ -171,7 +171,8 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, span: Span) -> ExprInfo {
-        let head = Span { end: closure.body.span.start.max(span.start + 1), ..span };
+        let last = closure.params.last().map(|p| p.ty.as_ref().map_or(p.name.span.end, |ty| ty.span.end));
+        let head = Span { end: last.unwrap_or(span.start + 1) + 1, ..span };
         let Some((can_change, wanted)) = expected.map(Type::in_sum).and_then(Type::as_closure) else {
             self.report(self.nobody_takes_it(expected, head));
             return ExprInfo::error();

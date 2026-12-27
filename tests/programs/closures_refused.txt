@@ -342,12 +342,6 @@ fn apply(f: &fn(int) -> int) -> int { return f(1) }
 fn main() { print(apply(|a: str| 1)) }
 //> this parameter is a `i64`, not a `str`
 
-=== a_written_result
-fn apply(f: &fn(int) -> int) -> int { return f(1) }
-
-fn main() { print(apply(|a| -> int { return a })) }
-//> a closure has no written result
-
 === it_gives_another_type
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
 
