@@ -6700,7 +6700,10 @@ impl<'a> CGenerator<'a> {
             let types: Vec<String> = sig.params.iter().map(|(_, ty, _)| c_type(ty)).collect();
             let types = if types.is_empty() { "void".to_string() } else { types.join(", ") };
             let result = self.c_type(&sig.return_type);
-            writeln!(self.out, "KR_CALM {result} {}({types});", c_fn_name(&sig.name)).unwrap();
+            // A function that C calls can crash, and the list then names who called C.
+            let calls_back = sig.params.iter().any(|(_, ty, _)| ty.as_fn().is_some());
+            let keeps_caller = if calls_back { "KR_KEEPS_CALLER " } else { "" };
+            writeln!(self.out, "{keeps_caller}KR_CALM {result} {}({types});", c_fn_name(&sig.name)).unwrap();
         }
     }
 

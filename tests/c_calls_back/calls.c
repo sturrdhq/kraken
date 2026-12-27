@@ -1,0 +1,74 @@
+#include "calls.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+
+struct room { int number; };
+
+void call_now(plain f) { f(); }
+void call_often(plain f, int times) { for (int i = 0; i < times; i++) f(); }
+
+int8_t small(int8_t (*f)(int8_t, uint16_t, bool, float)) { return f(-5, 65000, true, 1.5f); }
+
+double many(double (*f)(int32_t, int64_t, float, double, int32_t, int64_t, float, double, uint32_t, int64_t, uint8_t, int16_t)) {
+    return f(-1, -2, 3.5f, 4.25, -5, -6, 7.5f, 8.25, 4000000000u, -10, 200, -12);
+}
+
+long sizes(long (*f)(size_t, long, unsigned long long)) { return f(3, -4, 5); }
+int moods(int (*f)(enum mood, unsigned)) { return f(LOUD, 7); }
+
+bool texts(bool (*f)(const char *, void *)) { return f("a text of C", NULL); }
+
+static room only = {7};
+room *rooms(room *(*f)(room *, room *)) { return f(&only, NULL); }
+int room_number(const room *one) { return one->number; }
+
+int changes(void (*f)(int *)) {
+    int n = 1;
+    f(&n);
+    f(&n);
+    return n;
+}
+
+int two(void (*f)(int *, const int *), bool same) {
+    int a = 1, b = 2;
+    f(&a, same ? &a : &b);
+    return a;
+}
+
+int nothing(int (*f)(const int *)) { return f(NULL); }
+
+static plain kept[8];
+void keep(plain f) {
+    for (int i = 0; i < 8; i++) if (!kept[i]) { kept[i] = f; return; }
+}
+bool forget(plain f) {
+    for (int i = 0; i < 8; i++) if (kept[i] == f) { kept[i] = NULL; return true; }
+    return false;
+}
+int call_kept(void) {
+    int n = 0;
+    for (int i = 0; i < 8; i++) if (kept[i]) { kept[i](); n++; }
+    return n;
+}
+
+bool stays_on_thread(plain f) {
+    pthread_t before = pthread_self();
+    f();
+    return pthread_equal(before, pthread_self());
+}
+
+static void *run(void *f) {
+    plain call;
+    memcpy(&call, &f, sizeof(f));
+    call();
+    return NULL;
+}
+
+void on_threads(plain f, int count) {
+    pthread_t all[64];
+    void *data;
+    memcpy(&data, &f, sizeof(f));
+    for (int i = 0; i < count; i++) pthread_create(&all[i], NULL, run, data);
+    for (int i = 0; i < count; i++) pthread_join(all[i], NULL);
+}

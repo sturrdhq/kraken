@@ -86,12 +86,45 @@ fn unknown_to_c(ty: &Type, span: Span) -> Diagnostic {
     Diagnostic::error(format!("C doesn't know the type `{ty}`"), span).with_code("c-type").with_help(help)
 }
 
+fn uses_outside(name: &str, at: Span) -> Diagnostic {
+    Diagnostic::error(format!("this closure can't use `{name}`"), at)
+        .with_code("c-function")
+        .with_note("C only gets the address of its code here, so nothing can come along")
+}
+
 impl<'a> FnChecker<'a> {
     /// The type that an argument needs, where a C function wants a function. C only gets an address, so that is the type
     /// of a function value, also for `&fn`.
     pub(super) fn wanted_by_c(wanted: &Type) -> Option<Type> {
         let f = called_by_c(wanted)?;
         Some(Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() })))
+    }
+
+    /// Reports the first variable from outside that a closure for C uses. This comes before the closure is checked, because
+    /// the other rules for closures say nothing about C.
+    pub(super) fn closure_uses_outside(&mut self, sig: &FnSig, args: &'a [CallArg]) -> bool {
+        let mut found = Vec::new();
+        for (arg, _) in args.iter().zip(&sig.params).filter(|(_, (_, wanted, _))| called_by_c(wanted).is_some()) {
+            let ExprKind::Closure(closure) = &arg.value.kind else { continue };
+            let mut names: Vec<&str> = Vec::new();
+            in_block(&closure.body, &mut |node| match node {
+                Node::Expr(Expr { kind: ExprKind::Ident(name), .. }) if !names.contains(&&name[..]) => names.push(name),
+                _ => {}
+            });
+            names.retain(|name| self.lookup_var(name).is_some() && !closure.params.iter().any(|param| param.name.name == *name));
+            let used = names.iter().find_map(|name| {
+                let at = match Search::new(&Uses::default(), name, &[]).next_use(&closure.body.stmts) {
+                    NextUse::Read(at) => at,
+                    NextUse::Gone(i) => closure.body.stmts[i].span,
+                    NextUse::Hidden(_) | NextUse::None => return None,
+                };
+                Some((*name, at))
+            });
+            found.extend(used.map(|(name, at)| uses_outside(name, at)));
+        }
+        let is_wrong = !found.is_empty();
+        found.into_iter().for_each(|found| self.report(found));
+        is_wrong
     }
 
     /// Reports what C can't call, in the arguments of a call that has no other mistakes.
@@ -104,10 +137,7 @@ impl<'a> FnChecker<'a> {
             if let ExprKind::Closure(_) = &arg.kind {
                 let along = self.findings.taken.get(&arg.span);
                 if let Some(first) = along.and_then(|along| along.taken.first()) {
-                    let found = Diagnostic::error(format!("this closure can't use `{}`", first.name), first.place.span)
-                        .with_code("c-function")
-                        .with_note("C only gets the address of its code here, so nothing can come along");
-                    self.report(found);
+                    self.report(uses_outside(&first.name, first.place.span));
                 }
             } else if !self.is_function_name(arg) {
                 let found = Diagnostic::error("C can only get a function that is written here by its name", arg.span)

@@ -360,6 +360,9 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
             if self.registry.c_functions.contains(fname) && sig.params.len() == args.len() {
+                if self.closure_uses_outside(&sig, args) {
+                    return ExprInfo::error();
+                }
                 let given = self.c_call(&sig, args);
                 let declared = std::mem::replace(&mut sig, given);
                 let before = self.diagnostics.len();

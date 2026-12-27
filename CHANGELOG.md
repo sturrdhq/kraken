@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- C can call functions of Kraken: `fn atexit(f: fn()) -> i32` in an `extern "C"` block takes the name of a function, or a closure that uses nothing from outside. `&fn(..)` is for a function that C only calls during the call, such as the one for `qsort`. clang compares both with the header.
+
 ## 0.3.0
 
 - **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
