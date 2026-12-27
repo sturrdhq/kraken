@@ -13,6 +13,7 @@ mod crashes;
 mod diagnostics;
 mod doctor;
 mod format;
+mod git;
 mod ir;
 mod json;
 mod kept_branches;
