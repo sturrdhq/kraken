@@ -44,15 +44,30 @@ pub fn written_before_read(f: &IrFunction, blocks: &HashSet<BlockId>, wanted: &H
             ways_to[to].push(block.id);
         }
     }
-    let mut seen: HashSet<(BlockId, LocalId)> = todo.iter().copied().collect();
-    while let Some((id, local)) = todo.pop() {
-        // At the start of the function nothing is written yet.
-        if id == 0 {
-            found.remove(&local);
+    // One local after the other. Then it is enough to know for each block which local was there last. A note for each pair
+    // of a block and a local needed 1 GB for a function with 2000 of both.
+    todo.sort_unstable_by_key(|&(_, local)| local);
+    let mut seen_for = vec![None; f.blocks.len()];
+    let mut stack = Vec::new();
+    for reads in todo.chunk_by(|a, b| a.1 == b.1) {
+        let local = reads[0].1;
+        stack.clear();
+        for &(id, _) in reads {
+            if seen_for[id].replace(local) != Some(local) {
+                stack.push(id);
+            }
         }
-        for &from in &ways_to[id] {
-            if !writes[from].contains(&local) && found.contains(&local) && seen.insert((from, local)) {
-                todo.push((from, local));
+        while let Some(id) = stack.pop() {
+            // At the start of the function nothing is written yet.
+            if id == 0 {
+                found.remove(&local);
+                break;
+            }
+            for &from in &ways_to[id] {
+                if seen_for[from] != Some(local) && !writes[from].contains(&local) {
+                    seen_for[from] = Some(local);
+                    stack.push(from);
+                }
             }
         }
     }

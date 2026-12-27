@@ -519,6 +519,9 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
+    /// The answers of `holds_only_numbers` and of `has_gaps`.
+    only_numbers: RefCell<HashMap<Type, bool>>,
+    gaps: RefCell<HashMap<Type, bool>>,
     tags: RefCell<HashMap<String, Rc<Tag>>>,
     check_overflow: bool,
     test_mode: bool,
@@ -676,6 +679,8 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             layouts: RefCell::default(),
+            only_numbers: RefCell::default(),
+            gaps: RefCell::default(),
             tags: RefCell::default(),
             check_overflow,
             test_mode,
@@ -1949,7 +1954,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn holds_only_numbers(&self, ty: &Type) -> bool {
-        match ty {
+        once_for_each_type(&self.only_numbers, ty, || match ty {
             Type::Bool | Type::Char | Type::Int(_) | Type::Float(_) => true,
             Type::Array(item, _) => self.holds_only_numbers(item),
             Type::Optional(inner) => {
@@ -1967,12 +1972,12 @@ impl<'a> CGenerator<'a> {
                     && cases.is_some_and(|cases| cases.iter().flat_map(|case| &case.fields).all(|(_, ty)| is_number(ty)))
             }
             _ => false,
-        }
+        })
     }
 
     /// Whether a new value can leave some of its bytes as they were.
     fn has_gaps(&self, ty: &Type) -> bool {
-        match ty {
+        once_for_each_type(&self.gaps, ty, || match ty {
             Type::Array(item, _) => self.has_gaps(item),
             Type::Optional(inner) => {
                 let inside = self.layout_of(inner);
@@ -1987,7 +1992,7 @@ impl<'a> CGenerator<'a> {
                 self.enums_by_name.get(name).is_none_or(|e| e.variants.iter().any(|case| !case.fields.is_empty()))
             }
             _ => false,
-        }
+        })
     }
 
     /// The value of `T` that means `none` in this `T?`: where it is, and what stands there. Without one, or if the `T?`
@@ -11669,6 +11674,20 @@ fn is_scalar_copy(ty: &Type) -> bool {
 /// True if two values are equal exactly when all their bytes are. Not for a `float`: `-0.0 == 0.0`.
 fn is_plain(ty: &Type) -> bool {
     matches!(ty, Type::Int(_) | Type::Bool | Type::Char)
+}
+
+/// The answer for this type, which `find` has to look for only once. A type can occur in many others, and each of them in
+/// many more, so that asking each time takes three times as long for each level of enums with three cases.
+fn once_for_each_type(known: &RefCell<HashMap<Type, bool>>, ty: &Type, find: impl FnOnce() -> bool) -> bool {
+    if !matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Optional(_)) {
+        return find();
+    }
+    let answer = known.borrow().get(ty).copied();
+    answer.unwrap_or_else(|| {
+        let answer = find();
+        known.borrow_mut().insert(ty.clone(), answer);
+        answer
+    })
 }
 
 fn needs_eq_helper(ty: &Type) -> bool {
