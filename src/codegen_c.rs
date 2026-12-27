@@ -14614,6 +14614,38 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
     }
 
+    /// The text of a large value is printed in pieces. None of them can be lost or come twice.
+    #[test]
+    fn large_values_are_printed_whole() {
+        let src = r#"--- main.kr
+struct Item { n: int, text: str }
+
+impl Debug for Item {
+    fn string(&self) -> str { return f"item {self.n} {self.text}" }
+}
+
+fn main() {
+    let mut all: [Item] = []
+    let mut text = str("")
+    for n in 0..3000 {
+        if n % 100 == 0 { text.push_str(f"é{n}\"") }
+        all.push(Item(n: n, text: text.copy()))
+    }
+    let as_text = f"{all} {text} {[text.copy()]} {all[2999]}"
+    print(all, text, [text.copy()], all[2999])
+    print(as_text)
+}
+"#;
+        let project = crate::modules::tests::project_in(src);
+        let (program, registry, errors) = project.check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let out = build_and_run_checked(&program, &registry, None);
+        let out = String::from_utf8(out.stdout).expect("text");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() > 200_000 && lines[0] == lines[1], "{} and {}", lines[0].len(), lines[1].len());
+    }
+
     /// Runs every program in a file of `tests/programs`, and compares what it prints.
     #[test]
     fn modules_run() {
@@ -14621,6 +14653,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/traits_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/limits_modules_run.txt")));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/debug_run.txt")));
         assert!(all.len() > 23);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);

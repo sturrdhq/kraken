@@ -1,4 +1,4 @@
-import show, show_item, shown from "std/traits"
+import { show, show_item, shown } from "std/traits"
 
 /// A map that keeps its keys in order, from small to large.
 ///

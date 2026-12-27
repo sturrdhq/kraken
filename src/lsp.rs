@@ -13130,6 +13130,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         all.extend(programs_in(include_str!(
             "../tests/programs/limits_modules_run.txt"
         )));
+        all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {

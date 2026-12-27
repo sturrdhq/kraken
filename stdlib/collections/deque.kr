@@ -1,4 +1,4 @@
-import show, show_item, shown from "std/traits"
+import { show, show_item, shown } from "std/traits"
 
 /// A queue with two ends: values can be added and taken at the front and at the back.
 ///

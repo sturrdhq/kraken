@@ -1,4 +1,4 @@
-import show, show_item, shown from "std/traits"
+import { show, show_item, shown } from "std/traits"
 
 /// A set: a group of values with no value in it twice.
 ///

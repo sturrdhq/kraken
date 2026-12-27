@@ -1,0 +1,234 @@
+// Programs with an own `string` for a type, each with its output after `//>`.
+
+=== own_text_everywhere
+--- main.kr
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self.x}/{self.y}" }
+}
+
+struct Line { from_: Point, to: Point, name: str }
+
+enum Light {
+    Red
+    Green(Point)
+}
+
+fn main() {
+    let p = Point(x: 1, y: 2)
+    print(p)
+    print("at", p, 7, 'c', "end")
+    print(&p, f"{p} and {&p}", p.string().len(), Debug.string(&p))
+    print([p.copy(), Point(x: 3, y: 4)])
+    print(["a": p.copy()], some(&p), Light.Green(p.copy()), Light.Red)
+    print(Line(from_: p.copy(), to: Point(x: 5, y: 6), name: str("a \"b\"\n")))
+    let mut out = str("so: ")
+    out.push_str(f"{p}, {[p.copy()]}")
+    out.push_str(&p.string())
+    print(out)
+}
+
+fn some(p: &Point) -> &Point? { return p }
+//> 1/2
+//> at 1/2 7 c end
+//> 1/2 1/2 and 1/2 3 1/2
+//> [1/2, 3/4]
+//> {"a": 1/2} 1/2 Green(1/2) Red
+//> Line(from_: 1/2, to: 5/6, name: "a \"b\"\n")
+//> so: 1/2, [1/2]1/2
+
+=== every_way_to_give_the_text_back
+--- main.kr
+enum Shape {
+    Dot
+    Circle(float)
+    Named(str, &str)
+    Group([Shape])
+}
+
+impl Debug for Shape {
+    fn string(&self) -> str {
+        return when self {
+            Dot { str("dot") }
+            Circle(r) { f"circle {r:.1}" }
+            Named(name, more) { more.is_empty() ? name.copy() : f"{name} ({more})" }
+            Group(all) {
+                if all.is_empty() { f"nothing" } else { f"group of {all.len()}: {all}" }
+            }
+        }
+    }
+}
+
+struct Early { n: int }
+
+impl Debug for Early {
+    fn string(&self) -> str {
+        if self.n < 0 { return str("below") }
+        if self.n == 0 {
+            let mut out = str("")
+            for i in 0..3 { out.push_str(f"{i};") }
+            return out
+        }
+        let half = self.n / 2
+        return self.n > 100 ? half.string() : f"{self.n} = 2 * {half} + {self.n % 2}"
+    }
+}
+
+fn main() {
+    let all = [Shape.Dot, Shape.Circle(1.25), Shape.Named(str("a"), ""), Shape.Named(str("b"), "c")]
+    print(all)
+    print(Shape.Group([Shape.Dot, Shape.Group([])]))
+    print(f"{Shape.Group(all)}!")
+    print([Early(n: -1), Early(n: 0), Early(n: 7), Early(n: 300)])
+}
+//> [dot, circle 1.2, a, b (c)]
+//> group of 2: [dot, nothing]
+//> group of 4: [dot, circle 1.2, a, b (c)]!
+//> [below, 0;1;2;, 7 = 2 * 3 + 1, 150]
+
+=== string_of_everything
+--- main.kr
+struct Plain { a: int, b: [str] }
+
+struct Own { n: int
+
+    // This has nothing to do with `Debug`.
+    fn string(&self) -> int { return self.n * 2 }
+}
+
+fn joined[T: Debug](all: &[T]) -> str {
+    let mut out = str("")
+    for x in all {
+        out.push_str(&x.string())
+        out.push(';')
+    }
+    return out
+}
+
+fn both[T: Debug](x: &T) -> str { return f"{x}|{x.string()}|{Debug.string(x)}" }
+
+fn main() {
+    print(5.string(), 1.5.string(), true.string(), 'c'.string(), "text".string())
+    print([1, 2].string(), ["a": 'b'].string(), Plain(a: 1, b: [str("x")]).string())
+    print(joined(&[1, 2]), joined(&["a", "b"]), joined(&[[1], []]), joined(&[Plain(a: 1, b: [])]))
+    let own = Own(n: 4)
+    print(own.string(), own, both(&own), Debug.string(&own))
+    print(5.string().len(), both(&2))
+}
+//> 5 1.5 true c text
+//> [1, 2] {"a": 'b'} Plain(a: 1, b: ["x"])
+//> 1;2; a;b; [1];[]; Plain(a: 1, b: []);
+//> 8 Own(n: 4) Own(n: 4)|Own(n: 4)|Own(n: 4) Own(n: 4)
+//> 1 2|2|2
+
+=== generic_types
+--- main.kr
+struct Pair[A, B] { a: A, b: B }
+
+impl Debug for Pair[A, B] {
+    fn string(&self) -> str { return f"<{self.a} {self.b}>" }
+}
+
+struct Box1[T] { value: T }
+
+// Only a box with a value that has an area shows it.
+trait Area { fn area(&self) -> int }
+
+struct Sq { n: int }
+
+impl Area for Sq { fn area(&self) -> int { return self.n * self.n } }
+
+impl Debug for Box1[T: Area] {
+    fn string(&self) -> str { return f"area {self.value.area()}" }
+}
+
+fn show[T](x: T) { print(x, f"{x}") }
+
+fn main() {
+    show(Pair(a: 1, b: "x"))
+    show(Pair(a: [1], b: Pair(a: 'a', b: 2.5)))
+    show(Box1(value: Sq(n: 3)))
+    show(Box1(value: 3))
+}
+//> <1 x> <1 x>
+//> <[1] <a 2.5>> <[1] <a 2.5>>
+//> area 9 area 9
+//> Box1(value: 3) Box1(value: 3)
+
+=== the_collections
+--- main.kr
+import { BTreeMap, Deque, Set } from "std/collections"
+
+struct Point { x: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"p{self.x}" }
+}
+
+struct Holder { names: Set[str], waiting: Deque[Point] }
+
+fn main() {
+    let empty: Set[int] = Set.new()
+    print(empty, Set.of(&[7]), f"{Set.of(&["a"])}")
+    let mut queue: Deque[Point] = Deque.new()
+    for i in 0..5 { queue.push_back(Point(x: i)) }
+    let first = queue.pop_front()
+    queue.push_back(Point(x: 9))
+    print(queue, first)
+    let mut map: BTreeMap[int, str] = BTreeMap.new()
+    print(map)
+    for i in 0..4 { map.insert(3 - i, f"v{i}") }
+    print(map, map.string().len())
+    print(Holder(names: Set.of(&["a\"b".string()]), waiting: queue))
+    let mut maybe: BTreeMap[str, int?] = BTreeMap.new()
+    maybe.insert(str("a"), none)
+    maybe.insert(str("b"), 2)
+    print([maybe])
+}
+//> {} {7} {"a"}
+//> [p1, p2, p3, p4, p9] p0
+//> {}
+//> {0: "v3", 1: "v2", 2: "v1", 3: "v0"} 36
+//> Holder(names: {"a\"b"}, waiting: [p1, p2, p3, p4, p9])
+//> [{"a": none, "b": 2}]
+
+=== a_close_that_prints_comes_first
+--- main.kr
+struct Note { text: &str
+
+    auto fn close(self) { print("closed", self.text) }
+}
+
+struct Page { n: int }
+
+impl Debug for Page {
+    fn string(&self) -> str {
+        let note = Note(text: "a note")
+        return f"page {self.n} with {note.text}"
+    }
+}
+
+fn main() {
+    print(Page(n: 1))
+    print(f"{Page(n: 2)}")
+}
+//> closed a note
+//> page 1 with a note
+//> closed a note
+//> page 2 with a note
+
+=== a_text_in_itself
+--- main.kr
+struct Log { text: str, n: int }
+
+impl Debug for Log {
+    fn string(&self) -> str { return f"[{self.text}]" }
+}
+
+fn main() {
+    let mut log = Log(text: str("abc"), n: 1)
+    for _ in 0..3 { log.text.push_str(&f"{log}") }
+    print(log.text)
+}
+//> abc[abc][abc[abc]][abc[abc][abc[abc]]]

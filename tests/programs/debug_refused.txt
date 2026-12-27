@@ -1,0 +1,110 @@
+// Mistakes in an own `string`, each with its messages after `//>`.
+
+=== what_an_impl_can_not_be
+--- main.kr
+struct Point { x: int }
+
+impl Debug for int {
+    fn string(&self) -> str { return str("a number") }
+}
+
+impl Debug for str {
+    fn string(&self) -> str { return str("a text") }
+}
+
+impl Debug for Point {
+    fn string(&self) -> &str { return "a point" }
+}
+
+struct Empty {}
+
+impl Debug for Empty {}
+
+fn main() { print(1, Point(x: 1), Empty()) }
+//> main.kr:3:1 `i64` already has the trait `Debug`
+//> main.kr:7:1 `str` already has the trait `Debug`
+//> main.kr:12:8 `string` doesn't fit the trait `Debug`: it gives `&str`, but the trait says `str`
+//> main.kr:17:1 `string` of the trait `Debug` is missing in this `impl`
+
+=== a_text_without_an_end
+--- main.kr
+struct Point { x: int, y: int }
+
+impl Debug for Point {
+    fn string(&self) -> str { return f"{self} {self.x}" }
+}
+
+struct Other { p: int }
+
+impl Debug for Other {
+    fn string(&self) -> str {
+        print(self)
+        return f"{self.p}"
+    }
+}
+
+fn main() { print(Point(x: 1, y: 2), Other(p: 1)) }
+//> main.kr:4:41 `string` shows `self`, so it calls itself forever
+//> main.kr:11:15 `string` shows `self`, so it calls itself forever
+
+=== what_has_no_text
+--- main.kr
+fn show[T: Debug](x: &T) -> str { return x.string() }
+
+fn main() {
+    let maybe: int? = 3
+    print(f"{maybe}")
+    print(maybe.string())
+    print(show(&maybe))
+    print(5.string(1))
+    let f: fn(&int) -> str = Debug.string
+}
+//> main.kr:5:14 cannot format `i64?` in formatted text
+//> main.kr:6:17 `string` cannot be used on `i64?`
+//> main.kr:7:16 `i64?` doesn't have the trait `Debug`
+//> main.kr:8:11 `.string()` takes no arguments
+//> main.kr:9:36 `i64` has no function of its own for this
+
+=== used_after_it_is_gone
+--- main.kr
+struct View { text: &str }
+
+impl Debug for View {
+    fn string(&self) -> str { return f"{self.text}" }
+}
+
+fn take(v: str) { print(v) }
+
+fn main() {
+    let text = str("abc")
+    let v = View(text: &text)
+    take(text)
+    print(v)
+    let mut out = str("abc")
+    let inside = View(text: &out)
+    out.push_str(f"{inside}")
+    print(inside.string())
+}
+//> main.kr:12:10 cannot move `text` while it is borrowed
+//> main.kr:16:5 cannot mutably borrow `out` while it is borrowed
+
+=== only_the_library_shows_items
+--- main.kr
+import { show } from "std/traits"
+
+fn main() { show("a") }
+//> main.kr:1:10 function `show` is private to "std/traits"
+
+=== an_own_string_that_is_something_else
+--- main.kr
+struct Own { n: int
+
+    fn string(&self) -> int { return self.n * 2 }
+}
+
+fn helper[U](x: &U) { print(x.string()) }
+
+fn text[T: Debug](x: &T) { helper(x) }
+
+fn main() { text(&Own(n: 1)) }
+//> main.kr:10:13 `helper` uses the own `string` of `Own`, not the one of `Debug`
