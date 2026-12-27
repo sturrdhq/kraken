@@ -1066,6 +1066,7 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+#define KR_INLINE static inline __attribute__((always_inline))
 #define KR_COLD __attribute__((cold))
 #define KR_HIDDEN __attribute__((visibility("hidden")))
 #define KR_CALM __attribute__((nothrow))
@@ -1074,6 +1075,7 @@ typedef unsigned __int128 kr_u128;
 #else
 #define KR_UNUSED
 #define KR_NOINLINE
+#define KR_INLINE static inline
 #define KR_COLD
 #define KR_HIDDEN
 #define KR_CALM
@@ -1317,10 +1319,41 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
     }
     s->ptr = NULL; s->len = 0; s->cap = 0;
 }
-KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
+#if defined(__OPTIMIZE__)
+#define KR_FIXED(n) (__builtin_constant_p(n) && (n) > 0 && (n) <= 32)
+#else
+#define KR_FIXED(n) 0
+#endif
+KR_UNUSED KR_INLINE uint64_t kr_differ_8(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint64_t x, y;
+    memcpy(&x, a + at, 8);
+    memcpy(&y, b + at, 8);
+    return x ^ y;
+}
+KR_UNUSED KR_INLINE uint32_t kr_differ_4(const uint8_t* a, const uint8_t* b, size_t at) {
+    uint32_t x, y;
+    memcpy(&x, a + at, 4);
+    memcpy(&y, b + at, 4);
+    return x ^ y;
+}
+KR_UNUSED KR_INLINE bool kr_same_fixed(const uint8_t* a, const uint8_t* b, size_t n) {
+    if (n > 16) {
+        uint64_t first = kr_differ_8(a, b, 0) | kr_differ_8(a, b, 8);
+        return (first | kr_differ_8(a, b, n - 16) | kr_differ_8(a, b, n - 8)) == 0;
+    }
+    if (n >= 8) return (kr_differ_8(a, b, 0) | kr_differ_8(a, b, n - 8)) == 0;
+    if (n >= 4) return (kr_differ_4(a, b, 0) | kr_differ_4(a, b, n - 4)) == 0;
+    return ((a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1])) == 0;
+}
+KR_UNUSED static inline bool kr_strview_same(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
     if (a.len == 0 || a.ptr == b.ptr) return true;
     return memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+KR_UNUSED KR_INLINE bool kr_strview_eq(KrStrView a, KrStrView b) {
+    if (KR_FIXED(b.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, b.len);
+    if (KR_FIXED(a.len)) return a.len == b.len && kr_same_fixed(a.ptr, b.ptr, a.len);
+    return kr_strview_same(a, b);
 }
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
@@ -1547,13 +1580,21 @@ KR_UNUSED static inline void kr_print_quoted_strview(KrStrView v) { kr_print_quo
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
 }
-KR_UNUSED static inline bool kr_text_starts_with(KrStrView s, KrStrView start) {
+KR_UNUSED static inline bool kr_text_starts(KrStrView s, KrStrView start) {
     if (start.len == 0) return true;
     return start.len <= s.len && memcmp(s.ptr, start.ptr, start.len) == 0;
 }
-KR_UNUSED static inline bool kr_text_ends_with(KrStrView s, KrStrView end) {
+KR_UNUSED static inline bool kr_text_ends(KrStrView s, KrStrView end) {
     if (end.len == 0) return true;
     return end.len <= s.len && memcmp(s.ptr + (s.len - end.len), end.ptr, end.len) == 0;
+}
+KR_UNUSED KR_INLINE bool kr_text_starts_with(KrStrView s, KrStrView start) {
+    if (KR_FIXED(start.len)) return start.len <= s.len && kr_same_fixed(s.ptr, start.ptr, start.len);
+    return kr_text_starts(s, start);
+}
+KR_UNUSED KR_INLINE bool kr_text_ends_with(KrStrView s, KrStrView end) {
+    if (KR_FIXED(end.len)) return end.len <= s.len && kr_same_fixed(s.ptr + (s.len - end.len), end.ptr, end.len);
+    return kr_text_ends(s, end);
 }
 KR_UNUSED static inline KrSplit kr_text_split(KrStrView s, KrStrView separator) {
     return (KrSplit){.text = s, .separator = separator, .at = 0, .done = false};
@@ -1999,6 +2040,12 @@ mod tests {
             &c[start..start + end]
         };
         assert_eq!(min_and_max(KR_SHARED_RUNTIME_H), min_and_max(KRAKEN_RUNTIME_H));
+        let defines = |c: &'static str| {
+            let is_one = |line: &&str| ["#define KR_FIXED(", "#define KR_INLINE "].iter().any(|start| line.starts_with(start));
+            c.lines().filter(is_one).collect::<Vec<_>>()
+        };
+        assert_eq!(defines(KR_SHARED_RUNTIME_H), defines(KRAKEN_RUNTIME_H));
+        assert_eq!(defines(KR_SHARED_RUNTIME_H).len(), 4);
 
         // All that writes C code, and the C code that goes into the parts as it is. `std_main.c` has the last ones.
         let mut writers = vec![

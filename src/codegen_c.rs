@@ -7265,14 +7265,20 @@ impl<'a> CGenerator<'a> {
 
     /// Calls a function of `runtime/text.h`. The ones that can fail give an optional here.
     fn emit_text_op(&mut self, dst: Option<LocalId>, op: TextOp, args: &[LocalId]) {
-        let args: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
-        let args = args.join(", ");
+        let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
+        let args = parts.join(", ");
         let Some(dst) = dst else {
             let name = if op == TextOp::Push { "kr_text_add_char" } else { "kr_text_add" };
             writeln!(self.out, "    {name}({args});").unwrap();
             return;
         };
         let opt = op.sig().return_type;
+        // What is left if the second text is at the start or the end of the first one.
+        let stripped = |fits: &str, start: &str| {
+            let part = format!("(KrStrView){{ {start}, {0}.len - {1}.len }}", parts[0], parts[1]);
+            let (some, none) = (self.put_some(&opt, &format!("v{dst}"), &part), self.put_none(&opt, &format!("v{dst}")));
+            format!("if ({fits}({}, {})) {{ {some} }} else {{ {none} }}", parts[0], parts[1])
+        };
         let parsed = |number: &str, name: &str| {
             let value = self.number_or_none(&opt, "ok", "n");
             format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = {value}; }}")
@@ -7281,6 +7287,9 @@ impl<'a> CGenerator<'a> {
             TextOp::Contains => format!("v{dst} = kr_text_contains({args});"),
             TextOp::StartsWith => format!("v{dst} = kr_text_starts_with({args});"),
             TextOp::EndsWith => format!("v{dst} = kr_text_ends_with({args});"),
+            // C has no pointer after a null one.
+            TextOp::StripPrefix => stripped("kr_text_starts_with", &format!("{1}.len ? {0}.ptr + {1}.len : {0}.ptr", parts[0], parts[1])),
+            TextOp::StripSuffix => stripped("kr_text_ends_with", &format!("{}.ptr", parts[0])),
             TextOp::Split => format!("v{dst} = kr_strview_split({args});"),
             TextOp::Replace => format!("v{dst} = kr_text_replace({args});"),
             TextOp::ToLower => format!("v{dst} = kr_text_to_lower({args});"),
