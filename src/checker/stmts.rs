@@ -131,10 +131,9 @@ impl<'a> FnChecker<'a> {
         let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
         if source.is_none() && self.registry.holds_closure(&info.ty) {
             let ty = info.ty.in_sum().as_closure().map_or("fn(int) -> int".to_string(), |(_, f)| f.to_string());
-            return Diagnostic::error("a closure can't be given back yet", expr.span)
+            return Diagnostic::error(format!("this closure is gone when {name} returns"), expr.span)
                 .with_code("closure-place")
-                .with_note(format!("it is gone when {name} returns"))
-                .with_help(format!("give back a function with a name, with a type like `{ty}`"));
+                .with_help(format!("give back a `{ty}` without the `&`, which can hold a function or a closure"));
         }
         let Some(id) = source else {
             return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
@@ -175,7 +174,10 @@ impl<'a> FnChecker<'a> {
                 let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
                 let of_let = value.let_else_block().map(|block| (block.span, self.temp_count));
                 let around = std::mem::replace(&mut self.let_else, of_let);
+                let of_closure = matches!(value.kind, ExprKind::Closure(_)).then(|| name.name.clone());
+                let around_closure = std::mem::replace(&mut self.named_closure, of_closure);
                 let mut val_info = self.check_expr(value, annotated.as_ref());
+                self.named_closure = around_closure;
                 self.let_else = around;
                 self.needs_value(&mut val_info, value);
 

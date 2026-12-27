@@ -2561,19 +2561,19 @@ fn main() {
 //>   |          needs everything outside that it names
 //>   = help: give `s` a new value before the closure
 
-=== a closure in a variable
+=== a kept closure without the type of its parameter
 fn main() {
-    let double = |x: int| x * 2
+    let double = |x| x * 2
     print(double(2))
 }
-//> error: a closure can only be an argument of a function that takes a `&fn(..)`
-//>  --> main.kr:2:18
+//> error: nothing says what type `x` has
+//>  --> main.kr:2:19
 //>   |
-//> 2 |     let double = |x: int| x * 2
-//>   |                  ^^^^^^^^
-//>   = help: put it right into the call that uses it, or write a function with a name
+//> 2 |     let double = |x| x * 2
+//>   |                   ^
+//>   = help: write it after the name: `x: int`
 
-=== a closure is kept
+=== a pointer to a closure is kept
 fn keep(f: &fn()) -> &fn() from f { return f }
 
 fn main() {
@@ -2581,13 +2581,70 @@ fn main() {
     let g = keep(|| print(s))
     g()
 }
-//> error: a closure can't be kept in a variable yet
+//> error: this points at a closure that is gone at the end of the statement
 //>  --> main.kr:5:13
 //>   |
 //> 5 |     let g = keep(|| print(s))
 //>   |             ^^^^^^^^^^^^^^^^^
-//>   = note: it is gone at the end of this statement
-//>   = help: put it right into the call that uses it, or write a function with a name
+//>   = help: keep the closure itself instead: `let check = |x: int| x > 0`
+
+=== a kept closure changes something
+fn main() {
+    let mut n = 0
+    let count = || n += 1
+    count()
+    print(n)
+}
+//> error: this closure can't change `n`
+//>  --> main.kr:3:20
+//>   |
+//> 3 |     let count = || n += 1
+//>   |                 -- ^
+//>   |                 |
+//>   |                 can be copied, and all copies share what it uses from outside
+//>   = help: a `Mutex` can be changed by all of them: `let n = sync.mutex(..)`
+
+=== a kept closure takes a pointer along
+fn greeter(name: &str) -> (fn() -> str) { return || f"Hi {name}" }
+
+fn main() { print(greeter("Ada")()) }
+//> error: this closure can't take `name` along
+//>  --> main.kr:1:59
+//>   |
+//> 1 | fn greeter(name: &str) -> (fn() -> str) { return || f"Hi {name}" }
+//>   |                                                  --       ^^^^ this `&str` points at something that can be gone by then
+//>   |                                                  |
+//>   |                                                  can be kept after this function has ended
+//>   = help: make a text of its own first: `let name = str(name)`
+
+=== what a kept closure owns is used afterwards
+fn main() {
+    let name = f"Ada {1}"
+    let greet = || f"Hi {name}"
+    print(name, greet())
+}
+//> error: `name` was already moved
+//>  --> main.kr:4:11
+//>   |
+//> 3 |     let greet = || f"Hi {name}"
+//>   |                          ---- moved here
+//> 4 |     print(name, greet())
+//>   |           ^^^^ used here after move
+//>   = help: give the closure a copy, made before it: `let own = name.copy()`
+
+=== a closure in a generic struct without a type
+struct Box[T] { make: fn(T) -> T }
+
+fn main() {
+    let b = Box(make: |x| x)
+    print(b.make(1))
+}
+//> error: cannot infer type parameter `T` for `Box`
+//>  --> main.kr:4:13
+//>   |
+//> 4 |     let b = Box(make: |x| x)
+//>   |             ^^^
+//>   = help: write what type `x` has: `|x: int| ..`
 
 === a closure with another number of parameters
 fn apply(f: &fn(int) -> int) -> int { return f(1) }

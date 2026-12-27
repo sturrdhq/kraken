@@ -823,6 +823,8 @@ struct FnChecker<'a> {
     open_temps: Vec<OpenTemp>,
     /// The block of the `let .. else` that is being checked, and the first temporary value of its statement.
     let_else: Option<(Span, usize)>,
+    /// The variable that a closure is for, while that is checked: the `f` of `let f = |x: int| ..`.
+    named_closure: Option<String>,
     /// How many of those there have been.
     temp_count: usize,
     /// Arguments and parts of a new value that are worked out already, while the others are not. If
@@ -940,6 +942,7 @@ impl<'a> FnChecker<'a> {
             next_lock: 0,
             open_temps: Vec::new(),
             let_else: None,
+            named_closure: None,
             temp_count: 0,
             waiting: Vec::new(),
             pinned: Vec::new(),

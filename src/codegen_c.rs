@@ -28,8 +28,9 @@ use crate::ir::{
 use crate::kept_branches::kept_branches;
 use crate::parallel_build::{self, Mode};
 use crate::runtime::{
-    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H,
-    KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
+    KR_AT_TYPE, KRAKEN_BYTES_H, KRAKEN_CLOCK_H, KRAKEN_CLOSURES_H, KRAKEN_COMPRESS_H, KRAKEN_EXEC_H, KRAKEN_FS_H,
+    KRAKEN_MAP_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H,
+    KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
 use crate::start_values::{declared_later, written_before_read};
@@ -935,6 +936,92 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sync::") || self.module.functions.iter().any(|f| f.starts.is_some())
     }
 
+    /// The part of the runtime for closures that are kept, if the program has any.
+    fn emit_kept_runtime(&mut self, has_tasks: bool) {
+        if self.registry.counted.is_empty() {
+            return;
+        }
+        if has_tasks {
+            self.out.push_str("#define KR_CLOSURE_TASKS 1\n");
+        }
+        self.out.push_str(KRAKEN_CLOSURES_H);
+    }
+
+    /// True for a value of a type that can be a closure with variables of its own.
+    fn is_counted(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Fn(f) if self.registry.is_counted(f))
+    }
+
+    /// The C type of a closure of the function type `ty`, which starts with its code.
+    fn closure_type(&self, ty: &Type) -> String {
+        let Type::Fn(f) = ty else { panic!("compiler bug: `{ty}` is no function") };
+        self.c_type(&Type::Fn(Box::new(FnType { is_closure: true, ..(**f).clone() })))
+    }
+
+    /// C code that calls the function value `f` of the type `ty`. If the type can be a closure with variables of its own,
+    /// that is found out first. The result goes to `to`, which is `v5 = ` or nothing.
+    fn call_of_value(&self, ty: &Type, f: &str, args: &[String], to: &str) -> String {
+        let plain = format!("{to}{f}({});", args.join(", "));
+        if !self.is_counted(ty) {
+            return plain;
+        }
+        let code = self.closure_type(ty);
+        let args: String = args.iter().map(|arg| format!(", {arg}")).collect();
+        format!(
+            "if (kr_is_closure((uintptr_t){f})) {{\n\
+             \x20       {code} const* closure = ({code} const*)kr_closure_of((uintptr_t){f});\n\
+             \x20       {to}closure->code(closure{args});\n\
+             \x20   }} else {plain}"
+        )
+    }
+
+    /// The same call, with its result in the new variable `_res` of the C type `ret_ct`.
+    fn result_of_value(&self, ty: &Type, f: &str, args: &[String], ret_ct: &str) -> String {
+        match self.is_counted(ty) {
+            true => format!("{ret_ct} _res;\n    {}", self.call_of_value(ty, f, args, "_res = ")),
+            false => self.call_of_value(ty, f, args, &format!("{ret_ct} _res = ")),
+        }
+    }
+
+    /// C code for a block that owns the function value `f` of the type `ty`: it is closed at the end, also after a crash.
+    fn own_value(&self, ty: &Type, f: &str) -> String {
+        if self.is_counted(ty) { format!("    KR_OWN_CLOSURE({f});\n") } else { String::new() }
+    }
+
+    /// Writes the struct with the variables of each closure that is kept, and the function that closes them.
+    fn emit_kept_closures(&mut self, with_bodies: bool) {
+        for f in self.all_functions() {
+            let Some(closure) = f.closure.as_ref().filter(|closure| closure.owns) else { continue };
+            let name = c_fn_name(&f.name);
+            if !with_bodies {
+                let of_field = |id: &LocalId| format!(" {} c{id};", self.c_type(&f.locals[*id].ty));
+                let fields: String = closure.captured.iter().map(of_field).collect();
+                let head = self.closure_type(&Type::Fn(Box::new(closure.ty.clone())));
+                writeln!(self.out, "typedef struct {{ {head} head;{fields} }} KrOutside_{name};").unwrap();
+                writeln!(self.out, "{}void kr_close_{name}(KrClosureBlock* kept);", self.decl_linkage()).unwrap();
+                continue;
+            }
+            writeln!(self.out, "{}void kr_close_{name}(KrClosureBlock* kept) {{", self.linkage()).unwrap();
+            let drops: Vec<String> = closure
+                .captured
+                .iter()
+                .filter_map(|id| self.emit_drop_call(&f.locals[*id].ty, &format!("&closure->c{id}")))
+                .collect();
+            if !drops.is_empty() {
+                writeln!(self.out, "    KrOutside_{name}* closure = (KrOutside_{name}*)(kept + 1);").unwrap();
+            }
+            for drop in drops {
+                writeln!(self.out, "    {drop};").unwrap();
+            }
+            writeln!(self.out, "    kr_free(kept, sizeof(KrClosureBlock) + sizeof(KrOutside_{name}));\n}}").unwrap();
+        }
+    }
+
+    /// True if a copy of a value is only its bits, without a helper.
+    fn is_bits(&self, ty: &Type) -> bool {
+        is_scalar_copy(ty) && !self.is_counted(ty)
+    }
+
     fn linkage(&self) -> &'static str {
         if self.sharded {
             ""
@@ -1012,10 +1099,12 @@ impl<'a> CGenerator<'a> {
         if self.check_overflow {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
+        self.emit_kept_runtime(uses_sync);
         self.out.push_str("\n/* Generated Types */\n");
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_kept_closures(false);
         self.emit_const_extern_decls();
         self.emit_helper_decls();
         self.used.extend(functions_in(&self.out));
@@ -1261,6 +1350,7 @@ impl<'a> CGenerator<'a> {
         if uses_bytes {
             self.out.push_str(KRAKEN_BYTES_H);
         }
+        self.emit_kept_runtime(uses_sync);
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -1268,6 +1358,7 @@ impl<'a> CGenerator<'a> {
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_kept_closures(false);
         self.emit_sync_box_defs();
         self.emit_consts();
         self.emit_helper_decls();
@@ -1477,6 +1568,10 @@ impl<'a> CGenerator<'a> {
                 // The function types inside it are in the list by now.
                 if !self.fn_types.contains(ty) {
                     self.fn_types.push(ty.clone());
+                    if self.is_counted(ty) {
+                        // A value of this type can be a closure.
+                        self.fn_types.push(Type::Fn(Box::new(FnType { is_closure: true, ..(**f).clone() })));
+                    }
                 }
             }
             _ => {}
@@ -1790,8 +1885,9 @@ impl<'a> CGenerator<'a> {
         self.out.push('\n');
     }
 
+    /// Writes the struct for a closure that points to what it uses. `emit_kept_closures` writes the one for a kept closure.
     fn emit_closure_struct(&mut self, f: &IrFunction) {
-        let Some(closure) = &f.closure else { return };
+        let Some(closure) = f.closure.as_ref().filter(|closure| !closure.owns) else { return };
         let captured: String =
             closure.captured.iter().map(|id| format!(" {}* c{id};", self.c_type(&f.locals[*id].ty))).collect();
         let head = self.c_type(&Type::Fn(Box::new(closure.ty.clone())));
@@ -2629,7 +2725,7 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
-            if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !is_scalar_copy(ty) {
+            if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !self.is_bits(ty) {
                 writeln!(self.out, "{decl}{ct} kr_clone_{m}({ct} v);").unwrap();
             }
             if needs_eq_helper(ty) {
@@ -2780,6 +2876,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_sharded_non_inline_helper_defs(&mut self) {
+        self.emit_kept_closures(true);
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
@@ -2803,7 +2900,7 @@ impl<'a> CGenerator<'a> {
             }
             if self.registry.can_explicit_copy(ty)
                 && !matches!(ty, Type::Str | Type::StrView)
-                && !is_scalar_copy(ty)
+                && !self.is_bits(ty)
                 && !scc_dispatch.clone_emitted.contains(ty)
             {
                 self.emit_clone_helper(ty);
@@ -2834,6 +2931,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_helper_defs(&mut self) {
+        self.emit_kept_closures(true);
         // 1. Monomorphized List methods
         let lists = self.lists.clone();
         for elem in &lists {
@@ -2903,7 +3001,7 @@ impl<'a> CGenerator<'a> {
             }
             if self.registry.can_explicit_copy(ty)
                 && !matches!(ty, Type::Str | Type::StrView)
-                && !is_scalar_copy(ty)
+                && !self.is_bits(ty)
                 && !scc_dispatch.clone_emitted.contains(ty)
             {
                 self.emit_clone_helper(ty);
@@ -3177,7 +3275,7 @@ impl<'a> CGenerator<'a> {
     fn emit_clone_expr(&self, ty: &Type, val_expr: &str) -> String {
         if *ty == Type::Str {
             format!("kr_str_clone({val_expr})")
-        } else if *ty == Type::StrView || is_scalar_copy(ty) {
+        } else if *ty == Type::StrView || self.is_bits(ty) {
             val_expr.to_string()
         } else if self.registry.can_explicit_copy(ty) {
             format!("kr_clone_{}({val_expr})", self.mangle(ty))
@@ -3297,7 +3395,7 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
-            let swap_body = if is_scalar_copy(elem) {
+            let swap_body = if self.is_bits(elem) {
                 format!("    {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}")
             } else {
                 format!("    if (i != j) {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}")
@@ -3334,10 +3432,12 @@ impl<'a> CGenerator<'a> {
         )
         .unwrap();
 
-        // grow (cold out-of-line, takes data/ocap/ncap by value so `&l` never escapes and LLVM keeps l->len in SSA) + push (hot inline)
+        // grow (out-of-line, takes data/ocap/ncap by value so `&l` never escapes and LLVM keeps l->len in SSA) + push (hot inline).
+        // It is not KR_COLD: a function that fills a list always gets here, and Apple's clang makes all of such a function small
+        // instead of fast.
         writeln!(
             self.out,
-            "KR_UNUSED KR_NOINLINE KR_COLD static {ct}* kr_list_{m}_grow({ct}* data, size_t ocap, size_t ncap) {{\n\
+            "KR_UNUSED KR_NOINLINE static {ct}* kr_list_{m}_grow({ct}* data, size_t ocap, size_t ncap) {{\n\
              \x20   if (KR_UNLIKELY(ncap > SIZE_MAX / sizeof({ct}))) kr_fatal(\"out of memory\");\n\
              \x20   return ({ct}*)kr_xrealloc(data, ocap * sizeof({ct}), ncap * sizeof({ct}));\n\
              }}\n\
@@ -3427,12 +3527,12 @@ impl<'a> CGenerator<'a> {
         }
 
         // bounds-checked index helpers (const and mut), plus pointer+len variants for hoisted buffers
-        let swap_body = if is_scalar_copy(elem) {
+        let swap_body = if self.is_bits(elem) {
             format!("    {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}")
         } else {
             format!("    if (i != j) {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}")
         };
-        let ptr_swap_body = if is_scalar_copy(elem) {
+        let ptr_swap_body = if self.is_bits(elem) {
             format!("    {{ {ct} _tmp = d[i]; d[i] = d[j]; d[j] = _tmp; }}")
         } else {
             format!("    if (i != j) {{ {ct} _tmp = d[i]; d[i] = d[j]; d[j] = _tmp; }}")
@@ -5207,10 +5307,7 @@ impl<'a> CGenerator<'a> {
 
         let link = self.linkage();
         for ty in scc_types {
-            if !self.registry.can_explicit_copy(ty)
-                || matches!(ty, Type::Str | Type::StrView)
-                || is_scalar_copy(ty)
-            {
+            if !self.registry.can_explicit_copy(ty) || matches!(ty, Type::Str | Type::StrView) || self.is_bits(ty) {
                 continue;
             }
             let m = self.mangle(ty);
@@ -5260,7 +5357,7 @@ impl<'a> CGenerator<'a> {
         indent: &str,
     ) {
         if self.direct_scc_of(ty) != Some(scc_id) {
-            if !is_scalar_copy(ty) && *ty != Type::StrView {
+            if !self.is_bits(ty) && *ty != Type::StrView {
                 let c = self.emit_clone_expr(ty, &format!("(*{src_ptr})"));
                 writeln!(self.out, "{indent}*{dst_ptr} = {c};").unwrap();
             } else {
@@ -6012,6 +6109,7 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         writeln!(self.out, "{link}void kr_drop_{m}({ct}* v) {{").unwrap();
         match ty {
+            Type::Fn(_) => writeln!(self.out, "    kr_closure_drop((uintptr_t)*v);").unwrap(),
             Type::List(elem) => {
                 let ect = self.c_type(elem);
                 writeln!(self.out, "    if (v->data != NULL) {{").unwrap();
@@ -6183,6 +6281,7 @@ impl<'a> CGenerator<'a> {
         let link = self.linkage();
         writeln!(self.out, "{link}{ct} kr_clone_{m}({ct} v) {{").unwrap();
         match ty {
+            Type::Fn(_) => writeln!(self.out, "    return ({ct})kr_closure_copy((uintptr_t)v);").unwrap(),
             Type::List(elem) => {
                 let em = self.mangle(elem);
                 let ect = self.c_type(elem);
@@ -6206,7 +6305,7 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Array(elem, len) => {
-                if *len > 0 && !is_scalar_copy(elem) && **elem != Type::StrView {
+                if *len > 0 && !self.is_bits(elem) && **elem != Type::StrView {
                     let clone_el = self.emit_clone_expr(elem, "v.data[i]");
                     writeln!(
                         self.out,
@@ -6231,7 +6330,7 @@ impl<'a> CGenerator<'a> {
                      \x20   out.entries = ({entry_ct}*)kr_xmalloc(kr_map_bytes(v.cap, sizeof({entry_ct})));"
                 )
                 .unwrap();
-                if is_scalar_copy(k) && (is_scalar_copy(v) || self.has_nothing(v)) {
+                if self.is_bits(k) && (self.is_bits(v) || self.has_nothing(v)) {
                     writeln!(self.out, "    memcpy(out.entries, v.entries, kr_map_bytes(v.cap, sizeof({entry_ct})));")
                         .unwrap();
                 } else {
@@ -6259,7 +6358,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    {ct} out = v;").unwrap();
                 if let Some(&s) = self.structs_by_name.get(name) {
                     for (fname, fty) in &s.fields {
-                        if !is_scalar_copy(fty) && *fty != Type::StrView {
+                        if !self.is_bits(fty) && *fty != Type::StrView {
                             let c = self.emit_clone_expr(fty, &format!("v.f_{fname}"));
                             writeln!(self.out, "    out.f_{fname} = {c};").unwrap();
                         }
@@ -6290,7 +6389,7 @@ impl<'a> CGenerator<'a> {
                                         "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.c{vidx}.f{fidx} = _b; }}"
                                     )
                                     .unwrap();
-                                } else if !is_scalar_copy(fty) && *fty != Type::StrView {
+                                } else if !self.is_bits(fty) && *fty != Type::StrView {
                                     let c = self.emit_clone_expr(
                                         fty,
                                         &format!("v.u.c{vidx}.f{fidx}"),
@@ -6768,6 +6867,8 @@ impl<'a> CGenerator<'a> {
             let item_at = |at: &str| match &takes.params[0] {
                 Type::StrView if *item == Type::Str => format!("kr_str_as_view({at})"),
                 Type::Ref { .. } if takes.params[0] != *item => self.ref_to(item, &format!("*({at})")),
+                // The closure closes what it gets, and the list keeps its own.
+                ty if self.registry.counts_copies(ty) => self.emit_clone_expr(ty, &format!("*({at})")),
                 _ => format!("*({at})"),
             };
             let (a, b) = (item_at("a"), item_at("b"));
@@ -7312,9 +7413,17 @@ impl<'a> CGenerator<'a> {
                 self.out.push_str("    (void)closure;\n");
             }
         }
+        let owns = f.closure.as_ref().is_some_and(|closure| closure.owns);
         for id in outside.iter().filter(|id| live_locals[**id]) {
             let ct = self.c_type(&f.locals[*id].ty);
-            writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap();
+            match owns {
+                // The variables are in the closure itself. It only reads them, but a pointer to one has no `const` here.
+                true => writeln!(self.out, "    {ct}* const c{id} = &((KrOutside_{cname}*)(uintptr_t)closure)->c{id};")
+                    .unwrap(),
+                false => {
+                    writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap()
+                }
+            }
         }
         let start = self.out.len();
 
@@ -8529,11 +8638,13 @@ impl<'a> CGenerator<'a> {
                 if *len == 0 {
                     writeln!(self.out, "    (void)v{val}; v{dst}._empty = 0;").unwrap();
                 } else {
-                    writeln!(
-                        self.out,
-                        "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = v{val};"
-                    )
-                    .unwrap();
+                    // Such an item can count its copies.
+                    let item = match self.registry.needs_drop(self.local_type(*val)) {
+                        true => self.emit_clone_expr(self.local_type(*val), &format!("v{val}")),
+                        false => format!("v{val}"),
+                    };
+                    writeln!(self.out, "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = {item};")
+                        .unwrap();
                 }
             }
             IrInst::ArrayGet {
@@ -9015,6 +9126,18 @@ impl<'a> CGenerator<'a> {
                 }
                 writeln!(self.out, "    v{dst} = &k{dst}.head;").unwrap();
             }
+            IrInst::KeepClosure { dst, function, taken } => {
+                let name = c_fn_name(function);
+                let to = self.c_type(self.local_type(*dst));
+                writeln!(self.out, "    {{ KrClosureBlock* kept = kr_closure_new(sizeof(KrClosureBlock) + sizeof(KrOutside_{name}), kr_close_{name});").unwrap();
+                writeln!(self.out, "    KrOutside_{name}* closure = (KrOutside_{name}*)(kept + 1);").unwrap();
+                writeln!(self.out, "    closure->head.code = {name};").unwrap();
+                let made = self.module.functions.iter().find(|f| f.name == *function).unwrap();
+                for (inside, value) in made.captured().iter().zip(taken) {
+                    writeln!(self.out, "    closure->c{inside} = {};", self.val_expr(*value)).unwrap();
+                }
+                writeln!(self.out, "    v{dst} = ({to})((uintptr_t)kept | KR_CLOSURE_BIT); }}").unwrap();
+            }
             IrInst::NullFail { function, at } => {
                 let message = format!("the C function `{function}` gave null, but its type has no `?`");
                 let at = self.at(*at);
@@ -9037,26 +9160,43 @@ impl<'a> CGenerator<'a> {
                     IrCallee::Value(value) => Some(*value).filter(|id| self.local_type(*id).as_closure().is_some()),
                     _ => None,
                 };
+                let kept = match callee {
+                    IrCallee::Value(value) => Some(*value).filter(|id| self.is_counted(self.local_type(*id))),
+                    _ => None,
+                };
                 let value = |a: &LocalId| if is_c { self.c_argument(*a) } else { self.val_expr(*a) };
                 let mut parts: Vec<String> = args.iter().map(value).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Closure { function, closure } => {
-                        parts.insert(0, format!("v{closure}"));
+                        let ty = self.local_type(*closure);
+                        let value = match ty.as_closure() {
+                            Some(_) => format!("v{closure}"),
+                            None => format!("({} const*)kr_closure_of((uintptr_t)v{closure})", self.closure_type(ty)),
+                        };
+                        parts.insert(0, value);
                         c_fn_name(function)
                     }
                     IrCallee::Value(f) => format!("v{f}"),
                     IrCallee::Text(_) | IrCallee::List { .. } => unreachable!("written out above"),
                 };
+                if (closure.is_some() || kept.is_some())
+                    && let Some(d) = dst.filter(|d| self.declared_later.contains(d))
+                {
+                    writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
+                }
                 // The code of the closure is read first, so that the C compiler can see where the call goes.
                 if let Some(value) = closure {
                     let ty = self.c_type(self.local_type(value).behind_pointers());
                     let parts: String = parts.iter().map(|part| format!(", {part}")).collect();
                     let to = dst.map_or(String::new(), |d| format!("v{d} = "));
-                    if let Some(d) = dst.filter(|d| self.declared_later.contains(d)) {
-                        writeln!(self.out, "    KR_UNUSED {} v{d};", self.local_c_type(f, d)).unwrap();
-                    }
                     writeln!(self.out, "    {{ {ty}_code code = v{value}->code; {to}{}code(v{value}{parts}); }}", self.call_at(*at)).unwrap();
+                    return;
+                }
+                if let Some(value) = kept {
+                    let to = dst.map_or(String::new(), |d| format!("v{d} = ")) + &self.call_at(*at);
+                    let call = self.call_of_value(self.local_type(value), &format!("v{value}"), &parts, &to);
+                    writeln!(self.out, "    {call}").unwrap();
                     return;
                 }
                 let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
@@ -9968,17 +10108,23 @@ impl<'a> CGenerator<'a> {
         };
         let reason_ct = self.c_type(handler_fn.params.last().expect("the handler of `park` gets a reason"));
 
-        let (mut field, mut arg, mut value) = (String::new(), "", String::new());
-        // Nothing will start, so the connection and the value still belong to this function.
+        let (mut field, mut value) = (String::new(), String::new());
+        let mut args = vec!["_a.stream".to_string()];
+        // Nothing will start, so the connection, the value and the handler still belong to this function.
         let mut drops = self.emit_drop_call(stream_ty, &format!("&v{stream}")).unwrap_or_default();
+        if let Some(drop) = self.emit_drop_call(handler_ty, &format!("&v{handler}")) {
+            drops = format!("{drops};\n        {drop}");
+        }
         if let Some((state, _, ty)) = state {
             field = format!("    {} state;\n", self.c_type(ty));
-            arg = "_a.state, ";
+            args.push("_a.state".to_string());
             value = format!(", v{state}");
             if let Some(drop) = self.emit_drop_call(ty, &format!("&v{state}")) {
                 drops = format!("{drops};\n        {drop}");
             }
         }
+        args.push("_reason".to_string());
+        let call = self.call_of_value(handler_ty, "_a.handler", &args, "");
         let to_write = if writing { "_to_write" } else { "" };
         let (closed, start, keep) = if tls {
             // The handle in the arguments is still an owner, also when somebody has closed the connection.
@@ -10001,7 +10147,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     memcpy(&_a, _raw, sizeof(_a));
     {reason_ct} _reason;
     _reason.tag = _a.why == 0 ? 0 : _a.why == ETIMEDOUT ? 1 : _a.why == KR_ERR_STOPPED ? 2 : 3;
-{keep}    _a.handler(_a.stream, {arg}_reason);
+{keep}{own}    {call}
 }}
 {sig} {{
     _KrParkArgs_{cname} _a = {{ 0, v{handler}, v{stream}{value} }};
@@ -10015,6 +10161,7 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     return _res;
 }}
 ",
+            own = self.own_value(handler_ty, "_a.handler"),
             handler_ct = self.c_type(handler_ty),
             stream_ct = self.c_type(stream_ty),
             sig = self.fn_sig_string(f),
@@ -10028,8 +10175,9 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
     }
 
     /// Writes a function that does `call` and gives its result, or `none` if there was a panic in it. Without a result, it
-    /// gives `false` for that. `fields` are the parameters that `call` finds in `_c`.
-    fn emit_catch(&mut self, f: &IrFunction, fields: &[(String, LocalId)], call: &str) {
+    /// gives `false` for that. `fields` are the parameters that the call finds in `_c`. `own` closes what this function owns
+    /// itself. `calls` has the call without a result, and the one that puts it into `_c->result`.
+    fn emit_catch(&mut self, f: &IrFunction, fields: &[(String, LocalId)], own: &str, (call, put): (String, String)) {
         let (cname, sig, ret_ty) = (c_fn_name(&f.name), self.fn_sig_string(f), Self::fn_ret_type(f));
         let ret_ct = self.c_type(&ret_ty);
         let types: Vec<String> = fields.iter().map(|(name, id)| format!("{} {name};", self.c_type(&f.locals[*id].ty))).collect();
@@ -10041,10 +10189,10 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                 "typedef struct {{ {types} }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    {call};
+    {call}
 }}
 {sig} {{
-    _KrCatch_{cname} _c = {{ {} }};
+{own}    _KrCatch_{cname} _c = {{ {} }};
     return !kr_crash_catch(_kr_catch_{cname}, &_c);
 }}\n",
                 values.join(", "),
@@ -10077,10 +10225,10 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
             "typedef struct {{ {types} {result_ct} result; }} _KrCatch_{cname};
 KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     _KrCatch_{cname}* _c = (_KrCatch_{cname}*)_raw;
-    _c->result = {call};
+    {put}
 }}
 {sig} {{
-    _KrCatch_{cname} _c;
+{own}    _KrCatch_{cname} _c;
 {values}{result_here}    if (kr_crash_catch(_kr_catch_{cname}, &_c)) {none}
     {some}
 }}\n",
@@ -10091,7 +10239,8 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
     /// Writes the function of `sync.catch_panic(|| ..)`. It gets the closure, and then what goes to it.
     fn emit_caught_closure(&mut self, f: &IrFunction) {
         let fields: Vec<(String, LocalId)> = f.params.iter().enumerate().map(|(i, (id, _, _))| (format!("a{i}"), *id)).collect();
-        self.emit_catch(f, &fields, &call_in_start(f, "_c->"));
+        let call = call_in_start(f, "_c->");
+        self.emit_catch(f, &fields, "", (format!("{call};"), format!("_c->result = {call};")));
     }
 
     /// Writes a function that starts a task with its parameters. They wait in a struct until the task runs. If it gives a
@@ -10218,9 +10367,10 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
                 "KR_UNUSED static void {tramp_fn}(void* _raw) {{\n\
                  \x20   {args_struct} _a;\n\
                  \x20   memcpy(&_a, _raw, sizeof(_a));\n\
-                 \x20   _a.fn({});\n\
+                 {}\x20   {}\n\
                  }}",
-                call_args.join(", ")
+                self.own_value(&f.params[0].2, "_a.fn"),
+                self.call_of_value(&f.params[0].2, "_a.fn", &call_args, ""),
             )
             .unwrap();
 
@@ -10245,6 +10395,12 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
             let fn_ct = self.c_type(&f.params[0].2);
             let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
+            let call = self.call_of_value(&f.params[0].2, "a.fn", &[], result);
+            let run = match self.own_value(&f.params[0].2, "a.fn") {
+                // The closure is gone before anybody can have the result.
+                own if !own.is_empty() => format!("{{\n{own}    {call}\n    }}"),
+                _ => call,
+            };
             let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
             writeln!(
                 self.out,
@@ -10253,7 +10409,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     _KrSpawnArgs_{cname} a;
     memcpy(&a, _raw, sizeof(a));
     __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
-    {result}a.fn();
+    {run}
     here.join = NULL;
     if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
 {}        kr_free(a.join, sizeof(*a.join));
@@ -10290,7 +10446,10 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
         // The function gets its value, and leaves its result, in a struct.
         if template == "std/sync::catch_panic_only" || template == "std/sync::catch_panic" {
             let fields = [("fn", p(0)), ("value", p(1))].map(|(name, id)| (name.to_string(), id));
-            self.emit_catch(f, &fields, "_c->fn(_c->value)");
+            let (ty, function) = (&f.params[0].2, format!("v{}", p(0)));
+            let call = |to: &str| self.call_of_value(ty, "_c->fn", &["_c->value".to_string()], to);
+            let calls = (call(""), call("_c->result = "));
+            self.emit_catch(f, &fields, &self.own_value(ty, &function), calls);
             return true;
         }
 
@@ -11680,12 +11839,13 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    v{1}(&_b->val);
+    {2}
     kr_mutex_unlock(_b->lock);",
                     p(0),
-                    p(1)
+                    self.own_value(&f.params[1].2, &format!("v{}", p(1))),
+                    self.call_of_value(&f.params[1].2, &format!("v{}", p(1)), &["&_b->val".to_string()], ""),
                 )
             }
             "std/sync::Mutex.update_with" => {
@@ -11694,13 +11854,18 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    v{2}(&_b->val, v{1});
+    {2}
     kr_mutex_unlock(_b->lock);",
                     p(0),
-                    p(1),
-                    p(2)
+                    self.own_value(&f.params[2].2, &format!("v{}", p(2))),
+                    self.call_of_value(
+                        &f.params[2].2,
+                        &format!("v{}", p(2)),
+                        &["&_b->val".to_string(), format!("v{}", p(1))],
+                        "",
+                    ),
                 )
             }
             "std/sync::Mutex.with_lock" => {
@@ -11709,13 +11874,14 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    {ret_ct} _res = v{1}(&_b->val);
+    {2}
     kr_mutex_unlock(_b->lock);
     return _res;",
                     p(0),
-                    p(1)
+                    self.own_value(&f.params[1].2, &format!("v{}", p(1))),
+                    self.result_of_value(&f.params[1].2, &format!("v{}", p(1)), &["&_b->val".to_string()], &ret_ct),
                 )
             }
             "std/sync::Mutex.with_lock_with" => {
@@ -11724,14 +11890,19 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
                 format!(
                     "\
     KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
-    if (_b == NULL) kr_fatal(\"used a closed mutex\");
+{1}    if (_b == NULL) kr_fatal(\"used a closed mutex\");
     kr_mutex_lock(_b->lock);
-    {ret_ct} _res = v{2}(&_b->val, v{1});
+    {2}
     kr_mutex_unlock(_b->lock);
     return _res;",
                     p(0),
-                    p(1),
-                    p(2)
+                    self.own_value(&f.params[2].2, &format!("v{}", p(2))),
+                    self.result_of_value(
+                        &f.params[2].2,
+                        &format!("v{}", p(2)),
+                        &["&_b->val".to_string(), format!("v{}", p(1))],
+                        &ret_ct,
+                    ),
                 )
             }
             "std/sync::Mutex.set" => {
@@ -13617,7 +13788,8 @@ fn classify_inst_for_hoist(
         }
         IrInst::MakeStruct { dst, fields, .. }
         | IrInst::MakeEnum { dst, fields, .. }
-        | IrInst::MakeClosure { dst, captured: fields, .. } => {
+        | IrInst::MakeClosure { dst, captured: fields, .. }
+        | IrInst::KeepClosure { dst, taken: fields, .. } => {
             disq!(*dst);
             for f in fields {
                 disq!(*f);
@@ -13893,6 +14065,7 @@ pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::LoadPlace { dst, .. }
         | IrInst::MakeStruct { dst, .. }
         | IrInst::MakeClosure { dst, .. }
+        | IrInst::KeepClosure { dst, .. }
         | IrInst::MakeEnum { dst, .. }
         | IrInst::EnumTag { dst, .. }
         | IrInst::EnumField { dst, .. }
@@ -14738,7 +14911,7 @@ fn analyze_loop_elem_promo(
     // with an unconditional write in `body_entry` and a conditional write in another block.
     let mut bufs_by_ptr: HashMap<String, (LocalId, Type, Vec<LocalId>)> = HashMap::new();
     for (&lid, hb) in hoisted_bufs {
-        if !hb.is_mut || hb.is_str || !is_scalar_copy(&hb.elem_ty) {
+        if !hb.is_mut || hb.is_str || !is_scalar_copy(&hb.elem_ty) || registry.needs_drop(&hb.elem_ty) {
             continue;
         }
         if struct_ref_promo
@@ -15119,7 +15292,8 @@ pub fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         }
         IrInst::MakeStruct { fields, .. }
         | IrInst::MakeEnum { fields, .. }
-        | IrInst::MakeClosure { captured: fields, .. } => {
+        | IrInst::MakeClosure { captured: fields, .. }
+        | IrInst::KeepClosure { taken: fields, .. } => {
             for f in fields {
                 on_read(*f);
             }
@@ -15679,6 +15853,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     /// The C code for this program must be right. This doesn't make a program from it, so it is fast.
     pub(crate) fn must_compile(prog: &Program, reg: &TypeRegistry) {
         let mut module = ir::lower(prog, reg);
+        crate::closures_here::keep_here(&mut module, reg);
         crate::closure_versions::write_out(&mut module);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
         let c_src = emit_c(&module, reg);
@@ -15706,6 +15881,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         let out = build_and_run_module(&module, reg, cwd);
         // The same program, where each function has a version for the closures that it gets.
         if module.functions.iter().any(|f| f.closure.is_some()) {
+            crate::closures_here::keep_here(&mut module, reg);
             crate::closure_versions::write_out(&mut module);
             let versions = build_and_run_module(&module, reg, cwd);
             let shown = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();

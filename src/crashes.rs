@@ -268,6 +268,7 @@ impl<'a> Crashes<'a> {
             | IrInst::UnwrapErr { .. }
             | IrInst::ListNew { .. }
             | IrInst::MakeClosure { .. }
+            | IrInst::KeepClosure { .. }
             | IrInst::ListConst { .. }
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }
@@ -318,7 +319,7 @@ fn is_checked(place: &IrPlace) -> bool {
     }
 }
 
-fn targets(term: &IrTerm) -> Vec<BlockId> {
+pub fn targets(term: &IrTerm) -> Vec<BlockId> {
     match term {
         IrTerm::Jump(next) => vec![*next],
         IrTerm::Branch { then_bb, else_bb, .. } | IrTerm::BranchLikely { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],

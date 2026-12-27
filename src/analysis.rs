@@ -4598,6 +4598,42 @@ impl Walker {
         value.map_or(Ty::Unknown, |(_, ty)| ty.clone())
     }
 
+    /// The type of a closure that says what it takes: `|x: int| x + n`. It is unknown if more than its last statement tells
+    /// what the closure gives.
+    fn type_of_closure(&self, closure: &Closure) -> Ty {
+        let last = closure.body.stmts.last().map(|stmt| &stmt.kind);
+        let mut exits = 0;
+        in_block(&closure.body, &mut |node| {
+            exits += usize::from(match node {
+                Node::Stmt(stmt) => matches!(stmt.kind, StmtKind::Return(_) | StmtKind::Fail(_)),
+                Node::Expr(expr) => matches!(expr.kind, ExprKind::Try(_)),
+            })
+        });
+        let (gives, own_exits) = match last {
+            Some(StmtKind::Return(Some(value))) => (self.type_of_value(value), 1),
+            Some(StmtKind::Expr {
+                expr,
+                has_semi: false,
+            }) => (self.type_of_value(expr), 0),
+            _ => (Ty::Void, 0),
+        };
+        let gives = gives.settled();
+        let param = |param: &ClosureParam| {
+            let ty = param.ty.as_ref().map_or(Ty::Unknown, |ty| self.ty(ty));
+            (None, ty, String::new())
+        };
+        let params: Vec<_> = closure.params.iter().map(param).collect();
+        let is_open = params.iter().any(|(_, ty, _)| !ty.is_known());
+        if exits > own_exits || is_open || !(gives == Ty::Void || gives.is_known()) {
+            return Ty::Unknown;
+        }
+        Ty::function(FnTy {
+            params,
+            results: vec![("->", gives, String::new())],
+            is_closure: false,
+        })
+    }
+
     fn report_slices(&mut self) {
         for slice in std::mem::take(&mut self.slices) {
             // Only this module can call a function without `pub`, so all of its texts are known.
@@ -5064,7 +5100,7 @@ impl Walker {
         self.scopes.pop();
         let gives = if given == Ty::Unknown { last } else { given };
         self.closures.entry(span).or_default().gives = gives;
-        Ty::Unknown
+        self.type_of_closure(closure)
     }
 
     /// Reads a value that has to have the same type as `other`.
@@ -7821,7 +7857,9 @@ pub(crate) mod tests {
             in_maps.contains(&s.span) && matches!(ty, Ty::Ref { .. }) && *ty != Ty::view()
         };
         let mut out = Vec::new();
-        for lowered in module.functions.iter().filter(|f| f.closure.is_none()) {
+        // A closure that uses nothing from outside is lowered like any other function.
+        let has_name = |f: &&ir::IrFunction| f.closure.is_none() && !f.name.starts_with("closure ");
+        for lowered in module.functions.iter().filter(has_name) {
             let (name, args) = split_name(&lowered.name);
             let full_name = |f: &&&FnDecl| match &f.owner {
                 Some(owner) if owner == SELF => name.ends_with(&format!(".{}", f.name.name)),
@@ -8420,7 +8458,12 @@ pub(crate) mod tests {
 
     /// In these programs, a type parameter is what a closure gives, as in `conv(&words, |w| w.len())`. This file can't work
     /// that out yet, because it doesn't know the type of `w`.
-    const OF_CLOSURES: [&str; 2] = ["types_come_from_the_function", "in_generic_code"];
+    /// The last one has a closure with a `fail`, and more than its last statement tells what that one gives.
+    const OF_CLOSURES: [&str; 3] = [
+        "types_come_from_the_function",
+        "in_generic_code",
+        "can_fail_and_give_owned_values",
+    ];
 
     /// Many programs without a mistake, with their names.
     fn programs_that_compile() -> Vec<(String, String)> {
@@ -8430,6 +8473,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/stored_closures_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -8647,7 +8691,8 @@ fn main() {
                         .or_default() += 1;
                 }
             }
-            if f.with_next {
+            // A closure that uses nothing from outside is a function for itself, between those that use something.
+            if f.with_next || closure.starts_with("closure ") {
                 continue;
             }
             compiled.insert(caller.clone());
@@ -9173,6 +9218,7 @@ fn main() {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/stored_closures_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
@@ -9592,6 +9638,7 @@ fn main() {
             include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closures_run.txt"),
+            include_str!("../tests/programs/stored_closures_run.txt"),
             include_str!("../tests/programs/list_functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];

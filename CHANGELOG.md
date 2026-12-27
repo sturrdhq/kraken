@@ -8,7 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables. They can't be kept in a variable, a field or a list yet.
+- **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
+- **Closures that are kept**: a `fn(int) -> int` without a `&` can also be a closure, in a variable, a field, a list or a map, and a function can give one back: `fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }`. It owns what it uses, and its copies share that, so it can only read it. Functions without such closures cost nothing more.
 - **Lists**: `users.filter(|u| u.age > 17)`, and `map`, `find`, `any`, `all` and `count`. `filter` and `find` point into the list, and numbers are copied. A chain such as `users.filter(..).map(..)` makes one list, and none with a `for` loop or `.len()` after it. `users.sort_by(|a, b| a.age < b.age)` sorts the list, and `users.retain(|u| u.age > 17)` removes the others from it.
 - A task can run a closure: `sync.spawn(|| count(&text))`. It owns what it uses, so `text` moves into the task, and numbers are copied. `spawn1`, `spawn2` and `spawn3` still work.
 - `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.

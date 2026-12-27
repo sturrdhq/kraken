@@ -284,7 +284,7 @@ fn main() {
     let g = keep(|| print(s))
     g()
 }
-//> a closure can't be kept in a variable yet
+//> this points at a closure that is gone at the end of the statement
 
 === the_function_keeps_the_closure_in_a_list
 struct H { f: &fn() -> int }
@@ -299,30 +299,11 @@ fn main() {
 }
 //> `put` may store a shorter-lived borrow into `l`
 
-=== a_closure_in_a_variable
-fn main() {
-    let double = |x: int| x * 2
-    print(double(2))
-}
-//> a closure can only be an argument of a function that takes a `&fn(..)`
-
-=== a_closure_for_a_function_that_keeps_it
-fn keep(f: fn(int) -> int) -> int { return f(1) }
-
-fn main() { print(keep(|x| x + 1)) }
-//> only a function with a name can go here
-
 === a_closure_where_a_number_is_needed
 fn one(n: int) -> int { return n }
 
 fn main() { print(one(|| 1)) }
 //> expected `i64`, found a closure
-
-=== a_generic_function_that_takes_anything
-fn id[T](x: T) -> T { return x }
-
-fn main() { print(id(|| 1)()) }
-//> a closure can only be an argument of a function that takes a `&fn(..)`
 
 === too_many_parameters
 fn apply(f: &fn(int) -> int) -> int { return f(1) }
@@ -477,7 +458,7 @@ fn main() {
     let g: &fn() -> int = &f
     print(g())
 }
-//> a `&fn(..)` can't be kept in a variable yet
+//> this `&fn(..)` can't be kept in a variable
 
 === one_of_two_functions_in_a_variable
 fn one() -> int { return 1 }
@@ -487,7 +468,7 @@ fn main() {
     let g: &fn() -> int = f() == 1 ? one : &f
     print(g())
 }
-//> a `&fn(..)` can't be kept in a variable yet
+//> this `&fn(..)` can't be kept in a variable
 
 === functions_as_closures_in_a_list
 fn one() -> int { return 1 }
@@ -506,7 +487,7 @@ fn one() -> int { return 1 }
 fn get() -> &fn() -> int { return one }
 
 fn main() { print(get()()) }
-//> a closure can't be given back yet
+//> this closure is gone when `get` returns
 
 === a_struct_with_a_function_as_a_closure
 struct S { f: &fn() -> int }
@@ -520,7 +501,7 @@ fn main() {
     let s = make(&f)
     print((s.f)())
 }
-//> a closure can't be given back yet
+//> this closure is gone when `make` returns
 
 === it_stores_one_parameter_in_another
 fn fill(f: &fn(&mut [&str], &str)) {

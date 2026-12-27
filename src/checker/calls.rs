@@ -3132,7 +3132,7 @@ impl<'a> FnChecker<'a> {
             Some(name) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
                 .with_note(format!("`{name}` has `auto fn close(self)`, so copying it would close it twice")),
             None if self.registry.holds_closure(shown) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
-                .with_note("a closure can't be copied, but `f` can be given on to another function"),
+                .with_note("a `&fn(..)` is only there for one call, but it can be given on to another function"),
             None => Diagnostic::error(format!("cannot copy exclusive borrow `{shown}`"), span),
         }
         .with_code("cannot-copy")

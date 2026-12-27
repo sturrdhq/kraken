@@ -14468,6 +14468,18 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             ("let g| = Route.size", "let g: fn(&Route) -> usize"),
             ("let g = dou|ble", "fn double(n: int) -> int"),
             ("let g| = r.handler(q, 1).path", "let g: str"),
+            ("let g| = |x: int| x + 1", "let g: fn(int) -> int"),
+            (
+                "let g| = |x: int| { return f\"{x}\" }",
+                "let g: fn(int) -> str",
+            ),
+            (
+                "let g| = |s: &str, n: int| { print(s, n) }",
+                "let g: fn(&str, int)",
+            ),
+            ("let g| = || 1.5", "let g: fn() -> float"),
+            // More than the last value tells what it gives.
+            ("let g| = |x: int| { if x > 1 { return 1 }\n x }", "let g"),
         ] {
             let text = hover(&main(body));
             assert!(text.contains(&format!("\n{want}\n")), "{body}: {text}");

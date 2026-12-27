@@ -137,6 +137,7 @@ USUAL = {
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
     "taskfuzz": (SOME, 30, 0.3),
+    "heldfuzz": (SOME, 20, 0.5),
     # Most of its programs are wrong, and both compilers refuse them.
     "pairfuzz": (SOME, 60, 0.02),
     "wholefuzz": (SOME, 60, 0.05),
@@ -802,6 +803,11 @@ def main():
         (
             "taskfuzz",
             [py, os.path.join(FUZZ_DIR, "taskfuzz.py"), kraken, os.path.join(tmp, "task"), str(seed), str(cnt(12, 2))],
+            check_tried,
+        ),
+        (
+            "heldfuzz",
+            [py, os.path.join(FUZZ_DIR, "heldfuzz.py"), kraken, os.path.join(tmp, "held"), str(seed), str(cnt(12, 3))],
             check_tried,
         ),
         (

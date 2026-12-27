@@ -190,6 +190,8 @@ pub(super) struct Findings {
     pub(super) private_in_json: Vec<PrivateInJson>,
     /// What moves into each closure that owns what it uses, by where the closure is.
     pub(super) taken: HashMap<Span, TakenAlong>,
+    /// The types of the closures that are kept and have variables of their own.
+    pub(super) counted: Vec<Type>,
 }
 
 // =============================================================================
@@ -1573,10 +1575,14 @@ impl<'p> ProgramChecker<'p> {
                 self.registry.expr_types.insert(f.key(), types);
                 self.registry.text_copies.insert(f.key(), std::mem::take(&mut findings.text_copies));
                 self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
+                if kind != BodyKind::Alone {
+                    let counted = findings.counted.iter().filter_map(Type::as_fn).map(FnType::without_from);
+                    self.registry.counted.extend(counted);
+                }
                 if self.has_new_names() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(&f.key(), kind, findings);
-                } else if !findings.shown.is_empty() {
+                } else if !findings.shown.is_empty() || !findings.taken.is_empty() {
                     walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut findings);
                 }
                 return decl;
@@ -2283,9 +2289,18 @@ impl<'a> FnChecker<'a> {
         arg: &'a Expr,
         closure: &Closure,
     ) {
-        let (mutable, wanted) = match &written.kind {
-            TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => (*mutable, inner),
+        // `borrowed` says if the closure is only used during the call, and if it may change something then.
+        let (borrowed, wanted) = match &written.kind {
+            TypeKind::Ref { mutable, inner } if matches!(&inner.kind, TypeKind::Fn(f) if f.is_closure) => {
+                (Some(*mutable), &**inner)
+            }
+            TypeKind::Optional(inner) if matches!(inner.kind, TypeKind::Fn(_)) => (None, &**inner),
+            TypeKind::Fn(_) => (None, written),
             _ => {
+                if closure.params.iter().all(|param| param.ty.is_some()) {
+                    let (ty, _) = self.type_of(arg);
+                    self.fit(written, &ty, params, found);
+                }
                 self.closure_types.insert(arg.span, None);
                 return;
             }
@@ -2302,7 +2317,11 @@ impl<'a> FnChecker<'a> {
         let result = wanted.return_type.as_ref().map_or(Type::Void, |_| Type::Unknown);
         let error = wanted.error_type.as_ref().map(|ty| self.filled_in(ty, found).unwrap_or(Type::Unknown));
         let f = FnType::from_written(wanted, known, result, error);
-        let expected = Type::make_ref(mutable, Type::Fn(Box::new(f)));
+        let f = Type::Fn(Box::new(f));
+        let expected = match borrowed {
+            Some(mutable) => Type::make_ref(mutable, f),
+            None => f,
+        };
         let (ty, _) = self.type_if(arg, Some(&expected));
         self.closure_types.insert(arg.span, Some(expected));
         self.fit(written, &ty, params, found);
@@ -2490,9 +2509,17 @@ impl<'a> FnChecker<'a> {
         if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
             let what = short(what);
+            let open = args.iter().find_map(|arg| match &arg.value.kind {
+                ExprKind::Closure(closure) => closure.params.iter().find(|param| param.ty.is_none()),
+                _ => None,
+            });
+            let help = match open {
+                Some(param) => format!("write what type `{0}` has: `|{0}: int| ..`", param.name.name),
+                None => format!("specify it in brackets: `{what}[{blanks}]`"),
+            };
             let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
                 .with_code("unknown-type-argument")
-                .with_help(format!("specify it in brackets: `{what}[{blanks}]`"));
+                .with_help(help);
             self.report(found);
         }
         None

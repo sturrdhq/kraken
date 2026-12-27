@@ -1,4 +1,5 @@
-//! What a closure takes along, if it can run after the call that gets it: `sync.spawn(|| count(&text))`.
+//! What a closure takes along, if it can run after the call that gets it: `sync.spawn(|| count(&text))`, or
+//! `server.get("/", |r| page(&title))`.
 //!
 //! Such a closure owns what it uses. The part of a variable that it uses moves into it, and what is copied everywhere
 //! else, such as a number, is copied into it. It can't take a pointer, because what that points at can be gone before the
@@ -22,6 +23,18 @@ use crate::types::{SigPlaces, TASK};
 pub(super) enum Runs {
     /// So what it took is its own, and it can give that away.
     Once,
+    /// It is a value that can be copied, and all its copies share what it took. So it can only read that.
+    Often,
+}
+
+impl Runs {
+    /// Why a closure needs values of its own.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Once => "can run after this function has ended",
+            Self::Often => "can be kept after this function has ended",
+        }
+    }
 }
 
 /// What moves into a closure, and the name that each place has in its body after that.
@@ -62,6 +75,73 @@ impl<'a> Use<'a> {
 }
 
 impl<'a> FnChecker<'a> {
+    /// Checks a closure that is a value of its own: it stands where a `fn(..)` is wanted, or gets a name first. Its type is
+    /// the one of a function.
+    pub(super) fn check_kept_closure(&mut self, closure: &'a Closure, expected: Option<&Type>, at: Span) -> ExprInfo {
+        let wanted = match expected {
+            Some(Type::Fn(f)) => (**f).clone(),
+            Some(ty) if *ty != Type::Unknown => {
+                if !ty.is_error() {
+                    let found = Diagnostic::error(format!("expected `{ty}`, found a closure"), head_of(closure, at));
+                    self.report(found.with_code("closure-place"));
+                }
+                return ExprInfo::error();
+            }
+            _ => match self.type_of_params(closure) {
+                Some(params) => open_type(params, Type::Unknown),
+                None => return ExprInfo::error(),
+            },
+        };
+        let before = self.diagnostics.len();
+        let Some((f, around)) = self.check_owning_closure(closure, at, Runs::Often, wanted) else {
+            return ExprInfo::error();
+        };
+        if self.diagnostics.len() > before {
+            return ExprInfo::error();
+        }
+        if around.leads_to.is_pointer() {
+            let place = closure.body.stmts.last().map_or(at, |stmt| stmt.span);
+            let ty = if self.registry.contains_borrow(&f.return_type) {
+                &f.return_type
+            } else {
+                f.error_type.as_ref().unwrap_or(&f.return_type)
+            };
+            let help = match ty {
+                Type::StrView => "give a text of its own: `str(..)`",
+                _ => "give a copy instead",
+            };
+            let found = Diagnostic::error("this closure can't give a pointer to what it owns", place)
+                .with_code("closure-gives")
+                .with_label(head_of(closure, at), "owns what it uses from outside, and can be gone before the result")
+                .with_help(help);
+            self.report(found);
+            return ExprInfo::error();
+        }
+        let ty = Type::Fn(Box::new(f));
+        if self.findings.taken.get(&at).is_some_and(|along| !along.taken.is_empty()) {
+            self.findings.counted.push(ty.clone());
+        }
+        self.findings.expr_types.insert(at, ty.clone());
+        ExprInfo { ty, ..ExprInfo::error() }
+    }
+
+    /// The types that are written for the parameters of a closure. Nothing else tells what they are.
+    fn type_of_params(&mut self, closure: &'a Closure) -> Option<Vec<(String, Type)>> {
+        let mut params = Vec::new();
+        for param in &closure.params {
+            let Some(written) = &param.ty else {
+                let name = &param.name.name;
+                let found = Diagnostic::error(format!("nothing says what type `{name}` has"), param.name.span)
+                    .with_code("cannot-infer")
+                    .with_help(format!("write it after the name: `{name}: int`"));
+                self.report(found);
+                return None;
+            };
+            params.push((param.name.name.clone(), self.resolve_value_type(written)));
+        }
+        Some(params)
+    }
+
     /// Checks `sync.spawn(|| ..)` and `sync.spawn_os(|| ..)`, where `at` is the closure. The result is a task with what
     /// the closure gives. As a statement, nobody can wait for it, so there is no task then.
     pub(super) fn check_spawned_closure(
@@ -76,7 +156,7 @@ impl<'a> FnChecker<'a> {
         if self.has_parameters(closure, "the closure of a task") {
             return ExprInfo::error();
         }
-        let wanted = open_type(gives.unwrap_or(Type::Unknown));
+        let wanted = open_type(Vec::new(), gives.unwrap_or(Type::Unknown));
         let before = self.diagnostics.len();
         let Some((f, around)) = self.check_owning_closure(closure, at, Runs::Once, wanted) else {
             return ExprInfo::error();
@@ -131,7 +211,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         let before = self.diagnostics.len();
-        let Some((mut f, around)) = self.check_own_body(closure, at, Runs::Once, open_type(Type::Unknown), head) else {
+        let Some((mut f, around)) =
+            self.check_own_body(closure, at, Runs::Once, open_type(Vec::new(), Type::Unknown), head)
+        else {
             return ExprInfo::error();
         };
         if f.error_type.is_some() {
@@ -313,6 +395,7 @@ impl<'a> FnChecker<'a> {
 
     /// Moves or copies one place into a closure, if it can take that along.
     fn takes(&mut self, one: &Use<'a>, name: &str, head: Span, around: &Around) -> bool {
+        let runs = around.owns.unwrap();
         let place = one.place();
         let is_copied = self.registry.is_auto_copy(&one.ty);
         // The place could have moved away before, or something else could be using it.
@@ -324,15 +407,18 @@ impl<'a> FnChecker<'a> {
         let wrong = if is_fixed_text {
             None
         } else if is_copied && !(one.is_behind_pointer() && self.change_of(one, around).is_some()) || !one.is_behind_pointer() {
-            self.cannot_take(one, name, head)
+            self.cannot_take(one, name, head, runs)
         } else {
-            Some(self.behind_pointer(one, name, head))
+            Some(self.behind_pointer(one, name, head, runs))
         };
         if let Some(found) = wrong {
             self.report(found);
             return false;
         }
         if is_copied && let Some(change) = self.change_of(one, around) {
+            if runs == Runs::Often {
+                return false;
+            }
             let found = Diagnostic::error(format!("this closure can't change `{name}`, because it has a copy of it"), change)
                 .with_code("closure-changes-copy")
                 .with_label(head, format!("`{name}` is copied when this starts"))
@@ -427,13 +513,13 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The error for a value that a closure can't take along because of its type.
-    fn cannot_take(&self, one: &Use, name: &str, head: Span) -> Option<Diagnostic> {
+    fn cannot_take(&self, one: &Use, name: &str, head: Span, runs: Runs) -> Option<Diagnostic> {
         let ty = &one.ty;
         let what = self.unsafe_to_send(ty)?;
         let found = Diagnostic::error(format!("this closure can't take `{name}` along"), one.place().span)
             .with_code("borrow-in-task")
             .with_primary_label(format!("this `{ty}` {what}"))
-            .with_label(head, "can run after this function has ended");
+            .with_label(head, runs.reason());
         Some(found.with_help(match (ty, self.own_texts_help(ty)) {
             (Type::StrView, _) => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
             (_, Some(help)) => help,
@@ -452,14 +538,14 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The error for a place behind a pointer, which can't move into a closure.
-    fn behind_pointer(&self, one: &Use, name: &str, head: Span) -> Diagnostic {
+    fn behind_pointer(&self, one: &Use, name: &str, head: Span, runs: Runs) -> Diagnostic {
         let last = one.path.iter().rposition(|step| step == POINTER).unwrap_or(0);
         let pointer = one.path[..last].iter().filter(|step| *step != POINTER);
         let pointer = pointer.fold(self.vars[one.root].name.clone(), |name, field| format!("{name}.{field}"));
         let found = Diagnostic::error(format!("this closure can't take `{name}` along"), one.place().span)
             .with_code("move-through-pointer")
             .with_primary_label(format!("`{pointer}` is only a pointer to it"))
-            .with_label(head, "can run after this function has ended");
+            .with_label(head, runs.reason());
         let copy = last_name(name);
         let is_whole = copy == pointer;
         found.with_some_help(self.registry.can_explicit_copy(&one.ty).then(|| match is_whole {
@@ -542,8 +628,8 @@ fn last_name(name: &str) -> &str {
     name.rsplit(['.', '*']).next().unwrap_or(name)
 }
 
-/// The type of a closure without parameters that gives a `result`. Whether it can fail isn't known yet.
-fn open_type(result: Type) -> FnType {
+/// The type of a closure that gives a `result`. If that isn't known, it isn't known either if the closure can fail.
+fn open_type(params: Vec<(String, Type)>, result: Type) -> FnType {
     let (return_type, error_type) = match result {
         Type::Unknown => (Type::Unknown, Some(Type::Unknown)),
         Type::Fallible { ok, err } => (*ok, Some(*err)),
@@ -552,8 +638,8 @@ fn open_type(result: Type) -> FnType {
     FnType::new(&FnSig {
         name: String::new(),
         has_self: false,
-        params: Vec::new(),
-        param_from: Vec::new(),
+        param_from: vec![Vec::new(); params.len()],
+        params: params.into_iter().map(|(name, ty)| (name, ty, Span::default())).collect(),
         return_type,
         return_from: None,
         error_type,

@@ -97,7 +97,7 @@ impl<'a> Search<'a> {
                     callee.function().into_iter().for_each(|name| self.function(name));
                     continue;
                 }
-                IrInst::MakeClosure { function, .. } => {
+                IrInst::MakeClosure { function, .. } | IrInst::KeepClosure { function, .. } => {
                     self.function(function);
                     continue;
                 }

@@ -245,6 +245,60 @@ index 5, len 1
     }
 }
 
+/// A closure that is kept can be called anywhere, and closes what it owns with its last copy.
+#[test]
+fn closures_that_are_kept_are_in_the_list() {
+    let program = r#"import "std/sync"
+
+struct Note {
+    items: [int],
+    pub auto fn close(self) { print(self.items[@close@7]) }
+}
+struct Button { name: str, pressed: fn(int) -> int }
+
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn picker(xs: [int]) -> (fn(int) -> int) { return |i| @pick@pick(&xs, i) }
+fn press(b: &Button, n: int) -> int { return @pressed@b.pressed(n) + 1 }
+fn field(b: Button) -> int { return @press@press(&b, 5) }
+fn variable(n: int) -> int {
+    let f = picker([1, 2, 3])
+    return @f@f(n)
+}
+fn closes(n: int) -> int {
+    let note = Note(items: [n])
+    let f = || note.items.len() as int
+    return f()
+}
+
+fn main() {
+    let b = Button(name: "a", pressed: picker([1]))
+    print(@one@sync.catch_panic(field, b).is_some())
+    print(@two@sync.catch_panic(variable, 6).is_some())
+    print(@three@sync.catch_panic(closes, 1).is_some())
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 5, len 1
+  --> @index@
+     in pick
+     called by closure 1 in picker at @pick@
+     called by press at @pressed@
+     called by field at @press@
+     called by main at @one@
+kraken panic: list index out of bounds: index 6, len 3
+  --> @index@
+     in pick
+     called by closure 1 in picker at @pick@
+     called by variable at @f@
+     called by main at @two@
+kraken panic: list index out of bounds: index 7, len 1
+  --> @close@
+     in Note.close
+     called by closes
+     called by main at @three@
+";
+    check(program, wanted);
+}
+
 /// The body of a closure is a function too. What starts the task or catches the crash is not in the list.
 #[test]
 fn closures_of_tasks_and_of_catch_panic_are_in_the_list() {
