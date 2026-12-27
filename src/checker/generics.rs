@@ -1434,7 +1434,10 @@ impl<'p> ProgramChecker<'p> {
         ) {
             return;
         }
-        let args: Vec<Type> = args.iter().flat_map(Type::results).cloned().collect();
+        // A task only gives a `&str` that is written in the program: a function without parameters has no other one, and
+        // what a closure gives is checked where it is.
+        let is_fixed_text = |ty: &&Type| template == TASK && **ty == Type::StrView;
+        let args: Vec<Type> = args.iter().flat_map(Type::results).filter(|ty| !is_fixed_text(ty)).cloned().collect();
         let found = wrong_to_send(&self.registry, &args, origin);
         found.into_iter().for_each(|d| self.report(d));
     }

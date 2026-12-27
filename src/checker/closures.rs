@@ -401,9 +401,13 @@ impl<'a> FnChecker<'a> {
         self.restore_vars(post);
     }
 
-    /// True if `stmt` is the value at the end of the closure that is checked: the `x + n` of `|x| x + n`.
+    /// True if `stmt` is the value at the end of the closure that is checked: the `x + n` of `|x| x + n`. After a `return`
+    /// without a value, it is an ordinary statement.
     pub(super) fn is_result_of_closure(&self, stmt: &Stmt) -> bool {
-        self.closures.last().is_some_and(|c| c.result == Some(stmt.span)) && self.return_type != Type::Void
+        let Some(closure) = self.closures.last().filter(|c| c.result == Some(stmt.span)) else {
+            return false;
+        };
+        self.return_type != Type::Void && !(self.gives_nothing_yet() && closure.gives == Some(Type::Void))
     }
 
     /// True in the body of a closure that owns what it uses, as long as nothing says what it gives. Then that can be

@@ -105,7 +105,7 @@ impl<'a> FnChecker<'a> {
             };
             ty = Type::Struct(name);
             self.findings.types_in_brackets.push(ty.clone());
-        } else if let Some(err) = &f.error_type {
+        } else if let Some(err) = f.error_type.as_ref().or_else(|| self.registry.error_of_task_in(&f.return_type)) {
             self.report(lost_error(err, call));
         }
         self.findings.expr_types.insert(at, Type::Fn(Box::new(f)));
@@ -304,9 +304,9 @@ impl<'a> FnChecker<'a> {
             .with_code("borrow-in-task")
             .with_primary_label(format!("this `{ty}` {what}"))
             .with_label(head, "can run after this function has ended");
-        Some(found.with_help(match ty {
-            Type::StrView => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
-            _ if let Some(own) = self.with_own_texts(ty) => format!("make it a `{own}`: a text of its own is `str(\"..\")`"),
+        Some(found.with_help(match (ty, self.own_texts_help(ty)) {
+            (Type::StrView, _) => format!("make a text of its own first: `let {} = str({name})`", last_name(name)),
+            (_, Some(help)) => help,
             _ if what == POINTS => "let it use a value without pointers, such as a copy".to_string(),
             _ => "let it use a value without C pointers".to_string(),
         }))
@@ -342,15 +342,15 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("a task can't give a `{ty}`"), place)
             .with_code("borrow-in-task")
             .with_primary_label(format!("a `{ty}` {what}"));
-        Some(found.with_help(match ty {
-            Type::StrView => "give a text of its own: `str(..)`".to_string(),
-            _ if let Some(own) = self.with_own_texts(ty) => format!("make it a `{own}`: a text of its own is `str(\"..\")`"),
+        Some(found.with_help(match (ty, self.own_texts_help(ty)) {
+            (Type::StrView, _) => "give a text of its own: `str(..)`".to_string(),
+            (_, Some(help)) => help,
             _ => "give a value without pointers, such as a copy".to_string(),
         }))
     }
 
-    /// `[str]` for `[&str]`, if that is all it takes to have no pointers.
-    fn with_own_texts(&self, ty: &Type) -> Option<Type> {
+    /// The help for a `[&str]`, where a `[str]` is all it takes to have no pointers.
+    fn own_texts_help(&self, ty: &Type) -> Option<String> {
         fn own(ty: &Type) -> Type {
             match ty {
                 Type::StrView => Type::Str,
@@ -361,13 +361,14 @@ impl<'a> FnChecker<'a> {
                 _ => ty.clone(),
             }
         }
-        Some(own(ty)).filter(|own| !self.registry.contains_borrow(own))
+        let own = own(ty);
+        (!self.registry.contains_borrow(&own)).then(|| format!("make it a `{own}`: a text of its own is `str(\"..\")`"))
     }
 }
 
 const POINTS: &str = "points at something that can be gone by then";
 
-/// The error for a task that can fail, if nobody can ever see its error.
+/// The error for a value that is thrown away with a task in it that can fail. Nobody could ever see its error.
 pub(super) fn lost_error(err: &Type, span: Span) -> Diagnostic {
     Diagnostic::error("nobody would see the error of this task", span)
         .with_code("lost-task-error")
