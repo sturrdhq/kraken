@@ -1680,6 +1680,76 @@ static int crowd_that_yields_to(Yielder y) {
     return news_before;
 }
 
+static atomic_int late_news;
+
+static void yields_once(void* args) {
+    (void)args;
+    int before = atomic_load(&news_begun);
+    kr_task_yield();
+    atomic_fetch_add(&late_news, atomic_load(&news_begun) - before);
+}
+
+static void starts_large_ones(void* args) {
+    (void)args;
+    kr_task_yield(); /* so the worker begins to count here */
+    for (int i = 0; i < 4; i++) {
+        for (int k = 0; k < (i % 3 == 0 ? 33 : 66); k++) kr_spawn(calculates_and_ends, NULL, 0);
+        if (i < 3) kr_spawn(yields_once, NULL, 0);
+    }
+}
+
+/* With one worker. Nobody is in turn while 33 large ones follow each other. Then somebody is. Returns how many
+ * more of them ended before its turn, for three such tasks together. */
+static int crowd_yields_late(void) {
+    bool helps = crowd_no_help();
+    atomic_store(&late_news, 0);
+    kr_spawn(starts_large_ones, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    atomic_store(&kr_tasks.look_helps, helps);
+    return atomic_load(&late_news);
+}
+
+static void crowd_workers(size_t n) {
+    kr_tasks_lock();
+    kr_tasks.processors = n;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
+enum { HELP_NEWS = 1000, HELP_YIELDERS = 40 };
+static _Atomic(KrWorker*) help_first;
+static atomic_int help_ready;
+static atomic_int help_turns[2]; /* of those that yield: at the first worker, and at another one */
+
+static void yields_beside_large(void* args) {
+    (void)args;
+    atomic_store(&help_first, kr_worker_here());
+    atomic_fetch_add(&help_ready, 1);
+    while (atomic_load(&news_begun) < HELP_NEWS / 4) {
+        atomic_fetch_add(&help_turns[kr_worker_here() != atomic_load(&help_first)], 1);
+        kr_task_yield();
+    }
+}
+
+/* All who yield are at one worker, which also begins large new ones. A second worker comes. It has new ones to
+ * begin too, but it helps with those who yield. Returns how many turns they had there. */
+static int crowd_helps_in_turn(void) {
+    atomic_store(&news_begun, 0);
+    atomic_store(&help_ready, 0);
+    for (int i = 0; i < 2; i++) atomic_store(&help_turns[i], 0);
+    while (atomic_load(&kr_tasks.awake) > 0) kr_time_sleep_ms(1); /* or both begin some of those who yield */
+    for (int i = 0; i < HELP_YIELDERS; i++) kr_spawn(yields_beside_large, NULL, 0);
+    while (atomic_load(&help_ready) < HELP_YIELDERS) kr_time_sleep_ms(1);
+    /* The second one only comes when enough new ones are there. Otherwise it soon has nothing to do. */
+    for (int i = 1; i < HELP_NEWS; i++) kr_spawn(calculates_and_ends, NULL, 0);
+    crowd_workers(2);
+    (void)crowd_no_help(); /* there shall not be a third one */
+    kr_spawn(calculates_and_ends, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "all of them end");
+    crowd_workers(1);
+    return atomic_load(&help_turns[1]);
+}
+
 /* Two that wake each other up, and each time one of them starts a new one that ends at once. */
 static void starts_and_wakes(void* args) {
     PairHalf h;
@@ -1832,17 +1902,26 @@ static void crowd_begins_later(bool one, bool show) {
     if (one) {
         int small = 0;
         int large = INT_MAX;
-        for (int round = 0; round < rounds && (small < 1500 || large > 160); round++) {
+        int late = INT_MAX;
+        for (int round = 0; round < rounds && (small < 1500 || large > 160 || late > 45); round++) {
             int n = crowd_that_yields_to((Yielder){ends_at_once, 5000, 10});
             if (n > small) small = n;
             n = crowd_that_yields_to((Yielder){calculates_and_ends, 1000, 5});
             if (n < large) large = n;
+            n = crowd_yields_late();
+            if (n < late) late = n;
         }
+        /* By chance, that can also happen in one of 40 rounds without such a rule. */
+        int help = 0;
+        for (int round = 0; round < 12 && help < 3; round++) help += crowd_helps_in_turn() >= 5;
         if (show) printf("new ones that ended: %d small in 10 yields, %d large in 5\n", small, large);
+        if (show) printf("%d large before those who come later, help in %d rounds\n", late, help);
 #if !defined(KR_TASKS_TSAN) && !defined(KR_TASKS_ASAN)
         CHECK(small >= 1500, "a task that yields lets new ones that end at once go first");
         CHECK(large <= 160, "but only for some time");
+        CHECK(late <= 45, "also if nobody was in turn before");
 #endif
+        CHECK(help >= 3, "a worker with new ones helps another one with those in turn");
         CHECK(large >= 5, "after a yield, a new one goes first");
         atomic_store(&news_begun, 0);
         crowd_of_all_kinds();
@@ -2136,11 +2215,7 @@ static void crowd(void) {
             CHECK(all <= 150 * 4 + 400 + 200, "those who take the lock again and again do not hold up others");
         }
 
-        /* The same with one processor. */
-        kr_tasks_lock();
-        kr_tasks.processors = 1;
-        kr_tasks_allow();
-        kr_sys_unlock(&kr_tasks.lock);
+        crowd_workers(1); /* the same with one processor */
     }
     kr_mutex_drop(&crowd_lock);
     kr_mutex_drop(&second_lock);

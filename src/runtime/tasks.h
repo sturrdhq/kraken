@@ -281,6 +281,7 @@ typedef struct KrWorker {
     bool took_new;   /* its last task was a new one, and nobody was in KR_FIRST */
     unsigned ended_at_once; /* so many new ones in a row have not stopped before their end */
     int64_t ended_since;    /* when some of them had done so */
+    bool new_had_time;      /* they have followed each other for long enough */
     bool new_may;    /* a new one may begin, because one has ended */
     unsigned news;   /* so many new ones have begun here */
     int64_t began;   /* when the last one did that had to wait for this moment */
@@ -1292,18 +1293,22 @@ KR_UNUSED KR_NOINLINE static void kr_worker_not_stuck(KrWorker* w) {
 #define KR_BEGIN_NS 10000
 #endif
 #define KR_BEGIN_AT_ONCE 8
-#define KR_NEW_FOLLOW_NS 1000000
+#define KR_NEW_FOLLOW_NS 500000
 #define KR_NAP_NS 50000
 
 /* A new task has ended without stopping before. Whether the next new one can follow, although others may be in
- * turn. Reading the clock takes longer than a small task, so this only does it after 4, 8 and 16 of them, and
- * then after each 32. If they are large, those in turn wait for 8 of them. */
+ * turn. Reading the clock takes longer than a small task, so this only does it after 2, 4, 8 and 16 of them, and
+ * then after each 32. If they are large, those in turn wait for 4 of them. When the time is over, it counts from
+ * the start again. Otherwise somebody who comes in turn later could wait for 32 large ones. */
 KR_UNUSED static bool kr_worker_ends_at_once(KrWorker* w) {
     unsigned n = ++w->ended_at_once;
-    if (n % 32u != 0 && n != 4u && n != 8u && n != 16u) return true;
+    if (n % 32u != 0 && n != 2u && n != 4u && n != 8u && n != 16u) return true;
     int64_t now = kr_time_timer_ns();
-    if (n == 4u) w->ended_since = now;
-    return now - w->ended_since < KR_NEW_FOLLOW_NS;
+    if (n == 2u) w->ended_since = now;
+    if (now - w->ended_since < KR_NEW_FOLLOW_NS) return true;
+    w->ended_at_once = 0;
+    w->new_had_time = true;
+    return false;
 }
 
 KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
@@ -1498,6 +1503,24 @@ KR_UNUSED static KrTask* kr_worker_search(KrWorker* w, bool* early) {
     return NULL;
 }
 
+/* This worker has begun new tasks for long enough, and nobody is in turn here. Another worker can have many who
+ * are, and only takes one of them now and then because it begins new ones too. So this one takes half of them. */
+KR_UNUSED KR_NOINLINE static KrTask* kr_worker_help_in_turn(KrWorker* w) {
+    w->new_had_time = false;
+    size_t slots = atomic_load(&kr_tasks.slots);
+    size_t at = kr_worker_random(w) % slots;
+    for (size_t i = 0; i < slots; i++) {
+        KrWorker* from = &kr_workers[at];
+        if (++at == slots) at = 0;
+        if (from == w || kr_queue_is_empty(&from->ready[KR_IN_TURN])) continue;
+        KrTask* t = kr_queue_steal(&w->ready[KR_IN_TURN], &from->ready[KR_IN_TURN]);
+        if (t == NULL) continue;
+        kr_worker_takes(w, KR_IN_TURN);
+        return t;
+    }
+    return NULL;
+}
+
 /* Somebody else can make a task ready meanwhile, and must not rely on this worker. */
 KR_UNUSED KR_NOINLINE static void kr_worker_nap(KrWorker* w) {
     kr_worker_stop_searching(w);
@@ -1562,7 +1585,10 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
                 if (t == NULL && new_next) t = kr_worker_next_of(w, KR_IN_TURN);
             }
             if (t == NULL) t = kr_worker_next_of(w, KR_FIRST);
-            if (t == NULL && !new_next) t = kr_worker_next_of(w, KR_IN_TURN);
+            if (t == NULL && !new_next) {
+                t = kr_worker_next_of(w, KR_IN_TURN);
+                if (t == NULL && w->new_had_time) t = kr_worker_help_in_turn(w);
+            }
             if (t == NULL) {
                 early = kr_worker_can_be_early(w) && kr_worker_has_new(w) && kr_worker_is_early(w);
                 if (!early) t = kr_worker_next_of(w, KR_NEW);
