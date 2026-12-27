@@ -1,6 +1,6 @@
-// JSON for the types of "std/collections". This file is only part of the module in a program that uses both.
+// The types of this module in JSON. This file is only part of it in a program that also uses "std/json".
 
-import { BTreeIter, BTreeMap, Deque, DequeIter, Nothing, Set } from "std/collections"
+import { Codable, Items, ListOf, Members, ObjectOf } from "std/json"
 
 /// A set is a list. A value that is there twice counts once.
 impl Codable for Set[T] {
@@ -35,7 +35,7 @@ impl Codable for BTreeMap[K, V] {
             let count = all.len()
             all.insert(member.key, member.value)
             if all.len() == count {
-                members.twice()
+                members.refuse_twice()
                 break
             }
         }

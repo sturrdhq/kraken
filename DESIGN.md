@@ -851,7 +851,7 @@ impl Codable for Words {
 }
 ```
 
-- **For an object**, `encode` gives an `ObjectOf` a map, or of something whose `next` gives a struct with a `key` and a `value`. `decode` takes `Members[K, V]`, and each member has a `key` and a `value` too. The key is a text, a whole number, or a type that is a text in JSON, such as the `Date` above.
+- **For an object**, `encode` gives an `ObjectOf` a map, or of something whose `next` gives a struct with a `key` and a `value`. `decode` takes `Members[K, V]`, and each member has a `key` and a `value` too. `members.refuse_twice()` is for a type in which the last name was there before. The key is a text, a whole number, or a type that is a text in JSON, such as the `Date` above.
 - **After a mistake in the text**, the loop ends, and `json.parse` fails. What `decode` returns then isn't used. A `decode` that ends before the loop does is right too: the rest of the values only has to be right JSON.
 - `Set`, `Deque` and `BTreeMap` do it in the same way. A value that is there twice counts once in a `Set`. The same name twice in a `BTreeMap` is an error, as in every map.
 

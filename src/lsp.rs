@@ -9782,6 +9782,17 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             let lints: Vec<&str> = server.docs[URI].analysis.lints.iter().map(|l| l.message.as_str()).collect();
             assert_eq!(lints, [""; 0], "{src}");
         }
+        // JSON calls these three without their names in the program.
+        let src = "import { Codable, Field, ListOf } from \"std/json\"\nstruct Each {\n    n: int\n    fn next(&mut self) -> int? { return self.n }\n}\nstruct S {\n    n: int\n    fn new() -> S { return S(n: 0) }\n    fn is_empty(&self) -> bool { return self.n == 0 }\n}\nimpl Codable for S {\n    fn encode(&self) -> ListOf[Each] { return ListOf(Each(n: self.n)) }\n    fn decode(all: [int]) -> S { return S(n: all.len() as int) }\n}\nstruct T { s: S }\nimpl Codable for T {\n    fn fields() -> [&str: [Field]] { return [\"s\": [Field.OmitEmpty]] }\n}\nfn main() { print(T(s: S(n: 1)).s.n) }\n";
+        let never = |src: &str| {
+            let (server, ..) = open(&format!("{src}|"));
+            let lints = server.docs[URI].analysis.lints.iter().map(|l| l.message.clone());
+            lints.filter(|text| text.ends_with("is never called")).collect::<Vec<_>>()
+        };
+        assert_eq!(never(src), [""; 0]);
+        assert_eq!(never(&src.replace("[Field.OmitEmpty]", "[]")), ["`new` is never called", "`is_empty` is never called"]);
+        let list = src.replace("ListOf[Each]", "[int]").replace("ListOf(Each(n: self.n))", "[Each(n: 1).n]");
+        assert_eq!(never(&list), ["`next` is never called"]);
         // Without the `impl`, it's a function as every other.
         let src = program(encode, "").replace("impl Encodable for S {\n}\n", "");
         assert!(ask(&src, "rename", vec![("newName", "stop".into())]).get("error").is_null());
@@ -11616,13 +11627,10 @@ fn main() {
             assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
         }
         // Only the library itself can have a function with the name of a built-in one, or a public
-        // function that takes a pointer of C. JSON knows `encode` by the full name of the trait, and in the
-        // file that is open, the names have no module.
+        // function that takes a pointer of C.
         let allowed = [
             "cannot redefine built-in function",
             "is `pub`, but it has a C pointer in it",
-            "of the trait `Codable` is missing",
-            "the trait `Codable` has no function",
         ];
         let is_error = |p: &Json| {
             let message = p.get("message").as_str().unwrap_or_default();

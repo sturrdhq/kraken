@@ -54,7 +54,7 @@ pub struct Members[K, V] {
     parser: &mut Parser
     level: int
     state: &mut u8
-    // Where the last name is.
+    // Where the last name is. 0 before the first one.
     name_at: usize
 
     pub fn next(&mut self) -> KeyValue[K, V]? {
@@ -68,9 +68,9 @@ pub struct Members[K, V] {
         return KeyValue(key: key, value: value)
     }
 
-    /// Refuses the text, because the last name was there before.
-    // lint: allow(unused-function)
-    fn twice(&mut self) {
+    /// Refuses the text, because the last name was there before. The loop ends after it.
+    pub fn refuse_twice(&mut self) {
+        if self.name_at == 0 || self.parser.err_code != 0u8 { return }
         self.parser.wrong(self.name_at, 23u8, "")
         *self.state = DONE
     }

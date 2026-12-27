@@ -1395,6 +1395,16 @@ impl Symbol {
             && is_plain
             && matches!(self.ty, Ty::Opt(_))
     }
+
+    /// True for `fn new()` and `fn is_empty(&self)`, which JSON calls for a field with `OmitEmpty`. This follows
+    /// `has_empty` in `checker/json_fields.rs`.
+    fn is_about_empty(&self) -> bool {
+        let is_one = match self.receiver {
+            None => self.name == "new",
+            Some(receiver) => self.name == "is_empty" && receiver == "&self",
+        };
+        self.kind == Kind::Method && is_one && self.params.is_empty() && self.type_params.is_empty()
+    }
 }
 
 /// The value in front of the `PROBE` name.
@@ -2373,6 +2383,23 @@ impl Walker {
     fn use_symbol(&mut self, id: SymbolId, span: Span) {
         self.symbols[id].uses.push(span);
         self.symbols[id].reads += 1;
+        if self.module == 0 {
+            self.used_by_json(id);
+        }
+    }
+
+    /// JSON loops over the value in a `ListOf` or an `ObjectOf`, and calls `new` and `is_empty` because of an `OmitEmpty`.
+    /// There is no name in the program for that. It may be any type, so these functions of none are unused.
+    fn used_by_json(&mut self, id: SymbolId) {
+        let item = self.symbols[id].origin.as_ref().and_then(|origin| origin.target).unwrap_or(id);
+        let is_called: fn(&Symbol) -> bool = match self.symbols[item].name.as_str() {
+            "ListOf" | "ObjectOf" => Symbol::is_next,
+            "OmitEmpty" => Symbol::is_about_empty,
+            _ => return,
+        };
+        if self.paths.get(self.symbols[item].module).is_some_and(|path| path == "std/json") {
+            self.symbols.iter_mut().filter(|s| is_called(s)).for_each(|s| s.reads += 1);
+        }
     }
 
     fn member(&self, parent: SymbolId, name: &str) -> Option<SymbolId> {

@@ -288,9 +288,40 @@ impl Codable for Plan {
     }
 }
 
+/// Refuses at three wrong moments. The text is right for all of them, except for a name that is there twice.
+struct Odd { names: [str] }
+
+impl Decodable for Odd {
+    fn decode(members: Members[str, Level]) -> Odd {
+        let mut members = members
+        members.refuse_twice()
+        let mut names: [str] = []
+        while true {
+            let one = members.next() else { break }
+            if names.contains(&one.key) {
+                members.refuse_twice()
+                members.refuse_twice()
+                assert(members.next().is_none())
+            }
+            names.push(one.key)
+        }
+        return Odd(names: names)
+    }
+}
+
 struct Streams { few: Few[Level], two: Two, headers: Headers }
 
 fn streams() {
+    for text in [
+        "{}", "{\"a\":1,\"b\":2}", "{\"a\":1, \"b\":2,\"a\":3,\"a\":4}", "{\"a\":1,\"a\":-4}",
+        "{\"a\":1,\"b\":]",
+    ] {
+        let odd: [Odd] = json.parse(&f"[{text}]") else err {
+            print("!", err.to_text())
+            continue
+        }
+        print(odd[0].names)
+    }
     go[Streams](
         "{\"few\":[1,2],\"two\":[1,2,3,[{}]],\"headers\":{\"b\":\"1\",\"a\":\"2\",\"b\":\"3\"}}",
     )
@@ -392,7 +423,7 @@ struct Louds { a: Loud, b: Loud?, c: [Loud], d: Deque[Loud], e: BTreeMap[int, Lo
 
 fn read[T](text: &str) {
     print(text)
-    let value: T = json.parse(text) else err {
+    let _value: T = json.parse(text) else err {
         print("!", err.to_text())
         return
     }
@@ -472,6 +503,11 @@ fn main() {
 //> ! line 1, column 1: `x` is no port
 //> ! line 1, column 1: a port is a number
 //> ---- streams ----
+//> []
+//> ["a", "b"]
+//> ! [0]: `a` is there twice (line 1, column 16)
+//> ! [0].a: a level can't be -4 (line 1, column 13)
+//> ! line 1, column 13: expected a value
 //> {"few":[1,2],"two":[1,2],"headers":{"b":"1","a":"2","b":"3"}}
 //> {"few":[],"two":[],"headers":{}}
 //> ! line 1, column 1: more than 3
