@@ -83,6 +83,16 @@ pub struct OneStruct<'a> {
     pub header: &'a Ident,
     /// If another file declares it, the place where this file uses it first, such as the `files.stat` in `*mut files.stat`.
     pub used_as: Option<&'a TypeExpr>,
+    /// If another file declares it, everything that is in it.
+    pub parts: Vec<CPart<'a>>,
+}
+
+/// A field of a struct, or of a struct that is in it: `at.x`, or `corners[0].x` for all items of a list.
+pub struct CPart<'a> {
+    pub path: String,
+    pub ty: &'a Type,
+    pub at: usize,
+    pub size: usize,
 }
 
 struct Function<'a> {
@@ -204,6 +214,25 @@ fn structs_in<'a>(ty: &'a Type, written: &'a TypeExpr, found: &mut Vec<(&'a str,
     }
 }
 
+/// Adds the fields of the struct `name`, which starts at the byte `start`, and those of the structs in it.
+fn add_parts<'a>(registry: &'a TypeRegistry, name: &str, path: &str, start: usize, parts: &mut Vec<CPart<'a>>) {
+    let (Some(layout), Some(known)) = (registry.c_layouts.get(name), registry.structs.get(name)) else { return };
+    for ((field, ty, _), place) in known.fields.iter().zip(&layout.fields) {
+        let (mut path, at) = (format!("{path}{field}"), start + place.at);
+        let (mut ty, mut size) = (ty, place.size);
+        parts.push(CPart { path: path.clone(), ty, at, size });
+        // All items of a list are the same, so the first one is enough.
+        while let Type::Array(inner, len) = ty {
+            (ty, size) = (inner, size / (*len).max(1));
+            path += "[0]";
+            parts.push(CPart { path: path.clone(), ty, at, size });
+        }
+        if let Type::Struct(name) = ty {
+            add_parts(registry, name, &format!("{path}."), at, parts);
+        }
+    }
+}
+
 pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSet<&str>) -> Vec<CFile<'a>> {
     let blocks_of = |items: &'a [Item]| {
         items.iter().filter_map(|item| match item {
@@ -215,7 +244,11 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
         let full_name = c_name(at, &decl.name.name);
         let layout = registry.c_layouts.get(&full_name);
         let fields = layout.and(registry.structs.get(&full_name)).map_or(&[][..], |s| &s.fields);
-        OneStruct { decl, full_name, fields, layout, header, used_as }
+        let mut parts = Vec::new();
+        if used_as.is_some() {
+            add_parts(registry, &full_name, "", 0, &mut parts);
+        }
+        OneStruct { decl, full_name, fields, layout, header, used_as, parts }
     };
     // What other files can use, with the number of its file.
     let mut public: HashMap<String, (usize, &'a StructDecl, &'a Ident)> = HashMap::new();
@@ -425,17 +458,15 @@ impl CFile<'_> {
         for (i, s) in self.structs.iter().enumerate() {
             let number = self.consts.len() + i;
             let Some(layout) = s.layout else { continue };
-            let mut add = |place, what| {
-                let check = s.is_same(i, layout, guesses, &self.structs);
-                lines.add(Some(place), &format!("_Static_assert({check}, \"{what}\");"));
-            };
             if s.used_as.is_none() {
                 if !guesses.unchecked.contains(&number) {
-                    add(Place::Same(number), "the same");
+                    let check = s.is_same(i, layout, guesses, &self.structs);
+                    lines.add(Some(Place::Same(number)), &format!("_Static_assert({check}, \"the same\");"));
                 }
             } else if !guesses.only_names.contains(&i) {
                 // The file that declares it has another header, or the same one with other macros before it.
-                add(Place::Struct(i), OTHER_STRUCT);
+                let check = s.is_same_elsewhere(i, layout, guesses);
+                lines.add(Some(Place::Struct(i)), &format!("_Static_assert({check}, \"{OTHER_STRUCT}\");"));
             }
         }
         for (i, f) in self.functions.iter().enumerate() {
@@ -464,7 +495,7 @@ impl CFile<'_> {
                     // For C it is a new struct then. A function can still take it as a `void *`.
                     guesses.words.insert(self.structs[i].decl.name.name.clone(), "struct");
                 }
-                if is_unknown || error.message.contains("incomplete type") {
+                if is_unknown || error.message.contains("incomplete type 'kr_struct_") {
                     found |= guesses.only_names.insert(i);
                     continue;
                 }
