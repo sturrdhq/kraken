@@ -3,7 +3,7 @@
 //! Small programs (below `SHARD_FN_THRESHOLD`) stay on the single-file `emit_c` + `compile_c`
 //! fast path (one `clang` invocation, zero extra overhead). Larger programs are split into a
 //! shared header (`kr_shared.h`), a cached precompiled runtime object (`runtime-<hash>.o`),
-//! a globals/helpers shard, an optional stdlib/main shard, and `S` user-function shards compiled
+//! a globals/helpers shard, an optional stdlib/main shard, and user-function shards compiled
 //! in parallel and cached by content SHA-256. In a release build, each of them also gets copies of the small
 //! functions it calls from the others, so the compiler can inline those (see `with_copies_to_inline`).
 
@@ -53,15 +53,6 @@ pub fn non_runtime_fn_count(module: &IrModule) -> usize {
 /// Returns `true` when `module` is large enough to benefit from parallel sharded compilation.
 pub fn should_shard(module: &IrModule) -> bool {
     non_runtime_fn_count(module) >= SHARD_FN_THRESHOLD
-}
-
-/// Chooses a deterministic shard count `S` in `[2, 16]` bounded by available CPU cores.
-pub fn shard_count_for(fn_count: usize) -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let desired = (fn_count / 32).max(2);
-    cores.min(desired).clamp(2, 16)
 }
 
 /// Builds `module` into a native executable at `out_bin`, with the parts that are written in C, selecting either the single-file fast
@@ -141,14 +132,11 @@ fn build_native_with_stats(
         });
     }
 
-    let fn_count = non_runtime_fn_count(module);
-    let num_shards = shard_count_for(fn_count);
     let sharded = emit_c_sharded(
         module,
         registry,
         check_overflow,
         test_mode,
-        num_shards,
         KR_SHARED_RUNTIME_H,
         KR_TASKS_SHARD_PREAMBLE,
     );
@@ -525,22 +513,12 @@ fn ensure_cached_pch(
 /// The largest function that other files get a copy of, with the static functions it calls. See `size_of_code`.
 const MAX_SHARED_FN: usize = 800;
 
-/// MEASURING ONLY
-pub(crate) fn knob(name: &str, usual: usize) -> usize {
-    static ALL: std::sync::OnceLock<HashMap<String, usize>> = std::sync::OnceLock::new();
-    let all = ALL.get_or_init(|| env::vars().filter(|(name, _)| name.starts_with("KR_")).filter_map(|(name, value)| Some((name, value.parse().ok()?))).collect());
-    all.get(name).copied().unwrap_or(usual)
-}
-
 /// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
 /// true doesn't count. A long name counts like a short one: the ones of the library often have more than 40 bytes.
 fn size_of_code(function: &str) -> usize {
-    if knob("KR_OLD", 0) == 1 {
-        return function.len();
-    }
     const ALWAYS: &str = "KR_ALWAYS(";
-    let max_name = 16;
-    let size_of = |c: &str| c.len() - generated_names(c).map(|name| name.len().saturating_sub(max_name)).sum::<usize>();
+    const LONG_NAME: usize = 16;
+    let size_of = |c: &str| c.len() - generated_names(c).map(|name| name.len().saturating_sub(LONG_NAME)).sum::<usize>();
     let size_of_line = |line: &str| {
         let line = line.trim_start();
         if line.starts_with("KR_UNUSED ") {
@@ -565,26 +543,27 @@ fn size_of_code(function: &str) -> usize {
     function.lines().skip(1).map(size_of_line).sum()
 }
 
-/// The names in a function, each with whether it is in a loop: between a block and a later jump back to it.
+/// The names in a function, each with whether it is in a loop: between the start of a block and a jump back to it.
 fn names_and_loops(function: &str) -> impl Iterator<Item = (&str, bool)> {
+    let lines: Vec<&str> = function.lines().collect();
     let mut blocks: HashMap<&str, usize> = HashMap::new();
-    let mut loops: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    for line in function.split_inclusive('\n') {
-        let code = line.trim_start();
-        if let Some((block, _)) = code.split_once(":;").filter(|(block, _)| block.starts_with("bb")) {
+    // How many loops start at each line, minus how many ended just before it.
+    let mut changes = vec![0isize; lines.len() + 1];
+    for (at, line) in lines.iter().enumerate() {
+        if let Some((block, "")) = line.trim_start().split_once(":;") {
             blocks.insert(block, at);
         }
-        for jump in code.split("goto ").skip(1) {
+        for jump in line.split("goto ").skip(1) {
             if let Some(start) = jump.split(';').next().and_then(|to| blocks.get(to)) {
-                loops.push((*start, at + line.len()));
+                changes[*start] += 1;
+                changes[at + 1] -= 1;
             }
         }
-        at += line.len();
     }
-    generated_names(function).map(move |name| {
-        let at = name.as_ptr() as usize - function.as_ptr() as usize;
-        (name, loops.iter().any(|(start, end)| (*start..*end).contains(&at)))
+    let mut loops = 0;
+    lines.into_iter().zip(changes).flat_map(move |(line, change)| {
+        loops += change;
+        generated_names(line).map(move |name| (name, loops > 0))
     })
 }
 
@@ -656,11 +635,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
 
     // The static functions that a function needs, in the order of their file, so each is there before it is
     // called. Nothing if they are too large together, or need anything else that only their own file has.
-    let statics_of = |name: &str, first: &CFn<'a>| -> Option<Vec<&'a str>> {
-        if name.starts_with("kr_drop_") && first.size > knob("KR_DROPS", 100000) {
-            return None;
-        }
-        let max = knob("KR_X", MAX_SHARED_FN);
+    let statics_of = |first: &CFn<'a>| -> Option<Vec<&'a str>> {
         let mut names: Vec<&'a str> = Vec::new();
         let mut size = 0;
         let mut next = Some(first);
@@ -669,7 +644,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
             size += function.size;
             // A variable that is `static` in a function must not exist twice.
             let body = &function.text[function.text.find('{').unwrap_or(0)..];
-            if size > max || function.text.contains("KR_NOINLINE") || body.contains("static ") {
+            if size > MAX_SHARED_FN || function.text.contains("KR_NOINLINE") || body.contains("static ") {
                 return None;
             }
             for word in generated_names(function.text).filter(|word| own[first.file].contains(word)) {
@@ -687,39 +662,35 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         Some(names)
     };
     let small: HashMap<&str, Vec<&str>> =
-        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(name, function)?))).collect();
-    let size_of = |name: &str| shared[name].size;
+        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
 
     let with_copies = |(file, c): (usize, &&str)| {
         // After the line that includes the header, or nowhere if the file has none.
         let Some(start) = c.find("#endif\n").map(|at| at + "#endif\n".len()) else { return c.to_string() };
-        let mut room = (c.len() / 4).max(knob("KR_ROOM", 16) * 1024);
+        let mut room = (c.len() / 4).max(16 * 1024);
         let mut out = c[..start].to_string();
         let mut seen: HashSet<&str> = HashSet::new();
         // The static functions that are in this file already, with the file each is from.
         let mut has: HashMap<&str, usize> = HashMap::new();
         has.extend(statics.keys().filter(|(home, _)| *home == file).map(|(home, name)| (*name, *home)));
-        // A copy pays off if the call is in a loop, or in a function that is small itself. Anywhere else, the rest of the
-        // function takes much longer than the call.
-        let often = |function: &CFn<'a>| {
+        // A copy only pays off where a call is most of the work: in a loop, or in a function that is small itself. Anywhere
+        // else, it would only make the build longer.
+        let calls_of = |function: &CFn<'a>| {
             let is_small = function.size <= MAX_SHARED_FN;
-            names_and_loops(function.text).map(move |(name, in_loop)| (name, in_loop || is_small)).collect::<Vec<_>>()
+            names_and_loops(function.text).filter(move |(_, in_loop)| is_small || *in_loop).map(|(name, _)| name)
         };
-        let mut calls: Vec<(&str, bool)> = found[file].iter().flat_map(|(_, function)| often(function)).collect();
+        let mut calls: Vec<&str> = found[file].iter().flat_map(|(_, function)| calls_of(function)).collect();
         // A copy can call another small function, so this looks three calls deep.
-        for _ in 0..knob("KR_DEPTH", 3) {
-            // The ones that are called often come first. And always in the same order, or the cache would never have the file.
-            calls.retain(|(name, _)| small.contains_key(name) && shared[name].file != file);
-            calls.sort_unstable_by_key(|(name, often)| (!often, size_of(name), *name));
-            for (name, is_often) in std::mem::take(&mut calls) {
-                if !is_often && size_of(name) > knob("KR_COLD", 800) || !seen.insert(name) {
-                    continue;
-                }
+        for _ in 0..3 {
+            let mut names = std::mem::take(&mut calls);
+            names.retain(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name));
+            // Always in the same order, or the cache would never have the file.
+            names.sort_unstable_by_key(|name| (shared[name].size, *name));
+            for name in names {
                 let function = shared[name];
                 let needed = &small[name];
-                let size: usize = needed.iter().map(|name| statics[&(function.file, *name)].size).sum();
+                let size = function.size + needed.iter().map(|name| statics[&(function.file, *name)].size).sum::<usize>();
                 let taken = needed.iter().any(|name| has.get(name).is_some_and(|home| *home != function.file));
-                let size = size + size_of(name);
                 if taken || size > room {
                     continue;
                 }
@@ -729,11 +700,11 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
                     if has.insert(*name, function.file).is_none() {
                         out.push_str(needed.text);
                     }
-                    calls.extend(often(needed));
+                    calls.extend(calls_of(needed));
                 }
                 out.push_str("extern inline __attribute__((gnu_inline)) ");
                 out.push_str(function.text);
-                calls.extend(often(function));
+                calls.extend(calls_of(function));
             }
         }
         out.push_str(&c[start..]);
@@ -2469,7 +2440,7 @@ fn main() {
         src += "fn main() { print(f0(1) + f69(2)) }\n";
         let (module, reg) = lowered(&src);
         for release in [false, true] {
-            let mut sharded = emit_c_sharded(&module, &reg, false, false, 2, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            let mut sharded = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             sharded.shared_header.insert_str(0, header);
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);

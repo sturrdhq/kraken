@@ -161,20 +161,19 @@ pub(crate) struct ShardedC {
 }
 
 /// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
-/// and `num_shards` user-function shards for parallel compilation.
+/// and user-function shards for parallel compilation.
 pub(crate) fn emit_c_sharded(
     module: &IrModule,
     registry: &TypeRegistry,
     check_overflow: bool,
     test_mode: bool,
-    num_shards: usize,
     runtime_header_prefix: &str,
     tasks_shard_preamble: &str,
 ) -> ShardedC {
     let slots = OnceCell::new();
     let mut cg = CGenerator::new(module, registry, &slots, check_overflow, test_mode);
     cg.sharded = true;
-    cg.generate_sharded(num_shards, runtime_header_prefix, tasks_shard_preamble)
+    cg.generate_sharded(runtime_header_prefix, tasks_shard_preamble)
 }
 
 pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
@@ -809,7 +808,6 @@ impl<'a> CGenerator<'a> {
 
     fn generate_sharded(
         &mut self,
-        num_shards: usize,
         runtime_header_prefix: &str,
         tasks_shard_preamble: &str,
     ) -> ShardedC {
@@ -954,39 +952,23 @@ impl<'a> CGenerator<'a> {
             rest_fns.push(f);
         }
 
-        let target_shards = num_shards.max(1);
-        let actual_shards = target_shards.min(rest_fns.len().max(1));
-        let chunk_size = rest_fns.len().div_ceil(actual_shards).max(1);
-        let mut user_shards = Vec::with_capacity(actual_shards + usize::from(big_main.is_some()));
-
+        const START: &str = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let mut user_shards = Vec::new();
         if let Some(main_f) = big_main {
-            self.out
-                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+            self.out.push_str(START);
             self.emit_fn(main_f);
             user_shards.push(std::mem::take(&mut self.out));
         }
 
-        // A part ends at a function whose name says so. So a new or larger function changes its own part, and the ones
-        // after it stay the same.
-        const START: &str = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
-        const USUAL_SIZE: usize = 96 * 1024;
-        let old = crate::parallel_build::knob("KR_OLD", 0) == 1; // MEASURING ONLY
-        let usual_len = if old { chunk_size } else { crate::parallel_build::knob("KR_PART", 32) };
-        let mut len = 0;
-        self.out.push_str(START);
-        for f in &rest_fns {
-            self.emit_fn(f);
-            len += 1;
-            let reaches = |quarters: usize| len * 4 >= usual_len * quarters || self.out.len() * 4 >= USUAL_SIZE * quarters;
-            let is_full = if old { len == usual_len } else { reaches(8) || reaches(3) && ends_a_part(&f.name) };
-            if is_full {
-                user_shards.push(std::mem::replace(&mut self.out, START.to_string()));
-                len = 0;
+        // Clang compiles a part again when anything in it changes, so small ones make the next build shorter, and large
+        // ones the first. The number of functions decides, because their size would move all parts after a change.
+        const PART_LEN: usize = 48;
+        for part in rest_fns.chunks(PART_LEN) {
+            self.out.push_str(START);
+            for f in part {
+                self.emit_fn(f);
             }
-        }
-        let last = std::mem::take(&mut self.out);
-        if len > 0 || rest_fns.is_empty() {
-            user_shards.push(last);
+            user_shards.push(std::mem::take(&mut self.out));
         }
 
         self.out.push_str(KR_AT_TYPE);
@@ -11181,13 +11163,6 @@ fn escape(name: &str) -> String {
         }
     }
     out
-}
-
-/// True for one of eight names, and always for the same ones.
-fn ends_a_part(name: &str) -> bool {
-    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
-    let hash = name.bytes().fold(0, |hash: u64, byte| (hash ^ u64::from(byte)).wrapping_mul(ODD).rotate_left(29));
-    hash.wrapping_mul(ODD) >> 61 == 0
 }
 
 /// The function of `runtime/text.h` that a function of the library stands for.
