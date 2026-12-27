@@ -650,6 +650,16 @@ fn generated_names(c: &str) -> impl Iterator<Item = &str> {
         .filter(|word| ["kr_", "Kr", "KR_"].iter().any(|start| word.trim_start_matches('_').starts_with(start)))
 }
 
+/// What a line declares for a closure, if it does: the struct with its variables, or the places of its checks. Only
+/// the file with the closure has them, so a copy needs them like a static function.
+fn declared_for_closure(line: &str) -> Option<&str> {
+    let name = match line.strip_prefix("typedef struct { ") {
+        Some(fields) => fields.strip_suffix(';')?.rsplit(' ').next()?,
+        None => line.strip_prefix("extern const KrAt ")?.split('[').next()?,
+    };
+    ["KrOutside_", "kr_at_"].iter().any(|start| name.starts_with(start)).then_some(name)
+}
+
 /// The functions in a generated file, by name, and every name the file has outside of them. A function starts
 /// with a line that ends in `) {`, and ends with the first `}` that is not indented.
 fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
@@ -663,6 +673,10 @@ fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
         let end = if starts { c[line_end..].find("\n}\n").map(|len| line_end + len + 3) } else { None };
         let Some(end) = end else {
             outside.extend(generated_names(line));
+            let end = (line_end + 1).min(c.len());
+            if let Some(name) = declared_for_closure(line) {
+                found.push((name, CFn { file, text: &c[at..end], at, size: 0, is_static: true }));
+            }
             at = line_end + 1;
             continue;
         };
@@ -2641,18 +2655,23 @@ fn main() {
     #[test]
     fn copies_that_call_each_other_are_declared_first() {
         let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
-        let header = "#define KR_UNUSED __attribute__((unused))\nextern int kr_fn_owner(int v0);\nextern int kr_fn_caller(int v0);\n";
+        let header = "#define KR_UNUSED\n#define KR_HIDDEN\ntypedef struct { int line; } KrAt;\ntypedef int KrClosure_f;\n\
+                      extern int kr_fn_owner(int v0);\nextern int kr_fn_caller(int v0);\n";
         let version = |name: &str, other: &str| {
-            format!("KR_UNUSED static int kr_fn_{name}(int v0) {{\n    return v0 > 0 ? kr_fn_{other}(v0 - 1) : 0;\n}}\n")
+            format!(
+                "KR_UNUSED static int kr_fn_{name}(int v0) {{\n    KrOutside_odd k1;\n    kr_check(&kr_at_odd[0]);\n    \
+                 return v0 > 0 ? kr_fn_{other}(v0 - 1) : 0;\n}}\n"
+            )
         };
-        let declared = "KR_UNUSED static int kr_fn_even(int v0);\nKR_UNUSED static int kr_fn_odd(int v0);\n";
+        let places = "typedef struct { KrClosure_f head; int* c0; } KrOutside_odd;\nextern const KrAt kr_at_odd[] KR_HIDDEN;\n";
+        let declared = [places, "KR_UNUSED static int kr_fn_even(int v0);\nKR_UNUSED static int kr_fn_odd(int v0);\n"].concat();
         let owner = "int kr_fn_owner(int v0) {\n    return kr_fn_even(v0);\n}\n";
-        let first = [start, declared, &version("odd", "even"), &version("even", "odd"), owner].concat();
+        let first = [start, &declared, &version("odd", "even"), &version("even", "odd"), owner].concat();
         let caller = format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_owner(v0);\n}}\n");
         let files = with_copies_to_inline(header, &[&first, &caller]);
         let copy = files[1].strip_prefix(start.trim_end()).unwrap().trim_start();
         let even = "KR_UNUSED static int kr_fn_even(int v0);\n";
-        assert!(copy.starts_with(&[even, &version("odd", "even"), &version("even", "odd"), "extern inline"].concat()), "{copy}");
+        assert!(copy.starts_with(&[places, even, &version("odd", "even"), &version("even", "odd"), "extern inline"].concat()), "{copy}");
     }
 
     #[test]
@@ -2699,6 +2718,36 @@ fn main() {
         assert_eq!(parts(99).iter().map(count).collect::<Vec<_>>(), [34, 34, 32]);
         assert_eq!(parts(600).len(), 16);
         assert_eq!(parts(2000).len(), 20);
+    }
+
+    #[test]
+    fn a_changed_closure_is_in_one_part() {
+        let program = |closures: &str| {
+            let mut src = "fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }\n".to_string();
+            for i in 0..200 {
+                let body = if i == 90 { closures.to_string() } else { format!("each(xs, |x| t += x * k + {i})") };
+                src += &format!(
+                    "fn f{i}(xs: &[int], k: int) -> int {{\n    let m = k * 2\n    let mut t = 0\n    {body}\n    return t + m\n}}\n"
+                );
+            }
+            src += "fn main() { print(f0(&[1], 1)) }\n";
+            let (mut module, reg) = lowered(&src);
+            crate::closure_versions::write_out(&mut module);
+            let c = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            (c.shared_header, c.user_shards)
+        };
+        let (header, parts) = program("each(xs, |x| t += x * k)");
+        assert!(parts.len() > 4);
+        for changed in [
+            "each(xs, |x| t += x * k * 3)",
+            "each(xs, |x| t += x * k + m)",
+            "each(xs, |x| t += x * k)\n    each(xs, |x| t += x + m)",
+        ] {
+            let (new_header, new_parts) = program(changed);
+            assert_eq!(header, new_header, "{changed}");
+            assert_eq!(parts.iter().zip(&new_parts).filter(|(old, new)| old != new).count(), 1, "{changed}");
+            assert_eq!(parts.len(), new_parts.len());
+        }
     }
 
     #[test]
