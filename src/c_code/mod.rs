@@ -226,6 +226,15 @@ pub fn try_objective_c(folder: &Path) -> Result<(), String> {
 /// How long before clang started a file must have changed last. Some systems only write down every other second.
 const SETTLED: Duration = Duration::from_secs(2);
 
+/// The variables with more folders for clang to look in, separated by `:`.
+const MORE_FOLDERS: &[&str] = &["CPATH", "C_INCLUDE_PATH", "OBJC_INCLUDE_PATH"];
+
+/// Other variables that change what clang makes of a file.
+const FOR_CLANG: &[&str] = &["SDKROOT", "MACOSX_DEPLOYMENT_TARGET"];
+
+/// Where clang looks before `/usr/include`, and where libraries that somebody has built by hand are installed.
+const BEFORE_SYSTEM: &str = "/usr/local/include";
+
 /// In a list, the start of a line with a header that clang didn't read, but that has the name of one that it read.
 const SAME_NAME: &str = "same-name";
 
@@ -233,15 +242,12 @@ const SAME_NAME: &str = "same-name";
 /// times, because a header can change as well. Another header with the same name is in the list too: if a new one
 /// appears, clang may find that one first.
 ///
-/// Three changes aren't seen:
-/// - `__has_include("x.h")` in C, if `x.h` appears later. Clang doesn't say what it looked for.
-/// - Folders that clang doesn't get from Kraken: another `CPATH`, or a new header in one of its folders or in
-///   `/usr/local/include`.
-/// - A new header whose name has other capitals, on a disk where `Num.h` and `num.h` are the same file.
+/// One change isn't seen: `__has_include("x.h")` in C, if `x.h` appears later. Clang doesn't say what it looked for.
 struct Object {
     /// How the names of both files start.
     start: PathBuf,
-    /// Where clang looks for the headers of the project: the folders in `include`, and the one of the file itself.
+    /// Where clang looks before the folders of the system: the one of the file itself, the ones in `include`, and the
+    /// ones that it knows without Kraken.
     folders: Vec<String>,
 }
 
@@ -253,12 +259,22 @@ impl Object {
         let here = env::current_dir().unwrap_or_default();
         // The number is for the form of the list.
         let parts = ["2", clang_version_string()?, &here.to_string_lossy(), what];
-        for part in parts.into_iter().chain(flags.iter().map(String::as_str)) {
+        let variables: Vec<String> = MORE_FOLDERS.iter().chain(FOR_CLANG).map(|name| {
+            format!("{name}={}", env::var_os(name).unwrap_or_default().to_string_lossy())
+        }).collect();
+        for part in parts.into_iter().chain(flags.iter().chain(&variables).map(String::as_str)) {
             key.update(part.as_bytes());
             key.update(b"\0");
         }
         let mut folders: Vec<String> = flags.iter().filter_map(|flag| flag.strip_prefix("-I")).map(str::to_string).collect();
-        folders.extend(folder.map(|folder| if folder.as_os_str().is_empty() { ".".to_string() } else { folder.display().to_string() }));
+        let more = MORE_FOLDERS.iter().filter_map(env::var_os).collect::<Vec<_>>();
+        let more = more.iter().flat_map(env::split_paths);
+        folders.extend(folder.map(Path::to_path_buf).into_iter().chain(more).map(|folder| match folder.display().to_string() {
+            // For clang, this is the current folder.
+            empty if empty.is_empty() => ".".to_string(),
+            folder => folder.trim_end_matches('/').to_string(),
+        }));
+        folders.push(BEFORE_SYSTEM.to_string());
         Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())), folders })
     }
 
@@ -310,15 +326,17 @@ impl Object {
         let mut inside: HashMap<String, Vec<&str>> = HashMap::from([("..".to_string(), folders.iter().copied().collect())]);
         for folder in &folders {
             let names = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
-            names.filter_map(|name| name.into_string().ok()).for_each(|name| inside.entry(name).or_default().push(folder));
+            // On many disks, `Num.h` and `num.h` are the same file.
+            let names = names.filter_map(|name| Some(name.into_string().ok()?.to_lowercase()));
+            names.for_each(|name| inside.entry(name).or_default().push(folder));
         }
         let mut found = BTreeSet::new();
         for file in files {
             let name = in_project(file).map_or_else(|| name_in_system(file), |start| file[start..].into());
             // What is written in C can be any end of it.
             for end in iter::successors(Some(&*name), |end| Some(end.split_once('/')?.1)) {
-                let first = end.split('/').next().unwrap_or(end);
-                let others = inside.get(first).into_iter().flatten().map(|folder| format!("{folder}/{end}"));
+                let first = end.split('/').next().unwrap_or(end).to_lowercase();
+                let others = inside.get(&first).into_iter().flatten().map(|folder| format!("{folder}/{end}"));
                 found.extend(others.filter(|other| other != file && Path::new(other).is_file()));
             }
         }
