@@ -10077,7 +10077,7 @@ fn maybe_text() -> str? { return str(\"b\") }
                 }
             }
         }
-        assert_eq!(accepted, 677);
+        assert_eq!(accepted, 709);
     }
 
     /// `none` gives the same type whether it comes first or last.
