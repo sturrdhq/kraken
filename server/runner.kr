@@ -426,14 +426,27 @@ fn compile_error(compiled: &Output) -> str {
     return str(COMPILER_BUG)
 }
 
-/// The place in the compiler, and nothing of the program of the visitor.
+/// The place in the compiler, and nothing of the program of the visitor. A compiler that was taken over could write
+/// anything, so only what looks like a place goes into the log.
 fn crash_place(said: &str) -> &str from said {
     for line in said.lines() {
+        if !line.starts_with("thread '") { continue }
         let at = line.find(" panicked at src/") else { continue }
         let place = line[at + " panicked at ".len()..]
-        return place.strip_suffix(":") else place
+        if place.len() <= 100 && is_place(place) { return place.strip_suffix(":") else place }
     }
     return "an unknown place"
+}
+
+fn is_place(text: &str) -> bool {
+    for c in text {
+        let is_word = c >= 'a' && c <= 'z' ||
+            c >= 'A' && c <= 'Z' ||
+            c >= '0' && c <= '9' ||
+            c == '_'
+        if !is_word && c != '/' && c != '.' && c != ':' { return false }
+    }
+    return true
 }
 
 fn non_empty_error(stderr: &str, stdout: &str) -> str {
@@ -520,7 +533,14 @@ fn shown(code: int, cut: bool) -> str {
 test "a crash of the compiler gets a message for visitors" {
     let crash = "\nthread 'main' (23002113) panicked at src/codegen_c.rs:8607:22:\ncompiler bug: `fn(i64) -> i64` in formatted text\n"
     assert(crash_place(crash) == "src/codegen_c.rs:8607:22")
-    assert(crash_place("out of memory") == "an unknown place")
+    for other in [
+        "out of memory",
+        "note: thread 'main' panicked at src/a.rs:1:1:",
+        "thread 'main' panicked at src/a.rs:1:1: more",
+        "thread 'main' panicked at src/a.rs\u{1b}[31m:1:1:",
+    ] {
+        assert(crash_place(other) == "an unknown place", other)
+    }
     let mut out = Output(
         code: CRASHED,
         stdout: str(""),
