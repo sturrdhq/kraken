@@ -746,6 +746,16 @@ static void clocks(void) {
     kr_time_sleep_ms(0);
     kr_time_sleep_ms(-5);
     CHECK(kr_time_timer_ns() - from >= 60000000, "it did not wait long enough");
+#if defined(__APPLE__)
+    /* Every wait of the system uses this clock. Another one is a little faster or slower, so waits seem to end too
+     * early. */
+    for (int i = 0; i < 1000; i++) {
+        int64_t before = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int64_t now = kr_time_timer_ns();
+        int64_t after = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CHECK(before <= now && now <= after, "it is the clock of the system");
+    }
+#endif
     CHECK(kr_time_now_ms() / 1000 - (int64_t)time(NULL) <= 1, "the clock");
 }
 
