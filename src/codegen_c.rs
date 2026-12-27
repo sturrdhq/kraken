@@ -32,6 +32,15 @@ use crate::types::{
     is_nullable_pointer, is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry,
 };
 
+/// How a value of a type lies in memory.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// Its address is a multiple of this number.
+    align: usize,
+    /// How many values its bytes could have that no program ever makes.
+    free: u64,
+}
+
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
     emit_c_with_overflow(module, registry, false)
@@ -449,6 +458,8 @@ struct CGenerator<'a> {
     all_checks: Vec<(String, Vec<Span>)>,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
+    /// The structs and enums that `layout_of` knows already.
+    layouts: RefCell<HashMap<Type, Layout>>,
     check_overflow: bool,
     test_mode: bool,
     sharded: bool,
@@ -527,6 +538,7 @@ impl<'a> CGenerator<'a> {
             all_checks: Vec::new(),
             structs_by_name,
             enums_by_name,
+            layouts: RefCell::default(),
             check_overflow,
             test_mode,
             sharded: false,
@@ -1579,6 +1591,81 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    fn layout_of(&self, ty: &Type) -> Layout {
+        let new = |align, free| Layout { align, free };
+        match ty {
+            Type::Bool => new(1, 254),
+            Type::Char => new(4, u64::from(u32::MAX) - 0x0010_FFFF),
+            Type::Int(int) => match int {
+                IntType::I8 | IntType::U8 => new(1, 0),
+                IntType::I16 | IntType::U16 => new(2, 0),
+                IntType::I32 | IntType::U32 => new(4, 0),
+                IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize => new(8, 0),
+                IntType::I128 | IntType::U128 => new(16, 0),
+            },
+            Type::Float(FloatType::F32) => new(4, 0),
+            Type::Float(FloatType::F64) => new(8, 0),
+            // A capacity or a length is never that large.
+            Type::Str | Type::StrView | Type::List(_) | Type::Map(..) => new(8, 1 << 63),
+            view if is_view(view) => new(8, 1 << 63),
+            // Never NULL.
+            Type::Ref { .. } | Type::Fn(_) => new(8, 1),
+            Type::Struct(_) | Type::Enum(_) => {
+                if let Some(known) = self.layouts.borrow().get(ty) {
+                    return *known;
+                }
+                let layout = self.layout_of_parts(ty);
+                self.layouts.borrow_mut().insert(ty.clone(), layout);
+                layout
+            }
+            Type::Array(_, 0) => new(1, 0),
+            Type::Array(item, _) => self.layout_of(item),
+            Type::Optional(inner) if !is_nullable_pointer(ty) && !self.is_opt_boxed(ty) => {
+                new(self.layout_of(inner).align, 254)
+            }
+            Type::Fallible { ok, err } if **ok == Type::Void => new(self.layout_of(err).align, 0),
+            Type::Fallible { ok, err } => new(self.layout_of(ok).align.max(self.layout_of(err).align), 0),
+            _ => new(8, 0),
+        }
+    }
+
+    /// The same for a struct or an enum.
+    fn layout_of_parts(&self, ty: &Type) -> Layout {
+        let mut all = Layout { align: 1, free: 0 };
+        if let Type::Struct(name) = ty {
+            for (_, field) in self.structs_by_name.get(name).map_or(&[][..], |s| &s.fields) {
+                let field = self.layout_of(field);
+                all = Layout { align: all.align.max(field.align), free: all.free.max(field.free) };
+            }
+        } else if let Type::Enum(name) = ty {
+            all = Layout { align: 4, free: 1 << 31 };
+            let cases = self.enums_by_name.get(name).map_or(&[][..], |e| &e.variants);
+            for (_, field) in cases.iter().flat_map(|case| &case.fields) {
+                all.align = all.align.max(self.layout_of_field(field, Some(name)).align);
+            }
+        }
+        all
+    }
+
+    /// The layout of a field. In a case of the enum `of`, a value that contains the enum itself is a pointer.
+    fn layout_of_field(&self, field: &Type, of: Option<&str>) -> Layout {
+        if of.is_some_and(|name| self.registry.is_boxed_enum_field(name, field)) {
+            return Layout { align: 8, free: 1 };
+        }
+        self.layout_of(field)
+    }
+
+    /// The order of the fields in memory: sorted by alignment, so that there are no more gaps than needed, and the
+    /// one with the most free values is the last one of its alignment. What a program prints, compares and closes has
+    /// the order of its source, and C code of others never looks into a struct.
+    fn order_in_memory<'f, N>(&self, fields: &'f [(N, Type)], of: Option<&str>) -> Vec<(usize, &'f (N, Type))> {
+        let layouts: Vec<_> = fields.iter().map(|(_, ty)| self.layout_of_field(ty, of)).collect();
+        let last = (0..fields.len()).max_by_key(|&i| (layouts[i].free, layouts[i].align));
+        let mut order: Vec<_> = fields.iter().enumerate().collect();
+        order.sort_by_key(|&(i, _)| (layouts[i].align, Some(i) == last));
+        order
+    }
+
     fn emit_value_def_recursive(&mut self, key: &ValueDefKey, emitted: &mut HashSet<ValueDefKey>) {
         if !emitted.insert(key.clone()) {
             return;
@@ -1631,7 +1718,7 @@ impl<'a> CGenerator<'a> {
                     if s.fields.is_empty() {
                         writeln!(self.out, "    uint8_t _dummy;").unwrap();
                     } else {
-                        for (fname, fty) in &s.fields {
+                        for (_, (fname, fty)) in self.order_in_memory(&s.fields, None) {
                             writeln!(self.out, "    {} f_{fname};", self.c_type(fty)).unwrap();
                         }
                     }
@@ -1650,7 +1737,7 @@ impl<'a> CGenerator<'a> {
                                 continue;
                             }
                             writeln!(self.out, "        struct {{").unwrap();
-                            for (fidx, (_, fty)) in v.fields.iter().enumerate() {
+                            for (fidx, (_, fty)) in self.order_in_memory(&v.fields, Some(&e.name)) {
                                 let ptr = if self.registry.is_boxed_enum_field(&e.name, fty) {
                                     "*"
                                 } else {
