@@ -5,6 +5,7 @@
  *   alloc_test exits     thousands of short threads that end holding memory
  *   alloc_test order     exact reuse rules on one thread
  *   alloc_test own       threads get back the blocks that they freed, and then those of others
+ *   alloc_test crowd     more threads than places, all at once
  *   alloc_test mixed     one thread uses every size again and again
  *   alloc_test keep-here   small blocks are kept while large ones come and go
  *   alloc_test keep-there  the same, but another thread frees the large ones
@@ -446,6 +447,64 @@ static void own(void) {
     for (int i = 0; i < OWN_THREADS; i++) join(t[i]);
     check_all_returned("own");
     printf("own: ok\n");
+}
+
+/* ---- crowd --------------------------------------------------------------- */
+
+enum { CROWD = 100, CROWD_HOLDS = 600 };
+static atomic_int crowd_here;
+static atomic_int crowd_most;
+
+/* There are more threads than places, so some share one. They take and give back whole
+ * lists of a few sizes, swap blocks, and end at different times. */
+static void* crowd_worker(void* arg) {
+    size_t id = (size_t)(uintptr_t)arg;
+    uint32_t rng = 99u + (uint32_t)id * 7919u;
+    kr_free(kr_xmalloc(16), 16); /* now it has a place */
+    int here = atomic_fetch_add(&crowd_here, 1) + 1;
+    int most = atomic_load(&crowd_most);
+    while (here > most && !atomic_compare_exchange_weak(&crowd_most, &most, here)) {}
+    if (id < CROWD) {
+        while (atomic_load(&crowd_most) < CROWD) sched_yield();
+    }
+    static const size_t sizes[] = {48, 512, 496, 64};
+    Block** mine = (Block**)calloc(CROWD_HOLDS, sizeof(Block*));
+    CHECK(mine != NULL, "crowd: calloc");
+    for (size_t round = 0; round < 40u * SCALE; round++) {
+        size_t size = sizes[(id + round / 8u) % 4u];
+        size_t n = 1u + next_random(&rng) % CROWD_HOLDS;
+        for (size_t i = 0; i < n; i++) {
+            mine[i] = (Block*)kr_xmalloc(size);
+            fill(mine[i], size, next_random(&rng));
+        }
+        for (size_t i = 0; i < n; i++) {
+            Block* b = mine[i];
+            uint32_t r = next_random(&rng);
+            if (r % 2u == 0) b = atomic_exchange_explicit(&slots[(r >> 8) % SLOTS], b, memory_order_acq_rel);
+            if (b == NULL) continue;
+            check_block(b);
+            kr_free(b, b->size);
+        }
+    }
+    free(mine);
+    atomic_fetch_sub(&crowd_here, 1);
+    return NULL;
+}
+
+static void crowd(void) {
+    for (uintptr_t round = 0; round < 3; round++) {
+        pthread_t t[CROWD];
+        for (uintptr_t i = 0; i < CROWD; i++) t[i] = start(crowd_worker, (void*)(round * CROWD + i));
+        for (int i = 0; i < CROWD; i++) join(t[i]);
+    }
+    for (size_t i = 0; i < SLOTS; i++) {
+        Block* b = atomic_exchange(&slots[i], NULL);
+        if (b == NULL) continue;
+        check_block(b);
+        kr_free(b, b->size);
+    }
+    check_all_returned("crowd");
+    printf("crowd: %d threads at once used %.2f MiB\n", CROWD, (double)atomic_load(&slab_bytes) / (double)MIB);
 }
 
 /* ---- mixed --------------------------------------------------------------- */
@@ -893,6 +952,7 @@ int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "order") == 0) order();
     else if (strcmp(mode, "own") == 0) own();
+    else if (strcmp(mode, "crowd") == 0) crowd();
     else if (strcmp(mode, "mixed") == 0) mixed();
     else if (strcmp(mode, "keep-here") == 0) keep_here(kept_blocks);
     else if (strcmp(mode, "keep-there") == 0) keep_there(kept_blocks);
@@ -909,7 +969,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "large-again") == 0) large_again();
     else if (strcmp(mode, "large-zeros") == 0) large_zeros();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|own|mixed|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|own|crowd|mixed|keep-here|keep-there|large|large-last|large-sizes|large-direct|large-once|large-turn|large-behind|large-again|large-zeros\n");
         return 2;
     }
     return 0;

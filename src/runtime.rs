@@ -2868,7 +2868,7 @@ fn main() {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
                         let tests = [
-                            "order", "own", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
+                            "order", "own", "crowd", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
                             "large", "large-last", "large-sizes", "large-direct", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
