@@ -137,9 +137,10 @@ fn the_examples_in_the_changelog() {
     assert!(count >= 6, "{count} examples");
 }
 
-/// The newest version in the list is the one of this compiler, so nobody forgets the list.
+/// The newest version in the list is the one of this compiler, so nobody forgets the list. `Next` above it has what
+/// comes with the version after this one.
 #[test]
 fn the_changelog_has_this_version() {
-    let newest = CHANGELOG.lines().find_map(|line| line.strip_prefix("## ")).expect("has versions");
-    assert_eq!(newest.split(' ').next(), Some(NUMBER));
+    let newest = CHANGELOG.lines().filter_map(|line| line.strip_prefix("## ")).find(|&name| name != "Next");
+    assert_eq!(newest.expect("has versions").split(' ').next(), Some(NUMBER));
 }
