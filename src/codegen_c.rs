@@ -655,6 +655,8 @@ struct CGenerator<'a> {
     waits_in_c: HashMap<&'a str, bool>,
     /// The functions that C calls with a closure that it could call again before the closure is done.
     called_again_by_c: HashSet<&'a str>,
+    /// The functions that C calls with a closure that C can free while it runs.
+    freed_while_it_runs: HashSet<&'a str>,
     /// The structs and enums that `layout_of` knows already.
     layouts: RefCell<HashMap<Type, Layout>>,
     /// The answers of `holds_only_numbers` and of `has_gaps`.
@@ -836,6 +838,7 @@ impl<'a> CGenerator<'a> {
                 false => HashMap::new(),
             },
             called_again_by_c: crashes::called_again_by_c(module, registry),
+            freed_while_it_runs: crashes::freed_while_it_runs(module, registry),
             layouts: RefCell::default(),
             only_numbers: RefCell::default(),
             gaps: RefCell::default(),
@@ -949,7 +952,10 @@ impl<'a> CGenerator<'a> {
         if self.registry.counted.is_empty() {
             return;
         }
-        if has_tasks {
+        // C can call what it keeps from any thread.
+        let is_value = |(_, _, ty): &(LocalId, String, Type)| self.is_counted(ty);
+        let is_in_c = self.module.functions.iter().any(|f| f.is_kept_by_c() && f.params.iter().any(is_value));
+        if has_tasks || is_in_c {
             self.out.push_str("#define KR_CLOSURE_TASKS 1\n");
         }
         self.out.push_str(KRAKEN_CLOSURES_H);
@@ -10351,8 +10357,25 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         // C can give the same pointer twice, so nothing here may count on it.
         let sig = self.fn_sig_string(f).replace("* restrict v", "* v");
         writeln!(self.out, "{sig} {{").unwrap();
-        let Some(IrInst::Call { callee, args, .. }) = f.blocks[0].insts.first() else {
-            unreachable!("it only calls a function");
+        let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
+            true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
+            false => ("", ""),
+        };
+        // The list of a panic says `called by C code`. Only C knows the place.
+        let calls = vec![Span::default()];
+        self.callers.push(Caller { c_name: c_fn_name(&f.name), name: "C code".to_string(), calls, uses: HashSet::new() });
+        let (callee, args) = match f.blocks[0].insts.first() {
+            Some(IrInst::Call { callee, args, .. }) => (callee, args),
+            // C lets go of a closure. If something in it crashes while it closes, that ends the program anyway.
+            _ => {
+                let (id, _, ty) = &f.params[0];
+                let drop = match self.is_counted(ty) {
+                    true => format!("    {}kr_closure_drop((uintptr_t)v{id});\n", calls::mark(1)),
+                    false => String::new(),
+                };
+                writeln!(self.out, "{hold}{drop}{let_go}}}\n").unwrap();
+                return;
+            }
         };
         let shown = match callee.function() {
             Some(name) => calls::shown_name(name, |test| self.module.tests.get(test).map(|test| &test.name[..])),
@@ -10362,7 +10385,7 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
         let never_null: Vec<(LocalId, &str)> = f
             .params
             .iter()
-            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. }))
+            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. } | Type::Fn(_)))
             .map(|(id, name, _)| (*id, &name[..]))
             .collect();
         if !never_null.is_empty() {
@@ -10396,11 +10419,13 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             }
         }
         let has_edge = self.crashes.as_ref().is_some_and(|crashes| crashes.can_crash_in(f, &[0]));
+        let kept = f.params.iter().find(|(_, _, ty)| ty.as_fn().is_some());
         let closure = f.params.iter().find(|(_, _, ty)| ty.as_closure().is_some());
         let given = closure.iter().map(|(id, _, _)| id).chain(args).map(|id| format!("v{id}"));
         let given: Vec<String> = given.collect();
         let (code, name) = match callee.function() {
             Some(name) => (String::new(), c_fn_name(name)),
+            None if kept.is_some() => Default::default(),
             None => {
                 let (id, _, ty) = closure.expect("it calls the closure that it gets");
                 (format!("    {}_code code = v{id}->code;\n", self.c_type(ty.behind_pointers())), "code".to_string())
@@ -10429,14 +10454,31 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             false if self.crashes.is_none() => ("", "    __asm__ volatile(\"\");\n"),
             false => ("", ""),
         };
-        let (hold, let_go) = match f.is_kept_by_c() && self.waits_in_c.contains_key(&f.name[..]) {
-            true => ("    KrHeld held = kr_c_hold();\n", "    kr_c_let_go(held);\n"),
-            false => ("", ""),
+        let (call, own, end) = match kept {
+            Some((id, _, ty)) => {
+                let value = format!("(uintptr_t)v{id}");
+                let args: Vec<String> = args.iter().map(|id| format!("v{id}")).collect();
+                let put = if put.is_empty() { String::new() } else { "result = ".to_string() };
+                let call = match callee.function() {
+                    Some(name) => {
+                        let args: String = args.iter().map(|arg| format!(", {arg}")).collect();
+                        format!("{put}{}{}(kr_closure_of({value}){args});", calls::mark(1), c_fn_name(name))
+                    }
+                    None => self.call_of_value(ty, &format!("v{id}"), &args, &format!("{put}{}", calls::mark(1))),
+                };
+                // C can free it while it runs. Then it is gone after that.
+                let is_freed = self.is_counted(ty) && self.freed_while_it_runs.contains(&f.name[..]);
+                let own = if is_freed { format!("    kr_closure_copy({value});\n") } else { String::new() };
+                let end = if is_freed { format!("    kr_closure_drop({value});\n") } else { String::new() };
+                (call, own, end)
+            }
+            None => (format!("{put}{call};"), String::new(), String::new()),
         };
-        writeln!(self.out, "{edge}{hold}{code}{runs}    {put}{call};\n{ran}{let_go}{left}{back}}}\n").unwrap();
-        // The list of a panic says `called by C code`. Only C knows the place.
-        let (c_name, calls) = (c_fn_name(&f.name), vec![Span::default()]);
-        self.callers.push(Caller { c_name, name: "C code".to_string(), calls, uses: HashSet::new() });
+        let result = match kept.is_some() && !put.is_empty() {
+            true => format!("    {};\n", put.trim_end().trim_end_matches('=').trim_end()),
+            false => String::new(),
+        };
+        writeln!(self.out, "{edge}{hold}{result}{code}{runs}{own}    {call}\n{end}{ran}{let_go}{left}{back}}}\n").unwrap();
     }
 
     /// Whether each part of the program could have this function of the library.

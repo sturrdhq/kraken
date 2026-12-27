@@ -383,7 +383,8 @@ pub enum TypeKind {
     },
     Fn(Box<FnTypeExpr>),
     /// `clicked.data` in the declaration of a C function: the `void *` that belongs to its parameter `clicked`, a function.
-    /// It stands for a parameter of its own, and for the one that `clicked` gets.
+    /// It stands for a parameter of its own, and for the one that `clicked` gets. And `clicked.free` is the function with
+    /// which C frees it.
     CPart {
         of: Ident,
         part: Ident,

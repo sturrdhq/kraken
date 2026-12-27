@@ -111,6 +111,16 @@ pub fn called_again_by_c<'m>(module: &'m IrModule, registry: &TypeRegistry) -> H
     called.filter(|f| reaches(module, registry, f, in_c)).map(|f| &f.name[..]).collect()
 }
 
+/// The functions that C calls with a closure that C can free, and that can get C to do that before they are done.
+pub fn freed_while_it_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
+    let frees = |f: &&IrFunction| {
+        f.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { frees: true, .. }))
+    };
+    let in_c = |name: &str| registry.c_functions.contains(name);
+    let called = module.functions.iter().filter(frees);
+    called.filter(|f| reaches(module, registry, f, in_c)).map(|f| &f.name[..]).collect()
+}
+
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
 fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
     reaches(module, registry, f, |name| is_in_c(registry, name))

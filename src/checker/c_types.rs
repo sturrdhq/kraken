@@ -93,7 +93,7 @@ impl ProgramChecker<'_> {
         let written = f.params.iter().map(|param| &param.ty).chain(&f.return_type);
         let types = sig.params.iter().map(|(_, ty, _)| ty).chain(f.return_type.is_some().then_some(&sig.return_type));
         for (i, (written, ty)) in written.zip(types).enumerate() {
-            let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some();
+            let is_known = ty.is_error() || is_plain(ty) || c_pointer(ty).is_some() || written.is_c_part();
             if is_known || i < sig.params.len() && self.check_c_calls_back(&f.name, written, ty) {
                 continue;
             }

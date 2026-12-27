@@ -117,6 +117,8 @@ pub enum IrWay {
     /// it, C can call it whenever it likes. If not, only until the call that gives it to C is done.
     FromC {
         is_kept: bool,
+        /// Whether C can free the closure that it calls, also while it runs.
+        frees: bool,
     },
 }
 
@@ -148,7 +150,7 @@ impl IrFunction {
 
     /// Whether C can still call it after the call that has given it to C.
     pub fn is_kept_by_c(&self) -> bool {
-        self.starts.as_ref().is_some_and(|start| start.way == IrWay::FromC { is_kept: true })
+        self.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { is_kept: true, .. }))
     }
 
     /// The locals that have a value when the function starts.
@@ -1056,7 +1058,7 @@ fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
     for way in same {
         let is_kept = way.is_kept_by_c();
         let known = ways.entry(way.name.clone()).or_insert(way);
-        if let Some(IrStart { way: IrWay::FromC { is_kept: known }, .. }) = &mut known.starts {
+        if let Some(IrStart { way: IrWay::FromC { is_kept: known, .. }, .. }) = &mut known.starts {
             *known |= is_kept;
         }
     }
@@ -6480,24 +6482,37 @@ impl<'a> FnLowerer<'a> {
         let declared = given_to_c.iter().map(|(i, _)| &sig.params[*i].1);
         let types: Vec<&Type> = args.iter().zip(declared).map(|(arg, ty)| given(arg).unwrap_or(ty)).collect();
         // In the order of C. A `clicked.data` is the closure that is given for `clicked`.
+        let parts = self.registry.c_params.get(&sig.name).cloned().unwrap_or_default();
         let mut values: Vec<Option<LocalId>> = vec![None; sig.params.len()];
         let mut data: HashMap<usize, LocalId> = HashMap::new();
         for ((arg, ty), (i, kind)) in args.iter().zip(types).zip(&given_to_c) {
             let wanted = &sig.params[*i].1;
+            let is_none = matches!(arg.value.kind, ExprKind::Literal(Literal::None));
             values[*i] = Some(if let CParam::Function { data: at } = kind {
-                let (way, closure) = self.lower_closure_for_c(&arg.value, wanted, *at)?;
+                let (way, closure) = match wanted.as_closure() {
+                    Some(_) => self.lower_closure_for_c(&arg.value, wanted, *at)?,
+                    None => {
+                        let frees = parts.iter().any(|part| *part == CParam::Free { of: *i });
+                        self.lower_kept_for_c(&arg.value, wanted, *at, frees)?
+                    }
+                };
                 data.insert(*i, closure);
                 way
-            } else if let Some(f) = wanted.as_fn() {
+            } else if let Some(f) = wanted.in_sum().as_fn().filter(|_| !is_none) {
                 self.lower_function_for_c(&arg.value, f)?
             } else {
                 let value = self.lower_expr(&arg.value, Some(ty))?;
                 self.coerce_if_needed(value, ty)
             });
         }
-        for (i, kind) in self.registry.c_params.get(&sig.name).into_iter().flatten().enumerate() {
-            if let CParam::Data { of } = kind {
-                values[i] = data.get(of).copied();
+        for (i, kind) in parts.iter().enumerate() {
+            match kind {
+                CParam::Data { of } => values[i] = data.get(of).copied(),
+                CParam::Free { of } => {
+                    let CParam::Function { data } = parts[*of] else { continue };
+                    values[i] = self.free_for_c(&sig.params[*of].1, data);
+                }
+                CParam::Given | CParam::Function { .. } => {}
             }
         }
         let args = values.into_iter().collect::<Option<Vec<LocalId>>>()?;
@@ -6606,8 +6621,84 @@ impl<'a> FnLowerer<'a> {
         way.emit(IrInst::Call { dst, callee, args, at: Span::default() });
         way.terminate(IrTerm::Return(dst));
         let mut way = way.finish();
-        way.starts = Some(IrStart { result: result.clone(), way: IrWay::FromC { is_kept } });
+        way.starts = Some(IrStart { result: result.clone(), way: IrWay::FromC { is_kept, frees: false } });
         self.closures.push(way);
+    }
+
+    /// Lowers a function value that C keeps, with its `data`. C gets the value itself as a `void *`, and owns it from then
+    /// on. If C can free it, `frees` is true. Gives the address of the function that C calls, and the value.
+    fn lower_kept_for_c(&mut self, arg: &Expr, wanted: &Type, data: usize, frees: bool) -> Option<(LocalId, LocalId)> {
+        let f = wanted.in_sum().as_fn()?;
+        let own = f.without_data(data);
+        let ty = Type::Fn(Box::new(own.clone()));
+        let optional = Type::Optional(Box::new(ty.clone()));
+        let value = self.lower_expr_move(arg, Some(if matches!(wanted, Type::Optional(_)) { &optional } else { &ty }))?;
+        let is_optional = matches!(self.locals[value].ty, Type::Optional(_));
+        // Which code it runs is known if it is made right here.
+        let made = match self.blocks[self.cur_bb].insts.last() {
+            Some(IrInst::KeepClosure { dst, function, .. }) if *dst == value => Some(function.clone()),
+            _ => None,
+        };
+        let value = if is_optional { value } else { self.coerce_if_needed(value, &ty) };
+        self.consume_temp(value);
+        let way = match &made {
+            Some(function) => format!("{function}{FOR_C}"),
+            None => format!("{ty}{FOR_C} with {data}{}", if frees { " and free" } else { "" }),
+        };
+        let mut params: Vec<(String, Type)> =
+            param_names(arg, own.params.len()).into_iter().zip(own.params.iter().cloned()).collect();
+        params.insert(data, ("data".to_string(), ty));
+        self.add_way_from_c(way.clone(), params, &own.return_type, true, |params| {
+            let closure = params.remove(data);
+            made.map_or(IrCallee::Value(closure), |function| IrCallee::Closure { function, closure })
+        });
+        if let Some(IrStart { way: IrWay::FromC { frees: known, .. }, .. }) =
+            self.closures.last_mut().and_then(|way| way.starts.as_mut())
+        {
+            *known = frees;
+        }
+        let address = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+        let dst = self.new_local("_fn", address.clone());
+        if !is_optional {
+            self.emit(IrInst::Const { dst, value: IrConst::Function(way) });
+            return Some((dst, value));
+        }
+        // For `none`, C gets no function.
+        let address = Type::Optional(Box::new(address));
+        let (cond, given) = (self.new_local("_is_some", Type::Bool), self.new_local("_given", address.clone()));
+        self.emit(IrInst::IsSome { dst: cond, opt: value, opt_ty: optional });
+        let (some, none, after) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(IrTerm::Branch { cond, then_bb: some, else_bb: none });
+        self.switch_to(some);
+        self.emit(IrInst::Const { dst, value: IrConst::Function(way) });
+        let way = self.coerce_if_needed(dst, &address);
+        self.emit(IrInst::CopyLocal { dst: given, src: way });
+        self.terminate(IrTerm::Jump(after));
+        self.switch_to(none);
+        let nothing = self.lower_expr(&Expr { kind: ExprKind::Literal(Literal::None), span: arg.span }, Some(&address))?;
+        self.emit(IrInst::CopyLocal { dst: given, src: nothing });
+        self.terminate(IrTerm::Jump(after));
+        self.switch_to(after);
+        Some((given, value))
+    }
+
+    /// The function with which C frees a function value of the type `wanted`, once it doesn't call it any more.
+    fn free_for_c(&mut self, wanted: &Type, data: usize) -> Option<LocalId> {
+        let own = Type::Fn(Box::new(wanted.in_sum().as_fn()?.without_data(data)));
+        let name = format!("{own}{FOR_C} with free");
+        let mut way = Self::empty(self.registry, self.key.clone(), name.clone(), &Type::Void, &None);
+        let local = way.new_local("data", own.clone());
+        way.params.push((local, "data".to_string(), own));
+        way.emit(IrInst::Drop { local, flag: None });
+        way.terminate(IrTerm::Return(None));
+        let mut way = way.finish();
+        way.starts = Some(IrStart { result: Type::Void, way: IrWay::FromC { is_kept: true, frees: false } });
+        self.closures.push(way);
+        let bytes = Type::CPtr { mutable: true, inner: Box::new(Type::Int(IntType::U8)) };
+        let address = FnType { is_closure: false, ..FnType::of_closure(vec![bytes], Type::Void) };
+        let dst = self.new_local("_free", Type::Fn(Box::new(address)));
+        self.emit(IrInst::Const { dst, value: IrConst::Function(name) });
+        Some(dst)
     }
 
     /// Lowers the name of a function where a value goes.

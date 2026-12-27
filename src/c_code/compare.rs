@@ -496,7 +496,7 @@ impl Function<'_> {
             if is_wrong && let Some(ty) = of_function.or(written.params.get(k).cloned()) {
                 parts.push((param.ty.span, format!("C has `{ty}`")));
             }
-            let (Some(c), Some((_, f))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
+            let (Some(c), Some((_, f, _))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
                 continue;
             };
             let is_at = |place| errors.iter().any(|error| error.place == Some(place));
@@ -581,9 +581,13 @@ impl Function<'_> {
         let mut line = format!("fn {}(", self.decl.name.name);
         // Where each parameter was written. A `clicked.data` can only stand where C has a `void *`.
         let mut order: Vec<usize> = (0..plain.params.len()).collect();
-        let is_part = |k: usize| self.decl.params.get(k).is_some_and(|param| param.ty.is_c_part());
-        for k in (0..order.len()).filter(|k| is_part(*k) && !callbacks::is_any(&plain.params[*k])) {
-            let fits = |m: &usize| callbacks::is_any(&plain.params[*m]) && !is_part(order[*m]);
+        let part = |k: usize| self.decl.params.get(k).map(|param| &param.ty).filter(|ty| ty.is_c_part());
+        for k in 0..order.len() {
+            let Some(own) = part(order[k]).filter(|own| !callbacks::fits_part(own, &plain.params[k])) else { continue };
+            let fits = |m: &usize| {
+                let is_there = part(order[*m]).is_some_and(|own| callbacks::fits_part(own, &plain.params[*m]));
+                callbacks::fits_part(own, &plain.params[*m]) && !is_there
+            };
             if let Some(m) = (0..order.len()).find(fits) {
                 order.swap(k, m);
             }
@@ -591,7 +595,7 @@ impl Function<'_> {
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
             let own = self.decl.params.get(order[k]);
             line += if k > 0 { ", " } else { "" };
-            if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::is_any(plain)) {
+            if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::fits_part(&param.ty, plain)) {
                 line += &part.name.name;
                 continue;
             }

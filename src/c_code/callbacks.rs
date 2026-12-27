@@ -21,9 +21,12 @@ pub struct Callback {
 
 impl Callback {
     pub fn new(ty: &Type, written: &TypeExpr) -> Option<Callback> {
-        let FnType { params, return_type, .. } = ty.as_fn()?;
+        let FnType { params, return_type, .. } = ty.in_sum().as_fn()?;
+        if written.is_c_part() {
+            return Some(Callback { params: params.clone(), result: return_type.clone() });
+        }
         let mut params: Vec<Type> = params.iter().map(as_pointer).collect();
-        let (_, written) = written_parts(written)?;
+        let (_, written, _) = written_parts(written)?;
         for (ty, written) in params.iter_mut().zip(&written.params) {
             // C can also give the `void *` back as a `const void *`.
             if let (true, Type::CPtr { mutable, .. }) = (written.ty.is_c_part(), ty) {
@@ -103,12 +106,16 @@ fn same_form(ty: &Type, own: &str, c: &str) -> String {
     format!("_Static_assert({}, \"{OTHER_FORM}\");", tests.join(" && "))
 }
 
-/// The function type in a declaration, and what stands in front of it: `&`, `&mut ` or nothing.
-pub fn written_parts(ty: &TypeExpr) -> Option<(&'static str, &FnTypeExpr)> {
+/// The function type in a declaration, with what stands in front of it and behind it: `&`, `&mut `, `( )?` or nothing.
+pub fn written_parts(ty: &TypeExpr) -> Option<(&'static str, &FnTypeExpr, &'static str)> {
     match &ty.kind {
-        TypeKind::Fn(f) => Some(("", f)),
+        TypeKind::Fn(f) => Some(("", f, "")),
+        TypeKind::Optional(inner) => match &inner.kind {
+            TypeKind::Fn(f) => Some(("(", f, ")?")),
+            _ => None,
+        },
         TypeKind::Ref { mutable, inner } => match &inner.kind {
-            TypeKind::Fn(f) => Some((if *mutable { "&mut " } else { "&" }, f)),
+            TypeKind::Fn(f) => Some((if *mutable { "&mut " } else { "&" }, f, "")),
             _ => None,
         },
         _ => None,
@@ -118,6 +125,15 @@ pub fn written_parts(ty: &TypeExpr) -> Option<(&'static str, &FnTypeExpr)> {
 /// Whether C says nothing about what is behind a pointer.
 pub fn is_any(c: &str) -> bool {
     c.split_whitespace().filter(|word| *word != "const" && !word.starts_with("_N")).eq(["void", "*"])
+}
+
+/// Whether a `clicked.data` or `clicked.free` can stand where C has the type `c`.
+pub fn fits_part(part: &TypeExpr, c: &str) -> bool {
+    let frees = || CSignature::behind_pointer(c).is_some_and(|c| c.result == "void" && c.params.len() == 1 && is_any(&c.params[0]));
+    match &part.kind {
+        TypeKind::CPart { part, .. } if part.name == "free" => frees(),
+        _ => is_any(c),
+    }
 }
 
 /// `*i32` as a `&i32`, or with a `?`, if it was written like that before. With `is_any`, what was written behind the pointer
@@ -146,7 +162,10 @@ pub fn in_kraken(
     is_wrong: impl Fn(Option<usize>) -> bool,
     structs: &mut Vec<String>,
 ) -> Option<String> {
-    let (sign, own) = own.and_then(written_parts).unzip();
+    let (before, own, behind) = match own.and_then(written_parts) {
+        Some((before, own, behind)) => (before, Some(own), behind),
+        None => ("", None, ""),
+    };
     let part = own.and_then(|f| f.params.iter().find(|param| param.ty.is_c_part())).map(|param| fmt_type(&param.ty));
     let own = own.filter(|f| f.params.len() == c.params.len());
     // A `clicked.data` goes where C has a `void *`. It stays where it is, if that is one.
@@ -170,5 +189,5 @@ pub fn in_kraken(
         _ => Some(kraken_type(&c.result, &c.result, false, structs)?),
     };
     let result = result.map_or(String::new(), |ty| format!(" -> {ty}"));
-    Some(format!("{}fn({}){result}", sign.unwrap_or_default(), params.join(", ")))
+    Some(format!("{before}fn({}){result}{behind}", params.join(", ")))
 }
