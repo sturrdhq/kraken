@@ -31,6 +31,7 @@ mod parallel_build;
 mod parser;
 mod parts;
 mod radix_sort;
+mod releases;
 mod runtime;
 mod scaffold;
 mod span;
@@ -82,7 +83,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 13] = [
+const COMMANDS: [Usage; 14] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
@@ -118,6 +119,7 @@ const COMMANDS: [Usage; 13] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
+    Usage { name: "add", text: "usage: kraken add", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
@@ -141,6 +143,7 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
+  kraken add                       download the libraries in `kraken.toml` and write `kraken.lock`
   kraken lsp                       start the language server (editors run this)
   kraken doctor                    check your installation, clang, and standard library
   kraken --version                 print the compiler version
@@ -167,6 +170,9 @@ fn run_command() {
         _ => (args, &[][..]),
     };
     // `kraken test` looks for it by itself, because the pattern after `--filter` can be anything.
+    if !["lsp", "doctor", "fmt"].contains(&&command[..]) {
+        releases::allow_downloads();
+    }
     let asks_for_help = command != "test" && args.iter().any(|arg| arg == "-h" || arg == "--help");
     if asks_for_help && !usage_of(command).is_empty() {
         print_usage(command);
@@ -180,6 +186,7 @@ fn run_command() {
         "ir" => run_ir(only_file(command, args)),
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
+        "add" => add(args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
@@ -455,6 +462,26 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
         stop_at(&problem, format);
     }
     project
+}
+
+/// Downloads what `kraken.toml` names, and writes `kraken.lock`.
+fn add(args: &[String]) {
+    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
+        fail(ErrorFormat::Human, unknown_option("add", option));
+    }
+    if !args.is_empty() {
+        eprintln!("{}", usage_of("add"));
+        process::exit(1);
+    }
+    let project = open_project("add", ErrorFormat::Human);
+    match releases::write_lock(&project) {
+        Ok(changes) => {
+            for (what, names) in [("added", changes.added), ("removed", changes.removed), ("not needed, and has no tag:", changes.missing)] {
+                names.iter().for_each(|name| println!("{what} {name}"));
+            }
+        }
+        Err(problem) => stop_at(&problem, ErrorFormat::Human),
+    }
 }
 
 /// Says what is wrong with a project, and stops.

@@ -14,6 +14,7 @@ use crate::lint::{Severity, Style};
 use crate::modules::{LoadedFile, Project, wrong_name};
 use crate::scaffold;
 use crate::span::{Diagnostic, SourceFile, Span};
+use crate::versions::{Address, Version};
 
 pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
@@ -44,9 +45,27 @@ pub struct Manifest {
 pub struct Dependency {
     /// The word for it in `import`.
     pub name: String,
-    pub folder: PathBuf,
+    pub from: From,
     /// Where it is in the `kraken.toml`.
     pub span: Span,
+}
+
+/// Where a library comes from.
+#[derive(Debug, Clone)]
+pub enum From {
+    Folder(PathBuf),
+    /// At least this version.
+    Git(Address, Version),
+}
+
+/// Whose `kraken.toml` it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind<'a> {
+    Project,
+    /// A library in a folder, with the word for it.
+    Library(&'a str),
+    /// One from git. The folder of its author isn't on this computer.
+    FromGit(&'a str),
 }
 
 /// The folder of the project that the current folder is in, such as `..`. Empty for the current folder.
@@ -126,18 +145,35 @@ fn failure(code: &'static str, file: &str, message: &str, help: &Option<String>)
 
 /// Reads the `kraken.toml` in the folder that `find_root` found.
 pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
-    load_as(root, None)
+    load_as(root, Kind::Project)
 }
 
 /// Reads the `kraken.toml` of a library that another one names. `word` is what it is called there.
 pub fn load_library(root: PathBuf, word: &str) -> Result<Manifest, Problem> {
-    load_as(root, Some(word))
+    load_as(root, Kind::Library(word))
 }
 
-fn load_as(root: PathBuf, library: Option<&str>) -> Result<Manifest, Problem> {
+/// The same for a library from git, with the text of its `kraken.toml`.
+pub fn read_from_git(root: PathBuf, text: &str, word: &str) -> Result<Manifest, Problem> {
+    read(root, text, Kind::FromGit(word))
+}
+
+/// What a version of a library from git needs itself, and which version it says that it is. Nothing else counts as long
+/// as it isn't part of the program, so it can also be one for a newer Kraken.
+pub fn needs(root: PathBuf, text: &str, word: &str) -> Result<(Option<Version>, Vec<Dependency>), Problem> {
+    let path = root.join(FILE);
+    let (toml, mistake) = parse(text);
+    let mistake = mistake.map(|mistake| too_new(text, &toml, Kind::FromGit(word)).unwrap_or(*mistake));
+    let mut reader = Reader { toml: &toml, mistakes: Vec::from_iter(mistake), kind: Kind::FromGit(word), is_library: true };
+    let version = reader.table("package").and_then(|package| reader.string(package, "version")).and_then(|(text, _)| Version::parse(text));
+    let needs = reader.table("dependencies").map(|table| reader.dependencies(&root, table)).unwrap_or_default();
+    if reader.mistakes.is_empty() { Ok((version, needs)) } else { Err(in_file(root, path, text, reader.mistakes)) }
+}
+
+fn load_as(root: PathBuf, kind: Kind) -> Result<Manifest, Problem> {
     let path = root.join(FILE).display().to_string();
     match fs::read_to_string(&path) {
-        Ok(text) => read(root, &text, library),
+        Ok(text) => read(root, &text, kind),
         Err(err) => Err(Problem::Other {
             code: "unreadable-file",
             message: format!("could not read `{path}`: {}", why_unreadable(&err)),
@@ -170,19 +206,19 @@ pub fn in_file(root: PathBuf, path: PathBuf, text: &str, mistakes: Vec<Diagnosti
     Problem::InManifest(Box::new(project), mistakes)
 }
 
-fn read(root: PathBuf, text: &str, library: Option<&str>) -> Result<Manifest, Problem> {
+fn read(root: PathBuf, text: &str, kind: Kind) -> Result<Manifest, Problem> {
     let path = root.join(FILE);
     let shown = path.display().to_string();
     let (toml, mistake) = parse(text);
     // A file for a newer Kraken can have anything else that this one doesn't know.
-    if let Some(mistake) = too_new(text, &toml, library) {
+    if let Some(mistake) = too_new(text, &toml, kind) {
         return Err(in_file(root, path, text, vec![mistake]));
     }
-    let is_library = library.is_some() || is_library(&root, &toml);
+    let is_library = kind != Kind::Project || is_library(&root, &toml);
     let mut mistakes = Vec::from_iter(mistake.map(|mistake| *mistake));
     let mut settings = None;
     if mistakes.is_empty() {
-        let mut reader = Reader { toml: &toml, mistakes, is_library };
+        let mut reader = Reader { toml: &toml, mistakes, kind, is_library };
         settings = reader.settings(&root);
         mistakes = reader.mistakes;
         mistakes.sort_by_key(|mistake| mistake.span.start);
@@ -287,12 +323,15 @@ pub fn is_older(kraken: &str) -> bool {
 /// The mistake of a `kraken.toml` that needs a newer Kraken than this one.
 const TOO_NEW: &str = "needs-newer-kraken";
 
-fn too_new(text: &str, toml: &[Table], library: Option<&str>) -> Option<Diagnostic> {
+fn too_new(text: &str, toml: &[Table], kind: Kind) -> Option<Diagnostic> {
     let (needed, span) = needed_kraken(text, toml)?;
     if kraken_numbers(&needed)? <= kraken_numbers(THIS_KRAKEN)? {
         return None;
     }
-    let who = library.map_or("this project".to_string(), |word| format!("the library `{word}`"));
+    let who = match kind {
+        Kind::Project => "this project".to_string(),
+        Kind::Library(word) | Kind::FromGit(word) => format!("the library `{word}`"),
+    };
     let message = format!("{who} needs Kraken {needed}, and this is Kraken {THIS_KRAKEN}");
     Some(Diagnostic::error(message, span).with_code(TOO_NEW).with_help("install a newer Kraken"))
 }
@@ -379,6 +418,8 @@ struct Settings<'a> {
 struct Reader<'a> {
     toml: &'a [Table],
     mistakes: Vec<Diagnostic>,
+    kind: Kind<'a>,
+    /// Also for a project that is a library itself.
     is_library: bool,
 }
 
@@ -490,20 +531,22 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let library = &self.toml[i];
-            if let Some(git) = library.get("git") {
-                self.wrong("no-dependencies", "libraries from git are not supported yet", git.key);
+            if library.get("git").is_some() || library.get("version").is_some() {
+                found.extend(self.git_library(library, entry));
                 continue;
             }
-            self.check_keys(library, &format!("dependencies.{name}"), &["path"]);
+            self.check_keys(library, &format!("dependencies.{name}"), &["path", "git", "version"]);
             if library.get("path").is_none() {
-                self.wrong("missing-key", format!("missing `path` in `{name}`"), entry.key);
+                self.wrong("missing-key", format!("missing `git` or `path` in `{name}`"), entry.key);
             }
             let Some((path, span)) = self.string(library, "path") else { continue };
             let folder = short(&path_of(root, path));
             let shown = folder.display();
             let is_own = |own: &Path| folder.join(".").canonicalize().is_ok_and(|to| own.canonicalize().is_ok_and(|own| to.starts_with(own)));
             let own = if root.as_os_str().is_empty() { Path::new(".") } else { root };
-            let why = if path.is_empty() || Path::new(path).is_absolute() {
+            let why = if matches!(self.kind, Kind::FromGit(_)) {
+                "a library from git can't need a folder, because that is only on the computer of its author".to_string()
+            } else if path.is_empty() || Path::new(path).is_absolute() {
                 format!("`path` must start at the folder of this `{FILE}`, such as `../{name}`")
             } else if !folder.join(".").is_dir() {
                 format!("the folder `{shown}` does not exist")
@@ -512,13 +555,40 @@ impl<'a> Reader<'a> {
             } else if is_own(&own.join(SOURCES)) {
                 format!("the library `{name}` can't be inside of `{SOURCES}`")
             } else {
-                found.push(Dependency { name: name.clone(), folder, span: entry.key });
+                found.push(Dependency { name: name.clone(), from: From::Folder(folder), span: entry.key });
                 continue;
             };
             self.wrong("library-path", why, span);
         }
         found.sort_by(|a, b| a.name.cmp(&b.name));
         found
+    }
+
+    /// `{ git = "github.com/ada/colors", version = "1.4.0" }`.
+    fn git_library(&mut self, library: &'a Table, entry: &Entry) -> Option<Dependency> {
+        let name = &entry.name;
+        self.check_keys(library, &format!("dependencies.{name}"), &["git", "version", "path"]);
+        if let Some(path) = library.get("path") {
+            self.wrong("wrong-value", format!("`{name}` can have `path` or `git`, but not both"), path.key);
+            return None;
+        }
+        for (key, example) in [("git", "github.com/ada/colors"), ("version", "1.4.0")] {
+            if library.get(key).is_none() {
+                let mistake = Diagnostic::error(format!("missing `{key}` in `{name}`"), entry.key).with_code("missing-key");
+                self.mistakes.push(mistake.with_help(format!("add `{key} = \"{example}\"`")));
+            }
+        }
+        let address = self.string(library, "git").map(|(text, span)| (Address::parse(text), span));
+        let version = self.string(library, "version").map(|(text, span)| (Version::parse(text), text, span));
+        if let Some((Err(why), span)) = &address {
+            self.wrong("library-address", why.clone(), *span);
+        }
+        if let Some((None, text, span)) = &version {
+            let mistake = Diagnostic::error(format!("`{text}` is not a version"), *span).with_code("invalid-version");
+            self.mistakes.push(mistake.with_help("a version has three numbers, such as `1.4.0`"));
+        }
+        let from = From::Git(address?.0.ok()?, version?.0?);
+        Some(Dependency { name: name.clone(), from, span: entry.key })
     }
 
     /// Inside of a library, its name leads to the files directly in `src`. So nothing else can have that name.
@@ -1452,7 +1522,7 @@ mod tests {
 
     /// Every mistake in a manifest: the message, the marked text between `>` and `<`, and the help.
     fn mistakes(text: &str) -> String {
-        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text, None) else {
+        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text, Kind::Project) else {
             return "no mistakes".to_string();
         };
         let line = |mistake: &Diagnostic| {
@@ -1522,7 +1592,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
             ("[tool.x]", "unknown table `[tool]` >[tool.x]<"),
             ("[[tool]]", "unknown table `[tool]` >[[tool]]<"),
             ("[dependencies]\nhttp = '1'", "`http` has to say where the library is >'1'< (write `http = { path = \"../http\" }`)"),
-            ("[dependencies.http]", "missing `path` in `http` >[dependencies.http]<"),
+            ("[dependencies.http]", "missing `git` or `path` in `http` >[dependencies.http]<"),
             ("[c]\nlink = 'z'", "`link` must be a list of strings, such as `[\"a\", \"b\"]` >'z'<"),
             ("[c]\nlink = ['z', 1]", "`link` can only have strings >1<"),
             ("[c]\nlink = ['-lz']", "`link` needs only the name of a library >'-lz'< (write a name such as `\"sqlite3\"`)"),
@@ -1681,7 +1751,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
     #[test]
     fn how_a_mistake_looks() {
         let text = "[build]\noverflow = \"wrap\"\n[build]\n";
-        let Err(problem) = read(PathBuf::from(".."), text, None) else {
+        let Err(problem) = read(PathBuf::from(".."), text, Kind::Project) else {
             panic!("this is a mistake");
         };
         assert_eq!(

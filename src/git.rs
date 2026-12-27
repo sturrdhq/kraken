@@ -47,6 +47,15 @@ pub enum Kind {
     Link,
     /// Another repository, which isn't part of this one.
     Submodule,
+    /// Something that git can't have, such as a pipe.
+    Other,
+}
+
+impl Entry {
+    /// One that doesn't come from git.
+    pub fn new(path: String, kind: Kind) -> Entry {
+        Entry { path, kind, id: String::new() }
+    }
 }
 
 /// How long git can say nothing, and how long it can take in all.
@@ -55,7 +64,7 @@ const LONGEST: Duration = Duration::from_secs(600);
 /// The most that one download can write.
 const MAX_DOWNLOAD: u64 = 200_000_000;
 /// The most files and folders that a commit can have in the places that count, and the most text for their names.
-const MAX_ENTRIES: usize = 20_000;
+pub const MAX_ENTRIES: usize = 20_000;
 const MAX_NAMES: usize = 10_000_000;
 
 /// One version of a library, in a repository without files that has only this commit.
