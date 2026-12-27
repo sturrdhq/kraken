@@ -14939,10 +14939,12 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
     }
 
-    /// An own `string` of a type gives back all memory that it takes, also after a crash.
+    /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`
+    /// turns into another one.
     #[test]
     fn own_strings_give_back_their_memory() {
-        let all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
+        let mut all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/try_run.txt")));
         let run = |(name, src, want): &(&str, String, String)| {
             let (program, registry, errors) = crate::modules::tests::project_in(src).check();
             assert!(errors.is_empty(), "{name}: {errors:?}");
@@ -14995,6 +14997,7 @@ fn main() {
         all.extend(checker::tests::programs(include_str!("../tests/programs/traits_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/limits_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/debug_run.txt")));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/try_run.txt")));
         assert!(all.len() > 23);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);
