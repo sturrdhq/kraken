@@ -136,6 +136,8 @@ USUAL = {
     "ownfuzz": (SOME, 1, 1),
     "armfuzz": (SOME, 440, 0.2),
     "rustfuzz": (SOME, 25, 0.9),
+    # Most of its programs are wrong, and both compilers refuse them.
+    "pairfuzz": (SOME, 60, 0.02),
     "splitfuzz": (r"^(?P<done>\d+) programs accepted and (?P<left>\d+) refused", 24, 0.3),
     "callfuzz": (SOME, 100, 0.9),
     "resultfuzz": (SOME, 30, 0.1),
@@ -794,6 +796,11 @@ def main():
             "rustfuzz",
             [py, os.path.join(FUZZ_DIR, "rustfuzz.py"), kraken, os.path.join(tmp, "rust"), str(seed), str(cnt(12, 2))],
             check_rust,
+        ),
+        (
+            "pairfuzz",
+            [py, os.path.join(FUZZ_DIR, "pairfuzz.py"), kraken, os.path.join(tmp, "pair"), str(seed), str(cnt(20, 4))],
+            check_tried,
         ),
         (
             "splitfuzz",
