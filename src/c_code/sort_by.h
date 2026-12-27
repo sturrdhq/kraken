@@ -121,8 +121,11 @@ KR_UNUSED static const ITEM_X* kr_median_of_many_X(const ITEM_X* a, const ITEM_X
 }
 
 /* Moves the items that come before the one at `middle` to the front, and says how many. With `and_equal`, the ones that
- * are equal to it go there as well, and it too. */
-KR_UNUSED static inline size_t kr_split_X(ITEM_X* v, size_t n, ITEM_X* scratch, size_t middle, bool and_equal, CLOSURE_X f) {
+ * are equal to it go there as well, and it too.
+ *
+ * What the closure works out for the item at `middle` is the same each time. clang only takes it out of the loop if it
+ * knows `and_equal` from the start, and that nothing the closure reads is in `scratch`. */
+KR_UNUSED static inline __attribute__((always_inline)) size_t kr_split_X(ITEM_X* v, size_t n, ITEM_X* restrict scratch, size_t middle, bool and_equal, CLOSURE_X f) {
     const ITEM_X* of = v + middle;
     ITEM_X* from_end = scratch + n;
     size_t left = 0;

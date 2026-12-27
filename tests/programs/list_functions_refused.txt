@@ -330,13 +330,15 @@ fn main() {
 //> cannot call `.push_str()` on `&str`
 
 === sort_gives_an_item_away
-fn eat(w: [int]) -> bool { return w.len() == 1 }
+struct Word { text: str }
+
+fn eat(w: Word) -> bool { return w.text == "a" }
 
 fn main() {
-    let mut lists = [[1], [2, 3]]
-    lists.sort_by(|a, _b| eat(a))
+    let mut words = [Word(text: "a"), Word(text: "b")]
+    words.sort_by(|a, _b| eat(a))
 }
-//> type mismatch: expected `[i64]`, found `&[i64]`
+//> type mismatch: expected `Word`, found `&Word`
 
 === somebody_still_points_into_it
 fn main() {
