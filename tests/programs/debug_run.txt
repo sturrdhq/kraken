@@ -298,3 +298,31 @@ fn main() {
 //> false
 //> false
 //> a long enough name: half of a long enough name 100 a text of its own 100
+
+=== a_copy_of_a_module_of_the_library
+--- main.kr
+import { Set } from "collections"
+
+fn main() {
+    let set = Set(first: 1, second: str("a"))
+    print(set, [set.copy()], f"{set}")
+}
+--- collections/set.kr
+import { show, show_item, shown } from "std/traits"
+
+pub struct Set {
+    pub first: int
+    pub second: str
+}
+
+impl Debug for Set {
+    fn string(&self) -> str {
+        show("{")
+        show_item(&self.first)
+        show(", ")
+        show_item(&self.second)
+        show("}")
+        return shown()
+    }
+}
+//> {1, "a"} [{1, "a"}] {1, "a"}

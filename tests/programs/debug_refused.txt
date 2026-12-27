@@ -277,3 +277,24 @@ fn main() {
     print(text(&Shown(a: Dog(n: 7))))
 }
 //> main.kr:36:11 `helper` uses the own `name` of `Dog`, not the one of `Named`
+
+=== show_outside_of_a_string
+--- main.kr
+import { Set } from "collections"
+
+fn main() {
+    print(Set(first: 1).text())
+}
+--- collections/set.kr
+import { show, shown } from "std/traits"
+
+pub struct Set {
+    pub first: int
+
+    pub fn text(&self) -> str {
+        show("a")
+        return shown()
+    }
+}
+//> collections/set.kr:7:9 this can only be used in the `string` of an `impl Debug`
+//> collections/set.kr:8:16 this can only be used in the `string` of an `impl Debug`
