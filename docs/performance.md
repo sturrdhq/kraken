@@ -26,8 +26,8 @@ fn count(names: &[str], allowed: &[str: int], limit: int) -> int {
 }
 
 fn main() {
-    let names = [str("fast"), str("safe")]
-    let allowed = [str("fast"): 10, str("safe"): 20]
+    let names: [str] = ["fast", "safe"]
+    let allowed: [str: int] = ["fast": 10, "safe": 20]
     print(count(&names, &allowed, 15), allowed.contains("safe"))
 }
 //> 1 true
@@ -88,6 +88,10 @@ The items of a `[T]` lie next to each other, and the processor reads them fast. 
 ## Sort
 
 [`sort`](std-collections.md#sort) has a special way for long lists of numbers. It takes at most 512 KB more memory, however long the list is. Text is sorted in place.
+
+## Build for one processor
+
+If a program only runs on one kind of computer, [`--cpu=native`](tool-cli.md#for-one-processor) lets it use everything that this processor has. Measure if it helps: it is mostly for loops over many numbers.
 
 ## Look at the result
 

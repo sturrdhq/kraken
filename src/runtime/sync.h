@@ -217,9 +217,23 @@ KR_UNUSED static void kr_shared_free(void* value, size_t size) {
  * whoever has waited the longest is the first to go on.
  *
  * With KR_CHANNEL_NO_LIMIT it is never full. Then nothing slows the senders down, so
- * if the receivers cannot keep up, it takes more and more memory. */
+ * if the receivers cannot keep up, it takes more and more memory.
+ *
+ * To put a thread to sleep and to wake it costs more than to send many small values. If a
+ * thread is faster than the receivers, it would sleep once for each value. So a thread, not a
+ * task, sleeps until half of the channel is empty, and then sends many at once. Its value goes
+ * in at its turn, only the thread goes on later, and at most KR_CHANNEL_NAP_NS after it began
+ * to wait. As soon as a second sender waits, both go on when their value is in. */
 
 #define KR_CHANNEL_NO_LIMIT SIZE_MAX
+#if !defined(KR_CHANNEL_NAP_NS) /* a test has its own */
+#define KR_CHANNEL_NAP_NS 100000
+#endif
+#define KR_CHANNEL_NAP_ROOM 8u  /* with less room, half of it is not worth it */
+#define KR_CHANNEL_NO_NAPS 32u  /* so many waits do without, after one that was too short */
+/* So many looks at the lock, before a thread sleeps there. With 20, eight threads that take small values are
+ * so fast that the channel is mostly empty, and then they sleep for each value. */
+#define KR_CHANNEL_LOOKS 5
 
 /* One who waits for a channel, or for one of the channels of a `select`. The lock of the
  * channel guards all of it. */
@@ -228,6 +242,7 @@ typedef struct KrChannelWait {
     int won;     /* what the winner gives to `kr_wait_win`, and 1 more after closing */
     void* value; /* where the value comes from or goes to */
     bool listed;
+    bool naps;   /* it goes on when half of the channel is empty */
     struct KrChannelWait* next;
     struct KrChannelWait* before;
 } KrChannelWait;
@@ -250,6 +265,8 @@ typedef struct KrChannel {
     size_t room;  /* how many fit in `items` now */
     size_t first; /* where the oldest one is */
     size_t len;
+    KrWait* napping; /* a sender whose value is in, but that still sleeps */
+    unsigned no_naps;
     bool closed;
 } KrChannel;
 
@@ -330,6 +347,15 @@ KR_UNUSED static void kr_channel_put(KrChannel* c, const void* value) {
     c->len++;
 }
 
+/* One more sender is about to wait, so nobody sleeps longer than until its value is in. Returns one whose value is
+ * in already. */
+KR_UNUSED static KrWait* kr_channel_end_nap(KrChannel* c) {
+    KrWait* napping = c->napping;
+    c->napping = NULL;
+    if (c->senders.first != NULL) c->senders.first->naps = false;
+    return napping;
+}
+
 /* Can a send or a take end now? */
 KR_UNUSED static bool kr_channel_ready(const KrChannel* c, bool send) {
     return c->closed || (send ? c->len < c->most : c->len > 0);
@@ -355,16 +381,62 @@ KR_UNUSED static KrChannelResult kr_channel_do(KrChannel* c, bool send, void* va
     KrChannelWait* sender = kr_channel_list_win(&c->senders, false);
     if (sender != NULL) {
         kr_channel_put(c, sender->value);
-        *wake = sender->wait;
+        if (sender->naps) c->napping = sender->wait;
+        else *wake = sender->wait;
+    } else if (c->napping != NULL && c->len <= c->most / 2u) {
+        *wake = c->napping;
+        c->napping = NULL;
     }
     return KR_CHANNEL_OK;
 }
 
 /* From here on, the caller does not hold it. */
 
+/* Some ten nanoseconds in which the processor does nothing. */
+KR_UNUSED static void kr_processor_rest(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("isb");
+#endif
+}
+
+/* Nobody has this lock for longer than it takes to copy a value. So looking a few times is mostly
+ * enough, and much cheaper than to sleep. With one processor, whoever has it cannot go on meanwhile. */
+KR_UNUSED static void kr_channel_lock(KrChannel* c) {
+    for (int i = kr_tasks.processors > 1u ? KR_CHANNEL_LOOKS : 0; i > 0; i--) {
+        if (pthread_mutex_trylock(&c->lock) == 0) return;
+        for (int k = 0; k < 4; k++) kr_processor_rest();
+    }
+    kr_sys_lock(&c->lock);
+}
+
+/* Only for a thread. Whether it was woken before `limit`. It still has to call `kr_wait` or `kr_wait_end`. */
+KR_UNUSED static bool kr_wait_woken(KrWait* w, int64_t limit) {
+    kr_sys_lock(&w->lock);
+    while (!w->woken && kr_cond_wait(&w->wake, &w->lock, limit)) {
+    }
+    bool woken = w->woken;
+    kr_sys_unlock(&w->lock);
+    return woken;
+}
+
+/* The caller is in the list with `naps`. Returns whether its value is in and it can go on. */
+KR_UNUSED static bool kr_channel_nap(KrChannel* c, KrChannelWait* w) {
+    if (kr_wait_woken(w->wait, kr_time_timer_ns() + KR_CHANNEL_NAP_NS)) return false; /* `kr_wait` ends it */
+    kr_channel_lock(c);
+    bool in = c->napping == w->wait;
+    if (in) c->napping = NULL;
+    else if (w->listed) c->no_naps = KR_CHANNEL_NO_NAPS;
+    w->naps = false;
+    kr_sys_unlock(&c->lock);
+    if (in) kr_wait_end(w->wait);
+    return in;
+}
+
 KR_UNUSED static KrChannelResult kr_channel_use(KrChannel* c, bool send, void* value, int64_t timeout_ms) {
     KrChannelList* list = send ? &c->senders : &c->takers;
-    kr_sys_lock(&c->lock);
+    kr_channel_lock(c);
     if (kr_channel_ready(c, send)) {
         KrWait* wake = NULL;
         KrChannelResult result = kr_channel_do(c, send, value, &wake);
@@ -379,8 +451,17 @@ KR_UNUSED static KrChannelResult kr_channel_use(KrChannel* c, bool send, void* v
     KrWait wait;
     kr_wait_start(&wait);
     KrChannelWait w = {.wait = &wait, .won = 1, .value = value};
+    KrWait* napping = send ? kr_channel_end_nap(c) : NULL;
+    if (send && timeout_ms < 0 && wait.task == NULL && c->most >= KR_CHANNEL_NAP_ROOM && napping == NULL &&
+        list->first == NULL) {
+        if (c->no_naps > 0) c->no_naps--;
+        else w.naps = true;
+    }
+    bool naps = w.naps;
     kr_channel_list_add(list, &w);
     kr_sys_unlock(&c->lock);
+    if (napping != NULL) kr_wait_wake(napping);
+    if (naps && kr_channel_nap(c, &w)) return KR_CHANNEL_OK;
     int won = kr_wait(&wait, kr_time_limit(timeout_ms));
     if (won != KR_WAIT_TIMED_OUT) return won == 1 ? KR_CHANNEL_OK : KR_CHANNEL_CLOSED;
     kr_sys_lock(&c->lock);
@@ -413,7 +494,10 @@ KR_UNUSED static void kr_channel_close(KrChannel* c) {
             all = w;
         }
     }
+    KrWait* napping = c->napping;
+    c->napping = NULL;
     kr_sys_unlock(&c->lock);
+    if (napping != NULL) kr_wait_wake(napping);
     while (all != NULL) {
         KrChannelWait* next = all->next; /* it is gone after this */
         kr_wait_wake(all->wait);
@@ -548,8 +632,10 @@ KR_UNUSED static int kr_select_in(KrSelectCase* s, KrCase* cases, size_t n, int6
         size_t i = s[listed].turn;
         KrCase* a = &cases[i];
         KrChannelWait* w = &s[listed].wait;
+        KrWait* napping = NULL;
         kr_sys_lock(&a->channel->lock);
         if (!kr_channel_ready(a->channel, a->send)) {
+            if (a->send) napping = kr_channel_end_nap(a->channel);
             *w = (KrChannelWait){.wait = &wait, .won = 2 + 2 * (int)i, .value = a->value};
             kr_channel_list_add(a->send ? &a->channel->senders : &a->channel->takers, w);
             listed++;
@@ -561,6 +647,7 @@ KR_UNUSED static int kr_select_in(KrSelectCase* s, KrCase* cases, size_t n, int6
             someone_won = true;
         }
         kr_sys_unlock(&a->channel->lock);
+        if (napping != NULL) kr_wait_wake(napping);
     }
     if (chosen >= 0) {
         kr_wait_end(&wait);

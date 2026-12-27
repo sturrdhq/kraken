@@ -1,0 +1,215 @@
+=== an_error_without_a_text
+--- main.kr
+struct Late { minutes: int }
+
+fn train() -> int fails Late { fail Late(minutes: 5) }
+
+fn travel() -> int fails str { return try train() }
+
+fn main() { print(travel() else 0) }
+//> main.kr:5:39 `try` error type `Late` does not match `travel`'s `fails str`
+
+=== an_error_without_a_from
+--- main.kr
+import "std/json"
+
+enum AppError { Json(json.ParseError), Text(str) }
+
+// This one is for texts, and there is no way from a `ParseError` over a text to an `AppError`.
+impl From[str] for AppError {
+    fn from(error: str) -> Self { return AppError.Text(error) }
+}
+
+fn load(text: &str) -> [int] fails AppError { return try json.parse(text) }
+
+// Only exactly this type counts.
+fn word() -> int fails &str { fail "no" }
+
+fn other() -> int fails AppError { return try word() }
+
+fn main() {
+    print(load("") else [])
+    print(other() else 0)
+}
+//> main.kr:10:54 `try` error type `std/json.ParseError` does not match `load`'s `fails AppError`
+//> main.kr:15:43 `try` error type `&str` does not match `other`'s `fails AppError`
+
+=== other_types_of_errors
+--- main.kr
+fn number() -> int fails int { fail 3 }
+
+fn list() -> int fails [str] { fail [str("a")] }
+
+fn maybe() -> int fails int? { fail none }
+
+fn text() -> int fails str { fail str("a") }
+
+fn a() -> int fails str { return try number() }
+
+fn b() -> int fails str { return try list() }
+
+fn c() -> int fails str { return try maybe() }
+
+fn d() -> int fails &str { return try text() }
+
+fn e() -> int fails int { return try text() }
+
+fn main() { print(a() else 0, b() else 0, c() else 0, d() else 0, e() else 0) }
+//> main.kr:9:34 `try` error type `i64` does not match `a`'s `fails str`
+//> main.kr:11:34 `try` error type `[str]` does not match `b`'s `fails str`
+//> main.kr:13:34 `try` error type `i64?` does not match `c`'s `fails str`
+//> main.kr:15:35 `try` error type `str` does not match `d`'s `fails &str`
+//> main.kr:17:34 `try` error type `str` does not match `e`'s `fails i64`
+
+=== wrong_impls
+--- main.kr
+import { ParseError } from "std/json"
+
+struct A { a: int }
+
+struct Box1[T] { item: T }
+
+impl From[int] for A {
+    fn from(error: int) -> Self { return A(a: error) }
+}
+
+impl From[i64] for A {
+    fn from(error: i64) -> Self { return A(a: error) }
+}
+
+impl From[ParseError] for str {
+    fn from(error: ParseError) -> Self { return error.message }
+}
+
+impl From[str] for int {
+    fn from(error: str) -> Self { return error.len() as int }
+}
+
+impl From[A] for A {
+    fn from(error: A) -> Self { return error }
+}
+
+impl From for Box1[T] {}
+
+impl From[int, str] for A {}
+
+impl From[T] for Box1[T] {
+    fn from(error: T) -> Self { return Box1(item: error) }
+}
+
+impl From[bool] for A {
+    fn from(error: char) -> Self { return A(a: 1) }
+}
+
+impl From[char] for A {
+    fn from(err: char) -> Self { return A(a: 1) }
+}
+
+impl From[float] for A {}
+
+impl From[Missing] for A {
+    fn from(error: Missing) -> Self { return A(a: 1) }
+}
+
+fn main() { print(1) }
+//> main.kr:31:11 a type parameter can't stand in the brackets of `From` yet
+//> main.kr:11:1 there are two `impl From[i64] for A`
+//> main.kr:15:1 `str` can't have the trait `From`
+//> main.kr:19:1 `i64` can't have the trait `From`
+//> main.kr:23:1 `impl From[A] for A` would never be used
+//> main.kr:27:6 the trait `From` needs one type in brackets
+//> main.kr:29:6 the trait `From` needs one type in brackets
+//> main.kr:43:1 `from` of the trait `From[f64]` is missing in this `impl`
+//> main.kr:46:20 cannot find type `Missing`
+//> main.kr:45:11 cannot find type `Missing`
+//> main.kr:36:13 `from` doesn't fit the trait `From[bool]`: `error` is `char`, but the trait says `bool`
+//> main.kr:40:13 `from` doesn't fit the trait `From[char]`: the trait calls this parameter `error`
+
+=== own_trait_with_a_type_parameter
+--- main.kr
+trait Into[X] { fn into(self) -> X }
+
+fn main() { print(1) }
+//> main.kr:1:12 a trait can't have type parameters yet
+
+=== an_error_that_keeps_a_pointer
+--- main.kr
+struct Kept { word: &str }
+
+impl From[&str] for Kept {
+    fn from(error: &str) -> Self { return Kept(word: error) }
+}
+
+fn word(text: &str) -> int fails &str { fail text }
+
+fn all() -> int fails Kept {
+    let text = str("local")
+    return try word(&text)
+}
+
+fn main() { print(all() else 0) }
+//> main.kr:4:29 `from` doesn't fit the trait `From[&str]`: its result can point into `error`, but the trait doesn't say that
+
+=== in_generic_code
+--- main.kr
+trait Shape { fn area(&self) -> int }
+
+struct Own { text: str }
+
+impl Debug for Own {
+    fn string(&self) -> str { return str(&self.text) }
+}
+
+fn own() -> int fails Own { fail Own(text: str("a")) }
+
+fn number() -> int fails int { fail 1 }
+
+// Not every type with a limit has a text of its own.
+fn limited[E: Debug](f: fn() -> int fails E) -> int fails str { return try f() }
+
+fn into[E: Shape](f: fn() -> int fails Own) -> int fails E { return try f() }
+
+// Without a limit, it depends on the type.
+fn open[E](f: fn() -> int fails E) -> int fails str { return try f() }
+
+fn main() {
+    print(open(own) else 0)
+    print(open(number) else 0)
+}
+//> main.kr:14:72 `try` error type `E` does not match `limited`'s `fails str`
+//> main.kr:16:69 `try` error type `Own` does not match `into`'s `fails E`
+//> main.kr:19:62 `try` error type `i64` does not match `open`'s `fails str`
+
+=== the_function_of_a_from_has_another_name
+--- main.kr
+import "std/json"
+
+struct Failed[T] { text: str, last: T? }
+
+struct Odd { n: int }
+
+impl From[json.ParseError] for Failed[T] {
+    fn form(error: json.ParseError) -> Self { return Failed(text: f"json: {error}", last: none) }
+}
+
+impl From[Odd] for Failed[T] {
+    fn from(error: Odd) -> Self { return Failed(text: f"odd: {error.n}", last: none) }
+}
+
+fn even(n: int) -> int fails Odd {
+    if n % 2 == 1 { fail Odd(n: n) }
+    return n
+}
+
+// It needs both, and only one of them is there.
+fn load[T](text: &str, n: int) -> T fails Failed[T] {
+    let _ = try even(n)
+    return try json.parse(text)
+}
+
+fn main() {
+    let found: [int] = load("[1]", 2) else []
+    print(found)
+}
+//> main.kr:8:8 the trait `From[std/json.ParseError]` has no function `form`
+//> main.kr:7:1 `from` of the trait `From[std/json.ParseError]` is missing in this `impl`

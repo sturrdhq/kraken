@@ -44,8 +44,8 @@ fn rename(user: &mut User, name: str) { user.name = name }
 fn into_name(user: User) -> str { return user.name }
 
 fn main() {
-    let mut user = User(name: str("Ada"))
-    rename(&mut user, str("Grace"))
+    let mut user = User(name: "Ada")
+    rename(&mut user, "Grace")
     show(&user)
     print(into_name(user))
 }

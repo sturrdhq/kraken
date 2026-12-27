@@ -90,8 +90,8 @@ struct Tag {
 }
 
 fn main() {
-    let tags = [Tag(id: 7, note: str("first"))]
-    let same = Tag(id: 7, note: str("other"))
+    let tags = [Tag(id: 7, note: "first")]
+    let same = Tag(id: 7, note: "other")
     print(tags[0] == same, tags.contains(&same))
 }
 //> true true
@@ -134,9 +134,9 @@ struct Step {
 }
 
 fn work(fast: bool) {
-    let _all = Step(name: str("work"))
+    let _all = Step(name: "work")
     if fast { return }
-    let _slow = Step(name: str("slow part"))
+    let _slow = Step(name: "slow part")
     print("working")
 }
 

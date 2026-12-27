@@ -13257,6 +13257,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             "../tests/programs/limits_modules_run.txt"
         )));
         all.extend(programs_in(include_str!("../tests/programs/debug_run.txt")));
+        all.extend(programs_in(include_str!("../tests/programs/try_run.txt")));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -13266,7 +13267,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         };
         // Names that mean something in every program can't be renamed.
         let is_built_in = |name: &str| {
-            ["self", "main", "_", "from", "void"].contains(&name)
+            ["self", "Self", "main", "_", "from", "void"].contains(&name)
                 || PRIMITIVES.contains(&name)
                 || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name)
                 || METHODS.iter().any(|m| m.name == name)
@@ -13286,7 +13287,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                         };
                         let pos = token.span.start;
                         let place = format!("{name}: {path}: {old} at {pos}");
-                        if doc.meaning_at(pos).is_none() || ["self", "main"].contains(&old.as_str())
+                        if doc.meaning_at(pos).is_none()
+                            || ["self", "Self", "main"].contains(&old.as_str())
                         {
                             let is_open =
                                 doc.analysis.unresolved.iter().any(|u| u.span.start == pos)

@@ -58,7 +58,7 @@ The type has no field, method or constant with this name.
 struct User { name: str }
 
 fn main() {
-    let user = User(name: str("Ada"))
+    let user = User(name: "Ada")
     print(user.nmae)
 }
 ```
@@ -169,14 +169,14 @@ error: cannot define a method named `copy`
 The loop has more names than each round has values, or the same name twice.
 
 ```kraken body error
-for a, b in [1, 2] { print(a) }
+for i, c in "abc" { print(i, c) }
 ```
 
 ```text
-error: only a map loop can take two variables, found `[i64]`
+error: a loop over text can't count, because it could be the number of the character or its place in bytes: count with a variable of your own
 ```
 
-**Fix:** Only a [map](ref-loops.md#for) gives two.
+**Fix:** Use one name. Two are for a [map](ref-loops.md#for) and for the [number of an item](ref-loops.md#count-the-items) in a list.
 
 ## Types
 
@@ -452,7 +452,7 @@ A `for` loop can only go over your own type if it has a method `next`.
 struct Team { names: [str] }
 
 fn main() {
-    let team = Team(names: [str("Ada")])
+    let team = Team(names: ["Ada"])
     for name in &team { print(name) }
 }
 ```
@@ -504,7 +504,7 @@ A struct needs a value for every field.
 ```kraken error
 struct User { name: str, age: int }
 
-fn main() { print(User(name: str("Ada"))) }
+fn main() { print(User(name: "Ada")) }
 ```
 
 ```text
@@ -573,7 +573,7 @@ This function belongs to the type and not to a value.
 struct User {
     name: str
 
-    fn new() -> User { return User(name: str("Ada")) }
+    fn new() -> User { return User(name: "Ada") }
 }
 
 fn main() {
@@ -879,7 +879,7 @@ error: ambiguous `else` on `i64? fails str`
 The call can fail, and nothing handles the error.
 
 ```kraken error
-fn save() fails str { fail str("disk full") }
+fn save() fails str { fail "disk full" }
 
 fn main() { save() }
 ```
@@ -1026,7 +1026,7 @@ error: this part is a `&[i64]`, so it can only be read
 A pointer leads to a new value that is gone after its statement.
 
 ```kraken error
-fn names() -> [str] { return [str("Ada")] }
+fn names() -> [str] { return ["Ada"] }
 
 fn main() {
     let first = names().get(0) else { return }
@@ -1048,7 +1048,7 @@ error: this value is gone after this statement, but `first` still needs it
 `.take()` changes the optional, so the variable has to be `mut`.
 
 ```kraken body error
-let name: str? = str("Ada")
+let name: str? = "Ada"
 print(name.take())
 ```
 
@@ -1189,7 +1189,7 @@ One field moved out, so the whole struct can't be used.
 struct User { name: str, city: str }
 
 fn main() {
-    let user = User(name: str("Ada"), city: str("London"))
+    let user = User(name: "Ada", city: "London")
     let name = user.name
     print(name, user)
 }
@@ -1211,9 +1211,9 @@ struct User { name: str }
 struct App { user: User }
 
 fn main() {
-    let mut app = App(user: User(name: str("Ada")))
+    let mut app = App(user: User(name: "Ada"))
     let user = app.user
-    app.user.name = str("Grace")
+    app.user.name = "Grace"
     print(user)
 }
 ```
@@ -1272,7 +1272,7 @@ struct File {
 }
 
 fn main() {
-    let file = File(path: str("a"))
+    let file = File(path: "a")
     let path = file.path
 }
 ```
@@ -1318,7 +1318,7 @@ struct File {
 }
 
 fn main() {
-    let file = File(path: str("a"))
+    let file = File(path: "a")
     let second = file.copy()
 }
 ```
@@ -1483,7 +1483,7 @@ A value can't hold a pointer to itself, because it could move.
 struct Text { all: str, first: &str }
 
 fn main() {
-    let mut text = Text(all: str("one two"), first: "")
+    let mut text = Text(all: "one two", first: "")
     text.first = text.all[0..3]
 }
 ```
@@ -1742,7 +1742,7 @@ A function takes something out of a `&mut`, but the result still points into it.
 struct Pair { view: &str, owned: str }
 
 fn make(items: &mut [Pair]) -> Pair {
-    return Pair(view: &items[0].owned, owned: str("z"))
+    return Pair(view: &items[0].owned, owned: "z")
 }
 
 fn main() {}
@@ -2162,7 +2162,7 @@ struct Dog {
 }
 
 impl Named for Dog {
-    fn name(&self) -> str { return str("dog") }
+    fn name(&self) -> str { return "dog" }
 }
 
 fn show[T](x: &T) { print(x.name()) }
@@ -2326,7 +2326,7 @@ struct Job { name: str, run: fn() -> int }
 
 fn five() -> int { return 5 }
 
-fn main() { print(json.stringify(&Job(name: str("n"), run: five))) }
+fn main() { print(json.stringify(&Job(name: "n", run: five))) }
 ```
 
 ```text

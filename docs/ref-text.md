@@ -9,9 +9,9 @@ Text has two types. `str` owns its text and can grow. `&str` points at text that
 | Owns the text | Yes, and frees it at the end | No |
 | Can change | Yes, with `let mut` | No |
 | Costs when made | Memory for a copy | Nothing |
-| Comes from | `str("hi")`, `f"..."`, `text.copy()` | `"hi"`, `"""` over several lines, `&name`, `name[0..3]`, `name.trim()` |
+| Comes from | [`"hi"`](#text-in-quotes) where a `str` is needed, `str(part)`, `f"..."`, `text.copy()` | `"hi"`, `"""` over several lines, `&name`, `name[0..3]`, `name.trim()` |
 
-A literal such as `"hi"` is a `&str`. A function that only reads text should take a `&str`, because `&name` and a literal both fit.
+A function that only reads text should take a `&str`, because `&name` and `"hi"` both fit.
 
 ```kraken
 fn greet(name: &str) -> str {
@@ -29,6 +29,32 @@ fn main() {
 ```
 
 Text is always UTF-8. All positions and lengths count bytes and not characters, so `"é".len()` is 2. To go over the characters, use a [`for` loop](ref-loops.md#collections).
+
+## Text in quotes
+
+`"hi"` is a `&str`, and costs nothing. Where a `str` is needed, it becomes a `str` by itself:
+
+```kraken
+struct User { name: str, nick: str?, tags: [str] }
+
+fn title(user: &User) -> str {
+    if user.tags.is_empty() { return "guest" }
+    return user.tags[0].copy()
+}
+
+fn main() {
+    let mut user = User(name: "Ada", nick: none, tags: ["admin"])
+    user.tags.push("editor")
+    user.nick = "Countess"
+    print(title(&user), user.tags, user.nick else "no nickname")
+}
+//> admin ["admin", "editor"] Countess
+```
+
+- **Only for text in quotes.** For a variable with a `&str`, write `str(name)`. That makes a copy, and the code shows it.
+- **Without a type, it is a `&str`:** `let x = "a"` and `["a", "b"]`. For text that changes later, write `let mut out = str("")` or `let mut out: str = ""`. For a list, `let names: [str] = ["Ada", "Grace"]`.
+- **Nothing is copied if the text is only read,** as in `name == "Ada"` and `ages["Ada"]`.
+- `str("hi")` works everywhere too, and gives the same program.
 
 ## Literals
 
@@ -52,7 +78,7 @@ print(page)
 
 - **Where it starts and ends:** the text starts on the line after the first `"""`. The closing `"""` stands on a line of its own.
 - **Indentation:** the spaces and tabs before the closing `"""` are taken off every line. What a line has more than that stays, such as the two spaces before `Hello`. A line with less is an error, except an empty one.
-- **Type:** it is a `&str`, like `"hi"`. For a `str`, write `str("""` and `""")`.
+- **Type:** it is a `&str`, and becomes a `str` where one is needed, like [`"hi"`](#text-in-quotes).
 - **The end:** the last line break isn't part of the text. For one at the end, leave an empty line before the closing `"""`.
 - **Signs:** `"` needs no `\`. The other [escapes](ref-bool-and-char.md#escapes) work as in short text, and `\"""` writes three quotes.
 

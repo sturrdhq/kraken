@@ -8,7 +8,11 @@ pub struct ParseError {
     pub line: int
     pub column: int
 
-    pub fn to_text(&self) -> str {
+    pub fn to_text(&self) -> str { return self.string() }
+}
+
+impl Debug for ParseError {
+    fn string(&self) -> str {
         if self.path == "" { return f"line {self.line}, column {self.column}: {self.message}" }
         return f"{self.path}: {self.message} (line {self.line}, column {self.column})"
     }
@@ -17,7 +21,7 @@ pub struct ParseError {
 /// Reads JSON into the type that the result goes to, such as a struct, a list or a `Json`. Without such a
 /// type, it is a `Json`. The value has to be the whole text.
 ///
-///     let team: Team = json.parse(text) else err { fail err.to_text() }
+///     let team: Team = try json.parse(text)
 ///
 /// It follows RFC 8259, so there are no comments and no comma after the last value. For a struct:
 /// - Names have to be the same as those of the fields. Other names are skipped.
