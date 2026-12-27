@@ -11452,6 +11452,67 @@ const LINES_NEXT: &str = "KR_UNUSED static inline bool kr_lines_next(KrStrView s
 }
 ";
 
+/// Counts the lines of a text without looking for each one, which would take a call for every line. There is one line for each
+/// `\n`, and one more if something comes after the last `\n`.
+const LINES_LEN: &str = "/* The number of line breaks in eight bytes. */
+KR_UNUSED static inline size_t kr_breaks_in_8(uint64_t bytes) {
+    const uint64_t low = 0x7F7F7F7F7F7F7F7Fu, one = 0x0101010101010101u;
+    bytes ^= one * '\\n';
+    uint64_t others = ((bytes & low) + low) | bytes | low; /* all bits, but not the highest one of a line break */
+    return (size_t)(((~others >> 7) * one) >> 56);
+}
+KR_UNUSED KR_NOINLINE static size_t kr_lines_len(KrStrView s) {
+    typedef uint8_t Sixteen __attribute__((vector_size(16)));
+    const uint8_t* p = s.ptr;
+    size_t len = s.len;
+    if (len == 0) return 0;
+    size_t n = p[len - 1u] != '\\n';
+    if (len < 4u) { /* up to 15 bytes go into one or two numbers, and it doesn't matter if a byte is put in twice */
+        uint64_t bytes = p[0] | (uint64_t)p[len / 2u] << (len / 2u * 8u) | (uint64_t)p[len - 1u] << ((len - 1u) * 8u);
+        return n + kr_breaks_in_8(bytes);
+    }
+    if (len < 8u) {
+        uint32_t first, last;
+        memcpy(&first, p, 4);
+        memcpy(&last, p + len - 4u, 4);
+        return n + kr_breaks_in_8(first | (uint64_t)last << ((len - 4u) * 8u));
+    }
+    if (len < 16u) {
+        uint64_t first, last;
+        memcpy(&first, p, 8);
+        memcpy(&last, p + len - 8u, 8);
+        return n + kr_breaks_in_8(first) + kr_breaks_in_8(last >> 8u >> ((15u - len) * 8u));
+    }
+    size_t left = len;
+    while (left > 0) { /* a byte of `sum` can count to 255 */
+        Sixteen sum = {0}, more = {0}, bytes, next;
+        for (size_t rounds = 0; left >= 32u && rounds < 126u; rounds++, p += 32, left -= 32u) { /* two sums are twice as fast */
+            memcpy(&bytes, p, 16);
+            memcpy(&next, p + 16, 16);
+            sum -= (Sixteen)(bytes == '\\n');
+            more -= (Sixteen)(next == '\\n');
+        }
+        sum += more; /* at most 252 */
+        for (size_t rounds = 0; left >= 16u && rounds < 2u; rounds++, p += 16, left -= 16u) {
+            memcpy(&bytes, p, 16);
+            sum -= (Sixteen)(bytes == '\\n');
+        }
+        if (left < 16u) { /* the last sixteen bytes again, but only what wasn't counted yet */
+            const Sixteen number = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+            memcpy(&bytes, s.ptr + len - 16u, 16);
+            sum -= (Sixteen)(bytes == '\\n') & (Sixteen)(number >= (uint8_t)(16u - left));
+            left = 0;
+        }
+        uint64_t half[2];
+        memcpy(half, &sum, 16);
+        const uint64_t even = 0x00FF00FF00FF00FFu;
+        uint64_t pairs = (half[0] & even) + (half[0] >> 8 & even) + (half[1] & even) + (half[1] >> 8 & even);
+        n += (size_t)((pairs * 0x0001000100010001u) >> 48);
+    }
+    return n;
+}
+";
+
 /// Counts the parts of a text or finds one of them, for `text.split(..).len()`, `text.lines()[0]` and so on.
 /// `clang -O3` can work for more than 20 minutes on a function with a few calls of these for fixed texts, if it is allowed to
 /// put their loops into it. So it isn't.
@@ -11460,6 +11521,9 @@ fn parts_helper(of_lines: bool, counts: bool) -> String {
         true => ("lines", "", "kr_lines_next(s, &pos, &part)"),
         false => ("split", ", KrStrView separator", "kr_split_part(s, separator, &pos, &part)"),
     };
+    if of_lines && counts {
+        return LINES_LEN.to_string();
+    }
     let start = "    size_t pos = 0, n = 0;\n    KrStrView part = {NULL, 0};\n";
     if counts {
         return format!(

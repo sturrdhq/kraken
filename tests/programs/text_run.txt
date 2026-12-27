@@ -794,3 +794,45 @@ fn main() {
 //> 2
 //> 2 1
 //> not a number: x
+
+=== lines().len() counts the same lines as a loop, for every length and many line breaks
+fn slowly(t: &str) -> usize {
+    let mut n = 0usize
+    for line in t.lines() { n += 1 }
+    return n
+}
+
+fn check(t: &str) -> int { return t.lines().len() == slowly(t) ? 0 : 1 }
+
+fn main() {
+    let mut wrong = 0
+    let mut seed = 7u64
+    // Ê has the byte 8A, which is a line break with one more bit.
+    let pieces = ["\n", "a", "\r\n", "Ê", "\t", "\n\n", "é", " "]
+    for size in 0..90 {
+        for every in 1..9 {
+            let mut t = str("")
+            for i in 0..size {
+                seed = seed
+                    .wrapping_mul(6364136223846793005u64)
+                    .wrapping_add(1442695040888963407u64)
+                t.push_str(pieces[((seed >> 33u64) as int) % every])
+            }
+            wrong += check(&t)
+        }
+    }
+    let mut breaks = str("")
+    for i in 0..9000 {
+        breaks.push('\n')
+        if i % 251 < 2 || i > 8980 { wrong += check(&breaks) }
+    }
+    print(
+        wrong,
+        breaks.lines().len(),
+        "".lines().len(),
+        "\n".lines().len(),
+        "a".lines().len(),
+        "a\nb\n".lines().len(),
+    )
+}
+//> 0 9000 0 1 1 2
