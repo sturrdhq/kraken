@@ -87,9 +87,7 @@ fn id(folder: &Path) -> Option<(u64, u64)> {
 
 /// Reads the `kraken.toml` of a library and checks its files.
 fn open(word: &str, folder: PathBuf, by: Option<&Library>) -> Result<(Library, Vec<Dependency>), Problem> {
-    if fs::symlink_metadata(folder.join(manifest::FILE)).is_ok_and(|about| about.is_symlink()) {
-        return Err(is_a_link(&folder.join(manifest::FILE)));
-    }
+    no_link(&folder.join(manifest::FILE))?;
     let main = folder.join(SOURCES).join("main.kr");
     let is_program = fs::symlink_metadata(&main).is_ok();
     let manifest = manifest::load_library(folder.clone(), word).map_err(|problem| {
@@ -131,10 +129,9 @@ const MAX_BYTES: u64 = 20_000_000;
 /// mistakes first.
 pub fn check(library: &Manifest) -> Result<(), Problem> {
     let sources = library.root.join(SOURCES);
+    no_link(&library.root.join(manifest::FILE))?;
+    no_link(&sources)?;
     let about = fs::symlink_metadata(&sources);
-    if about.as_ref().is_ok_and(|about| about.is_symlink()) {
-        return Err(is_a_link(&sources));
-    }
     if !about.is_ok_and(|about| about.is_dir()) {
         let message = format!("the library `{}` has no folder `{SOURCES}`", library.name);
         return Err(problem("library-files", &library.root.join(manifest::FILE), message));
@@ -227,6 +224,11 @@ fn refuse_c(root: &Path, file: PathBuf) -> Result<(), Problem> {
 fn is_a_program(root: &Path, main: &Path) -> Problem {
     let message = format!("`{}` is a program and not a library, because it has a `main.kr`", root.display());
     problem("library-files", main, message)
+}
+
+fn no_link(path: &Path) -> Result<(), Problem> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|about| about.is_symlink());
+    if is_link { Err(is_a_link(path)) } else { Ok(()) }
 }
 
 fn is_a_link(path: &Path) -> Problem {

@@ -208,6 +208,39 @@ pub fn make() -> Color { return Color(n: 1) }
 $ shop run
 Color(n: 1)
 
+=== a_function_called_main_in_a_library
+--- shop/kraken.toml
+program shop
+[dependencies]
+colors = { path = "../colors" }
+--- shop/src/main.kr
+import "colors"
+import "colors/tools"
+fn main() { print(colors.red().r, tools.twice()) }
+--- colors/kraken.toml
+library colors
+--- colors/src/a.kr
+fn main() { print(red().r) }
+--- colors/src/c.kr
+pub struct Color { pub r: int }
+pub fn red() -> Color { return Color(r: 31) }
+--- colors/src/tools/t.kr
+import "colors"
+pub fn twice() -> int { return colors.red().r * 2 }
+fn main() { print(twice()) }
+$ shop run
+31 62
+$ colors check
+ok: src (1 struct, 0 enums, 4 functions)
+$ colors check src/a.kr
+ok: src/a.kr (1 struct, 0 enums, 2 functions)
+$ colors lint
+3 files checked, no problems
+$ colors run src/a.kr
+31
+$ colors run src/tools/t.kr
+62
+
 === a_program_that_shows_the_library
 --- colors/kraken.toml
 library colors
