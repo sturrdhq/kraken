@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::ask::MARK;
-use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
+use super::compare::{CError, CPart, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
 use crate::ast::fmt_type;
 use crate::span::Diagnostic;
 use crate::types::{CLayout, CPlace, MAX_ARRAY_BYTES, Type};
@@ -37,6 +37,7 @@ const BY_HAND: &str = "read it with a small C function, in a file that `sources`
 const MOST_ALIGN: usize = 16;
 
 /// What `__builtin_classify_type` says about a `struct` and a `union`.
+const POINTER: usize = 5;
 const STRUCT: usize = 12;
 const UNION: usize = 13;
 
@@ -156,20 +157,32 @@ impl OneStruct<'_> {
         }
     }
 
-    /// The condition in C that is true as long as the struct has this layout, and fields of these types. For a struct of
-    /// another file, only the types of numbers are compared, because the headers here can have other names for the rest.
+    /// The condition in C that is true as long as the struct has this layout, and fields of these types.
     pub fn is_same(&self, i: usize, layout: &CLayout, guesses: &Guesses, all: &[OneStruct]) -> String {
         let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
         for ((name, ty, _), place) in self.fields.iter().zip(&layout.fields) {
-            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {}", place.at).unwrap();
-            let mut item = ty;
-            while let Type::Array(inner, _) = item {
-                item = inner;
-            }
-            if self.used_as.is_none() || matches!(item, Type::Int(_) | Type::Float(_) | Type::Bool) {
-                let types = guesses.types_of_field(ty, all).concat();
-                let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
-                write!(check, " && ({})", types.collect::<Vec<_>>().join(" || ")).unwrap();
+            let types = guesses.types_of_field(ty, all).concat();
+            let types = types.iter().map(|ty| is_type(&format!("((kr_struct_{i} *)0)->{name}"), ty));
+            let types = types.collect::<Vec<_>>().join(" || ");
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {name}) == {} && ({types})", place.at).unwrap();
+        }
+        check
+    }
+
+    /// The same for a struct of another file. The headers here can have other names for the structs in it and behind its
+    /// pointers. So this goes through everything that is in it, and a pointer only has to be some pointer.
+    pub fn is_same_elsewhere(&self, i: usize, layout: &CLayout, guesses: &Guesses) -> String {
+        let mut check = format!("sizeof(kr_struct_{i}) == {} && _Alignof(kr_struct_{i}) == {}", layout.size, layout.align);
+        for CPart { path, ty, at, size } in &self.parts {
+            let field = format!("((kr_struct_{i} *)0)->{path}");
+            write!(check, " && __builtin_offsetof(kr_struct_{i}, {path}) == {at} && sizeof({field}) == {size}").unwrap();
+            if ty.is_c_pointer() {
+                // For C, a list is also a pointer here, but nothing can be turned into a list.
+                write!(check, " && __builtin_classify_type((__typeof__({field}))0) == {POINTER}").unwrap();
+            } else if matches!(ty, Type::Int(_) | Type::Float(_) | Type::Bool) {
+                let types = guesses.types_of_field(ty, &[]).concat();
+                let types = types.iter().map(|ty| is_type(&field, ty)).collect::<Vec<_>>().join(" || ");
+                write!(check, " && ({types})").unwrap();
             }
         }
         check

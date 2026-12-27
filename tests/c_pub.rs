@@ -167,6 +167,10 @@ fn another_struct_with_the_same_name() {
         ("type", "float w; float h; char name[4]; struct box *next;", "w"),
         ("field", "int width; float h; char name[4]; struct box *next;", "width"),
         ("order", "float h; int w; char name[4]; struct box *next;", "w"),
+        ("number", "int w; float h; char name[4]; long long next;", "w"),
+        ("list", "int w; float h; char name[4]; char next[8];", "w"),
+        ("items", "int w; float h; short name[2]; struct box *next;", "w"),
+        ("one", "int w; float h; int name; struct box *next;", "w"),
     ];
     let check = |(name, fields, first): (&str, &str, &str)| {
         let header = format!("struct box {{ {fields} }}; static inline int width(struct box *b) {{ return b->{first}; }}\n");
@@ -176,6 +180,38 @@ fn another_struct_with_the_same_name() {
         assert_eq!(error.matches("error: ").count(), 1, "{name}: {error}");
     };
     thread::scope(|scope| headers.map(|header| scope.spawn(move || check(header))).map(|check| check.join().expect("right")));
+}
+
+/// The structs inside of the struct are compared too, also if they have another name in the other header.
+#[test]
+fn another_struct_inside_of_the_struct() {
+    let a = "extern \"C\" from \"a.h\" {\n    pub struct ends { n: i64, last: i32 }\n    pub struct box { w: i32, one: ends, more: [ends; 2] }\n}\n";
+    let header = |ends: &str, name: &str| {
+        format!(
+            "struct {name} {{ {ends} }}; struct box {{ int w; struct {name} one, more[2]; }};
+static inline int width(struct box *b) {{ return b->w; }}\n"
+        )
+    };
+    let main = "import \"a\"\nimport \"b\"\n\nfn main() {\n    let end = a.ends(n: 1, last: 2)\n    let mut x = a.box(w: 4, one: end.copy(), more: [end.copy(), end])\n    print(b.width(&mut x))\n}\n";
+    let check = |(name, here, is_same): (&str, String, bool)| {
+        let project = Project::with_boxes(name, main, WIDTH, &here);
+        fs::write(project.0.join("a.kr"), a).expect("a new file");
+        fs::write(project.0.join("a.h"), header("long long n; int last;", "ends")).expect("a new file");
+        if is_same {
+            return assert_eq!(project.run(&["run", "main.kr"]), "4\n", "{name}");
+        }
+        let error = String::from_utf8_lossy(&project.kraken(&["build", "main.kr"]).stderr).into_owned();
+        assert!(error.starts_with("error: `box` in \"b.h\" isn't the same as in \"a.h\"\n --> b.kr:4:26"), "{name}: {error}");
+    };
+    let cases = [
+        ("inside_same", header("long long n; int last;", "ends"), true),
+        ("inside_name", header("long long n; int last;", "other"), true),
+        ("inside_pointer", header("const char *n; int last;", "ends"), false),
+        ("inside_type", header("double n; int last;", "ends"), false),
+        ("inside_field", header("long long m; int last;", "ends"), false),
+        ("inside_other", header("const char *n; int last;", "other"), false),
+    ];
+    thread::scope(|scope| cases.map(|case| scope.spawn(|| check(case))).map(|check| check.join().expect("right")));
 }
 
 /// The messages about a declaration write a struct of another file as this file does.
