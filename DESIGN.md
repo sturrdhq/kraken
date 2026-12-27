@@ -824,7 +824,7 @@ fn main() {
 | `Shape.Empty` | `{"type":"Empty"}` |
 
 - **Reading takes both forms for every enum.** `"Red"` is the same as `{"type":"Red"}`. So a program can still read what it stored before a variant got its first value.
-- **`type` can stand anywhere** in the object. It is a little faster to read if it is the first member, which is where `stringify` writes it.
+- **`type` can stand anywhere** in the object. `stringify` writes it first, and then it is read in one go. Anywhere else, reading looks for it first, which takes about half as long again.
 - **Everything else is as in a struct**: a missing value is only right for a `T?`, other members are skipped, and the same name twice is an error. So is a name that no variant has: `shapes[2].type: expected `Circle`, `Num`, `Pair` or `Empty`, found "Line"`.
 - **Another name for a variant** goes into `fields()`, as for a struct (see below): `"Circle": [Field.Name("circle")]`. A variant can't have the other flags, and the values inside of one always have their own names.
 - **A value called `type`** can't be in a variant, because that name is taken. The error comes when the program is compiled. For any other form, such as `kind` instead of `type`, an enum can have its own `encode` and `decode`.
