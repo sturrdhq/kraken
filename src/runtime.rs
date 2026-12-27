@@ -615,22 +615,27 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
  *
  * A thread allocates from its own lists and frees to its own lists, without a
  * lock, even when another thread allocated the block. After each batch of
- * frees, the thread keeps the newest batch and moves any older blocks to
- * `kr_shared`, so a list never holds more than two batches. When a list is
- * empty, the thread takes blocks from `kr_shared` before it uses new memory. So
- * a thread that only frees supplies the threads that allocate, and memory stops
- * growing.
+ * frees, the thread keeps the newest batch and moves any older blocks to its
+ * place in `kr_places`, so a list never holds more than two batches. When a list
+ * is empty, the thread takes blocks from its own place, then from ended threads,
+ * then from the places of others, and only then uses new memory. So a thread
+ * that only frees supplies the threads that allocate, and memory stops growing.
+ *
+ * With one place for all threads, most blocks came back to another thread than
+ * the one that freed them. Each processor then waited for memory in the cache of
+ * another one, and building trees on 8 threads took twice the cycles.
  *
  * On one thread, blocks still come back in the reverse of the order they were
  * freed. This matters for speed: data that is dropped and built again keeps its
  * neighbours close together in memory.
  *
  * A thread that ends gives everything it holds to `kr_shared` and
- * `kr_slab_rests`.
+ * `kr_slab_rests`. The lists in its place stay there.
  *
  * A free block stores the next free block in its first word. The first block of
- * a list in `kr_shared` stores the next list in its second word. The smallest
- * block is 16 bytes, so both fit.
+ * a list in `kr_shared` or in a place stores the next older list in its second
+ * word. In a place, the second block of a list stores the next newer list in its
+ * second word. The smallest block is 16 bytes, so both fit.
  */
 
 #define KR_SMALL_MAX ((size_t)512)
@@ -654,15 +659,32 @@ typedef struct KrAllocState {
     uint8_t* slab_cur; /* new memory */
     size_t slab_rem;
     size_t slab_next;
-    bool registered;
+    struct KrPlace* place; /* NULL until the thread needs one */
 } KrAllocState;
 
+/* Lists that a thread doesn't need now. Threads share a place if there are more
+ * than KR_PLACES of them. */
+typedef struct KrPlace {
+    _Alignas(128) pthread_mutex_t lock;
+    unsigned threads; /* how many use it, guarded by `kr_slab_rests_lock` */
+    bool set_up;      /* whether `lock` is, guarded in the same way */
+    /* Lists of two blocks up to one batch and one block. The link from the oldest
+     * list to an older one is not cleared, and nothing follows it. */
+    void* newest[KR_CLASSES];
+    void* oldest[KR_CLASSES];
+} KrPlace;
+
+#define KR_PLACES 32u
+#define KR_ENDED ((size_t)1 << KR_PLACES)
+
+/* Blocks from ended threads. */
 typedef struct KrSharedClass {
     _Alignas(128) pthread_mutex_t lock;
-    void* lists;         /* lists of at most one batch each, newest first */
-    void* loose;         /* blocks from ended threads, less than one batch */
+    void* lists;         /* lists of one batch each, newest first */
+    void* loose;         /* less than one batch */
     size_t loose_len;
-    atomic_size_t ready; /* lists available, read without the lock as a hint */
+    atomic_size_t ready; /* a bit for each place with lists of this size, and
+                          * KR_ENDED. Read without a lock as a hint */
 } KrSharedClass;
 
 /* The unused end of a slab whose thread has ended. */
@@ -677,6 +699,7 @@ KR_THREAD_DATA(KrAllocState, kr_tls_here, &kr_tls)
 #else
 #define kr_tls_here() (&kr_tls)
 #endif
+static KrPlace kr_places[KR_PLACES];
 static KrSharedClass kr_shared[KR_CLASSES] = {
     [0 ... KR_CLASSES - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER }
 };
@@ -706,19 +729,43 @@ KR_UNUSED static void kr_unlock(pthread_mutex_t* m) {
     if (pthread_mutex_unlock(m) != 0) kr_fatal("could not unlock the allocator");
 }
 
-/* The caller holds the lock. */
-KR_UNUSED static void kr_shared_add_ready(KrSharedClass* sh, size_t n) {
-    size_t now = atomic_load_explicit(&sh->ready, memory_order_relaxed);
-    atomic_store_explicit(&sh->ready, now + n, memory_order_relaxed);
+/* The caller holds the lock of the blocks that `bit` stands for. A thread that
+ * sees the bit also sees that the lock of the place is set up. */
+KR_UNUSED static void kr_ready_set(size_t c, size_t bit, bool ready) {
+    if (ready) atomic_fetch_or_explicit(&kr_shared[c].ready, bit, memory_order_release);
+    else atomic_fetch_and_explicit(&kr_shared[c].ready, ~bit, memory_order_release);
 }
 
-KR_UNUSED static void kr_shared_push(size_t c, void* list) {
-    KrSharedClass* sh = &kr_shared[c];
-    kr_lock(&sh->lock);
-    kr_block_set_word(list, 1, sh->lists);
-    sh->lists = list;
-    kr_shared_add_ready(sh, 1u);
-    kr_unlock(&sh->lock);
+KR_UNUSED static void kr_place_push(KrPlace* p, size_t c, void* list) {
+    kr_lock(&p->lock);
+    void* older = p->newest[c];
+    kr_block_set_word(list, 1, older);
+    p->newest[c] = list;
+    if (older != NULL) {
+        kr_block_set_word(kr_block_word(older, 0), 1, list);
+    } else {
+        p->oldest[c] = list;
+        kr_ready_set(c, (size_t)1 << (p - kr_places), true);
+    }
+    kr_unlock(&p->lock);
+}
+
+/* A thread takes the newest list from its own place. From the place of another
+ * thread it takes the oldest one, because that thread needs its newest ones next. */
+KR_UNUSED static void* kr_place_pop(KrPlace* p, size_t c, bool own) {
+    kr_lock(&p->lock);
+    void* list = own ? p->newest[c] : p->oldest[c];
+    if (list != NULL && p->newest[c] == p->oldest[c]) {
+        p->newest[c] = NULL;
+        p->oldest[c] = NULL;
+        kr_ready_set(c, (size_t)1 << (p - kr_places), false);
+    } else if (list != NULL && own) {
+        p->newest[c] = kr_block_word(list, 1);
+    } else if (list != NULL) {
+        p->oldest[c] = kr_block_word(kr_block_word(list, 0), 1);
+    }
+    kr_unlock(&p->lock);
+    return list;
 }
 
 /* Joins the blocks of ended threads into full batches, so that many short
@@ -726,7 +773,7 @@ KR_UNUSED static void kr_shared_push(size_t c, void* list) {
 KR_UNUSED static void kr_shared_push_loose(size_t c, void* list) {
     KrSharedClass* sh = &kr_shared[c];
     kr_lock(&sh->lock);
-    if (sh->loose == NULL && list != NULL) kr_shared_add_ready(sh, 1u);
+    if (list != NULL) kr_ready_set(c, KR_ENDED, true);
     while (list != NULL) {
         void* next = kr_block_word(list, 0);
         kr_block_set_word(list, 0, sh->loose);
@@ -737,17 +784,14 @@ KR_UNUSED static void kr_shared_push_loose(size_t c, void* list) {
             sh->lists = sh->loose;
             sh->loose = NULL;
             sh->loose_len = 0;
-            if (next != NULL) kr_shared_add_ready(sh, 1u);
         }
         list = next;
     }
     kr_unlock(&sh->lock);
 }
 
-/* Returns a list of at most one batch, or NULL if there are none. */
-KR_UNUSED static void* kr_shared_pop(size_t c) {
+KR_UNUSED static void* kr_ended_pop(size_t c) {
     KrSharedClass* sh = &kr_shared[c];
-    if (atomic_load_explicit(&sh->ready, memory_order_relaxed) == 0) return NULL;
     kr_lock(&sh->lock);
     void* list = sh->lists;
     if (list != NULL) {
@@ -757,9 +801,38 @@ KR_UNUSED static void* kr_shared_pop(size_t c) {
         sh->loose = NULL;
         sh->loose_len = 0;
     }
-    if (list != NULL) kr_shared_add_ready(sh, (size_t)-1);
+    if (sh->lists == NULL && sh->loose == NULL) kr_ready_set(c, KR_ENDED, false);
     kr_unlock(&sh->lock);
     return list;
+}
+
+/* Returns a list, or NULL if there are none. */
+KR_UNUSED static void* kr_shared_pop(KrPlace* own, size_t c) {
+    size_t ready = atomic_load_explicit(&kr_shared[c].ready, memory_order_acquire);
+    if (ready == 0) return NULL;
+    size_t at = (size_t)(own - kr_places);
+    void* list = NULL;
+    if ((ready >> at & 1u) != 0) list = kr_place_pop(own, c, true);
+    if (list == NULL && (ready & KR_ENDED) != 0) list = kr_ended_pop(c);
+    for (size_t i = 1; i < KR_PLACES && list == NULL; i++) {
+        size_t other = (at + i) % KR_PLACES;
+        if ((ready >> other & 1u) != 0) list = kr_place_pop(&kr_places[other], c, false);
+    }
+    return list;
+}
+
+/* Returns the first place that the fewest threads use. */
+KR_UNUSED static KrPlace* kr_place_find(void) {
+    kr_lock(&kr_slab_rests_lock);
+    KrPlace* p = &kr_places[0];
+    for (size_t i = 1; i < KR_PLACES && p->threads > 0; i++) {
+        if (kr_places[i].threads < p->threads) p = &kr_places[i];
+    }
+    p->threads++;
+    if (!p->set_up && pthread_mutex_init(&p->lock, NULL) != 0) kr_fatal("could not set up the allocator");
+    p->set_up = true;
+    kr_unlock(&kr_slab_rests_lock);
+    return p;
 }
 
 /* Runs when a thread ends. The state is left as if the thread had never
@@ -781,6 +854,12 @@ KR_UNUSED static void kr_thread_exit(void* arg) {
         kr_block_set_word(st->slab_cur, 0, NULL);
         kr_shared_push_loose(rem >> 4, st->slab_cur);
     }
+    /* The lists in the place stay there, for others and for the next thread. */
+    if (st->place != NULL) {
+        kr_lock(&kr_slab_rests_lock);
+        st->place->threads--;
+        kr_unlock(&kr_slab_rests_lock);
+    }
     memset(st, 0, sizeof(*st));
 }
 
@@ -791,7 +870,7 @@ KR_UNUSED static void kr_thread_exit(void* arg) {
 extern void _tlv_atexit(void (*func)(void*), void* arg);
 
 KR_UNUSED static void kr_thread_register(KrAllocState* st) {
-    st->registered = true;
+    st->place = kr_place_find();
     _tlv_atexit(kr_thread_exit, st);
 }
 #else
@@ -805,7 +884,7 @@ KR_UNUSED static void kr_thread_key_init(void) {
 }
 
 KR_UNUSED static void kr_thread_register(KrAllocState* st) {
-    st->registered = true;
+    st->place = kr_place_find();
     if (pthread_once(&kr_thread_key_once, kr_thread_key_init) != 0 ||
         pthread_setspecific(kr_thread_key, st) != 0) {
         kr_fatal("could not set up the allocator");
@@ -815,7 +894,7 @@ KR_UNUSED static void kr_thread_register(KrAllocState* st) {
 
 /* Runs once per batch of frees, and on the first free of this size. */
 KR_UNUSED KR_NOINLINE static void kr_free_slow(KrAllocState* st, void* ptr, size_t c) {
-    if (!st->registered) kr_thread_register(st);
+    if (st->place == NULL) kr_thread_register(st);
     KrClass* cl = &st->cls[c];
     size_t batch = kr_batch_len(c);
     /* Find the last block of the newest batch. With no allocations since the
@@ -828,9 +907,10 @@ KR_UNUSED KR_NOINLINE static void kr_free_slow(KrAllocState* st, void* ptr, size
         }
     }
     void* older = last != NULL ? kr_block_word(last, 0) : NULL;
-    if (older != NULL) {
+    /* A list in a place needs two blocks, so a single one stays here. */
+    if (older != NULL && kr_block_word(older, 0) != NULL) {
         kr_block_set_word(last, 0, NULL);
-        kr_shared_push(c, older);
+        kr_place_push(st->place, c, older);
     }
     kr_block_set_word(ptr, 0, cl->head);
     cl->head = ptr;
@@ -876,9 +956,9 @@ KR_UNUSED static void kr_new_slab(KrAllocState* st) {
 
 /* The thread's list is empty. Uses a shared batch, or else new memory. */
 KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
-    if (!st->registered) kr_thread_register(st);
+    if (st->place == NULL) kr_thread_register(st);
     KrClass* cl = &st->cls[c];
-    void* list = kr_shared_pop(c);
+    void* list = kr_shared_pop(st->place, c);
     if (list != NULL) {
         cl->head = kr_block_word(list, 0);
         return list;
@@ -2671,7 +2751,7 @@ mod tests {
         let dir = TempDir::new("clash");
         for release in [true, false] {
             let bin = dir.0.join(format!("clash_{release}"));
-            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default(), None).unwrap();
+            crate::codegen_c::compile_c(&source, &bin, release, true, &crate::c_code::CParts::default(), &crate::cpu::Cpu::default(), None).unwrap();
             let got = run_crash(&bin, &["clash"], 8192);
             assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "release: {release}");
         }
@@ -2842,7 +2922,7 @@ fn main() {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
                         let tests = [
-                            "order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
+                            "order", "own", "crowd", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits",
                             "large", "large-last", "large-sizes", "large-direct", "large-once", "large-turn", "large-behind", "large-again", "large-zeros",
                         ];
                         for test in tests {
