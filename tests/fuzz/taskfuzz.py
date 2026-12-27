@@ -1,8 +1,8 @@
 r"""Random functions in Kraken and the same ones in Rust, about what tasks and closures take, give back and close.
 
 A function has files, a user with two files, an optional and a list. It gives them away, gives them back, changes them and points at
-them: in branches, in loops, in tasks inside of tasks, and in closures that run twice. Some functions have a mistake, such as using what a
-task has taken. Every second program has tasks that crash.
+them: in branches, in loops, in tasks inside of tasks, in closures that run twice, and in `catch_panic`. Some functions have a mistake, such
+as using what a task has taken, or changing something in `catch_panic`. Every second program has tasks and closures that crash.
 
 - What rustc refuses, Kraken has to refuse as well, and the other way around.
 - What both take has to run cleanly with the address checker, and as a release build. In all of them the same files are seen and closed.
@@ -38,11 +38,12 @@ fn crash(k: int) {
 }
 '''
 RUST = r'''#![allow(warnings)]
-use std::sync::{atomic::{AtomicI64, Ordering::SeqCst}, mpsc};
+use std::{panic::{catch_unwind, UnwindSafe}, sync::{atomic::{AtomicI64, Ordering::SeqCst}, mpsc}};
 static LEFT: AtomicI64 = AtomicI64::new(0);
 struct End;
 impl Drop for End { fn drop(&mut self) { LEFT.fetch_sub(1, SeqCst); } }
 struct Task<T>(mpsc::Receiver<T>);
+impl<T> UnwindSafe for Task<T> {}
 impl<T> Task<T> { fn wait(self) -> T { self.0.recv().unwrap() } }
 fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T> {
     LEFT.fetch_add(1, SeqCst);
@@ -72,12 +73,13 @@ root = lambda place: place.split('.')[0]
 
 
 class Function:
-    """Writes one function in both languages. `gone` has the places that were given away, so that most functions are right."""
+    """Writes one function in both languages. `gone` has the places that were given away, so that most functions are right. In
+    `catch_panic`, `fixed` has the variables outside, and only what it `gave` away can change."""
 
     def __init__(self, r, number, crashes):
         self.r, self.number, self.crashes = r, number, crashes
         self.kraken, self.rust, self.files, self.names = [], [], 0, 0
-        self.gone, self.dead, self.held, self.used, self.points = set(), set(), set(), set(), {}
+        self.gone, self.dead, self.held, self.used, self.fixed, self.gave, self.points = set(), set(), set(), set(), set(), set(), {}
         self.wild = r.choice([0, 0, .04, .1])   # how often it takes any place, also one that is gone
         self.write(0, f'fn go_{number}(k: int) {{', f'fn go_{number}(k: i64) {{')
         known = []
@@ -100,25 +102,29 @@ class Function:
 
     def is_gone(self, place): return place in self.gone or root(place) in self.gone or any(g.startswith(place + '.') for g in self.gone)
 
+    def is_fixed(self, place): return root(place) in self.fixed and not any((g + '.').startswith(place + '.') or (place + '.').startswith(g + '.') for g in self.gave)
+
     def pick(self, places, use):
-        """One of the places that can be used like this: look, give or back. None if there is none."""
+        """One of the places that can be used like this: look, change, give or back. None if there is none."""
         def fits(p):
+            if use in ('change', 'back') and self.is_fixed(p): return False
             if use == 'back': return p not in self.dead and root(p) not in self.dead and (root(p) == p or root(p) not in self.gone)
-            return not self.is_gone(p) and (use == 'look' or root(p) not in self.held)
+            return not self.is_gone(p) and (use != 'give' or root(p) not in self.held)
         found = places if self.r.random() < self.wild else [p for p in places if fits(p)]
         return self.r.choice(found) if found else None
 
     def did(self, place, use):
         self.used.add(place)
         if use != 'look': self.gone |= {p for p, to in self.points.items() if root(to) == root(place)}
-        if use == 'give': self.gone.add(place)
+        if use == 'give': self.gone.add(place); self.gave.add(place)
         if use == 'back': self.gone = {g for g in self.gone if g != place and not g.startswith(place + '.')}
 
     def inside(self, depth, known, more, count, in_loop, where, kind, gives=False):
-        """Writes a part with `{ .. }` around it: a branch, a loop, a closure that runs twice, or a task."""
-        before, dead, held, used, names = set(self.gone), self.dead, self.held, self.used, {n for n, _ in known}
+        """Writes a part with `{ .. }` around it: a branch, a loop, a closure that runs twice, a task, or `catch_panic`."""
+        before, dead, held, used, fixed, gave, names = set(self.gone), self.dead, self.held, self.used, self.fixed, self.gave, {n for n, _ in known}
         self.used = set()
-        if kind == 'task': self.dead, self.held = set(self.gone), set()
+        if kind == 'task': self.dead, self.held, self.fixed, self.gave = set(self.gone), set(), set(), set()
+        if kind == 'catch': self.fixed, self.gave = names, set()
         if kind == 'closure': self.held = names
         self.block(depth, known, more, count, in_loop, where, gives)
         for place in sorted(self.gone - before) if kind in ('loop', 'closure') else []:
@@ -127,7 +133,9 @@ class Function:
             if of in ('file', 'user', 'optional', 'list') and (root(place) == place or root(place) not in self.gone) and self.r.random() >= self.wild * 2:
                 new = self.new('file' if '.' in place else of); self.write(depth, f'{place} = {new[0]}', f'{place} = {new[1]};'); self.did(place, 'back')
         after, mine = {p for p in self.gone if root(p) in names}, {p for p in self.used if root(p) in names}
-        self.dead, self.held, self.used, self.gone = dead, held, used | mine, before | (mine if kind == 'task' else after)
+        given = mine if kind == 'task' else {p for p in self.gave if root(p) in names}
+        if kind in ('task', 'catch'): self.fixed, self.gave = fixed, gave | given; after |= given
+        self.dead, self.held, self.used, self.gone = dead, held, used | mine, before | (given if kind == 'task' else after)
         return before, after
 
     def block(self, depth, known, more, count, in_loop, where, gives=False):
@@ -144,10 +152,11 @@ class Function:
         r = self.r; files = self.files_of(known); of = lambda *kinds: [n for n, kind in known if kind in kinds]
         what = ['give'] * 3 + ['look'] * 3 + ['back'] * 3 + ['move', 'point'] + ['user'] * 2 * bool(of('user')) + ['optional'] * 2 * bool(of('optional'))
         what += ['list'] * 3 * bool(of('list')) + ['through'] * 2 * bool(of('pointer')) + ['wait'] * 2 * bool(of('task', 'task of a file'))
-        if more: what += ['if'] * 3 + ['loop'] * 2 + ['task'] * 8 + ['task with a result'] * 3 + ['closure'] * 2 + ['if let'] * bool(of('optional'))
+        if more: what += ['if'] * 3 + ['loop'] * 2 + ['task'] * 8 + ['task with a result'] * 3 + ['closure'] * 2 + ['catch'] * 4 + ['catch with a result'] * 2 + ['if let'] * bool(of('optional'))
         if in_loop: what += ['break', 'continue']
-        if where in ('function', 'task'): what += ['return']
-        if where == 'task' and self.crashes: what += ['crash'] * 2
+        if where in ('function', 'task', 'catch'): what += ['return']
+        if where.startswith(('task', 'catch')) and self.crashes: what += ['crash'] * 2
+        leave = 'return' if where in ('function', 'task', 'catch') else 'break' if in_loop else None
         do = r.choice(what); cond = r.choice(['k == 0', 'k == 1', 'k < 2', 'k > 0']); size = r.randint(1, 3)
 
         if do in ('give', 'move', 'look', 'point', 'back'):
@@ -169,9 +178,8 @@ class Function:
             else: self.write(depth, f'drop_{short}({place})' if use == 'give' else f'look_user(&{place})')
             self.did(place, 'back' if use == 'none' else use)
         elif do == 'list':
-            use = r.choice(['push', 'pop', 'give', 'back', 'look']); place = self.pick(of('list'), use if use in ('give', 'back') else 'look')
+            use = r.choice(['push', 'pop', 'give', 'back', 'look']); place = self.pick(of('list'), use if use in ('give', 'back', 'look') else 'change')
             if not place: return
-            leave = 'return' if where in ('function', 'task') else 'break' if in_loop else None
             if use == 'pop' and not leave: return
             self.did(place, use if use in ('give', 'back') else 'look')
             if use == 'push':
@@ -208,6 +216,12 @@ class Function:
             # Waiting for a task gives it away, and a pointer could be to what the closure changes.
             mine = [(n, kind) for n, kind in known if kind not in ('task', 'task of a file', 'pointer')]
             self.write(depth, 'run(|| {', 'run(&mut || {'); self.inside(depth + 1, mine, more - 1, r.randint(1, 2), False, 'closure', 'closure'); self.write(depth, '})')
+        elif do == 'catch':
+            self.write(depth, 'sync.catch_panic(|| {', 'let _ = catch_unwind(|| {'); self.inside(depth + 1, known, more - 1, size, False, do, 'catch'); self.write(depth, '})')
+        elif do == 'catch with a result':
+            if not leave: return
+            to = self.name('x'); self.write(depth, f'let mut {to} = sync.catch_panic(|| {{', f'let Ok(mut {to}) = catch_unwind(|| {{')
+            self.inside(depth + 1, known, more - 1, size, False, do, 'catch', True); self.write(depth, f'}}) else {{ {leave} }}', f'}}) else {{ {leave} }};'); known.append((to, 'file'))
         elif do in ('task', 'task with a result'):
             # `wait()` would crash as well, so nobody waits in a program with crashes.
             gives = do != 'task'; waits = not self.crashes and r.random() < .5; keeps = r.random() < .5

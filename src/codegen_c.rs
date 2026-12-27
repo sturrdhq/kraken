@@ -820,7 +820,8 @@ impl<'a> CGenerator<'a> {
         let mut group_of = HashMap::new();
         let mut group = 0;
         for f in self.all_functions() {
-            group_of.insert(&f.name[..], group);
+            // A function that only C code can write goes into the file with the runtime.
+            group_of.insert(&f.name[..], if f.starts.is_some() { usize::MAX } else { group });
             group += usize::from(!f.with_next);
         }
         let mut own: HashSet<String> = self.all_functions().filter(|f| f.with_next).map(|f| f.name.clone()).collect();

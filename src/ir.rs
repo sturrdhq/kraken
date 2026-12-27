@@ -6263,7 +6263,7 @@ impl<'a> FnLowerer<'a> {
         let mut start = Self::empty(self.registry, self.key.clone(), name.clone(), &caught, &None);
         let (_, f) = ty.as_closure()?;
         for (i, ty) in std::iter::once(&ty).chain(&f.params).enumerate() {
-            let id = start.new_local(&format!("_{i}"), ty.clone());
+            let id = start.new_local(format!("_{i}"), ty.clone());
             start.params.push((id, format!("_{i}"), ty.clone()));
         }
         let mut args: Vec<LocalId> = start.params.iter().map(|(id, _, _)| *id).collect();

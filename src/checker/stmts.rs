@@ -1314,6 +1314,10 @@ impl<'a> FnChecker<'a> {
         if a.ty.is_error() || b.ty.is_error() {
             return ExprInfo::error();
         }
+        // At the end of a closure, this is a statement if a branch has no value. Then the closure gives nothing.
+        if self.gives_nothing_yet() && (a.ty == Type::Void) != (b.ty == Type::Void) {
+            return if a.ty == Type::Void { a } else { b };
+        }
 
         // `none` fits any optional type, whichever branch comes first.
         let is_none = |ty: &Type| matches!(ty, Type::Optional(inner) if **inner == Type::Unknown);

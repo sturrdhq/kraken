@@ -572,7 +572,7 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(format!("this closure can't store a pointer to {what} in its parameter"), span)
             .with_code("closure-stores")
             .with_note("what the parameter points at can still be used after the closure is gone".to_string())
-            .with_help(format!("store a copy, or do it in a loop instead of a closure"));
+            .with_help("store a copy, or do it in a loop instead of a closure");
         let _ = name;
         self.report(found);
     }
