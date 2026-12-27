@@ -10,7 +10,7 @@ use crate::ast::{CallArg, Expr, ExprKind, FnDecl, Item, Program, StmtKind, Unary
 use crate::span::Span;
 
 pub fn advice(program: &Program, analysis: &Analysis) -> Vec<Lint> {
-    if analysis.text_copies.is_empty() && analysis.text_args.iter().all(|arg| arg.given != GivenText::View) {
+    if analysis.text_copies.is_empty() && !analysis.text_args.iter().any(is_copied) {
         return Vec::new();
     }
     let mut args: HashMap<Span, Vec<&TextArg>> = HashMap::new();
@@ -118,7 +118,7 @@ impl<'a> Code<'a> {
         let params = function.params.iter().skip(usize::from(function.has_self));
         for (i, param) in params.enumerate() {
             let args: Vec<_> = all.iter().filter(|arg| arg.index == i).collect();
-            if args.iter().all(|arg| arg.given != GivenText::View) {
+            if !args.iter().any(|arg| is_copied(arg)) {
                 continue;
             }
             // Otherwise another file calls it, or it is used as a value. A new thread needs its own text, for example.
@@ -178,7 +178,7 @@ impl<'a> Code<'a> {
         let value = &args.iter().find(|other| other.value.span == arg.value)?.value;
         match arg.given {
             GivenText::Quoted => Some(None),
-            GivenText::Unknown => None,
+            GivenText::Pointer | GivenText::Unknown => None,
             GivenText::Own => {
                 use ExprKind::{Call, Field, Format, Ident, Index};
                 let is_short = matches!(value.kind, Ident(_) | Field { .. } | Index { .. } | Call { .. } | Format(_));
@@ -247,6 +247,10 @@ fn lint(message: String, span: Span) -> Lint {
         more: Vec::new(),
         unused: false,
     }
+}
+
+fn is_copied(arg: &TextArg) -> bool {
+    matches!(arg.given, GivenText::View | GivenText::Pointer)
 }
 
 fn has(outer: Span, inner: Span) -> bool {
@@ -390,6 +394,10 @@ mod tests {
             // A trait asks for a `str`.
             "trait Show {\n    fn show(&self, text: str)\n}\n\nstruct User {\n    name: str\n}\n\nimpl Show for User {\n    fn show(&self, text: str) { print(text) }\n}\n",
         ];
+        // A `&&str` doesn't fit a `&str`.
+        let pointer = "fn show(text: str) { print(text) }\n\nfn main() {\n    let name = \"a\"\n    show(&name)\n}\n";
+        let (after, others) = fixed(pointer);
+        assert_eq!((&after[..], others.len()), (pointer, 1), "{others:?}");
         for (i, program) in programs.iter().enumerate() {
             let program = format!("{program}\n{main}");
             let (after, others) = fixed(&program);

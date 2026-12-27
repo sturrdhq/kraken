@@ -1499,8 +1499,10 @@ pub enum GivenText {
     Quoted,
     /// A `str` that the caller gives away.
     Own,
-    /// A `&str`, so the text is copied.
+    /// A `&str` or a `&mut str`, so the text is copied.
     View,
+    /// A pointer to one of these. The text is copied too.
+    Pointer,
     Unknown,
 }
 
@@ -5428,8 +5430,10 @@ impl Walker {
                 GivenText::Quoted
             } else if *ty == own {
                 GivenText::Own
-            } else if *ty.target() == own {
+            } else if *ty == Ty::view() || *ty == Ty::reference(true, own.clone()) {
                 GivenText::View
+            } else if *ty.target() == own {
+                GivenText::Pointer
             } else {
                 GivenText::Unknown
             };
