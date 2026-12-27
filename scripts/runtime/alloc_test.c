@@ -522,6 +522,7 @@ static void large(void) {
     size_t kept = 0;
 #if defined(__APPLE__)
     for (size_t i = 0; i < KR_KEPT; i++) kept += kr_kept[i].ptr != NULL ? kr_kept[i].size : 0;
+    for (size_t i = 0; i < kr_last_count; i++) kept += kr_last[i].size;
     CHECK(kept > 0 && kept == kr_kept_bytes && kept <= KR_KEPT_BYTES, "large: %zu bytes are kept", kept);
 #endif
     long live = atomic_load(&mapped_live) - before;

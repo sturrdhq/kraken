@@ -863,7 +863,12 @@ typedef struct KrLarge {
 static pthread_mutex_t kr_kept_lock = PTHREAD_MUTEX_INITIALIZER;
 static KrLarge kr_kept[KR_KEPT]; /* The first `kr_kept_count` are in use. */
 static size_t kr_kept_count;
-static size_t kr_kept_bytes;
+/* The blocks freed last, the newest at the end. A program often needs the same few sizes again and again, for example a
+ * buffer for each request. Here they are found without a look at all the others. */
+#define KR_LAST 8u
+static KrLarge kr_last[KR_LAST];
+static size_t kr_last_count;
+static size_t kr_kept_bytes; /* in both arrays */
 
 /* The lock is only held for a moment. A thread that sleeps until then loses far more time, so it tries again first. */
 static void kr_kept_wait(void) {
@@ -898,7 +903,6 @@ static KrLarge kr_large_cut(KrLarge* k, size_t size) {
     KrLarge b = {k->ptr, k->size < size ? k->size : size};
     k->ptr += b.size;
     k->size -= b.size;
-    kr_kept_bytes -= b.size;
     if (k->size == 0) {
         *k = kr_kept[--kr_kept_count];
         kr_kept[kr_kept_count].ptr = NULL;
@@ -906,11 +910,13 @@ static KrLarge kr_large_cut(KrLarge* k, size_t size) {
     return b;
 }
 
-/* Keeps the block for the next large one, or gives it back to the system. Kept blocks that lie side by side become one. */
-static void kr_large_keep(KrLarge b) {
-    kr_kept_wait();
-    bool keep = b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size);
-    for (size_t i = 0; keep && i < kr_kept_count;) {
+/* Moves the oldest block out of `kr_last`. Kept blocks that lie side by side become one. If there is no place for it, the
+ * caller has to give it back to the system, otherwise the pointer is NULL. The caller holds the lock. */
+static KrLarge kr_large_settle(void) {
+    KrLarge b = kr_last[0];
+    kr_last_count--;
+    for (size_t i = 0; i < kr_last_count; i++) kr_last[i] = kr_last[i + 1u];
+    for (size_t i = 0; i < kr_kept_count;) {
         KrLarge* k = &kr_kept[i];
         bool before = k->ptr + k->size == b.ptr;
         if (!before && b.ptr + b.size != k->ptr) {
@@ -921,13 +927,33 @@ static void kr_large_keep(KrLarge b) {
         if (before) b.ptr = next.ptr;
         b.size += next.size;
     }
-    keep = keep && kr_kept_count < KR_KEPT;
-    if (keep) {
-        kr_kept[kr_kept_count++] = b;
+    if (kr_kept_count == KR_KEPT) {
+        kr_kept_bytes -= b.size;
+        return b;
+    }
+    kr_kept[kr_kept_count++] = b;
+    return (KrLarge){NULL, 0};
+}
+
+/* The same for all of them. */
+static void kr_large_settle_all(void) {
+    while (kr_last_count > 0) {
+        KrLarge b = kr_large_settle();
+        if (b.ptr != NULL) munmap(b.ptr, b.size);
+    }
+}
+
+/* Keeps the block for the next large one, or gives it back to the system. */
+static void kr_large_keep(KrLarge b) {
+    KrLarge away = b;
+    kr_kept_wait();
+    if (b.size <= KR_KEPT_BYTES - kr_kept_bytes && (b.size < KR_HUGE || kr_kept_bytes <= 3u * b.size)) {
+        away = kr_last_count == KR_LAST ? kr_large_settle() : (KrLarge){NULL, 0};
+        kr_last[kr_last_count++] = b;
         kr_kept_bytes += b.size;
     }
     kr_unlock(&kr_kept_lock);
-    if (!keep) munmap(b.ptr, b.size);
+    if (away.ptr != NULL) munmap(away.ptr, away.size);
 }
 
 /* Takes `size` bytes of the smallest kept block that has them. If there is none, it takes the largest that has at least
@@ -936,15 +962,26 @@ static KrLarge kr_large_take(size_t size, size_t least) {
     KrLarge* best = NULL;
     KrLarge b = {NULL, 0};
     kr_kept_wait();
-    for (size_t i = 0; i < kr_kept_count; i++) {
-        KrLarge* k = &kr_kept[i];
-        if (k->size < least) continue;
-        if (best == NULL || (best->size < size ? k->size > best->size
-                                               : k->size >= size && k->size < best->size)) {
-            best = k;
-        }
+    for (size_t i = kr_last_count; i > 0; i--) {
+        if (kr_last[i - 1u].size != size) continue;
+        b = kr_last[i - 1u];
+        kr_last_count--;
+        for (; i <= kr_last_count; i++) kr_last[i - 1u] = kr_last[i];
+        break;
     }
-    if (best != NULL) b = kr_large_cut(best, size);
+    if (b.ptr == NULL) {
+        kr_large_settle_all();
+        for (size_t i = 0; i < kr_kept_count; i++) {
+            KrLarge* k = &kr_kept[i];
+            if (k->size < least) continue;
+            if (best == NULL || (best->size < size ? k->size > best->size
+                                                   : k->size >= size && k->size < best->size)) {
+                best = k;
+            }
+        }
+        if (best != NULL) b = kr_large_cut(best, size);
+    }
+    kr_kept_bytes -= b.size;
     kr_unlock(&kr_kept_lock);
     return b;
 }
@@ -953,11 +990,13 @@ static KrLarge kr_large_take(size_t size, size_t least) {
 static size_t kr_large_behind(const uint8_t* end, size_t least, size_t most) {
     size_t got = 0;
     kr_kept_wait();
+    kr_large_settle_all();
     for (size_t i = 0; i < kr_kept_count; i++) {
         if (kr_kept[i].ptr != end) continue;
         if (kr_kept[i].size >= least) got = kr_large_cut(&kr_kept[i], most).size;
         break;
     }
+    kr_kept_bytes -= got;
     kr_unlock(&kr_kept_lock);
     return got;
 }
