@@ -10,7 +10,7 @@ use super::limits::{has_mistake, lacks_trait};
 use super::wording::built_in_methods;
 use super::*;
 use crate::names::{IN_MODULE, module_of, name_functions, name_in_trait, without_impls};
-use crate::types::{CODABLE, DEBUG, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
+use crate::types::{CODABLE, DEBUG, FROM, FROM_FN, HasTrait, ImplDef, Limit, STRING, TraitDef, TraitFn, version_name};
 use std::sync::Arc;
 
 /// What a limit is, for something else after the `:`.
@@ -147,6 +147,10 @@ impl<'p> ProgramChecker<'p> {
         if !self.traits.decls.get(t.name.name.as_str()).is_some_and(|known| std::ptr::eq(*known, t)) {
             return;
         }
+        if let Some(first) = t.type_params.first().filter(|_| !crate::names::is_std(&t.name.name)) {
+            self.report(Diagnostic::error("a trait can't have type parameters yet", first.span));
+        }
+        let of_trait = self.add_stand_ins(t.type_params.iter());
         for (i, f) in t.functions.iter().enumerate() {
             let name = &f.name;
             self.check_type_params(&f.type_params, &[]);
@@ -173,6 +177,7 @@ impl<'p> ProgramChecker<'p> {
             self.impossible = outer;
             added.iter().for_each(|name| self.registry.remove_stand_in(name));
         }
+        of_trait.iter().for_each(|name| self.registry.remove_stand_in(name));
     }
 
     /// Adds a stand-in for each of these type parameters that has none, and returns their names.
@@ -233,6 +238,11 @@ impl<'p> ProgramChecker<'p> {
             self.traits.lost.extend(names);
             return;
         }
+        if let Some(found) = self.useless_from(of_trait, &owner, i) {
+            self.report(found);
+            self.traits.lost.extend(names);
+            return;
+        }
         if let Some(first) = self.registry.impl_of(&owner, of_trait) {
             let first = first.span;
             let message = format!("there are two `impl {of_trait} for {owner}`");
@@ -254,7 +264,10 @@ impl<'p> ProgramChecker<'p> {
             let found = Diagnostic::error(message, extra)
                 .with_code("duplicate-impl")
                 .with_label(other, label)
-                .with_note("a type can have a trait only once in the whole program");
+                .with_note(match of_trait.starts_with(FROM) {
+                    true => "a type can have `From` only once for each type in brackets",
+                    false => "a type can have a trait only once in the whole program",
+                });
             self.report(found);
             return;
         }
@@ -335,6 +348,25 @@ impl<'p> ProgramChecker<'p> {
         self.traits.impls.push(i);
     }
 
+    /// The error for an `impl From[..]` that `try` would never use.
+    fn useless_from(&self, of_trait: &str, owner: &str, i: &ImplDecl) -> Option<Diagnostic> {
+        if !of_trait.starts_with(FROM) {
+            return None;
+        }
+        let of_owner = crate::names::from_trait(&TypeExpr { kind: TypeKind::Named(owner.to_string()), ..i.ty.clone() });
+        let (message, help) = if is_builtin_type(owner) {
+            let help = "with `fails str`, `try` takes the text of an error that has an `impl Debug`";
+            (format!("`{owner}` can't have the trait `From`"), (owner == "str").then_some(help))
+        } else if of_owner == *of_trait {
+            let help = "`try` gives an error on as it is if the function has the same one";
+            (format!("`impl {of_trait} for {owner}` would never be used"), Some(help))
+        } else {
+            return None;
+        };
+        let found = Diagnostic::error(message, i.head()).with_code("built-in-impl");
+        Some(found.with_some_help(help.map(str::to_string)))
+    }
+
     pub(super) fn trait_decl(&self, of_trait: &str) -> &'p TraitDecl {
         self.traits.decls[of_trait]
     }
@@ -360,6 +392,16 @@ impl<'p> ProgramChecker<'p> {
             self.report(found);
             return None;
         };
+        if !t.type_params.is_empty() {
+            // `names::open_traits` has replaced the ones that are right. The ones of the user are reported there.
+            if name == FROM {
+                let found = Diagnostic::error("the trait `From` needs one type in brackets", at)
+                    .with_code("type-argument-count")
+                    .with_help("write the type of the other error: `From[ParseError]`");
+                self.report(found);
+            }
+            return None;
+        }
         if matches!(written.behind_module().kind, TypeKind::Generic { .. }) {
             let found = Diagnostic::error(format!("the trait `{name}` has no type parameters"), at)
                 .with_code("type-argument-count");
@@ -757,6 +799,20 @@ impl<'a> FnChecker<'a> {
             return Ok(None);
         }
         self.of_impls(owner, name)
+    }
+
+    /// The function behind `AppError.from(error)` if the type has several. The argument says which one it is.
+    pub(super) fn from_for(&mut self, owner: &str, name: &Ident, args: &'a [CallArg]) -> Option<Option<ByTrait>> {
+        let ([arg], FROM_FN) = (args, name.name.as_str()) else { return None };
+        let known = self.registry.impls.get(self.registry.declared_name(owner))?;
+        if known.with_function(FROM_FN).filter(|i| i.of_trait.starts_with(FROM)).nth(1).is_none() {
+            return None;
+        }
+        let (ty, _) = self.type_of(&arg.value);
+        let to = Type::Struct(owner.to_string());
+        let Conversion::From { function, of_trait, .. } = self.registry.conversion(&ty, &to)? else { return None };
+        let of_limit = self.registry.stand_ins.contains(owner).then_some(of_trait);
+        Some(Some(ByTrait { name: Ident::new(function, name.span), of_limit }))
     }
 
     fn is_variant(&self, owner: &str, name: &str) -> bool {

@@ -10,6 +10,16 @@ pub trait Debug {
     fn string(&self) -> str
 }
 
+// How `try` makes the error of a function out of another one. `impl` it for your own type of error, once for each type that
+// it can be made of. Without it, a function with `fails str` still takes every error that has an `impl Debug`.
+//
+//     impl From[ParseError] for AppError {
+//         fn from(error: ParseError) -> Self { return AppError.Json(error) }
+//     }
+pub trait From[X] {
+    fn from(error: X) -> Self
+}
+
 // Only the library can use the rest, and only in a `string`. A collection shows its items with these one after the other,
 // so the text of a large one never is in memory as a whole. The compiler knows them, so their code never runs.
 

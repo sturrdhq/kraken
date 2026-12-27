@@ -948,10 +948,10 @@ impl<'a> Parser<'a> {
     fn parse_trait(&mut self, public: Option<Span>) -> Result<TraitDecl, ()> {
         let word = self.bump().span;
         let name = self.expect_ident("trait name")?;
-        if matches!(self.peek_kind(), TokenKind::LBracket) {
-            let open = self.peek().span;
-            self.error("a trait can't have type parameters yet", open);
-            self.parse_type_params(None)?;
+        // Only the library can have some, which the checker knows.
+        let (type_params, limits) = self.parse_type_params(None)?;
+        if let Some((_, limit)) = limits.first() {
+            self.error("a type parameter of a trait can't have a limit", limit.span);
         }
         let mut functions = Vec::new();
         let end = self.parse_only_functions("a trait", &mut functions, |parser| {
@@ -963,7 +963,7 @@ impl<'a> Parser<'a> {
             Ok(f)
         })?;
         let span = public.unwrap_or(word).merge(end);
-        Ok(TraitDecl { is_pub: public.is_some(), name, functions, seen_in: None, span })
+        Ok(TraitDecl { is_pub: public.is_some(), name, type_params, functions, seen_in: None, span })
     }
 
     /// Parses `impl Shape for Circle { ... }`.

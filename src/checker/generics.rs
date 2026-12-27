@@ -679,7 +679,7 @@ impl Rewrite for Findings {
 }
 
 /// The type that a type stands for in the code of one version.
-pub(super) fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
+pub(crate) fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
     let inner = |t: &Type| Box::new(type_to_expr(t, span));
     let kind = match ty {
         Type::List(t) => TypeKind::List(inner(t)),
