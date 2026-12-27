@@ -83,6 +83,40 @@ fn files_that_nobody_imports() {
     assert!(list.contains("environment variables: std/os, in src/quiet/deep/d.kr:2:21\n"), "{list}");
 }
 
+/// This C code is linked as soon as any file uses C, and can do something without being called.
+#[test]
+fn c_code_that_only_the_manifest_names() {
+    let c = "[c]\nsources = [\"src/colors/c.c\", \"other.c\"]\nlink = [\"z\"]\nframeworks = [\"Cocoa\"]\n";
+    let project = Project::with(&[
+        ("kraken.toml", &format!("{}\n{c}", MANIFEST.1)),
+        ("src/main.kr", "import \"colors\"\nfn main() {}\n"),
+        ("src/colors/c.kr", "pub fn red() {}\n"),
+        ("src/colors/c.c", "__attribute__((constructor)) static void f(void) {}\n"),
+        ("other.c", "\n"),
+    ]);
+    let want = "main    C code
+  C code: the library z, in kraken.toml:7:9
+  C code: the framework Cocoa, in kraken.toml:8:15
+  C code: src/colors/c.c, in kraken.toml:6:12
+  C code: other.c, in kraken.toml:6:30
+colors  nothing outside of the program
+";
+    assert_eq!(project.list(), want);
+}
+
+/// Such a name could delete lines of the list in the terminal, or add some.
+#[test]
+fn file_names_with_control_characters() {
+    let project = Project::with(&[
+        MANIFEST,
+        ("src/main.kr", "fn main() {}\n"),
+        ("src/colors/a\u{1b}[2K\r\ncolors  nothing\u{202e}'s.kr", "import \"std/fs\"\nfn a() { let _ = fs.exists }\n"),
+    ]);
+    let want = "  files: std/fs, in src/colors/a\\u{1b}[2K\\r\\ncolors  nothing\\u{202e}'s.kr:2:21\n";
+    let list = project.list();
+    assert!(list.ends_with(want), "{list}");
+}
+
 /// The list has the header that clang takes, and that is the one next to the file, also for `math.h`.
 #[test]
 fn the_header_that_is_used() {

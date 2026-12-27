@@ -71,8 +71,10 @@ pub struct Reached {
     pub kind: Kind,
     /// What the part names for it: a module as its `import` has it, `read_file`, or a C header.
     pub through: String,
-    /// Every place where it does, in the order of the files.
+    /// Every place where it does, in the order of the files. Empty for an entry in `kraken.toml`.
     pub places: Vec<usize>,
+    /// The place of such an entry: `kraken.toml:7:9`.
+    pub entry: Option<String>,
     /// Whether only its tests reach this kind.
     pub in_tests: bool,
 }
@@ -208,7 +210,7 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
         let is_same = |known: &&mut Reached| known.kind == kind && known.through == through && known.in_tests == in_tests;
         match list.reaches.iter_mut().find(is_same) {
             Some(known) => known.places.push(place),
-            None => list.reaches.push(Reached { kind, through: through.to_string(), places: vec![place], in_tests }),
+            None => list.reaches.push(Reached { kind, through: through.to_string(), places: vec![place], entry: None, in_tests }),
         }
     };
     for item in items {
@@ -241,11 +243,17 @@ pub fn lists(project: &Project, items: &[Named], c: &Settings) -> Vec<List> {
             add(*part, Kind::C, &header, block.header.span.start, false);
         }
     }
+    // This code is a part of the program too, even if no `extern "C"` block names it. A library can't have any.
+    if let Some(list) = lists.first_mut().filter(|list| !matches!(list.part, Part::Library(_))) {
+        let entries = c.entries.iter().map(|(through, place)| (through.clone(), Some(place.clone())));
+        let kind = Kind::C;
+        list.reaches.extend(entries.map(|(through, entry)| Reached { kind, through, places: Vec::new(), entry, in_tests: false }));
+    }
     for list in &mut lists {
         let kinds = list.kinds();
         list.reaches.retain(|found| !found.in_tests || !kinds.contains(&found.kind));
         list.reaches.iter_mut().for_each(|found| found.places.sort_unstable());
-        list.reaches.sort_by_key(|found| (found.in_tests, found.kind, found.places[0]));
+        list.reaches.sort_by_key(|found| (found.in_tests, found.kind, found.places.first().copied()));
     }
     lists
 }
@@ -255,7 +263,7 @@ impl Part {
     pub fn name(self, project: &Project) -> String {
         let Part::Library(library) = self else {
             let module = if let Part::Module(module) = self { module } else { 0 };
-            return project.own_name.clone().unwrap_or_else(|| project.modules[module].path.clone());
+            return project.own_name.clone().unwrap_or_else(|| visible(&project.modules[module].path));
         };
         let Library { name, version, path, .. } = &project.libraries[library];
         let is_double = project.libraries.iter().filter(|other| other.name == *name).count() > 1;
@@ -279,7 +287,8 @@ impl Part {
 impl Reached {
     /// `std/net, in src/report.kr:9:15`.
     fn where_it_is(&self, part: Part, project: &Project) -> String {
-        format!("{}, in {}", self.through, part.place(project, self.places[0]))
+        let place = self.entry.clone().or_else(|| Some(part.place(project, *self.places.first()?)));
+        visible(&format!("{}, in {}", self.through, place.unwrap_or_default()))
     }
 }
 
@@ -305,7 +314,7 @@ impl List {
     pub fn lines(&self, project: &Project) -> String {
         let line = |found: &Reached| {
             let only = if found.in_tests { ", only in tests" } else { "" };
-            let more = match found.places.len() - 1 {
+            let more = match found.places.len().saturating_sub(1) {
                 0 => String::new(),
                 1 => ", and in 1 more place".to_string(),
                 more => format!(", and in {more} more places"),
@@ -314,6 +323,12 @@ impl List {
         };
         self.reaches.iter().map(line).collect()
     }
+}
+
+/// A file can have any name. With control characters in it, it could delete a line of the list in the terminal, or add one.
+fn visible(text: &str) -> String {
+    let show = |c: char| if matches!(c, '\'' | '"') { c.to_string() } else { c.escape_debug().to_string() };
+    text.chars().map(show).collect()
 }
 
 /// `files`, `files and the network`, or `files, the network and C code`.
