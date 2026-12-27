@@ -197,7 +197,11 @@ const SAME_NAME: &str = "same-name";
 /// times, because a header can change as well. Another header with the same name is in the list too: if a new one
 /// appears, clang may find that one first.
 ///
-/// One change isn't seen: `__has_include("x.h")` in C, if `x.h` appears later. Clang doesn't say what it looked for.
+/// Three changes aren't seen:
+/// - `__has_include("x.h")` in C, if `x.h` appears later. Clang doesn't say what it looked for.
+/// - Folders that clang doesn't get from Kraken: another `CPATH`, or a new header in one of its folders or in
+///   `/usr/local/include`.
+/// - A new header whose name has other capitals, on a disk where `Num.h` and `num.h` are the same file.
 struct Object {
     /// How the names of both files start.
     start: PathBuf,
@@ -257,7 +261,11 @@ impl Object {
     fn same_names(&self, files: &[&str]) -> BTreeSet<String> {
         // Such as `x/y.h`. Nothing for a header of the system.
         let in_project = |file: &str| {
-            let names = self.folders.iter().filter_map(|folder| file.strip_prefix(folder.as_str())?.strip_prefix('/'));
+            // Clang leaves out a `./` at the start.
+            let names = self.folders.iter().filter_map(|folder| match folder.as_str() {
+                "." => (!file.starts_with('/')).then_some(file),
+                folder => file.strip_prefix(folder)?.strip_prefix('/'),
+            });
             names.max_by_key(|name| name.len()).map(str::len).map(|len| file.len() - len)
         };
         // For `#include "y.h"`, clang looks in the folder of the file with this line first.
