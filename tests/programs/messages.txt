@@ -612,7 +612,7 @@ fn main() {
 //> ...
 //> 6 |     area(1, a)
 //>   |             ^ expected `str?`, found `&str?`
-//>   = help: the text can be missing, so it isn't copied by itself: `a.copy()`
+//>   = help: the text can be missing, so it isn't copied by itself: use `a.copy()`
 //>
 //> error: `area` takes 2 arguments, found 1
 //>  --> main.kr:7:5
