@@ -1058,7 +1058,8 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let Source { param_ty, path, info, is_taken, .. } = *source;
-        if let Some(gives) = &info.gives {
+        // The function can also give the closure itself back.
+        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder)) {
             let several = self.registry.keeps_several_pointers(holder);
             let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, ..b.clone() };
             return Some((gives.depth, gives.borrows.iter().map(of).collect()));
