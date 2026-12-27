@@ -85,7 +85,9 @@ search or_insert, map entry, setdefault, defaultdict, computeifabsent, count wor
 search hashmap, hash map, dictionary, dict, object, associative array -> ref-maps.html
 search null, nil, undefined, option, maybe, nullable -> ref-optionals.html
 search exception, exceptions, throw, throws, catch, result, error handling -> ref-errors.html
-search crash, abort, unwrap, stack trace -> ref-panics.html
+search crash, abort, unwrap -> ref-panics.html
+search stack trace, backtrace, traceback, call stack, rust_backtrace -> ref-panics.html#what-it-looks-like
+search join, join handle, wait for a task, result of a task, promise.all, waitgroup, wait group -> std-sync.html#wait-for-a-result
 search class, object type, record, data class -> ref-structs.html
 search constructor, static method -> ref-structs.html#syntax
 search union, sum type, tagged union, variant -> ref-enums.html

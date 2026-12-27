@@ -25,6 +25,26 @@ When `main` ends, the program ends, also if tasks still run. [`wait_all`](std-sy
 
 A task is light. By default, 16,384 can be alive at once, and another `spawn` waits until one of them ends. [`set_task_limit`](std-sync.md#set_task_limit) changes the number.
 
+## Get a result
+
+`spawn` gives a task. `wait` stops until its function has ended, and gives the result:
+
+```kraken
+import "std/sync"
+
+fn load() -> int { return 40 }
+
+fn main() {
+    let task = sync.spawn(load)
+    print("loading")
+    print(task.wait() + 2)
+}
+//> loading
+//> 42
+```
+
+[Wait for a result](std-sync.md#wait-for-a-result) has more: functions that can fail, and many tasks at once.
+
 ## Send values through a channel
 
 A [channel](std-sync.md#channel) is a queue with two ends. What goes into `sender` comes out of `receiver`, in the same order. Give each task only the end that it needs.
@@ -231,7 +251,7 @@ In a long loop in a task, [`yield_now`](std-sync.md#yield_now) lets other tasks 
 
 ## After a panic
 
-A [panic](ref-panics.md) in a task ends only that task. What it owns closes, and the others go on. The exit code of the program isn't 0 after that.
+A [panic](ref-panics.md) in a task ends only that task. What it owns closes, and the others go on. A `wait` for its result is a panic too. The exit code of the program isn't 0 after that.
 
 The whole program ends if the panic is in `main`, or while the task holds a [`Mutex`](std-sync.md#mutex). To go on in the same task, call the function with [`catch_panic`](std-sync.md#catch_panic).
 
