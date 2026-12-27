@@ -377,7 +377,7 @@ fn many_values_close_in_order_however_the_function_ends() {
     let many = |kind: &str| (0..40).map(|i| format!("let {kind}{i} = note(\"{kind}{i}\")\n")).collect::<String>();
     let src = format!(
         r#"{START}
-fn many(which: usize, given: Note) -> Note {{
+fn many(which: int, given: Note) -> Note {{
     {}
     let pair = Pair(left: note("left"), right: note("right"))
     eat(pair.left)
@@ -387,7 +387,7 @@ fn many(which: usize, given: Note) -> Note {{
         {}
         if which == 2 && i == 1 {{ print(item(9)) }}
     }}
-    return late(which)
+    return late(which as usize)
 }}
 
 fn product(n: int) -> int {{
@@ -395,12 +395,12 @@ fn product(n: int) -> int {{
     return n * 9223372036854775807
 }}
 
-fn work(which: usize) {{
+fn work(which: int) {{
     let got = many(which, note("given"))
     print("got", got.name)
 }}
 
-fn times(n: usize) {{ print("got", product(n as int)) }}
+fn times(n: int) {{ print("got", product(n)) }}
 
 fn main() {{
     for which in 0..4 {{
@@ -433,6 +433,48 @@ fn main() {{
         assert_eq!(code, Some(1), "{mode}\n{out}{err}");
         assert_eq!(err.matches("kraken panic: ").count(), crashes, "{mode}\n{err}");
         assert_eq!(out, wanted(result), "{mode}");
+    }
+}
+
+/// The compiler makes a function of its own out of such a loop.
+#[test]
+fn many_values_in_a_loop_close_in_each_round() {
+    let values: String = (0..40).map(|i| format!("let b{i} = note(\"b{i}\")\n")).collect();
+    let lengths: Vec<String> = (0..40).map(|i| format!("b{i}.name.len() as int")).collect();
+    let src = format!(
+        r#"{START}
+fn make(n: int) -> [int] {{
+    let mut xs: [int] = []
+    for i in 0..n {{ xs.push(i) }}
+    return xs
+}}
+
+fn go(n: int) {{
+    let own = note("own")
+    let xs = make(3)
+    let ys = make(n)
+    let mut sum = 0
+    for i in 0..3 {{
+        {values}
+        sum += xs[i] * ys[i] + {}
+    }}
+    print("sum", sum, own.name)
+}}
+
+fn main() {{
+    sync.catch_panic(go, 2)
+    print("--")
+    sync.catch_panic(go, 3)
+}}
+"#,
+        lengths.join(" + ")
+    );
+    let round: String = (0..40).rev().map(|i| format!("closed b{i}\n")).collect();
+    let rounds = round.repeat(3);
+    for mode in ["--debug", "--release"] {
+        let (code, out, err) = TempDir::new("loop").run(&src, mode);
+        assert_eq!(code, Some(1), "{mode}\n{out}{err}");
+        assert_eq!(out, format!("{rounds}closed own\n--\n{rounds}sum 335 own\nclosed own\n"), "{mode}");
     }
 }
 
