@@ -1,6 +1,6 @@
 # Status and Roadmap
 
-Kraken is at version 0.1. The language works, and this website runs on it. It can still change, so a new version may need changes in your code.
+Kraken is at version 0.2. The [changelog](changelog.md) says what is new. The language works, and this website runs on it. It can still change, so a new version may need changes in your code.
 
 ## What works today
 
@@ -22,7 +22,6 @@ Kraken is at version 0.1. The language works, and this website runs on it. It ca
 - Packages from other people, and a place to publish them.
 - Functions with values from around them (closures).
 - `select`, to wait for several channels at once.
-- Enums in [JSON](std-json.md#a-form-of-its-own) without code of their own.
 - Windows.
 
 ## What you can use until then
