@@ -48,6 +48,10 @@ impl<'a> FnChecker<'a> {
             if new.is_part() {
                 return None;
             }
+            // `Step.Done` is a value, but `Step` is only its type.
+            if self.named_type(object).is_some() {
+                break;
+            }
             new = object;
         }
         let name = self.name_for(new, as_str, "");

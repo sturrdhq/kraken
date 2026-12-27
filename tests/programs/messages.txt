@@ -2139,6 +2139,29 @@ fn main() {
 //>   |          ^^^^^^^^^^
 //>   = help: write `let mut value = "abc"` first, and then `&mut value`, or let `word` take the value itself: `t: &str`
 
+=== changing a variant without values
+enum Step { Done, Next(int) }
+
+fn change(step: &mut Step) { *step = Step.Next(1) }
+
+fn main() {
+    change(&mut Step.Done)
+    change(&mut Step.Next(2))
+}
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:6:12
+//>   |
+//> 6 |     change(&mut Step.Done)
+//>   |            ^^^^^^^^^^^^^^
+//>   = help: write `let mut value = Step.Done` first, and then `&mut value`, or let `change` take the value itself: `step: Step`
+//>
+//> error: cannot take `&mut` of a temporary value
+//>  --> main.kr:7:12
+//>   |
+//> 7 |     change(&mut Step.Next(2))
+//>   |            ^^^^^^^^^^^^^^^^^
+//>   = help: write `let mut value = Step.Next(2)` first, and then `&mut value`, or let `change` take the value itself: `step: Step`
+
 === a mistake in the library, through generic functions of the user
 import { sort } from "std/collections"
 struct User { age: int }
