@@ -35,8 +35,9 @@ fn data_in(f: &FnTypeExpr) -> Option<usize> {
 pub(super) fn c_params(f: &FnDecl) -> Option<Vec<CParam>> {
     let kind = |param: &Param| match &param.ty.kind {
         // If there is no such function, that is reported.
-        TypeKind::CPart { of, .. } => {
-            CParam::Data { of: f.params.iter().position(|param| param.name.name == of.name).unwrap_or(0) }
+        TypeKind::CPart { of, part } => {
+            let of = f.params.iter().position(|param| param.name.name == of.name).unwrap_or(0);
+            if part.name == FREE { CParam::Free { of } } else { CParam::Data { of } }
         }
         _ => match written_function(&param.ty).and_then(|(f, _)| data_in(f)) {
             Some(data) => CParam::Function { data },
@@ -66,43 +67,55 @@ impl ProgramChecker<'_> {
             found.push(Diagnostic::error(message, at).with_code("c-type").with_help(help));
         };
         let function = |name: &str| f.params.iter().find(|p| p.name.name == name && !p.ty.is_c_part());
+        let has_part = |function: &Ident, wanted: &str| {
+            let is_own = |of: &Ident, part: &Ident| of.name == function.name && part.name == wanted;
+            f.params.iter().any(|p| matches!(&p.ty.kind, TypeKind::CPart { of, part } if is_own(of, part)))
+        };
         for param in &f.params {
             if let TypeKind::CPart { of, part } = &param.ty.kind {
                 let own = function(&of.name).map(|p| written_function(&p.ty));
                 match own {
-                    _ if part.name != DATA => add(no_part(of, part), part.span, about_data(of)),
+                    _ if part.name != DATA && part.name != FREE => add(no_part(of, part), part.span, about_parts(of)),
                     None => add(format!("there is no parameter `{}` here", of.name), of.span, about_data(of)),
                     Some(None) => add(format!("`{}` is no function", of.name), of.span, about_data(of)),
+                    // Said once is enough.
+                    Some(Some((own, _))) if data_in(own).is_none() && part.name == FREE && has_part(of, DATA) => {}
                     Some(Some((own, _))) if data_in(own).is_none() => {
                         let help =
                             format!("write `{0}.data` in its type too, where C gives it back: `fn({0}.data)`", of.name);
                         add(format!("`{0}` doesn't get `{0}.data`", of.name), param.span, help);
                     }
+                    Some(Some((_, is_lent))) if is_lent && part.name == FREE => {
+                        let help =
+                            format!("if C calls it after this call, write `{}: fn(..)`, without the `&`", of.name);
+                        add(format!("C doesn't keep `{}`, so there is nothing to free", of.name), param.span, help);
+                    }
                     _ => {}
                 }
             }
-            let Some((own, is_lent)) = written_function(&param.ty) else { continue };
+            let Some((own, _)) = written_function(&param.ty) else { continue };
             let name = &param.name;
             let parts = own.params.iter().filter_map(|given| match &given.ty.kind {
                 TypeKind::CPart { of, part } => Some((of, part, given.ty.span)),
                 _ => None,
             });
             for (i, (of, part, at)) in parts.enumerate() {
-                let takes = |p: &Param| matches!(&p.ty.kind, TypeKind::CPart { of, .. } if of.name == name.name);
                 if of.name != name.name {
                     add(format!("this belongs to `{}`, and not to `{}`", of.name, name.name), at, about_data(name));
+                } else if part.name == FREE {
+                    let help = format!(
+                        "write it as a parameter of `{}`, where C takes the function that frees `{}.data`",
+                        f.name.name, of.name
+                    );
+                    add(format!("C doesn't give `{}.free` back", of.name), at, help);
                 } else if part.name != DATA {
-                    add(no_part(of, part), part.span, about_data(of));
+                    add(no_part(of, part), part.span, about_parts(of));
                 } else if i > 0 {
                     add(format!("`{}` gets its `data` twice", name.name), at, "C only gives it back once".to_string());
-                } else if !f.params.iter().any(takes) {
+                } else if !has_part(name, DATA) {
                     let help =
                         format!("write `{0}.data` as a parameter too, where C takes the `void *` for `{0}`", name.name);
                     add(format!("C doesn't get `{}.data`", name.name), at, help);
-                } else if !is_lent {
-                    let own = fmt_type(behind_pointer(&param.ty));
-                    let help = format!("if C only calls it during this call, write `{}: &{own}`", name.name);
-                    add("C can't keep a closure with `data` yet".to_string(), at, help);
                 }
             }
         }
@@ -132,7 +145,7 @@ impl ProgramChecker<'_> {
             self.report(found);
         }
         for (written, ty) in parts.params.iter().zip(&f.params) {
-            if !ty.is_error() && !is_known_to_c(ty) {
+            if !ty.is_error() && !written.ty.is_c_part() && !is_known_to_c(ty) {
                 self.report(unknown_to_c(&self.registry, ty, written.ty.span));
             }
         }
@@ -172,18 +185,25 @@ fn unknown_to_c(registry: &TypeRegistry, ty: &Type, span: Span) -> Diagnostic {
 }
 
 const DATA: &str = "data";
+const FREE: &str = "free";
 
 fn no_part(of: &Ident, part: &Ident) -> String {
     format!("`{}` has no `{}`", of.name, part.name)
+}
+
+fn about_parts(of: &Ident) -> String {
+    let data = format!("`{}.data`, the `void *` that belongs to it", of.name);
+    format!("a function for C can have {data}, and `{}.free`, the function that frees that", of.name)
 }
 
 fn about_data(of: &Ident) -> String {
     format!("`{}.data` is the `void *` of C that belongs to the function `{}`", of.name, of.name)
 }
 
-/// `function` is the name of the parameter that gets the closure.
-fn uses_outside(name: &str, at: Span, function: &str) -> Diagnostic {
-    let help = format!("if C has a `void *` for it, declare that: `{function}: &fn({function}.data), {function}.data`");
+/// `function` is the name of the parameter that gets the closure, and `sign` stands before its type.
+fn uses_outside(name: &str, at: Span, (function, sign): (&str, &str)) -> Diagnostic {
+    let help =
+        format!("if C has a `void *` for it, declare that: `{function}: {sign}fn({function}.data), {function}.data`");
     Diagnostic::error(format!("this closure can't use `{name}`"), at)
         .with_code("c-function")
         .with_note("C only gets the address of its code here, so nothing can come along")
@@ -221,21 +241,23 @@ impl<'a> FnChecker<'a> {
         FnSig { params: given.iter().map(param).collect(), param_from, ..sig.clone() }
     }
 
-    /// The arguments that are functions of which C only gets the address, with the names of their parameters.
-    fn only_addresses(&self, sig: &FnSig, args: &'a [CallArg]) -> Vec<(&'a Expr, String)> {
+    /// The arguments that are functions of which C only gets the address, with the names of their parameters and what
+    /// stands before the type.
+    fn only_addresses(&self, sig: &FnSig, args: &'a [CallArg]) -> Vec<(&'a Expr, String, &'static str)> {
         let given = self.registry.given_to_c(sig);
         let given = given.iter().filter(|_| given.len() == args.len());
         let is_address =
             |(i, kind): &(usize, CParam)| *kind == CParam::Given && called_by_c(&sig.params[*i].1).is_some();
         let all = args.iter().zip(given).filter(|(_, given)| is_address(given));
-        all.map(|(arg, (i, _))| (&arg.value, sig.params[*i].0.clone())).collect()
+        let sign = |ty: &Type| if ty.as_closure().is_some() { "&" } else { "" };
+        all.map(|(arg, (i, _))| (&arg.value, sig.params[*i].0.clone(), sign(&sig.params[*i].1))).collect()
     }
 
     /// Reports a `none` for a function that has to be there, and the first variable from outside that a closure for C uses.
     /// This comes before the arguments are checked, because the other rules say nothing about C.
     pub(super) fn cant_go_to_c(&mut self, sig: &FnSig, args: &'a [CallArg]) -> bool {
         let mut found = Vec::new();
-        for (arg, function) in self.only_addresses(sig, args) {
+        for (arg, function, sign) in self.only_addresses(sig, args) {
             let wanted = sig.params.iter().find(|(name, ..)| *name == function).map(|(_, ty, _)| ty);
             if let (ExprKind::Literal(Literal::None), Some(f)) = (&arg.kind, wanted.and_then(Type::as_fn)) {
                 found.push(cant_be_none(arg.span, &function, f));
@@ -257,7 +279,7 @@ impl<'a> FnChecker<'a> {
                 };
                 Some((*name, at))
             });
-            found.extend(used.map(|(name, at)| uses_outside(name, at, &function)));
+            found.extend(used.map(|(name, at)| uses_outside(name, at, (&function, sign))));
         }
         let is_wrong = !found.is_empty();
         found.into_iter().for_each(|found| self.report(found));
@@ -266,11 +288,11 @@ impl<'a> FnChecker<'a> {
 
     /// Reports what C can't call, in the arguments of a call that has no other mistakes.
     pub(super) fn check_given_to_c(&mut self, sig: &FnSig, args: &'a [CallArg]) {
-        for (arg, function) in self.only_addresses(sig, args) {
+        for (arg, function, sign) in self.only_addresses(sig, args) {
             if let ExprKind::Closure(_) = &arg.kind {
                 let along = self.findings.taken.get(&arg.span);
                 if let Some(first) = along.and_then(|along| along.taken.first()) {
-                    self.report(uses_outside(&first.name, first.place.span, &function));
+                    self.report(uses_outside(&first.name, first.place.span, (&function, sign)));
                 }
             } else if !matches!(arg.kind, ExprKind::Literal(Literal::None)) && !self.is_function_name(arg) {
                 let found = Diagnostic::error("C can only get a function that is written here by its name", arg.span)

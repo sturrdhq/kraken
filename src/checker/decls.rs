@@ -1265,7 +1265,14 @@ pub(super) fn resolve_type_with_registry(
             diagnostics.push(Diagnostic::error(message, module.span).with_code("unknown-import"));
             Type::Error
         }
-        TypeKind::CPart { .. } => Type::CPtr { mutable: true, inner: Box::new(Type::Int(IntType::U8)) },
+        TypeKind::CPart { part, .. } => {
+            let data = Type::CPtr { mutable: true, inner: Box::new(Type::Int(IntType::U8)) };
+            if part.name == "free" {
+                Type::Fn(Box::new(FnType { is_closure: false, ..FnType::of_closure(vec![data], Type::Void) }))
+            } else {
+                data
+            }
+        }
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_with_registry(
             registry,
             inner,

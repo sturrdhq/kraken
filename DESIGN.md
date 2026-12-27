@@ -1423,10 +1423,31 @@ fn main() {
   }
   ```
 
-  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it. C can't keep a closure with `data` yet.
+  The rules are the ones for every closure: with `&mut fn(..)` it can change variables, with `&fn(..)` only read them. If C calls one that changes variables again while it still runs, that is a panic. One that only reads can run again, and what is behind a `Mutex` can be changed by it.
+- **A closure that C keeps** has a type without a `&`. The rules are the ones for every [closure that is kept](#closures-that-are-kept): it takes along what it uses, and can only read that, or change what is in a `Mutex`. `order.free` stands where C takes a function that frees the `void *`. A call leaves it out too:
+
+  ```rust
+  extern "C" from "sqlite3.h" {
+      struct sqlite3
+
+      fn sqlite3_create_collation_v2(
+          db: *mut sqlite3,
+          name: *u8,
+          encoding: i32,
+          order.data,
+          order: (fn(order.data, i32, *u8, i32, *u8) -> i32)?,
+          order.free,
+      ) -> i32
+  }
+  ```
+
+  C can free the closure on any thread, and also while it runs, for example if a button takes itself away. Then it closes as soon as it is done. For this, the closure has one more owner during each call. That costs about 28 processor cycles on a Mac and 40 on a server with an AMD processor, the same as in Rust with an `Arc` that is cloned for each call. Without it, Rust needs 4 to 8 for a call, but then a closure that C frees while it runs is used after that. A closure that only computes doesn't have this owner, and a call takes 3 or 6 cycles, as in Rust. Others can't see how far it is: it only works with its own variables and with what C gives it to read. As soon as it prints, opens a file, waits, takes a lock, sends something, starts a task, calls C or gets a `&mut` from C, it has the owner. The compiler has a list of what is harmless, and everything else counts as visible. So C must not free it on one thread while it runs on another. If C did that, it could just as well free it right before the call, as with every `void *`.
+
+  Without an `order.free` it is never closed, because only C knows when it is done with it. With the `?`, a call can also give `none`, and then C gets a null for all three.
+- **To take a closure back**, keep it in a variable, and give that to both functions of C: `on_event(k)`, and later `remove_event(k)`. C gets the same two addresses, also if only one of the declarations has a `.free`. Written out twice, it is two closures, and the name of a function has another address than a variable that contains this function. C owns the closure once more each time that it gets it as an `fn(..)`. It is closed when the program has let go of it, and C has freed it as often as it got it. So if `remove_event` has no `.free`, which is common, the closure is never closed after that, and its memory stays until the program ends.
 - **What C can give:** numbers, `bool`, C pointers, and `&T` or `&mut T`, with a `?` if it can be null. If C gives null for a type without a `?`, that is a panic. So is the same address for two parameters if one of them is a `&mut`.
 - **A panic ends the whole program**, also in a task, because C can't clean up. `sync.catch_panic` inside of the function catches it before it gets to C. For the same reason, the function can't have `fails`.
-- **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. If 256 tasks do that at the same time, the others have to wait, and the program says so.
+- **The function can do everything that others can**, also start tasks and wait for them, on a thread that Kraken didn't start as well. A task that waits in there keeps its thread, because C has to go on in the same one. Another thread runs the other tasks meanwhile. Such a task needs two stacks, its own and the one of the thread: 200 of them take 11 MB on a Mac, and 200 threads in Rust 5 MB. If 256 tasks do that at the same time, the others have to wait, and the program says so.
 - **What Kraken can't check here:** that C really calls a `&fn` or a `&mut fn` only during the call and on the same thread, `longjmp` over a Kraken function, and that a thread of C has enough stack. Where C has a `...`, such as in `curl_easy_setopt`, its header says nothing about the type of the function, so that has to come from the documentation too. Everywhere else, a function that can't be compared is refused. A function for `signal` is refused, because almost nothing is allowed in there.
 
 **How it works:** for each Kraken file with such blocks, the compiler writes a C file that includes the headers and has one small function for each declaration. The rest of the program calls those and never includes a header, so names in C can't be in the way. This C file is only compiled again if a declaration or one of the headers changes. A function that nothing calls is compared, but its library isn't needed. For the constants and the fields of structs, clang compiles another small file with one variable for each constant and struct, and the compiler reads the values and places from the result. The generated C of the program has the fields in the same places, and clang checks that again there. The answers stay in the cache until a file changes that clang has read for them. If a header changes during a build, the build stops and says so, because the program and its C functions must have the same numbers and places.

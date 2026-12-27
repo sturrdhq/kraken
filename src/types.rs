@@ -1435,6 +1435,8 @@ pub enum CParam {
     Function { data: usize },
     /// The `data` of the parameter with this number. The call leaves it out.
     Data { of: usize },
+    /// The function with which C frees the `data` of the parameter with this number. The call leaves it out, too.
+    Free { of: usize },
 }
 
 /// A step from a union of C to a part of it.
@@ -1699,7 +1701,10 @@ impl TypeRegistry {
     /// The parameters of a C function that a call gives, each with its number in C.
     pub fn given_to_c(&self, sig: &FnSig) -> Vec<(usize, CParam)> {
         match self.c_params.get(&sig.name) {
-            Some(all) => all.iter().copied().enumerate().filter(|(_, p)| !matches!(p, CParam::Data { .. })).collect(),
+            Some(all) => {
+                let is_given = |(_, param): &(usize, CParam)| matches!(param, CParam::Given | CParam::Function { .. });
+                all.iter().copied().enumerate().filter(is_given).collect()
+            }
             None => (0..sig.params.len()).map(|i| (i, CParam::Given)).collect(),
         }
     }

@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::closure_versions::names_in;
 use crate::ir::{
-    BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, LocalId,
+    BlockId, DropPart, IrCallee, IrConst, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrTerm, IrWay, LocalId,
+    Printed,
 };
 use crate::names::module_of;
 use crate::types::{ListOp, Type, TypeRegistry};
@@ -103,13 +104,154 @@ pub fn called_by_c_that_wait<'m>(module: &'m IrModule, registry: &TypeRegistry) 
 
 /// The functions that C calls with a closure that can change something, and where C can call the same closure again before
 /// it is done: because the closure calls C itself, or because it waits and another task calls C.
-pub fn called_again_by_c<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
+pub fn called_again_by_c<'m>(
+    module: &'m IrModule,
+    registry: &TypeRegistry,
+    waits: &HashMap<&str, bool>,
+) -> HashSet<&'m str> {
     let can_change =
         |f: &&IrFunction| f.params.iter().any(|(_, _, ty)| ty.as_closure().is_some_and(|(mutable, _)| mutable));
     let called = module.functions.iter().filter(|f| f.is_called_by_c()).filter(can_change);
-    let in_c = |name: &str| registry.c_functions.contains(name);
-    let again = |f: &&IrFunction| reaches(module, registry, f, in_c, false) || can_wait(module, registry, f);
+    let calls_c = |f: &IrFunction| {
+        reached(module, registry, f).is_none_or(|names| names.iter().any(|name| registry.c_functions.contains(name)))
+    };
+    let again = |f: &&IrFunction| waits.contains_key(&f.name[..]) || calls_c(f);
     called.filter(again).map(|f| &f.name[..]).collect()
+}
+
+/// The functions that C calls with a closure that C can free, and where C can do that before they are done: in a function of
+/// C that they call, or on another thread, once that knows how far they are. These are all that do more than compute.
+pub fn freed_while_it_runs<'m>(module: &'m IrModule, registry: &TypeRegistry) -> HashSet<&'m str> {
+    let frees =
+        |f: &&IrFunction| f.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { frees: true, .. }));
+    let called = module.functions.iter().filter(frees);
+    called.filter(|f| !only_computes(module, registry, f)).map(|f| &f.name[..]).collect()
+}
+
+/// Modules of the library that only compute, also where their functions are written in C.
+const ONLY_COMPUTE: [&str; 2] = ["collections", "json"];
+
+/// Whether nothing outside of `f`, which C calls, can see how far it is. So this is only true if everything that it does is
+/// known to be harmless, also in the functions that it calls.
+fn only_computes(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
+    let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
+    let is_seen = |f: &IrFunction| f.blocks.iter().flat_map(|block| &block.insts).any(can_be_seen);
+    let is_ours = |name: &str| {
+        let library = module_of(template_of(registry, name)).strip_prefix("std/");
+        library.is_none_or(|library| ONLY_COMPUTE.contains(&library))
+    };
+    let is_harmless = |name: &String| {
+        let f = functions.get(&name[..]).filter(|_| is_ours(name));
+        f.is_some_and(|f| f.starts.is_none() && !is_seen(f))
+    };
+    f.params.iter().all(|(_, _, ty)| can_only_be_read(ty))
+        && !is_seen(f)
+        && reached(module, registry, f).is_some_and(|names| names.iter().all(is_harmless))
+}
+
+/// Whether a function that C calls can't write anything through a parameter of this type. C can see what it writes there.
+fn can_only_be_read(ty: &Type) -> bool {
+    match ty {
+        Type::Int(_) | Type::Float(_) | Type::Bool | Type::Fn(_) => true,
+        Type::Ref { mutable, .. } | Type::CPtr { mutable, .. } => !mutable,
+        Type::Optional(inner) => can_only_be_read(inner),
+        _ => false,
+    }
+}
+
+/// Whether others can see that a function has come to `inst`: another thread, C code or another program. Such an
+/// instruction does something outside of the variables of the function. The functions that it calls are looked at by
+/// themselves. There is no arm for all others, so that a new instruction gets an answer too.
+fn can_be_seen(inst: &IrInst) -> bool {
+    match inst {
+        IrInst::Print { .. } | IrInst::ReadFile { .. } => true,
+        IrInst::AddFormat { printed, .. } => !matches!(printed, Printed::No),
+        IrInst::Call { callee, .. } => match callee {
+            IrCallee::Function(_) | IrCallee::Closure { .. } | IrCallee::Text(_) => false,
+            IrCallee::List { function, .. } => function.is_none(),
+            IrCallee::Value(_) => true,
+        },
+        // A panic here ends the program, so nothing uses the closure after that.
+        IrInst::AssertFail { .. } | IrInst::NullFail { .. } => false,
+        IrInst::MakeClosure { .. }
+        | IrInst::KeepClosure { .. }
+        | IrInst::Const { .. }
+        | IrInst::CopyLocal { .. }
+        | IrInst::SetFlag { .. }
+        | IrInst::Unary { .. }
+        | IrInst::Binary { .. }
+        | IrInst::EqBehind { .. }
+        | IrInst::Cast { .. }
+        | IrInst::AddrOf { .. }
+        | IrInst::LoadPlace { .. }
+        | IrInst::StorePlace { .. }
+        | IrInst::MakeStruct { .. }
+        | IrInst::MakeEnum { .. }
+        | IrInst::EnumTag { .. }
+        | IrInst::EnumField { .. }
+        | IrInst::MakeSome { .. }
+        | IrInst::MakeNone { .. }
+        | IrInst::IsSome { .. }
+        | IrInst::UnwrapSome { .. }
+        | IrInst::UnwrapSomeRef { .. }
+        | IrInst::TakeOptional { .. }
+        | IrInst::MakeOk { .. }
+        | IrInst::MakeErr { .. }
+        | IrInst::IsOk { .. }
+        | IrInst::UnwrapOk { .. }
+        | IrInst::UnwrapErr { .. }
+        | IrInst::ListNew { .. }
+        | IrInst::ListConst { .. }
+        | IrInst::ListInit { .. }
+        | IrInst::ListPush { .. }
+        | IrInst::ListPop { .. }
+        | IrInst::ListChange { .. }
+        | IrInst::Reserve { .. }
+        | IrInst::ListLen { .. }
+        | IrInst::ListGet { .. }
+        | IrInst::ListContains { .. }
+        | IrInst::ListJoin { .. }
+        | IrInst::ListSwap { .. }
+        | IrInst::ArrayInit { .. }
+        | IrInst::ArrayConst { .. }
+        | IrInst::ArrayRepeat { .. }
+        | IrInst::ArrayGet { .. }
+        | IrInst::ArrayContains { .. }
+        | IrInst::ArraySwap { .. }
+        | IrInst::MapNew { .. }
+        | IrInst::MapSet { .. }
+        | IrInst::MapGetOrInsert { .. }
+        | IrInst::MapGet { .. }
+        | IrInst::MapContains { .. }
+        | IrInst::MapRemove { .. }
+        | IrInst::MapLen { .. }
+        | IrInst::MapNext { .. }
+        | IrInst::MapEntry { .. }
+        | IrInst::TextNext { .. }
+        | IrInst::LinesNext { .. }
+        | IrInst::SplitNext { .. }
+        | IrInst::PartOf { .. }
+        | IrInst::StrFromView { .. }
+        | IrInst::StrAsView { .. }
+        | IrInst::ViewAsStr { .. }
+        | IrInst::StrLen { .. }
+        | IrInst::StrTrim { .. }
+        | IrInst::StrLines { .. }
+        | IrInst::StrByte { .. }
+        | IrInst::StrSlice { .. }
+        | IrInst::ListSlice { .. }
+        | IrInst::CloneVal { .. }
+        | IrInst::FloatPred { .. }
+        | IrInst::FloatMathUnary { .. }
+        | IrInst::FloatMathBinary { .. }
+        | IrInst::Clamp { .. }
+        | IrInst::IntAbs { .. }
+        | IrInst::IntMath { .. }
+        | IrInst::Format { .. }
+        | IrInst::Drop { .. }
+        | IrInst::DropPlace { .. }
+        | IrInst::DropParts { .. } => false,
+    }
 }
 
 /// The functions of the program that are called to show these parts.
@@ -122,25 +264,24 @@ pub fn strings_called(registry: &TypeRegistry, parts: &[IrFormatPart]) -> Vec<St
 /// Whether the function `name` can run in the middle of a line that is printed: it can't wait, prints nothing itself and
 /// calls no C. It only has to be right if it says yes.
 pub fn only_shows(module: &IrModule, registry: &TypeRegistry, name: &str) -> bool {
-    let f = module.functions.iter().find(|f| f.name == name);
-    let in_c = |name: &str| is_in_c(registry, name) || registry.c_functions.contains(name);
-    f.is_some_and(|f| !reaches(module, registry, f, in_c, true))
+    let prints = |f: &IrFunction| {
+        f.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst, IrInst::Print { .. }))
+    };
+    let in_c = |name: &String| is_in_c(registry, name) || registry.c_functions.contains(name);
+    let Some(f) = module.functions.iter().find(|f| f.name == name) else { return false };
+    let is_calm = |names: HashSet<String>| {
+        !names.iter().any(in_c) && !module.functions.iter().any(|f| names.contains(&f.name) && prints(f))
+    };
+    !prints(f) && reached(module, registry, f).is_some_and(is_calm)
 }
 
 /// Whether a task can wait while `f` runs: for a lock, a message, another task. It only has to be right if it says no.
 fn can_wait(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> bool {
-    reaches(module, registry, f, |name| is_in_c(registry, name), false)
+    reached(module, registry, f).is_none_or(|names| names.iter().any(|name| is_in_c(registry, name)))
 }
 
-/// Whether `f` can call a function that `in_c` finds, itself or through others, and with `or_prints` also whether it can
-/// get to a `print`. If it isn't known what it calls, it can.
-fn reaches(
-    module: &IrModule,
-    registry: &TypeRegistry,
-    f: &IrFunction,
-    in_c: impl Fn(&str) -> bool,
-    or_prints: bool,
-) -> bool {
+/// The functions that `f` can call, itself or through others. `None` if it isn't known what it calls.
+fn reached(module: &IrModule, registry: &TypeRegistry, f: &IrFunction) -> Option<HashSet<String>> {
     let functions: HashMap<&str, &IrFunction> = module.functions.iter().map(|f| (&f.name[..], f)).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut open = vec![f];
@@ -151,17 +292,13 @@ fn reaches(
             _ => None,
         });
         if f.starts_task() || calls.into_iter().any(|callee| callee.function().is_none()) {
-            return true;
-        }
-        let mut insts = f.blocks.iter().flat_map(|block| &block.insts);
-        if or_prints && insts.any(|inst| matches!(inst, IrInst::Print { .. })) {
-            return true;
+            return None;
         }
         let mut called: Vec<String> = names_in(f).map(str::to_string).collect();
         // Closing or showing a value can run a function of its type. Only the types tell where that is.
         for local in &f.locals {
             if registry.compares_by_equals(&local.ty) {
-                return true;
+                return None;
             }
             // What a pointer leads to can be closed as well, for example by `all.clear()`.
             let ty = local.ty.behind_pointers();
@@ -178,15 +315,13 @@ fn reaches(
             );
         }
         for name in called {
-            if in_c(&name) {
-                return true;
-            }
-            if let Some(f) = functions.get(&name[..]).filter(|_| seen.insert(name.clone())) {
-                open.push(f);
+            if !seen.contains(&name) {
+                open.extend(functions.get(&name[..]));
+                seen.insert(name);
             }
         }
     }
-    false
+    Some(seen)
 }
 
 impl<'a> Crashes<'a> {

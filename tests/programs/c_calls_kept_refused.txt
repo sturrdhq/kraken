@@ -1,0 +1,155 @@
+=== free_of_one_that_c_does_not_keep
+extern "C" from "x.h" {
+    fn a(f: &fn(f.data), f.data, f.free)
+}
+
+fn main() {}
+//> C doesn't keep `f`, so there is nothing to free
+//> if C calls it after this call, write `f: fn(..)`, without the `&`
+
+=== free_without_data
+extern "C" from "x.h" {
+    fn a(f: fn(), f.free)
+}
+
+fn main() {}
+//> `f` doesn't get `f.data`
+//> write `f.data` in its type too, where C gives it back: `fn(f.data)`
+
+=== free_but_no_data_for_c
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.free)
+}
+
+fn main() {}
+//> C doesn't get `f.data`
+
+=== free_twice
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data, f.free, f.free)
+}
+
+fn main() {}
+//> duplicate parameter `f.free` in `a`
+
+=== free_in_the_function
+extern "C" from "x.h" {
+    fn a(f: fn(f.data, f.free), f.data)
+}
+
+fn main() {}
+//> C doesn't give `f.free` back
+//> write it as a parameter of `a`, where C takes the function that frees `f.data`
+
+=== free_of_nothing
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data, g.free)
+}
+
+fn main() {}
+//> there is no parameter `g` here
+
+=== another_part
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data, f.done)
+}
+
+fn main() {}
+//> `f` has no `done`
+//> a function for C can have `f.data`, the `void *` that belongs to it, and `f.free`, the function that frees that
+
+=== free_in_the_call
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data, f.free)
+}
+
+fn main() { a(|| print(1), 2) }
+//> `a` takes 1 argument, found 2
+
+=== none_for_one_that_has_to_be_there
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data)
+}
+
+fn main() { a(none) }
+//> type mismatch: expected `fn()`, found `_?`
+
+=== one_during_the_call_or_none
+extern "C" from "x.h" {
+    fn a(f: (&fn(i32) -> i32)?)
+}
+
+fn main() {}
+//> C doesn't know the type `(&fn(i32) -> i32)?`
+//> leave out the `&`: `(fn(i32) -> i32)?`
+
+=== no_data_for_one_that_c_keeps
+extern "C" from "x.h" {
+    fn a(f: (fn(i32) -> i32)?)
+}
+
+fn main() {
+    let n: i32 = 1
+    a(|x| x + n)
+}
+//> this closure can't use `n`
+//> if C has a `void *` for it, declare that: `f: fn(f.data), f.data`
+
+=== a_variable_without_data
+extern "C" from "x.h" {
+    fn a(f: (fn(i32) -> i32)?)
+}
+
+fn main() {
+    let f: (fn(i32) -> i32)? = none
+    a(f)
+}
+//> C can only get a function that is written here by its name
+
+=== a_kept_one_that_changes_something
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data)
+}
+
+fn main() {
+    let mut n = 0
+    a(|| { n += 1 })
+    print(n)
+}
+//> this closure can't change `n`
+//> a `Mutex` can be changed by all of them: `let n = sync.mutex(..)`
+
+=== a_kept_one_that_borrows
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data)
+}
+
+fn main() {
+    let name = str("a")
+    let part = &name
+    a(|| print(part))
+}
+//> this closure can't take `part` along
+//> make a text of its own first: `let part = str(part)`
+
+=== a_kept_one_takes_along
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data)
+}
+
+fn main() {
+    let name = str("a")
+    a(|| print(name))
+    print(name)
+}
+//> `name` was already moved
+
+=== a_lent_one_cannot_be_kept
+extern "C" from "x.h" {
+    fn a(f: fn(f.data), f.data)
+}
+
+fn main() { b(|| print(1)) }
+
+fn b(g: &fn()) { a(g) }
+//> type mismatch: expected `fn()`, found `&fn()`

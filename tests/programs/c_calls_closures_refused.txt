@@ -5,7 +5,7 @@ extern "C" from "x.h" {
 
 fn main() {}
 //> `f` has no `user`
-//> `f.data` is the `void *` of C that belongs to the function `f`
+//> a function for C can have `f.data`, the `void *` that belongs to it, and `f.free`, the function that frees that
 
 === c_does_not_get_it
 extern "C" from "x.h" {
@@ -64,24 +64,6 @@ extern "C" from "x.h" {
 
 fn main() {}
 //> this belongs to `g`, and not to `f`
-
-=== kept
-extern "C" from "x.h" {
-    fn a(f: fn(f.data), f.data)
-}
-
-fn main() {}
-//> C can't keep a closure with `data` yet
-//> if C only calls it during this call, write `f: &fn(f.data)`
-
-=== kept_and_optional
-extern "C" from "x.h" {
-    fn a(f: (fn(f.data))?, f.data)
-}
-
-fn main() {}
-//> C can't keep a closure with `data` yet
-//> if C only calls it during this call, write `f: &fn(f.data)`
 
 === data_in_the_call
 extern "C" from "x.h" {

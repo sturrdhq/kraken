@@ -1,8 +1,14 @@
+#define _POSIX_C_SOURCE 200809L
 #include "calls.h"
+#include <fcntl.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 struct room { int number; };
 
@@ -130,3 +136,94 @@ bool stays_with(void (*f)(void *), void *data) {
     f(data);
     return pthread_equal(before, pthread_self());
 }
+
+static struct { int (*f)(void *, int); void *data; void (*done)(void *); } now;
+void no_event(void) {
+    void *data = now.data;
+    void (*done)(void *) = now.done;
+    memset(&now, 0, sizeof(now));
+    if (done) done(data);
+}
+void on_event(int (*f)(void *, int), void *data, void (*done)(void *)) {
+    no_event();
+    now.f = f, now.data = data, now.done = done;
+}
+int event(int n) { return now.f ? now.f(now.data, n) : -1; }
+bool is_event(int (*f)(void *, int), void *data) { return f == now.f && data == now.data; }
+static atomic_int told, was_freed;
+static void *frees(void *unused) {
+    while (!atomic_load(&told)) sched_yield();
+    no_event();
+    atomic_store(&was_freed, 1);
+    return unused;
+}
+void a_thread_frees(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, frees, NULL) == 0) pthread_detach(thread);
+}
+void tell(void) { atomic_store(&told, 1); }
+int is_freed(void) { return atomic_load(&was_freed); }
+static void *feeds(void *unused) {
+    int pipe = open("pipe", O_WRONLY);
+    no_event();
+    close(pipe);
+    return unused;
+}
+void a_thread_feeds(void) {
+    pthread_t thread;
+    if (mkfifo("pipe", 0600) == 0 && pthread_create(&thread, NULL, feeds, NULL) == 0) pthread_detach(thread);
+}
+static struct { void *data; void (*done)(void *); int stop; } searching;
+static void *frees_after_stop(void *unused) {
+    while (!__atomic_load_n(&searching.stop, __ATOMIC_SEQ_CST)) sched_yield();
+    searching.done(searching.data);
+    return unused;
+}
+void search(void (*f)(void *, int *), void *data, void (*done)(void *)) {
+    pthread_t thread;
+    searching.data = data, searching.done = done, searching.stop = 0;
+    if (pthread_create(&thread, NULL, frees_after_stop, NULL) != 0) return;
+    f(data, &searching.stop);
+    pthread_join(thread, NULL);
+}
+int parts_set(void) { return (now.f != NULL) + (now.data != NULL) + (now.done != NULL); }
+
+static struct { void (*f)(void *); void *data; void (*done)(void *); } next;
+void later(void (*f)(void *), void *data, void (*done)(void *)) { next.f = f, next.data = data, next.done = done; }
+bool run_later(void) {
+    if (!next.f) return false;
+    next.f(next.data);
+    next.done(next.data);
+    next.f = NULL;
+    return true;
+}
+
+bool stays_until_freed(void (*f)(void *), void *data, void (*done)(void *)) {
+    pthread_t before = pthread_self();
+    f(data);
+    done(data);
+    return pthread_equal(before, pthread_self());
+}
+
+struct shared { void (*f)(void *); void *data; void (*done)(void *); int left; pthread_mutex_t lock; };
+static void *run_shared(void *of) {
+    struct shared *all = of;
+    for (int i = 0; i < 50; i++) all->f(all->data);
+    pthread_mutex_lock(&all->lock);
+    bool is_last = --all->left == 0;
+    pthread_mutex_unlock(&all->lock);
+    if (is_last) all->done(all->data);
+    return NULL;
+}
+void threads_keep(void (*done)(void *), int count, void (*f)(void *), void *data) {
+    pthread_t threads[16];
+    struct shared all = {f, data, done, count, PTHREAD_MUTEX_INITIALIZER};
+    for (int i = 0; i < count; i++) pthread_create(&threads[i], NULL, run_shared, &all);
+    for (int i = 0; i < count; i++) pthread_join(threads[i], NULL);
+}
+
+static struct { int (*f)(int, void *); void *data; } ever;
+void always(int (*f)(int, void *), void *data) { ever.f = f, ever.data = data; }
+int call_always(int n) { return ever.f(n, ever.data); }
+
+int maybe(int (*f)(int)) { return f ? f(20) : -1; }

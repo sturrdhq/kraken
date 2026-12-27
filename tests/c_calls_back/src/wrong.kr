@@ -24,6 +24,13 @@ extern "C" from "calls.h" {
     fn takes_flag(f: &fn()) -> i32
     fn takes_old(f: fn()) -> i32
     fn takes_macro(f: fn()) -> bool
+    fn on_event(f: fn(i32, f.data) -> i32, f.free, f.data)
+    fn later(f: fn(f.data), f.data)
+    fn threads_keep(count: i32, f.free, f: fn(f.data, i32), f.data)
+    fn always(f: fn(i32, f.data) -> i32, f.data, f.free)
+    fn maybe(f: (fn(u8) -> i32)?) -> i32
+    fn keep_names(f: fn(f.data, *u8), f.data, f.free)
+    fn keep_text(f: fn(f.data), f.data, f.free)
     fn casts(f: fn(i64), n: i32)
     fn calls_twice(f: fn(i64), n: i32)
     fn asks(f: (fn(i64) -> i32)?, n: i32) -> i32

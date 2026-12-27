@@ -937,7 +937,13 @@ impl Function<'_> {
             parts.push((name.span, format!("C has {count}")));
         }
         for (k, param) in self.decl.params.iter().enumerate() {
-            let is_wrong = errors.iter().any(|error| error.place == Some(Place::Param(i, k)) && !error.message.starts_with("too "));
+            let is_part = param.ty.is_c_part();
+            let is_wrong = errors.iter().any(|error| match error.place {
+                Some(Place::Param(_, at)) => at == k && !error.message.starts_with("too "),
+                // Nobody has written what a `clicked.free` gets.
+                Some(Place::Given(_, at, _) | Place::Gives(_, at)) => at == k && is_part,
+                _ => false,
+            });
             // The name of a type says nothing about a function.
             let of_function = plain.params.get(k).and_then(|ty| CSignature::behind_pointer(ty));
             let of_function = of_function.map(|c| format!("{} (*)({})", c.result, c.shown_params()));
@@ -979,14 +985,26 @@ impl Function<'_> {
         }
     }
 
+    /// The name of a parameter that C keeps with its `data`, if the declaration says nothing about how C frees that.
+    fn without_free(&self) -> Option<&str> {
+        let params = &self.decl.params;
+        let keeps = |param: &&Param| {
+            let parts = callbacks::written_parts(&param.ty);
+            parts.is_some_and(|(before, f, _)| !before.starts_with('&') && f.params.iter().any(|p| p.ty.is_c_part()))
+        };
+        let mut all = params.iter().filter(keeps).map(|param| &param.name.name[..]);
+        all.find(|name| !params.iter().any(|param| param.name.name == format!("{name}.free")))
+    }
+
     /// The first parameter that is a function in C, but not in the declaration, as one that can be `none`. C headers don't
-    /// say whether it can be.
+    /// say whether it can be. With a `clicked.data`, the parameters could be in another order.
     fn or_none(&self, plain: &CSignature, file: &CFile) -> Option<String> {
-        if self.decl.params.len() != plain.params.len() {
+        let params = &self.decl.params;
+        if params.len() != plain.params.len() || params.iter().any(|param| param.ty.is_c_part()) {
             return None;
         }
-        let is_other = |param: &Param| callbacks::written_parts(&param.ty).is_none() && !param.ty.is_c_part();
-        let mut others = self.decl.params.iter().zip(&plain.params).filter(|(param, _)| is_other(param));
+        let is_other = |param: &Param| callbacks::written_parts(&param.ty).is_none();
+        let mut others = params.iter().zip(&plain.params).filter(|(param, _)| is_other(param));
         let (param, c) = others.find_map(|(param, plain)| Some((param, CSignature::behind_pointer(plain)?)))?;
         let ty = callbacks::in_kraken(&c, None, true, |_| true, &mut Vec::new())?;
         Some(format!("{}: ({})?", param.name.name, file.as_written(&ty)))
@@ -1030,10 +1048,18 @@ impl Function<'_> {
         let mut line = format!("fn {}(", self.decl.name.name);
         // Where each parameter was written. A `clicked.data` can only stand where C has a `void *`.
         let mut order: Vec<usize> = (0..plain.params.len()).collect();
-        let is_part = |k: usize| self.decl.params.get(k).is_some_and(|param| param.ty.is_c_part());
-        for k in (0..order.len()).filter(|k| is_part(*k) && !callbacks::is_any(&plain.params[*k])) {
-            let fits = |m: &usize| callbacks::is_any(&plain.params[*m]) && !is_part(order[*m]);
-            if let Some(m) = (0..order.len()).find(fits) {
+        let part = |k: usize| self.decl.params.get(k).map(|param| &param.ty).filter(|ty| ty.is_c_part());
+        for k in 0..order.len() {
+            let Some(own) = part(order[k]).filter(|own| !callbacks::fits_part(own, &plain.params[k])) else { continue };
+            let fits = |m: &usize| {
+                let is_there = part(order[*m]).is_some_and(|own| callbacks::fits_part(own, &plain.params[*m]));
+                callbacks::fits_part(own, &plain.params[*m]) && !is_there
+            };
+            // Best a place where something else is wrong too. A function with a `void *` can also be `clicked` itself.
+            let is_wrong = |m: &usize| errors.iter().any(|error| error.place == Some(Place::Param(i, *m)));
+            let place = (0..order.len()).filter(fits).find(is_wrong);
+            let other = || (0..order.len()).find(fits).filter(|_| callbacks::is_any_part(own));
+            if let Some(m) = place.or_else(other) {
                 order.swap(k, m);
             }
         }
@@ -1051,13 +1077,19 @@ impl Function<'_> {
         };
         let lost: Vec<String> = (0..self.decl.params.len())
             .filter(|function| !has_data(*function))
-            .map(|function| format!("{}.data", self.decl.params[function].name.name))
+            .flat_map(|function| {
+                ["data", "free"].map(|part| format!("{}.{part}", self.decl.params[function].name.name))
+            })
             .collect();
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
             let own = self.decl.params.get(order[k]);
             line += if k > 0 { ", " } else { "" };
+            if let (None, Some(function)) = (own, self.without_free().filter(|_| callbacks::is_free(plain))) {
+                write!(line, "{function}.free").unwrap();
+                continue;
+            }
             let own = own.filter(|param| !lost.contains(&param.name.name));
-            if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::is_any(plain)) {
+            if let Some(part) = own.filter(|param| param.ty.is_c_part() && callbacks::fits_part(&param.ty, plain)) {
                 line += &part.name.name;
                 continue;
             }

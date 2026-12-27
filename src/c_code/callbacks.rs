@@ -24,6 +24,9 @@ pub struct Callback {
 impl Callback {
     pub fn new(ty: &Type, written: &TypeExpr) -> Option<Callback> {
         let FnType { params, return_type, .. } = ty.in_sum().as_fn()?;
+        if written.is_c_part() {
+            return Some(Callback { params: params.clone(), result: return_type.clone(), data: Some(0) });
+        }
         let mut params: Vec<Type> = params.iter().map(as_pointer).collect();
         let (_, written, _) = written_parts(written)?;
         for (ty, written) in params.iter_mut().zip(&written.params) {
@@ -128,6 +131,21 @@ pub fn written_parts(ty: &TypeExpr) -> Option<(&'static str, &FnTypeExpr, &'stat
 /// Whether C says nothing about what is behind a pointer.
 pub fn is_any(c: &str) -> bool {
     c.split_whitespace().filter(|word| *word != "const" && !word.starts_with("_N")).eq(["void", "*"])
+}
+
+/// Whether a `clicked.data` or `clicked.free` can stand where C has the type `c`.
+pub fn fits_part(part: &TypeExpr, c: &str) -> bool {
+    if is_any_part(part) { is_any(c) } else { is_free(c) }
+}
+
+/// Whether it is a `clicked.data`, and not a `clicked.free`.
+pub fn is_any_part(part: &TypeExpr) -> bool {
+    matches!(&part.kind, TypeKind::CPart { part, .. } if part.name != "free")
+}
+
+/// Whether C has a function there that can free a `clicked.data`.
+pub fn is_free(c: &str) -> bool {
+    CSignature::behind_pointer(c).is_some_and(|c| c.result == "void" && c.params.len() == 1 && is_any(&c.params[0]))
 }
 
 /// `*i32` as a `&i32`, or with a `?`, if it was written like that before. With `is_any`, what was written behind the pointer
