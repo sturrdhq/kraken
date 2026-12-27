@@ -229,7 +229,8 @@ pub(crate) const SHOWS_CALLS: &str = "-DKR_SHOWS_CALLS";
 
 /// The code for that, compiled once and then kept in the cache.
 pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool) -> Result<PathBuf, String> {
-    let mut flags = vec!["-std=c11", "-Oz"];
+    // `-mno-outline` costs 152 bytes. With it, a test can look for moved code in the whole program.
+    let mut flags = vec!["-std=c11", "-Oz", "-mno-outline"];
     if cleans_up {
         flags.extend(["-fexceptions", "-DKR_CLEANS_UP"]);
     }

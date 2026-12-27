@@ -296,7 +296,8 @@ impl Writer<'_> {
             return *at;
         }
         let at = self.out.len();
-        self.out.extend(self.sources[file].0.name.bytes().filter(|byte| *byte != 0));
+        let name = self.sources.get(file).map_or("", |(source, _)| source.name.as_str());
+        self.out.extend(name.bytes().filter(|byte| *byte != 0));
         self.out.push(0);
         self.files.insert(file, at);
         at
