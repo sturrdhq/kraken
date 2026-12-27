@@ -891,6 +891,27 @@ error: unhandled error from `save`
 
 **Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
 
+### lost-task-error
+
+A [task](concurrency.md) whose function can fail is started, and nothing waits for it.
+
+```kraken error
+import "std/sync"
+
+fn save() fails str { fail "disk full" }
+
+fn main() {
+    sync.spawn(save)
+}
+```
+
+```text
+error: nobody would see the error of this task
+  = help: keep the task and write `try task.wait()`, or handle the error inside of the task
+```
+
+**Fix:** Keep the task and [wait for it](std-sync.md#wait-for-a-result), or handle the error in the function itself.
+
 ### wrong-fail
 
 `fail` stands in a function that has no `fails`.

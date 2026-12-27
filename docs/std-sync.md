@@ -73,8 +73,9 @@ fn main() fails str {
 
 - If the function can fail, so can `wait`. Use [`try` or `else`](ref-errors.md) as for a normal call.
 - `wait_each` waits for a list of tasks and gives the results in the same order. If one of them fails, it still waits for all, and then fails with the first error in the list.
-- If the task had a [panic](ref-panics.md), `wait` is a panic too.
+- If the task had a [panic](ref-panics.md), `wait` is a panic too. `wait_each` then doesn't wait for the others.
 - Without `wait`, the task still runs to its end, and its result is dropped.
+- A function that can fail needs a `wait`. `sync.spawn(names)` alone is [an error](ref-compiler-errors.md#lost-task-error), because nobody would see what went wrong. If you keep the task in a variable and never wait, the error is lost.
 - The type is `Task[int]`, or `Task[int fails str]` for a function that can fail, and `Task[void]` for one without a result.
 
 Only `spawn` and `spawn_os` give a task. A function that needs values, as with `spawn1`, sends its result through a [channel](#example).
