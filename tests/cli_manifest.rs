@@ -367,7 +367,8 @@ fn help() {
         "  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)\n",
         "  kraken fmt [paths]               format files in place (--check, --stdin)\n",
         "  kraken lint [paths]              find mistakes and untidy code (--fix)\n",
-        "\nInside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path.\n",
+        "  kraken reach [file.kr]           show what can use files, the network, other programs or C code\n",
+        "\nInside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, `lint`, and `reach` work without a path.\n",
     ] {
         assert!(help.contains(line), "{line} is not in {help}");
     }

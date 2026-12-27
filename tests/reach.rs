@@ -126,7 +126,10 @@ fn no_list_with_mistakes() {
 
 #[test]
 fn without_a_project() {
-    let project = Project::with(&[("app.kr", "fn main() { print(read_file(\"x\") else _ { return }) }\n")]);
+    let project = Project::with(&[
+        ("app.kr", "fn main() { print(read_file(\"x\") else _ { return }) }\n"),
+        ("other.kr", "a program next to it, with a mistake\n"),
+    ]);
     let want = "app  files\n  files: read_file, in app.kr:1:19\n";
     assert_eq!(project.reach(&["app.kr"]), (Some(0), want.to_string(), String::new()));
     let (code, list, mistakes) = project.reach(&[]);

@@ -545,11 +545,14 @@ fn run_reach(args: &[String]) {
         [] => open_project("reach", ErrorFormat::Human).entry,
         _ => PathBuf::from(only_file("reach", args)),
     };
-    let project = match modules::load_all(&path, &modules::Unsaved::new()) {
+    let root = manifest::root_of(&path);
+    // In a project, every file counts. A single program can lie next to others that have nothing to do with it.
+    let load = if root.is_some() { modules::load_all } else { modules::load };
+    let project = match load(&path, &modules::Unsaved::new()) {
         Ok(project) => project,
         Err(err) => stop(Failure::unreadable(&path.display().to_string(), &err)),
     };
-    let settings = match manifest::root_of(&path).map(manifest::load) {
+    let settings = match root.map(manifest::load) {
         Some(Ok(manifest)) => manifest.c,
         // `kraken build` explains what is wrong in it. Without it, a header is shown as one of the system.
         _ => c_code::Settings::default(),
