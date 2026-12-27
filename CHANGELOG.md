@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
+- `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
 - **Constants of C**: an `extern "C"` block can declare them, also macros and the values of an `enum`: `const SDL_INIT_VIDEO: u32`. The value comes from the header in every build, so nobody has to copy it. If the type doesn't fit, the message says which one does.
 - **Constants as arms of a `when`**: `when key { KEY_LEFT { left() } KEY_RIGHT { right() } _ {} }`, with constants of Kraken and of C. A name that isn't a constant is an error, and never a new variable.
 

@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -103,6 +104,19 @@ pub struct CError {
     line: String,
     /// The name that clang thinks was meant.
     pub similar: Option<String>,
+}
+
+impl CError {
+    /// Whether clang stopped at a line such as `@interface Window : NSObject`. No line of C starts like that.
+    fn is_in_objective_c(&self) -> bool {
+        let mut parts = self.line.splitn(3, ':');
+        let (Some(file), Some(Ok(line))) = (parts.next(), parts.next().map(str::parse::<usize>)) else {
+            return false;
+        };
+        let text = fs::read(file).unwrap_or_default();
+        let line = line.checked_sub(1).and_then(|before| text.split(|byte| *byte == b'\n').nth(before));
+        line.is_some_and(|line| line.trim_ascii_start().starts_with(b"@"))
+    }
 }
 
 pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSet<&str>) -> Vec<CFile<'a>> {
@@ -338,10 +352,16 @@ impl CFile<'_> {
             return found.with_code("c-header").with_help(help);
         }
         let shown: Vec<String> = self.headers.iter().map(|header| format!("\"{}\"", header.name)).collect();
-        Diagnostic::error(format!("clang found a mistake in {}", shown.join(" or ")), self.headers[0].span)
-            .with_code("c-header")
-            .with_note(error.line.clone())
-            .with_help("if it needs another header before it, add an empty block for that one: `extern \"C\" from \"stdio.h\" {}`")
+        let shown = shown.join(" or ");
+        let (message, help) = if error.is_in_objective_c() {
+            let help = "move it from the header to the `.m` file that needs it, or put it between `#ifdef __OBJC__` and `#endif`";
+            (format!("there is Objective-C in {shown}, and Kraken can only use C"), help)
+        } else {
+            let help = "if it needs another header before it, add an empty block for that one: `extern \"C\" from \"stdio.h\" {}`";
+            (format!("clang found a mistake in {shown}"), help)
+        };
+        let found = Diagnostic::error(message, self.headers[0].span).with_code("c-header");
+        found.with_note(error.line.clone()).with_help(help)
     }
 
     pub fn wrong_struct(&self, i: usize, error: &CError) -> Diagnostic {
