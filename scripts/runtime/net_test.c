@@ -2212,14 +2212,7 @@ static void serves(void* args) {
 
 #define VISITORS 16
 
-/* So many may be behind for another reason: if the computer is busy, the system can stop a thread that answers one
- * of them, and the others rightly go on. */
-#define STOPPED_MOST 3
-
-static int by_number(const void* a, const void* b) { return *(const int*)a - *(const int*)b; }
-
-/* Returns how many answers more than the last visitor somebody had, at any time. The last `STOPPED_MOST` don't
- * count. If whoever comes back overtakes the others, about half of them are behind. */
+/* Returns how many answers more than the last visitor somebody had, at any time. */
 static int most_ahead(struct pollfd* all, int answers) {
     int had[VISITORS] = {0};
     int ahead = 0;
@@ -2234,11 +2227,9 @@ static int most_ahead(struct pollfd* all, int answers) {
             sum++;
             CHECK(write(all[i].fd, "x", 1) == 1, "write");
         }
-        int sorted[VISITORS];
-        memcpy(sorted, had, sizeof(had));
-        qsort(sorted, VISITORS, sizeof(int), by_number);
-        int more = sorted[VISITORS - 1] - sorted[STOPPED_MOST];
-        ahead = more > ahead ? more : ahead;
+        int least = had[0];
+        for (int i = 1; i < VISITORS; i++) least = had[i] < least ? had[i] : least;
+        for (int i = 0; i < VISITORS; i++) ahead = had[i] - least > ahead ? had[i] - least : ahead;
     }
     /* Every one still gets an answer to its last request. */
     for (int i = 0; i < VISITORS; i++) {
@@ -2261,17 +2252,18 @@ static void visitors_take_turns(void) {
         Answers x = {0, fd};
         CHECK(kr_net_park(fd, 60000, serves, &x, sizeof(x)) == 0, "park");
     }
-    /* If the computer is busy, it can stop one of the threads here in the middle of a round. So what counts
-     * is the round in the middle. */
+    /* If the computer is busy, it can stop one of the threads here in the middle of a round, and then the others
+     * rightly go on. If many programs compute, that happens in most rounds. But if whoever comes back overtakes the
+     * others, it happens in all of them. So what counts is a calm round: a quarter of them are calmer. */
     int rounds[17] = {0}; /* how many rounds had so many */
     for (int round = 0; round < 41; round++) {
         int ahead = most_ahead(all, 5 * VISITORS);
         rounds[ahead < 16 ? ahead : 16]++;
     }
-    int middle = 0;
-    for (int n = rounds[0]; n <= 20; n += rounds[middle]) middle++;
-    if (getenv("SHOW") != NULL) printf("somebody was %d answers ahead\n", middle);
-    CHECK(middle <= 7, "a visitor who comes back does not overtake the others");
+    int calm = 0;
+    for (int n = rounds[0]; n <= 10; n += rounds[calm]) calm++;
+    if (getenv("SHOW") != NULL) printf("somebody was %d answers ahead\n", calm);
+    CHECK(calm <= 7, "a visitor who comes back does not overtake the others");
     for (int i = 0; i < VISITORS; i++) kr_net_close(&all[i].fd);
     others_end();
 }
