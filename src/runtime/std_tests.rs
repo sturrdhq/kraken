@@ -30,6 +30,7 @@ const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const CRASH_TEST: &str = include_str!("../../scripts/runtime/crash_test.c");
 const CRASH_ONE_TEST: &str = include_str!("../../scripts/runtime/crash_one_test.c");
 const CALLS_TEST: &str = include_str!("../../scripts/runtime/calls_test.c");
+const JOIN_TEST: &str = include_str!("../../scripts/runtime/join_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 const COMPRESS_TEST: &str = include_str!("../../scripts/runtime/compress_test.c");
@@ -1201,6 +1202,7 @@ fn tasks_locks_channels_and_shared_values_work() {
         "shared",
         "lock",
         "channel",
+        "naps",
         "sides",
         "tasks",
         "changes",
@@ -1313,6 +1315,39 @@ fn a_crash_ends_only_its_task() {
         s.spawn(|| check("crash_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
         s.spawn(|| match thread_sanitizer(dir) {
             Some(flags) => check("crash_threads", flags),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+/// The result of a task belongs to whoever waits for it, or to the task if nobody does.
+#[test]
+fn a_task_gives_its_result_to_the_one_who_waits() {
+    let dir = &TempDir::new("join");
+    let check = |name: &str, flags: &[&str]| {
+        let bin = &dir.build(name, JOIN_TEST, &[flags, CLEANS_UP].concat());
+        // The sanitizers need more memory themselves.
+        let memory = (!flags.iter().any(|flag| flag.starts_with("-fsanitize"))).then_some(&["memory"][..]);
+        std::thread::scope(|s| {
+            for args in [&["each"][..], &["many", "1"], &["many", "2"], &["race", "10000"]].into_iter().chain(memory) {
+                s.spawn(move || {
+                    let (code, out, errors) = outcome(Command::new(bin).args(args), b"");
+                    let crashes = ["list index out of bounds: index 9, len 3", "the task has crashed, so it has no result"];
+                    let is_expected = |line: &&str| {
+                        line.strip_prefix("kraken panic: ").is_some_and(|message| crashes.contains(&message))
+                    };
+                    let other = errors.lines().find(|line| !is_expected(line));
+                    assert_eq!((code, out.as_str(), other), (Some(0), "", None), "{name} {args:?}");
+                });
+            }
+        });
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check("join_fast", &["-O3"]));
+        s.spawn(|| check("join_checked", SANITIZE));
+        s.spawn(|| check("join_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => check("join_threads", flags),
             None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         });
     });

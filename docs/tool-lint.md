@@ -81,6 +81,10 @@ An arm of a [`when`](ref-when.md) that never runs, because an earlier one covers
 
 A division by a literal zero.
 
+### two-lookups
+
+`m[key] = (m.get(key).copy() else 0) + 1`, which searches the map twice. [`*m.get_or_insert(key, 0) += 1`](ref-maps.md#get_or_insert) searches once. `--fix` changes it.
+
 ### split-character
 
 A range such as `text[i..i + 1]` that can cut a character with several bytes in half, which is a [panic](ref-panics.md). Use [`slice`](ref-text.md#slice).

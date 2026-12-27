@@ -25,6 +25,7 @@ impl Drop for TempDir {
 /// The name of a program, its source, what it prints and its exit code, which is 1 after a crash that it caught.
 const PROGRAMS: &[(&str, &str, &str, i32)] = &[
     ("ways", include_str!("start_values/ways.kr"), include_str!("start_values/ways.txt"), 1),
+    ("results", include_str!("start_values/results.kr"), include_str!("start_values/results.txt"), 0),
     ("kinds", include_str!("sizes/kinds.kr"), include_str!("sizes/kinds.txt"), 0),
     ("cases", include_str!("sizes/cases.kr"), include_str!("sizes/cases.txt"), 0),
     ("edges", include_str!("sizes/edges.kr"), include_str!("sizes/edges.txt"), 0),
@@ -126,4 +127,21 @@ fn only_numbers_with_gaps_start_without_a_value() {
     for ty in ["KrS_Named", "KrS_Listed", "KrS_Lent", "KrS_Door", "KrE_Color", "KrE_Word", "KrArr_A4_O_i64"] {
         assert!(!starts_empty(ty), "{ty}");
     }
+}
+
+/// While nothing fails, a function does nothing for its errors. If the text of an error had its variable at the start of the
+/// function, clang would write zeros into it each time.
+#[test]
+fn nothing_is_done_for_an_error_that_does_not_come() {
+    let dir = TempDir::new("good_way");
+    let c = c_code(&dir.0, include_str!("start_values/results.kr"));
+    let step =
+        c.split("\nKR_UNUSED static KrRes_i64__str kr_fn_step(int64_t v0) {\n").nth(1).expect("has the function");
+    let step = step.split("\n}\n").next().unwrap();
+    let start: Vec<&str> = step.lines().take_while(|line| line.starts_with("    KR_UNUSED ")).collect();
+    let of_an_error = |line: &&&str| line.contains(" KrStr ") || line.contains("KrRes_i64__str");
+    assert_eq!(start.iter().filter(of_an_error).count(), 0, "{step}");
+    // The text is made in a function of its own, and the result for it in one piece.
+    assert_eq!(step.matches("text__of").count(), 2, "{step}");
+    assert_eq!(step.matches("    return (KrRes_i64__str){ .is_ok = false, .u = { .err = v").count(), 2, "{step}");
 }

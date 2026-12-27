@@ -10,7 +10,8 @@
 //! that isn't found becomes a full name too, so it can't lead to something in another module by
 //! accident. The checker reports it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use crate::diagnostics::suggest_similar;
 use crate::modules::{LANGUAGE_MODULE, LANGUAGE_TRAITS, LoadedFile, Project};
 use crate::span::{Diagnostic, Span};
 use crate::stdlib;
-use crate::types::{FloatType, IntType, REPLACE};
+use crate::types::{FROM, FloatType, IntType, REPLACE};
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -34,6 +35,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         lengths: Vec::new(),
     };
     let mut errors = Vec::new();
+    let mut opened = BTreeMap::new();
     let c_items = c_items_of(project);
     for (file_idx, file) in project.files.iter().enumerate() {
         let mut names = Names {
@@ -48,6 +50,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             scopes: Vec::new(),
             in_length: false,
             lengths: Vec::new(),
+            opened: BTreeMap::new(),
             errors: Vec::new(),
         };
         for (import, module) in file.program.imports.iter().zip(&file.imports) {
@@ -73,8 +76,43 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         }
         errors.append(&mut names.errors);
         program.lengths.append(&mut names.lengths);
+        opened.append(&mut names.opened);
     }
+    open_traits(&mut program, opened);
     (program, errors)
+}
+
+/// Adds the trait `From[ParseError]` for each type that stands in the brackets somewhere: `From` with that type in place of
+/// its `X`. After this it is a trait like any other, so a type can have several of them. `opened` has their names.
+fn open_traits(program: &mut Program, opened: BTreeMap<String, TypeExpr>) {
+    let is_from = |item: &&Item| matches!(item, Item::Trait(t) if t.name.name == FROM);
+    let Some(Item::Trait(from)) = program.items.iter().find(is_from).cloned() else { return };
+    program.items.extend(opened.into_iter().map(|(name, ty)| {
+        let mut t = from.clone();
+        t.name.name = name;
+        for param in std::mem::take(&mut t.type_params) {
+            let types =
+                t.functions.iter_mut().flat_map(|f| f.params.iter_mut().map(|p| &mut p.ty).chain(&mut f.return_type));
+            types.for_each(|written| written.replace(&param.name, &ty));
+        }
+        Item::Trait(t)
+    }));
+}
+
+/// The full name of the trait `From` for an error of this type, such as `std/traits::From[std/json::ParseError]`. A
+/// type that has two names gets only one of them.
+pub fn from_trait(error: &TypeExpr) -> String {
+    let is_letter = |c: char| c.is_alphanumeric() || c == '_';
+    let written = fmt_type(error);
+    let mut out = format!("{FROM}[");
+    let mut rest = written.as_str();
+    while let Some(start) = rest.find(is_letter) {
+        let end = rest[start..].find(|c| !is_letter(c)).map_or(rest.len(), |len| start + len);
+        out.push_str(&rest[..start]);
+        out.push_str(one_name(&rest[start..end]));
+        rest = &rest[end..];
+    }
+    out + rest + "]"
 }
 
 /// Writes the full names in a message the way a reader knows them: `Client` in a message about the
@@ -111,6 +149,14 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
 /// Leaves out the modules in a name, for what `print` writes: `<Client>`.
 pub fn without_modules(name: &str) -> String {
     shown_names(name, |_, name| Some(name.to_string()))
+}
+
+/// The names in a type as code in the module `here` writes them after `import "std/json"`: `json.ParseError`.
+pub fn as_written(ty: &str, here: &str) -> String {
+    shown_names(ty, |module, name| {
+        let last = module.rsplit('/').next().filter(|_| module != here && module != LANGUAGE_MODULE);
+        Some(last.map_or(name.to_string(), |last| format!("{last}.{name}")))
+    })
 }
 
 /// Replaces every `module::name` in a text by what `show` gives for it.
@@ -221,7 +267,7 @@ pub fn name_functions(i: &mut ImplDecl) {
     let (Some(of_trait), Some(owner)) = (i.trait_name(), owner_of_impl(i)) else {
         return;
     };
-    let before = format!("{}{IN_MODULE}{}::", of_trait.replace("::", "/"), i.module);
+    let before = format!("{}{IN_MODULE}{}::", as_path(of_trait), i.module);
     let owner = owner.to_string();
     for f in &mut i.functions {
         if !f.name.name.contains(IN_MODULE) {
@@ -231,6 +277,20 @@ pub fn name_functions(i: &mut ImplDecl) {
         // They can be used wherever the trait can.
         f.is_pub = true;
     }
+}
+
+/// The full name of a trait as one word, without anything that means something in the name of a function.
+fn as_path(of_trait: &str) -> String {
+    let mut out = String::new();
+    for c in of_trait.replace("::", "/").chars() {
+        match c {
+            '[' => out.push('/'),
+            ']' => {}
+            c if c.is_alphanumeric() || c == '_' || c == '/' => out.push(c),
+            c => write!(out, "_{:x}_", c as u32).unwrap(),
+        }
+    }
+    out
 }
 
 /// Stands between the trait and the module in the name of a function of an `impl`.
@@ -245,7 +305,7 @@ fn one_name(ty: &str) -> &str {
 /// The name that a function of the trait `of_trait` with a body has for each type that doesn't write its own. It can use
 /// what the module of the trait can.
 pub fn name_in_trait(of_trait: &str, name: &str) -> String {
-    format!("{}{IN_MODULE}{}::{name}", of_trait.replace("::", "/"), module_of(of_trait))
+    format!("{}{IN_MODULE}{}::{name}", as_path(of_trait), module_of(of_trait))
 }
 
 /// The name of the type of an `impl`, as its functions have it.
@@ -392,6 +452,8 @@ struct Names<'a> {
     /// Whether this is inside the length of an array, where only constants count.
     in_length: bool,
     lengths: Vec<Arc<ConstLen>>,
+    /// The types that stand in the brackets of `From`, each with the name of the trait for it.
+    opened: BTreeMap<String, TypeExpr>,
     errors: Vec<Diagnostic>,
 }
 
@@ -775,8 +837,13 @@ impl Names<'_> {
             }
             Item::Extern(_) => {}
             Item::Trait(t) => {
+                if let Some(first) = t.type_params.first().filter(|_| !self.is_in_std()) {
+                    self.errors.push(Diagnostic::error("a trait can't have type parameters yet", first.span));
+                }
                 self.in_trait = true;
+                let outer = self.add_type_params(&mut t.type_params, &mut TypeLimits::new());
                 t.functions.iter_mut().for_each(|f| self.function(f));
+                self.type_params.truncate(outer);
                 self.in_trait = false;
                 t.seen_in = Some(self.files_with(&t.name.name));
                 t.name.name = self.full(self.module, &t.name.name);
@@ -820,9 +887,14 @@ impl Names<'_> {
     /// The full name of the trait after `impl`, or in a limit such as `T: Shape`.
     fn trait_name(&mut self, ty: &mut TypeExpr) {
         match &mut ty.kind {
-            TypeKind::Named(name) | TypeKind::Generic { name: Ident { name, .. }, .. } => {
-                *name = self.name(name, ty.span, Place::Trait);
+            TypeKind::Generic { name, args } => {
+                name.name = self.name(&name.name, ty.span, Place::Trait);
+                if let ([error], FROM) = (&mut args[..], name.name.as_str()) {
+                    self.type_expr(error);
+                    ty.kind = self.open_from(error);
+                }
             }
+            TypeKind::Named(name) => *name = self.name(name, ty.span, Place::Trait),
             TypeKind::Qualified { module, item } => {
                 let Some(name) = item.item_name() else { return };
                 let found = self.name_in(&module.name, &Ident::new(name, item.span), Place::Trait);
@@ -830,6 +902,19 @@ impl Names<'_> {
             }
             _ => {}
         }
+    }
+
+    /// The trait `From[error]`, which `open_traits` adds to the program.
+    fn open_from(&mut self, error: &TypeExpr) -> TypeKind {
+        if self.type_params.iter().any(|param| error.mentions(&self.full(self.module, param))) {
+            let message = "a type parameter can't stand in the brackets of `From` yet";
+            let found = Diagnostic::error(message, error.span).with_code("open-from");
+            self.errors.push(found.with_help("write an `impl` for each type of error"));
+            return TypeKind::Named(REPORTED.to_string());
+        }
+        let name = from_trait(error);
+        self.opened.entry(name.clone()).or_insert_with(|| error.clone());
+        TypeKind::Named(name)
     }
 
     /// The files in which the trait `name` of this module can be used on a value: the ones of this module,
@@ -926,7 +1011,7 @@ impl Names<'_> {
             | TypeKind::Array { elem: inner, .. }
             | TypeKind::Ref { inner, .. }
             | TypeKind::Optional(inner) => return self.check_shown(inner, place),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.check_shown(k, place);
                 return self.check_shown(v, place);
             }
@@ -1016,7 +1101,7 @@ impl Names<'_> {
             | TypeKind::Ref { inner, .. }
             | TypeKind::CPtr { inner, .. }
             | TypeKind::Optional(inner) => self.type_expr(inner),
-            TypeKind::Map(k, v) => {
+            TypeKind::Map(k, v) | TypeKind::Fails { ok: k, err: v } => {
                 self.type_expr(k);
                 self.type_expr(v);
             }
@@ -1411,6 +1496,7 @@ mod tests {
         all.extend(programs(include_str!("../tests/programs/traits_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/limits_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/debug_refused.txt")));
+        all.extend(programs(include_str!("../tests/programs/try_refused.txt")));
         all.extend(programs(include_str!("../tests/programs/self_refused.txt")));
         assert!(all.len() > 120);
         for (name, src, want) in all {

@@ -193,7 +193,7 @@ struct Dot {}
 impl Shape for Dot {
     fn area(&self) -> int { return 0 }
 
-    fn text(&self) -> str { return str("a dot") }
+    fn text(&self) -> str { return "a dot" }
 }
 
 fn main() {
@@ -239,7 +239,7 @@ fn latest[T: Entry](first: T, lines: &[str]) -> T fails str {
 }
 
 fn main() {
-    let day = latest(Day(n: 3), &[str("9"), str("5")]) else err {
+    let day = latest(Day(n: 3), &["9", "5"]) else err {
         print(err)
         return
     }
@@ -312,7 +312,7 @@ struct User {
 
 impl Named for User {}
 
-fn main() { print(User(id: str("ada")).name()) }
+fn main() { print(User(id: "ada").name()) }
 //> ada
 ```
 
@@ -395,7 +395,7 @@ impl Write for int {
 }
 
 fn main() {
-    let mut page = Page(text: str(""))
+    let mut page = Page(text: "")
     let mut size = Size(bytes: 0)
     7.write_to(&mut page)
     7.write_to(&mut size)

@@ -32,10 +32,10 @@ use crate::runtime::{
     KRAKEN_RUNTIME_H, KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H, KRAKEN_TLS_H,
 };
 use crate::span::Span;
-use crate::start_values::written_before_read;
+use crate::start_values::{declared_later, written_before_read};
 use crate::types::{
-    ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry, is_nullable_pointer, is_shown_in_steps,
-    is_view,
+    ConstVal, FloatType, FnType, IntType, ListOp, TEXT_OF, TextOp, Type, TypeRegistry, is_nullable_pointer,
+    is_shown_in_steps, is_view,
 };
 
 /// How a value of a type lies in memory.
@@ -599,6 +599,8 @@ struct CGenerator<'a> {
     kept_branches: HashSet<BlockId>,
     /// The locals of the function that start without a value in C.
     empty_at_first: HashSet<LocalId>,
+    /// The locals of this function that are declared where they get their value.
+    declared_later: HashSet<LocalId>,
     /// When emitting an outlined `kr_loop_` helper, jumps to this block redirect to `_kr_loop_exit`.
     active_exit_bb: Option<BlockId>,
     /// Active struct-element register promotion for the block currently being emitted.
@@ -759,6 +761,7 @@ impl<'a> CGenerator<'a> {
             map_loops: HashSet::new(),
             kept_branches: HashSet::new(),
             empty_at_first: HashSet::new(),
+            declared_later: HashSet::new(),
             active_exit_bb: None,
             active_struct_promo: None,
             active_scalar_promos: HashMap::new(),
@@ -1730,12 +1733,19 @@ impl<'a> CGenerator<'a> {
             let Some((template, args)) = self.registry.instances.get(&s.name) else {
                 continue;
             };
-            if template != "std/sync::Mutex" {
-                continue;
-            }
             let Some(elem_ty) = args.first() else {
                 continue;
             };
+            if template == "std/sync::Task" {
+                let m = self.mangle(elem_ty);
+                let result = if *elem_ty == Type::Void { String::new() } else { format!(" {} result;", self.c_type(elem_ty)) };
+                writeln!(self.out, "typedef struct KrTaskOf_{m} {{ KrJoin join;{result} }} KrTaskOf_{m};").unwrap();
+                emitted.insert(format!("task {m}"));
+                continue;
+            }
+            if template != "std/sync::Mutex" {
+                continue;
+            }
             let m = self.mangle(elem_ty);
             if !emitted.insert(m.clone()) {
                 continue;
@@ -2035,6 +2045,15 @@ impl<'a> CGenerator<'a> {
         if self.empty_at_first.contains(&id) { "" } else { "={0}" }
     }
 
+    /// Declares the result `id` of a function that can fail, if that isn't done at the start of the function. It starts
+    /// without a value if both of its parts are written right after this.
+    fn declare_result(&mut self, id: LocalId, ty: &Type, has_value: bool) {
+        if self.declared_later.contains(&id) {
+            let start = if has_value { "" } else { "={0}" };
+            writeln!(self.out, "    KR_UNUSED {} v{id}{start};", self.c_type(ty)).unwrap();
+        }
+    }
+
     /// Whether a local of this type may start without a value in C, see `start_values.rs`. It holds no pointer and
     /// nothing that has to be closed, so a mistake could give a wrong number, but never touch other memory. Without gaps
     /// there is nothing to gain. Nor is there for an array, which clang fills faster if it starts with zeros.
@@ -2113,10 +2132,14 @@ impl<'a> CGenerator<'a> {
     }
 
     /// For the function that makes more room in a `Deque`, which is needed so rarely. With its code inside, `push_back` is so
-    /// large that clang makes a call out of it, and that takes more time than adding a value.
+    /// large that clang makes a call out of it, and that takes more time than adding a value. Also for the function that makes
+    /// the text of an error for a `try`: without it, every `try` would have a copy.
     fn never_inline(&self, name: &str) -> &'static str {
-        let is_double = self.registry.written_from.get(name).is_some_and(|from| from == "std/collections::double");
-        if is_double { "KR_NOINLINE KR_COLD " } else { "" }
+        match self.registry.written_from.get(name).map(String::as_str) {
+            Some("std/collections::double") => "KR_NOINLINE KR_COLD ",
+            Some(TEXT_OF) => "KR_NOINLINE ",
+            _ => "",
+        }
     }
 
     /// Writes one of the functions in `deque.kr` that use the field of a slot, if this slot is only a `T` in C.
@@ -6776,6 +6799,14 @@ impl<'a> CGenerator<'a> {
         }
 
         let guards = self.crashes.as_ref().map_or(Vec::new(), |crashes| crashes.guards(f));
+        self.declared_later = declared_later(f, &targeted_bbs);
+        self.declared_later.retain(|id| {
+            !param_ids.contains(id)
+                && !hoisted_alias_ids.contains(id)
+                && !self.hoisted_bufs.contains_key(id)
+                && !guards.iter().any(|guard| guard.local == *id)
+                && !loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(id))
+        });
         // The values of a loop that is a function of its own are guarded there.
         let (loop_guards, guards): (Vec<Guard>, Vec<Guard>) = guards.into_iter().partition(|guard| {
             loop_outlines.iter().flatten().any(|outline| outline.local_vars.contains(&guard.local))
@@ -6953,6 +6984,7 @@ impl<'a> CGenerator<'a> {
                 || fold_plan.folded_locals.contains(&loc.id)
                 || dead_drop_flags.contains(&loc.id)
                 || (use_noalias_worker && hoisted_alias_ids.contains(&loc.id))
+                || self.declared_later.contains(&loc.id)
             {
                 continue;
             }
@@ -7213,8 +7245,12 @@ impl<'a> CGenerator<'a> {
             writeln!(self.out, "    KR_KEEP_BRANCH;").unwrap();
         }
         let bb_foldable = fold_plan.foldable_insts.get(&bb.id);
+        let failing = self.failing_return(bb, fold_plan);
 
         for (idx, inst) in bb.insts.iter().enumerate() {
+            if failing.as_ref().is_some_and(|(at, _)| *at == idx) {
+                continue;
+            }
             match self.active_drop_actions.get(&(bb.id, idx)).copied() {
                 Some(DropAction::Skip) => continue,
                 Some(DropAction::DropUnconditional) => {
@@ -7245,9 +7281,39 @@ impl<'a> CGenerator<'a> {
             }
             update_const_ints_for_inst(inst, &self.addr_taken, &mut self.const_ints);
         }
-        self.emit_term(f, bb, next_bb);
+        match failing {
+            Some((_, value)) => writeln!(self.out, "    return {value};").unwrap(),
+            None => self.emit_term(f, bb, next_bb),
+        }
         self.folded_exprs.clear();
         self.const_ints.clear();
+    }
+
+    /// If a block ends by failing: where the result is made, and the result in one piece. With a local for it, clang would
+    /// check the stack at the end of the whole function, also when nothing fails.
+    fn failing_return(&self, bb: &IrBlock, fold_plan: &FnFoldPlan) -> Option<(usize, String)> {
+        let IrTerm::Return(Some(result)) = bb.term else { return None };
+        if !self.declared_later.contains(&result) {
+            return None;
+        }
+        let at = bb.insts.iter().position(|inst| matches!(inst, IrInst::MakeErr { dst, .. } if *dst == result))?;
+        let IrInst::MakeErr { err, res_ty, .. } = &bb.insts[at] else { return None };
+        if fold_plan.folded_locals.contains(err) {
+            return None;
+        }
+        // Only closing other values can come between the two.
+        let is_other = |(i, inst): (usize, &IrInst)| {
+            self.active_drop_actions.get(&(bb.id, i)) == Some(&DropAction::Skip)
+                || matches!(inst, IrInst::Drop { local, .. } if local != err)
+        };
+        if !bb.insts.iter().enumerate().skip(at + 1).all(is_other) {
+            return None;
+        }
+        let part = match res_ty {
+            Type::Fallible { ok, .. } if **ok == Type::Void => format!(".err = v{err}"),
+            _ => format!(".u = {{ .err = v{err} }}"),
+        };
+        Some((at, format!("({}){{ .is_ok = false, {part} }}", self.c_type(res_ty))))
     }
 
     fn eval_foldable_inst(&self, f: &IrFunction, inst: &IrInst) -> Option<(LocalId, String)> {
@@ -7845,16 +7911,17 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::MakeOk { dst, val, res_ty } => {
+                let val = val.filter(|_| !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void));
+                self.declare_result(*dst, res_ty, val.is_some());
                 writeln!(self.out, "    v{dst}.is_ok = true;").unwrap();
-                if let Some(v) = val
-                    && !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void)
-                {
-                    let ve = self.val_expr(*v);
+                if let Some(v) = val {
+                    let ve = self.val_expr(v);
                     writeln!(self.out, "    v{dst}.u.ok = {ve};").unwrap();
                 }
             }
             IrInst::MakeErr { dst, err, res_ty } => {
                 let ee = self.val_expr(*err);
+                self.declare_result(*dst, res_ty, true);
                 writeln!(self.out, "    v{dst}.is_ok = false;").unwrap();
                 if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
                     writeln!(self.out, "    v{dst}.err = {ee};").unwrap();
@@ -8606,6 +8673,9 @@ impl<'a> CGenerator<'a> {
                 };
                 let call = format!("{}{callee}({})", self.call_at(*at), parts.join(", "));
                 match dst {
+                    Some(d) if self.declared_later.contains(d) => {
+                        writeln!(self.out, "    KR_UNUSED {} v{d} = {call};", self.local_c_type(f, *d)).unwrap();
+                    }
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),
                 }
@@ -8618,6 +8688,9 @@ impl<'a> CGenerator<'a> {
                     self.emit_print_value(*id, ty);
                 }
                 writeln!(self.out, "    putchar('\\n');").unwrap();
+            }
+            IrInst::Format { dst, parts } if parts.is_empty() && self.declared_later.contains(dst) => {
+                writeln!(self.out, "    KR_UNUSED KrStr v{dst} = {{NULL, 0, 0}};").unwrap();
             }
             IrInst::Format { dst, parts } => {
                 self.emit_format(&format!("&v{dst}"), None, parts);
@@ -9585,11 +9658,11 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         // Spawn helpers need a file-scope args struct and trampoline emitted right before the function.
         if matches!(
             template,
-            "std/sync::spawn"
+            "std/sync::spawn_only"
                 | "std/sync::spawn1"
                 | "std/sync::spawn2"
                 | "std/sync::spawn3"
-                | "std/sync::spawn_os"
+                | "std/sync::spawn_os_only"
                 | "std/sync::spawn_os1"
                 | "std/sync::spawn_os2"
                 | "std/sync::spawn_os3"
@@ -9631,6 +9704,40 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
                  }}\n",
                 self.fn_sig_string(f),
                 init_vals.join(", ")
+            )
+            .unwrap();
+            return true;
+        }
+
+        // The result goes into a block that the task and whoever waits for it share.
+        if matches!(template, "std/sync::spawn" | "std/sync::spawn_os") {
+            let elem_ty = self.sync_owner_elem_type(f, true).expect("the result of a task");
+            let (cname, m) = (c_fn_name(&f.name), self.mangle(&elem_ty));
+            let kr_spawn = if template == "std/sync::spawn" { "kr_spawn" } else { "kr_spawn_os" };
+            let fn_ct = self.c_type(&f.params[0].2);
+            let result = if elem_ty == Type::Void { "" } else { "a.join->result = " };
+            let drop_result = self.emit_drop_call(&elem_ty, "&a.join->result").map(|d| format!("        {d};\n"));
+            writeln!(
+                self.out,
+                "typedef struct _KrSpawnArgs_{cname} {{ KrTaskOf_{m}* join; {fn_ct} fn; }} _KrSpawnArgs_{cname};
+KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
+    _KrSpawnArgs_{cname} a;
+    memcpy(&a, _raw, sizeof(a));
+    __attribute__((cleanup(kr_join_crash))) KrJoinTask here = {{ &a.join->join, sizeof(*a.join) }};
+    {result}a.fn();
+    here.join = NULL;
+    if (kr_join_end(&a.join->join, KR_JOIN_DONE)) {{
+{}        kr_free(a.join, sizeof(*a.join));
+    }}
+}}
+{} {{
+    _KrSpawnArgs_{cname} a = {{ (KrTaskOf_{m}*)kr_join_new(sizeof(KrTaskOf_{m})), v{} }};
+    {kr_spawn}(_kr_spawn_tramp_{cname}, &a, sizeof(a));
+    return ({ret_ct}){{ .f_raw = (size_t)(uintptr_t)a.join }};
+}}\n",
+                drop_result.unwrap_or_default(),
+                self.fn_sig_string(f),
+                p(0),
             )
             .unwrap();
             return true;
@@ -11217,6 +11324,41 @@ KR_UNUSED static void _kr_catch_{cname}(void* _raw) {{
 {drop_val}        kr_mutex_drop(&_b->lock);
         kr_shared_free(_b, sizeof(KrMBox_{m}));
     }}",
+                    p(0)
+                )
+            }
+
+            "std/sync::Task.wait" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Task[T].wait elem type");
+                let m = self.mangle(&elem_ty);
+                let (declare, take, give) = match &elem_ty {
+                    Type::Void => (String::new(), "", ""),
+                    ty => (format!("    {} _res;\n", self.c_type(ty)), "    if (_done) _res = _t->result;\n", "\n    return _res;"),
+                };
+                format!(
+                    "\
+    KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{}.f_raw;
+{declare}    bool _done = kr_join_wait(&_t->join);
+{take}    kr_free(_t, sizeof(*_t));
+    if (!_done) kr_panic(\"the task that this waits for has crashed\");{give}",
+                    p(0)
+                )
+            }
+            "std/sync::Task.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Task[T].close elem type");
+                let m = self.mangle(&elem_ty);
+                let drop_result = self
+                    .emit_drop_call(&elem_ty, "&_t->result")
+                    .map(|d| format!("    if (_before == KR_JOIN_DONE) {d};\n"))
+                    .unwrap_or_default();
+                format!(
+                    "\
+    KrTaskOf_{m}* _t = (KrTaskOf_{m}*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_t == NULL) return;
+    uintptr_t _before = kr_join_leave(&_t->join);
+    if (_before == KR_JOIN_RUNS) return;
+{drop_result}    kr_free(_t, sizeof(*_t));",
                     p(0)
                 )
             }
@@ -15464,10 +15606,12 @@ fn generic[T](x: T) { print(x, x.string(), f\"{x}\") }
         });
     }
 
-    /// An own `string` of a type gives back all memory that it takes, also after a crash.
+    /// An own `string` of a type gives back all memory that it takes, also after a crash. So does an error that a `try`
+    /// turns into another one.
     #[test]
     fn own_strings_give_back_their_memory() {
-        let all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
+        let mut all = checker::tests::programs(include_str!("../tests/programs/debug_run.txt"));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/try_run.txt")));
         let run = |(name, src, want): &(&str, String, String)| {
             let (program, registry, errors) = crate::modules::tests::project_in(src).check();
             assert!(errors.is_empty(), "{name}: {errors:?}");
@@ -15520,6 +15664,7 @@ fn main() {
         all.extend(checker::tests::programs(include_str!("../tests/programs/traits_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/limits_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/debug_run.txt")));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/try_run.txt")));
         assert!(all.len() > 23);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);

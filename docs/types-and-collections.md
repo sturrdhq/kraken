@@ -62,7 +62,7 @@ All details: [Integers](ref-integers.md), [Floats](ref-floats.md), [Conversions]
 There are two types of text:
 
 - `str` owns its text. It can grow, and it is freed together with its owner.
-- `&str` only looks at text that somebody else owns. Text in quotes, such as `"hi"`, is a `&str`.
+- `&str` only looks at text that somebody else owns. Text in quotes, such as `"hi"`, is a `&str`, and becomes a `str` [where one is needed](ref-text.md#text-in-quotes).
 
 For a parameter that is only read, use `&str`. For a field that keeps the text, use `str`.
 
@@ -72,7 +72,7 @@ struct User { name: str }
 fn greet(name: &str) -> str { return f"Hello, {name}" }
 
 fn main() {
-    let user = User(name: str("Ada"))
+    let user = User(name: "Ada")
     let mut line = greet(&user.name)
     line.push_str("!")
     print(line, line.len())
@@ -154,8 +154,8 @@ A map finds a value by its key.
 ```kraken
 fn main() {
     let mut ages: [str: int] = [:]
-    ages[str("Ada")] = 36
-    ages[str("Grace")] = 85
+    ages["Ada"] = 36
+    ages["Grace"] = 85
 
     print(ages["Ada"], ages.contains("Alan"))
     print(ages.get("Alan").copy() else 0)
@@ -219,6 +219,7 @@ fn main() {
 | `for i in 0..n` | The numbers from 0 to `n - 1` |
 | `for x in &list` | The items, to read them |
 | `for x in &mut list` | The items, to change them |
+| `for i, x in list` | The number of each item, from 0, and the item |
 | `for k, v in &map` | The keys and values |
 | `for c in text` | The characters |
 | `while a > b` | As long as something is true |
@@ -235,7 +236,7 @@ All details: [Loops](ref-loops.md)
 struct Player { name: str, health: int }
 
 fn main() {
-    let players = [Player(name: str("Kai"), health: 100)]
+    let players = [Player(name: "Kai", health: 100)]
     print(players)
 }
 //> [Player(name: "Kai", health: 100)]

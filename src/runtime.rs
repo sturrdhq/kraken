@@ -2510,7 +2510,8 @@ pub static KRAKEN_SYNC_H: &str = concat!(
     include_str!("runtime/crash.h"),
     include_str!("runtime/tasks.h"),
     include_str!("runtime/events.h"),
-    include_str!("runtime/sync.h")
+    include_str!("runtime/sync.h"),
+    include_str!("runtime/join.h")
 );
 
 /// `std/net`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H`, `KRAKEN_CLOCK_H` and

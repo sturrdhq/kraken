@@ -44,7 +44,7 @@ fn main() fails str {
 
     let mut request = try Request.new(Method.Get, "/hello/Ada")
     let response = server.handle(&mut request)
-    print(response.status.code(), str.from_utf8(response.body.bytes()) else str(""))
+    print(response.status.code(), str.from_utf8(response.body.bytes()) else "")
 
     let mut wrong = try Request.new(Method.Get, "/nothing")
     print(server.handle(&mut wrong).status.code())
@@ -115,7 +115,7 @@ fn main() {
                     Docs { print("docs:", params.get("slug") else "") }
                     Asset {
                         let rel = params.get("filepath") else ""
-                        let safe = path.join_inside("public", rel) else str("blocked")
+                        let safe = path.join_inside("public", rel) else "blocked"
                         print("asset:", safe, mime_type(&safe))
                     }
                 }
@@ -130,7 +130,7 @@ fn main() {
 
     let q = parse_query("q=hello+world&tag=a&tag=b") else { return }
     let encoded = percent_encode("a b/c")
-    print(q.get("q") else "", q.all("tag").len(), encoded, percent_decode(&encoded) else str(""))
+    print(q.get("q") else "", q.all("tag").len(), encoded, percent_decode(&encoded) else "")
 }
 //> asset: public/css/site.css text/css; charset=utf-8
 //> asset: blocked application/octet-stream
@@ -168,14 +168,14 @@ fn main() {
     let req = (reader.read() else _ { return }) else { return }
 
     let form = req.form(&FormLimits.standard()) else _ { return }
-    let title = (form.get("title") else { return }).text() else str("")
+    let title = (form.get("title") else { return }).text() else ""
     let file = form.get("file") else { return }
     print(
         req.cookie("session") else "",
         req.cookies().items.len(),
         title,
-        file.filename.copy() else str(""),
-        file.text() else str(""),
+        file.filename.copy() else "",
+        file.text() else "",
     )
 }
 //> session=tok_123; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Strict
@@ -202,11 +202,11 @@ fn main() {
     let req = next else { return }
 
     let q = req.query() else { return }
-    print(req.method.to_text(), req.path, q.get("tag") else "", req.text() else str(""))
+    print(req.method.to_text(), req.path, q.get("tag") else "", req.text() else "")
 
     let mut res = Response.json(Status.Ok, "{\"ok\":true}")
     res.headers.set("x-demo", "1") else _ { return }
-    let wire = to_text(&res.to_bytes(&req)) else str("")
+    let wire = to_text(&res.to_bytes(&req)) else ""
     let lines = wire.lines()
     print(lines[0], res.keeps_open(&req), lines[lines.len() - 1])
 
@@ -215,7 +215,7 @@ fn main() {
     bad.input = to_bytes("GET / HTTP/1.1\r\n\r\n")
     let _ = bad.read() else err {
         print(err.to_text())
-        let reply = to_text(&err.answer()) else str("")
+        let reply = to_text(&err.answer()) else ""
         print(reply.lines()[0])
         return
     }

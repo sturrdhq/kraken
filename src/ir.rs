@@ -7,8 +7,9 @@ use crate::names::{IN_MODULE, without_modules};
 use crate::parts::MovedParts;
 use crate::span::{SourceFile, Span};
 use crate::types::{
-    ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
-    has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected, version_name,
+    ConstVal, Conversion, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TEXT_OF, TextOp, Type,
+    TypeRegistry, has_unknown_ty, is_nullable_pointer, is_shown_in_steps, is_view, item_expected, pointee_expected,
+    version_name,
 };
 
 pub type LocalId = usize;
@@ -4367,6 +4368,16 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
 
+                // Two calls without a result.
+                if t_val.is_none() && e_val.is_none() {
+                    for (end, _) in [(t_end_bb, t_term), (e_end_bb, e_term)].iter().filter(|(_, term)| !term) {
+                        self.switch_to(*end);
+                        self.terminate(IrTerm::Jump(merge_bb));
+                    }
+                    self.switch_to(merge_bb);
+                    return None;
+                }
+
                 let dst = self.new_local("_tern", res_ty.clone());
                 if !t_term {
                     self.switch_to(t_end_bb);
@@ -4434,21 +4445,23 @@ impl<'a> FnLowerer<'a> {
 
                 self.switch_to(err_bb);
                 self.consume_temp(res_id);
+                let of_fn = self.error_type.clone();
+                let conversion = of_fn.filter(|to| *to != *err).and_then(|to| self.registry.conversion(&err, &to));
                 let err_val = self.new_local("_err", *err);
                 self.emit(IrInst::UnwrapErr {
                     dst: err_val,
                     res: res_id,
                     res_ty: res_ty.clone(),
                 });
-                let fn_res_ty = self.fn_result_type();
-                let out_err = self.new_local("_prop_err", fn_res_ty.clone());
-                self.emit(IrInst::MakeErr {
-                    dst: out_err,
-                    err: err_val,
-                    res_ty: fn_res_ty,
-                });
-                self.emit_cleanups_down_to(0);
-                self.terminate(IrTerm::Return(Some(out_err)));
+                if let Some(conversion) = conversion {
+                    self.fail_with(err_val, conversion, expr.span);
+                } else {
+                    let fn_res_ty = self.fn_result_type();
+                    let out_err = self.new_local("_prop_err", fn_res_ty.clone());
+                    self.emit(IrInst::MakeErr { dst: out_err, err: err_val, res_ty: fn_res_ty });
+                    self.emit_cleanups_down_to(0);
+                    self.terminate(IrTerm::Return(Some(out_err)));
+                }
 
                 self.switch_to(ok_bb);
                 self.consume_temp(res_id);
@@ -8161,6 +8174,39 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Leaves the function because of the error in `err`, which has another type: `fail f"{err}"` or
+    /// `fail AppError.from(err)`.
+    fn fail_with(&mut self, err: LocalId, conversion: Conversion, span: Span) {
+        // Nobody can write this name.
+        const ERROR: &str = "$error";
+        let of = |kind: ExprKind| Expr { kind, span };
+        let error = of(ExprKind::Ident(ERROR.to_string()));
+        let made = match conversion {
+            Conversion::Text if TypeRegistry::named(&self.locals[err].ty).is_some() => {
+                let name = version_name(TEXT_OF, std::slice::from_ref(&self.locals[err].ty));
+                let callee = Box::new(of(ExprKind::Ident(name)));
+                ExprKind::Call { callee, args: vec![CallArg { name: None, value: error, span }] }
+            }
+            Conversion::Text => ExprKind::Format(vec![FormatPart::Value { expr: error, spec: None }]),
+            Conversion::From { owner, function, .. } => {
+                let object = Box::new(of(ExprKind::Ident(owner)));
+                let callee = Box::new(of(ExprKind::Field { object, field: Ident::new(function, span) }));
+                ExprKind::Call { callee, args: vec![CallArg { name: None, value: error, span }] }
+            }
+        };
+        self.push_scope();
+        let flag = self.needs_drop(&self.locals[err].ty).then(|| {
+            let flag = self.new_local("_drop_error", Type::Bool);
+            self.emit(IrInst::SetFlag { flag, active: true });
+            flag
+        });
+        let scope = self.scopes.last_mut().unwrap();
+        scope.drops.extend(flag.map(|flag| (err, Some(flag))));
+        scope.vars.insert(ERROR.to_string(), (err, flag));
+        self.lower_stmt(&Stmt { kind: StmtKind::Fail(of(made)), span }, &[]);
+        self.pop_scope();
+    }
+
     fn lower_else_block(
         &mut self,
         inner: &Expr,
@@ -9955,6 +10001,10 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
+        TypeKind::Fails { ok, err } => Type::Fallible {
+            ok: Box::new(resolve_type_for_ir(registry, ok, _diags)),
+            err: Box::new(resolve_type_for_ir(registry, err, _diags)),
+        },
         TypeKind::Fn(f) => {
             let mut part = |ty: &TypeExpr| resolve_type_for_ir(registry, ty, _diags);
             let params = f.params.iter().map(|p| part(&p.ty)).collect();

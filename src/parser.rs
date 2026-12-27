@@ -948,10 +948,10 @@ impl<'a> Parser<'a> {
     fn parse_trait(&mut self, public: Option<Span>) -> Result<TraitDecl, ()> {
         let word = self.bump().span;
         let name = self.expect_ident("trait name")?;
-        if matches!(self.peek_kind(), TokenKind::LBracket) {
-            let open = self.peek().span;
-            self.error("a trait can't have type parameters yet", open);
-            self.parse_type_params(None)?;
+        // Only the library can have some, which the checker knows.
+        let (type_params, limits) = self.parse_type_params(None)?;
+        if let Some((_, limit)) = limits.first() {
+            self.error("a type parameter of a trait can't have a limit", limit.span);
         }
         let mut functions = Vec::new();
         let end = self.parse_only_functions("a trait", &mut functions, |parser| {
@@ -963,7 +963,14 @@ impl<'a> Parser<'a> {
             Ok(f)
         })?;
         let span = public.unwrap_or(word).merge(end);
-        Ok(TraitDecl { is_pub: public.is_some(), name, functions, seen_in: None, span })
+        Ok(TraitDecl {
+            is_pub: public.is_some(),
+            name,
+            type_params,
+            functions,
+            seen_in: None,
+            span,
+        })
     }
 
     /// Parses `impl Shape for Circle { ... }`.
@@ -1393,7 +1400,13 @@ impl<'a> Parser<'a> {
         let mut limits = self.impl_limits.take();
         let mut args = Vec::new();
         loop {
-            args.push(self.parse_type()?);
+            let mut arg = self.parse_type()?;
+            if self.eat(&TokenKind::Fails) {
+                let err = self.parse_type()?;
+                let span = arg.span.merge(err.span);
+                arg = TypeExpr { kind: TypeKind::Fails { ok: Box::new(arg), err: Box::new(err) }, span };
+            }
+            args.push(arg);
             if let Some(limits) = &mut limits {
                 self.parse_limits(args.len() - 1, limits)?;
             }
@@ -1407,7 +1420,7 @@ impl<'a> Parser<'a> {
     }
 
     /// True when the brackets at the `[` ahead can only hold types, because no index has a comma, a
-    /// `?` with nothing after it, a `&&` with no value before it, a `fn` or a `*mut`: `Pair[int, str]`,
+    /// `?` with nothing after it, a `&&` with no value before it, a `fn`, a `fails` or a `*mut`: `Pair[int, str]`,
     /// `Stack[int?]`.
     fn at_type_args(&self) -> bool {
         let mut depth = 0usize;
@@ -1435,7 +1448,7 @@ impl<'a> Parser<'a> {
             if matches!(before, TokenKind::Question) && ends_type
                 || matches!(kind, TokenKind::AmpAmp) && starts_type
                 || matches!(kind, TokenKind::Comma) && depth == 1
-                || matches!(kind, TokenKind::Fn)
+                || matches!(kind, TokenKind::Fn | TokenKind::Fails)
                 || matches!((before, kind), (TokenKind::Star, TokenKind::Mut))
             {
                 return true;

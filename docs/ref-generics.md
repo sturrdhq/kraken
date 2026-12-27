@@ -42,7 +42,7 @@ fn main() {
     let mut a = Stack[int].new()
     let mut b: Stack[str] = Stack.new()
     a.push(1)
-    b.push(str("x"))
+    b.push("x")
     print(a.len() + b.len())
 }
 //> 2

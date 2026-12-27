@@ -22,7 +22,7 @@ The language on one page. Every part links to its details.
 | `int`, `u8`, `usize` | `42`, `0xFFu8` | [Integers](ref-integers.md) |
 | `float`, `f32` | `2.5` | [Floats](ref-floats.md) |
 | `bool`, `char` | `true`, `'a'` | [Booleans and Characters](ref-bool-and-char.md) |
-| `str` | `str("hi")`, owns its text | [Text](ref-text.md) |
+| `str` | `let s: str = "hi"`, owns its text | [Text](ref-text.md) |
 | `&str` | `"hi"`, only looks at text | [Text](ref-text.md) |
 | `[T]` | `[1, 2, 3]` | [Lists](ref-lists.md) |
 | `[T; 3]` | `[1, 2, 3]`, or `[0; 3]` | [Fixed Arrays](ref-arrays.md) |
@@ -54,6 +54,7 @@ The language on one page. Every part links to its details.
 | `for i in 0..n { }` | The numbers from 0 to `n - 1` | [Loops](ref-loops.md) |
 | `for x in &xs { }` | Read every item | [Loops](ref-loops.md#for) |
 | `for x in &mut xs { }` | Change every item | [Loops](ref-loops.md#for) |
+| `for i, x in xs { }` | The number of each item, and the item | [Loops](ref-loops.md#count-the-items) |
 | `for k, v in &map { }` | Keys and values | [Loops](ref-loops.md#for) |
 | `while a { }` | As long as `a` is true | [Loops](ref-loops.md#while) |
 
@@ -64,7 +65,7 @@ The language on one page. Every part links to its details.
 | `x else 0` | Another value for `none` or an error | [Optionals](ref-optionals.md#else) |
 | `let v = x else { return }` | Leave if there is no value | [Optionals](ref-optionals.md#else) |
 | `-> int fails str` | Can fail, with a `str` | [Errors](ref-errors.md) |
-| `fail str("why")` | End with an error | [Errors](ref-errors.md#fail) |
+| `fail "why"` | End with an error | [Errors](ref-errors.md#fail) |
 | `try f()` | Pass the error on | [Errors](ref-errors.md#try) |
 | `f() else err { ... }` | Handle the error | [Errors](ref-errors.md#else) |
 | `assert(a, "why")` | Stop the program if `a` is false | [assert](ref-built-in-functions.md#assert) |
@@ -109,8 +110,8 @@ fn first_match(items: &[str], needle: &str) -> &str? from items {
 }
 
 fn parse_port(raw: &str) -> int fails str {
-    let n = raw.parse_int() else { fail str("not an integer") }
-    if n < 1 || n > 65535 { fail str("out of range") }
+    let n = raw.parse_int() else { fail "not an integer" }
+    if n < 1 || n > 65535 { fail "out of range" }
     return n
 }
 
@@ -127,8 +128,8 @@ test "parse_port validates bounds" {
 }
 
 fn main() {
-    let _g = Guard(label: str("session"))
-    let tags = [str("api"), str("web"), str("cli")]
+    let _g = Guard(label: "session")
+    let tags: [str] = ["api", "web", "cli"]
     let hit = first_match(&tags, "we") else "none"
     let ratio = 2.0 / 3.0
 
