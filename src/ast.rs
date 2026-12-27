@@ -480,6 +480,9 @@ pub struct FnTypeExpr {
     pub return_from: Vec<FromPath>,
     pub error_type: Option<TypeExpr>,
     pub error_from: Vec<FromPath>,
+    /// Whether it is written right behind a `&`, as in `&fn(int) -> bool`. That is what a closure with variables fits. In
+    /// `&(fn(int) -> bool)`, it is an ordinary function in a variable.
+    pub is_closure: bool,
 }
 
 impl TypeExpr {
@@ -822,6 +825,24 @@ pub enum ExprKind {
         block: Block,
     },
     Block(Block),
+    Closure(Box<Closure>),
+}
+
+/// `|x| x * 2`: a function without a name, which can use the variables around it. A body without `{ }` is a block with
+/// that one statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closure {
+    pub params: Vec<ClosureParam>,
+    pub body: Block,
+    /// Whether the body stands in `{ }`.
+    pub is_block: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub name: Ident,
+    /// Without one, the type comes from the function that the closure is given to.
+    pub ty: Option<TypeExpr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1134,6 +1155,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
             let prefix = if *mutable { "&mut " } else { "&" };
             match inner.kind {
                 TypeKind::Optional(_) => format!("{prefix}({})", fmt_type(inner)),
+                TypeKind::Fn(ref f) if !f.is_closure => format!("{prefix}({})", fmt_type(inner)),
                 _ => format!("{prefix}{}", fmt_type(inner)),
             }
         }
@@ -1581,6 +1603,15 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
         ExprKind::Block(block) => {
             writeln!(out, "Block").unwrap();
             fmt_block(out, block, indent + 1);
+        }
+        ExprKind::Closure(closure) => {
+            let param = |p: &ClosureParam| match &p.ty {
+                Some(ty) => format!("{}: {}", p.name.name, fmt_type(ty)),
+                None => p.name.name.clone(),
+            };
+            let params: Vec<String> = closure.params.iter().map(param).collect();
+            writeln!(out, "Closure(|{}|)", params.join(", ")).unwrap();
+            fmt_block(out, &closure.body, indent + 1);
         }
     }
 }

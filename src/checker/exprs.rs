@@ -82,11 +82,14 @@ impl<'a> FnChecker<'a> {
 
             ExprKind::Literal(Literal::Str(_)) => self.check_quoted(expected, expr.span),
 
+            ExprKind::Closure(closure) => self.check_closure(closure, expected, expr.span),
+
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
             ExprKind::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
+                    self.note_name(id, expr.span);
                     self.variable(id)
                 } else if let Some(cdef) = self.registry.consts.get(name) {
                     ExprInfo {
@@ -905,7 +908,7 @@ impl<'a> FnChecker<'a> {
     fn compares_itself(&self, left: &Expr, right: &Expr) -> bool {
         let is_param = |e: &Expr| match &e.kind {
             ExprKind::Unary { op: UnaryOp::Deref, expr } => match &expr.kind {
-                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| id < self.stand_ins.start),
+                ExprKind::Ident(name) => self.lookup_var(name).is_some_and(|id| self.stand_in_of(id).is_some()),
                 _ => false,
             },
             _ => false,
@@ -1977,11 +1980,10 @@ impl<'a> FnChecker<'a> {
                     p.fields.push(field.name.clone());
                     // `p.a` of a parameter `p` only holds the pointers in that field.
                     if !p.through_ref
-                        && let Some(r) = p.root
-                        && r < self.stand_ins.start
+                        && let Some(data) = p.root.and_then(|r| self.stand_in_of(r))
                     {
                         for b in &mut obj.borrowed_vars {
-                            if b.target == self.stand_ins.start + r
+                            if b.target == data
                                 && b.fields.split_last().is_some_and(|(last, path)| {
                                     last == HOP && *path == before[..]
                                 })
@@ -2353,19 +2355,22 @@ impl<'a> FnChecker<'a> {
                 .with_label(declared, format!("declared `fails {fn_err}` here"));
             self.report(found);
         }
-        if info.err_depth > 0 {
+        if info.err_depth > self.result_depth() {
             let message = "cannot propagate error with `try` because it may borrow a local variable";
             let mut found = Diagnostic::error(message, span)
                 .with_code("try-borrows-local")
                 .with_help("handle the error here with `else err { ... }` instead");
-            if let Some(source) = self.short_lived_source(&info.err_borrows, 0) {
+            if let Some(source) = self.short_lived_source(&info.err_borrows, self.result_depth()) {
                 let label = format!("dropped when `{}` returns", self.short_name);
                 found = found.with_label(self.vars[source].decl_span, label);
             }
             self.report(found);
         }
         self.check_result_sources(true, &info.err_borrows, span);
-        self.leave(0, &info.err_borrows, Way::Out, span);
+        // After a `try` that worked, everything is still there.
+        let before = self.in_closure().then(|| self.snapshot_vars());
+        self.leave_with(&info.err_borrows, span);
+        before.into_iter().for_each(|before| self.restore_vars(before));
         ExprInfo {
             ty: *ok,
             value_depth: info.value_depth,
@@ -2471,6 +2476,7 @@ impl<'a> FnChecker<'a> {
                 loop_depth: None,
                 loop_stmts: None,
                 loop_cond: None,
+                is_closure: false,
             });
             if self.check_stmt(s) {
                 diverges = true;

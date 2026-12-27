@@ -135,11 +135,33 @@ impl<'a> FnChecker<'a> {
 
     /// The parameter a hidden stand-in belongs to (`None` for every other variable).
     pub(super) fn stand_in_param(&self, id: VarId) -> Option<usize> {
-        self.stand_ins.contains(&id).then(|| id - self.stand_ins.start)
+        let mut before = 0;
+        self.params.iter().find_map(|p| {
+            let first = p.first + p.count;
+            let found = (first..first + p.count).contains(&id).then(|| before + id - first);
+            before += p.count;
+            found
+        })
     }
 
-    pub(super) fn param_ty(&self, param: usize) -> &Type {
-        &self.vars[self.stand_ins.start + param].ty
+    /// The hidden stand-in of the variable `id`, if that is a parameter.
+    pub(super) fn stand_in_of(&self, id: VarId) -> Option<VarId> {
+        self.params.iter().find(|p| (p.first..p.first + p.count).contains(&id)).map(|p| id + p.count)
+    }
+
+    pub(super) fn param_ty(&self, mut param: usize) -> &Type {
+        let mut params = self.params.iter();
+        let of = params.find(|p| {
+            let is_here = param < p.count;
+            param -= if is_here { 0 } else { p.count };
+            is_here
+        });
+        &self.vars[of.unwrap().first + param].ty
+    }
+
+    /// Whether the parameter `param` belongs to a closure.
+    pub(super) fn is_of_closure(&self, param: usize) -> bool {
+        param >= self.params[0].count
     }
 
     /// True if the data at `path` can change through the parameter, because every pointer on the way is
@@ -314,10 +336,14 @@ impl<'a> FnChecker<'a> {
         let Some(sig) = self.sig.clone() else {
             return;
         };
+        if self.is_of_closure(target) {
+            self.check_store_in_closure_param(target, &sig, borrows, span);
+            return;
+        }
         let (name, ty, param_span) = &sig.params[target];
         let stores = self.registry.mut_ref_inner_types(ty);
         for b in borrows {
-            let Some(source) = self.stand_in_param(b.target) else {
+            let Some(source) = self.stand_in_param(b.target).filter(|source| !self.is_of_closure(*source)) else {
                 continue;
             };
             let (source_name, source_ty, _) = &sig.params[source];
@@ -369,6 +395,9 @@ impl<'a> FnChecker<'a> {
             let Some(param) = self.stand_in_param(b.target) else {
                 return false;
             };
+            if self.in_closure() && !self.is_of_closure(param) && !matches!(what, Gives::Stored(_)) {
+                return false;
+            }
             let mut covering = sources.iter().filter(|s| s.covers(param, &b.fields)).peekable();
             hops(&b.fields) == 0
                 && b.points_at_target()
@@ -379,7 +408,7 @@ impl<'a> FnChecker<'a> {
         let Some(b) = borrows.iter().find(points_into) else {
             return;
         };
-        let param = b.target - self.stand_ins.start;
+        let param = self.stand_in_param(b.target).unwrap();
         let owner = sig.source_name(param, &[]);
         let part = sig.source_name(param, &b.fields);
         let (gives, start) = match what {
@@ -444,6 +473,12 @@ impl<'a> FnChecker<'a> {
             let listed = written.iter().any(|f| f.param == i);
             sig.source_name(i, if listed { &b.fields } else { &[] })
         };
+        if self.in_closure()
+            && let Some((param, _)) = used.iter().find(missing)
+        {
+            self.closure_gives_other(&sig, *param, span);
+            return;
+        }
         let Some(bad) = used.iter().find(missing).map(label) else {
             let what = if is_error { Gives::Error } else { Gives::Result };
             self.check_not_taken(what, borrows, span);
@@ -501,6 +536,10 @@ impl<'a> FnChecker<'a> {
             if jump.is_some() && scope.loop_depth.is_none() {
                 continue;
             }
+            // A `return` in a closure goes past the loops in there.
+            if jump == Some(Jump::Return) && !scope.is_closure {
+                continue;
+            }
             // An inner variable can have the same name. These statements then mean that one, and all that
             // counts here is whether they get to the end of the block.
             let is_same = |scope: &RemainingScope| self.lookup_var_at(name, scope.block_depth) == Some(id);
@@ -514,7 +553,7 @@ impl<'a> FnChecker<'a> {
                 let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| (inner.remaining, is_same(inner)));
                 let passed = inner.chain([(&scope.remaining[..=at], is_same(scope))]);
                 jump = passed.map(|(stmts, is_same)| search.jump(stmts, is_same)).max();
-                if jump == Some(Jump::Return) {
+                if jump == Some(Jump::Return) && !self.remaining_scopes[..=i].iter().any(|around| around.is_closure) {
                     return None;
                 }
                 continue;
@@ -685,6 +724,7 @@ impl<'a> FnChecker<'a> {
         action: &str,
         span: Span,
     ) -> bool {
+        self.note_use(place, need_mut, span);
         if let Some(r) = place.root {
             self.check_not_locked_path(r, &place.fields, need_mut, false, action, span)
         } else {
@@ -1188,6 +1228,9 @@ impl<'a> FnChecker<'a> {
         let Some(place) = &info.place else {
             return;
         };
+        if matches!(place.kind, PlaceKind::DirectVar | PlaceKind::ThroughField) && self.moves_from_outside(place, &info.ty, span) {
+            return;
+        }
         match place.kind {
             PlaceKind::Const => {}
             PlaceKind::DirectVar => {

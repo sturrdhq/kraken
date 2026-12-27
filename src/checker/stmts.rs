@@ -51,6 +51,7 @@ impl<'a> FnChecker<'a> {
                 loop_depth: None,
                 loop_stmts: None,
                 loop_cond: None,
+                is_closure: false,
             });
 
             if expect_value
@@ -112,7 +113,7 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The error for returning `info`, the value of `expr`, which borrows something of this function.
-    fn returned_borrow(&self, expr: &Expr, info: &ExprInfo) -> Diagnostic {
+    pub(super) fn returned_borrow(&self, expr: &Expr, info: &ExprInfo) -> Diagnostic {
         let name = &self.short_name;
         if matches!(expr.kind, ExprKind::Format(_)) {
             return Diagnostic::error("cannot return formatted text as `&str`", expr.span)
@@ -121,7 +122,7 @@ impl<'a> FnChecker<'a> {
                 .with_help("change the return type to `-> str`");
         }
         let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
-        let Some(id) = self.short_lived_source(&info.borrowed_vars, 0) else {
+        let Some(id) = self.short_lived_source(&info.borrowed_vars, self.result_depth()) else {
             return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
                 .with_code("return-local-borrow")
                 .with_some_help(copy);
@@ -219,12 +220,8 @@ impl<'a> FnChecker<'a> {
                         let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
                         self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
                         self.consume_value(&info, expr.span);
-                        if info.value_depth > 0 {
-                            let found = self.returned_borrow(expr, &info);
-                            self.report(found);
-                        }
-                        self.check_result_sources(false, &info.borrowed_vars, expr.span);
-                        self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
+                        self.check_given(&info, expr);
+                        self.leave_with(&info.borrowed_vars, expr.span);
                         return true;
                     }
                 } else if self.return_type != Type::Void && !self.return_type.is_error() {
@@ -235,7 +232,7 @@ impl<'a> FnChecker<'a> {
                         .with_label(result, format!("expected `{}` here", self.return_type));
                     self.report(found);
                 }
-                self.leave(0, &[], Way::Out, stmt.span);
+                self.leave_with(&[], stmt.span);
                 true
             }
 
@@ -251,8 +248,8 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut info, expr);
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
-                if info.value_depth > 0 {
-                    let source = self.short_lived_source(&info.borrowed_vars, 0);
+                if info.value_depth > self.result_depth() {
+                    let source = self.short_lived_source(&info.borrowed_vars, self.result_depth());
                     let what = match source {
                         Some(id) => format!("local variable `{}`", self.vars[id].name),
                         None => "a local variable".to_string(),
@@ -266,7 +263,7 @@ impl<'a> FnChecker<'a> {
                     self.report(found);
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
-                self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
+                self.leave_with(&info.borrowed_vars, expr.span);
                 true
             }
 
@@ -280,8 +277,17 @@ impl<'a> FnChecker<'a> {
                 true
             }
 
+            StmtKind::Break | StmtKind::Continue if self.leaves_closure() => {
+                let jump = if matches!(stmt.kind, StmtKind::Break) { "break" } else { "continue" };
+                let found = Diagnostic::error(format!("`{jump}` can't leave a closure"), stmt.span)
+                    .with_code("outside-loop")
+                    .with_help("`return` ends one call of the closure");
+                self.report(found);
+                true
+            }
+
             StmtKind::Break => {
-                self.leave_round(false, stmt.span);
+                self.leave_round(false, &[], stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.break_states.push(self.vars.clone());
                 } else {
@@ -291,7 +297,7 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Continue => {
-                self.leave_round(true, stmt.span);
+                self.leave_round(true, &[], stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.continue_states.push(self.vars.clone());
                 } else {
@@ -642,6 +648,7 @@ impl<'a> FnChecker<'a> {
             loop_depth: Some(loop_depth),
             loop_stmts: Some(&body.stmts),
             loop_cond: Some(cond),
+            is_closure: false,
         });
 
         let mut last_end_state = entry_snap.clone();
@@ -763,6 +770,7 @@ impl<'a> FnChecker<'a> {
             loop_depth: Some(loop_depth),
             loop_stmts: Some(&body.stmts),
             loop_cond: None,
+            is_closure: false,
         });
         self.skip_spans.extend([iter.span, body.span]);
 
@@ -790,6 +798,7 @@ impl<'a> FnChecker<'a> {
                     loop_depth: None,
                     loop_stmts: None,
                     loop_cond: None,
+                    is_closure: false,
                 });
                 if self.check_stmt(s) {
                     body_div = true;
@@ -1419,7 +1428,7 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
         (Type::CPtr { mutable: false, inner }, Type::CPtr { inner: actual, .. }) => inner == actual,
         (Type::Optional(inner), Type::CPtr { .. }) => is_assignable(registry, inner, actual),
         (Type::Optional(inner), act) if **inner == *act => true,
-        (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) => match (&**inner, &**actual) {
+        (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) if inner.as_fn().is_none() => match (&**inner, &**actual) {
             // All of a fixed array, as a `&[T]`.
             (Type::List(item), Type::Array(of, _)) => item == of,
             _ => inner == actual,
@@ -1428,6 +1437,17 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
             is_assignable(registry, inner, actual)
         }
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
+        (Type::Ref { mutable, inner }, Type::Ref { mutable: from, inner: actual }) => match (&**inner, &**actual) {
+            // A closure that changes something can't be copied, so it is no `&fn`. Behind any other pointer, there is a
+            // variable with a function.
+            (Type::Fn(expected), Type::Fn(actual)) if expected.is_closure => {
+                (*mutable || !*from || !actual.is_closure) && registry.fn_fits(expected, actual)
+            }
+            _ => !*mutable && inner == actual,
+        },
+        (Type::Ref { inner, .. }, Type::Fn(actual)) => {
+            matches!(&**inner, Type::Fn(expected) if expected.is_closure && registry.fn_fits(expected, actual))
+        }
         (Type::Fn(expected), Type::Fn(actual)) => registry.fn_fits(expected, actual),
         (Type::Optional(inner), Type::Fn(actual)) => {
             matches!(&**inner, Type::Fn(expected) if registry.fn_fits(expected, actual))

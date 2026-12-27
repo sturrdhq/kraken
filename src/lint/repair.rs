@@ -1234,6 +1234,7 @@ fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
             in_block(block, look);
         }
         ExprKind::Block(block) => in_block(block, look),
+        ExprKind::Closure(closure) => in_block(&closure.body, look),
     }
 }
 

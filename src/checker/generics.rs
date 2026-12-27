@@ -316,6 +316,10 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
             walk_block(block, r);
         }
         ExprKind::Block(block) => walk_block(block, r),
+        ExprKind::Closure(closure) => {
+            closure.params.iter_mut().filter_map(|p| p.ty.as_mut()).for_each(|ty| walk_type(ty, r));
+            walk_block(&mut closure.body, r);
+        }
     }
     r.expr(expr);
 }
@@ -721,6 +725,7 @@ fn fn_type_to_expr(f: &FnType, span: Span) -> FnTypeExpr {
         return_from: of_result(&f.return_from),
         error_type: f.error_type.as_ref().map(|ty| type_to_expr(ty, span)),
         error_from: of_result(&f.error_from),
+        is_closure: f.is_closure,
     }
 }
 
@@ -739,6 +744,7 @@ fn fn_type_of(decl: &FnDecl) -> TypeExpr {
             return_from: decl.return_from.clone(),
             error_type: decl.error_type.clone(),
             error_from: decl.error_from.clone(),
+            is_closure: false,
         })),
         span: decl.span,
     }

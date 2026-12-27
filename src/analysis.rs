@@ -4776,6 +4776,20 @@ impl Walker {
                 unwrap(expr, ty)
             }
             ExprKind::Block(block) => self.block(block, is_value),
+            ExprKind::Closure(closure) => {
+                self.scopes.push(HashMap::new());
+                for param in &closure.params {
+                    let ty = param.ty.as_ref().map_or(Ty::Unknown, |ty| {
+                        self.type_expr(ty);
+                        self.ty(ty)
+                    });
+                    let id = self.declare_local(&param.name, Kind::Param, param.name.span, ty);
+                    self.symbols[id].visible = closure.body.span;
+                }
+                self.block(&closure.body, true);
+                self.scopes.pop();
+                Ty::Unknown
+            }
             // Only the condition of an `if`, see `if_let`.
             ExprKind::Let { .. } => Ty::named("bool"),
         }

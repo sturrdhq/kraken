@@ -390,6 +390,26 @@ impl Type {
         }
     }
 
+    /// What a closure for this type has to look like, and if it can change what is outside: `&fn(int) -> bool` or
+    /// `&mut fn(int)`.
+    pub fn as_closure(&self) -> Option<(bool, &FnType)> {
+        match self {
+            Self::Ref { mutable, inner } => match &**inner {
+                Self::Fn(f) if f.is_closure => Some((*mutable, f)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The same, also if there are more pointers in front of it.
+    pub fn behind_pointers_to_closure(&self) -> Option<(bool, &FnType)> {
+        match self {
+            Self::Ref { inner, .. } => self.as_closure().or_else(|| inner.behind_pointers_to_closure()),
+            _ => None,
+        }
+    }
+
     /// Whether values of this type can hold a borrow, going by how the type looks. It says yes for
     /// every struct and enum, so the answer is the same before their fields are known.
     pub fn may_hold_borrow(&self) -> bool {
@@ -443,6 +463,7 @@ impl fmt::Display for Type {
                 let prefix = if *mutable { "&mut " } else { "&" };
                 match inner.as_ref() {
                     Self::Optional(_) => write!(f, "{prefix}({inner})"),
+                    Self::Fn(function) if !function.is_closure => write!(f, "{prefix}({inner})"),
                     _ => write!(f, "{prefix}{inner}"),
                 }
             }
@@ -848,6 +869,9 @@ pub struct FnType {
     pub return_from: Option<Vec<FromSource>>,
     pub error_type: Option<Type>,
     pub error_from: Option<Vec<FromSource>>,
+    /// The `fn(int) -> bool` of a `&fn(int) -> bool`. It can be a closure with variables of its own, so nobody knows how
+    /// large it is, and it is only ever behind a pointer. In a `&(fn(int) -> bool)` it is a variable with a function.
+    pub is_closure: bool,
 }
 
 impl FnType {
@@ -890,6 +914,7 @@ impl FnType {
             return_type: sig.return_type.clone(),
             error_type: sig.error_type.clone(),
             params,
+            is_closure: false,
         }
     }
 
@@ -909,7 +934,7 @@ impl FnType {
             let is_nothing = paths.iter().any(|p| p.param.name == NOTHING);
             (is_nothing || !found.is_empty()).then_some(found)
         };
-        Self::new(&FnSig {
+        let ty = Self::new(&FnSig {
             name: String::new(),
             has_self: false,
             param_from: f.params.iter().map(|p| sources(&p.from)).collect(),
@@ -921,7 +946,8 @@ impl FnType {
             gives_held: Vec::new(),
             span: Span::default(),
             places: SigPlaces::default(),
-        })
+        });
+        Self { is_closure: f.is_closure, ..ty }
     }
 
     /// A signature to check a call of such a function with. In messages it is called `name`.
@@ -2920,9 +2946,11 @@ impl TypeRegistry {
         self.limited = limited;
     }
 
-    /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit.
+    /// Adds the type of every place in a `ty` that nobody knows, because it is a type parameter with a limit, or a
+    /// closure, which can hold a pointer to anything.
     fn add_unknown_slot(&self, ty: &Type, slots: &mut HashSet<Type>) {
-        if matches!(ty, Type::Struct(name) if self.limited.contains(name)) {
+        let is_closure = matches!(ty, Type::Fn(f) if f.is_closure);
+        if is_closure || matches!(ty, Type::Struct(name) if self.limited.contains(name)) {
             slots.insert(Type::Unknown);
         }
     }

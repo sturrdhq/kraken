@@ -8380,6 +8380,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             .iter()
             .any(|(k, v)| expr_may_mutate_var(k, var_name) || expr_may_mutate_var(v, var_name)),
         ExprKind::Block(b) => block_may_mutate_var(b, var_name),
+        ExprKind::Closure(closure) => block_may_mutate_var(&closure.body, var_name),
     }
 }
 
@@ -8505,6 +8506,7 @@ fn expr_has_loops(expr: &Expr) -> bool {
         ExprKind::List(xs) => xs.iter().any(expr_has_loops),
         ExprKind::Map(es) => es.iter().any(|(k, v)| expr_has_loops(k) || expr_has_loops(v)),
         ExprKind::Block(b) => block_has_loops(b),
+        ExprKind::Closure(closure) => block_has_loops(&closure.body),
     }
 }
 
@@ -8551,6 +8553,7 @@ fn expr_nested_stmt_count(expr: &Expr) -> usize {
             expr_nested_stmt_count(expr) + block_stmt_count(block)
         }
         ExprKind::Block(b) => block_stmt_count(b),
+        ExprKind::Closure(closure) => block_stmt_count(&closure.body),
         _ => 0,
     }
 }
@@ -8659,6 +8662,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
             .iter()
             .any(|(k, v)| expr_shadows_var(k, var_name) || expr_shadows_var(v, var_name)),
         ExprKind::Block(b) => block_shadows_var(b, var_name),
+        ExprKind::Closure(closure) => block_shadows_var(&closure.body, var_name),
     }
 }
 
@@ -8754,6 +8758,7 @@ fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
             .iter()
             .any(|(k, v)| expr_may_assign_var(k, var_name) || expr_may_assign_var(v, var_name)),
         ExprKind::Block(b) => block_may_assign_var(b, var_name),
+        ExprKind::Closure(closure) => block_may_assign_var(&closure.body, var_name),
     }
 }
 
@@ -8929,6 +8934,8 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
             }
         }
         ExprKind::Block(b) => collect_loop_index_accesses(b, binding_name, out),
+        // Its body is a function of its own.
+        ExprKind::Closure(_) => {}
     }
 }
 
