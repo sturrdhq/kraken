@@ -7744,25 +7744,23 @@ pub(crate) mod tests {
         assert!(!next.changes);
     }
 
-    /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a
-    /// second name to see which ones have a type for it.
+    /// The names of every loop over a map.
     fn names_in_map_loops(src: &str) -> Vec<Span> {
-        let loops = loops_in(src);
-        let (mut wide, mut copied) = (String::new(), 0);
-        for (names, _) in loops.iter().filter(|(names, _)| names.len() == 1) {
-            wide.push_str(&src[copied..names[0].end]);
-            wide.push_str(", _value");
-            copied = names[0].end;
-        }
-        wide.push_str(&src[copied..]);
-        let analysis = Analysis::new(&parsed(&wide));
-        let is_map = |names: &[Span]| {
-            let mut symbols = analysis.symbols.iter();
-            symbols.any(|s| s.span == names[1] && s.ty != Ty::Unknown)
+        let tokens = lexer::lex(src).expect("lexes");
+        let analysis = Analysis::new(&parsed(src));
+        let is_map = |(names, body): &(Vec<Span>, usize)| {
+            let last = names.last().expect("a loop has a name");
+            // What comes after the `in`, up to the `{`.
+            let mut inside = tokens.iter().filter(|t| last.end <= t.span.start && t.span.end < *body).skip(1);
+            let first = inside.next().expect("a loop goes over something").span;
+            let goes_over = inside.last().map_or(first, |last| first.merge(last.span));
+            let mut ty = analysis.values.iter().rfind(|(span, _)| *span == goes_over).map_or(Ty::Unknown, |(_, ty)| ty.clone());
+            while let Ty::Ref { inner, .. } = &ty {
+                ty = (**inner).clone();
+            }
+            matches!(ty, Ty::Map(..))
         };
-        let all = loops.into_iter().zip(loops_in(&wide));
-        let maps = all.filter(|(_, (names, _))| is_map(names));
-        maps.flat_map(|((names, _), _)| names).collect()
+        loops_in(src).into_iter().filter(is_map).flat_map(|(names, _)| names).collect()
     }
 
     /// Two variables with one name. The compiler has no name for the first one, unless it is a view.

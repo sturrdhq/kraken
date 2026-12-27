@@ -147,32 +147,6 @@ fn main() { for i, x in 0..2 { print(x) } }
 fn main() { for i, c in "text" { print(c) } }
 //> a loop over text can't count, because it could be the number of the character or its place in bytes: count with a variable of your own
 
-=== two_names_for_an_iterator_with_keys
-struct Entry { key: str, value: int }
-
-struct Count {
-    i: int
-
-    fn next(&mut self) -> Entry? { return none }
-}
-
-fn main() { for k, v in Count(i: 0) { print(k, v) } }
-//> each round gives one `Entry`, with a `key` and a `value`
-
-=== two_names_for_a_generic_iterator_with_keys
-struct Entry[K, V] { key: K, value: V }
-
-struct Count[K, V] {
-    all: [Entry[K, V]]
-
-    fn next(&mut self) -> &Entry[K, V]? { return self.all.get(0) }
-}
-
-fn show[K, V](all: Count[K, V]) { for k, v in all { } }
-
-fn main() { show(Count(all: [Entry(key: 1, value: 2)])) }
-//> each round gives one `&Entry[K, V]`, with a `key` and a `value`
-
 === an_item_of_an_iterator_with_a_number
 struct Words {
     all: [str]

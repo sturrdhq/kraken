@@ -1357,7 +1357,12 @@ fn main() {
     let grid = [[1, 2], [3, 4]]
     for y, row in grid { for x, v in row { print(x, y, v) } }
     let mut found: &str = ""
-    for i, name in names { if i == 1 { found = name; break } }
+    for i, name in names {
+        if i == 1 {
+            found = name
+            break
+        }
+    }
     print(found)
 }
 //> 0 a a
