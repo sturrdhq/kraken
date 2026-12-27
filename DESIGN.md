@@ -1133,7 +1133,27 @@ Four simple compile-time rules enforce full memory safety:
 3. **Local borrow locking (non-lexical end at last use, per struct field)**:
    - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Only what can still run from here counts: after `if stop { eat(users); return }`, `users` was never moved. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop, or in every branch of an `if`), unless a `break` or `continue` could skip that.
    - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
-   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
+   - **Which field holds which pointer.** For a struct with several pointers, the checker also remembers in which field each one lies. With `let f = Out(lines: &mut list, text: &name)`, `f.lines.push(f.text)` works, and after `let t = f.text`, `list` can change while `t` is in use. The field is known from `Out(...)`, from `f.text = ...` and from a store through a pointer to `f`. It isn't known for what a function returns, and mostly not for what comes out of a list, an optional or an enum. Then only the types of the fields count: an `&int` can't be the pointer to a list. A call that gets `&mut f`, or a `close` that can reach it, can move pointers from one field to another, so after it they count for every field that it could reach and whose type can hold them. If no other field can hold a pointer, it stays where it was. If two fields point at the same data, that data counts for both, and also for the fields next to them in the same struct.
+   - **Structs with pointers can be passed on.** The pointer fields of a parameter count one by one, as they do for a struct that the function made itself. So a function can take a struct with several pointers, change it, lend it, put it into another struct and give it away. The types don't matter for this, here a `Reader` has a `text` that could point at its own `kept`:
+   ```kraken
+   struct Reader { text: &str, at: usize, kept: str }
+
+   struct Words { reader: &mut Reader, count: &mut int }
+
+   fn skip(words: &mut Words) {
+       words.reader.at += 1
+       *words.count += 1
+   }
+
+   fn rest(words: Words) -> &str from words.reader { return words.reader.text[words.reader.at..] }
+
+   fn after_two(words: Words) -> &str from words.reader {
+       let mut words = words
+       skip(&mut words)
+       skip(&mut words)
+       return rest(words)
+   }
+   ```
    - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
    - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
    ```kraken
