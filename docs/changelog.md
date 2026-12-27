@@ -4,6 +4,35 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
+## 0.3.0
+
+- **Closures**: functions without a name that can use the variables around them. `sum(&xs, |x| x * k)` works for a function with a parameter `f: &fn(int) -> int`, and with `f: &mut fn(int)` the closure can also change variables.
+- **Closures that are kept**: a `fn(int) -> int` without a `&` can also be a closure, in a variable, a field, a list or a map, and a function can give one back: `fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }`. It owns what it uses, and its copies share that, so it can only read it. Functions without such closures cost nothing more.
+- **Lists**: `users.filter(|u| u.age > 17)`, and `map`, `find`, `any`, `all` and `count`. `filter` and `find` point into the list, and numbers are copied. A chain such as `users.filter(..).map(..)` makes one list, and none with a `for` loop or `.len()` after it. `users.sort_by(|a, b| a.age < b.age)` sorts the list, and `users.retain(|u| u.age > 17)` removes the others from it.
+- A task can run a closure: `sync.spawn(|| count(&text))`. It owns what it uses, so `text` moves into the task, and numbers are copied. `spawn1`, `spawn2` and `spawn3` still work.
+- `sync.catch_panic(|| ..)` takes a closure as well: `let answer = sync.catch_panic(|| answer_to(&request)) else { return }`. It can use what is around it, but not change it.
+- `update` and `with_lock` of a `Mutex` take a closure, too, and it can use, change and give away what is around it: `users.update(|all| all.push(user))`. `update_with` and `with_lock_with` still work, but are hardly needed any more.
+- **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
+- A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
+- A `&str` works wherever a `str` is needed: `User(name: word)`, `names.push(word)`, `return line[1..]`. It is copied there, as with `str(word)`, which still works.
+- `kraken lint` says where a text is copied for nothing: if the function only reads it, or if nothing uses the text afterwards. `--fix` repairs both.
+- The folder with compiled parts, `~/.cache/kraken`, stays at about 1 GB. Before, it could grow to many times that. What no build has used for 5 days goes, then the oldest files. `kraken doctor` shows its size and where it is.
+- If the disk is full, a build says so.
+
+### Faster
+
+- A `Mutex` that nobody else is using at the moment costs a third less on a Mac with an Apple processor, as much as in Rust. On an ARM server with Linux it costs 5 % less.
+- Programs with 60 and more functions can run faster: a loop over a `Deque` takes a third of the time there, the same as in a small program. A second build of a large program after a small change takes much less time.
+- In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
+
+### Repaired
+
+- A crash in a function that never returns, such as a worker with `while true` and no `break`, now closes the values of this function. Before, they stayed open, and a receiver could wait forever for a task that had crashed.
+- In release, a crash in `task.wait()` or `sync.wait_all(..)` named the wrong line, or none, if the call was the last thing in its function.
+- `kraken lint` no longer says that a task on a line by itself, as in `sync.spawn(work)`, closes right away. It runs to its end.
+- On Linux, building the same program twice gives the same bytes. Before, the name of a temporary file with the time in it was in a small program.
+- `std/http` on Linux: when the memory for answers that nobody reads is full, somebody who reads slowly keeps their download. Before, they could lose it to others who had sent several requests at once and read nothing.
+
 ## 0.2.5
 
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.

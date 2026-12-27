@@ -1,0 +1,661 @@
+=== changes_and_reads_what_is_outside
+import "std/sync"
+
+fn add(n: &mut int) { *n += 1 }
+
+fn change(m: &sync.Mutex[int], f: &mut fn(&mut int)) { m.update(f) }
+
+fn main() {
+    let m = sync.mutex(1)
+    let step = 5
+    let mut seen: [int] = []
+    m.update(|n| *n += step)
+    m.update(|n| seen.push(*n))
+    m.update_with(3, |n, by| *n = *n * by + step)
+    let twice = |n: &mut int| *n *= 2
+    m.update(twice)
+    m.update(add)
+    change(&m, |n| {
+        *n += 1
+        seen.push(*n)
+    })
+    print(m.with_lock(|n| *n + step), m.with_lock_with(10, |n, by| *n * by), seen)
+}
+//> 53 480 [6, 48]
+
+=== gives_a_text
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    m.update(|v| v.push(user))
+    m.update(|v| {
+        v.push(str("Bo"))
+        print(v.len())
+    })
+    print(m.with_lock(|v| v.join(",")))
+}
+//> 2
+//> Ada,Bo
+
+=== gives_in_one_branch
+import "std/sync"
+
+struct Loud {
+    name: str
+
+    pub auto fn close(self) { print(f"close {self.name}") }
+}
+
+fn main() {
+    let list: [Loud] = []
+    let m = sync.mutex(list)
+    for i in 0..3 {
+        let one = Loud(name: f"n{i}")
+        m.update(|v| { if i % 2 == 0 { v.push(one) } else { print("not") } })
+        print(f"after {i}")
+    }
+    print(m.with_lock(|v| v.len()))
+}
+//> after 0
+//> not
+//> close n1
+//> after 1
+//> after 2
+//> 2
+//> close n0
+//> close n2
+
+=== a_field_and_the_rest
+import "std/sync"
+
+struct User { name: str, mail: str, age: int }
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let mut user = User(name: "Ada", mail: "a@b", age: 3)
+    m.update(|v| {
+        v.push(user.name)
+        user.age += 1
+    })
+    print(user.mail, user.age)
+    print(m.with_lock(|v| (*v).copy()))
+}
+//> a@b 4
+//> ["Ada"]
+
+=== with_a_value_and_a_result
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let user = str("Ada")
+    let n = m.with_lock_with(str("Bo"), |v, other| {
+        v.push(other)
+        v.push(user)
+        v.len()
+    })
+    print(n)
+    let own = str("x")
+    let back = m.with_lock(|v| if v.len() > 9 { str("y") } else { own })
+    print(back)
+}
+//> 2
+//> x
+
+=== one_lock_in_another
+import "std/sync"
+
+fn main() {
+    let a: [str] = []
+    let b: [str] = []
+    let m = sync.mutex(a)
+    let n = sync.mutex(b)
+    let user = str("Ada")
+    let mut seen = 0
+    m.update(|v| {
+        v.push(str("first"))
+        n.update(|w| {
+            w.push(user)
+            seen += 1
+        })
+    })
+    print(seen, n.with_lock(|w| w.len()))
+}
+//> 1 1
+
+=== in_a_task_and_after_a_crash
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let text = str("from a task")
+    let own = m.clone_handle()
+    sync.spawn(|| own.update(|v| v.push(text))).wait()
+    print(m.with_lock(|v| v.join(",")))
+    let more = str("caught")
+    let ok = sync.catch_panic(|| {
+        m.update(|v| v.push(more))
+        1
+    })
+    print(ok.is_some(), m.with_lock(|v| v.len()))
+}
+//> from a task
+//> true 2
+
+=== gets_a_new_value_inside
+import "std/sync"
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let mut user = str("Ada")
+    m.update(|v| {
+        v.push(user)
+        user = str("Bo")
+        v.push(user)
+    })
+    print(m.with_lock(|v| v.join(",")))
+}
+//> Ada,Bo
+
+=== returns_early
+import "std/sync"
+
+fn put(m: &sync.Mutex[[str]], text: str, most: usize) -> bool {
+    return m.with_lock(|v| {
+        if v.len() >= most { return false }
+        v.push(text)
+        return true
+    })
+}
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    print(put(&m, "a", 1), put(&m, "b", 1))
+}
+//> true false
+
+=== a_file_and_a_map
+import "std/sync"
+
+struct State { users: [str: [int]], count: int }
+
+fn main() {
+    let m = sync.mutex(State(users: [:], count: 0))
+    for i in 0..4 {
+        let key = f"k{i % 2}"
+        let numbers = [i, i + 1]
+        m.update(|s| {
+            s.users[key] = numbers
+            s.count += 1
+        })
+    }
+    print(m.with_lock(|s| s.count + s.users.len() as int))
+}
+//> 6
+
+=== from_a_loop_and_a_pattern
+import "std/sync"
+
+struct Loud {
+    name: str
+
+    pub auto fn close(self) { print(f"close {self.name}") }
+}
+
+enum Job { Name(text: str), Both(a: str, b: Loud), Nothing }
+
+fn main() {
+    let list: [str] = []
+    let m = sync.mutex(list)
+    let louds: [Loud] = []
+    let k = sync.mutex(louds)
+    let mut names = [str("c"), str("b"), str("a")]
+    while true {
+        let one = names.pop() else { break }
+        m.update(|v| if one != "b" { v.push(one) })
+    }
+    let mut jobs = [
+        Job.Both(a: "f", b: Loud(name: "y")),
+        Job.Nothing,
+        Job.Both(a: "e", b: Loud(name: "x")),
+        Job.Name(text: "d"),
+    ]
+    while true {
+        let job = jobs.pop() else { break }
+        when job {
+            Name(text) { m.update(|v| v.push(text)) }
+            Both(a, b) {
+                m.update(|v| v.push(a))
+                k.update(|v| if b.name == "x" { v.push(b) })
+                print("both")
+            }
+            Nothing {}
+        }
+    }
+    let maybe: str? = str("g")
+    if let x = maybe { m.update(|v| v.push(x)) }
+    print(m.with_lock(|v| v.join("")))
+}
+//> both
+//> close y
+//> both
+//> acdefg
+//> close x
+
+=== in_a_method_and_in_generic_code
+import "std/sync"
+
+struct Box[T] {
+    items: sync.Mutex[[T]]
+
+    fn put(&self, one: T) -> usize {
+        return self.items.with_lock(|v| {
+            v.push(one)
+            v.len()
+        })
+    }
+
+    fn swap(&self, one: T) -> T? {
+        return self.items.with_lock(|v| {
+            let last = v.pop()
+            v.push(one)
+            last
+        })
+    }
+}
+
+struct User {
+    name: str
+    tags: [str]
+
+    fn into(self, m: &sync.Mutex[[str]]) -> usize {
+        m.update(|v| { for t in self.tags { v.push(t.copy()) } })
+        return self.name.len()
+    }
+}
+
+fn give[T](m: &sync.Mutex[[T]], one: T, really: bool) {
+    m.update(|v| { if really { v.push(one) } })
+}
+
+fn main() {
+    let texts: [str] = []
+    let b = Box(items: sync.mutex(texts))
+    print(b.put("a"), b.put("b"))
+    print(b.swap("c"), b.swap("d"))
+    give(&b.items, "e", true)
+    give(&b.items, "f", false)
+    print(User(name: "Ada", tags: ["t", "u"]).into(&b.items))
+    print(b.items.with_lock(|v| v.join("")))
+    let numbers: [int] = []
+    let c = Box(items: sync.mutex(numbers))
+    print(c.put(4), c.swap(5))
+}
+//> 1 2
+//> "b" "c"
+//> 3
+//> adetu
+//> 1 4
+
+=== kept_functions_and_channels
+import "std/sync"
+
+struct Jobs { all: [fn() -> int], out: [str] }
+
+fn main() {
+    let all: [fn() -> int] = []
+    let out: [str] = []
+    let m = sync.mutex(Jobs(all: all, out: out))
+    let text = str("four")
+    let job = || text.len() as int
+    m.update(|j| j.all.push(job))
+    print(job())
+    m.update(|j| j.all.push(|| 7))
+    m.update(|j| { for f in j.all { j.out.push(f"{f()}") } })
+    print(m.with_lock(|j| (j.out).join(" ")))
+    let c = sync.channel[str](4)
+    let send = c.sender
+    m.update(|j| {
+        while true {
+            let x = j.out.pop() else { break }
+            send.send(x)
+        }
+        send.close()
+    })
+    while true {
+        let x = c.receiver.recv() else { break }
+        print(x)
+    }
+}
+//> 4
+//> 4 7
+//> 7
+//> 4
+
+=== early_ways_out
+import "std/sync"
+
+struct Loud {
+    name: str
+
+    pub auto fn close(self) { print(f"close {self.name}") }
+}
+
+fn put(m: &sync.Mutex[[Loud]], n: int) -> int {
+    let one = Loud(name: f"n{n}")
+    let two = Loud(name: f"t{n}")
+    return m.with_lock(|v| {
+        if n == 0 { return 0 }
+        for i in 0..5 {
+            if i == n {
+                v.push(one)
+                return i
+            }
+        }
+        let got = two
+        print(got.name)
+        9
+    })
+}
+
+fn main() {
+    let list: [Loud] = []
+    let m = sync.mutex(list)
+    print(put(&m, 0))
+    print(put(&m, 2))
+    print(put(&m, 8))
+    print("end")
+}
+//> close n0
+//> close t0
+//> 0
+//> close t2
+//> 2
+//> t8
+//> close t8
+//> close n8
+//> 9
+//> end
+//> close n2
+
+=== a_part_of_a_part
+import "std/sync"
+
+struct Loud {
+    name: str
+
+    pub auto fn close(self) { print(f"close {self.name}") }
+}
+
+struct In { a: Loud, b: Loud }
+
+struct Out { x: In, y: Loud }
+
+fn main() {
+    let list: [Loud] = []
+    let m = sync.mutex(list)
+    let mut o = Out(x: In(a: Loud(name: "a"), b: Loud(name: "b")), y: Loud(name: "y"))
+    m.update(|v| {
+        v.push(o.x.b)
+        print(o.y.name)
+    })
+    print("one")
+    o.x.b = Loud(name: "new")
+    m.update(|v| {
+        if v.len() > 5 {
+            v.push(o.x.b)
+            v.push(o.x.a)
+        }
+    })
+    print("two")
+}
+//> y
+//> one
+//> close a
+//> close new
+//> two
+//> close y
+//> close b
+
+=== arrays_and_maps
+import "std/sync"
+
+fn main() {
+    let ages: [str: [str]] = [:]
+    let m = sync.mutex(ages)
+    for i in 0..5 {
+        let key = f"k{i % 2}"
+        let value = f"v{i}"
+        m.update(|all| {
+            all.get_or_insert(key, []).push(value)
+        })
+    }
+    print(m.with_lock(|all| f"{all["k0"]} {all["k1"]}"))
+}
+//> ["v0", "v2", "v4"] ["v1", "v3"]
+
+=== closes_in_the_order_of_the_struct
+import "std/sync"
+
+struct L {
+    n: str
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+struct P { a: L, b: L }
+
+fn kept() {
+    let p = P(a: L(n: "a"), b: L(n: "b"))
+    let z = L(n: "z")
+    let f = || p.b.n.len() + z.n.len() + p.a.n.len()
+    print(f())
+}
+
+fn main() {
+    let list: [L] = []
+    let m = sync.mutex(list)
+    let p = P(a: L(n: "a"), b: L(n: "b"))
+    let z = L(n: "z")
+    m.update(|v| {
+        if v.len() == 0 { return }
+        v.push(p.b)
+        v.push(z)
+        v.push(p.a)
+    })
+    print("out")
+    kept()
+    print("end")
+}
+//> close a
+//> close b
+//> close z
+//> out
+//> 3
+//> close a
+//> close b
+//> close z
+//> end
+
+=== lists_with_closures_in_a_lock
+import "std/sync"
+
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn main() {
+    let numbers = sync.mutex([3, 1, 2])
+    let least = 1
+    numbers.update(|xs| xs.sort_by(|a, b| a < b))
+    print(numbers.with_lock(|xs| xs.filter(|x| x > least).len()))
+    numbers.update(|xs| xs.retain(|x| x > least))
+    print(numbers.with_lock(|xs| xs.map(|x| x * 10)))
+    let all = sync.mutex([make(3), make(1), make(2)])
+    all.update(|fs| {
+        fs.sort_by(|a, b| a(1) < b(1))
+        fs.retain(|f| f(1) != 2)
+    })
+    let out = all.with_lock(|fs| fs.map(|f| f))
+    all.update(|fs| fs.clear())
+    print(out.map(|f| f(5)))
+    let first = make(7)
+    all.update(|fs| fs.push(first))
+    print(all.with_lock(|fs| fs.map(|f| f(1))), first(2))
+}
+//> 2
+//> [20, 30]
+//> [5, 15]
+//> [7] 14
+
+=== given_away_next_to_a_list_function
+import "std/sync"
+
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn main() {
+    let kept: [Loud] = []
+    let m = sync.mutex(kept)
+    let words = [str("a"), str("bc")]
+    let one = Loud(n: 1)
+    m.update(|all| {
+        let n = words.filter(|w| w.len() > 1).len()
+        if n == 1 { all.push(one) }
+    })
+    print("in", words.len(), m.with_lock(|all| all.len()))
+    let two = Loud(n: 2)
+    m.update(|all| {
+        if all.any(|l| l.n == 9) { all.push(two) }
+    })
+    print("end")
+}
+//> in 2 1
+//> close 2
+//> end
+//> close 1
+
+=== functions_with_open_types_in_a_lock
+import "std/sync"
+
+trait Shape { fn area(&self) -> int }
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n * self.n }
+}
+
+fn area_of_mut[U: Shape](u: &mut U) -> int { return u.area() }
+
+fn nothing[T](x: &mut T) {}
+
+fn size[T](xs: &mut [T]) -> usize { return xs.len() }
+
+fn drop_some[T](xs: &mut [T], keep: usize) { while xs.len() > keep { xs.pop() } }
+
+fn size_and[T](xs: &mut [T], more: usize) -> usize { return xs.len() + more }
+
+fn main() {
+    let m = sync.mutex(Sq(n: 3))
+    print(m.with_lock(area_of_mut))
+    m.update(nothing)
+    let list = sync.mutex([1, 2, 3])
+    let keep: usize = 2
+    list.update_with(keep, drop_some)
+    print(list.with_lock(size), list.with_lock_with(keep, size_and), list.with_lock(size[int]))
+}
+//> 9
+//> 2 4 2
+
+=== functions_with_open_types_as_closures
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn on[T](x: &T, f: &fn(&T) -> int) -> int { return f(x) }
+
+fn show[T](x: T) { print("shown") }
+
+fn one[T](x: &T) -> int { return 1 }
+
+fn main() {
+    each(&[1, 2], show)
+    print(on(&"a", one), on(&3, one))
+}
+//> shown
+//> shown
+//> 1 1
+
+=== a_lock_in_a_kept_closure
+import "std/sync"
+
+fn adds(m: sync.Mutex[[str]], a: str) -> fn() {
+    return || { m.update(|l| { l.push(a.copy()) }) }
+}
+
+fn main() {
+    let m = sync.mutex([str("first")])
+    let add = adds(m.clone_handle(), str("a text that is long enough for the heap"))
+    add()
+    add()
+    print(m.with_lock(|l| (*l).copy()))
+}
+//> ["first", "a text that is long enough for the heap", "a text that is long enough for the heap"]
+
+=== closed_as_the_body_names_them_first
+import "std/sync"
+
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+struct Pair { loud: Loud, k: int }
+
+fn eat(l: Loud) {}
+
+fn eat_pair(p: Pair) {}
+
+fn see(l: &Loud) -> int { return l.n }
+
+fn see_pair(p: &Pair) -> int { return p.k }
+
+fn run(f: fn(int) -> int) { print(f(1)) }
+
+fn main() {
+    let m: sync.Mutex[[int]] = sync.mutex([])
+    let x = Loud(n: 1)
+    let p = Pair(loud: Loud(n: 2), k: 5)
+    m.update(|v| {
+        v.push(p.loud.n)
+        if v.len() > 5 {
+            eat(x)
+            eat_pair(p)
+        }
+    })
+    let y = Loud(n: 3)
+    let q = Pair(loud: Loud(n: 4), k: 5)
+    run(|n| {
+        let k = q.k + y.n + n
+        see(&y) + see_pair(&q) + k
+    })
+    print("end")
+}
+//> close 2
+//> close 1
+//> 17
+//> close 4
+//> close 3
+//> end

@@ -117,3 +117,193 @@ fn main() {
     print(s.words, s.count)
 }
 //> [1, 2, 3] 3
+
+=== put_in_a_map_with_get_or_insert
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut pairs: [int: Pair] = [:]
+        pairs.get_or_insert(1, both(&mut s)).data.push(3)
+        pairs[1].data.push(4)
+        if let p = pairs.remove(1) { p.data.push(5) }
+    }
+    print(s.data)
+}
+//> [1, 2, 3, 4, 5]
+
+=== one_for_another_with_replace
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn main() {
+    let mut one = Store(views: [], data: [1])
+    let mut two = Store(views: [], data: [2])
+    if true {
+        let mut pairs = [both(&mut one)]
+        let old = replace(&mut pairs[0], both(&mut two))
+        old.data.push(10)
+        pairs[0].data.push(20)
+    }
+    print(one.data)
+    print(two.data)
+}
+//> [1, 10]
+//> [2, 20]
+
+=== a_moved_list_is_changed_and_moved_again
+struct Pair { views: &mut [&[int]], data: &mut [int] }
+
+struct Store { views: [&[int]], data: [int] }
+
+fn both(s: &mut Store) -> Pair { return Pair(views: &mut s.views, data: &mut s.data) }
+
+fn move_on(from_a: &mut [Pair], to_b: &mut [Pair] from from_a) {
+    if let p = from_a.pop() { to_b.push(p) }
+}
+
+fn change_all(pairs: &mut [Pair]) {
+    for p in pairs { p.data.push(3) }
+}
+
+fn main() {
+    let mut s = Store(views: [], data: [1, 2])
+    if true {
+        let mut a = [both(&mut s)]
+        let mut b: [Pair] = []
+        let mut c: [Pair] = []
+        move_on(&mut a, &mut b)
+        change_all(&mut b)
+        move_on(&mut b, &mut c)
+        change_all(&mut c)
+    }
+    print(s.data)
+}
+//> [1, 2, 3, 3]
+
+=== taken_out_of_one_field_before_the_other_gets_data
+struct Both { a: [&mut [int]], b: [&mut [int]] }
+
+fn take(from_a: &mut [&mut [int]]) -> (&mut [int])? { return from_a.pop() }
+
+fn put(all: &mut [&mut [int]] from one, one: &mut [int]) { all.push(one) }
+
+fn main() {
+    let mut x = [1, 2]
+    if true {
+        let mut others: [&mut [int]] = []
+        let mut w = Both(a: [], b: [])
+        if let one = take(&mut w.a) {
+            w.b.push(&mut x)
+            put(&mut others, one)
+        }
+        print(w.b.len(), others.len())
+    }
+    print(x)
+}
+//> 0 0
+//> [1, 2]
+
+=== two_that_live_for_different_times_in_one_map
+struct Service { slow: [&str], total: int }
+
+struct Sink { slow: &mut [&str], total: &mut int }
+
+fn sink(s: &mut Service) -> Sink { return Sink(slow: &mut s.slow, total: &mut s.total) }
+
+fn add(to: &mut Sink from line, line: &str) {
+    to.slow.push(line)
+    *to.total += 1
+}
+
+fn main() {
+    let line = str("a line")
+    let mut web = Service(slow: [], total: 0)
+    if true {
+        let mut mail = Service(slow: [], total: 0)
+        if true {
+            let mut sinks: [int: Sink] = [:]
+            sinks.get_or_insert(1, sink(&mut web))
+            sinks.get_or_insert(2, sink(&mut mail))
+            add(&mut sinks[2], &line)
+        }
+        print(web.slow, mail.slow)
+        print(mail.total)
+    }
+    print(web.total)
+}
+//> [] ["a line"]
+//> 1
+//> 0
+
+=== a_type_called_list_with_its_own_extend
+struct list {
+    all: [&str]
+
+    fn extend(&mut self from items, items: &[str]) {
+        for i in 0..items.len() { self.all.push(&items[i]) }
+    }
+}
+
+fn main() {
+    let mut mine = list(all: [])
+    let words = [str("one"), str("two")]
+    mine.extend(&words)
+    print(mine.all)
+}
+//> ["one", "two"]
+
+=== a_struct_taken_out_whole_is_used_before_the_change
+struct A { name: str, n: int }
+
+struct W { view: &A?, data: &mut A }
+
+fn f(w: &mut W from q, q: &mut A) {
+    let old = replace(w, W(view: none, data: q))
+    w.view = old.data
+}
+
+fn main() {
+    let mut a = A(name: str("a text that is long enough for the heap"), n: 1)
+    let mut b = A(name: str("another text that is long enough for the heap"), n: 2)
+    let mut w = W(view: none, data: &mut a)
+    f(&mut w, &mut b)
+    let v = w.view else { return }
+    print(v.name)
+    a.name = str("a third text")
+    b.n += 1
+    print(a.name, b.n)
+}
+//> a text that is long enough for the heap
+//> a third text 3
+
+=== a_part_of_a_struct_taken_out_whole_is_used_before_the_change
+struct A { name: str, n: int }
+
+struct W { view: &str, data: &mut A }
+
+fn name(w: W) -> &str from w { return &w.data.name }
+
+fn f(w: &mut W from q, q: &mut A) {
+    let old = replace(w, W(view: "y", data: q))
+    w.view = name(old)
+}
+
+fn main() {
+    let mut a = A(name: str("a text that is long enough for the heap"), n: 1)
+    let mut b = A(name: str("a text that is long enough for the heap"), n: 2)
+    let mut w = W(view: "x", data: &mut a)
+    f(&mut w, &mut b)
+    let v = w.view
+    print(v)
+    a.name = str("another text, long enough for the heap too")
+}
+//> a text that is long enough for the heap

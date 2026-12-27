@@ -1,0 +1,1370 @@
+// Programs that keep a closure: in a variable, a field, a list or a result. What each one prints is after `//>`.
+=== variable
+fn main() {
+    let n = 3
+    let add = |x: int| x + n
+    let same = add
+    print(add(1), same(2), n)
+}
+//> 4 5 3
+
+=== given_back
+fn adder(n: int) -> (fn(int) -> int) { return |x| x + n }
+
+fn starts(with: str) -> (fn(&str) -> bool) { return |text| text.starts_with(&with) }
+
+fn main() {
+    let a = adder(3)
+    let b = adder(10)
+    print(a(1), b(1), adder(5)(5))
+    let s = starts(f"long enough for a block {1}")
+    let t = s
+    print(s("long enough for a block 1, and more"), t("no"))
+}
+//> 4 11 10
+//> true false
+
+=== without_variables
+fn one(x: int) -> int { return x + 1 }
+
+fn main() {
+    let twice = |x: int| x * 2
+    let mut f: fn(int) -> int = one
+    print(f(4), twice(4))
+    f = twice
+    print(f(5))
+    f = |x| x - 1
+    print(f(6))
+    for g in [one, twice, |x| x * x] { print(g(7)) }
+}
+//> 5 8
+//> 10
+//> 5
+//> 8
+//> 14
+//> 49
+
+=== places
+struct Button { name: str, pressed: fn(&str) -> str }
+
+struct State { callback: (fn(int) -> int)? }
+
+enum Step { Do(fn(int) -> int), Both(fn(int) -> int, str), Stop }
+
+fn plain(x: int) -> int { return -x }
+
+fn run(steps: [Step]) -> int {
+    let mut n = 1
+    for step in &steps {
+        when step {
+            Do(f) { n = f(n) }
+            Both(f, name) { n = f(n) + name.len() as int }
+            Stop { return n }
+        }
+    }
+    return n
+}
+
+fn main() {
+    let mut buttons: [Button] = []
+    for name in ["one", "two"] {
+        let own = f"button {name}"
+        buttons.push(Button(name: str(name), pressed: |by| f"{own} by {by}"))
+    }
+    for b in &buttons { print(b.name, b.pressed("me")) }
+    let word = f"a text with {5} words in it"
+    let len = |x: int| x + word.len() as int
+    let fns = [plain, len, |x| x + 1]
+    print(fns[0](1), fns[1](1), fns[2](1), fns.len())
+    let array: [fn(int) -> int; 3] = [len; 3]
+    print(array[2](0))
+    let mut names = ["len": len, "plain": plain]
+    names["again"] = len
+    names["len"] = plain
+    let mut sum = 0
+    for name, f in &names { sum += f(2) * name.len() as int }
+    print(sum)
+    let mut state = State(callback: none)
+    if let f = state.callback { print("no", f(1)) } else { print("nothing") }
+    state.callback = len
+    if let f = state.callback { print(f(1)) }
+    let f = state.callback else plain
+    state.callback = none
+    print(f(2), state.callback == none)
+    print(run([
+        Step.Do(len),
+        Step.Both(plain, str("abc")),
+        Step.Do(plain),
+        Step.Stop,
+        Step.Do(plain),
+    ]))
+}
+//> one button one by me
+//> two button two by me
+//> -1 26 2 3
+//> 25
+//> 119
+//> nothing
+//> 26
+//> 27 true
+//> 23
+
+=== only_the_field_moves
+struct User { name: str, city: str, age: int }
+
+fn main() {
+    let user = User(name: f"Ada {1}", city: f"London {2}", age: 36)
+    let greet = |word: &str| f"{word} {user.name}, {user.age}"
+    print(greet("Hello"), user.city, user.age)
+}
+//> Hello Ada 1, 36 London 2 36
+
+=== text_of_the_program
+fn page(title: &str) -> str { return f"<{title}>" }
+
+fn main() {
+    let title = "Notes"
+    let show = || page(title)
+    let first = |n: int| n > 0 ? title : "none"
+    print(show(), first(1), first(0))
+}
+//> <Notes> Notes none
+
+=== function_takes_itself_away
+struct App { f: fn(&mut App), n: int }
+
+fn other(a: &mut App) { a.n += 100 }
+
+fn main() {
+    let text = f"a text of its own {7}"
+    let mut a = App(f: other, n: 0)
+    a.f = |app| {
+        app.f = other
+        app.n += text.len() as int
+    }
+    a.f(&mut a)
+    a.f(&mut a)
+    print(a.n)
+}
+//> 119
+
+=== list_loses_its_function
+struct App { all: [fn(&mut App)], n: int }
+
+fn main() {
+    let text = f"a text of its own {7}"
+    let mut a = App(all: [], n: 0)
+    a.all.push(|app| {
+        app.all.clear()
+        app.n += text.len() as int
+    })
+    a.all[0](&mut a)
+    print(a.n, a.all.len())
+}
+//> 19 0
+
+=== argument_takes_it_away
+struct App { f: fn(int) -> int, n: int }
+
+fn two(n: int) -> int { return n + 100 }
+
+fn change(a: &mut App) -> int {
+    a.f = two
+    return 5
+}
+
+fn main() {
+    let text = f"a text of its own {7}"
+    let mut a = App(f: |n| n + text.len() as int, n: 0)
+    print(a.f(change(&mut a)))
+    print(a.f(1))
+}
+//> 24
+//> 101
+
+=== closed_once
+struct Loud {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+struct Box { fns: [fn(int) -> int] }
+
+fn wrap(f: fn(int) -> int) -> (fn(int) -> int) { return |x| f(x) + 1 }
+
+fn main() {
+    let loud = Loud(name: str("deep"))
+    let inner = |x: int| x + loud.name.len() as int
+    let outer = wrap(inner)
+    let mut map: [str: Box] = [:]
+    map["a"] = Box(fns: [outer, inner])
+    map["b"] = Box(fns: [outer])
+    print(map["a"].fns[0](1), map["b"].fns[0](2))
+    map.remove("a")
+    print("one is gone")
+    map.remove("b")
+    print("both are gone")
+    print(outer(0))
+}
+//> 6 7
+//> one is gone
+//> both are gone
+//> 5
+//> close deep
+
+=== closed_at_the_right_time
+struct Loud {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn number(of: &Loud) -> int { return of.n }
+
+fn keep(n: int) -> (fn() -> int) {
+    let loud = Loud(n: n)
+    return || number(&loud)
+}
+
+fn main() {
+    let mut f = keep(1)
+    print(f())
+    f = keep(2)
+    print(f())
+    {
+        let g = f
+        f = keep(3)
+        print(g())
+    }
+    print("end")
+    keep(5)
+    print(keep(6)())
+    // A number is copied, so this one closes at the end of the block.
+    let last = {
+        let loud = Loud(n: 7)
+        || loud.n
+    }
+    print(last())
+}
+//> 1
+//> close 1
+//> 2
+//> 2
+//> close 2
+//> end
+//> close 5
+//> 6
+//> close 6
+//> close 7
+//> 7
+//> close 3
+
+=== branches
+fn less(a: int, b: int) -> bool { return a < b }
+
+fn pick(n: int, limit: str) -> (fn(int, int) -> bool) {
+    return when n {
+        0 { less }
+        1 { |a, b| a + b < limit.len() as int }
+        _ { |a, _| a == n }
+    }
+}
+
+fn main() {
+    let word = f"seven {7}"
+    for n in 0..3 { print(pick(n, word.copy())(2, 4)) }
+    let more = |a: int, b: int| a + b > word.len() as int
+    for n in 0..2 {
+        let f = n == 0 ? more : less
+        let g = if n == 1 { more } else { less }
+        print(f(1, 9), g(1, 9))
+    }
+    let some: (fn(int, int) -> bool)? = more
+    let h = some else less
+    print(h(5, 6))
+}
+//> true
+//> true
+//> true
+//> true true
+//> true true
+//> true
+
+=== generic
+struct Checked[T] { value: T, check: fn(&T) -> bool }
+
+fn wrap[T, U](f: fn(T) -> U) -> (fn(T) -> U) { return |t| f(t) }
+
+fn twice[T](f: fn(T) -> T, x: T) -> T { return f(f(x)) }
+
+fn keep[T](x: T) -> [T] { return [x] }
+
+fn main() {
+    let more = 2
+    let f = wrap(|x: int| x * more)
+    print(f(4), wrap(f)(5), twice(f, 1), twice(|x| x + more, 1))
+    let min = [1, 2]
+    let c = Checked(value: [3], check: |v: &[int]| v.len() < min.len())
+    print(c.check(&c.value))
+    let all = keep(|x: int| x + more)
+    print(all[0](1))
+}
+//> 8 10 4 5
+//> true
+//> 3
+
+=== used_during_a_call
+fn apply(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut sum = 0
+    for x in xs { sum += f(x) }
+    return sum
+}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    let f = |x: int| x * words.len() as int
+    print(apply(&[1, 2, 3], f), apply(&[1], |x| f(x) + 1))
+}
+//> 12 3
+
+=== a_closure_in_a_closure
+fn call(f: &mut fn(int)) { for i in 0..2 { f(i) } }
+
+struct Limits { low: int, name: str }
+
+fn main() {
+    let limits = Limits(low: 5, name: f"limits {1}")
+    let mut all: [fn(int) -> int] = []
+    call(|i| all.push(|x| x + i + limits.low))
+    print(all[0](1), all[1](1), limits.name)
+    let outer = |a: int| {
+        let own = f"{limits.name} {a}"
+        let inner = |b: int| f"{own} {b} {a} {limits.low}"
+        return inner(a + 1)
+    }
+    print(outer(1))
+}
+//> 6 7 limits 1
+//> limits 1 1 2 1 5
+
+=== can_fail
+fn loader(known: str) -> (fn(&str) -> str fails str) {
+    return |path| {
+        if path != known { fail f"no {path}" }
+        return f"the text of {known}"
+    }
+}
+
+fn main() {
+    let load = loader(f"a{1}.txt")
+    print(load("a1.txt") else str("bad"))
+    let text = load("b") else err {
+        print(err)
+        return
+    }
+    print(text)
+}
+//> the text of a1.txt
+//> no b
+
+=== in_a_method
+struct Counter {
+    step: int
+    name: str
+
+    fn adder(&self) -> (fn(int) -> int) { return |x| x + self.step }
+
+    fn shown(self) -> (fn() -> str) { return || f"{self.name} {self.step}" }
+}
+
+fn main() {
+    let c = Counter(step: 3, name: f"counter {1}")
+    let add = c.adder()
+    print(add(1))
+    print(c.shown()())
+}
+//> 4
+//> counter 1 3
+
+=== many_in_a_loop
+fn main() {
+    let mut f: fn(int) -> int = |x| x
+    for i in 0..1000 {
+        let g = f
+        f = |x| g(x) + i
+    }
+    print(f(1))
+}
+//> 499501
+
+=== optional_fields
+struct Form { check: (fn(&str) -> bool)?, name: str }
+
+fn main() {
+    let words = [str("a"), str("b")]
+    let mut form = Form(check: |t| words.contains(t), name: str("n"))
+    let first = form.check
+    if let f = form.check { print(f("a"), f("c")) }
+    let taken = form.check.take()
+    print(form.check == none, taken != none)
+    if let f = taken { print(f("b")) }
+    form.check = first
+    let g = form.check else { return }
+    print(g("a"))
+    let list: [(fn(&str) -> bool)?] = [first, none, taken]
+    let mut n = 0
+    for f in &list {
+        let h = f else { continue }
+        if h("a") { n += 1 }
+    }
+    print(n)
+    let one = list[2]
+    if let f = one { print(f("b")) }
+}
+//> true false
+//> true true
+//> true
+//> true
+//> 2
+//> true
+
+=== replace_and_swap
+fn base(x: int) -> int { return x }
+
+fn main() {
+    let text = f"{12345}"
+    let mut f: fn(int) -> int = |x| x + text.len() as int
+    let old = replace(&mut f, base)
+    print(old(1), f(1))
+    let mut fs = [f, old, old]
+    fs.swap(0, 1)
+    print(fs[0](1), fs[1](1))
+    let last = fs.pop() else base
+    print(last(2), fs.len())
+    fs[1] = last
+    fs.push(fs[0])
+    fs.remove(0)
+    print(fs[0](3), fs[1](3))
+    let two = fs.copy()
+    fs.clear()
+    print(two.len(), two[1](4))
+}
+//> 6 1
+//> 6 1
+//> 7 2
+//> 8 8
+//> 2 9
+
+=== maps
+fn main() {
+    let text = f"{12345}"
+    let mut m: [str: fn(int) -> int] = [:]
+    m["a"] = |x| x + text.len() as int
+    m["b"] = |x| x + 1
+    print(m["a"](1), m["b"](1))
+    let g = m.get("a") else { return }
+    print(g(2))
+    let c = m.copy()
+    let out = m.remove("a")
+    if let f = out { print(f(3)) }
+    print(c["a"](4), m.len(), c.len())
+    let mut sum = 0
+    for _, f in &c { sum += f(0) }
+    print(sum)
+}
+//> 6 2
+//> 7
+//> 8
+//> 9 1 2
+//> 6
+
+=== enum_in_enum
+enum Tree { Leaf(fn(int) -> int), Two(&str, fn(int) -> int, int) }
+
+fn run(t: Tree, x: int) -> int {
+    return when t {
+        Leaf(f) { f(x) }
+        Two(_, f, n) { f(x) + n }
+    }
+}
+
+fn both(t: &Tree) -> (fn(int) -> int) {
+    when t {
+        Leaf(f) { return f }
+        Two(_, f, n) { return |x| f(x) + n }
+    }
+}
+
+fn main() {
+    let text = f"{12345}"
+    let f = |x: int| x + text.len() as int
+    print(run(Tree.Leaf(f), 1), run(Tree.Two("a", f, 100), 1))
+    let t = Tree.Two("b", f, 10)
+    print(both(&t)(1), both(&Tree.Leaf(both(&t)))(2))
+    when &t {
+        Two(_, g, _) { print(g(0)) }
+        _ {}
+    }
+    let u = Tree.Leaf(|x| x)
+    when u {
+        Leaf(g) { print(g(9)) }
+        _ {}
+    }
+}
+//> 6 106
+//> 16 17
+//> 5
+//> 9
+
+=== generic_struct_with_closures
+struct Pipe[T] {
+    steps: [fn(T) -> T]
+
+    fn then(self, f: fn(T) -> T) -> Pipe[T] {
+        let mut out = self
+        out.steps.push(f)
+        return out
+    }
+
+    fn run(&self, x: T) -> T from x {
+        let mut x = x
+        for f in &self.steps { x = f(x) }
+        return x
+    }
+}
+
+fn main() {
+    let more = f"{77}"
+    let p = Pipe[str](steps: []).then(|t| f"{t}{more}").then(|t| f"<{t}>")
+    print(p.run("a".copy()), p.run("b".copy()))
+    let n = 3
+    print(Pipe[int](steps: [|x| x + n]).then(|x| x * n).run(1))
+}
+//> <a77> <b77>
+//> 12
+
+=== methods_as_values
+struct Counter {
+    n: int
+
+    fn add(&self, x: int) -> int { return self.n + x }
+}
+
+fn use(f: fn(&Counter, int) -> int, c: &Counter) -> int { return f(c, 1) }
+
+fn main() {
+    let k = 100
+    print(use(Counter.add, &Counter(n: 1)), use(|c, x| c.n + x + k, &Counter(n: 1)))
+}
+//> 2 102
+
+=== results_that_own
+struct Page { title: str, parts: [str] }
+
+fn maker(title: str) -> (fn(int) -> Page) {
+    return |n| {
+        let mut parts: [str] = []
+        for i in 0..n { parts.push(f"{title} {i}") }
+        return Page(title: title.copy(), parts: parts)
+    }
+}
+
+fn main() {
+    let make = maker(f"p{1}")
+    let page = make(2)
+    print(page.title, page.parts, make(1).parts.len())
+}
+//> p1 ["p1 0", "p1 1"] 1
+
+=== results_that_borrow_from_an_argument
+struct Users { names: [str], first: int }
+
+fn main() {
+    let at: usize = 1
+    let pick = |u: &Users| &u.names[at]
+    let users = Users(names: [f"a{1}", f"b{2}"], first: 0)
+    let name = pick(&users)
+    print(name, pick(&users))
+    let longest = |a: &str, b: &str| a.len() + at > b.len() ? a : b
+    print(longest("abc", "de"))
+}
+//> b2 b2
+//> abc
+
+=== mutable_arguments
+fn main() {
+    let more = [5, 6]
+    let fill = |out: &mut [int]| {
+        for x in more { out.push(x) }
+    }
+    let mut out = [1]
+    fill(&mut out)
+    fill(&mut out)
+    print(out)
+}
+//> [1, 5, 6, 5, 6]
+
+=== early_return_and_break
+fn find(n: int) -> (fn(int) -> bool) {
+    let list = [n, n + 1]
+    for i in 0..10 {
+        let f = |x: int| list.contains(x + i)
+        if i == 3 { return f }
+        return f
+    }
+    return |x| x == n
+}
+
+fn main() {
+    let f = find(4)
+    print(f(4), f(6))
+    let text = f"{1}"
+    for i in 0..5 {
+        let own = text.copy()
+        let g = |x: int| own.len() as int + x
+        if i == 1 { continue }
+        if i == 3 { break }
+        print(g(i))
+    }
+}
+//> true false
+//> 1
+//> 3
+
+=== argument_changes_a_variable
+fn main() {
+    let a = f"{11}"
+    let mut f: fn(int) -> int = |x| x + a.len() as int
+    let n = f(
+        if true {
+            f = |x| x
+            5
+        } else {
+            6
+        },
+    )
+    print(n, f(1))
+}
+//> 7 1
+
+=== function_changes_through_a_pointer
+struct App { f: fn(&mut App, int) -> int, log: [int] }
+
+fn stop(a: &mut App, x: int) -> int { return -x }
+
+fn run(app: &mut App) -> int { return app.f(app, 1) + app.f(app, 2) }
+
+fn main() {
+    let text = f"{12}"
+    let mut a = App(
+        f: |app, x| {
+            app.f = stop
+            app.log.push(text.len() as int)
+            return x + text.len() as int
+        },
+        log: [],
+    )
+    print(run(&mut a), a.log)
+}
+//> 1 [2]
+
+=== many_types
+fn a(f: fn() -> str) -> str { return f() }
+
+fn b(f: fn(&str, int, &[int]) -> [str]) -> [str] { return f("q", 2, &[1]) }
+
+fn c(f: fn(&str) -> &str) -> usize { return f("abcd").len() }
+
+fn d(f: fn(float) -> float) -> float { return f(1.5) }
+
+fn e(f: fn(int?) -> int?) -> int? { return f(none) }
+
+fn main() {
+    let t = f"{12}"
+    print(a(|| t.copy()))
+    let u = f"{13}"
+    print(b(|x, n, l| [f"{x}{u}", f"{n}{l.len()}"]))
+    let n: usize = 2
+    print(c(|x| x.len() > n ? x : "a"))
+    let k = 2.0
+    print(d(|x| x * k))
+    let z = 5
+    print(e(|x| x else z) else 0)
+}
+//> 12
+//> ["q13", "21"]
+//> 4
+//> 3
+//> 5
+
+=== prints
+fn main() {
+    let n = 1
+    let f = |x: int| x + n
+    print(f, [f, f], f"{f}")
+}
+//> <fn> [<fn>, <fn>] <fn>
+
+=== kept_closures_as_the_function
+struct User { name: str, age: int }
+
+struct Rule { name: str, fits: fn(&User) -> bool }
+
+fn older(than: int) -> (fn(&User) -> bool) { return |u| u.age > than }
+
+fn main() {
+    let users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9), User(name: "Cy", age: 51)]
+    let word = f"n{1}"
+    let grown = older(17)
+    print(users.filter(grown).len(), users.any(grown), users.all(grown), users.count(grown))
+    if let first = users.find(grown) { print(first.name) }
+    let show = |u: &User| f"{word}:{u.name}"
+    print(users.map(show))
+    print(users.filter(grown).map(show))
+    for text in users.filter(grown).map(show) { print(text) }
+    let rule = Rule(name: "old", fits: older(40))
+    print(users.filter(rule.fits).map(|u| u.age))
+    let rules = [older(10), older(40)]
+    for fits in rules { print(users.count(fits)) }
+    print(users.count(rules[1]))
+    let step = 2
+    let add = |n: int| n + step
+    let numbers = [3, 1, 2]
+    print(numbers.map(add), numbers.map(add).len())
+    let mut team = users
+    let limit = 20
+    let by_age = |a: &User, b: &User| a.age * limit > b.age * limit
+    team.sort_by(by_age)
+    print(team.map(|u| u.age))
+    team.retain(grown)
+    print(team.len())
+}
+//> 2 true false 2
+//> Ada
+//> ["n1:Ada", "n1:Bo", "n1:Cy"]
+//> ["n1:Ada", "n1:Cy"]
+//> n1:Ada
+//> n1:Cy
+//> [51]
+//> 2
+//> 1
+//> 1
+//> [5, 3, 4] 3
+//> [51, 36, 9]
+//> 2
+
+=== a_list_of_closures_goes_through_them
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print(f"close {self.n}") }
+}
+
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn main() {
+    let fs = [make(3), make(1), make(2)]
+    print(fs.map(|f| f(10)))
+    let big = fs.filter(|f| f(1) > 1)
+    print(big.len(), big[0](5), big[1](5))
+    print(fs.any(|f| f(1) == 2), fs.all(|f| f(1) == 2), fs.count(|f| f(1) < 3))
+    if let two = fs.find(|f| f(1) == 2) { print(two(100)) }
+    print(fs.find(|f| f(1) == 9).is_some())
+    let again = fs.map(|f| f)
+    print(again.len(), again[2](1))
+    for f in fs.filter(|f| f(1) != 1) { print(f(7)) }
+    let mut own = fs
+    own.sort_by(|a, b| a(1) < b(1))
+    print(own.map(|f| f(1)))
+    own.retain(|f| f(1) != 2)
+    print(own.map(|f| f(1)))
+    own.retain(|f| false)
+    print(own.len(), big[0](1), again[1](1))
+    let made = [1, 2, 3].map(|n| make(n))
+    print(made.map(|f| f(2)), made[0](9))
+}
+//> [30, 10, 20]
+//> 2 15 10
+//> true false 2
+//> 200
+//> false
+//> 3 2
+//> 21
+//> 14
+//> [1, 2, 3]
+//> [1, 3]
+//> 0 3 1
+//> [2, 4, 6] 9
+
+=== closures_that_close_something
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print(f"close {self.n}") }
+}
+
+fn make(n: int) -> (fn() -> int) {
+    let l = Loud(n: n)
+    return || look(&l)
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn main() {
+    let mut fs = [make(3), make(1), make(2)]
+    fs.sort_by(|a, b| a() < b())
+    print(fs.map(|f| f()))
+    fs.retain(|f| f() != 2)
+    print("kept", fs.len())
+    let some = fs.filter(|f| f() > 1)
+    fs.retain(|f| f() < 1)
+    print("some", some.len())
+    let one = [make(7), make(8)].find(|f| f() > 7)
+    print("found", one.is_some())
+}
+//> [1, 2, 3]
+//> close 2
+//> kept 2
+//> close 1
+//> some 1
+//> close 7
+//> found true
+//> close 8
+//> close 3
+
+=== maybe_a_closure_and_arrays
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn main() {
+    let none_yet: (fn(int) -> int)? = none
+    let mut maybe = [none_yet, make(2), none_yet, make(1)]
+    print(maybe.count(|f| f.is_some()))
+    let there = maybe.filter(|f| f.is_some())
+    print(there.len())
+    maybe.sort_by(|a, b| a.is_some() && !b.is_some())
+    print(maybe.map(|f| f.is_some()))
+    maybe.retain(|f| f.is_some())
+    print(maybe.len())
+    let mut four: [fn(int) -> int; 4] = [make(4), make(3), make(2), make(1)]
+    four.sort_by(|a, b| a(1) < b(1))
+    print(four.map(|f| f(1)), four.filter(|f| f(1) > 2).len())
+}
+//> 2
+//> 2
+//> [true, true, false, false]
+//> 2
+//> [1, 2, 3, 4] 2
+
+=== kept_out_of_a_filter
+struct App { handlers: [fn(&str) -> str] }
+
+fn app() -> App {
+    let mut all: [fn(&str) -> str] = []
+    for i in 0..5 {
+        let own = f"h{i}"
+        all.push(|t| f"{own} {t}")
+    }
+    let kept = all.filter(|h| h("x") != "h1 x" && h("x") != "h3 x")
+    return App(handlers: kept)
+}
+
+fn main() {
+    let a = app()
+    print(a.handlers.map(|h| h("a")))
+    let longest = a.handlers.map(|h| h("b").len()).filter(|n| n > 3)
+    print(longest)
+    let words = [str("b"), str("a")]
+    let own = str("!")
+    let shout = |t: &str| f"{t}{own}"
+    print(words.map(|w| shout(w)), a.handlers.map(|h| h(&shout("z"))))
+}
+//> ["h0 a", "h2 a", "h4 a"]
+//> [4, 4, 4]
+//> ["b!", "a!"] ["h0 z!", "h2 z!", "h4 z!"]
+
+=== functions_with_a_name_over_closures
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+fn smaller(a: fn(int) -> int, b: fn(int) -> int) -> bool { return a(1) < b(1) }
+
+fn large(f: fn(int) -> int) -> bool { return f(1) > 1 }
+
+fn large_too(f: &(fn(int) -> int)) -> bool { return f(1) > 1 }
+
+fn same(f: fn(int) -> int) -> (fn(int) -> int) { return f }
+
+fn sorted(fs: &mut [fn(int) -> int], before: &mut fn(fn(int) -> int, fn(int) -> int) -> bool) {
+    fs.sort_by(before)
+}
+
+fn main() {
+    let mut fs = [make(3), make(1), make(2)]
+    fs.sort_by(smaller)
+    print(fs.map(|f| f(1)))
+    print(fs.filter(large).len(), fs.count(large_too), fs.map(same)[2](2))
+    let mut calls = 0
+    sorted(&mut fs, |a, b| {
+        calls += 1
+        a(1) > b(1)
+    })
+    print(fs.map(|f| f(1)), calls > 1)
+    fs.retain(large)
+    print(fs.len())
+    fs.retain(large_too)
+    print(fs.len())
+    let bound = 2
+    let own = |f: fn(int) -> int| f(1) > bound
+    fs.retain(own)
+    print(fs.len())
+}
+//> [1, 2, 3]
+//> 2 2 6
+//> [3, 2, 1] true
+//> 2
+//> 2
+//> 1
+
+=== closures_made_in_a_map
+fn main() {
+    let numbers = [1, 2, 3]
+    let adders: [fn(int) -> int] = numbers.map(|n| |m| n + m)
+    print(adders.map(|f| f(10)))
+    let words = [str("a"), str("bc")]
+    let sizes: [fn() -> usize] = words.map(|w| {
+        let own = w.copy()
+        || own.len()
+    })
+    print(sizes.map(|f| f()))
+    let picked: [fn(int) -> int] = numbers.map(|n| n > 1 ? adders[0] : adders[1])
+    print(picked.map(|f| f(0)))
+}
+//> [11, 12, 13]
+//> [1, 2]
+//> [2, 1, 1]
+
+=== in_structs_maps_and_optionals
+struct Route { path: str, run: fn(&str) -> str }
+
+struct App { routes: [Route], names: [str: fn(&str) -> str] }
+
+fn main() {
+    let site = f"site {1}"
+    let other = site.copy()
+    let mut app = App(
+        routes: [Route(path: "/b", run: |p| f"{site}{p}"), Route(path: "/a", run: |p| p.copy())],
+        names: [:],
+    )
+    app.names["x"] = |p| f"{other}!{p}"
+    app.routes.sort_by(|a, b| a.path < b.path)
+    print(app.routes.map(|r| (r.run)(&r.path)))
+    let runs = app.routes.map(|r| r.run)
+    app.routes.retain(|r| r.path == "/a")
+    print(runs.map(|run| run("/z")), app.routes.len())
+    if let found = app.routes.find(|r| r.path == "/a") { print((found.run)("/q")) }
+    let mut both = [runs, [app.names["x"]]]
+    both.sort_by(|a, b| a.len() < b.len())
+    print(both.map(|list| list.map(|run| run("/k"))))
+}
+//> ["/a", "site 1/b"]
+//> ["/z", "site 1/z"] 1
+//> /q
+//> [["site 1!/k"], ["/k", "site 1/k"]]
+
+=== many_of_them_sorted
+fn make(n: int) -> (fn() -> int) {
+    let text = f"{n}"
+    return || text.len() as int * 1000 + n
+}
+
+fn main() {
+    let mut fs: [fn() -> int] = []
+    let mut seed = 7
+    for i in 0..500 {
+        seed = (seed * 131 + 17) % 1009
+        fs.push(make(seed))
+    }
+    fs.sort_by(|a, b| a() < b())
+    let values = fs.map(|f| f())
+    let mut wrong = 0
+    for i in 1..values.len() { if values[i - 1] > values[i] { wrong += 1 } }
+    print(fs.len(), wrong)
+    fs.retain(|f| f() % 2 == 0)
+    print(fs.all(|f| f() % 2 == 0), fs.len() < 500)
+    fs.sort_by(|a, b| true)
+    print(fs.count(|f| f() > 0) == fs.len())
+}
+//> 500 0
+//> true true
+//> true
+
+=== the_function_is_replaced_in_the_loop
+fn make(n: int) -> (fn(int) -> int) {
+    let text = f"text {n}"
+    return |x| x * n + text.len() as int * 0
+}
+
+struct App { f: fn(int) -> int, fs: [fn(int) -> int] }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let mut f = make(2)
+    for y in xs.map(f) {
+        f = make(3)
+        print(y)
+    }
+    let mut app = App(f: make(4), fs: [make(5)])
+    for y in xs.filter(|x| x > 1).map(app.f) {
+        app.f = make(y)
+        print(y, app.f(1))
+    }
+    print(xs.map(|x| {
+        f = make(x)
+        f(10)
+    }))
+    let mut slot = make(1)
+    app.fs.retain(|g| {
+        slot = g
+        false
+    })
+    print(app.fs.len(), slot(2))
+    let mut fs = [make(1), make(2)]
+    fs.sort_by(|a, b| {
+        slot = b
+        a(1) > b(1)
+    })
+    fs.retain(|g| false)
+    print(slot(1) > 0)
+}
+//> 2
+//> 4
+//> 6
+//> 8 8
+//> 12 12
+//> [10, 20, 30]
+//> 0 10
+//> true
+
+=== a_closure_that_stays_here
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn twice(f: &fn(int) -> int, x: int) -> int { return f(f(x)) }
+
+fn main() {
+    let xs = [1, 2, 3, 4]
+    let mut least = 2
+    let large = |x: int| x > least
+    least = 100
+    print(xs.filter(large), xs.count(large), xs.any(large), large(2), large(3))
+    let one = Loud(n: 1)
+    let add = |x: int| x + look(&one)
+    print(twice(add, 5), add(1), xs.map(add))
+    let mut sum = 0
+    each(&xs, |x| sum += add(x))
+    print(sum)
+    {
+        let two = Loud(n: 2)
+        let by_two = |x: int| x * look(&two)
+        print(xs.map(by_two))
+        let again = by_two
+        print(again(4))
+    }
+    print("end")
+}
+//> [3, 4] 2 true false true
+//> 7 2 [2, 3, 4, 5]
+//> 14
+//> [2, 4, 6, 8]
+//> 8
+//> close 2
+//> end
+//> close 1
+
+=== made_again_in_each_round
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn main() {
+    let xs = [1, 2, 3]
+    for n in 1..5 {
+        let l = Loud(n: n)
+        let f = |x: int| x * look(&l)
+        if n == 2 { continue }
+        print(xs.map(f))
+        if n == 3 { break }
+    }
+    print(early(1), early(5))
+}
+
+fn early(n: int) -> int {
+    let l = Loud(n: n)
+    let f = |x: int| x + look(&l)
+    if f(1) > 3 { return f(10) }
+    let after = Loud(n: 9)
+    return f(0) + look(&after)
+}
+//> [1, 2, 3]
+//> close 1
+//> close 2
+//> [3, 6, 9]
+//> close 3
+//> close 9
+//> close 1
+//> close 5
+//> 10 15
+
+=== outlives_its_variable
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn main() {
+    let g = {
+        let l = Loud(n: 1)
+        let f = |x: int| x + look(&l)
+        print("in", f(1))
+        f
+    }
+    print("out", g(2))
+    let mut last: fn(int) -> int = |x| x
+    for n in 2..5 {
+        let l = Loud(n: n)
+        let f = |x: int| x * look(&l)
+        if n % 2 == 0 { last = f }
+        print(f(10))
+    }
+    print(last(1))
+    let mut other = |x: int| x + 1
+    for n in 7..9 {
+        let l = Loud(n: n)
+        other = |x: int| x + look(&l)
+        print(other(0))
+    }
+}
+//> in 2
+//> out 3
+//> 20
+//> 30
+//> close 3
+//> close 2
+//> 40
+//> 4
+//> 7
+//> close 7
+//> 8
+//> close 8
+//> close 4
+//> close 1
+
+=== it_goes_somewhere
+struct App { f: fn(int) -> int }
+
+fn give(f: fn(int) -> int) -> (fn(int) -> int) { return f }
+
+fn call(f: fn(int) -> int, x: int) -> int { return f(x) }
+
+fn main() {
+    let text = f"abc{1}"
+    let into_list = |x: int| x + text.len() as int
+    let list = [into_list, into_list]
+    print(list[1](1), into_list(2))
+    let word = f"ab{1}"
+    let into_struct = |x: int| x + word.len() as int
+    let app = App(f: into_struct)
+    print((app.f)(1), into_struct(2))
+    let own = f"a{1}"
+    let into_call = |x: int| x + own.len() as int
+    print(call(into_call, 1), give(into_call)(2), into_call(3))
+    let more = f"abcd{1}"
+    let inner = |x: int| x + more.len() as int
+    let outer = |x: int| inner(x) * 2
+    print(outer(1), [1, 2].map(outer))
+    let maybe: (fn(int) -> int)? = into_call
+    print((maybe else into_list)(0))
+}
+//> 5 6
+//> 4 5
+//> 3 4 5
+//> 12 [12, 14]
+//> 2
+
+=== closures_from_a_function
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn older(than: int) -> (fn(int) -> bool) { return |x| x > than }
+
+fn loud(n: int) -> (fn(int) -> int) {
+    let l = Loud(n: n)
+    if n > 10 { print("large") }
+    return |x| x + look(&l)
+}
+
+fn around(n: int) -> (fn(int) -> int) { return loud(n + 1) }
+
+fn either(n: int) -> (fn(int) -> int) {
+    if n > 1 { return |x| x * n }
+    return |x| x - n
+}
+
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }
+
+fn sum(xs: &[int], f: &fn(int) -> int) -> int {
+    let mut total = 0
+    for x in xs { total += f(x) }
+    return total
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    let f = older(1)
+    print(xs.filter(f), xs.count(older(2)))
+    let g = around(3)
+    print(sum(&xs, g), g(1))
+    let mut total = 0
+    each(&xs, |x| {
+        if f(x) { total += g(x) }
+    })
+    print(total)
+    print(xs.map(either(1)), xs.map(either(2)), sum(&xs, either(3)))
+    let kept = [around(5), g]
+    print(kept[0](0), kept[1](0))
+}
+//> [2, 3] 1
+//> 18 5
+//> 13
+//> [0, 1, 2] [2, 4, 6] 18
+//> 6 4
+//> close 6
+//> close 4
+
+=== odd_uses
+struct Loud {
+    n: int
+
+    pub auto fn close(self) { print("close", self.n) }
+}
+
+fn look(l: &Loud) -> int { return l.n }
+
+fn both[T](x: T, f: &fn(T) -> int, g: &fn(T) -> int) -> int { return f(x) * 100 + g(x) }
+
+fn deep(f: &fn(int) -> int, n: int) -> int {
+    if n == 0 { return f(0) }
+    return deep(|x| f(x + 1), n - 1)
+}
+
+fn counts(xs: &[int], f: &mut fn(int) -> bool) -> int {
+    let mut n = 0
+    for x in xs { if f(x) { n += 1 } }
+    return n
+}
+
+fn main() {
+    let l = Loud(n: 5)
+    let f = |x: int| x + look(&l)
+    let p = &f
+    print(p(1), (*p)(2))
+    let word = f"ab{1}"
+    let g = |x: int| x * word.len() as int
+    print(both(2, g, g), both(3, g, |x| g(x) + 1), deep(g, 3))
+    let xs = [5, 6, 7]
+    let h = |x: int| g2(x, word2(x))
+    print(xs.map(h))
+    let least = xs.len() as int + 2
+    let large = |x: int| x > least
+    print(counts(&xs, large), counts(&xs, |x| !large(x)))
+    let pick = xs.len() > 2 ? large : large
+    print(pick(1), pick(9))
+    let row = [[1, 9], [6, 2]]
+    print(row.map(|r| r.filter(large)), row.filter(|r| r.any(large)).len())
+    let f2 = |x: int| x - least
+    {
+        let f2 = |x: int| x + least
+        print(f2(1))
+    }
+    print(f2(1))
+    let mut later: fn(int) -> bool = large
+    print(later(6))
+    later = |x: int| x < least
+    print(later(6), large(6))
+}
+
+fn word2(n: int) -> str { return f"{n}" }
+
+fn g2(x: int, text: str) -> int { return x + text.len() as int }
+//> 6 7
+//> 606 910 9
+//> [6, 7, 8]
+//> 2 1
+//> false true
+//> [[9], [6]] 2
+//> 6
+//> -4
+//> true
+//> false true
+//> close 5
+
+=== can_fail_and_give_owned_values
+fn parse(text: &str) -> int fails str {
+    if text.len() == 0 { fail str("empty") }
+    return text.len() as int
+}
+
+fn main() {
+    let extra = f"x{1}"
+    let size = |t: &str| {
+        if t.len() > 5 { fail f"too long for {extra}" }
+        return t.len() as int
+    }
+    print(size("abc") else 0)
+    let long = size("abcdefg") else -1
+    print(long)
+    let name = f"n{2}"
+    let other = name.copy()
+    let hello = |who: &str| f"{name} says hi to {who}"
+    let words = ["a", "b"]
+    print(words.map(|w| hello(w)), hello("c"))
+    let make = || [other.copy(), str("z")]
+    print(make(), make().len())
+    size("abcdefg") else err {
+        print(err)
+        return
+    }
+}
+//> 3
+//> -1
+//> ["n2 says hi to a", "n2 says hi to b"] n2 says hi to c
+//> ["n2", "z"] 2
+//> too long for x1

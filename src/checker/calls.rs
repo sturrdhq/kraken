@@ -43,6 +43,14 @@ impl FnChecker<'_> {
     }
 }
 
+/// The type of the value that a function which only moves puts into its first parameter, or takes as another one.
+fn moved_type(sig: &FnSig, param: usize) -> &Type {
+    match &sig.params[param].1 {
+        Type::Ref { inner, .. } if param == 0 => inner,
+        ty => ty,
+    }
+}
+
 /// How a message names a function value that is called: `f` or `route.handler`.
 fn value_name(callee: &Expr) -> Option<String> {
     match &callee.kind {
@@ -67,6 +75,12 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        if let ExprKind::Closure(closure) = &callee.kind
+            && span.is_hidden()
+        {
+            return self.check_closure_here(callee, closure, args, expected);
+        }
+
         // The types in `first[int](xs)`, if there are any.
         let (callee, types) = self.split_callee(callee);
 
@@ -255,6 +269,18 @@ impl<'a> FnChecker<'a> {
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
             let mut fname = fname.as_str();
+            if let ("std/sync::catch_panic", None, [arg, more @ ..]) = (fname, &types, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let [value, ..] = more {
+                    let found = Diagnostic::error("a closure can use this value where it is", value.span)
+                        .with_code("argument-count")
+                        .with_help("write only `sync.catch_panic(|| ..)`");
+                    self.report(found);
+                    return ExprInfo::error();
+                }
+                return self.check_caught_closure(closure, arg.value.span, callee.span);
+            }
             if let ("std/sync::catch_panic", None, Some(function)) = (fname, &types, args.first()) {
                 match self.results_of(&function.value) {
                     (_, true) => {
@@ -268,6 +294,19 @@ impl<'a> FnChecker<'a> {
                     (false, false) => fname = generics::CATCH_PANIC_ONLY,
                     (true, false) => {}
                 }
+            }
+            if let ("std/sync::spawn" | "std/sync::spawn_os", [arg]) = (fname, args)
+                && let ExprKind::Closure(closure) = &arg.value.kind
+            {
+                if let Some(problem) = types.as_ref().and_then(|types| generics::wrong_count(fname, 1, types.len())) {
+                    self.report(Diagnostic::error(problem, callee.span).with_code("type-argument-count"));
+                    return ExprInfo::error();
+                }
+                let gives = match types.as_ref().and_then(|types| types.first()) {
+                    Some(written) => Some(self.written_result(written, true)),
+                    None => expected.and_then(|ty| self.registry.result_of_task(ty.in_sum())).cloned(),
+                };
+                return self.check_spawned_closure(closure, arg.value.span, gives, span, callee.span);
             }
             let name = Ident::new(fname, callee.span);
             // What stands in the brackets has to be what the function or the tasks give.
@@ -641,7 +680,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks a call of the function value that `callee` gives. The function type says as much about
     /// it as a signature does about a function.
-    fn check_value_call(&mut self, callee: &Expr, value: &ExprInfo, args: &'a [CallArg], span: Span) -> ExprInfo {
+    fn check_value_call(&mut self, callee: &'a Expr, value: &ExprInfo, args: &'a [CallArg], span: Span) -> ExprInfo {
         let ty = &value.ty;
         let name = value_name(callee);
         if !ty.is_error()
@@ -650,6 +689,10 @@ impl<'a> FnChecker<'a> {
             if args.iter().all(|a| a.name.is_none()) {
                 self.findings.expr_types.insert(callee.span, ty.clone());
                 let sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                if let Some((mutable, f)) = ty.behind_pointers_to_closure() {
+                    let sig = with_closure(sig, Type::make_ref(mutable, Type::Fn(Box::new(f.clone()))));
+                    return self.check_user_fn_call(&sig, Some((callee, value.clone())), args, span);
+                }
                 return self.check_user_fn_call(&sig, None, args, span);
             }
             self.mistake("argument-form", "the arguments of a function value have no names", span);
@@ -761,7 +804,7 @@ impl<'a> FnChecker<'a> {
         let self_count = usize::from(receiver.is_some());
         if args.len() + self_count != sig.params.len() {
             let takes = count(sig.params.len() - self_count, "argument");
-            let message = format!("`{}` takes {takes}, found {}", sig.name, args.len());
+            let message = format!("`{}` takes {takes}, found {}", sig.name.trim_start_matches(':'), args.len());
             self.report(Diagnostic::error(message, span).with_code("argument-count"));
             self.check_args(args);
             return ExprInfo::error();
@@ -812,7 +855,7 @@ impl<'a> FnChecker<'a> {
                 let borrowed_vars = self.key_borrows(&info, arg.value.span);
                 info = ExprInfo { ty: Type::StrView, borrowed_vars, place: None, ..info };
             }
-            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param { name: pname, span: *pspan, can_edit });
+            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param(*pspan));
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
             // so `show(u); edit(u)` and `edit(u); edit(u)` work cleanly without consuming `u`!
@@ -933,6 +976,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            gives: None,
             temp: None,
         }
     }
@@ -1132,6 +1176,12 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let Source { param_ty, path, info, is_taken, .. } = *source;
+        // The function can also give the closure itself back.
+        if let Some(gives) = info.gives.as_ref().filter(|_| !self.registry.holds_closure(holder)) {
+            let several = self.registry.keeps_several_pointers(holder);
+            let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, ..b.clone() };
+            return Some((gives.depth, gives.borrows.iter().map(of).collect()));
+        }
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
             self.points_into(holder, t) || self.registry.output_can_borrow_from(holder, t)
@@ -1275,6 +1325,7 @@ impl<'a> FnChecker<'a> {
         let mut types: Vec<BorrowTypes> = Vec::new();
         // Whether a `&` leads to the data. An entry that is mutable can stand for a `&` too: a call that
         // returns `Reader(text: &h.text, words: &mut h.words)` only says that it can change `h`.
+        debug_assert!(self.has_data_behind_locks(param, start), "a lock without its data: {start:?}");
         let own_leaves = self.leaves_of(param);
         let is_lent = |b: &BorrowEntry| {
             let types = self.borrow_types(b);
@@ -1286,7 +1337,7 @@ impl<'a> FnChecker<'a> {
             let depth = self.vars[b.target].value_depth;
             let of_caller = self.stand_in_param(b.target);
             // What a parameter pointed at when the function was called. No other variable has this.
-            let from_caller = (b.target < self.stand_ins.start).then(|| self.stand_ins.start + b.target);
+            let from_caller = self.stand_in_of(b.target);
             let holders = self.types_at_borrow(&b);
             let leaves: Vec<Leaf> = holders.iter().flat_map(|t| self.leaves_of(t).to_vec()).collect();
             // The pointers in there that a value of type `param` leads to.
@@ -1310,13 +1361,14 @@ impl<'a> FnChecker<'a> {
                     Some(id) => i > 0 || is_lent && self.can_change_through(id, &borrow.fields),
                     None => Some(borrow.target) != from_caller,
                 };
-                let is_new = is_new && !b.through;
                 let is_new = is_new && (led.is_none() || is_led());
                 // If a `&mut` to it can be kept there, and if a `&` can. A lock on the way to the data says
                 // nothing about the pointer itself.
                 let mut fits = leaves.iter().filter(|leaf| self.fits(**leaf, types));
-                let is_mut = borrow.is_pointer_mut() && fits.clone().any(|leaf| !leaf.is_shared);
-                let is_view = !is_mut || is_lent || fits.any(|leaf| leaf.is_shared);
+                // The same is true for the lock that comes with a `&mut`.
+                let can_change = borrow.mutable && fits.clone().any(|leaf| !leaf.is_shared);
+                let is_mut = can_change && borrow.points_at_target();
+                let is_view = !can_change || is_lent || fits.any(|leaf| leaf.is_shared);
                 let kept_by = is_new.then_some(b.target);
                 let is_mut = is_new && is_mut;
                 if is_new {
@@ -1380,13 +1432,21 @@ impl<'a> FnChecker<'a> {
         spans: &[Span],
         span: Span,
     ) {
-        let stores = self.registry.mut_ref_inner_types(&sig.params[param].1);
+        let stores = self.registry.stores_in(&sig.params[param].1);
         if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
             return;
         }
-        let targets = self.reachable_mut_targets(&infos[param]);
+        let mut targets = self.reachable_mut_targets(&infos[param]);
         self.can_be_moved_in(&targets);
-        self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
+        let only_moves = self.only_moves(sig, param);
+        if only_moves {
+            // The new value goes into the place itself, and not behind the pointers that are kept there.
+            let place = moved_type(sig, param);
+            targets.retain(|t| self.types_at_borrow(t).iter().any(|ty| self.registry.holds_inline(ty, place)));
+        }
+        if !only_moves && !self.has_only_own_pointers(&sig.params[param].1, &infos[param], &targets) {
+            self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
+        }
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
         let max_depth = limits.fold(infos[param].write_depth, usize::min);
@@ -1441,17 +1501,33 @@ impl<'a> FnChecker<'a> {
             if self.stand_in_param(to.target).is_some() {
                 continue;
             }
-            let var = &mut self.vars[to.target];
+            let var = &self.vars[to.target];
             let path = to.path_in_target();
-            for b in &mut var.holds_borrows {
-                match &b.held_in {
-                    // With another type, it can be anywhere, and not only in the part at `path`.
-                    Some(held) if held.ty != var.ty => b.held_in = None,
-                    Some(held) if held.path.starts_with(path) => b.held_in = HeldIn::new(&var.ty, path.to_vec()),
-                    _ => {}
+            let held_after = |b: &BorrowEntry| {
+                // With another type, it can be anywhere, and not only in the part at `path`.
+                let held = b.held_in.as_ref().filter(|held| held.ty == var.ty)?;
+                if !held.path.starts_with(path) {
+                    return Some(Rc::clone(held));
                 }
+                let left = (path.len()..held.path.len()).find(|&at| self.fits_in_other_field(b, held, at));
+                left.map_or_else(|| Some(Rc::clone(held)), |at| HeldIn::new(&var.ty, held.path[..at].to_vec()))
+            };
+            let after: Vec<_> = var.holds_borrows.iter().map(held_after).collect();
+            for (b, held_in) in self.vars[to.target].holds_borrows.iter_mut().zip(after) {
+                b.held_in = held_in;
             }
         }
+    }
+
+    /// Whether a function can put the pointer `b` in another field of the struct that has the field `held.path[at]`.
+    fn fits_in_other_field(&self, b: &BorrowEntry, held: &HeldIn, at: usize) -> bool {
+        let owners = self.registry.types_at(&held.ty, &held.path[..at]);
+        let [owner @ Type::Struct(name)] = &owners[..] else { return true };
+        let Some(def) = self.registry.structs.get(name) else { return true };
+        // A `&mut` can also become a `&`, or a pointer to a part of its data: a function that takes the whole struct out,
+        // with `replace` or out of a list, can use its fields like any others, and store them in the new one.
+        let mut others = def.fields.iter().filter(|(name, ..)| *name != held.path[at]);
+        others.any(|(name, ..)| self.borrow_or_lock(&self.registry.field_type(owner, name), b).is_some())
     }
 
     /// The shortest-lived data that may be stored through or in `id`.
@@ -1481,7 +1557,10 @@ impl<'a> FnChecker<'a> {
             if self.stand_in_param(id).is_some() && borrows.iter().any(|b| apart(&b)) {
                 let name = &self.vars[id].name;
                 let message = format!("cannot store a borrow of `{name}` into `{name}` itself");
-                let help = "pass the two parts as separate parameters and list the source with `from`";
+                let help = borrows.iter().filter(apart).find_map(|b| self.held_in_many(b)).map_or_else(
+                    || "pass the two parts as separate parameters and list the source with `from`".to_string(),
+                    |holder| format!("take the `{holder}` out of `{name}` in the caller, and pass it by value"),
+                );
                 self.report(Diagnostic::error(message, span).with_code("self-borrow").with_help(help));
             } else {
                 self.report_points_into_itself(id, span);
@@ -1510,15 +1589,12 @@ impl<'a> FnChecker<'a> {
 
     /// Remembers that `b` was stored in a parameter's data at `to`.
     pub(super) fn remember_store(&mut self, to: &BorrowEntry, b: &BorrowEntry, is_new: bool) {
-        let mut new = Stored {
-            at: to.fields.clone(),
-            entry: b.kept(),
-        };
-        let stored = &mut self.vars[to.target].stored;
-        for old in stored.iter_mut().filter(|old| is_new && old.at == new.at) {
-            mark_two_pointers(&mut old.entry, &mut new.entry);
+        let mut new = b.kept();
+        let place = self.vars[to.target].stored.place(&to.fields);
+        if is_new {
+            place.iter_mut().for_each(|old| mark_two_pointers(old, &mut new));
         }
-        push_stored_unique(stored, &new);
+        push_borrow_unique(place, new);
     }
 
     /// The field that is this pointer, in a struct of the type `ty`. None if the pointer can be anywhere, or if it is only
@@ -1555,6 +1631,64 @@ impl<'a> FnChecker<'a> {
         by_field
     }
 
+    /// True for a function that is built in and moves whole values, so it never stores one pointer of a value behind another
+    /// one. A value that it doesn't keep closes, and `close` could.
+    fn only_moves(&self, sig: &FnSig, param: usize) -> bool {
+        matches!(sig.name.as_str(), GET_OR_INSERT | REPLACE)
+            && self.registry.closing_of(moved_type(sig, param)) != Closing::Stores
+    }
+
+    /// True if the argument is a pointer to a variable, and a call finds no pointers there but the ones in this variable. It
+    /// can only move them to other fields, and `can_be_moved_in` has done that.
+    fn has_only_own_pointers(&self, param_ty: &Type, info: &ExprInfo, targets: &[BorrowEntry]) -> bool {
+        let mut with_pointers = targets.iter().filter(|to| !to.flat);
+        let (Some(to), None) = (with_pointers.next(), with_pointers.next()) else { return false };
+        let is_variable = self.is_known_pointer(param_ty, info) && self.stand_in_param(to.target).is_none() && !to.through;
+        is_variable && self.content_of(to).iter().all(|b| self.content_of(b).is_empty())
+    }
+
+    /// Which borrows of `movable` a call can store in data of the types `holders`. `came_in` is the type that the pointer to
+    /// that data had, if it is known.
+    fn what_can_move(
+        &self,
+        param_ty: &Type,
+        movable: &[Reached],
+        are_direct: &[bool],
+        holders: &[Type],
+        came_in: Option<&Type>,
+    ) -> Rc<[Moved]> {
+        let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
+        let (muts, views): (Vec<_>, Vec<_>) = kept.partition(|(mutable, _)| *mutable);
+        let (keeps_mut, keeps_view) = (!muts.is_empty(), !views.is_empty() || muts.contains(&(true, Type::Unknown)));
+        let can_store_with = |from: &Type| {
+            holders.iter().any(|holder| {
+                let parts = self.registry.parts_reached(from, holder, true);
+                parts.is_none_or(|parts| parts.iter().any(|part| self.registry.contains_borrow(part)))
+            })
+        };
+        let can_store = can_store_with(param_ty) && came_in.is_none_or(can_store_with);
+        let moved = movable.iter().zip(are_direct).enumerate().filter_map(|(from, (reached, is_direct))| {
+            let borrow = &reached.borrow;
+            // A function can't keep a view of data that its parameter can still change. So a `&mut` behind the parameter
+            // can only end up where a `&mut` fits.
+            if reached.is_new && !is_direct && !reached.is_view && !keeps_mut {
+                return None;
+            }
+            let is_new = reached.is_new && can_store && (borrow.mutable || keeps_view);
+            let with_lock = *is_direct || !borrow.mutable || keeps_mut;
+            // A lock on the way to the data holds nothing that has to live long enough: that data has a borrow of its own.
+            let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
+            let entry = if only_lock {
+                let mut locks = holders.iter().filter_map(|holder| self.borrow_or_lock(holder, borrow));
+                locks.next().filter(|_| is_new && with_lock)?
+            } else {
+                borrow.clone()
+            };
+            Some(Moved { from, entry, is_new, only_lock, points_back: OnceCell::new() })
+        });
+        moved.collect()
+    }
+
     /// One argument can hold several pointers, like `Reader(text: &s, words: &mut xs)`. The function
     /// can then store any of them, and anything behind them, through each `&mut` it can reach.
     pub(super) fn share_borrows_between(
@@ -1583,12 +1717,15 @@ impl<'a> FnChecker<'a> {
         // The function was checked with a path for each pointer in its parameter. If two of those
         // pointers have the same path here, that check couldn't see that they belong together.
         let passed_on = info.place.as_ref().is_some_and(|p| {
-            p.kind == PlaceKind::DirectVar && p.root.is_some_and(|r| r < self.stand_ins.start)
+            p.kind == PlaceKind::DirectVar && p.root.is_some_and(|r| self.stand_in_of(r).is_some())
         });
         let told_apart = passed_on || self.registry.pointer_fields(param_ty) <= 1;
         let has_several = self.registry.keeps_several_pointers(param_ty);
         let by_field = self.targets_by_field(param_ty, info, &direct);
-        for to in targets {
+        // Many targets have the same types, for example the fields of a large struct.
+        let mut known: Vec<Storable> = Vec::new();
+        // Nothing is stored at a lock itself. The data behind it is in `targets` too.
+        for to in targets.iter().filter(|to| !to.through) {
             // The same goes for a pointer in a field of a struct, if the function can only change `to` through that field:
             // storing `&items.parser.text` in `items.parser` is refused. Two fields can lead to each other's data.
             let is_part = |t: &BorrowEntry| t.target == to.target && paths_overlap(&t.fields, &to.fields);
@@ -1596,41 +1733,26 @@ impl<'a> FnChecker<'a> {
             let only_way = ways.next().filter(|_| ways.next().is_none()).and_then(|(field, _)| *field);
             let holders = self.types_at_borrow(to);
             let limit = self.write_limit(to.target);
-            let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
-            let (muts, views): (Vec<_>, Vec<_>) = kept.partition(|(mutable, _)| *mutable);
-            let (keeps_mut, keeps_view) = (!muts.is_empty(), !views.is_empty() || muts.contains(&(true, Type::Unknown)));
-            let can_store_with = |from: &Type| {
-                holders.iter().any(|holder| {
-                    let parts = self.registry.parts_reached(from, holder, true);
-                    parts.is_none_or(|parts| parts.iter().any(|part| self.registry.contains_borrow(part)))
-                })
-            };
-            let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
+            let same = known.iter().find(|other| other.holders == holders && other.came_in == to.came_in);
+            let moved = same.map(|other| Rc::clone(&other.moved)).unwrap_or_else(|| {
+                let moved = self.what_can_move(param_ty, &movable, &are_direct, &holders, to.came_in.as_deref());
+                known.push(Storable {
+                    holders: holders.clone(),
+                    came_in: to.came_in.clone(),
+                    moved: Rc::clone(&moved),
+                });
+                moved
+            });
             // The same data can have several entries, such as for a list that the value was in before a call moved it.
             // One that the function gets to is enough.
             let mut ways_to_it = movable.iter().filter(|r| same_but_for_deep(&r.borrow, to)).peekable();
             let to_is_led = ways_to_it.peek().is_none() || ways_to_it.any(|r| r.is_new);
-            for (Reached { borrow, is_view, depth, is_new, .. }, is_direct) in movable.iter().zip(&are_direct) {
-                if *is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
+            for Moved { from, entry: b, is_new, only_lock, points_back } in moved.iter() {
+                let (Reached { borrow, depth, .. }, is_direct) = (&movable[*from], are_direct[*from]);
+                if is_direct && only_way.is_some() && self.pointer_field(param_ty, borrow) == only_way {
                     continue;
                 }
-                // A function can't keep a view of data that its parameter can still change. So a `&mut`
-                // behind the parameter can only end up where a `&mut` fits.
-                let is_new = *is_new && can_store && (*is_direct || *is_view || keeps_mut);
-                let is_new = is_new && (borrow.mutable || keeps_view);
-                let with_lock = *is_direct || !to.through && (!borrow.mutable || keeps_mut);
-                // A lock on the way to the data holds nothing that has to live long enough: that data
-                // has a borrow of its own.
-                let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
-                let b = if only_lock {
-                    let mut locks = holders.iter().filter_map(|holder| self.borrow_or_lock(holder, borrow));
-                    let Some(lock) = locks.next().filter(|_| is_new && with_lock) else {
-                        continue;
-                    };
-                    lock
-                } else {
-                    borrow.clone()
-                };
+                let (is_new, only_lock) = (*is_new, *only_lock);
                 let depth = if only_lock { 0 } else { *depth };
                 // A value that closes by itself has no call to point at.
                 let span = if self.closing_now.is_some() { b.span } else { span };
@@ -1649,9 +1771,13 @@ impl<'a> FnChecker<'a> {
                             self.report_points_into_itself(b.target, span);
                         }
                     } else if is_new {
-                        if !self.points_into_itself(&b, to, &holders, true) {
-                            self.remember_store(to, &b, false);
-                        } else if !told_apart || several && !passed_on || b.fields != to.fields {
+                        let points_back = points_back.get_or_init(|| self.could_point_back(b, &holders, true));
+                        if !points_back || self.are_apart(b, to) {
+                            self.remember_store(to, b, false);
+                        } else if !told_apart && self.own_pointer(b).is_none()
+                            || several && !passed_on
+                            || b.fields != to.fields
+                        {
                             self.report_points_into_itself(b.target, span);
                         }
                     }
@@ -1665,7 +1791,7 @@ impl<'a> FnChecker<'a> {
                 if depth > limit && !is_known {
                     let call = match &self.closing_now {
                         Some(value) => format!("closing {value}"),
-                        None => format!("`{function}`"),
+                        None => format!("`{}`", function.trim_start_matches(':')),
                     };
                     let (source, target) = (&self.vars[b.target], &self.vars[to.target]);
                     let (from, into) = (&source.name, &target.name);
@@ -1678,10 +1804,20 @@ impl<'a> FnChecker<'a> {
                         .with_some_help(self.how_to_store(&info.ty, Some(into.as_str())));
                     self.report(found);
                 }
-                let moved = [b];
-                self.store_borrows_in(to, &holders, depth, &moved, false, span);
+                let var = &self.vars[to.target];
+                let is_there = |e: &BorrowEntry| {
+                    e.target == b.target
+                        && paths_overlap(e.path_in(&var.ty), to.path_in_target())
+                        && same_but_for_deep(&e.kept(), b)
+                };
+                // It is there already, and `can_be_moved_in` has worked out in which field it can be now.
+                if self.stand_in_param(to.target).is_none() && var.holds_borrows.iter().any(is_there) {
+                    continue;
+                }
+                let stored = std::slice::from_ref(b);
+                self.store_borrows_in(to, &holders, depth, stored, false, span);
                 if limit == 0 && (!only_lock || self.stand_in_param(to.target).is_some()) {
-                    self.keep_borrows_for_caller(&moved);
+                    self.keep_borrows_for_caller(stored);
                 }
             }
         }
@@ -2206,6 +2342,11 @@ impl<'a> FnChecker<'a> {
                 self.check_args(args);
                 return ExprInfo::error();
             }
+            if generics::RUNS_ONCE.contains(&&template[..])
+                && let Some(ExprKind::Closure(closure)) = args.last().map(|arg| &arg.value.kind)
+            {
+                self.runs_once.insert(closure.body.span);
+            }
             let sig =
                 self.function_version(&template, Some(&owner), types.as_deref(), true, args, expected, method);
             let Some(sig) = sig else {
@@ -2357,6 +2498,14 @@ impl<'a> FnChecker<'a> {
             && let Some(op) = ListOp::method(&method.name)
         {
             return self.check_list_op(op, (**item).clone(), (object, recv), deref_place, args, span);
+        }
+        if let Some(found) = self.check_list_fn(method, (object, &recv), &base_ty, args, expected, span) {
+            return found;
+        }
+        if let Some(op) = ItemsOp::method(&method.name)
+            && (matches!(base_ty, Type::List(_)) || op == ItemsOp::SortBy && matches!(base_ty, Type::Array(..)))
+        {
+            return self.check_items_op(op, method.span, (object, recv), base_ty, args, span);
         }
         if method.name == "reserve" && matches!(base_ty, Type::List(_) | Type::Str | Type::Map(..)) {
             return self.check_reserve((object, recv), deref_place, args, span);
@@ -2987,6 +3136,8 @@ impl<'a> FnChecker<'a> {
         match self.registry.closers(ty).first() {
             Some(name) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
                 .with_note(format!("`{name}` has `auto fn close(self)`, so copying it would close it twice")),
+            None if self.registry.holds_closure(shown) => Diagnostic::error(format!("cannot copy `{shown}`"), span)
+                .with_note("a `&fn(..)` is only there for one call, but it can be given on to another function"),
             None => Diagnostic::error(format!("cannot copy exclusive borrow `{shown}`"), span),
         }
         .with_code("cannot-copy")
@@ -3049,6 +3200,25 @@ fn are_apart(a: &[&str], b: &[&str]) -> bool {
     same > 0 && same < a.len().min(b.len())
 }
 
+/// The signature `sig` of a closure, with the closure itself as the first parameter. A call borrows it, and what it gives
+/// can point at anything that it holds.
+fn with_closure(mut sig: FnSig, closure: Type) -> FnSig {
+    let one_later = |sources: Vec<FromSource>| sources.into_iter().map(|s| FromSource { param: s.param + 1, ..s });
+    let itself = FromSource { param: 0, fields: Vec::new() };
+    let result = |written: Option<&[FromSource]>| {
+        Some(std::iter::once(itself.clone()).chain(one_later(sig.result_sources(written))).collect())
+    };
+    let (return_from, error_from) = (result(sig.return_from.as_deref()), result(sig.error_from.as_deref()));
+    let param_from = std::mem::take(&mut sig.param_from);
+    sig.param_from = std::iter::once(Vec::new()).chain(param_from.into_iter().map(|s| one_later(s).collect())).collect();
+    sig.params.insert(0, (CLOSURE_PARAM.to_string(), closure, Span::default()));
+    (sig.return_from, sig.error_from) = (return_from, error_from);
+    sig.has_self = true;
+    sig
+}
+
+const CLOSURE_PARAM: &str = "the closure";
+
 /// All that a function of this type gives, as the type in `sync.Task[..]`.
 pub(super) fn results(f: &FnType) -> Type {
     match &f.error_type {
@@ -3069,6 +3239,5 @@ fn cannot_start(spawn: &str, ty: &Type, value: &Expr) -> Diagnostic {
     let name = if let ExprKind::Ident(name) = &value.kind { name.rsplit("::").next().unwrap_or(name) } else { "f" };
     let found = Diagnostic::error(format!("`sync.{spawn}` starts a function without parameters, but this one has {takes}"), value.span)
         .with_code("function-parameters");
-    let gives_nothing = f.return_type == Type::Void && f.error_type.is_none();
-    found.with_some_help((count <= 3 && gives_nothing).then(|| format!("`sync.{spawn}{count}({name}, ..)` gives it what it needs")))
+    found.with_help(format!("write what it needs: `sync.{spawn}(|| {name}(..))`"))
 }

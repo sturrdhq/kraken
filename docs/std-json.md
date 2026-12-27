@@ -311,7 +311,7 @@ import { Codable, Field } from "std/json"
 pub struct User {
     email: str
 
-    pub fn new(email: &str) -> User { return User(email: str(email)) }
+    pub fn new(email: &str) -> User { return User(email: email) }
 }
 
 impl Codable for User {

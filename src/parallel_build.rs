@@ -3,20 +3,22 @@
 //! Small programs (below `SHARD_FN_THRESHOLD`) stay on the single-file `emit_c` + `compile_c`
 //! fast path (one `clang` invocation, zero extra overhead). Larger programs are split into a
 //! shared header (`kr_shared.h`), a cached precompiled runtime object (`runtime-<hash>.o`),
-//! a globals/helpers shard, an optional stdlib/main shard, and `S` user-function shards compiled
+//! a globals/helpers shard, an optional stdlib/main shard, and user-function shards compiled
 //! in parallel and cached by content SHA-256. In a release build, each of them also gets copies of the small
 //! functions it calls from the others, so the compiler can inline those (see `with_copies_to_inline`).
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
-use crate::cache;
+use crate::cache::{self, Needed};
 use crate::clang::clang;
 use crate::calls::{self, Known, Pieces, Table};
 use crate::c_code::CParts;
@@ -59,15 +61,6 @@ pub fn should_shard(module: &IrModule) -> bool {
     non_runtime_fn_count(module) >= SHARD_FN_THRESHOLD
 }
 
-/// Chooses a deterministic shard count `S` in `[2, 16]` bounded by available CPU cores.
-pub fn shard_count_for(fn_count: usize) -> usize {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let desired = (fn_count / 32).max(2);
-    cores.min(desired).clamp(2, 16)
-}
-
 /// Builds `module` into a native executable at `out_bin`, with the parts that are written in C, selecting either the single-file fast
 /// path (small programs) or the parallel sharded build with runtime + shard object caching.
 #[allow(clippy::too_many_arguments)]
@@ -87,10 +80,17 @@ pub fn build_native(
         .map_err(|message| c_parts.explain(&message).unwrap_or_else(|| explain(message)))
 }
 
+/// What the system, clang and the linker say on a full disk.
+const NO_ROOM: &[&str] = &["No space left on device", "errno=28"];
+
 /// The error for a build that failed with `message`. Without `clang`, only that is worth saying.
 pub(crate) fn explain(message: String) -> Failure {
     if let Some(help) = cache::help(&message) {
         return Failure::new("build-failed", message).with_help(help);
+    }
+    if NO_ROOM.iter().any(|text| message.contains(text)) {
+        let help = "free some space, then build again (`kraken doctor` shows the size of the cache)";
+        return Failure::new("disk-full", format!("the disk is full\n{message}")).with_help(help);
     }
     let Err(err) = Command::new("clang").arg("--version").output() else {
         return Failure::new("build-failed", message);
@@ -144,14 +144,11 @@ fn build_native_with_stats(
         });
     }
 
-    let fn_count = non_runtime_fn_count(module);
-    let num_shards = shard_count_for(fn_count);
     let sharded = emit_c_sharded(
         module,
         registry,
         check_overflow,
         test_mode,
-        num_shards,
         KR_SHARED_RUNTIME_H,
         KR_TASKS_SHARD_PREAMBLE,
     );
@@ -160,7 +157,7 @@ fn build_native_with_stats(
         Some(root) => root.to_path_buf(),
         None => cache::folder()?,
     };
-    compile_sharded(&sharded, &module.sources, out_bin, Mode { release, werror }, c_parts, cpu, &cache_root)
+    compile_sharded(&sharded, &module.sources, out_bin, Mode { release, werror, cpu }, c_parts, &cache_root)
 }
 
 /// Says if generated C has the header for TLS, so the program needs [`cached_tls_library`].
@@ -170,7 +167,7 @@ pub(crate) fn uses_tls(c: &str) -> bool {
 
 /// AWS-LC for this system and this `clang`, for programs that use TLS. It has about 410 files, so it is compiled
 /// once and then kept in the cache.
-pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn cached_tls_library(cache_root: &Path, needed: &Needed) -> Result<PathBuf, String> {
     let platform = awslc::this_platform();
     let mut key = Sha256::new();
     for part in [CACHE_SCHEMA_VERSION, clang_version_string()?, &awslc::key(&platform)] {
@@ -184,7 +181,7 @@ pub(crate) fn cached_tls_library(cache_root: &Path) -> Result<PathBuf, String> {
         return Ok(finished);
     }
     let library = cache_root.join(name);
-    make_tls_library_once(cache_root, &library, |dir, out| awslc::build(&platform, dir, &[], out))?;
+    make_tls_library_once(cache_root, &library, needed, |dir, out| awslc::build(&platform, dir, &[], out))?;
     Ok(library)
 }
 
@@ -195,7 +192,7 @@ pub(crate) fn uses_compress(c: &str) -> bool {
 
 /// libdeflate for this system and this `clang`, for programs that use `std/compress`. It is compiled once and then
 /// kept in the cache.
-pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn cached_compress_object(cache_root: &Path, needed: &Needed) -> Result<PathBuf, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let flags = [libdeflate::FLAGS, APART].concat();
     let mut key = Sha256::new();
@@ -214,12 +211,11 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
     }
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let source = cache_root.join(format!("tmp_libdeflate_{}_{count}.c", std::process::id()));
-    let made = fs::create_dir_all(cache_root)
+    let made = cache::make_folder(cache_root)
         .map_err(|e| not_created(cache_root, &e))
         .and_then(|()| fs::write(&source, libdeflate::SOURCE).map_err(|e| not_written(&source, &e)))
-        .and_then(|()| {
-            compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "libdeflate")
-        });
+        .and_then(|()| compile_c_to_cached_obj(&source, None, None, &flags, &object, "libdeflate", needed));
+    needed.add_if_gone(&source);
     let _ = fs::remove_file(&source);
     match made {
         Ok(()) => Ok(object),
@@ -231,7 +227,7 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
 pub(crate) const SHOWS_CALLS: &str = "-DKR_SHOWS_CALLS";
 
 /// The code for that, compiled once and then kept in the cache.
-pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool) -> Result<PathBuf, String> {
+pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool, needed: &Needed) -> Result<PathBuf, String> {
     // `-mno-outline` costs 152 bytes. With it, a test can look for moved code in the whole program.
     let mut flags = vec!["-std=c11", "-Oz", "-mno-outline"];
     if cleans_up {
@@ -247,9 +243,13 @@ pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool) -> Result<
     let object = cache_root.join(format!("calls-{}.o", bytes_to_hex(&key.finalize())));
     if !cache::has(&object) {
         let source = object.with_extension("c");
+        // If it can't be written because the disk is full, nothing is gone, and the program is built without the list.
+        needed.add(cache_root);
         write_file_once(&source, KRAKEN_CALLS_C, "calls")?;
-        compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "calls")?;
+        needed.add(&source);
+        compile_c_to_cached_obj(&source, None, None, &flags, &object, "calls", needed)?;
     }
+    needed.add(&object);
     Ok(object)
 }
 
@@ -258,16 +258,21 @@ pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool) -> Result<
 fn make_tls_library_once(
     cache_root: &Path,
     library: &Path,
+    needed: &Needed,
     make: impl FnOnce(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
     if cache::has(library) {
         return Ok(());
     }
-    fs::create_dir_all(cache_root).map_err(|e| not_created(cache_root, &e))?;
+    cache::make_folder(cache_root).map_err(|e| not_created(cache_root, &e))?;
     eprintln!("building the TLS library (cached for later builds; this can take a minute)");
 
     // The system unlocks it when the file is closed, also if this program is stopped.
-    let lock = fs::File::create(cache_root.join("libawslc.lock")).and_then(|f| f.lock().map(|()| f));
+    let lock_path = cache_root.join("libawslc.lock");
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&lock_path);
+    // Whoever empties the folder deletes this file too. Then another build can take a new lock and use the folder below.
+    needed.add(&lock_path);
+    let lock = file.and_then(|f| f.lock().map(|()| f));
     if library.is_file() {
         return Ok(());
     }
@@ -278,11 +283,15 @@ fn make_tls_library_once(
     });
     let _ = fs::remove_dir_all(&dir);
     let made = dir.join("libawslc.a");
-    let result = fs::create_dir_all(&dir)
+    let result = cache::make_folder(&dir)
         .map_err(|e| not_created(&dir, &e))
         .and_then(|()| make(&dir, &made))
-        .and_then(|()| fs::rename(&made, library).map_err(|e| not_written(library, &e)));
-    let _ = fs::remove_dir_all(&dir);
+        .and_then(|()| fs::rename(&made, library).map_err(|e| not_written(library, &e)))
+        .inspect(|()| cache::wrote(library));
+    let number = |about: std::io::Result<fs::Metadata>| about.map(|about| about.ino()).ok();
+    if lock.is_err() || lock.is_ok_and(|file| number(file.metadata()) == number(fs::metadata(&lock_path))) {
+        let _ = fs::remove_dir_all(&dir);
+    }
     result.map_err(|reason| {
         if reason.starts_with("TLS ") {
             return reason;
@@ -431,14 +440,14 @@ fn compile_c_to_cached_obj(
     include_dir: Option<&Path>,
     pch_path: Option<&Path>,
     flags: &[&str],
-    cache_dir: &Path,
     final_obj: &Path,
     label: &str,
+    needed: &Needed,
 ) -> Result<(), String> {
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_obj = cache_dir.join(format!("tmp_{label}_{pid}_{seq}.o"));
+    let tmp_obj = final_obj.with_file_name(format!("tmp_{label}_{pid}_{seq}.o"));
 
     let mut cmd = clang();
     cmd.args(flags);
@@ -462,17 +471,19 @@ fn compile_c_to_cached_obj(
 
     if let Err(err) = fs::rename(&tmp_obj, final_obj) {
         let _ = fs::remove_file(&tmp_obj);
+        needed.add(final_obj);
         if !final_obj.is_file() {
             return Err(not_written(final_obj, &err));
         }
     }
+    needed.add(final_obj);
+    cache::wrote(final_obj);
     Ok(())
 }
 
 struct CompileJob<'f> {
     src_path: PathBuf,
     obj_path: PathBuf,
-    cache_dir: PathBuf,
     flags: Vec<&'f str>,
     include_dir: Option<PathBuf>,
     pch_path: Option<PathBuf>,
@@ -480,8 +491,11 @@ struct CompileJob<'f> {
     weight: usize,
 }
 
-/// Atomically writes `contents` to `dest` only if `dest` does not already exist, preserving the
-/// existing file's inode and mtime (critical for Clang PCH timestamp validation).
+/// The time of every shared header. Clang refuses a compiled header if its source has another time than before. With
+/// this one, a header that somebody deleted can be written again.
+const HEADER_TIME: Duration = Duration::from_secs(1_000_000_000);
+
+/// Atomically writes `contents` to `dest` only if `dest` does not already exist.
 fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), String> {
     if dest.is_file() {
         return Ok(());
@@ -491,8 +505,11 @@ fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), Strin
     let seq = ONCE_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
-    fs::write(&tmp, contents)
-        .map_err(|e| not_written(&tmp, &e))?;
+    let write = |mut file: fs::File| file.write_all(contents.as_bytes()).and_then(|()| file.set_modified(UNIX_EPOCH + HEADER_TIME));
+    fs::File::create(&tmp).and_then(write).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        not_written(&tmp, &e)
+    })?;
     match fs::hard_link(&tmp, dest) {
         Ok(()) => {
             let _ = fs::remove_file(&tmp);
@@ -524,18 +541,19 @@ fn ensure_cached_pch(
     header_hash_hex: &str,
     header_contents: &str,
     shard_flags: &[&str],
+    needed: &Needed,
 ) -> Result<PathBuf, String> {
     static PCH_SEQ: AtomicUsize = AtomicUsize::new(0);
-    fs::create_dir_all(pch_dir).map_err(|e| not_created(pch_dir, &e))?;
+    cache::make_folder(pch_dir).map_err(|e| not_created(pch_dir, &e))?;
+    needed.add(pch_dir);
 
-    let cached_h = pch_dir.join(format!("shared-{header_hash_hex}.h"));
-    let cached_pch = pch_dir.join(format!("shared-{header_hash_hex}.pch"));
-    if cached_h.is_file() && cache::has(&cached_pch) {
-        return Ok(cached_pch);
-    }
-
-    write_file_once(&cached_h, header_contents, "pch_h")?;
-    if cached_pch.is_file() {
+    let cached_h = pch_dir.join(format!("header-{header_hash_hex}.h"));
+    let cached_pch = pch_dir.join(format!("header-{header_hash_hex}.pch"));
+    let written = write_file_once(&cached_h, header_contents, "pch_h");
+    needed.add(&cached_h);
+    written?;
+    if cache::has(&cached_pch) {
+        needed.add(&cached_pch);
         return Ok(cached_pch);
     }
 
@@ -562,17 +580,90 @@ fn ensure_cached_pch(
         ));
     }
 
-    if let Err(err) = fs::rename(&tmp_pch, &cached_pch) {
+    let renamed = fs::rename(&tmp_pch, &cached_pch);
+    needed.add(&cached_pch);
+    if let Err(err) = renamed {
         let _ = fs::remove_file(&tmp_pch);
         if !cached_pch.is_file() {
             return Err(not_written(&cached_pch, &err));
         }
     }
+    cache::wrote(&cached_pch);
     Ok(cached_pch)
 }
 
-/// The largest function that other files get a copy of, in bytes of C, with the static functions it calls.
+/// The largest function that other files get a copy of, with the static functions it calls. See `size_of_code`.
 const MAX_SHARED_FN: usize = 800;
+
+/// The most calls in one. Clang counts 25 for a call and only puts a function into another one up to 250, so a copy with
+/// more calls would nearly always be for nothing.
+const MAX_SHARED_CALLS: usize = 8;
+
+/// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
+/// true doesn't count, and neither do the marks in front of calls. A long name counts like a short one: the ones of the
+/// library often have more than 40 bytes.
+fn size_of_code(function: &str) -> usize {
+    const ALWAYS: &str = "KR_ALWAYS(";
+    const LONG_NAME: usize = 16;
+    let size_of = |c: &str| {
+        let names: usize = generated_names(c).map(|name| name.len().saturating_sub(LONG_NAME)).sum();
+        c.len().saturating_sub(names + calls::size_of_marks(c))
+    };
+    let size_of_line = |line: &str| {
+        let line = line.trim_start();
+        if line.starts_with("KR_UNUSED ") {
+            return 0;
+        }
+        let (mut size, mut rest) = (size_of(line), line);
+        while let Some(at) = rest.find(ALWAYS) {
+            rest = &rest[at..];
+            let mut open = 0;
+            let end = rest.find(|ch: char| {
+                open += i32::from(ch == '(') - i32::from(ch == ')');
+                ch == ')' && open == 0
+            });
+            // With the `)` and the `;`.
+            let (condition, after) = rest.split_at(end.map_or(rest.len(), |end| (end + 2).min(rest.len())));
+            size = size.saturating_sub(size_of(condition));
+            rest = after;
+        }
+        size
+    };
+    // The first line is the head.
+    function.lines().skip(1).map(size_of_line).sum()
+}
+
+/// How often a function calls a generated one.
+fn number_of_calls(function: &str) -> usize {
+    let body = function.split_once('\n').map_or("", |(_, body)| body);
+    let word_before = |at: usize| body[..at].rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').next();
+    body.match_indices('(').filter(|(at, _)| word_before(*at).is_some_and(|word| word.starts_with("kr_"))).count()
+}
+
+/// The names in the loops of a function: between the start of a block and a jump back to it.
+fn names_in_loops(function: &str) -> impl Iterator<Item = &str> {
+    let lines: Vec<&str> = function.lines().collect();
+    let mut blocks: HashMap<&str, usize> = HashMap::new();
+    // How many loops start at each line, minus how many ended just before it.
+    let mut changes = vec![0isize; lines.len() + 1];
+    for (at, line) in lines.iter().enumerate() {
+        if let Some((block, "")) = line.trim_start().split_once(":;") {
+            blocks.insert(block, at);
+        }
+        for jump in line.split("goto ").skip(1) {
+            if let Some(start) = jump.split(';').next().and_then(|to| blocks.get(to)) {
+                changes[*start] += 1;
+                changes[at + 1] -= 1;
+            }
+        }
+    }
+    let mut loops = 0;
+    let in_loops = lines.into_iter().zip(changes).filter(move |(_, change)| {
+        loops += change;
+        loops > 0
+    });
+    in_loops.flat_map(|(line, _)| generated_names(line))
+}
 
 /// A function in one of the generated files.
 struct CFn<'a> {
@@ -580,6 +671,8 @@ struct CFn<'a> {
     text: &'a str,
     /// Where it starts in its file.
     at: usize,
+    /// See `size_of_code`.
+    size: usize,
     /// Only seen in its own file, so a copy of a function that calls it needs a copy of this one too.
     is_static: bool,
 }
@@ -588,6 +681,16 @@ struct CFn<'a> {
 fn generated_names(c: &str) -> impl Iterator<Item = &str> {
     c.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .filter(|word| ["kr_", "Kr", "KR_"].iter().any(|start| word.trim_start_matches('_').starts_with(start)))
+}
+
+/// What a line declares for a closure, if it does: the struct with its variables, or the places of its checks. Only
+/// the file with the closure has them, so a copy needs them like a static function.
+fn declared_for_closure(line: &str) -> Option<&str> {
+    let name = match line.strip_prefix("typedef struct { ") {
+        Some(fields) => fields.strip_suffix(';')?.rsplit(' ').next()?,
+        None => line.strip_prefix("extern const KrAt ")?.split('[').next()?,
+    };
+    ["KrOutside_", "kr_at_"].iter().any(|start| name.starts_with(start)).then_some(name)
 }
 
 /// The functions in a generated file, by name, and every name the file has outside of them. A function starts
@@ -603,6 +706,10 @@ fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
         let end = if starts { c[line_end..].find("\n}\n").map(|len| line_end + len + 3) } else { None };
         let Some(end) = end else {
             outside.extend(generated_names(line));
+            let end = (line_end + 1).min(c.len());
+            if let Some(name) = declared_for_closure(line) {
+                found.push((name, CFn { file, text: &c[at..end], at, size: 0, is_static: true }));
+            }
             at = line_end + 1;
             continue;
         };
@@ -611,7 +718,8 @@ fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
         let name = before.rsplit([' ', '*']).next().unwrap_or("");
         let is_static = before.split(' ').any(|word| word == "static");
         outside.extend(generated_names(line));
-        found.push((name, CFn { file, text: &c[at..end], at, is_static }));
+        let text = &c[at..end];
+        found.push((name, CFn { file, text, at, size: size_of_code(text), is_static }));
         at = end;
     }
     (found, outside)
@@ -637,7 +745,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         }
     }
 
-    // The static functions that a function needs, in the order of their file, so each is there before it is
+    // The static functions that a function needs, in the order of their file, so nearly each is there before it is
     // called. Nothing if they are too large together, or need anything else that only their own file has.
     let statics_of = |first: &CFn<'a>| -> Option<Vec<&'a str>> {
         let mut names: Vec<&'a str> = Vec::new();
@@ -645,7 +753,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         let mut next = Some(first);
         let mut done = 0;
         while let Some(function) = next {
-            size += function.text.len();
+            size += function.size;
             // A variable that is `static` in a function must not exist twice.
             let body = &function.text[function.text.find('{').unwrap_or(0)..];
             if size > MAX_SHARED_FN || function.text.contains("KR_NOINLINE") || body.contains("static ") {
@@ -665,8 +773,9 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         names.sort_unstable_by_key(|name| statics[&(first.file, *name)].at);
         Some(names)
     };
+    let with_few_calls = shared.iter().filter(|(_, function)| number_of_calls(function.text) <= MAX_SHARED_CALLS);
     let small: HashMap<&str, Vec<&str>> =
-        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
+        with_few_calls.filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
 
     let with_copies = |(file, c): (usize, &&str)| {
         // After the line that includes the header, or nowhere if the file has none.
@@ -677,36 +786,44 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         // The static functions that are in this file already, with the file each is from.
         let mut has: HashMap<&str, usize> = HashMap::new();
         has.extend(statics.keys().filter(|(home, _)| *home == file).map(|(home, name)| (*name, *home)));
-        let mut texts: Vec<&str> = vec![c];
+        // A copy only pays off where a call is most of the work: in a loop, or in a function that is small itself. Anywhere
+        // else, it would only make the build longer.
+        let calls_of = |function: &CFn<'a>| -> Vec<&'a str> {
+            let is_small = function.size <= MAX_SHARED_FN;
+            if is_small { generated_names(function.text).collect() } else { names_in_loops(function.text).collect() }
+        };
+        let mut calls: Vec<&str> = found[file].iter().flat_map(|(_, function)| calls_of(function)).collect();
         // A copy can call another small function, so this looks three calls deep.
         for _ in 0..3 {
-            let mut names: Vec<&str> = texts
-                .iter()
-                .flat_map(|text| generated_names(text))
-                .filter(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name))
-                .collect();
-            texts.clear();
+            let mut names = std::mem::take(&mut calls);
+            names.retain(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name));
             // Always in the same order, or the cache would never have the file.
-            names.sort_unstable_by_key(|name| (shared[name].text.len(), *name));
+            names.sort_unstable_by_key(|name| (shared[name].size, *name));
             for name in names {
                 let function = shared[name];
                 let needed = &small[name];
-                let size: usize = needed.iter().map(|name| statics[&(function.file, *name)].text.len()).sum();
+                let size = function.size + needed.iter().map(|name| statics[&(function.file, *name)].size).sum::<usize>();
                 let taken = needed.iter().any(|name| has.get(name).is_some_and(|home| *home != function.file));
-                if taken || size + function.text.len() > room {
+                if taken || size > room {
                     continue;
                 }
-                room -= size + function.text.len();
-                for name in needed {
-                    let text = statics[&(function.file, *name)].text;
+                room -= size;
+                for (i, name) in needed.iter().enumerate() {
+                    let copy = statics[&(function.file, *name)];
                     if has.insert(*name, function.file).is_none() {
-                        out.push_str(text);
+                        // Two versions of functions with closures can call each other, so one is called before it is there.
+                        for later in needed[i + 1..].iter().filter(|later| generated_names(copy.text).any(|name| name == **later)) {
+                            let head = statics[&(function.file, *later)].text.split(" {\n").next().unwrap_or("");
+                            out.push_str(head);
+                            out.push_str(";\n");
+                        }
+                        out.push_str(copy.text);
                     }
-                    texts.push(text);
+                    calls.extend(calls_of(copy));
                 }
                 out.push_str("extern inline __attribute__((gnu_inline)) ");
                 out.push_str(function.text);
-                texts.push(function.text);
+                calls.extend(calls_of(function));
             }
         }
         out.push_str(&c[start..]);
@@ -735,20 +852,34 @@ fn cached_pieces(object: &Path, c: &str) -> Option<Pieces> {
 
 /// How the C code is compiled.
 #[derive(Clone, Copy)]
-struct Mode {
-    release: bool,
+pub(crate) struct Mode<'a> {
+    pub release: bool,
     /// A warning of clang is an error.
-    werror: bool,
+    pub werror: bool,
+    pub cpu: &'a Cpu,
 }
 
 fn compile_sharded(
     sharded: &codegen_c::ShardedC,
     sources: &[(SourceFile, usize)],
     out_bin: &Path,
-    Mode { release, werror }: Mode,
+    mode: Mode,
     c_parts: &CParts,
-    cpu: &Cpu,
     cache_root: &Path,
+) -> Result<BuildStats, String> {
+    cache::again_if_gone(cache_root, |needed| {
+        compile_sharded_once(sharded, sources, out_bin, mode, c_parts, cache_root, needed)
+    })
+}
+
+fn compile_sharded_once(
+    sharded: &codegen_c::ShardedC,
+    sources: &[(SourceFile, usize)],
+    out_bin: &Path,
+    Mode { release, werror, cpu }: Mode,
+    c_parts: &CParts,
+    cache_root: &Path,
+    needed: &Needed,
 ) -> Result<BuildStats, String> {
     static BUILD_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -756,7 +887,8 @@ fn compile_sharded(
     let cache_root = cache_root.to_path_buf();
     let shards_cache_dir = cache_root.join("shards");
     let pch_cache_dir = cache_root.join("pch");
-    fs::create_dir_all(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
+    cache::make_folder(&shards_cache_dir).map_err(|e| not_created(&shards_cache_dir, &e))?;
+    needed.add(&shards_cache_dir);
 
     let shard_flags = common_compile_flags(release, werror, sharded.cleans_up, cpu);
     let rt_flags = runtime_compile_flags(release, werror, sharded.cleans_up, cpu);
@@ -766,6 +898,9 @@ fn compile_sharded(
     let rt_hash = runtime_object_key(version, &rt_flags, cpu, &runtime_c);
     let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
     let runtime_cached = cache::has(&rt_obj_path);
+    if runtime_cached {
+        needed.add(&rt_obj_path);
+    }
 
     // Hash `kr_shared.h` + flags + clang version once as the shared prefix for all shard keys.
     let mut header_hasher = Sha256::new();
@@ -812,7 +947,9 @@ fn compile_sharded(
         sh.update(src.as_bytes());
         let key = sh.hex_digest();
         let obj_path = shards_cache_dir.join(format!("shard-{key}.o"));
-        if !cache::has(&obj_path) {
+        if cache::has(&obj_path) {
+            needed.add(&obj_path);
+        } else {
             uncached_shards.push((idx, label.clone(), *src, obj_path.clone()));
         }
         shard_obj_paths.push(obj_path);
@@ -823,6 +960,8 @@ fn compile_sharded(
 
     // Create a temporary workspace only if at least one C file needs compilation.
     let need_temp_dir = !runtime_cached || !uncached_shards.is_empty();
+    // Beside clang, so nobody waits for it.
+    let _tidying = need_temp_dir.then(|| cache::tidy(&cache_root));
     let build_dir = if need_temp_dir {
         let pid = std::process::id();
         let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -849,7 +988,7 @@ fn compile_sharded(
         .iter()
         .filter(|(_, label, _, _)| !is_separate(label))
         .count();
-    let cached_pch_candidate = pch_cache_dir.join(format!("shared-{shared_prefix_hex}.pch"));
+    let cached_pch_candidate = pch_cache_dir.join(format!("header-{shared_prefix_hex}.pch"));
     let want_pch = !pch_disabled
         && non_std_uncached > 0
         && (cached_pch_candidate.is_file() || non_std_uncached >= 4);
@@ -879,7 +1018,6 @@ fn compile_sharded(
             let job = CompileJob {
                 src_path,
                 obj_path,
-                cache_dir: shards_cache_dir.clone(),
                 flags: shard_flags.clone(),
                 include_dir: Some(dir.clone()),
                 pch_path: None,
@@ -918,13 +1056,12 @@ fn compile_sharded(
                 let flags_ref = &shard_flags;
                 let slot = &pch_res;
                 s.spawn(move || {
-                    let res = ensure_cached_pch(pch_dir_ref, hex_ref, hdr_ref, flags_ref);
+                    let res = ensure_cached_pch(pch_dir_ref, hex_ref, hdr_ref, flags_ref, needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
             if let Some(rt_src) = rt_src_path.as_deref() {
                 let rt_obj_ref = &rt_obj_path;
-                let cache_ref = &cache_root;
                 let rt_flags_ref = &rt_flags;
                 let slot = &rt_res;
                 s.spawn(move || {
@@ -933,9 +1070,9 @@ fn compile_sharded(
                         None,
                         None,
                         rt_flags_ref,
-                        cache_ref,
                         rt_obj_ref,
                         "runtime",
+                        needed,
                     );
                     *slot.lock().unwrap() = Some(res);
                 });
@@ -943,7 +1080,7 @@ fn compile_sharded(
             if sharded.uses_sqlite {
                 let slot = &sqlite_obj;
                 s.spawn(move || {
-                    let res = codegen_c::cached_sqlite_object(release, &[]);
+                    let res = codegen_c::cached_sqlite_object(release, &[], needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
@@ -951,7 +1088,7 @@ fn compile_sharded(
                 let slot = &tls_library;
                 let cache_ref = &cache_root;
                 s.spawn(move || {
-                    let res = cached_tls_library(cache_ref);
+                    let res = cached_tls_library(cache_ref, needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
@@ -959,7 +1096,7 @@ fn compile_sharded(
                 let slot = &compress_obj;
                 let cache_ref = &cache_root;
                 s.spawn(move || {
-                    let res = cached_compress_object(cache_ref);
+                    let res = cached_compress_object(cache_ref, needed);
                     *slot.lock().unwrap() = Some(res);
                 });
             }
@@ -971,9 +1108,9 @@ fn compile_sharded(
                         job.include_dir.as_deref(),
                         None,
                         &job.flags,
-                        &job.cache_dir,
                         &job.obj_path,
                         &job.label,
+                        needed,
                     );
                     if let Err(err) = res {
                         *slot.lock().unwrap() = Some(err);
@@ -996,6 +1133,7 @@ fn compile_sharded(
     };
     let tls_path = tls_library.into_inner().unwrap().transpose()?;
     let compress_path = compress_obj.into_inner().unwrap().transpose()?;
+    [&sqlite_path, &tls_path, &compress_path].into_iter().flatten().for_each(|path| needed.add(path));
     let pch_path = match pch_res.into_inner().unwrap() {
         Some(Ok(p)) => Some(p),
         Some(Err(e)) => return Err(e),
@@ -1037,9 +1175,9 @@ fn compile_sharded(
                         job.include_dir.as_deref(),
                         job.pch_path.as_deref(),
                         &job.flags,
-                        &job.cache_dir,
                         &job.obj_path,
                         &job.label,
+                        needed,
                     ) {
                         let mut guard = err_ref.lock().unwrap();
                         if guard.is_none() {
@@ -1063,7 +1201,7 @@ fn compile_sharded(
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
     let calls = Table::new(&pieces, known).link(&table, &mut link);
-    link.arg(cached_calls_object(&cache_root, sharded.cleans_up)?);
+    link.arg(cached_calls_object(&cache_root, sharded.cleans_up, needed)?);
     if release {
         link.args(release_link_flags(c_parts));
     }
@@ -1170,6 +1308,14 @@ typedef unsigned __int128 kr_u128;
 #endif
 #if !defined(KR_NOMERGE)
 #define KR_NOMERGE
+#endif
+#if defined(__has_attribute)
+#if __has_attribute(not_tail_called)
+#define KR_KEEPS_CALLER __attribute__((not_tail_called))
+#endif
+#endif
+#if !defined(KR_KEEPS_CALLER)
+#define KR_KEEPS_CALLER
 #endif
 /* These tell the compiler what is always true and what never runs, so that it can leave out a test. */
 #if defined(__OPTIMIZE__) && defined(__GNUC__)
@@ -2251,7 +2397,7 @@ fn main() {
             for flags in [common_compile_flags(release, false, true, &cpu), runtime_compile_flags(release, false, true, &cpu)] {
                 let compile = |code: &str| {
                     fs::write(&file, format!("{start}{code}\n")).unwrap();
-                    compile_c_to_cached_obj(&file, None, None, &flags, &dir, &dir.join("part.o"), "part")
+                    compile_c_to_cached_obj(&file, None, None, &flags, &dir.join("part.o"), "part", &Needed::default())
                 };
                 for code in wrong {
                     let err = compile(code).expect_err(code);
@@ -2353,6 +2499,94 @@ fn main() {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_full_disk_is_not_a_folder_that_somebody_emptied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cache = env::temp_dir().join(format!("kraken_par_full_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        cache::make_folder(&cache).unwrap();
+        let is_one_gone = || {
+            let needed = Needed::default();
+            cached_calls_object(&cache, false, &needed).err().map(|_| needed.is_one_gone())
+        };
+        // Nothing can be written here either. Only root still can.
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(cache.join("file"), "").is_err() {
+            assert_eq!(is_one_gone(), Some(false), "so the program is built without the list");
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(is_one_gone(), Some(true), "so the build runs again");
+    }
+
+    #[test]
+    fn builds_work_while_others_clean_the_cache() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = env::temp_dir().join(format!("kraken_par_clean_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        cache::make_folder(&cache).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        cache::empty(&cache);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+            let build = |program: usize| {
+                let mut src: String = (0..130).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} + {program} }}\n")).collect();
+                src += "fn main() { print(f0(1) + f129(2)) }\n";
+                // The second time, some files are in the cache and some are gone.
+                for time in 0..2 {
+                    let (_, out) = build_and_run(&src, &dir.join(format!("program_{program}")), false, &cache);
+                    assert_eq!(out, format!("{}\n", 132 + 2 * program), "{program} {time}");
+                }
+            };
+            let builds: Vec<_> = (0..4).map(|program| s.spawn(move || build(program))).collect();
+            let results: Vec<_> = builds.into_iter().map(|build| build.join()).collect();
+            stop.store(true, Ordering::Relaxed);
+            assert!(results.iter().all(Result::is_ok), "a build failed");
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_header_is_written_again() {
+        let dir = env::temp_dir().join(format!("kraken_par_header_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let make = || ensure_cached_pch(&dir, "1", "int one;\n", &["-std=c11"], &Needed::default()).unwrap();
+        let made = make();
+        let time = || fs::metadata(&made).unwrap().modified().unwrap();
+        let first = time();
+        fs::remove_file(made.with_extension("h")).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        // The old compiled header still fits, so clang takes it.
+        assert_eq!((make(), time()), (made.clone(), first));
+        let source = dir.join("a.c");
+        fs::write(&source, "int two(void) { return one; }\n").unwrap();
+        let object = dir.join("a.o");
+        compile_c_to_cached_obj(&source, None, Some(&made), &["-std=c11"], &object, "a", &Needed::default()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_disk_is_named() {
+        let said = [
+            "could not write `/a/b.o`: No space left on device",
+            "`clang` failed:\nfatal error: error in backend: IO failure on output stream: No space left on device",
+            "`clang` failed:\nld: write() failed, errno=28",
+        ];
+        for message in said {
+            assert!(explain(message.to_string()).render().starts_with("error: the disk is full\n"), "{message}");
+        }
+        assert!(!explain("`clang` failed:\nerror: unknown type".to_string()).render().contains("disk"));
+    }
+
     fn lowered(src: &str) -> (IrModule, TypeRegistry) {
         use crate::{checker, ir, lexer, parser};
 
@@ -2396,7 +2630,7 @@ fn main() {
 
         // Nothing stays behind if it fails, and the next build tries again.
         let failed = |reason: &str| {
-            make_tls_library_once(&cache, &library, |dir, out| {
+            make_tls_library_once(&cache, &library, &Needed::default(), |dir, out| {
                 fs::write(dir.join("half.o"), "half").unwrap();
                 fs::write(out, "half").unwrap();
                 Err(reason.to_string())
@@ -2409,12 +2643,12 @@ fn main() {
         assert_eq!(in_cache(), ["libawslc.lock"]);
 
         // Files of a build that was stopped are gone before the next one starts. Of several at once, one makes it.
-        fs::create_dir_all(cache.join("libawslc-build/crypto")).unwrap();
+        cache::make_folder(&cache.join("libawslc-build/crypto")).unwrap();
         let made = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    make_tls_library_once(&cache, &library, |dir, out| {
+                    make_tls_library_once(&cache, &library, &Needed::default(), |dir, out| {
                         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
                         made.fetch_add(1, Ordering::Relaxed);
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2427,7 +2661,49 @@ fn main() {
             }
         });
         assert_eq!(made.into_inner(), 1);
-        assert_eq!(in_cache(), ["libawslc-1.a", "libawslc.lock"]);
+        assert_eq!(in_cache(), ["libawslc-1.a", "libawslc.lock", "written"]);
+
+        // Somebody empties the folder meanwhile, and another build may start in the new one.
+        for has_other in [false, true] {
+            let runs = AtomicUsize::new(0);
+            let result = cache::again_if_gone(&cache, |needed| {
+                let _ = fs::remove_file(&library);
+                make_tls_library_once(&cache, &library, needed, |_, out| {
+                    if runs.fetch_add(1, Ordering::Relaxed) > 0 {
+                        return fs::write(out, "library").map_err(|e| e.to_string());
+                    }
+                    fs::remove_dir_all(&cache).unwrap();
+                    if has_other {
+                        cache::make_folder(&cache.join("libawslc-build")).unwrap();
+                        fs::write(cache.join("libawslc.lock"), "").unwrap();
+                    }
+                    Err("a file is missing".to_string())
+                })
+            });
+            assert_eq!((result, runs.into_inner()), (Ok(()), 2), "{has_other}");
+            assert_eq!(fs::read_to_string(&library).unwrap(), "library");
+        }
+        // The folder of that other build stays as it is.
+        fs::remove_file(&library).unwrap();
+        let theirs = cache.join("libawslc-build/theirs.o");
+        let result = make_tls_library_once(&cache, &library, &Needed::default(), |_, _| {
+            fs::remove_dir_all(&cache).unwrap();
+            cache::make_folder(theirs.parent().unwrap()).unwrap();
+            fs::write(cache.join("libawslc.lock"), "").unwrap();
+            fs::write(&theirs, "").unwrap();
+            Err("a file is missing".to_string())
+        });
+        assert!(result.is_err() && theirs.exists());
+        // Any other mistake stays one, also if other builds wait for the lock.
+        let runs = AtomicUsize::new(0);
+        let result = cache::again_if_gone(&cache, |needed| {
+            make_tls_library_once(&cache, &library, needed, |_, _| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                let _ = fs::OpenOptions::new().write(true).open(cache.join("libawslc.lock")).unwrap().try_lock();
+                Err("no space".to_string())
+            })
+        });
+        assert_eq!((result.is_err(), runs.into_inner()), (true, 1));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2451,7 +2727,7 @@ fn main() {
 
         // The usual cache is empty in a new container, so Cargo's folder keeps the library for the next run.
         let tests = env::current_exe().unwrap();
-        let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache")).unwrap();
+        let kept = cached_tls_library(&tests.ancestors().nth(2).unwrap().join("tls-cache"), &Needed::default()).unwrap();
         let root = cache::folder().unwrap();
         let usual = root.join(kept.file_name().unwrap());
         if !usual.exists() {
@@ -2485,13 +2761,13 @@ fn main() {
         src += "fn main() { print(f0(1) + f69(2)) }\n";
         let (module, reg) = lowered(&src);
         for release in [false, true] {
-            let mut sharded = emit_c_sharded(&module, &reg, false, false, 2, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            let mut sharded = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
             sharded.shared_header.insert_str(0, header);
             sharded.uses_tls = true;
             sharded.helpers_shard.push_str(call);
             let large = dir.join(format!("large_{release}"));
-            let mode = Mode { release, werror: true };
-            compile_sharded(&sharded, &module.sources, &large, mode, &CParts::default(), &Cpu::default(), &root).unwrap();
+            let mode = Mode { release, werror: true, cpu: &Cpu::default() };
+            compile_sharded(&sharded, &module.sources, &large, mode, &CParts::default(), &root).unwrap();
             assert_eq!(run(&large), "AWS-LC 5.19.0 1\n72\n");
         }
         let _ = fs::remove_dir_all(&dir);
@@ -2533,6 +2809,137 @@ fn main() {
         let copy = "extern inline __attribute__((gnu_inline)) ";
         let (start, rest) = start.split_at(start.len() - 1);
         assert_eq!(files[1], format!("{start}{copy}{last}{step}{twice}{copy}{small}{rest}{caller}"));
+    }
+
+    #[test]
+    fn long_names_and_declarations_do_not_make_a_function_large() {
+        let short = "int kr_fn_f(int v0) {\n    KrP v1;\n    v1 = kr_g(v0);\n    return kr_h(v1);\n}\n";
+        let long = "int kr_fn_std_Fcollections_K_KDeque_LP_R_M_look_at(int v0) {\n    KR_UNUSED KrP v2;\n    KrP v1;\n    \
+                    KR_ALWAYS(v0 >= 0 && (v0 < 9 || kr_g(v0) > 1));v1 = kr_g(v0);\n    return kr_h(v1);\n}\n";
+        assert_eq!(size_of_code(short), size_of_code(long));
+        let marked = short.replace("kr_g", &format!("{}kr_g", calls::mark(1))).replace("kr_h", &format!("{}kr_h", calls::mark(12)));
+        assert_eq!(size_of_code(short), size_of_code(&marked));
+        // From 16 bytes on, a longer name doesn't count more.
+        let size_with = |name: &str| size_of_code(&short.replace("kr_h", name));
+        assert_eq!(size_with("kr_1234567890123"), size_of_code(short) + 12);
+        assert_eq!(size_with(&format!("kr_{}", "1234567890".repeat(9))), size_of_code(short) + 12);
+        // More code does.
+        assert!(size_of_code(&short.replace("kr_g(v0)", "kr_g(v0) * 2")) > size_of_code(short));
+    }
+
+    #[test]
+    fn a_function_with_many_calls_is_not_copied() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let header = "extern int kr_fn_few(int v0);\nextern int kr_fn_many(int v0);\nextern int kr_fn_caller(int v0);\n";
+        let function = |name: &str, calls: usize| {
+            let mark = calls::mark(1);
+            format!("int kr_fn_{name}(int v0) {{\n    (void)(v0);\n{}    return v0;\n}}\n", format!("    v0 = {mark}kr_g(v0);\n").repeat(calls))
+        };
+        assert_eq!(number_of_calls(&function("few", MAX_SHARED_CALLS)), MAX_SHARED_CALLS);
+        let first = [start, &function("few", MAX_SHARED_CALLS), &function("many", MAX_SHARED_CALLS + 1)].concat();
+        let caller = format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_few(v0) + kr_fn_many(v0);\n}}\n");
+        let files = with_copies_to_inline(header, &[&first, &caller]);
+        assert_eq!(files[0], first);
+        assert!(files[1].contains("extern inline __attribute__((gnu_inline)) int kr_fn_few(int v0) {"), "{}", files[1]);
+        assert!(!files[1].contains("int kr_fn_many(int v0) {"), "{}", files[1]);
+    }
+
+    #[test]
+    fn copies_that_call_each_other_are_declared_first() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let header = "#define KR_UNUSED\n#define KR_HIDDEN\ntypedef struct { int line; } KrAt;\ntypedef int KrClosure_f;\n\
+                      extern int kr_fn_owner(int v0);\nextern int kr_fn_caller(int v0);\n";
+        let version = |name: &str, other: &str| {
+            format!(
+                "KR_UNUSED static int kr_fn_{name}(int v0) {{\n    KrOutside_odd k1;\n    kr_check(&kr_at_odd[0]);\n    \
+                 return v0 > 0 ? kr_fn_{other}(v0 - 1) : 0;\n}}\n"
+            )
+        };
+        let places = "typedef struct { KrClosure_f head; int* c0; } KrOutside_odd;\nextern const KrAt kr_at_odd[] KR_HIDDEN;\n";
+        let declared = [places, "KR_UNUSED static int kr_fn_even(int v0);\nKR_UNUSED static int kr_fn_odd(int v0);\n"].concat();
+        let owner = "int kr_fn_owner(int v0) {\n    return kr_fn_even(v0);\n}\n";
+        let first = [start, &declared, &version("odd", "even"), &version("even", "odd"), owner].concat();
+        let caller = format!("{start}int kr_fn_caller(int v0) {{\n    return kr_fn_owner(v0);\n}}\n");
+        let files = with_copies_to_inline(header, &[&first, &caller]);
+        let copy = files[1].strip_prefix(start.trim_end()).unwrap().trim_start();
+        let even = "KR_UNUSED static int kr_fn_even(int v0);\n";
+        assert!(copy.starts_with(&[places, even, &version("odd", "even"), &version("even", "odd"), "extern inline"].concat()), "{copy}");
+    }
+
+    #[test]
+    fn a_large_function_gets_copies_for_its_loops_only() {
+        let start = "#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n";
+        let names = ["before", "in_loop", "inner", "between", "second", "after", "deep"];
+        let mut header: String = names.iter().map(|name| format!("extern int kr_fn_{name}(int v0);\n")).collect();
+        header.push_str("extern int kr_fn_caller(int v0);\n");
+        let mut first = start.to_string();
+        for name in &names[..6] {
+            // A copy is small, so it gets what it calls, in a loop or not.
+            let body = if *name == "inner" { "kr_fn_deep(v0)" } else { "v0 + 1" };
+            first += &format!("int kr_fn_{name}(int v0) {{\n    return {body};\n}}\n");
+        }
+        let last = format!("{start}int kr_fn_deep(int v0) {{\n    return v0 * 7;\n}}\n");
+        let caller = |more: usize| {
+            format!(
+                "{start}int kr_fn_caller(int v0) {{\nbb0:;\n    v0 = kr_fn_before(v0);\n    goto bb1;\nbb1:;\n    \
+                 if (v0 > 9) goto bb4;\n    v0 = kr_fn_in_loop(v0);\nbb2:;\n    v0 = kr_fn_inner(v0);\n    \
+                 if (v0 % 3) goto bb2;\n    goto bb1;\nbb4:;\n    v0 = kr_fn_between(v0);\nbb5:;\n    \
+                 v0 = kr_fn_second(v0);\n    if (v0 % 5) goto bb5; else goto bb6;\nbb6:;\n{}    \
+                 return kr_fn_after(v0);\n}}\n",
+                "    v0 = v0 * 3 + 1;\n".repeat(more)
+            )
+        };
+        let copies = |more: usize| -> Vec<&str> {
+            let files = with_copies_to_inline(&header, &[&first, &last, &caller(more)]);
+            let is_copied = |name: &&str| files[2].contains(&format!("gnu_inline)) int kr_fn_{name}(int v0) {{"));
+            names.into_iter().filter(is_copied).collect()
+        };
+        assert_eq!(copies(60), ["in_loop", "inner", "second", "deep"]);
+        assert_eq!(copies(0), names);
+    }
+
+    #[test]
+    fn a_program_with_more_functions_has_more_parts() {
+        let parts = |count: usize| {
+            let mut src: String = (0..count).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n")).collect();
+            src += "fn main() { print(f0(1)) }\n";
+            let (module, reg) = lowered(&src);
+            emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE).user_shards
+        };
+        let count = |part: &String| part.matches(") {\n").count();
+        assert_eq!(parts(99).iter().map(count).collect::<Vec<_>>(), [34, 34, 32]);
+        assert_eq!(parts(600).len(), 16);
+        assert_eq!(parts(2000).len(), 20);
+    }
+
+    #[test]
+    fn a_changed_closure_is_in_one_part() {
+        let program = |closures: &str| {
+            let mut src = "fn each(xs: &[int], f: &mut fn(int)) { for x in xs { f(x) } }\n".to_string();
+            for i in 0..200 {
+                let body = if i == 90 { closures.to_string() } else { format!("each(xs, |x| t += x * k + {i})") };
+                src += &format!(
+                    "fn f{i}(xs: &[int], k: int) -> int {{\n    let m = k * 2\n    let mut t = 0\n    {body}\n    return t + m\n}}\n"
+                );
+            }
+            src += "fn main() { print(f0(&[1], 1)) }\n";
+            let (mut module, reg) = lowered(&src);
+            crate::closure_versions::write_out(&mut module);
+            let c = emit_c_sharded(&module, &reg, false, false, KR_SHARED_RUNTIME_H, KR_TASKS_SHARD_PREAMBLE);
+            (c.shared_header, c.user_shards)
+        };
+        let (header, parts) = program("each(xs, |x| t += x * k)");
+        assert!(parts.len() > 4);
+        for changed in [
+            "each(xs, |x| t += x * k * 3)",
+            "each(xs, |x| t += x * k + m)",
+            "each(xs, |x| t += x * k)\n    each(xs, |x| t += x + m)",
+        ] {
+            let (new_header, new_parts) = program(changed);
+            assert_eq!(header, new_header, "{changed}");
+            assert_eq!(parts.iter().zip(&new_parts).filter(|(old, new)| old != new).count(), 1, "{changed}");
+            assert_eq!(parts.len(), new_parts.len());
+        }
     }
 
     #[test]

@@ -64,6 +64,7 @@ The groups and pages of the docs, in their order. `std/docs` makes the page list
 - [Structs](ref-structs.md) — `struct`.
 - [Enums](ref-enums.md) — `enum`.
 - [Function Types](ref-function-types.md) — `fn(int) -> int`.
+- [Closures](ref-closures.md) — `|x| x + n`.
 - [All Methods](ref-all-methods.md) — the methods of text, lists, maps, optionals and numbers.
 
 ## Control flow

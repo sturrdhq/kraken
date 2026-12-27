@@ -10,6 +10,10 @@ pub struct Span {
     pub end: usize,
 }
 
+/// See `Span::hidden`.
+const HIDDEN: usize = 1 << 62;
+const LEN_BITS: usize = 40;
+
 impl Span {
     pub const fn new(start: usize, end: usize) -> Self {
         Self { start, end }
@@ -18,6 +22,24 @@ impl Span {
     /// The same range, further on.
     pub const fn moved(self, by: usize) -> Self {
         Self::new(self.start + by, self.end + by)
+    }
+
+    /// A place for the part number `n` of the code that the checker writes for what is here. It is different from every
+    /// place in the program, and starts where that is.
+    pub const fn hidden(self, n: usize) -> Self {
+        Self { start: self.start, end: HIDDEN + (n << LEN_BITS) + (self.end - self.start) }
+    }
+
+    pub const fn is_hidden(self) -> bool {
+        self.end >= HIDDEN
+    }
+
+    /// The place to show for this one.
+    pub const fn shown(self) -> Self {
+        match self.is_hidden() {
+            true => Self { start: self.start, end: self.start + (self.end & ((1 << LEN_BITS) - 1)) },
+            false => self,
+        }
     }
 
     #[allow(dead_code)]

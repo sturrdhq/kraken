@@ -1,9 +1,8 @@
 //! Advice for `m[key] = (m.get(key).copy() else 0) + 1`, which looks for the key twice.
 
-use super::repair::{Node, in_block};
 use super::{Fix, Lint, Severity};
 use crate::analysis::{Analysis, Ty};
-use crate::ast::{AssignOp, BinaryOp, Expr, ExprKind, Item, Program, StmtKind, UnaryOp};
+use crate::ast::{AssignOp, BinaryOp, Expr, ExprKind, Item, Node, Program, StmtKind, UnaryOp, in_block};
 use crate::span::Span;
 
 pub fn advice(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {

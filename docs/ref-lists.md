@@ -138,6 +138,118 @@ fn copy(&self) -> [T]
 
 A second list with a copy of every item.
 
+## With a function
+
+These take a [closure](ref-closures.md) or the name of a function. They also work for an [array](ref-arrays.md) and a [part of a list](ref-list-parts.md), except for the two that change the list: `retain` needs a list, and `sort_by` a list or an array.
+
+```kraken
+struct User { name: str, age: int }
+
+fn main() {
+    let users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9), User(name: "Cy", age: 51)]
+
+    let adults = users.filter(|u| u.age > 17)
+    print(adults.len(), adults[0].name)
+    print(users.map(|u| u.name.len()))
+    print(users.any(|u| u.age > 50), users.all(|u| u.age > 17), users.count(|u| u.age > 17))
+
+    if let first = users.find(|u| u.name.starts_with("C")) { print(first.name) }
+    for name in users.filter(|u| u.age > 17).map(|u| &u.name) { print(name) }
+}
+//> 2 Ada
+//> [3, 2, 2]
+//> true false 2
+//> Cy
+//> Ada
+//> Cy
+```
+
+- **The closure gets what a [`for` loop](ref-loops.md#for) would get:** a `&User`, or a copy for small values such as `int`.
+- **`filter` and `find` point into the list,** so it stays borrowed while you use the result. For small values, they copy.
+- **A chain goes through the list once.** `users.filter(...).map(...)` makes one list. With a `for` loop, `len`, `any`, `all`, `count` or `find` at the end, it makes none.
+- **The closures can change variables outside,** such as a counter.
+- **`try` doesn't work in these closures yet.** Write a loop for that.
+
+They cost the same as a loop written by hand.
+
+### filter
+
+```api
+fn filter(&self, f: &fn(&T) -> bool) -> [&T]
+```
+
+A list with the items that `f` says yes to.
+
+### map
+
+```api
+fn map[R](&self, f: &fn(&T) -> R) -> [R]
+```
+
+A list with what `f` gives for each item.
+
+### find
+
+```api
+fn find(&self, f: &fn(&T) -> bool) -> &T?
+```
+
+The first item that `f` says yes to, or `none`.
+
+### any
+
+```api
+fn any(&self, f: &fn(&T) -> bool) -> bool
+```
+
+Whether `f` says yes to at least one item. It stops at the first one.
+
+### all
+
+```api
+fn all(&self, f: &fn(&T) -> bool) -> bool
+```
+
+Whether `f` says yes to every item. It stops at the first no.
+
+### count
+
+```api
+fn count(&self, f: &fn(&T) -> bool) -> usize
+```
+
+How many items `f` says yes to.
+
+### sort_by
+
+```api
+fn sort_by(&mut self, before: &fn(&T, &T) -> bool)
+```
+
+Sorts the list itself. `before` says whether its first item comes before its second one. Equal items keep their order.
+
+```kraken body
+let mut words = ["pear", "fig", "banana"]
+words.sort_by(|a, b| a.len() < b.len())
+print(words)
+//> ["fig", "pear", "banana"]
+```
+
+### retain
+
+```api
+fn retain(&mut self, f: &fn(&T) -> bool)
+```
+
+Keeps the items that `f` says yes to, and removes the others. They [close](ref-closing.md) at once.
+
+```kraken body
+let mut ages = [36, 9, 51]
+ages.retain(|age| age > 17)
+print(ages)
+//> [36, 51]
+```
+
 ## Add
 
 ### push
@@ -258,25 +370,17 @@ print(xs)
 //> [2, 3, 1]
 ```
 
-`std/collections` can sort and search a list: [`sort`](std-collections.md#sort), [`sort_by`](std-collections.md#sort_by) and [`binary_search`](std-collections.md#binary_search).
+`std/collections` has more for sorted lists: [`sort`](std-collections.md#sort) from small to large, and [`binary_search`](std-collections.md#binary_search). For an order of your own, use [`sort_by`](#sort_by).
 
 ```kraken
-import { sort, sort_by } from "std/collections"
-
-struct User { name: str, age: int }
-
-fn is_younger(a: &User, b: &User) -> bool { return a.age < b.age }
+import sort from "std/collections"
 
 fn main() {
     let mut xs = [3, 1, 2]
     sort(&mut xs)
     print(xs)
-    let mut users = [User(name: "Ada", age: 36), User(name: "Bo", age: 9)]
-    sort_by(&mut users, is_younger)
-    print(users[0].name)
 }
 //> [1, 2, 3]
-//> Bo
 ```
 
 ## See also

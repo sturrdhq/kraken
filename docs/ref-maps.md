@@ -99,7 +99,7 @@ A `&mut` to the value of this key. If the key isn't there, it is added with `val
 ```kraken body
 let mut groups: [str: [str]] = [:]
 for name in ["Ada", "Alan", "Grace"] {
-    groups.get_or_insert(name[0..1], []).push(str(name))
+    groups.get_or_insert(name[0..1], []).push(name)
 }
 print(groups["A"], groups["G"])
 //> ["Ada", "Alan"] ["Grace"]

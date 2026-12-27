@@ -1,0 +1,308 @@
+// Programs with a wrong `sync.catch_panic(|| ..)`, each with the first error and its help after `//>`.
+=== behind_pointer
+import "std/sync"
+struct Pair { a: str, b: str }
+fn eat(s: str) {}
+fn main() {
+    let p = Pair(a: str("a"), b: str("b"))
+    let q = &p
+    sync.catch_panic(|| eat(q.a))
+}
+//> cannot move `str` through a pointer
+//> borrow it through the pointer, or copy it with `.copy()`
+
+=== borrowed
+import "std/sync"
+fn eat(s: str) {}
+fn look(s: &str) -> &str { return s }
+fn main() {
+    let s = str("a")
+    let v = look(&s)
+    sync.catch_panic(|| {
+        print(v)
+        eat(s)
+    })
+}
+//> cannot move `s` while it is borrowed
+//> finish using `v` before moving `s`
+
+=== borrowed_after
+import "std/sync"
+fn eat(s: str) {}
+fn look(s: &str) -> &str { return s }
+fn main() {
+    let s = str("a")
+    let v = look(&s)
+    sync.catch_panic(|| eat(s))
+    print(v)
+}
+//> cannot move `s` while it is borrowed
+//> finish using `v` before moving `s`
+
+=== calls_mut_closure
+import "std/sync"
+fn go(f: &mut fn(int)) { sync.catch_panic(|| f(1)) }
+fn main() {
+    let mut n = 0
+    go(|i| n += i)
+    print(n)
+}
+//> this closure can't change `f`
+//> give the new value back as the result of the closure
+
+=== changes
+import "std/sync"
+fn main() {
+    let mut n = 1
+    sync.catch_panic(|| { n += 1 })
+    print(n)
+}
+//> this closure can't change `n`
+//> give the new value back as the result of the closure
+
+=== changes_list
+import "std/sync"
+fn main() {
+    let mut list = [1]
+    let list2 = &mut list
+    sync.catch_panic(|| list2.push(2))
+    print(list)
+}
+//> this closure can't change `list2`
+//> give the new value back as the result of the closure
+
+=== fails
+import "std/sync"
+fn save() fails str { fail str("full") }
+fn main() {
+    sync.catch_panic(|| try save())
+}
+//> the closure of `catch_panic` can't fail
+//> handle the failure in the closure, for example with `else err { .. }`
+
+=== field_of_closer
+import "std/sync"
+struct Pair { a: str, b: str }
+fn eat(s: str) {}
+fn main() {
+    let p = Pair(a: str("a"), b: str("b"))
+    sync.catch_panic(|| eat(p.a))
+    eat(p.a)
+}
+//> `p.a` was already moved
+//> give the closure a copy, made before it: `let own = p.a.copy()`
+
+=== gives_local
+import "std/sync"
+fn look(s: &str) -> &str { return s }
+fn main() {
+    let v = sync.catch_panic(|| {
+        let s = str("a")
+        look(&s)
+    })
+    print(v)
+}
+//> cannot return a borrow of local variable `s`
+//> return an owned value with `.copy()`
+
+=== gives_taken
+import "std/sync"
+fn eat(s: str) {}
+fn look(s: &str) -> &str { return s }
+fn main() {
+    let s = str("a")
+    let c = s.len() == 1
+    let v = sync.catch_panic(|| {
+        if c { return look(&s) }
+        eat(s)
+        "b"
+    })
+    print(v)
+}
+//> this closure can't give something that points at `s`
+
+=== in_loop
+import "std/sync"
+fn eat(s: str) {}
+fn main() {
+    let s = str("a")
+    for i in 0..2 { sync.catch_panic(|| eat(s)) }
+}
+//> `s` may have already been moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== maybe_used_after
+import "std/sync"
+fn eat(s: str) {}
+fn main() {
+    let s = str("a")
+    let c = s.len() == 1
+    sync.catch_panic(|| { if c { eat(s) } })
+    print(s)
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== moved_before
+import "std/sync"
+fn eat(s: str) {}
+fn main() {
+    let s = str("a")
+    eat(s)
+    sync.catch_panic(|| print(s))
+}
+//> `s` was already moved
+//> borrow it with `&s`, or copy it with `s.copy()`
+
+=== mut_away
+import "std/sync"
+fn add(list: &mut [int]) { list.push(1); let i = 9; print(list[i]) }
+fn main() {
+    let mut list = [1]
+    let p = &mut list
+    sync.catch_panic(|| { let own = p; add(own) })
+    print(list)
+}
+//> this closure can't change the `[i64]` behind this `&mut`
+//> give the new value back as the result of the closure
+
+=== mut_in_struct
+import "std/sync"
+struct Holder { list: &mut [int] }
+fn add(h: Holder) { h.list.push(1); let i = 9; print(h.list[i]) }
+fn main() {
+    let mut list = [1]
+    let h = Holder(list: &mut list)
+    sync.catch_panic(|| add(h))
+    print(list)
+}
+//> this closure can't change the `[i64]` behind this `&mut`
+//> give the new value back as the result of the closure
+
+=== mut_reborrow
+import "std/sync"
+fn add(list: &mut [int]) { list.push(1); let i = 9; print(list[i]) }
+fn go(list: &mut [int]) { sync.catch_panic(|| add(list)) }
+fn main() {
+    let mut list = [1]
+    go(&mut list)
+    print(list)
+}
+//> this closure can't change `list`
+//> give the new value back as the result of the closure
+
+=== new_value
+import "std/sync"
+fn eat(s: str) {}
+fn main() {
+    let mut s = str("a")
+    eat(s)
+    sync.catch_panic(|| { s = str("b") })
+    print(s)
+}
+//> this closure can't change `s`
+//> give the new value back as the result of the closure
+
+=== parameter
+import "std/sync"
+fn main() {
+    sync.catch_panic(|x| print(x))
+}
+//> the closure of `catch_panic` has no parameters
+//> write `|| ..`: it can use the variables around it
+
+=== result_borrows
+import "std/sync"
+fn look(s: &str) -> &str { return s }
+fn main() {
+    let mut s = str("a")
+    let v = sync.catch_panic(|| look(&s))
+    s.push_str("b")
+    print(v)
+}
+//> cannot mutably borrow `s` while it is borrowed
+//> finish using `v` before mutably borrowing `s`
+
+=== twice_inside
+import "std/sync"
+fn eat(s: str) {}
+fn main() {
+    let s = str("a")
+    sync.catch_panic(|| { eat(s); eat(s) })
+}
+//> `s` was already moved
+//> borrow it with `&s`, or copy it with `s.copy()`
+
+=== used_after
+import "std/sync"
+fn eat(s: str) {}
+fn main() {
+    let s = str("a")
+    sync.catch_panic(|| eat(s))
+    print(s)
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`
+
+=== value
+import "std/sync"
+fn main() {
+    sync.catch_panic(|| print(1), 2)
+}
+//> a closure can use this value where it is
+//> write only `sync.catch_panic(|| ..)`
+
+=== a_return_does_not_end_the_loop_around_it
+import "std/sync"
+
+fn eat_all(_s: [str]) {}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    for w in words {
+        sync.catch_panic(|| {
+            eat_all(words)
+            return
+        })
+        print(w)
+    }
+}
+//> cannot move `words` while it is borrowed
+
+=== given_away_in_each_round
+import "std/sync"
+
+fn eat_all(_s: [str]) {}
+
+fn main() {
+    let words = [str("a"), str("b")]
+    for i in 0..3 {
+        sync.catch_panic(|| {
+            eat_all(words)
+            return
+        })
+        if i > 5 { return }
+    }
+}
+//> `words` may have already been moved
+//> give the closure a copy, made before it: `let own = words.copy()`
+
+=== given_away_before_a_return
+import "std/sync"
+
+fn eat(_s: str) {}
+
+fn main() {
+    let k = 1
+    let s = str("a")
+    sync.catch_panic(|| {
+        if k == 1 {
+            eat(s)
+            return
+        }
+        print(k)
+    })
+    print(s)
+}
+//> `s` was already moved
+//> give the closure a copy, made before it: `let own = s.copy()`

@@ -6,12 +6,12 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
-use crate::c_code::CParts;
+use crate::c_code::{self, CParts};
 use crate::cpu::Cpu;
 use crate::diagnostics::ColorMode;
 use crate::lint::Style;
 use crate::modules::{self, Unsaved};
-use crate::{VERSION, codegen_c, ir, stdlib};
+use crate::{VERSION, cache, codegen_c, ir, stdlib};
 
 /// The program that is compiled and run, and what it prints.
 const PROGRAM: &str = "fn main() {
@@ -51,6 +51,15 @@ pub fn run() -> i32 {
         n => report.ok(&format!("stdlib: {n} bundled modules")),
     }
 
+    match cache::folder_if_there() {
+        None => report.ok("cache: empty"),
+        Some(Ok(root)) => report.ok(&format!("cache: {} MB in {}", cache::size(&root).div_ceil(1_000_000), root.display())),
+        Some(Err(problem)) => {
+            report.fail(&format!("cache: {problem}"));
+            say(&cache::help(&problem).map_or(String::new(), |help| format!("\nFor the cache, {help}.")));
+        }
+    }
+
     // This one takes a moment, so the results above are already on the screen.
     match clang {
         Err(NoClang { is_missing: true, .. }) => {
@@ -62,7 +71,16 @@ pub fn run() -> i32 {
             say(INSTALL);
         }
         Ok(_) => match smoke_test() {
-            Ok(()) => report.ok("smoke test: compiled and ran a test program"),
+            Ok(()) => {
+                report.ok("smoke test: compiled and ran a test program");
+                // Most programs don't need it, so it isn't a problem.
+                if cfg!(target_os = "macos") {
+                    match in_a_folder(c_code::try_objective_c) {
+                        Ok(()) => report.ok("Objective-C: compiled and ran a `.m` file"),
+                        Err(err) => report.skip(&with_details("Objective-C: `.m` files can't be built here", &err)),
+                    }
+                }
+            }
             Err(problem) => {
                 report.fail(&format!("smoke test: {problem}"));
                 say(LINKING);
@@ -138,12 +156,17 @@ fn first_line(bytes: &[u8]) -> Option<String> {
     line.map(str::to_string)
 }
 
-/// Compiles a small program and runs it, all in a folder of its own.
+/// Compiles a small program and runs it.
 fn smoke_test() -> Result<(), String> {
+    in_a_folder(compile_and_run)
+}
+
+/// Runs something in a folder of its own, which is removed again.
+fn in_a_folder(run: fn(&Path) -> Result<(), String>) -> Result<(), String> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos());
     let folder = env::temp_dir().join(format!("kraken_doctor_{}_{nanos}", process::id()));
     fs::create_dir(&folder).map_err(|err| not_compiled(&cannot_write(&folder, &err)))?;
-    let result = compile_and_run(&folder);
+    let result = run(&folder);
     let _ = fs::remove_dir_all(&folder);
     result
 }

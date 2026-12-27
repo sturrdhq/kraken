@@ -924,9 +924,12 @@ import { show_item, shown } from "std/traits"
 /// Runs `f` in a new lightweight M:N task on the worker pool. `wait` on the task gives its result:
 ///
 /// ```
-/// let task = sync.spawn(count_words)
+/// let task = sync.spawn(|| count_words(&text))
 /// print(task.wait())
 /// ```
+///
+/// What the closure uses moves into the task, and numbers are copied. For anything that is still needed outside, give it
+/// a `.copy()` or a `sync.shared(..)`.
 ///
 /// Without `wait`, the task still runs to its end.
 pub fn spawn[R](f: fn() -> R) -> Task[R] {
@@ -983,10 +986,17 @@ pub fn spawn_os2[A, B](f: fn(A, B), a: A, b: B) {}
 /// Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into the thread.
 pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
 
-/// Runs `f(value)` and returns its result, or `none` if it had a panic, such as for an index that is too large.
-/// If `f` has no result, this returns a `bool` instead: `true` if there was no panic.
+/// Runs a function and returns its result, or `none` if it had a panic, such as for an index that is too large. If it has
+/// no result, this returns a `bool` instead: `true` if there was no panic.
 ///
-/// The message of the panic is still written. Everything that `f` owned is closed, and then the program goes on
+/// ```kraken
+/// let answer = sync.catch_panic(|| answer_to(&request)) else { return }
+/// ```
+///
+/// The closure can use what is around it, but not change it, because that could be half changed after a panic. A
+/// function with one parameter gets its value after it: `sync.catch_panic(f, value)`.
+///
+/// The message of the panic is still written. Everything that the function owned is closed, and then the program goes on
 /// after this call. In the end, its exit code is 1. A panic while a `Mutex` is locked still ends the program,
 /// because the value in it can be half changed.
 pub fn catch_panic[T, R](f: fn(T) -> R, value: T) -> R? {
@@ -1215,21 +1225,40 @@ pub struct Mutex[T] {
         while true {}
     }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks.
-    pub fn update(&self, f: fn(&mut T)) {}
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks: `users.update(|all| all.push(user))`.
+    pub fn update(&self, f: &mut fn(&mut T)) {
+        f(self.enter())
+        self.leave()
+    }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
-    pub fn update_with[A](&self, arg: A, f: fn(&mut T, A)) {}
+    pub fn update_with[A](&self, arg: A, f: &mut fn(&mut T, A)) {
+        f(self.enter(), arg)
+        self.leave()
+    }
 
-    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result.
-    pub fn with_lock[R](&self, f: fn(&mut T) -> R) -> R {
-        while true {}
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result:
+    /// `users.with_lock(|all| all.len())`. The result can't point into the value.
+    pub fn with_lock[R](&self, f: &mut fn(&mut T) -> R) -> R from f, self {
+        let result = f(self.enter())
+        self.leave()
+        return result
     }
 
     /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.
-    pub fn with_lock_with[A, R](&self, arg: A, f: fn(&mut T, A) -> R) -> R {
+    pub fn with_lock_with[A, R](&self, arg: A, f: &mut fn(&mut T, A) -> R) -> R from f, arg, self {
+        let result = f(self.enter(), arg)
+        self.leave()
+        return result
+    }
+
+    /// Waits for the lock, and gives the value that it guards.
+    fn enter(&self) -> &mut T {
         while true {}
     }
+
+    /// Gives the lock back.
+    fn leave(&self) {}
 
     /// Replaces the guarded value with `val` and drops the previous value after unlocking.
     pub fn set(&self, val: T) {}

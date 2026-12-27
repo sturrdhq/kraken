@@ -38,12 +38,20 @@ Text, lists, maps, optionals and numbers have these methods without an import.
 | [`.is_empty`](ref-lists.md#is_empty) | Whether there are no items. |
 | [`.slice`](ref-lists.md#slice) | The same as xs[start..end], but none instead of a panic if a position is wrong. |
 | [`.contains`](ref-lists.md#contains) | Whether an equal item is in the list. |
+| [`.find`](ref-lists.md#find) | The first item that f says yes to, or none. |
 | [`.copy`](ref-lists.md#copy) | A second list with a copy of every item. |
 | [`.push`](ref-lists.md#push) | Adds an item at the end. |
 | [`.reserve`](ref-lists.md#reserve) | Gets memory for more items at once. |
 | [`.get`](ref-lists.md#get) | A pointer to the item at a position, or none if there is no such item. |
 | [`.index_of`](ref-lists.md#index_of) | The position of the first equal item, or none. |
 | [`.join`](ref-lists.md#join) | All items in one text, with separator between them. |
+| [`.filter`](ref-lists.md#filter) | A list with the items that f says yes to. |
+| [`.map`](ref-lists.md#map) | A list with what f gives for each item. |
+| [`.any`](ref-lists.md#any) | Whether f says yes to at least one item. |
+| [`.all`](ref-lists.md#all) | Whether f says yes to every item. |
+| [`.count`](ref-lists.md#count) | How many items f says yes to. |
+| [`.sort_by`](ref-lists.md#sort_by) | Sorts the list itself. |
+| [`.retain`](ref-lists.md#retain) | Keeps the items that f says yes to, and removes the others. |
 | [`.insert`](ref-lists.md#insert) | Puts an item at a position and moves the ones after it up. |
 | [`.append`](ref-lists.md#append) | Moves all items of another list to the end of this one. |
 | [`.extend`](ref-lists.md#extend) | Adds a copy of each item. |
@@ -138,6 +146,13 @@ Text, lists, maps, optionals and numbers have these methods without an import.
 | [Lists](ref-lists.md#copy) | A second list with a copy of every item. |
 | [Maps](ref-maps.md#copy) | A second map with a copy of every entry. |
 | [Optionals](ref-optionals.md#copy) | A copy of the value, or none. |
+
+### find
+
+| For | What it does |
+| :--- | :--- |
+| [Text](ref-text.md#find) | The position where text first starts, or none. |
+| [Lists](ref-lists.md#find) | The first item that f says yes to, or none. |
 
 ### get
 

@@ -166,15 +166,10 @@ pub(super) const NONE_NEEDS_TYPE: &str = "add a type annotation, such as `let x:
 
 /// Where it is written which type a value has to have.
 #[derive(Clone, Copy)]
-pub(super) enum Wanted<'n> {
+pub(super) enum Wanted {
     /// Next to the value, or nowhere.
     Here,
-    Param {
-        name: &'n str,
-        span: Span,
-        /// False for a function of another module, and for a type that comes from a type parameter.
-        can_edit: bool,
-    },
+    Param(Span),
     Return(Span),
 }
 
@@ -206,6 +201,14 @@ impl<'a> FnChecker<'a> {
     /// an error about the parameter itself, and it needs no help. Finding similar names takes long in a large program.
     pub(super) fn is_open_param(&self, name: &str) -> bool {
         self.registry.stand_ins.contains(name) && !self.registry.limited.contains(name)
+    }
+
+    /// Whether this is a type of the library that gives another handle to the same value with `clone_handle()`.
+    pub(super) fn has_handles(&self, ty: &Type) -> bool {
+        TypeRegistry::named(ty).is_some_and(|owner| {
+            let own = || self.registry.functions.contains_key(&format!("{owner}.clone_handle"));
+            self.registry.declared_name(owner).starts_with("std/") && (own() || self.method_template(owner, "clone_handle").is_some())
+        })
     }
 
     /// `value.method()`, where the type of the value has no such method.
@@ -344,6 +347,9 @@ impl<'a> FnChecker<'a> {
             return found;
         }
         let found = Diagnostic::error(format!("cannot find function `{name}`"), span).with_code("unknown-function");
+        if self.named_closure.as_deref() == Some(name) {
+            return found.with_help("a closure can't call itself: write a function with a name for that");
+        }
         let ordinary = self.registry.functions.iter().map(|(key, sig)| (key.as_str(), sig.places.name));
         let generic = self.templates.functions.iter().map(|(key, t)| (key.as_str(), t.decl.name.span));
         let is_plain = |(key, _): &Known| *key != "main" && !key.contains(['.', '[', '#']);
@@ -433,6 +439,14 @@ impl<'a> FnChecker<'a> {
 
     /// The error for `try` or `fail` in a function that can't fail. `err` is the type of the error.
     pub(super) fn cannot_fail_here(&self, word: &str, err: &Type, span: Span) -> Diagnostic {
+        if self.in_closure() {
+            let message = format!("cannot use `{word}` in this closure, because the function that calls it doesn't expect an error");
+            let help = match word {
+                "try" => "handle the error with `else err { ... }`, or use a loop instead of the closure",
+                _ => "use a loop instead of the closure",
+            };
+            return Diagnostic::error(message, span).with_help(help);
+        }
         let name = &self.short_name;
         let message = match self.is_test() {
             true => format!("cannot use `{word}` inside a test block"),
@@ -456,9 +470,20 @@ impl<'a> FnChecker<'a> {
         if self.kind == BodyKind::Alone { "in-generic-function" } else { code }
     }
 
+    /// How messages name the function or the closure that is checked.
+    pub(super) fn this_function(&self) -> String {
+        match self.in_closure() {
+            true => self.short_name.clone(),
+            false => format!("`{}`", self.short_name),
+        }
+    }
+
     /// The error for `return value` in a function that returns nothing.
     pub(super) fn returns_nothing(&self, span: Span) -> Diagnostic {
-        let what = if self.is_test() { "a test".to_string() } else { format!("`{}`", self.short_name) };
+        let what = match self.is_test() && !self.in_closure() {
+            true => "a test".to_string(),
+            false => self.this_function(),
+        };
         let header = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.name);
         Diagnostic::error(format!("{what} returns nothing, so `return` cannot take a value"), span)
             .with_code(self.code_here("return-in-void"))
@@ -509,7 +534,7 @@ impl<'a> FnChecker<'a> {
             Some(own) if own == err => {
                 "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
             }
-            None if self.fn_name != "main" && !self.is_test() => {
+            None if self.fn_name != "main" && !self.is_test() && !self.in_closure() => {
                 format!("{handle}, or add `fails {err}` to `{}` and use `try`", self.short_name)
             }
             _ => handle.to_string(),
@@ -540,7 +565,7 @@ impl<'a> FnChecker<'a> {
         let mut found = Diagnostic::error(format!("type mismatch: {types}"), span).with_code("type-mismatch");
         let (place, label) = match wanted {
             Wanted::Here => (Span::default(), String::new()),
-            Wanted::Param { span, .. } => (span, format!("parameter takes `{expected}`")),
+            Wanted::Param(span) => (span, format!("parameter takes `{expected}`")),
             Wanted::Return(span) => (span, format!("return type is `{expected}`")),
         };
         if place != Span::default() {
@@ -567,6 +592,18 @@ impl<'a> FnChecker<'a> {
         }
         let help = self.conversion(expected, actual, value, wanted);
         found.with_some_help(help)
+    }
+
+    /// The help where a task stands in the place of what it gives. `after` comes behind it if it can fail, and a `try` in
+    /// front of it if that is empty.
+    pub(super) fn wait_first(&self, task: &Type, value: Option<&Expr>, after: &str) -> Option<String> {
+        let fails = matches!(self.registry.result_of_task(task)?, Type::Fallible { .. });
+        let text = value.and_then(Expr::text_before_dot).unwrap_or_else(|| "task".to_string());
+        let (before, after) = match fails {
+            true => (if after.is_empty() { "try " } else { "" }, after),
+            false => ("", ""),
+        };
+        Some(format!("wait for the task: `{before}{text}.wait(){after}`"))
     }
 
     /// The same as `form_since_change`, for a value that had the right type before the change.
@@ -607,13 +644,15 @@ impl<'a> FnChecker<'a> {
 
     /// How to turn a value into one of the type that is expected, if there is a short way.
     fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
-        if *expected == Type::Str && actual.ty == Type::StrView {
-            let Wanted::Param { name, can_edit, .. } = wanted else {
-                return Some("pass an owned string with `str(...)`".to_string());
-            };
-            let text = value.and_then(Expr::short_text).unwrap_or("...".to_string());
-            let change = if can_edit { format!(", or change `{name}` to `&str`") } else { String::new() };
-            return Some(format!("pass an owned string with `str({text})`{change}"));
+        let gives = self.registry.result_of_task(&actual.ty);
+        if gives.is_some_and(|ty| matches!(ty, Type::Fallible { ok, .. } if **ok == *expected) || ty == expected) {
+            return self.wait_first(&actual.ty, value, "");
+        }
+        if let (Type::Optional(wanted), Type::Optional(text)) = (expected, &actual.ty)
+            && (&**wanted, &**text) == (&Type::Str, &Type::StrView)
+        {
+            let text = value.and_then(Expr::text_before_dot).unwrap_or_default();
+            return Some(format!("the text can be missing, so it isn't copied by itself: use `{text}.copy()`"));
         }
         if let Some(help) = self.c_conversion(expected, &actual.ty) {
             return Some(help);

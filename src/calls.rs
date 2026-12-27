@@ -78,6 +78,11 @@ pub fn mark(number: usize) -> String {
     format!("/*@{number}*/")
 }
 
+/// The bytes that all marks in a piece of C code have together.
+pub fn size_of_marks(c: &str) -> usize {
+    c.split("/*@").skip(1).filter_map(|rest| rest.find("*/")).map(|number| number + "/*@*/".len()).sum()
+}
+
 /// The number in the mark that ends at a place in the C code, or 0.
 fn number_before(line: &str, col: u32) -> u32 {
     let before = (col as usize).checked_sub(1).and_then(|end| line.get(..end));
@@ -375,9 +380,21 @@ impl Writer<'_> {
     }
 }
 
-/// The name of a function as a reader knows it: `json.decode` for `json::decode`.
-pub fn shown_name(name: &str) -> String {
-    without_impls(name).as_deref().unwrap_or(name).replace("::", ".")
+/// The name of a function as a reader knows it: `json.decode` for `json::decode`, and `task 1 in test "far away"` for
+/// `task 1 in test#0`. `test_name` gives the name of a test.
+pub fn shown_name<'a>(name: &str, test_name: impl Fn(usize) -> Option<&'a str>) -> String {
+    let shown = |part: &str| without_impls(part).as_deref().unwrap_or(part).replace("::", ".");
+    let mut parts = name.split("test#");
+    let mut out = shown(parts.next().unwrap_or_default());
+    for part in parts {
+        let (number, rest) = part.split_at(part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len()));
+        out += &match number.parse().ok().and_then(&test_name) {
+            Some(test) => format!("test \"{test}\""),
+            None => format!("test#{number}"),
+        };
+        out += &shown(rest);
+    }
+    out
 }
 
 impl<'a> Table<'a> {
@@ -619,6 +636,13 @@ int helper(int x) { return kr_fn_first(x) + 1; }
         };
         vec![caller("ask", "ask"), caller("third", "ask"), caller("second", "third() }"),
             caller("first", "second() }"), caller("by_value", "first")]
+    }
+
+    #[test]
+    fn the_size_of_marks_is_theirs_alone() {
+        let code = format!("x = {}kr_fn_a({}kr_fn_b(y)); /* no mark */", mark(12), mark(3));
+        assert_eq!(size_of_marks(&code), mark(12).len() + mark(3).len());
+        assert_eq!(size_of_marks("s = \"/*@\";"), 0);
     }
 
     #[test]

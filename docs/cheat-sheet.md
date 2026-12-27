@@ -29,7 +29,7 @@ The language on one page. Every part links to its details.
 | `&[T]` | `xs[1..3]` | [Parts of Lists](ref-list-parts.md) |
 | `[K: V]` | `["a": 1]`, or `[:]` for an empty one | [Maps](ref-maps.md) |
 | `T?` | `none` or a value | [Optionals](ref-optionals.md) |
-| `fn(int) -> int` | The name of a function | [Function Types](ref-function-types.md) |
+| `fn(int) -> int` | The name of a function, or `\|x\| x + n` | [Function Types](ref-function-types.md), [Closures](ref-closures.md) |
 
 ## Your own types
 

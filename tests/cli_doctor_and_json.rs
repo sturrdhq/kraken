@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -118,9 +119,14 @@ fn the_version() {
 /// Runs `kraken doctor` with only the given folder in `PATH`, or with the usual one. The temporary files go
 /// into a folder of their own, which has to be empty again afterwards.
 fn doctor(path: Option<&Path>) -> Said {
+    doctor_at_home(path, &Folder::new())
+}
+
+/// Runs it with `home` as the home folder, where the cache is.
+fn doctor_at_home(path: Option<&Path>, home: &Folder) -> Said {
     let temporary = Folder::new();
     let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
-    command.arg("doctor").env("TMPDIR", &temporary.0);
+    command.arg("doctor").env("TMPDIR", &temporary.0).env("HOME", &home.0).env_remove("XDG_CACHE_HOME");
     if let Some(path) = path {
         command.env("PATH", path);
     }
@@ -160,6 +166,10 @@ Doctor found 1 problem.
 fn doctor_on_a_computer_with_everything() {
     let version = said(Command::new("clang").arg("--version")).out;
     let version = version.lines().next().expect("clang has a version");
+    let objective_c = match cfg!(target_os = "macos") {
+        true => "  ok  Objective-C: compiled and ran a `.m` file\n",
+        false => "",
+    };
     let said = doctor(None);
     assert_eq!(
         without_count(&said.out),
@@ -167,8 +177,9 @@ fn doctor_on_a_computer_with_everything() {
             "  ok  {}
   ok  clang: {version}
   ok  stdlib: N bundled modules
+  ok  cache: empty
   ok  smoke test: compiled and ran a test program
-
+{objective_c}
 All checks passed. Ready to build and run Kraken programs.
 ",
             shown_version()
@@ -181,6 +192,20 @@ All checks passed. Ready to build and run Kraken programs.
 }
 
 #[test]
+fn doctor_shows_how_large_the_cache_is() {
+    let home = Folder::new();
+    let line = |said: &Said| said.out.lines().find(|line| line.contains("cache")).map(str::to_string);
+    assert_eq!(line(&doctor_at_home(None, &home)).as_deref(), Some("  ok  cache: empty"));
+    assert_eq!(fs::read_dir(&home.0).expect("is still there").count(), 0, "it only looks");
+
+    let cache = home.0.join(".cache/kraken");
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(cache.join("shards")).expect("can be made");
+    fs::write(cache.join("shards/shard-1.o"), vec![0; 2_500_000]).expect("can be written");
+    let shown = format!("  ok  cache: 3 MB in {}", cache.display());
+    assert_eq!(line(&doctor_at_home(None, &home)), Some(shown));
+}
+
+#[test]
 fn doctor_without_clang() {
     let said = doctor(Some(&Folder::new().0));
     assert_eq!(
@@ -189,6 +214,7 @@ fn doctor_without_clang() {
             "  ok  {}
 fail  clang: not found in PATH
   ok  stdlib: N bundled modules
+  ok  cache: empty
 skip  smoke test: skipped because clang was not found
 {INSTALL}",
             shown_version()
@@ -225,6 +251,7 @@ fn doctor_with_a_clang_that_does_not_work() {
             "  ok  {}
 fail  clang: could not run clang --version (xcrun: error: invalid active developer path)
   ok  stdlib: N bundled modules
+  ok  cache: empty
 skip  smoke test: skipped because clang could not run
 {INSTALL}",
             shown_version()
@@ -275,6 +302,7 @@ fn doctor_when_the_test_program_goes_wrong() {
                 "  ok  {}
   ok  clang: clang version 18.1.3
   ok  stdlib: N bundled modules
+  ok  cache: empty
 fail  smoke test: {problem}
 {LINKING}",
                 shown_version()

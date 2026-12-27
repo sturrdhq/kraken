@@ -61,7 +61,7 @@ fn main() {
     h.text = str("another text")
     print(h.list[0])
 }
-//> cannot store a borrow of `p` into `p` itself
+//> cannot store a borrow of `h` into `h` itself
 
 === made_in_place
 struct F { list: &mut [&str], item: &str }
@@ -493,7 +493,7 @@ fn main() {
     let mut s = str("some text on the heap")
     go(A(list: &mut l, text: &mut s))
 }
-//> cannot store a borrow of `a` into `a` itself
+//> cannot mutably borrow `a.text` while it is borrowed
 
 === own_parts_by_value
 struct F { list: &mut [&str], item: &str }
@@ -513,7 +513,7 @@ fn main() {
     let mut s = str("some text on the heap")
     go(A(list: &mut l, text: &mut s))
 }
-//> cannot store a borrow of `a` into `a` itself
+//> cannot mutably borrow `a.text` while it is borrowed
 
 === pass_a_parameter_on
 struct F { list: &mut [&str], item: &str }
@@ -1134,7 +1134,7 @@ fn main() {
     let mut h = H(n: 0, r: &mut s)
     go(&mut h)
 }
-//> `mix` may store a borrow of `h` in `h`, which outlives `h`
+//> cannot mutably borrow `h.r` while it is borrowed
 
 === view_and_number_in_a_list
 struct H { n: int, r: &mut str }
@@ -1292,7 +1292,7 @@ fn main() {
     h.b.t.push_str(" that grows to be a lot longer than before")
     print(out[0])
 }
-//> cannot mutably borrow `h.b` while it is borrowed
+//> cannot use `h.b` while it is mutably borrowed
 
 === view_from_one_of_two_arguments
 struct K { t: str, n: int }
@@ -1693,7 +1693,7 @@ fn main() {
     if h.list.len() > 0 { print(h.list[0]) }
     if out.len() > 0 { print(out[0]) }
 }
-//> cannot store a borrow of `p` into `p` itself
+//> cannot store a borrow of `h` into `h` itself
 
 === closes_into_an_item_of_a_list
 struct Both {
@@ -2870,3 +2870,97 @@ fn main() {
     print(hs[0].a[0][0])
 }
 //> cannot store a borrow of `h` into `h` itself
+
+=== a_struct_is_lent_and_its_pointers_change_places
+struct P { t: &str, c: str }
+
+struct Two { a: &mut P, b: &mut P }
+
+fn turn(x: &mut Two from p, p: &mut P) { x.a = p }
+
+fn link(x: Two) { x.a.t = &x.b.c }
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut q = P(t: "q", c: str("the text of q, on the heap"))
+    let mut r = P(t: "r", c: str("the text of r, on the heap"))
+    let mut x = Two(a: &mut p, b: &mut q)
+    turn(&mut x, &mut r)
+    link(x)
+    q.c = str("another text that is long enough for the heap")
+    print(r.t)
+}
+//> cannot store a borrow of `r` into `r` itself
+
+=== a_struct_is_passed_on_twice_and_links_its_fields
+struct P { t: &str, c: str }
+
+struct Two { a: &mut P, b: &mut P }
+
+fn link(x: Two) { x.a.t = &x.b.c }
+
+fn moved(x: Two) {
+    let y = x
+    link(y)
+}
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut q = P(t: "q", c: str("the text of q, on the heap"))
+    moved(Two(a: &mut p, b: &mut q))
+    q.c = str("another text that is long enough for the heap")
+    print(p.t)
+}
+//> cannot mutate `q.c` while it is mutably borrowed
+
+=== two_fields_lent_again_and_linked
+struct P { t: &str, c: str }
+
+struct Two { a: &mut P, b: &mut P }
+
+fn look(x: &mut Two) { print(x.a.c, x.b.c) }
+
+fn link(x: Two) { x.a.t = &x.b.c }
+
+fn both(a: &mut P, b: &mut P) -> Two from a, b { return Two(a: a, b: b) }
+
+fn go(x: Two) {
+    let mut y = Two(a: &mut *x.a, b: &mut *x.b)
+    look(&mut y)
+    link(y)
+    x.b.c = str("another text that is long enough for the heap")
+    print(x.a.t)
+}
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut q = P(t: "q", c: str("the text of q, on the heap"))
+    go(Two(a: &mut p, b: &mut q))
+}
+//> cannot use `x.b` while it is mutably borrowed
+
+=== two_fields_lent_again_by_a_function_and_linked
+struct P { t: &str, c: str }
+
+struct Two { a: &mut P, b: &mut P }
+
+fn look(x: &mut Two) { print(x.a.c, x.b.c) }
+
+fn link(x: Two) { x.a.t = &x.b.c }
+
+fn both(a: &mut P, b: &mut P) -> Two from a, b { return Two(a: a, b: b) }
+
+fn go(x: Two) {
+    let mut y = both(&mut *x.a, &mut *x.b)
+    look(&mut y)
+    link(y)
+    x.b.c = str("another text that is long enough for the heap")
+    print(x.a.t)
+}
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut q = P(t: "q", c: str("the text of q, on the heap"))
+    go(Two(a: &mut p, b: &mut q))
+}
+//> cannot use `x.b` while it is mutably borrowed

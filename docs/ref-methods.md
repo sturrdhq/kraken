@@ -9,7 +9,7 @@ struct Counter {
     name: str
     count: int
 
-    fn new(name: &str) -> Counter { return Counter(name: str(name), count: 0) }
+    fn new(name: &str) -> Counter { return Counter(name: name, count: 0) }
 
     fn is_empty(&self) -> bool { return self.count == 0 }
 

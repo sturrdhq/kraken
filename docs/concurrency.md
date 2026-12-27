@@ -6,7 +6,7 @@ There is no `async` and no `await`. Any function can wait for a channel, a timer
 
 ## Start a task
 
-[`spawn1`](std-sync.md#spawn1) runs a function with one value in a new task. `spawn` takes no value, and `spawn2` and `spawn3` take two and three. For more, put them into a struct.
+[`spawn`](std-sync.md#spawn) runs a function or a [closure](ref-closures.md) in a new task. What a closure uses moves into the task, and numbers are copied.
 
 ```kraken
 import "std/sync"
@@ -14,7 +14,8 @@ import "std/sync"
 fn greet(name: str) { print(f"hello {name}") }
 
 fn main() {
-    sync.spawn1(greet, "Ada")
+    let name = str("Ada")
+    sync.spawn(|| greet(name))
     print(sync.wait_all(5000))
 }
 //> hello Ada
@@ -25,6 +26,8 @@ When `main` ends, the program ends, also if tasks still run. [`wait_all`](std-sy
 
 A task is light. By default, 16,384 can be alive at once, and another `spawn` waits until one of them ends. [`set_task_limit`](std-sync.md#set_task_limit) changes the number.
 
+`spawn1`, `spawn2` and `spawn3` do the same with a function and its values: `sync.spawn1(greet, "Ada")`. But they give no task to wait for, so they are for functions without a result.
+
 ## Get a result
 
 `spawn` gives a task. `wait` stops until its function has ended, and gives the result:
@@ -32,10 +35,11 @@ A task is light. By default, 16,384 can be alive at once, and another `spawn` wa
 ```kraken
 import "std/sync"
 
-fn load() -> int { return 40 }
+fn load(id: int) -> int { return id * 10 }
 
 fn main() {
-    let task = sync.spawn(load)
+    let id = 4
+    let task = sync.spawn(|| load(id))
     print("loading")
     print(task.wait() + 2)
 }
@@ -155,39 +159,35 @@ fn main() {
 
 ## Change the same value
 
-A [`Mutex`](std-sync.md#mutex-1) lets one task at a time change a value. You give it a function, and it is locked while that function runs. So nobody can forget to unlock it.
+A [`Mutex`](std-sync.md#mutex-1) lets one task at a time change a value. You give it a [closure](ref-closures.md#in-a-lock), and it is locked while that runs. So nobody can forget to unlock it.
 
 ```kraken
 import "std/sync"
-import Mutex from "std/sync"
 
 struct Stats { ok: int, failed: int }
 
-fn add(stats: &mut Stats, ok: bool) {
-    if ok { stats.ok += 1 } else { stats.failed += 1 }
-}
-
-fn summary(stats: &mut Stats) -> str { return f"{stats.ok} ok, {stats.failed} failed" }
-
-fn check(id: int, stats: Mutex[Stats]) { stats.update_with(id % 3 != 0, add) }
-
 fn main() {
     let stats = sync.mutex(Stats(ok: 0, failed: 0))
-    for id in 0..6 { sync.spawn2(check, id, stats.clone_handle()) }
+    for id in 0..6 {
+        let stats = stats.clone_handle()
+        sync.spawn(|| stats.update(|all| {
+            if id % 3 != 0 { all.ok += 1 } else { all.failed += 1 }
+        }))
+    }
 
     let _ = sync.wait_all(5000)
-    print(stats.with_lock(summary))
+    print(stats.with_lock(|all| f"{all.ok} ok, {all.failed} failed"))
 }
 //> 4 ok, 2 failed
 ```
 
 | Want to | Method |
 | :--- | :--- |
-| Change the value | [`update`](std-sync.md#mutexupdate), or [`update_with`](std-sync.md#mutexupdate_with) with one more argument |
-| Get something out of it | [`with_lock`](std-sync.md#mutexwith_lock), or [`with_lock_with`](std-sync.md#mutexwith_lock_with) |
+| Change the value | [`update`](std-sync.md#mutexupdate) |
+| Get something out of it | [`with_lock`](std-sync.md#mutexwith_lock) |
 | Put in another value | [`set`](std-sync.md#mutexset), or [`swap`](std-sync.md#mutexswap) to get the old one |
 
-Locking a mutex again inside its own function is a [panic](ref-panics.md). Keep these functions short, because other tasks wait for them.
+Locking a mutex again inside its own closure is a [panic](ref-panics.md). Keep these closures short, because other tasks wait for them.
 
 ## What a task may get
 

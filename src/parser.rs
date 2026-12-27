@@ -1625,7 +1625,7 @@ impl<'a> Parser<'a> {
             TokenKind::AmpAmp => {
                 let start = self.bump().span;
                 let mutable = self.eat(&TokenKind::Mut);
-                let inner = self.parse_type_non_optional(optional_result);
+                let inner = self.parse_type_behind_ref(optional_result);
                 inner.map(|inner| {
                     let span = start.merge(inner.span);
                     let first = TypeExpr {
@@ -1647,7 +1647,7 @@ impl<'a> Parser<'a> {
             TokenKind::Amp => {
                 let start = self.bump().span;
                 let mutable = self.eat(&TokenKind::Mut);
-                let inner = self.parse_type_non_optional(optional_result);
+                let inner = self.parse_type_behind_ref(optional_result);
                 inner.map(|inner| {
                     let span = start.merge(inner.span);
                     TypeExpr {
@@ -1736,6 +1736,16 @@ impl<'a> Parser<'a> {
         res
     }
 
+    /// The type after a `&`. A function there can be a closure: `&fn(int) -> bool`.
+    fn parse_type_behind_ref(&mut self, optional_result: bool) -> Result<TypeExpr, ()> {
+        let is_function = matches!(self.peek_kind(), TokenKind::Fn);
+        let mut ty = self.parse_type_non_optional(optional_result)?;
+        if is_function && let TypeKind::Fn(f) = &mut ty.kind {
+            f.is_closure = true;
+        }
+        Ok(ty)
+    }
+
     /// Parses `fn(int, &str) -> bool fails str`. Either all parameters have a name, or none.
     fn parse_fn_type(&mut self, optional_result: bool) -> Result<TypeExpr, ()> {
         let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
@@ -1808,6 +1818,7 @@ impl<'a> Parser<'a> {
                 return_from,
                 error_type,
                 error_from,
+                is_closure: false,
             })),
             span: start.merge(end),
         })
@@ -1939,46 +1950,81 @@ impl<'a> Parser<'a> {
             TokenKind::While => self.parse_while_stmt()?,
             TokenKind::For => self.parse_for_stmt()?,
             _ => {
-                let expr = self.parse_expr()?;
-                let expr_h = self.expr_height;
-                if let Some(op) = self.peek_assign_op() {
-                    if !is_assignable_place(&expr) {
-                        self.error("cannot assign to this expression", expr.span);
-                    }
-                    self.bump();
-                    self.skip_newlines();
-                    let value = self.parse_expr()?;
-                    let h = expr_h.max(self.expr_height) + 1;
-                    self.check_expr_height(h)?;
-                    self.expr_height = h;
-                    let span = expr.span.merge(value.span);
-                    Stmt {
-                        kind: StmtKind::Assign {
-                            target: expr,
-                            op,
-                            value,
-                        },
-                        span,
-                    }
-                } else {
-                    let h = expr_h + 1;
-                    self.check_expr_height(h)?;
-                    self.expr_height = h;
-                    let span = expr.span;
-                    let has_semi = self.eat(&TokenKind::Semicolon);
-                    return self.finish_stmt(
-                        Stmt {
-                            kind: StmtKind::Expr { expr, has_semi },
-                            span,
-                        },
-                        has_semi,
-                    );
+                let mut stmt = self.parse_expr_or_assign()?;
+                if let StmtKind::Expr { has_semi, .. } = &mut stmt.kind {
+                    *has_semi = self.eat(&TokenKind::Semicolon);
+                    let has_semi = *has_semi;
+                    return self.finish_stmt(stmt, has_semi);
                 }
+                stmt
             }
         };
 
         let has_semi = self.eat(&TokenKind::Semicolon);
         self.finish_stmt(stmt, has_semi)
+    }
+
+    /// Parses `total + 1` or `total += 1`, without anything that comes after it.
+    fn parse_expr_or_assign(&mut self) -> Result<Stmt, ()> {
+        let expr = self.parse_expr()?;
+        let mut height = self.expr_height;
+        let mut span = expr.span;
+        let kind = match self.peek_assign_op() {
+            Some(op) => {
+                if !is_assignable_place(&expr) {
+                    self.error("cannot assign to this expression", expr.span);
+                }
+                self.bump();
+                self.skip_newlines();
+                let value = self.parse_expr()?;
+                height = height.max(self.expr_height);
+                span = span.merge(value.span);
+                StmtKind::Assign { target: expr, op, value }
+            }
+            None => StmtKind::Expr { expr, has_semi: false },
+        };
+        self.expr_height = height + 1;
+        self.check_expr_height(self.expr_height)?;
+        Ok(Stmt { kind, span })
+    }
+
+    /// Parses `|x| x * 2`, `|a: int, b: int| { ... }` and `|| total += 1`.
+    fn parse_closure(&mut self) -> Result<Expr, ()> {
+        let start = self.peek().span;
+        let mut params = Vec::new();
+        if !self.eat(&TokenKind::PipePipe) {
+            self.bump();
+            while !matches!(self.peek_kind(), TokenKind::Pipe | TokenKind::Eof) {
+                let name = self.expect_ident("parameter name")?;
+                let ty = if self.eat(&TokenKind::Colon) { Some(self.parse_type()?) } else { None };
+                params.push(ClosureParam { name, ty });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Pipe, "`,` or `|`")?;
+        }
+        let arrow = self.peek().span;
+        if self.eat(&TokenKind::Arrow) {
+            let result = self.parse_type()?;
+            self.error_with_help(
+                "a closure has no written result",
+                arrow.merge(result.span),
+                "leave it out, because the body says what the closure gives",
+            );
+        }
+        let is_block = matches!(self.peek_kind(), TokenKind::LBrace);
+        let body = if is_block {
+            self.parse_block()?
+        } else {
+            let stmt = self.parse_expr_or_assign()?;
+            // With the place of its only statement, the checker would take one for the other: see `FnChecker::skip_spans`.
+            Block { span: start.merge(stmt.span), stmts: vec![stmt] }
+        };
+        self.expr_height += 1;
+        self.check_expr_height(self.expr_height)?;
+        let span = start.merge(body.span);
+        Ok(Expr { kind: ExprKind::Closure(Box::new(Closure { params, body, is_block, taken: Vec::new() })), span })
     }
 
     fn finish_stmt(&mut self, stmt: Stmt, already_saw_semi: bool) -> Result<Stmt, ()> {
@@ -2513,6 +2559,7 @@ impl<'a> Parser<'a> {
                 expr.span = start.merge(end);
                 Ok(expr)
             }
+            TokenKind::Pipe | TokenKind::PipePipe => self.parse_closure(),
             TokenKind::FStart => self.parse_format(),
             TokenKind::LBracket => self.parse_list_or_map(),
             TokenKind::If => self.parse_if_expr(),
@@ -4151,6 +4198,9 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             ("let r = 1..;", "expected expression, found `;`"),
             ("for i in 1.. { print(i) }", "expected `{`, found `}`"),
             ("let r = [1..];", "expected `,` or `]`, found `..`"),
+            ("go(|x| -> int { return x })", "a closure has no written result"),
+            ("go(|x, 1| x)", "expected parameter name, found integer literal"),
+            ("go(|x x)", "expected `,` or `|`, found `x`"),
         ];
         for (body, want) in refused {
             assert_eq!(first_error(&format!("fn main() {{ {body} }}")), want, "{body}");

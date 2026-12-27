@@ -2090,7 +2090,7 @@ KR_UNUSED static void kr_spawn_os(void (*run)(void* args), const void* args, siz
 }
 
 /* How many tasks there can be at once, without those that have ended. */
-KR_UNUSED static void kr_tasks_limit(size_t most) {
+KR_UNUSED KR_KEEPS_CALLER static void kr_tasks_limit(size_t most) {
     if (most == 0) kr_panic("the limit has to allow at least one task");
     kr_tasks_lock();
     atomic_store(&kr_tasks.most, most);
@@ -2105,7 +2105,7 @@ KR_UNUSED static void kr_tasks_limit(size_t most) {
 
 /* Waits until every task has ended, also those of `spawn_os`. Returns false if that took
  * too long. */
-KR_UNUSED static bool kr_tasks_wait(int64_t timeout_ms) {
+KR_UNUSED KR_KEEPS_CALLER static bool kr_tasks_wait(int64_t timeout_ms) {
     if (kr_task_here() != NULL || *kr_os_task_place()) {
         kr_panic("a task cannot wait until every task has ended");
     }

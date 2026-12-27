@@ -40,6 +40,21 @@ pub struct Settings {
     pub include: Vec<PathBuf>,
     /// Folders with libraries.
     pub folders: Vec<PathBuf>,
+    /// The names of frameworks, such as `Cocoa`.
+    pub frameworks: Vec<String>,
+    /// The error for each part that only a Mac can build.
+    pub only_on_a_mac: Vec<Diagnostic>,
+}
+
+/// For every Objective-C file. With modules, clang writes into the object file which frameworks it uses, and the
+/// linker takes them from there. So they don't have to be in `frameworks`.
+const OBJECTIVE_C: &[&str] = &["-fobjc-arc", "-fmodules"];
+
+/// For the linker. It has what clang calls for `@autoreleasepool` and for each object, also without a framework.
+const LINK_OBJECTIVE_C: &str = "-lobjc";
+
+pub fn is_objective_c(source: &Path) -> bool {
+    source.extension().is_some_and(|end| end == "m")
 }
 
 /// What the linker needs for the C parts of a program.
@@ -95,6 +110,9 @@ pub fn build(project: &Project, registry: &TypeRegistry, module: &IrModule, rele
     }
     let top = &project.files[0].path;
     let settings = match manifest::root_of(top).map(manifest::load) {
+        Some(Ok(Manifest { c, root, .. })) if !cfg!(target_os = "macos") && !c.only_on_a_mac.is_empty() => {
+            return Err(Problem::InManifest(manifest::only_on_a_mac(root, c.only_on_a_mac)));
+        }
         Some(Ok(Manifest { c, .. })) => c,
         Some(Err(problem)) => return Err(Problem::InManifest(problem)),
         None => Settings::default(),
@@ -173,16 +191,34 @@ fn build_source(source: &Path, settings: &Settings, release: bool) -> Result<Pat
     let mut flags = flags(settings, None);
     let level: &[&str] = if release { &["-O2"] } else { &["-O0", "-g"] };
     let apart = if release { APART } else { &[] };
-    flags.extend(level.iter().chain(apart).map(|flag| flag.to_string()));
+    let language = if is_objective_c(source) { OBJECTIVE_C } else { &[] };
+    flags.extend(level.iter().chain(apart).chain(language).map(|flag| flag.to_string()));
     let shown = source.display().to_string();
     let object = Object::new(&flags, &shown)?;
     if let Some(path) = object.find() {
         return Ok(path);
     }
     object.make(&flags, source)?.map_err(|errors| {
-        let message = format!("could not build the C file `{shown}`:\n{}", errors.trim_end());
+        let language = if is_objective_c(source) { "Objective-C" } else { "C" };
+        let message = format!("could not build the {language} file `{shown}`:\n{}", errors.trim_end());
         Problem::Other(Failure::new("c-source", message).in_file(&shown))
     })
+}
+
+/// Compiles a small Objective-C program in this folder and runs it, to see whether this computer can do that.
+pub fn try_objective_c(folder: &Path) -> Result<(), String> {
+    let [source, program] = ["try.m", "try"].map(|name| folder.join(name));
+    let text = "#import <Foundation/Foundation.h>\nint main(void) { @autoreleasepool { return @\"Kraken\".length != 6; } }\n";
+    fs::write(&source, text).map_err(|err| not_written(&source, &err))?;
+    let mut clang = Command::new("clang");
+    clang.args(flags(&Settings::default(), None)).args(OBJECTIVE_C).arg(&source).args([LINK_OBJECTIVE_C, "-o"]).arg(&program);
+    let run = |command: &mut Command| {
+        let out = command.output().map_err(|err| err.to_string())?;
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() { Ok(()) } else { Err(if said.trim().is_empty() { out.status.to_string() } else { said }) }
+    };
+    run(&mut clang)?;
+    run(&mut Command::new(&program))
 }
 
 /// How long before clang started a file must have changed last. Some systems only write down every other second.
@@ -267,6 +303,7 @@ impl Object {
             clean_up();
             not_written(&self.start, &err)
         })?;
+        cache::wrote(&path);
         Ok(Ok(path))
     }
 
@@ -319,6 +356,12 @@ impl CParts {
             command.arg("-L").arg(folder);
         }
         command.args(self.settings.link.iter().map(|name| format!("-l{name}")));
+        for name in &self.settings.frameworks {
+            command.args(["-framework", name]);
+        }
+        if self.settings.sources.iter().any(|source| is_objective_c(source)) {
+            command.arg(LINK_OBJECTIVE_C);
+        }
     }
 
     /// The error for a linker that didn't find something of C. Nothing if it is about something else.
@@ -332,19 +375,53 @@ impl CParts {
             let help = "install it, or add the folder that it is in to `folders` in `[c]` inside `kraken.toml`";
             return Some(Failure::new("c-link", format!("the C library `{name}` wasn't found")).with_help(help));
         }
+        let no_framework = |name: &str| has(&[format!("framework '{name}' not found"), format!("framework not found {name}\n")]);
+        if let Some(name) = self.settings.frameworks.iter().find(|name| no_framework(name)) {
+            let help = "check its name: a framework of macOS is called like its folder in /System/Library/Frameworks";
+            return Some(Failure::new("c-link", format!("the framework `{name}` wasn't found")).with_help(help));
+        }
         let is_undefined = |name: &str| {
             has(&[format!("\"_{name}\", referenced"), format!("`{name}'"), format!("undefined symbol: {name}\n")])
         };
         let missing: Vec<&(String, String)> = self.functions.iter().filter(|(name, _)| is_undefined(name)).collect();
-        let (_, header) = missing.first()?;
+        let Some((_, header)) = missing.first() else {
+            return self.explain_undefined(message);
+        };
         let names: Vec<String> = missing.iter().map(|(name, _)| format!("`{name}`")).collect();
         let message = match &names[..] {
             [name] => format!("the code of the C function {name} wasn't found, only its declaration in \"{header}\""),
             _ => format!("the code of these C functions wasn't found, only their declarations: {}", names.join(", ")),
         };
-        let help = "add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`";
+        let framework = header.split_once('/').map(|(framework, _)| framework).filter(|name| is_framework(name));
+        let help = match framework {
+            Some(name) => format!("add its framework to `kraken.toml`: `frameworks = [\"{name}\"]` in `[c]`"),
+            None => "add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`".to_string(),
+        };
         Some(Failure::new("c-link", message).with_help(help))
     }
+
+    /// The error for something that only the C files of the project use.
+    fn explain_undefined(&self, message: &str) -> Option<Failure> {
+        let has = |forms: &[&str]| forms.iter().any(|form| message.contains(form));
+        let is_undefined = has(&["Undefined symbols for architecture", "undefined reference to ", "undefined symbol: "]);
+        // The functions of Kraken itself.
+        let is_own = has(&["\"_kr_", "undefined reference to `kr_", "undefined symbol: kr_"]);
+        if !is_undefined || is_own || self.settings.sources.is_empty() {
+            return None;
+        }
+        let help = if cfg!(target_os = "macos") {
+            "add its library to `link`, its framework to `frameworks`, or its `.c` or `.m` file to `sources`, in `[c]` inside `kraken.toml`"
+        } else {
+            "add its library to `link`, or its C file to `sources`, in `[c]` inside `kraken.toml`"
+        };
+        let said = message.trim_start_matches("`clang` failed:\n").trim_end();
+        Some(Failure::new("c-link", format!("something that the C code uses wasn't found:\n{said}")).with_help(help))
+    }
+}
+
+/// Whether macOS has a framework with this name.
+fn is_framework(name: &str) -> bool {
+    cfg!(target_os = "macos") && Path::new("/System/Library/Frameworks").join(format!("{name}.framework")).is_dir()
 }
 
 /// The first folder with this header where clang doesn't look by itself.

@@ -30,18 +30,12 @@ fn main() {
 //> true Ada Alan Grace 1
 ```
 
-To sort by something else, give [`sort_by`](#sort_by) a function that says if one item comes before another:
+To sort by something else, a list has its own [`sort_by`](ref-lists.md#sort_by). It takes a [closure](ref-closures.md) that says if one item comes before another:
 
 ```kraken
-import sort_by from "std/collections"
-
 struct Person {
     name: str
     age: int
-}
-
-fn older(a: &Person, b: &Person) -> bool {
-    return a.age > b.age
 }
 
 fn main() {
@@ -50,7 +44,7 @@ fn main() {
         Person(name: "Grace", age: 85),
         Person(name: "Ken", age: 85),
     ]
-    sort_by(&mut people, older)
+    people.sort_by(|a, b| a.age > b.age)
     print(people[0].name, people[1].name, people[2].name)
 }
 //> Grace Ken Ada

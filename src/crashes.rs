@@ -4,7 +4,7 @@
 //! closed on the way out. For that, a value needs a guard in the C code, but only if something can crash
 //! while the value is there. This file finds these values, so that all others cost nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
@@ -25,6 +25,38 @@ pub struct Guard {
     pub parts: Option<Vec<DropPart>>,
 }
 
+impl Guard {
+    /// The flags that say which parts are moved away already.
+    pub fn gone(&self) -> BTreeSet<LocalId> {
+        self.parts.iter().flatten().flat_map(|part| &part.unless).copied().collect()
+    }
+
+    /// The flags that it reads after a crash. In a function that never ends, no other code may read them.
+    pub fn flags(&self) -> impl Iterator<Item = LocalId> {
+        self.gone().into_iter().chain([self.flag])
+    }
+}
+
+/// The values in `f` that change in place, like a list that grows. All others are only set as a whole.
+pub fn changed_in_place(f: &IrFunction) -> HashSet<LocalId> {
+    let place = |inst: &IrInst| match inst {
+        IrInst::StorePlace { place, .. }
+        | IrInst::AddrOf { place, mutable: true, .. }
+        | IrInst::UnwrapSomeRef { place, mutable: true, .. }
+        | IrInst::TakeOptional { place, .. }
+        | IrInst::ListPush { list: place, .. }
+        | IrInst::ListPop { list: place, .. }
+        | IrInst::ListChange { list: place, .. }
+        | IrInst::ListSwap { list: place, .. }
+        | IrInst::Reserve { object: place, .. }
+        | IrInst::ArraySwap { arr: place, .. }
+        | IrInst::MapSet { map: place, .. }
+        | IrInst::MapRemove { map: place, .. } => place.path_in_local().map(|(local, _)| local),
+        _ => None,
+    };
+    f.blocks.iter().flat_map(|block| &block.insts).filter_map(place).collect()
+}
+
 pub struct Crashes<'a> {
     registry: &'a TypeRegistry,
     check_overflow: bool,
@@ -41,6 +73,9 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
             || template.starts_with("std/sync::catch_panic")
             || in_net && [".park", ".park_with", ".park_writing_with"].iter().any(|end| template.ends_with(end))
     };
+    if module.functions.iter().any(|f| f.starts.is_some()) {
+        return true;
+    }
     let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));
     functions.flat_map(|f| &f.blocks).flat_map(|block| &block.insts).any(|inst| match inst {
         IrInst::Call { callee: IrCallee::Function(name), .. } | IrInst::Const { value: IrConst::Function(name), .. } => starts(name),
@@ -53,14 +88,16 @@ fn template_of<'a>(registry: &'a TypeRegistry, name: &'a str) -> &'a str {
     registry.written_from.get(name).map_or(name, String::as_str)
 }
 
-fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
+/// Whether a function is in a module of the standard library that is written in C.
+pub fn is_in_c(registry: &TypeRegistry, name: &str) -> bool {
     let module = module_of(template_of(registry, name)).strip_prefix("std/");
     module.is_some_and(|module| IN_C.contains(&module))
 }
 
 impl<'a> Crashes<'a> {
     pub fn new(module: &'a IrModule, registry: &'a TypeRegistry, check_overflow: bool) -> Self {
-        let functions = module.functions.iter().filter(|f| !is_in_c(registry, &f.name));
+        // Starting a task is C code as well, and what crashes in the task doesn't crash here.
+        let functions = module.functions.iter().filter(|f| !is_in_c(registry, &f.name) && f.starts.is_none());
         // A mistake in a C function isn't a crash that anything could be done about.
         let in_c = registry.c_functions.iter().map(String::as_str);
         let calm = functions.map(|f| f.name.as_str()).chain(in_c).collect();
@@ -71,8 +108,8 @@ impl<'a> Crashes<'a> {
         for f in module.functions.iter().filter(|f| found.calm.contains(f.name.as_str())) {
             for inst in f.blocks.iter().flat_map(|block| &block.insts) {
                 match inst {
-                    IrInst::Call { callee: IrCallee::Function(name), .. } if found.calm.contains(name.as_str()) => {
-                        callers.entry(name).or_default().push(&f.name);
+                    IrInst::Call { callee, .. } if callee.function().is_some_and(|name| found.calm.contains(name)) => {
+                        callers.entry(callee.function().unwrap()).or_default().push(&f.name);
                     }
                     IrInst::AddFormat { parts, .. } => {
                         for name in found.strings_called(parts) {
@@ -179,11 +216,8 @@ impl<'a> Crashes<'a> {
         let ty = |local: &LocalId| &f.locals[*local].ty;
         let own_equals = |ty: &Type| self.registry.compares_by_equals(ty);
         match inst {
-            IrInst::Call { callee, .. } => match callee {
-                IrCallee::Function(name) => !self.calm.contains(name.as_str()),
-                IrCallee::Value(_) => true,
-                IrCallee::Text(_) => false,
-            },
+            IrInst::Call { callee: IrCallee::Text(_), .. } => false,
+            IrInst::Call { callee, .. } => callee.function().is_none_or(|name| !self.calm.contains(name)),
             IrInst::AssertFail { .. }
             | IrInst::NullFail { .. }
             | IrInst::Clamp { .. }
@@ -238,6 +272,8 @@ impl<'a> Crashes<'a> {
             | IrInst::UnwrapOk { .. }
             | IrInst::UnwrapErr { .. }
             | IrInst::ListNew { .. }
+            | IrInst::MakeClosure { .. }
+            | IrInst::KeepClosure { .. }
             | IrInst::ListConst { .. }
             | IrInst::ListInit { .. }
             | IrInst::ListLen { .. }
@@ -288,7 +324,7 @@ fn is_checked(place: &IrPlace) -> bool {
     }
 }
 
-fn targets(term: &IrTerm) -> Vec<BlockId> {
+pub fn targets(term: &IrTerm) -> Vec<BlockId> {
     match term {
         IrTerm::Jump(next) => vec![*next],
         IrTerm::Branch { then_bb, else_bb, .. } | IrTerm::BranchLikely { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],

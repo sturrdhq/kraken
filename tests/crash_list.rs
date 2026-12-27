@@ -202,6 +202,196 @@ fn a_test_and_another_file_have_their_names() {
     }
 }
 
+/// A closure in a test has the name of the test, wherever that is in its own name.
+#[test]
+fn closures_in_a_test_have_its_name() {
+    let folder = Folder::new();
+    let program = r#"import "std/sync"
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { @f@f(x) } }
+fn main() {}
+test "one" {}
+test "a::b, test#0" {
+    let xs = [5]
+    @catch@sync.catch_panic(|| @caught@pick(&xs, 1))
+    let task = sync.spawn(|| @task@pick(&[1, 2], 2))
+    print(sync.wait_all(10000))
+    @each@each(&xs, |x| { print(@inner@pick(&xs, x)) })
+}
+"#;
+    let wanted = r#"index 1, len 1
+  --> @index@
+     in pick
+     called by closure 1 in test "a::b, test#0" at @caught@
+     called by test "a::b, test#0" at @catch@
+index 2, len 2
+  --> @index@
+     in pick
+     called by task 1 in test "a::b, test#0" at @task@
+index 5, len 1
+  --> @index@
+     in pick
+     called by closure 2 in test "a::b, test#0" at @inner@
+     called by each for closure 2 in test "a::b, test#0" at @f@
+     called by test "a::b, test#0" at @each@
+"#;
+    let (program, wanted) = with_places(program, wanted);
+    folder.write("main.kr", &program);
+    for mode in MODES {
+        let (out, err) = folder.kraken(&folder.0.join("cache"), &["test", mode, "main.kr"]);
+        let lines = |text: &str| text.lines().map(|line| line.trim().to_string()).collect::<Vec<_>>().join("\n");
+        let shown = lines(&(out + &err)).replace("kraken panic: list index out of bounds: ", "");
+        assert!(shown.contains(&lines(&wanted)), "{mode}: {shown}");
+    }
+}
+
+/// A closure that is kept can be called anywhere, and closes what it owns with its last copy.
+#[test]
+fn closures_that_are_kept_are_in_the_list() {
+    let program = r#"import "std/sync"
+
+struct Note {
+    items: [int],
+    pub auto fn close(self) { print(self.items[@close@7]) }
+}
+struct Button { name: str, pressed: fn(int) -> int }
+
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn picker(xs: [int]) -> (fn(int) -> int) { return |i| @pick@pick(&xs, i) }
+fn press(b: &Button, n: int) -> int { return @pressed@b.pressed(n) + 1 }
+fn field(b: Button) -> int { return @press@press(&b, 5) }
+fn variable(n: int) -> int {
+    let f = picker([1, 2, 3])
+    return @f@f(n)
+}
+fn closes(n: int) -> int {
+    let note = Note(items: [n])
+    let f = || note.items.len() as int
+    return f()
+}
+
+fn main() {
+    let b = Button(name: "a", pressed: picker([1]))
+    print(@one@sync.catch_panic(field, b).is_some())
+    print(@two@sync.catch_panic(variable, 6).is_some())
+    print(@three@sync.catch_panic(closes, 1).is_some())
+}
+"#;
+    let wanted = "kraken panic: list index out of bounds: index 5, len 1
+  --> @index@
+     in pick
+     called by closure 1 in picker at @pick@
+     called by press at @pressed@
+     called by field at @press@
+     called by main at @one@
+kraken panic: list index out of bounds: index 6, len 3
+  --> @index@
+     in pick
+     called by closure 1 in picker at @pick@
+     called by variable at @f@
+     called by main at @two@
+kraken panic: list index out of bounds: index 7, len 1
+  --> @close@
+     in Note.close
+     called by closes
+     called by main at @three@
+";
+    check(program, wanted);
+}
+
+/// The body of a closure is a function too. What starts the task or catches the crash is not in the list.
+#[test]
+fn closures_of_tasks_and_of_catch_panic_are_in_the_list() {
+    let program = r#"import "std/sync"
+
+struct Note {
+    items: [int],
+    pub auto fn close(self) { print(self.items[@close@7]) }
+}
+
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i * 2] }
+fn half(xs: &[int], n: int) -> int {
+    let got = @pick@pick(xs, n)
+    return got / 2
+}
+fn may(xs: &[int], n: int) -> int fails str {
+    if n > 100 { fail "too large" }
+    return @half@half(xs, n) + 1
+}
+fn each(xs: &[int], f: &mut fn(int)) { for x in xs { @f@f(x) } }
+
+fn main() {
+    let xs = [1, 2, 3]
+    let n = 4
+    let first = xs.copy()
+    sync.spawn(|| @task@half(&first, n) + 1)
+    print(sync.wait_all(10000))
+    let second = xs.copy()
+    sync.spawn_os(|| {
+        let more = @thread@half(&second, n + 1)
+        print(more)
+    })
+    print(sync.wait_all(10000))
+    let third = xs.copy()
+    let failing = sync.spawn(|| try @fails@may(&third, n + 2))
+    print(sync.wait_all(10000))
+    print(@caught@sync.catch_panic(|| @in_caught@half(&xs, n + 3)).is_some())
+    let gone = xs.copy()
+    print(@given@sync.catch_panic(|| {
+        let mine = gone
+        @in_given@half(&mine, n + 4)
+    }).is_some())
+    print(@nested@sync.catch_panic(|| {
+        @each@each(&xs, |x| {
+            print(@in_each@half(&xs, x + 8))
+        })
+    }))
+    print(@waits@sync.catch_panic(|| {
+        let mine = [1, 2]
+        sync.spawn(|| @waited@half(&mine, 10)).@wait@wait()
+    }).is_some())
+    // A crash in a `close` that runs by itself ends the program.
+    let note = Note(items: [n])
+    sync.spawn(|| {
+        let mine = note
+        print(mine.items[0])
+    })
+    print(sync.wait_all(10000))
+}
+"#;
+    let from_half = |index: usize, len: usize| {
+        let place = "  --> @index@\n     in pick\n     called by half at @pick@\n";
+        format!("kraken panic: list index out of bounds: index {index}, len {len}\n{place}")
+    };
+    let wanted = [
+        from_half(8, 3) + "     called by task 1 in main at @task@\n",
+        from_half(10, 3) + "     called by task 2 in main at @thread@\n",
+        from_half(12, 3) + "     called by may at @half@\n     called by task 3 in main at @fails@\n",
+        from_half(14, 3) + "     called by closure 1 in main at @in_caught@\n     called by main at @caught@\n",
+        from_half(16, 3) + "     called by closure 2 in main at @in_given@\n     called by main at @given@\n",
+        from_half(18, 3)
+            + "     called by closure 1 in closure 3 in main at @in_each@
+     called by each for closure 1 in closure 3 in main at @f@
+     called by closure 3 in main at @each@
+     called by main at @nested@
+",
+        from_half(20, 2)
+            + "     called by task 1 in closure 4 in main at @waited@
+kraken panic: the task that this waits for has crashed
+  --> @wait@
+     in closure 4 in main
+     called by main at @waits@
+",
+        "kraken panic: list index out of bounds: index 7, len 1
+  --> @close@
+     in Note.close
+     called by task 4 in main
+"
+        .to_string(),
+    ];
+    check(program, &wanted.concat());
+}
+
 /// 200 calls of two functions that call each other. In the middle, they are only counted.
 #[test]
 fn a_long_list_is_cut_in_the_middle() {
@@ -310,9 +500,19 @@ fn main() {
   --> @index@
      in change
      called by add at @change@
+     called by closure 1 of add in job
+     called by std/sync.Mutex[i64].with_lock[i64] for closure 1 of add in job
      called by job at @lock@
 ";
-    check(program, wanted);
+    let folder = Folder::new();
+    let (program, wanted) = with_places(program, wanted);
+    folder.write("main.kr", &program);
+    for mode in MODES {
+        let err = folder.run(mode, "main.kr");
+        // The line in the library doesn't matter here.
+        let lines = err.lines().map(|line| line.split(" at std/sync/").next().unwrap_or(line));
+        assert_eq!(lines.map(|line| format!("{line}\n")).collect::<String>(), wanted, "{mode}");
+    }
 }
 
 /// Many tasks crash on several threads. The lines of a message stay together.
@@ -565,4 +765,77 @@ fn a_folder_can_have_a_comma_in_its_name() {
         let wanted = "kraken panic: list index out of bounds: index 2, len 2\n  --> main.kr:3:14\n     in main\n";
         assert_eq!(err, wanted, "{mode}");
     }
+}
+
+/// A function written in C has no place of its own, so the message has the one of the call. In release, the C compiler
+/// would turn the last call of a function into a jump, and then the place would be in the function around it.
+#[test]
+fn a_crash_in_c_code_has_its_place_as_the_last_call_too() {
+    let program = r#"import "std/sync"
+
+fn pick(xs: &[int], i: int) -> int { return xs[@index@i] }
+fn bad() -> int { return @pick@pick(&[1], 7) }
+fn in_function(n: int) -> int {
+    let task = sync.spawn(bad)
+    return task.@function@wait()
+}
+fn ask(f: &fn(sync.Task[int]) -> int) -> int { return @f@f(sync.spawn(bad)) + 1 }
+fn in_closure(n: int) -> int { return @ask@ask(|task| task.@closure@wait()) + n }
+fn in_task() -> int {
+    let task = sync.spawn(bad)
+    return task.@task@wait()
+}
+fn every(n: int) -> bool { return @every@sync.wait_all(n) }
+fn wait_for_all() { @all@every(5) }
+fn limit(n: usize) { @limit@sync.set_task_limit(n) }
+
+fn main() {
+    print(@one@sync.catch_panic(in_function, 1))
+    print(@two@sync.catch_panic(in_closure, 1))
+    sync.spawn(in_task)
+    print(sync.wait_all(10000))
+    sync.spawn(wait_for_all)
+    print(sync.wait_all(10000))
+    print(@three@sync.catch_panic(limit, 0))
+    more()
+}
+"#;
+    let bad = "kraken panic: list index out of bounds: index 7, len 1
+  --> @index@
+     in pick
+     called by bad at @pick@
+kraken panic: the task that this waits for has crashed
+";
+    let wanted = [
+        bad,
+        "  --> @function@
+     in in_function
+     called by main at @one@
+",
+        bad,
+        "  --> @closure@
+     in closure 1 in in_closure
+     called by ask for closure 1 in in_closure at @f@
+     called by in_closure at @ask@
+     called by main at @two@
+",
+        bad,
+        "  --> @task@
+     in in_task
+kraken panic: a task cannot wait until every task has ended
+  --> @every@
+     in every
+     called by wait_for_all at @all@
+kraken panic: the limit has to allow at least one task
+  --> @limit@
+     in limit
+     called by main at @three@
+",
+    ]
+    .concat();
+    check(&format!("{program}fn more() {{}}\n"), &wanted);
+    // Such a program is split into several files in C.
+    let many: String = (0..70).map(|i| format!("fn more_{i}(n: int) -> int {{ return [n, {i}][n] }}\n")).collect();
+    let calls: String = (0..70).map(|i| format!("    print(more_{i}(1))\n")).collect();
+    check(&format!("{program}{many}fn more() {{\n{calls}}}\n"), &wanted);
 }

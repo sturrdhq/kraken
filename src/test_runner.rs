@@ -109,6 +109,8 @@ pub fn run(args: &[String]) {
             continue;
         }
         unused::remove_unused_std(&mut module, &registry);
+        crate::closures_here::keep_here(&mut module, &registry);
+        crate::closure_versions::write_out(&mut module);
 
         let check_overflow = !opts.release;
         let c_parts = match c_code::build(&project, &registry, &module, opts.release) {
