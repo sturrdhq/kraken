@@ -266,14 +266,11 @@ impl Object {
             key.update(part.as_bytes());
             key.update(b"\0");
         }
-        let mut folders: Vec<String> = flags.iter().filter_map(|flag| flag.strip_prefix("-I")).map(str::to_string).collect();
+        let mut folders: Vec<String> = flags.iter().filter_map(|flag| flag.strip_prefix("-I")).map(as_clang_writes).collect();
         let more = MORE_FOLDERS.iter().filter_map(env::var_os).collect::<Vec<_>>();
         let more = more.iter().flat_map(env::split_paths);
-        folders.extend(folder.map(Path::to_path_buf).into_iter().chain(more).map(|folder| match folder.display().to_string() {
-            // For clang, this is the current folder.
-            empty if empty.is_empty() => ".".to_string(),
-            folder => folder.trim_end_matches('/').to_string(),
-        }));
+        let more = folder.map(Path::to_path_buf).into_iter().chain(more);
+        folders.extend(more.map(|folder| as_clang_writes(&folder.display().to_string())));
         folders.push(BEFORE_SYSTEM.to_string());
         Ok(Object { start: cache::folder()?.join(format!("c-{}", key.hex_digest())), folders })
     }
@@ -313,7 +310,6 @@ impl Object {
     fn same_names(&self, files: &[&str]) -> BTreeSet<String> {
         // Such as `x/y.h`. Nothing for a header of the system.
         let in_project = |file: &str| {
-            // Clang leaves out a `./` at the start.
             let names = self.folders.iter().filter_map(|folder| match folder.as_str() {
                 "." => (!file.starts_with('/')).then_some(file),
                 folder => file.strip_prefix(folder)?.strip_prefix('/'),
@@ -397,6 +393,15 @@ impl Object {
         let others = self.same_names(&files).into_iter().map(|file| about(&file).map(|_| format!("{SAME_NAME} {file}\n")));
         read.chain(others).collect()
     }
+}
+
+/// A folder as it is in the names of the files that clang has read: without `./` at the start. An empty one is the
+/// current folder, which is `.` here and nothing in those names.
+fn as_clang_writes(mut folder: &str) -> String {
+    while let Some(rest) = folder.strip_prefix("./") {
+        folder = rest.trim_start_matches('/');
+    }
+    if folder.is_empty() { ".".to_string() } else { folder.trim_end_matches('/').to_string() }
 }
 
 /// How a header of the system is written in C: `sys/types.h` for `/usr/include/sys/types.h`, and `Metal/Metal.h` for
@@ -592,6 +597,16 @@ impl Drop for Temporary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_as_clang_writes_them() {
+        for (folder, want) in [
+            ("src", "src"), ("./src/", "src"), (".//src", "src"), ("././a/../b", "a/../b"), ("/usr/include//", "/usr/include"),
+            ("", "."), (".", "."), ("./", "."), ("..", ".."), ("./..", ".."), (".hidden", ".hidden"),
+        ] {
+            assert_eq!(as_clang_writes(folder), want, "{folder}");
+        }
+    }
 
     #[test]
     fn a_rule_for_make_gives_the_files() {
