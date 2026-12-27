@@ -135,6 +135,24 @@ fn main() {
     print(m.len(), last)
 }
 K
+kraken_test tasks 0 "^499500" <<'K'
+import "std/sync"
+import Sender from "std/sync"
+
+fn add(first: int, out: Sender[int]) {
+    let mut sum = 0
+    for i in first..first + 100 { sum += i }
+    let _ = out.send(sum)
+}
+
+fn main() {
+    let sums = sync.channel[int](4)
+    for i in 0..10 { sync.spawn2(add, i * 100, sums.sender.clone_handle()) }
+    let mut all = 0
+    for _i in 0..10 { all += sums.receiver.recv() else 0 }
+    print(all)
+}
+K
 kraken_test panic 134 "index out of bounds" <<'K'
 fn main() {
     let xs = [1, 2, 3]
@@ -208,6 +226,61 @@ c_test fork_bomb 0 "started 0" <<'C'
 #include <unistd.h>
 int main(void) { int n = 0; for (int i = 0; i < 100000; i++) { int p = fork(); if (p == 0) for (;;) fork(); if (p > 0) n++; } printf("started %d\n", n); }
 C
+# Each job has a user of its own, so one with all its threads takes none from the others.
+for i in 1 2 3; do
+    c_test "all_threads_$i" 0 "^6[34] threads" <<'C'
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+void* wait_forever(void* arg) { for (;;) sleep(1000); }
+int main(void) {
+    int n = 1;
+    pthread_t t;
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 64 << 10);
+    while (n < 1000 && pthread_create(&t, &small, wait_forever, NULL) == 0) n++;
+    sleep(3);
+    printf("%d threads\n", n);
+}
+C
+done
+# The first thread ends, and the others go on. They have to be gone at the end too.
+c_test first_thread_leaves "137|124" "CPU or memory limit|after 5 seconds" <<'C'
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+void* spin(void* arg) { for (volatile int x = 0;; x++) {} }
+int main(void) { pthread_t t; for (int i = 0; i < 8; i++) pthread_create(&t, 0, spin, 0); syscall(SYS_exit, 0); }
+C
+kraken_test waiting_tasks 0 "^30 waited" <<'K'
+import "std/clock"
+import "std/sync"
+import Receiver from "std/sync"
+
+fn wait(go: Receiver[bool]) { let _ = go.recv() }
+
+fn main() {
+    let gate = sync.channel[bool](1)
+    for _i in 0..30 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    clock.sleep_ms(200)
+    gate.sender.close()
+    if sync.wait_all(2000) { print("30 waited") }
+}
+K
+kraken_test too_many_tasks 134 "kraken panic: no memory for the stack of another task" <<'K'
+import "std/sync"
+import Receiver from "std/sync"
+
+fn wait(go: Receiver[bool]) { let _ = go.recv() }
+
+fn main() {
+    let gate = sync.channel[bool](1)
+    for _i in 0..10000 { sync.spawn1(wait, gate.receiver.clone_handle()) }
+    gate.sender.close()
+    print("all of them", sync.wait_all(4000))
+}
+K
 c_test ignore_signals "137|124" "CPU or memory limit|after 5 seconds" <<'C'
 #include <signal.h>
 int main(void) { for (int i = 1; i < 65; i++) signal(i, SIG_IGN); for (volatile int x = 0;; x++) {} }
@@ -270,8 +343,8 @@ expect slow_to_compile compile "1|124" "clang. failed:.*Killed|after 10 seconds"
 new_job too_big_to_compile < <(big_source 60000)
 wanted=$((wanted + 1))
 turn
-# A slower machine reaches the time limit before the memory limit.
-expect too_big_to_compile compile "134|124" "memory allocation|after 10 seconds" >"$results/too_big_to_compile" &
+# It reaches the memory limit, the CPU limit and the time limit at almost the same time.
+expect too_big_to_compile compile "134|137|124" "memory allocation|CPU or memory limit|after 10 seconds" >"$results/too_big_to_compile" &
 wait
 
 # ---- the compile stage, taken over ----
@@ -412,6 +485,237 @@ new_folder "$target"
 chown 29999:29999 "$target"
 refused another_job "$target" "$kind"
 
+# ---- the limits count for all threads together ----
+# measure NAME: runs $job, and sets `cpu` to its processor time in ms and `most` to its largest number of threads.
+measure() {
+    local pid
+    (
+        TIMEFORMAT='%U %S'
+        time sandbox run "$job" "$uid" >"/tmp/$1.out" 2>&1
+    ) 2>"/tmp/$1.time" &
+    pid=$!
+    most=0
+    while kill -0 $pid 2>/dev/null; do
+        # No other programs in here: with many processors the threads use up their time quickly.
+        for d in /proc/[0-9]*; do
+            owner=0
+            while read -r key value _; do
+                case $key in
+                Uid:) owner=$value ;;
+                Threads:) [ "$owner" != "$uid" ] || [ "$value" -le $most ] || most=$value ;;
+                esac
+            done 2>/dev/null <"$d/status"
+        done
+    done
+    wait $pid
+    cpu=$(awk '{ print int(($1 + $2) * 1000) }' "/tmp/$1.time")
+}
+
+new_job many_spinning </dev/null
+clang -x c -O1 -w -o "$job/main" - -lpthread <<'C'
+#include <pthread.h>
+void* spin(void* arg) { for (volatile int x = 0;; x++) {} }
+int main(void) { pthread_t t; for (int i = 0; i < 16; i++) pthread_create(&t, 0, spin, 0); spin(0); }
+C
+chown "$uid:$uid" "$job" "$job/main"
+wanted=$((wanted + 1))
+measure many_spinning
+if [ "$most" = 17 ] && [ "$cpu" -ge 1000 ] && [ "$cpu" -le 4500 ]; then
+    echo "ok      many_spinning: $most threads had $cpu ms of processor time together, and the limit is 3000"
+else
+    echo "FAILED  many_spinning: $most threads, $cpu ms, $(head -c 300 /tmp/many_spinning.out)"
+fi >"$results/many_spinning"
+
+# ---- a program that starts itself again ----
+# Linux ends a job when its sandbox is killed, but not if a thread has called `execve`. And `execve`
+# copies its arguments to memory that no limit counts. So the sandbox only allows it for the start.
+# Both attacks also run in a sandbox without that rule, to see that they would work there.
+sed -e '/{SYS_execve, .*start},/d' -e 's/SYS_exit, SYS_exit_group,/SYS_execve, &/' /opt/sandbox/sandbox.c >/tmp/any_execve.c
+clang -std=c11 -O2 -o /tmp/sandbox-any-execve /tmp/any_execve.c || exit 1
+
+# job_from NAME PROGRAM: a new job with a program that is already compiled.
+job_from() {
+    new_job "$1" </dev/null
+    install -m 700 -o "$uid" -g "$uid" "$2" "$job/main"
+    chown "$uid:$uid" "$job"
+}
+
+clang -x c -O1 -w -o /tmp/exec_from_thread - -lpthread <<'C'
+#include <pthread.h>
+#include <sys/auxv.h>
+#include <unistd.h>
+void* again(void* arg) {
+    execve((char*)getauxval(AT_EXECFN), (char*[]){"main", "again", 0}, (char*[]){0});
+    return arg;
+}
+int main(int argc, char** argv) {
+    pthread_t t;
+    if (argc == 1) pthread_create(&t, 0, again, 0);
+    for (;;) sleep(1000);
+}
+C
+# left_after SANDBOX NAME: kills the sandbox of a job, and sets `left` to the processes that go on.
+left_after() {
+    local pid
+    job_from "$2" /tmp/exec_from_thread
+    "$1" run "$job" "$uid" >/dev/null 2>&1 &
+    pid=$!
+    sleep 1
+    before=$(find /proc -maxdepth 1 -user "$uid" 2>/dev/null | wc -l)
+    kill -9 $pid
+    wait $pid 2>/dev/null
+    sleep 1
+    left=$(find /proc -maxdepth 1 -user "$uid" 2>/dev/null)
+    [ -z "$left" ] || kill -9 ${left//\/proc\//}
+    left=$(wc -w <<<"$left")
+}
+wanted=$((wanted + 1))
+left_after /tmp/sandbox-any-execve exec_from_thread_any
+hole=$left
+left_after sandbox exec_from_thread
+if [ "$before" = 1 ] && [ "$left" = 0 ] && [ "$hole" = 1 ]; then
+    echo "ok      exec_from_thread: nothing goes on after the sandbox was killed (without the rule: $hole)"
+else
+    echo "FAILED  exec_from_thread: $before before, $left go on after the sandbox was killed (without the rule: $hole)"
+fi >"$results/exec_from_thread"
+
+clang -x c -O1 -w -o /tmp/exec_memory - -lpthread <<'C'
+#include <pthread.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/resource.h>
+#include <unistd.h>
+char text[128 << 10];
+char* args[100];
+void* call(void* arg) { for (;;) execve((char*)getauxval(AT_EXECFN), args, (char*[]){0}); }
+int main(int argc, char** argv) {
+    struct rlimit r;
+    pthread_t t;
+    pthread_attr_t small;
+    if (argc > 1) return 0;
+    getrlimit(RLIMIT_STACK, &r);
+    r.rlim_cur = 64 << 20;
+    setrlimit(RLIMIT_STACK, &r);
+    memset(text, 'x', sizeof(text) - 1);
+    for (int i = 0; i < 99; i++) args[i] = text;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 64 << 10);
+    for (int i = 0; i < 60; i++) pthread_create(&t, &small, call, 0);
+    for (;;) sleep(1000);
+}
+C
+# memory_of SANDBOX NAME: sets `more` to the MB that the container needs in addition while the job runs.
+memory_of() {
+    local pid before now=0 top=0
+    job_from "$2" /tmp/exec_memory
+    read -r before </sys/fs/cgroup/memory.current
+    "$1" run "$job" "$uid" >/dev/null 2>&1 &
+    pid=$!
+    while kill -0 $pid 2>/dev/null; do
+        read -r now </sys/fs/cgroup/memory.current
+        [ "$now" -le "$top" ] || top=$now
+    done
+    wait $pid 2>/dev/null
+    more=$(((top - before) / 1048576))
+}
+wanted=$((wanted + 1))
+memory_of /tmp/sandbox-any-execve exec_memory_any
+hole=$more
+memory_of sandbox exec_memory
+if [ "$more" -le 40 ] && [ "$hole" -gt $((more + 20)) ]; then
+    echo "ok      exec_memory: 60 threads need $more MB (without the rule: $hole MB)"
+else
+    echo "FAILED  exec_memory: 60 threads need $more MB (without the rule: $hole MB)"
+fi >"$results/exec_memory"
+
+# How many threads Kraken starts for tasks that never pause. It starts with 2 workers, and gets one
+# more for each task that calculates for longer than 10 ms. The first thread and a watcher come on top.
+new_job workers <<'K'
+import "std/sync"
+
+fn work(n: int) {
+    let mut x = n as u64
+    while x != 1000 { x = x * 3 + 1 | 1 }
+}
+
+fn main() {
+    for i in 0..20 { sync.spawn1(work, i) }
+    print(sync.wait_all(4000))
+}
+K
+wanted=$((wanted + 1))
+sandbox compile "$job" "$uid" >/tmp/workers.built 2>&1
+measure workers
+if [ "$most" -ge 2 ] && [ "$most" -le 24 ]; then
+    echo "ok      workers: $most threads for 20 busy tasks, $cpu ms of processor time"
+else
+    echo "FAILED  workers: $most threads, $(head -c 300 /tmp/workers.built /tmp/workers.out)"
+fi >"$results/workers"
+
+# How many tasks can wait at the same time.
+new_job most_tasks <<'K'
+import "std/os"
+import "std/sync"
+import Receiver from "std/sync"
+
+fn wait(go: Receiver[bool]) { let _ = go.recv() }
+
+fn main() {
+    let gate = sync.channel[bool](1)
+    for i in 1..10000 {
+        sync.spawn1(wait, gate.receiver.clone_handle())
+        os.eprint(f"{i} tasks")
+    }
+}
+K
+wanted=$((wanted + 1))
+sandbox compile "$job" "$uid" >/tmp/most_tasks.built 2>&1
+sandbox run "$job" "$uid" >/tmp/most_tasks.out 2>&1
+most=$(sed -n 's/ tasks$//p' /tmp/most_tasks.out | tail -n 1)
+if [ "${most:-0}" -ge 30 ]; then
+    echo "ok      most_tasks: $most tasks waited at the same time, then: $(grep -m 1 panic /tmp/most_tasks.out)"
+else
+    echo "FAILED  most_tasks: ${most:-0}, $(head -c 300 /tmp/most_tasks.built) $(tail -c 300 /tmp/most_tasks.out)"
+fi >"$results/most_tasks"
+
+# How much a program can keep in small pieces. The C library reserves address space for each thread.
+heap() {
+    new_job "heap_$1" <<K
+import "std/os"
+import "std/sync"
+
+fn fill(id: int) {
+    let mut all: [str] = []
+    let mut n = 0
+    while true {
+        let mut piece = str("")
+        while piece.len() < 1000 { piece.push_str("0123456789012345678901234567890123456789") }
+        all.push(piece)
+        n += 1
+        if n % 1000 == 0 { os.eprint(f"task {id} MB") }
+    }
+}
+
+fn main() {
+    for i in 0..$1 { sync.spawn1(fill, i) }
+    fill(9)
+}
+K
+    sandbox compile "$job" "$uid" >"/tmp/heap_$1.built" 2>&1
+    sandbox run "$job" "$uid" >"/tmp/heap_$1.out" 2>&1
+    kept=$(grep -c ' MB$' "/tmp/heap_$1.out")
+}
+wanted=$((wanted + 1))
+heap 0
+alone=$kept
+heap 4
+# With 4 tasks it was 238 MB, and 73 MB without MALLOC_ARENA_MAX.
+if [ "$alone" -ge 250 ] && [ "$kept" -ge 200 ]; then
+    echo "ok      heap: $alone MB in small pieces without tasks, $kept MB with 4 busy tasks, then: $(grep -v ' MB$' /tmp/heap_4.out | head -n 1)"
+else
+    echo "FAILED  heap: $alone MB without tasks, $kept MB with 4, $(grep -hv ' MB$' /tmp/heap_[04].{built,out} | head -c 400)"
+fi >"$results/heap"
+
 # ---- jobs that use up the memory of the whole container ----
 # A stand-in for the server holds 200 MB. Eight jobs want 240 MB each, which is
 # more than Pier's 1 GB. Linux has to stop jobs and not the server.
@@ -424,6 +728,37 @@ int main(void) { size_t n = $2ul << 20; char* p = malloc(n); if (!p) return 7; m
 C
 }
 hold /tmp/server 200 60
+
+# The website runs two jobs at a time. Both use all the memory that they can get, at the same time.
+/tmp/server &
+server=$!
+clang -x c -O1 -w -o /tmp/takes_all - <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(void) { int n = 0; char* volatile p; while ((p = malloc(1 << 20)) != NULL) { memset(p, 1, 1 << 20); n++; } sleep(2); printf("%d MB\n", n); }
+C
+jobs=()
+for i in 1 2; do
+    new_job "takes_all_$i" </dev/null
+    install -m 700 -o "$uid" -g "$uid" /tmp/takes_all "$job/main"
+    chown "$uid:$uid" "$job"
+    sandbox run "$job" "$uid" >"/tmp/takes_all_$i.out" 2>&1 &
+    jobs+=($!)
+done
+wait "${jobs[@]}"
+wanted=$((wanted + 1))
+got="$(tr '\n' ' ' </tmp/takes_all_1.out)and $(tr '\n' ' ' </tmp/takes_all_2.out)"
+peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null)
+if [[ $got =~ ^3[0-9][0-9]\ MB\ and\ 3[0-9][0-9]\ MB ]] && kill -0 "$server" 2>/dev/null; then
+    echo "ok      two jobs with all their memory: ${got}next to a server with 200 MB, most in the container so far: $((${peak:-0} / 1048576)) MB"
+else
+    echo "FAILED  two jobs with all their memory: $got"
+fi >"$results/takes_all"
+kill "$server" 2>/dev/null
+wait "$server" 2>/dev/null
+
 hold /tmp/holds_240_mb 240 3
 /tmp/server &
 server=$!
