@@ -1831,7 +1831,7 @@ impl Doc {
             _ if !self.syntax_errors.is_empty() => Vec::new(),
             Some(project) => {
                 let earlier = self.earlier.as_deref();
-                let (lints, checked) = lint::check_again(project, &self.analysis, earlier);
+                let (lints, checked) = lint::check_again(project, &self.analysis, earlier, true);
                 if let Some(checked) = checked {
                     _ = self.checked.set(Arc::new(checked));
                 }
@@ -12176,6 +12176,29 @@ fn main() {
         );
         let there = place("lib.kr", 1, 0, "this has to be fixed first");
         assert_eq!(places(&sent[0]), [there]);
+    }
+
+    /// The library needs something that the type doesn't have, and every call is underlined for that.
+    #[test]
+    fn calls_with_the_same_mistake() {
+        const TOP: &str = "import { is_sorted } from \"std/collections\"\npub struct User { pub age: int }\n";
+        let main = format!("import {{ first }} from \"lib\"\n{TOP}fn main() {{\n    let a = [User(age: 1)]\n    print(is_sorted(&a), first())\n    print(is_sorted(&a))\n}}\n");
+        let lib = format!("{TOP}pub fn first() -> bool {{\n    return is_sorted(&[User(age: 1)])\n}}\n");
+        let server = opened(&[("lib.kr", &lib), ("main.kr", &main)]);
+        let found = |path: &str| -> Vec<(usize, usize, usize)> {
+            let problems = server.docs[&uri(path)].problems();
+            let found = problems.iter().map(|problem| {
+                let text = problem.get("message").as_str().expect("a text");
+                assert!(text.starts_with("cannot compare `User` and `User` with `<`\ncalled here\n"), "{text}");
+                let start = problem.get("range").get("start");
+                let number = |name: &str| start.get(name).as_usize().expect("a number");
+                (number("line"), number("character"), problem.get("relatedInformation").as_arr().len())
+            });
+            found.collect()
+        };
+        // Below each one is only the place in the library.
+        assert_eq!(found("main.kr"), [(5, 10, 1), (6, 10, 1)]);
+        assert_eq!(found("lib.kr"), [(3, 11, 1)]);
     }
 
     #[test]
