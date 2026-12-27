@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
+use super::callbacks::{self, Callback};
 use super::{Object, Problem, Settings, Temporary, flags, folder_with};
 use crate::ast::{ExternDecl, FnDecl, Ident, Item, StructDecl, TypeExpr, fmt_type};
 use crate::codegen_c::c_fn_name;
@@ -31,7 +32,7 @@ const RULES: &[&str] = &[
 ];
 
 /// What clang calls the check that a function has no result.
-const NO_RESULT: &str = "kraken-no-result";
+pub const NO_RESULT: &str = "kraken-no-result";
 
 /// The C blocks of one Kraken file.
 pub struct CFile<'a> {
@@ -47,11 +48,13 @@ struct Function<'a> {
     sig: &'a FnSig,
     header: &'a Ident,
     is_used: bool,
+    /// For each parameter, the function that C calls if it is one.
+    callbacks: Vec<Option<Callback>>,
 }
 
 /// The part of a declaration that a line of the C file is for. The numbers say which function, and which parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Place {
+pub enum Place {
     Header,
     Struct(usize),
     Function(usize),
@@ -59,17 +62,23 @@ enum Place {
     Result(usize),
     /// The check that a function has no result.
     NoResult(usize),
+    /// What C gives to a function that it calls: which function, which parameter of it, and which parameter of that one.
+    Given(usize, usize, usize),
+    /// What the function that C calls gives back.
+    Gives(usize, usize),
 }
 
 /// What is known about the C types that a declaration can mean. A `*u8` can be a `char *` or an `unsigned char *`.
 #[derive(Default)]
-struct Guesses {
+pub struct Guesses {
     /// The structs that need a word in front of them, such as `struct stat`.
     words: HashMap<String, &'static str>,
     /// Which of the possible types is the right one. The first one, if it isn't in here.
     choices: HashMap<Place, usize>,
     /// The functions that only exist as a macro.
     macros: HashSet<usize>,
+    /// What the functions look like that C calls: which function gets them, and as which parameter.
+    called: HashMap<(usize, usize), CSignature>,
 }
 
 struct CError {
@@ -103,7 +112,9 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
                 Item::Fn(decl) => {
                     let name = c_name(at, &decl.name.name);
                     let is_used = used.contains(name.as_str());
-                    found.functions.push(Function { decl, sig: registry.functions.get(&name)?, header: &block.header, is_used });
+                    let sig = registry.functions.get(&name)?;
+                    let callbacks = sig.params.iter().map(|(_, ty, _)| Callback::new(ty)).collect();
+                    found.functions.push(Function { decl, sig, header: &block.header, is_used, callbacks });
                 }
                 _ => {}
             }
@@ -115,13 +126,13 @@ pub fn files<'a>(project: &'a Project, registry: &'a TypeRegistry, used: &HashSe
 
 /// The text of a C file, and what each line is for.
 #[derive(Default)]
-struct Lines {
+pub struct Lines {
     text: String,
     places: Vec<Option<Place>>,
 }
 
 impl Lines {
-    fn add(&mut self, place: Option<Place>, line: &str) {
+    pub fn add(&mut self, place: Option<Place>, line: &str) {
         self.text.push_str(line);
         self.text.push('\n');
         self.places.push(place);
@@ -156,7 +167,7 @@ impl CFile<'_> {
                 first_messages.borrow_mut().entry(error.place).or_insert_with(|| error.message.clone());
             }
             if !self.improve(&mut guesses, &errors) {
-                return Err(self.explain(&errors, &first_messages.into_inner(), &flags)?);
+                return Err(self.explain(&errors, &first_messages.into_inner(), &guesses, &flags)?);
             }
             lines = self.lines(&guesses);
         }
@@ -207,11 +218,22 @@ impl CFile<'_> {
                 found |= guesses.macros.insert(i);
                 continue;
             }
+            if let Some(Place::Param(f, k)) = error.place
+                && let Some(callback) = &self.functions[f].callbacks[k]
+            {
+                if !guesses.called.contains_key(&(f, k))
+                    && let Some(c) = callback.find(&error.message)
+                {
+                    guesses.called.insert((f, k), c);
+                    found = true;
+                }
+                continue;
+            }
             let Some((place, ty)) = error.place.and_then(|place| self.with_type(place)) else {
                 continue;
             };
             let is_other_pointer = error.message.contains("between pointers") || error.message.starts_with("incompatible pointer types");
-            let is_enum = has_enum(&error.message, matches!(place, Place::Param(..)));
+            let is_enum = has_enum(&error.message, matches!(place, Place::Param(..) | Place::Gives(..)));
             let choice = guesses.choices.entry(place).or_default();
             if (is_other_pointer || is_enum) && *choice + 1 < choices(ty, is_enum) && done.insert(place) {
                 *choice += 1;
@@ -226,6 +248,8 @@ impl CFile<'_> {
         match place {
             Place::Param(f, i) => Some((place, &self.functions[f].sig.params[i].1)),
             Place::Result(f) | Place::Function(f) => Some((Place::Result(f), &self.functions[f].sig.return_type)),
+            Place::Given(f, k, j) => Some((place, &self.functions[f].callbacks[k].as_ref()?.params[j])),
+            Place::Gives(f, k) => Some((place, &self.functions[f].callbacks[k].as_ref()?.result)),
             _ => None,
         }
     }
@@ -234,6 +258,7 @@ impl CFile<'_> {
         &self,
         errors: &[CError],
         first_messages: &HashMap<Option<Place>, String>,
+        guesses: &Guesses,
         flags: &[String],
     ) -> Result<Problem, Problem> {
         if let Some(error) = errors.iter().find(|error| matches!(error.place, None | Some(Place::Header))) {
@@ -262,6 +287,7 @@ impl CFile<'_> {
             let is_here = |error: &&CError| match error.place {
                 Some(Place::NoResult(f)) => f == i && error.message.contains(NO_RESULT),
                 Some(Place::Function(f) | Place::Param(f, _) | Place::Result(f)) => f == i,
+                Some(Place::Given(f, ..) | Place::Gives(f, _)) => f == i,
                 _ => false,
             };
             let here: Vec<&CError> = errors.iter().filter(is_here).collect();
@@ -269,7 +295,7 @@ impl CFile<'_> {
                 continue;
             }
             let message = first_messages.get(&here[0].place).unwrap_or(&here[0].message);
-            found.push(f.wrong(i, &here, message, types.get(&i), self));
+            found.push(f.wrong(i, &here, message, types.get(&i), self, guesses));
         }
         found.sort_by_key(|mistake| mistake.span.start);
         Ok(Problem::InProgram(found))
@@ -349,7 +375,7 @@ impl Function<'_> {
             true => self.decl.name.name.clone(),
             false => format!("({})", self.decl.name.name),
         };
-        let plain = |ty: &Type| if ty.is_c_pointer() { "void *".to_string() } else { guesses.c_type(ty, 0) };
+        let plain = |ty: &Type| if ty.is_c_pointer() || ty.as_fn().is_some() { "void *".to_string() } else { guesses.c_type(ty, 0) };
         let params: Vec<String> = self.sig.params.iter().enumerate().map(|(i, (_, ty, _))| format!("{} a{i}", plain(ty))).collect();
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
         // One that nothing calls is only compared, so its library isn't needed.
@@ -360,7 +386,10 @@ impl Function<'_> {
 
         let choice = |place: Place| guesses.choices.get(&place).copied().unwrap_or_default();
         let args: Vec<String> = self.sig.params.iter().enumerate().map(|(k, (_, ty, _))| {
-            format!("({})a{k}", guesses.c_type(ty, choice(Place::Param(i, k))))
+            match &self.callbacks[k] {
+                Some(_) => Callback::argument(k, guesses.called.get(&(i, k))),
+                None => format!("({})a{k}", guesses.c_type(ty, choice(Place::Param(i, k)))),
+            }
         }).collect();
         if has_result {
             let ty = guesses.c_type(&self.sig.return_type, choice(Place::Result(i)));
@@ -377,6 +406,11 @@ impl Function<'_> {
         }
         lines.add(Some(Place::Function(i)), ");");
         lines.add(None, &if has_result { format!("return ({result})r; }}") } else { "}".to_string() });
+        for (k, callback) in self.callbacks.iter().enumerate() {
+            if let (Some(callback), Some(c)) = (callback, guesses.called.get(&(i, k))) {
+                callback.add_checks(lines, i, k, c, guesses);
+            }
+        }
     }
 
     fn missing(&self, error: &CError) -> Diagnostic {
@@ -391,7 +425,15 @@ impl Function<'_> {
     }
 
     /// `c` is the type of the function in C, if it is known, and `message` is what clang said first.
-    fn wrong(&self, i: usize, errors: &[&CError], message: &str, c: Option<&[String; 2]>, file: &CFile) -> Diagnostic {
+    fn wrong(
+        &self,
+        i: usize,
+        errors: &[&CError],
+        message: &str,
+        c: Option<&[String; 2]>,
+        file: &CFile,
+        guesses: &Guesses,
+    ) -> Diagnostic {
         let name = &self.decl.name;
         if let Some(error) = errors.iter().find(|error| error.message.contains("' is unavailable")) {
             return Diagnostic::error(format!("the C function `{}` can't be used here", name.name), name.span)
@@ -420,8 +462,22 @@ impl Function<'_> {
         }
         for (k, param) in self.decl.params.iter().enumerate() {
             let is_wrong = errors.iter().any(|error| error.place == Some(Place::Param(i, k)) && !error.message.starts_with("too "));
-            if is_wrong && let Some(ty) = written.params.get(k) {
+            // The name of a type says nothing about a function.
+            let of_function = plain.params.get(k).and_then(|ty| CSignature::behind_pointer(ty));
+            let of_function = of_function.map(|c| format!("{} (*)({})", c.result, c.shown_params()));
+            if is_wrong && let Some(ty) = of_function.or(written.params.get(k).cloned()) {
                 parts.push((param.ty.span, format!("C has `{ty}`")));
+            }
+            let (Some(c), Some((_, f))) = (guesses.called.get(&(i, k)), callbacks::written_parts(&param.ty)) else {
+                continue;
+            };
+            let is_at = |place| errors.iter().any(|error| error.place == Some(place));
+            for (j, param) in f.params.iter().enumerate().filter(|(j, _)| is_at(Place::Given(i, k, *j))) {
+                parts.push((param.ty.span, format!("C gives `{}`", c.params[j])));
+            }
+            if is_at(Place::Gives(i, k)) {
+                let wanted = if c.result == "void" { "C wants nothing back".to_string() } else { format!("C wants `{}`", c.result) };
+                parts.push((f.return_type.as_ref().map_or(param.ty.span, |ty| ty.span), wanted));
             }
         }
         let in_name = |error: &&CError| error.place == Some(Place::Function(i)) && !error.message.starts_with("too ");
@@ -439,7 +495,7 @@ impl Function<'_> {
         let params = written.params.join(", ");
         let space = if written.result.ends_with('*') { "" } else { " " };
         found = found.with_note(format!("in C: `{}{space}{}({params})`", written.result, name.name));
-        match self.in_kraken(i, errors, &written, &plain) {
+        match self.in_kraken(i, errors, &written, &plain, guesses) {
             Ok((line, structs)) => {
                 let is_new = |name: &&String| !file.structs.iter().any(|s| s.name.name == **name);
                 let new: Vec<String> = structs.iter().filter(is_new).map(|name| format!("`struct {name}`")).collect();
@@ -461,10 +517,11 @@ impl Function<'_> {
         errors: &[&CError],
         written: &CSignature,
         plain: &CSignature,
+        guesses: &Guesses,
     ) -> Result<(String, Vec<String>), String> {
         let has_count = errors.iter().any(|error| error.message.starts_with("too "));
         let mut structs = Vec::new();
-        let mut in_kraken = |place: Place, written: &str, plain: &str, was: Option<&TypeExpr>| {
+        let in_kraken = |place: Place, written: &str, plain: &str, was: Option<&TypeExpr>, structs: &mut Vec<String>| {
             let is_here = |error: &&&CError| match error.place {
                 Some(Place::Function(_) | Place::NoResult(_)) => place == Place::Result(i),
                 at => at == Some(place),
@@ -474,7 +531,10 @@ impl Function<'_> {
                 return Ok(fmt_type(was));
             }
             let is_struct = error.is_some_and(|error| error.message.contains("incompatible type '"));
-            let ty = kraken_type(written, plain, is_struct, &mut structs);
+            let ty = match CSignature::behind_pointer(plain) {
+                Some(c) => callbacks::in_kraken(&c, was, |_| true, structs),
+                None => kraken_type(written, plain, is_struct, structs),
+            };
             let mut ty = ty.ok_or_else(|| written.to_string())?;
             // Whether it can be null is only known to the one who wrote it.
             if ty.starts_with('*') && was.is_some_and(|was| fmt_type(was).ends_with('?')) {
@@ -485,14 +545,20 @@ impl Function<'_> {
         let mut line = format!("fn {}(", self.decl.name.name);
         for (k, (written, plain)) in written.params.iter().zip(&plain.params).enumerate() {
             let own = self.decl.params.get(k);
-            let ty = in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty))?;
+            let ty = if let (Some(c), false) = (guesses.called.get(&(i, k)), has_count) {
+                let is_at = |place| errors.iter().any(|error| error.place == Some(place));
+                let is_wrong = |j: Option<usize>| is_at(j.map_or(Place::Gives(i, k), |j| Place::Given(i, k, j)));
+                callbacks::in_kraken(c, own.map(|param| &param.ty), is_wrong, &mut structs).ok_or_else(|| plain.clone())?
+            } else {
+                in_kraken(Place::Param(i, k), written, plain, own.map(|param| &param.ty), &mut structs)?
+            };
             let name = own.map_or_else(|| format!("p{}", k + 1), |param| param.name.name.clone());
             write!(line, "{}{name}: {ty}", if k > 0 { ", " } else { "" }).unwrap();
         }
         line.push(')');
         if plain.result != "void" {
             let was = self.decl.return_type.as_ref();
-            write!(line, " -> {}", in_kraken(Place::Result(i), &written.result, &plain.result, was)?).unwrap();
+            write!(line, " -> {}", in_kraken(Place::Result(i), &written.result, &plain.result, was, &mut structs)?).unwrap();
         }
         Ok((line, structs))
     }
@@ -516,6 +582,11 @@ impl Guesses {
             }
             _ => None,
         }
+    }
+
+    /// The C type that a Kraken type means at a place in the type of a function that C calls.
+    pub fn c_type_at(&self, ty: &Type, place: Place) -> String {
+        if *ty == Type::Void { "void".to_string() } else { self.c_type(ty, self.choices.get(&place).copied().unwrap_or_default()) }
     }
 
     /// The C type that a Kraken type in a declaration means. `choice` says which one, if there are several.
@@ -628,9 +699,9 @@ fn read_errors(output: &str, source: &Temporary, lines: &Lines) -> Vec<CError> {
 }
 
 /// The type of a C function, such as `int (const char *, sqlite3 **)`.
-struct CSignature {
-    result: String,
-    params: Vec<String>,
+pub struct CSignature {
+    pub result: String,
+    pub params: Vec<String>,
 }
 
 impl CSignature {
@@ -662,6 +733,18 @@ impl CSignature {
             params.clear();
         }
         Some(CSignature { result: inside[..open].trim().to_string(), params })
+    }
+
+    /// The function in the type of a pointer to one, such as `int (*)(const void *, const void *)`.
+    pub fn behind_pointer(text: &str) -> Option<CSignature> {
+        let found = CSignature::read(text)?;
+        let (result, pointer) = found.result.strip_suffix(')')?.rsplit_once('(')?;
+        let is_pointer = pointer.strip_prefix('*').is_some_and(|rest| rest.split_whitespace().all(|word| word.starts_with("_N")));
+        is_pointer.then(|| CSignature { result: result.trim().to_string(), params: found.params })
+    }
+
+    pub fn shown_params(&self) -> String {
+        if self.params.is_empty() { "void".to_string() } else { self.params.join(", ") }
     }
 }
 
@@ -704,7 +787,7 @@ impl CType {
 /// What a C type is in Kraken, if there is something for it. `plain` is the same type without other names, such as
 /// `unsigned long` for `size_t`. The structs in it are added to `structs`. `is_struct` says that a name without
 /// any other word is a struct, and not an `enum`.
-fn kraken_type(written: &str, plain: &str, is_struct: bool, structs: &mut Vec<String>) -> Option<String> {
+pub fn kraken_type(written: &str, plain: &str, is_struct: bool, structs: &mut Vec<String>) -> Option<String> {
     let (written, plain) = (CType::read(written)?, CType::read(plain)?);
     let is_same = written.pointers.len() == plain.pointers.len();
     let is_value = plain.pointers.is_empty();

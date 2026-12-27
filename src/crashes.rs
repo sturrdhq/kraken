@@ -73,7 +73,7 @@ pub fn starts_tasks(module: &IrModule, registry: &TypeRegistry) -> bool {
             || template.starts_with("std/sync::catch_panic")
             || in_net && [".park", ".park_with", ".park_writing_with"].iter().any(|end| template.ends_with(end))
     };
-    if module.functions.iter().any(|f| f.starts.is_some()) {
+    if module.functions.iter().any(IrFunction::starts_task) {
         return true;
     }
     let functions = module.functions.iter().chain(module.tests.iter().map(|test| &test.func));

@@ -4,6 +4,7 @@
 //! The program itself never includes a C header, because the names in it could be in the way. It calls the small
 //! functions, which only exist here. They include the header, so clang compares each declaration with the real one.
 
+mod callbacks;
 mod compare;
 
 use std::collections::HashSet;
