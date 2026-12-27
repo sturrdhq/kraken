@@ -524,8 +524,46 @@ fn ensure_cached_pch(
     Ok(cached_pch)
 }
 
-/// The largest function that other files get a copy of, in bytes of C, with the static functions it calls.
+/// The largest function that other files get a copy of, with the static functions it calls. See `size_of_code`.
 const MAX_SHARED_FN: usize = 800;
+
+/// MEASURING ONLY
+fn knob(name: &str, usual: usize) -> usize {
+    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(usual)
+}
+
+/// The bytes of C in a function that clang makes code from. What only declares a variable or tells clang what is always
+/// true doesn't count. A long name counts like a short one: the ones of the library often have more than 40 bytes.
+fn size_of_code(function: &str) -> usize {
+    if knob("KR_OLD", 0) == 1 {
+        return function.len();
+    }
+    const ALWAYS: &str = "KR_ALWAYS(";
+    let max_name = knob("KR_NAME", 16);
+    let size_of = |c: &str| c.len() - generated_names(c).map(|name| name.len().saturating_sub(max_name)).sum::<usize>();
+    let size_of_line = |line: &str| {
+        let line = line.trim_start();
+        if line.starts_with("KR_UNUSED ") {
+            return 0;
+        }
+        let (mut size, mut rest) = (size_of(line), line);
+        while let Some(at) = rest.find(ALWAYS) {
+            rest = &rest[at..];
+            let mut open = 0;
+            let end = rest.find(|ch: char| {
+                open += i32::from(ch == '(') - i32::from(ch == ')');
+                ch == ')' && open == 0
+            });
+            // With the `)` and the `;`.
+            let (condition, after) = rest.split_at(end.map_or(rest.len(), |end| (end + 2).min(rest.len())));
+            size -= size_of(condition);
+            rest = after;
+        }
+        size
+    };
+    // The first line is the head.
+    function.lines().skip(1).map(size_of_line).sum()
+}
 
 /// A function in one of the generated files.
 struct CFn<'a> {
@@ -570,6 +608,8 @@ fn functions(file: usize, c: &str) -> (Vec<(&str, CFn<'_>)>, HashSet<&str>) {
     (found, outside)
 }
 
+const ALWAYS_INLINE: &str = "__attribute__((always_inline)) ";
+
 /// The files, each with copies of the small functions it calls from other files. The compiler can inline them,
 /// and never makes code for the copies themselves, so each function still has one definition for the linker.
 /// Unlike `-flto`, this works with every linker, and files that did not change stay in the cache.
@@ -590,18 +630,27 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         }
     }
 
+    // How often each name occurs. A function with one caller has a prototype, its code and one call.
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for word in std::iter::once(&header).chain(files).flat_map(|c| generated_names(c)) {
+        *uses.entry(word).or_default() += 1;
+    }
+    let max_one = knob("KR_ONE", 0);
+    let has_one_caller = |name: &str| max_one > 0 && uses.get(name) == Some(&3) && shared.contains_key(name);
+
     // The static functions that a function needs, in the order of their file, so each is there before it is
     // called. Nothing if they are too large together, or need anything else that only their own file has.
-    let statics_of = |first: &CFn<'a>| -> Option<Vec<&'a str>> {
+    let statics_of = |name: &str, first: &CFn<'a>| -> Option<Vec<&'a str>> {
+        let max = if has_one_caller(name) { max_one } else { knob("KR_X", MAX_SHARED_FN) };
         let mut names: Vec<&'a str> = Vec::new();
         let mut size = 0;
         let mut next = Some(first);
         let mut done = 0;
         while let Some(function) = next {
-            size += function.text.len();
+            size += size_of_code(function.text);
             // A variable that is `static` in a function must not exist twice.
             let body = &function.text[function.text.find('{').unwrap_or(0)..];
-            if size > MAX_SHARED_FN || function.text.contains("KR_NOINLINE") || body.contains("static ") {
+            if size > max || function.text.contains("KR_NOINLINE") || body.contains("static ") {
                 return None;
             }
             for word in generated_names(function.text).filter(|word| own[first.file].contains(word)) {
@@ -619,12 +668,13 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         Some(names)
     };
     let small: HashMap<&str, Vec<&str>> =
-        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(function)?))).collect();
+        shared.iter().filter_map(|(name, function)| Some((*name, statics_of(name, function)?))).collect();
+    let size_of = |name: &str| size_of_code(shared[name].text);
 
     let with_copies = |(file, c): (usize, &&str)| {
         // After the line that includes the header, or nowhere if the file has none.
         let Some(start) = c.find("#endif\n").map(|at| at + "#endif\n".len()) else { return c.to_string() };
-        let mut room = (c.len() / 4).max(16 * 1024);
+        let mut room = (c.len() / 4).max(knob("KR_ROOM", 16) * 1024);
         let mut out = c[..start].to_string();
         let mut seen: HashSet<&str> = HashSet::new();
         // The static functions that are in this file already, with the file each is from.
@@ -632,7 +682,7 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         has.extend(statics.keys().filter(|(home, _)| *home == file).map(|(home, name)| (*name, *home)));
         let mut texts: Vec<&str> = vec![c];
         // A copy can call another small function, so this looks three calls deep.
-        for _ in 0..3 {
+        for _ in 0..knob("KR_DEPTH", 3) {
             let mut names: Vec<&str> = texts
                 .iter()
                 .flat_map(|text| generated_names(text))
@@ -640,16 +690,17 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
                 .collect();
             texts.clear();
             // Always in the same order, or the cache would never have the file.
-            names.sort_unstable_by_key(|name| (shared[name].text.len(), *name));
+            names.sort_unstable_by_key(|name| (size_of(name), *name));
             for name in names {
                 let function = shared[name];
                 let needed = &small[name];
-                let size: usize = needed.iter().map(|name| statics[&(function.file, *name)].text.len()).sum();
+                let size: usize = needed.iter().map(|name| size_of_code(statics[&(function.file, *name)].text)).sum();
                 let taken = needed.iter().any(|name| has.get(name).is_some_and(|home| *home != function.file));
-                if taken || size + function.text.len() > room {
+                let size = size + size_of(name);
+                if taken || size > room {
                     continue;
                 }
-                room -= size + function.text.len();
+                room -= size;
                 for name in needed {
                     let text = statics[&(function.file, *name)].text;
                     if has.insert(*name, function.file).is_none() {
@@ -658,11 +709,24 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
                     texts.push(text);
                 }
                 out.push_str("extern inline __attribute__((gnu_inline)) ");
+                if has_one_caller(name) {
+                    out.push_str(ALWAYS_INLINE);
+                }
                 out.push_str(function.text);
                 texts.push(function.text);
             }
         }
-        out.push_str(&c[start..]);
+        // The same for a function whose only caller is in this file.
+        let mut at = start;
+        for (name, function) in found[file].iter().filter(|(name, function)| !function.is_static && has_one_caller(name)) {
+            let calls = |c: &str| generated_names(c).filter(|word| word == name).count();
+            if size_of(name) <= max_one && !function.text.contains("KR_NOINLINE") && calls(c) == 2 {
+                out.push_str(&c[at..function.at]);
+                out.push_str(ALWAYS_INLINE);
+                at = function.at;
+            }
+        }
+        out.push_str(&c[at..]);
         out
     };
     files.iter().enumerate().map(with_copies).collect()
