@@ -787,7 +787,12 @@ fn run_exec(args: &[String], for_program: &[String]) {
     let status = Command::new(&tmp_bin).args(for_program).status();
     let _ = fs::remove_file(&tmp_bin);
     match status {
-        Ok(st) => process::exit(st.code().unwrap_or(1)),
+        Ok(status) => {
+            if let Some(why) = cpu.why_stopped(status) {
+                stop(why);
+            }
+            process::exit(status.code().unwrap_or(1));
+        }
         Err(err) => {
             stop(Failure::new("cannot-run", format!("could not run compiled program: {}", why(&err))));
         }

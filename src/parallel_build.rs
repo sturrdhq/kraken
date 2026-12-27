@@ -18,9 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cache;
 use crate::c_code::CParts;
-use crate::codegen_c::{
-    self, PRINT_QUOTED_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
-};
+use crate::codegen_c::{self, SHOW_HELPERS, c_flags, clang_version_string, emit_c_sharded, is_std_runtime_fn_name};
 use crate::cpu::Cpu;
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
@@ -361,8 +359,8 @@ fn build_runtime_c(uses_tasks: bool, cleans_up: bool) -> String {
         1,
     );
     src.push_str(&rt_body);
-    src.push_str(PRINT_QUOTED_HELPERS);
     src.push_str(KRAKEN_TEXT_H);
+    src.push_str(SHOW_HELPERS);
     src.push_str(KR_RUNTIME_EXPORTS_C);
     if uses_tasks {
         src.push_str(KR_RUNTIME_TASKS_EXPORTS_C);
@@ -1222,8 +1220,11 @@ KR_CALM extern void kr_rt_print_f32(float v);
 KR_CALM extern void kr_rt_print_f64(double v);
 KR_CALM extern void kr_rt_print_char(uint32_t v);
 KR_CALM extern void kr_rt_print_bool(bool v);
-KR_CALM extern void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len);
-KR_CALM extern void kr_rt_print_quoted_char(uint32_t v);
+KR_CALM extern void kr_rt_show_start(KrStr* to);
+KR_CALM extern void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints);
+KR_CALM extern void kr_rt_show_str(KrStr* to, KrStrView s, bool prints);
+KR_CALM extern void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints);
+KR_CALM extern void kr_rt_show_quoted_char(KrStr* to, uint32_t c);
 
 KR_CALM extern KrStrView kr_rt_strview_trim_wide(KrStrView s);
 KR_CALM extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
@@ -1278,8 +1279,12 @@ KR_CALM extern void kr_rt_stack_guard_end(void);
 #define kr_print_f64 kr_rt_print_f64
 #define kr_print_char kr_rt_print_char
 #define kr_print_bool kr_rt_print_bool
-#define kr_print_quoted_bytes kr_rt_print_quoted_bytes
-#define kr_print_quoted_char kr_rt_print_quoted_char
+#define kr_show_start kr_rt_show_start
+#define kr_show_text kr_rt_show_text
+#define kr_show_str kr_rt_show_str
+#define kr_show_quoted kr_rt_show_quoted
+#define kr_show_quoted_char kr_rt_show_quoted_char
+#define KR_SHOW_MOST 4096u
 #define kr_strview_trim_wide kr_rt_strview_trim_wide
 #define kr_text_find kr_rt_text_find
 #define kr_text_plain_end kr_rt_text_plain_end
@@ -1574,8 +1579,12 @@ KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
 KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
 KR_UNUSED static inline void kr_print_strview(KrStrView v) { if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout); }
 KR_UNUSED static inline void kr_print_str(KrStr s) { if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout); }
-KR_UNUSED static inline void kr_print_quoted_str(KrStr s) { kr_print_quoted_bytes(s.ptr, s.len); }
-KR_UNUSED static inline void kr_print_quoted_strview(KrStrView v) { kr_print_quoted_bytes(v.ptr, v.len); }
+KR_UNUSED static inline void kr_show_room(KrStr* to, bool prints) {
+    if (prints && KR_UNLIKELY(to->len >= KR_SHOW_MOST)) {
+        fwrite(to->ptr, 1, to->len, stdout);
+        to->len = 0;
+    }
+}
 KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
     return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
 }
@@ -1709,7 +1718,7 @@ extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
 "#;
 
 /// Non-static wrappers appended to `runtime.c` exposing `KRAKEN_RUNTIME_H`,
-/// `PRINT_QUOTED_HELPERS`, and `KRAKEN_TEXT_H` once from `runtime.o`.
+/// `KRAKEN_TEXT_H`, and `SHOW_HELPERS` once from `runtime.o`.
 static KR_RUNTIME_EXPORTS_C: &str = r#"
 _Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
 _Noreturn void kr_rt_panic_at(const char* msg, const KrAt* at) { kr_panic_at(msg, at); }
@@ -1755,8 +1764,11 @@ void kr_rt_print_f32(float v) { kr_print_f32(v); }
 void kr_rt_print_f64(double v) { kr_print_f64(v); }
 void kr_rt_print_char(uint32_t v) { kr_print_char(v); }
 void kr_rt_print_bool(bool v) { kr_print_bool(v); }
-void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len) { kr_print_quoted_bytes(ptr, len); }
-void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
+void kr_rt_show_start(KrStr* to) { kr_show_start(to); }
+void kr_rt_show_text(KrStr* to, const char* text, size_t len, bool prints) { kr_show_text(to, text, len, prints); }
+void kr_rt_show_str(KrStr* to, KrStrView s, bool prints) { kr_show_str(to, s, prints); }
+void kr_rt_show_quoted(KrStr* to, KrStrView s, bool prints) { kr_show_quoted(to, s, prints); }
+void kr_rt_show_quoted_char(KrStr* to, uint32_t c) { kr_show_quoted_char(to, c); }
 
 KrStrView kr_rt_strview_trim_wide(KrStrView s) { return kr_strview_trim_wide(s); }
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
@@ -2028,7 +2040,7 @@ mod tests {
     /// code writes, and names that begin with a piece, such as `kr_{op}_f64`.
     #[test]
     fn the_shared_header_has_what_large_programs_need() {
-        let runtime = c_functions(&[KRAKEN_RUNTIME_H, PRINT_QUOTED_HELPERS, KRAKEN_TEXT_H].concat());
+        let runtime = c_functions(&[KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, SHOW_HELPERS].concat());
         let copies = c_functions(KR_SHARED_RUNTIME_H);
         assert!(runtime.len() > 160 && copies.len() > 60, "{} {}", runtime.len(), copies.len());
         let different: Vec<_> = copies.keys().filter(|name| runtime.get(*name) != copies.get(*name)).collect();
@@ -2058,8 +2070,14 @@ mod tests {
         writers.extend(std);
         let has: HashSet<&str> = generated_names(KR_SHARED_RUNTIME_H).chain(generated_names(KR_TASKS_SHARD_PREAMBLE)).collect();
         // Only other functions of the runtime call these, although `kr_fmt_{write}` could be one of them.
-        let inner =
-            ["kr_fmt_decimal", "kr_fmt_special", "kr_fmt_short", "kr_fmt_eight_digits", "kr_fmt_sixteen_digits"];
+        let inner = [
+            "kr_fmt_decimal",
+            "kr_fmt_special",
+            "kr_fmt_short",
+            "kr_fmt_eight_digits",
+            "kr_fmt_sixteen_digits",
+            "kr_show_escape",
+        ];
         let names: HashSet<&str> = writers.iter().flat_map(|text| generated_names(text)).collect();
         // Names such as `kr_max_{ty}`: what is before the `{` and after the `}`.
         let mut patterns: HashSet<(&str, &str)> = HashSet::new();
@@ -2074,13 +2092,12 @@ mod tests {
                 }
             }
         }
-        assert!(patterns.contains(&("kr_print_", "")), "{patterns:?}");
+        assert!(patterns.contains(&("kr_show_", "")), "{patterns:?}");
         let is_written = |name: &str| {
-            names.contains(name)
-                || !inner.contains(&name)
-                    && patterns.iter().any(|(before, after)| {
-                        name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
-                    })
+            let fits = |(before, after): &(&str, &str)| {
+                name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
+            };
+            !inner.contains(&name) && (names.contains(name) || patterns.iter().any(fits))
         };
         let missing: Vec<_> = runtime.keys().filter(|name| !has.contains(name.as_str()) && is_written(name)).collect();
         assert!(missing.is_empty(), "not in the header: {missing:?}");

@@ -1,0 +1,162 @@
+# Commands
+
+Every command of `kraken` and its options.
+
+## All commands
+
+| Command | What it does |
+| :--- | :--- |
+| [`kraken new <name>`](#kraken-new) | Makes a project |
+| [`kraken run [file]`](#kraken-run) | Builds a program and runs it |
+| [`kraken build [file]`](#kraken-build) | Builds a program |
+| [`kraken check [file]`](#kraken-check) | Looks for errors without building |
+| [`kraken test [paths]`](#kraken-test) | Runs the tests |
+| [`kraken fmt [paths]`](#kraken-fmt) | Formats files |
+| [`kraken lint [paths]`](#kraken-lint) | Finds mistakes and untidy code |
+| [`kraken doctor`](#kraken-doctor) | Checks the installation |
+| [`kraken lsp`](#kraken-lsp) | The language server for editors |
+| [`kraken lex`, `ast`, `ir`, `emit-c`](#look-inside-the-compiler) | Show what the compiler does |
+| `kraken --version`, `-V` | The version |
+
+In a folder with a [`kraken.toml`](tool-project.md), or below it, `run`, `build`, `check`, `test`, `fmt` and `lint` work without a path.
+
+## kraken new
+
+```sh
+kraken new hello
+```
+
+Makes a folder with `kraken.toml`, `src/main.kr` and `.gitignore`. The name can have letters, digits, `_` and `-`. A folder that already has files in it isn't touched.
+
+## kraken run
+
+```sh
+kraken run
+kraken run src/main.kr
+kraken run src/main.kr -- input.txt --verbose
+```
+
+Builds the program in a temporary folder and runs it. Everything after `--` goes to the program, which reads it with [`os.args`](std-os.md#args). The exit code is the one of the program. The options are the same as for `build`, without `-o`.
+
+## kraken build
+
+```sh
+kraken build
+kraken build src/main.kr -o hello
+```
+
+Makes one file that runs without `kraken`. In a project it is `target/<name>`. For a single file it has the name of the file, in the current folder.
+
+| Option | What it does |
+| :--- | :--- |
+| `-o <file>` | Where the program goes |
+| `--release` | Fast code. This is the default |
+| `--debug` | Builds faster, and an [overflow](ref-integers.md#overflow) panics |
+| `--overflow=auto` | Panics with `--debug`, and wraps around with `--release`. This is the default |
+| `--overflow=check` | Always panics |
+| `--overflow=wrap` | Always wraps around |
+| `--error-format=json` | [Errors as JSON](#errors-as-json) |
+
+Building needs `clang`. `kraken doctor` says how to get it.
+
+## kraken check
+
+```sh
+kraken check src/main.kr
+```
+
+Finds all errors without making a program, which is much faster. It takes `--error-format=json`.
+
+## kraken test
+
+```sh
+kraken test
+kraken test server/ math.kr
+kraken test --filter parse
+```
+
+Runs the [`test` blocks](ref-tests.md) in these files and folders. Without a path, it looks in the current folder and below, but not in hidden folders and `target/`.
+
+| Option | What it does |
+| :--- | :--- |
+| `--filter <text>`, `-f <text>` | Only tests with this text in their name |
+| `--exact` | The name has to be exactly the text of `--filter` |
+| `--debug` | An overflow panics. This is the default for tests |
+| `--release` | Fast code, as in the finished program |
+
+```text
+  PASS  src/main.kr :: one (152ms)
+  FAIL  src/main.kr :: two (4ms)
+        kraken panic: assertion failed: not equal
+          --> src/main.kr:6:21
+
+1 passed, 1 failed (301ms)
+```
+
+The exit code is 1 if a test failed.
+
+## kraken fmt
+
+```sh
+kraken fmt
+kraken fmt --check
+```
+
+Formats files in place. See [Formatter](tool-fmt.md).
+
+| Option | What it does |
+| :--- | :--- |
+| `--check` | Changes nothing, and lists the files that aren't formatted. The exit code is 1 if there are any |
+| `--stdin` | Reads code from the input and writes the result to the output |
+
+## kraken lint
+
+```sh
+kraken lint
+kraken lint --fix
+```
+
+Finds all errors and gives warnings. See [Linter](tool-lint.md).
+
+| Option | What it does |
+| :--- | :--- |
+| `--fix` | Repairs what can be repaired without changing what the program does |
+| `--error-format=json` | [Errors as JSON](#errors-as-json) |
+
+The exit code is 1 if there is an error. Warnings don't change it.
+
+## kraken doctor
+
+Checks the version, `clang` and the library, and builds and runs a small program. If something is missing, it says how to install it.
+
+## kraken lsp
+
+Editors start this by themselves. See [Editors](tool-editors.md).
+
+## Errors as JSON
+
+`check`, `build` and `lint` take `--error-format=json`. They write a list with one object for each problem:
+
+```json
+{
+  "severity": "error",
+  "message": "cannot assign to `count` because it is not mutable",
+  "file": "src/main.kr", "line": 3, "column": 5, "end_line": 3, "end_column": 10,
+  "labels": [{ "file": "src/main.kr", "line": 2, "column": 9, "message": "declared without `mut`" }],
+  "notes": [],
+  "help": "write `let mut count`",
+  "rule": null,
+  "code": "not-mutable"
+}
+```
+
+`code` is the short name in [Compiler Errors](ref-compiler-errors.md), and `rule` is the name of a [warning](tool-lint.md#rules).
+
+## Look inside the compiler
+
+| Command | Shows |
+| :--- | :--- |
+| `kraken lex <file>` | The words that the file is made of |
+| `kraken ast <file>` | The program as a tree |
+| `kraken ir <file>` | The steps of the program, with every place where memory is freed |
+| `kraken emit-c <file>` | The C code that `clang` gets |

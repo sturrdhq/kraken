@@ -7,7 +7,8 @@
 //! The libraries in C (SQLite, AWS-LC, libdeflate and the C files of the user) are built as always. The first three look
 //! for themselves what the processor has while they run. In C files of the user, clang would round differently.
 
-use std::process::Command;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus};
 
 use crate::diagnostics::{Failure, suggest_similar};
 use crate::parallel_build;
@@ -15,9 +16,13 @@ use crate::parallel_build;
 /// What clang calls the setting for this kind of processor.
 const FLAG: &str = if cfg!(target_arch = "x86_64") { "-march" } else { "-mcpu" };
 
+/// The signal for an instruction that the processor doesn't have, on macOS and Linux.
+const SIGILL: i32 = 4;
+
 /// The default is for every processor of this kind.
 #[derive(Debug, Default)]
 pub struct Cpu {
+    name: String,
     flags: Vec<String>,
     /// What clang understands by the name. For `native`, that is different on each computer.
     pub(crate) meaning: String,
@@ -44,11 +49,21 @@ impl Cpu {
                 meaning.push(' ');
             }
         }
-        Ok(Self { flags: vec![flag], meaning })
+        Ok(Self { name: name.to_string(), flags: vec![flag], meaning })
     }
 
     pub(crate) fn flags(&self) -> impl Iterator<Item = &str> {
         self.flags.iter().map(String::as_str)
+    }
+
+    /// Why a program for this processor stopped on this computer, if the processor was the reason. The system says nothing
+    /// to the user then.
+    pub fn why_stopped(&self, status: ExitStatus) -> Option<Failure> {
+        let is_other = !self.name.is_empty() && self.name != "native";
+        (is_other && status.signal() == Some(SIGILL)).then(|| {
+            let message = format!("the processor in this computer can't run a program for `{}`", self.name);
+            Failure::new("other-cpu", message).with_help("use `--cpu=native`, or leave `--cpu` out")
+        })
     }
 }
 
