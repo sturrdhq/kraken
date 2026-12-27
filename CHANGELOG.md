@@ -15,6 +15,10 @@ What comes with the next version. Each branch adds its line here, and the headin
 - **Changed, can break programs: `&fn(..)` now means a closure.** A pointer to a variable that holds a function is written `&(fn(..))`, and `&mut (fn(..))` to put another function in there. Before: `fn swap(f: &mut fn(int) -> int) { *f = half }`. Now: `fn swap(f: &mut (fn(int) -> int)) { *f = half }`. For the old form, the compiler says what to write.
 - A struct with several pointers can be passed on: a function can lend it, put it into another struct and give it away, also if it has a `&mut` next to other pointers. `get_or_insert` and `replace` take one too. Before, many safe programs got `cannot store a borrow of x into x itself`.
 
+### Faster
+
+- In a program with tasks, functions with many values that have to be closed compile much faster and are smaller. In a test program with 100 texts in one function, `clang` needs 0.9 seconds instead of 6.6, and the program has 81 KB of code instead of 344. In another one, it is 0.95 seconds instead of 3.2.
+
 ## 0.2.5
 
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
