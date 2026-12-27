@@ -819,7 +819,7 @@ fn main() {
 
 **What it costs.** Nothing is copied, and no memory is requested. A closure is a small struct on the stack with one pointer for each variable that it uses. The compiler writes a version of the called function for each closure that it gets, so the calls in there are direct and often disappear. This stops if the versions of one function get too large, or are nested more than four deep. Then the closure is called through a pointer.
 
-### Lists with closures (`filter`, `map`, `find`, `any`, `all`, `count`)
+### Lists with closures (`filter`, `map`, `find`, `any`, `all`, `count`, `retain`, `sort_by`)
 ```kraken
 struct User { name: str, age: int }
 
@@ -831,6 +831,11 @@ fn main() {
     if let first = users.find(|u| u.name.starts_with("C")) { print(first.name) }
     print(users.any(|u| u.age > 50), users.all(|u| u.age > 17), users.count(|u| u.age > 17))
     for name in users.filter(|u| u.age > 17).map(|u| &u.name) { print(name) }
+
+    let mut team = users
+    team.sort_by(|a, b| a.age < b.age)
+    team.retain(|u| u.age > 17)
+    print(team.len(), team[0].name)
 }
 ```
 
@@ -841,12 +846,16 @@ fn main() {
 | `xs.find(f)` | The first item that `f` says yes to, or `none`. |
 | `xs.any(f)`, `xs.all(f)` | A `bool`. They stop as soon as it is clear. |
 | `xs.count(f)` | How many items `f` says yes to. |
+| `xs.retain(f)` | Nothing. The list itself keeps the items that `f` says yes to, and the others close at once. |
+| `xs.sort_by(f)` | Nothing. The list or array itself is sorted: `f` says whether its first item comes before its second one. |
 
 - They work with `[T]`, `&[T]`, a part of a list and `[T; N]`. The closure gets what a `for` loop would get: a copy of a number, and a `&User` of a struct.
 - **One after the other.** In `users.filter(..).map(..)`, each item goes through both closures before the next one starts, as in Rust. This makes one list. With a `for` loop, `.len()`, `any`, `all`, `count` or `find` at the end, it makes none.
 - **Borrows.** The list, and everything that the closures use, stays borrowed until the last item. What `filter` and `find` give points into the list. So `load().filter(..)` is refused if the list from `load()` would be gone by then, but `load().map(|u| u.age)` works: it gives new values.
+- **`sort_by` keeps the order of equal items**, as in Rust. If `f` contradicts itself, such as `|a, b| true`, the order can be any, but each item stays in the list once.
+- The closures can change variables outside, such as a counter.
 - **`try` doesn't work in these closures yet.** Write the loop for that.
-- They are a loop in the compiled program, and cost the same as one written by hand.
+- They are a loop in the compiled program, and cost the same as one written by hand. `retain` and `sort_by` are written out for each closure, so no call goes through a pointer.
 
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.

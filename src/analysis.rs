@@ -324,6 +324,21 @@ pub const METHODS: &[Method] = &[
     ),
     method(
         On::List,
+        "retain",
+        "retain(f: &mut fn(&T) -> bool)",
+        true,
+        "Keeps the items that `f` says yes to, and closes the others: `users.retain(|u| u.age > 17)`.",
+    ),
+    method(
+        On::List,
+        "sort_by",
+        "sort_by(f: &mut fn(&T, &T) -> bool)",
+        true,
+        "Sorts the list. `f` says whether its first item comes before the second: `users.sort_by(|a, b| a.age < b.age)`. \
+         Equal items keep their order.",
+    ),
+    method(
+        On::List,
         "contains",
         "contains(value: T) -> bool",
         false,
@@ -6391,7 +6406,7 @@ impl Walker {
     /// The type of the items that `filter`, `map` and the other methods with a function go over. A closure gets one of
     /// them, and that is written down for it here.
     fn item_fn(&mut self, ty: &Ty, object: &Expr, method: &Ident, args: &[CallArg]) -> Option<Ty> {
-        const WITH_ITEMS: [&str; 6] = ["filter", "map", "find", "any", "all", "count"];
+        const WITH_ITEMS: [&str; 8] = ["filter", "map", "find", "any", "all", "count", "retain", "sort_by"];
         let (Ty::List(item) | Ty::Array(item, _)) = ty.target() else { return None };
         if !WITH_ITEMS.contains(&&method.name[..]) || self.method_of(ty.target(), &method.name).is_some() {
             return None;
@@ -6400,7 +6415,8 @@ impl Walker {
         let gets = item.clone().borrowed(false);
         for arg in args.iter().filter(|arg| matches!(arg.value.kind, ExprKind::Closure(_))) {
             let gives = if method.name == "map" { Ty::Unknown } else { Ty::named("bool") };
-            self.closures.insert(arg.value.span, KnownClosure { gets: vec![gets.clone()], gives });
+            let count = if method.name == "sort_by" { 2 } else { 1 };
+            self.closures.insert(arg.value.span, KnownClosure { gets: vec![gets.clone(); count], gives });
         }
         // `map` makes new values, and `filter` and `find` give those as they are.
         Some(if self.new_items.contains(&object.span) { item } else { gets })
@@ -6432,6 +6448,7 @@ impl Walker {
             }
             "find" => Ty::opt(item),
             "count" => Ty::named("usize"),
+            "retain" | "sort_by" => Ty::Void,
             _ => Ty::named("bool"),
         }
     }
@@ -7932,7 +7949,7 @@ pub(crate) mod tests {
                 // The checker handles these by itself.
                 let own = [
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap", "reserve", "filter", "map", "find", "any", "all", "count",
+                    "swap", "reserve", "filter", "map", "find", "any", "all", "count", "retain", "sort_by",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
