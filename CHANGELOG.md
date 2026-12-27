@@ -8,6 +8,10 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+### Repaired
+
+- A wrong program with pointers in a struct is refused now.
+
 ## 0.2.1
 
 - `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
