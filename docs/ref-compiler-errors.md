@@ -46,7 +46,6 @@ fn main() {}
 
 ```text
 error: cannot find type `User`
-  = help: did you mean `str`?
 ```
 
 **Fix:** Check the spelling, or [import](ref-modules.md#imports) it. [`Self`](ref-traits.md#self) only works in a trait and an `impl`.
@@ -103,7 +102,6 @@ when n {
 
 ```text
 error: duplicate `when` arm for `1`
-  = help: remove one of the two
 ```
 
 **Fix:** Remove one.
@@ -495,7 +493,6 @@ fn main() { print(add(1)) }
 
 ```text
 error: `add` takes 2 arguments, found 1
-  = help: it is declared as `add(a: int, b: int)`
 ```
 
 **Fix:** Compare it with the signature.
@@ -629,7 +626,6 @@ fn main() { print(sign(1)) }
 
 ```text
 error: `sign` does not return a value on every path
-  = help: add a `return` with a value of type `int`
 ```
 
 **Fix:** Add one at the end.
@@ -678,7 +674,6 @@ fn main() { save() }
 
 ```text
 error: `save` returns nothing, so `return` cannot take a value
-  = help: add `-> Type` to the function, or return without a value
 ```
 
 **Fix:** Add `-> int` to the signature, or remove the value.
@@ -729,7 +724,7 @@ fn main() {
 
 ```text
 error: `when` does not cover every variant of `Light`
-  = help: add a `Green { ... }` arm
+  = help: add an arm for `Green`, or add a `_` arm to match the rest
 ```
 
 **Fix:** Add an arm for each missing one, or a `_`.
@@ -746,7 +741,7 @@ when 5 {
 
 ```text
 error: `when` on `i64` is not exhaustive
-  = help: add a `_ { ... }` arm for everything else
+  = help: add a `_` arm to match the rest
 ```
 
 **Fix:** Add a `_` arm for all others.
@@ -827,7 +822,7 @@ fn main() {
 
 ```text
 error: cannot access `.name` on optional value `user`
-  = help: handle `none` first: `let value = ... else { return }`
+  = help: handle `none` with `else`, such as `let user = ... else { return }`
 ```
 
 **Fix:** Get the value with `else` or `if let` first.
@@ -874,7 +869,7 @@ fn main() { print(load() else 0) }
 
 ```text
 error: ambiguous `else` on `i64? fails str`
-  = help: handle the error first with `else err { ... }`, then the `none`
+  = help: handle the error first with `else err { ... }`
 ```
 
 **Fix:** Handle the error first, then the [optional](ref-optionals.md#an-optional-and-an-error).
@@ -891,7 +886,7 @@ fn main() { save() }
 
 ```text
 error: unhandled error from `save`
-  = help: add `else err { ... }` to handle the `str`
+  = help: handle the error with `else err { ... }`
 ```
 
 **Fix:** Use [`try`](ref-errors.md#try) or [`else`](ref-errors.md#else).
@@ -996,7 +991,6 @@ n = 2
 
 ```text
 error: cannot assign to `n` because it is not mutable
-  = help: write `let mut n`
 ```
 
 **Fix:** Write `let mut`.
@@ -1082,7 +1076,6 @@ print(name.take())
 
 ```text
 error: cannot call `.take()` on `name` because it is not mutable
-  = help: write `let mut name`
 ```
 
 **Fix:** Write `let mut`.
@@ -1477,9 +1470,9 @@ print(name)
 ```
 
 ```text
+error: block result borrows data that is dropped at the end of this block
 error: cannot borrow a temporary value
   = help: bind the value to a variable with `let` first
-error: block result borrows data that is dropped at the end of this block
 ```
 
 **Fix:** Declare the variable before the block.
