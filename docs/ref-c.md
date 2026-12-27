@@ -27,7 +27,55 @@ fn main() {
 - The header is always named. When the program is built, `clang` compares every declaration with it. A wrong number of parameters is an error, and so is a type that a value may not fit into. The message shows the right one. A larger type is fine, such as `i64` for the result of an `int`. `kraken check` doesn't need the header, so it doesn't compare.
 - The header can also be a file of your own, in the folder of the Kraken file.
 - A macro that is used like a function can be declared like one, with the types that fit: `fn MAX(a: i32, b: i32) -> i32` from `sys/param.h`. If it is a statement, such as `do { ... } while (0)`, it has no result.
-- What a block declares can only be used in the same file, and can't be `pub`. So a program usually has one small file around the C library, and the rest of the program uses that.
+- What a block declares can only be used in the same file, unless it is [`pub`](#use-it-in-other-files).
+
+## Use it in other files
+
+With a `pub` in front, a function, struct, union or constant of C belongs to its module like everything else. So only one file has to declare a library:
+
+```kraken project
+// file: kraken.toml
+[package]
+name = "drawing"
+version = "0.1.0"
+
+[c]
+sources = ["c/shapes.c"]
+include = ["c"]
+
+// file: c/shapes.h
+typedef struct { float width, height; } Box;
+#define MAX_BOXES 8
+float area(const Box *box);
+
+// file: c/shapes.c
+#include "shapes.h"
+
+float area(const Box *box) { return box->width * box->height; }
+
+// file: src/shapes.kr
+extern "C" from "shapes.h" {
+    pub const MAX_BOXES: i32
+    pub struct Box { width: f32, height: f32 }
+    pub fn area(box: *Box) -> f32
+}
+
+// file: src/main.kr
+import "shapes"
+
+fn main() {
+    let box = shapes.Box(width: 2.0, height: 3.5)
+    print(shapes.area(&box), shapes.MAX_BOXES)
+}
+//> 7 8
+```
+
+- **What is `pub` needs `pub` types.** Here, `area` has a `Box` in it, so `Box` is `pub` too. All fields of such a struct can be used everywhere.
+- **A pointer to a `pub` struct** can also be in a `pub` function or field of Kraken: `*mut shapes.Box`. No other C pointer can.
+- **A block can use a struct of another file:** `fn draw(box: *shapes.Box)`. `clang` checks that both headers mean the same struct.
+- **One name for a struct and a function**, such as `struct stat` and `stat()`, needs two modules, one for each.
+
+Often a small Kraken module around the library is better than `pub`. It can hide the pointers, [close what C has made](#close-a-c-value), and take a `&str` instead of a C text.
 
 ## Types
 

@@ -3033,18 +3033,18 @@ error: `length` is `pub`, but it has a C pointer in it
   = help: put the pointer in a private field of a struct, and make the struct `pub`
 ```
 
-**Fix:** Put the pointer in a private field of a struct, and make the struct `pub`.
+**Fix:** Put the pointer in a private field of a struct, and make the struct `pub`. A pointer to a struct of C that is [`pub`](ref-c.md#use-it-in-other-files) is fine.
 
 ### c-in-another-file
 
-A C function, struct or constant is used in a file that doesn't declare it.
+A C function, struct or constant is used in another file of the same module, and it isn't `pub`.
 
 ```text
 error: the C function `sqrt` can only be used in the file that declares it
-  = help: call it from a Kraken function in that file, and use that function here
+  = help: write `pub` in front of it, or call it from a Kraken function in that file
 ```
 
-**Fix:** Call it from a Kraken function in that file, and use this function everywhere else.
+**Fix:** Write [`pub`](ref-c.md#use-it-in-other-files) in front of it, or call it from a Kraken function in that file.
 
 ### c-header
 
