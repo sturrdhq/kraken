@@ -1134,7 +1134,13 @@ fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String)
 /// Builds a test that checks itself, and runs these modes at the same time, each in
 /// an empty folder.
 fn check_modes(dir: &TempDir, name: &str, source: &str, flags: &[&str], modes: &[&str]) {
-    let bin = &dir.build(name, source, flags);
+    dir.build(name, source, flags);
+    run_modes(dir, name, modes);
+}
+
+/// Runs these modes of a test that is built already.
+fn run_modes(dir: &TempDir, name: &str, modes: &[&str]) {
+    let bin = &dir.0.join(name);
     std::thread::scope(|s| {
         for mode in modes {
             s.spawn(move || {
@@ -1515,7 +1521,6 @@ fn connections_work() {
         "park",
         "room",
         "pollers",
-        "turns",
         "quick",
         "both",
         "closed",
@@ -1542,6 +1547,10 @@ fn connections_work() {
         s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..6]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
+    // Alone, because it looks who gets an answer first. If other programs compute, the system decides that too.
+    for name in ["net_fast", "net_checked", "net_threads"] {
+        if dir.0.join(name).exists() { run_modes(dir, name, &["turns"]); }
+    }
     // Alone, because on macOS it can reach other listeners with the same port.
     check_modes(dir, "net_addresses", NET_TEST, SANITIZE, &["addresses"]);
 }
