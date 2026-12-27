@@ -26,6 +26,8 @@ pub struct Function<'a> {
 pub struct Piece<'a> {
     /// Counted in bytes from the start of the function.
     pub end: u64,
+    /// What it calls, if this is a call and clang knows that.
+    pub callee: Option<&'a str>,
     /// Where the last instruction before `end` comes from. If clang put that function into another one, the place of
     /// that call is next, and so on.
     pub places: Vec<Place<'a>>,
@@ -399,8 +401,8 @@ struct Open<'a> {
     inlined: Vec<Inlined<'a>>,
     /// The machine code of each of them: from, to and which one.
     ranges: Vec<(u64, u64, usize)>,
-    /// The addresses after the calls.
-    calls: Vec<u64>,
+    /// The addresses after the calls, each with what it calls.
+    calls: Vec<(u64, Option<&'a str>)>,
 }
 
 /// All about one C file.
@@ -527,6 +529,15 @@ impl<'a> Unit<'a> {
         None
     }
 
+    fn known_name(&self, at: usize, known: &mut HashMap<usize, &'a str>) -> Option<&'a str> {
+        if let Some(name) = known.get(&at) {
+            return Some(name);
+        }
+        let name = self.name(at)?;
+        known.insert(at, name);
+        Some(name)
+    }
+
     fn ranges(&self, entry: &Entry, base: u64) -> Option<Vec<(u64, u64)>> {
         if let Some(low) = entry.low {
             let high = entry.high?;
@@ -584,11 +595,7 @@ impl<'a> Unit<'a> {
                     }
                 }
                 (tag::INLINED, Some(open)) => {
-                    let origin = entry.origin?;
-                    let function = match known.get(&origin) {
-                        Some(name) => name,
-                        None => known.entry(origin).or_insert(self.name(origin)?),
-                    };
+                    let function = self.known_name(entry.origin?, &mut known)?;
                     let number = open.inlined.len();
                     open.ranges.extend(self.ranges(&entry, base)?.into_iter().map(|(low, high)| (low, high, number)));
                     let (file, line, col) = (entry.file, entry.line as u32, entry.col as u32);
@@ -596,8 +603,11 @@ impl<'a> Unit<'a> {
                     inside = Some(number);
                 }
                 // The older kind of entry has the place after the call in another field.
-                (tag::CALL, Some(open)) if !entry.is_jump => open.calls.extend(entry.back),
-                (tag::GNU_CALL, Some(open)) if !entry.is_jump => open.calls.extend(entry.low),
+                (tag::CALL | tag::GNU_CALL, Some(open)) if !entry.is_jump => {
+                    let after = if kind.tag == tag::CALL { entry.back } else { entry.low };
+                    let callee = entry.origin.and_then(|origin| self.known_name(origin, &mut known));
+                    open.calls.extend(after.map(|after| (after, callee)));
+                }
                 _ => {}
             }
             if kind.has_children {
@@ -616,13 +626,13 @@ impl<'a> Open<'a> {
         let rows = &rows[first..first + rows[first..].partition_point(|row| row.addr < end)];
         let mut ends = std::mem::take(&mut self.calls);
         if !has_all_calls {
-            ends = rows.iter().skip(1).map(|row| row.addr).collect();
-            ends.extend(self.ranges.iter().flat_map(|(low, high, _)| [*low, *high]));
-            ends.push(end);
+            ends = rows.iter().skip(1).map(|row| (row.addr, None)).collect();
+            ends.extend(self.ranges.iter().flat_map(|(low, high, _)| [(*low, None), (*high, None)]));
+            ends.push((end, None));
         }
-        ends.retain(|at| *at > start && *at <= end);
+        ends.retain(|(at, _)| *at > start && *at <= end);
         ends.sort_unstable();
-        ends.dedup();
+        ends.dedup_by_key(|(at, _)| *at);
 
         // One is inside of the other, and the inner one has the higher number. So the last one that is still open is
         // the innermost one.
@@ -632,7 +642,7 @@ impl<'a> Open<'a> {
         let mut row = 0;
         let file = |number: u64| (number as usize).checked_sub(1).and_then(|i| files.get(i)).copied().unwrap_or("");
         let mut pieces: Vec<Piece> = Vec::with_capacity(ends.len());
-        for end in ends {
+        for (end, callee) in ends {
             // The call itself is just before the place where the function goes on.
             let at = end - 1;
             while let Some((_, high, number)) = ranges.next_if(|(low, _, _)| *low <= at) {
@@ -656,7 +666,7 @@ impl<'a> Open<'a> {
                 place = (one.file, one.line, one.col);
                 next = one.parent;
             }
-            pieces.push(Piece { end: end - start, places });
+            pieces.push(Piece { end: end - start, callee, places });
         }
         Function { name: self.name, size: end - start, is_exact: has_all_calls, pieces }
     }

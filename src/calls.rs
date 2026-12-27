@@ -97,10 +97,14 @@ impl Pieces {
         let mut out = Self::default();
         let mut numbers: HashMap<String, usize> = HashMap::new();
         for function in binary.functions()? {
+            let is_kraken = kraken_function(function.name).is_some();
             let mut pieces: Vec<(u32, Vec<(usize, u32)>)> = Vec::new();
             for piece in &function.pieces {
                 let mut calls: Vec<(usize, u32)> = Vec::new();
-                for place in &piece.places {
+                // clang can move code that seldom runs into a function like `kr_fn_run.cold.1`, and call that. Then the
+                // places are in that function already.
+                let is_moved = piece.callee.is_some_and(|name| name.contains(".cold"));
+                for place in piece.places.iter().filter(|_| !is_moved) {
                     let Some(name) = kraken_function(place.function) else { continue };
                     let line = lines.get((place.line as usize).wrapping_sub(1)).copied().unwrap_or("");
                     let number = number_before(line, place.col);
@@ -119,11 +123,10 @@ impl Pieces {
                 let end = u32::try_from(piece.end).ok()?;
                 match pieces.last_mut() {
                     Some((last, same)) if !function.is_exact && *same == calls => *last = end,
-                    _ if function.is_exact && calls.is_empty() => {}
+                    _ if function.is_exact && calls.is_empty() && !is_kraken => {}
                     _ => pieces.push((end, calls)),
                 }
             }
-            let is_kraken = kraken_function(function.name).is_some();
             if is_kraken || pieces.iter().any(|(_, calls)| !calls.is_empty()) {
                 out.names.push(function.name.to_string());
                 let size = u32::try_from(function.size).ok()?;
@@ -307,7 +310,7 @@ impl Table {
                     let calls: Vec<_> =
                         calls.iter().filter_map(|(name, call)| known[*name].map(|i| (&callers[i], i, *call))).collect();
                     let calls = writer.calls(&calls);
-                    if calls > 0 || !function.is_exact {
+                    if calls > 0 || !function.is_exact || own > 0 {
                         put(&mut pieces, (end - last) as usize);
                         put(&mut pieces, calls);
                         last = *end;

@@ -97,9 +97,14 @@ KR_CRASH_LINK _Noreturn void kr_crash(void);
 #define kr_crash abort
 #endif
 
-/* Writes the functions that led here, with the place of each call. `has_place` says if the message has the
-   place of the crash already. */
+/* Shows the functions that led here, with the place of each call. `src/runtime/calls.c` does that, if the compiler has
+   added it with the table that it needs. It is in a file of its own, so that not every build has to compile it.
+   `has_place` says if the message has the place of the crash already. */
 KR_COLD static void kr_calls_show(bool has_place);
+#if defined(KR_SHOWS_CALLS)
+extern void kr_calls_list(bool has_place, uintptr_t stack_end) KR_HIDDEN;
+extern void kr_calls_list_overflow(const void* context, uintptr_t stack_end) KR_HIDDEN;
+#endif
 
 /* The lock keeps the messages of two threads apart. */
 KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_panic_show(const char* msg) {
@@ -281,8 +286,6 @@ static uintptr_t kr_stack_pointer(const ucontext_t* c) {
 #endif
 }
 
-KR_COLD static void kr_calls_show_overflow(const ucontext_t* c);
-
 static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
     const KrStackGuard* g = &kr_stack_guard;
     uintptr_t at = (uintptr_t)info->si_addr;
@@ -298,7 +301,9 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
         ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)n;
-        kr_calls_show_overflow((const ucontext_t*)context);
+#if defined(KR_SHOWS_CALLS)
+        kr_calls_list_overflow(context, g->high);
+#endif
         abort();
     }
     /* The signal is blocked until this handler returns, and then ends the program
@@ -431,321 +436,15 @@ __attribute__((constructor)) static void kr_stack_guard_init(void) {
 #define KR_HAS_STACK_GUARD 1
 #endif
 
-/* ============================================================================
- * The list of functions that led to a crash
- *
- * The compiler puts a table into the program, from the addresses where functions go on
- * after a call to names and places. `src/calls.rs` says what is in it. A program without
- * the table works too, and then this shows nothing.
- *
- * A program crashes when something is wrong already, for example because no memory or no
- * stack is left. So this needs no other memory than the stack, and each read of the table
- * checks its limits. It writes without stdio, because a signal handler can't use that.
- * ============================================================================ */
-
-#include <unistd.h>
-#if defined(__APPLE__)
-/* Without the table, both are the same place. */
-extern const uint8_t kr_calls_start[] __asm("section$start$__TEXT$__kr_calls");
-extern const uint8_t kr_calls_end[] __asm("section$end$__TEXT$__kr_calls");
+KR_COLD static void kr_calls_show(bool has_place) {
+#if !defined(KR_SHOWS_CALLS)
+    (void)has_place;
+#elif defined(KR_HAS_STACK_GUARD)
+    kr_calls_list(has_place, kr_stack_guard.high);
 #else
-extern const uint8_t kr_calls_start[] __attribute__((weak, visibility("hidden")));
-extern const uint8_t kr_calls_end[] __attribute__((weak, visibility("hidden")));
-#if defined(KR_CLEANS_UP)
-#include <unwind.h>
-#elif defined(__GLIBC__)
-#include <execinfo.h>
+    kr_calls_list(has_place, 0);
 #endif
-#endif
-
-/* So many are shown from the start of the list, and from its end. The rest is only counted. */
-#define KR_CALLS_SHOWN 24u
-
-typedef struct KrCall {
-    uint32_t name; /* a place in the table, or 0 */
-    uint32_t line; /* 0 if it isn't known */
-    uint32_t col;
-    uint32_t times;
-} KrCall;
-
-typedef struct KrCallList {
-    const uint8_t* table;
-    uint32_t size;
-    size_t shown;
-    bool has_place;
-    KrCall now;                  /* the last one, until another one comes */
-    KrCall last[KR_CALLS_SHOWN]; /* the last ones that aren't shown yet, in a circle */
-    size_t waiting;
-    size_t used;
-    char text[1024];
-} KrCallList;
-
-static void kr_calls_write(KrCallList* l) {
-    size_t done = 0;
-    while (done < l->used) {
-        ssize_t n = write(STDERR_FILENO, l->text + done, l->used - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += (size_t)n;
-    }
-    l->used = 0;
 }
-
-static void kr_calls_byte(KrCallList* l, char c) {
-    if (l->used == sizeof(l->text)) kr_calls_write(l);
-    l->text[l->used++] = c;
-}
-
-static void kr_calls_text(KrCallList* l, const char* text) {
-    while (*text) kr_calls_byte(l, *text++);
-}
-
-static void kr_calls_number(KrCallList* l, uint64_t n) {
-    char digits[20];
-    size_t count = 0;
-    do digits[count++] = (char)('0' + n % 10u); while ((n /= 10u) > 0);
-    while (count > 0) kr_calls_byte(l, digits[--count]);
-}
-
-/* The next number of the table, or 0 at its end. */
-static uint32_t kr_calls_next(const KrCallList* l, uint32_t* at) {
-    uint32_t n = 0;
-    for (unsigned shift = 0; shift < 32u && *at < l->size; shift += 7u) {
-        uint8_t byte = l->table[(*at)++];
-        n |= (uint32_t)(byte & 0x7fu) << shift;
-        if (byte < 0x80u) return n;
-    }
-    return 0;
-}
-
-static uint32_t kr_calls_u32(const KrCallList* l, uint64_t at) {
-    uint32_t n = 0;
-    if (at + sizeof(n) <= l->size) memcpy(&n, l->table + at, sizeof(n));
-    return n;
-}
-
-static void kr_calls_from_table(KrCallList* l, uint32_t at) {
-    while (at < l->size && l->table[at]) kr_calls_byte(l, (char)l->table[at++]);
-}
-
-static void kr_calls_place(KrCallList* l, const KrCall* c) {
-    uint32_t at = c->name;
-    kr_calls_from_table(l, kr_calls_next(l, &at));
-    kr_calls_byte(l, ':');
-    kr_calls_number(l, c->line);
-    kr_calls_byte(l, ':');
-    kr_calls_number(l, c->col);
-}
-
-static void kr_calls_line(KrCallList* l, const KrCall* c) {
-    bool is_first = l->shown++ == 0;
-    if (is_first && c->line > 0 && !l->has_place) {
-        kr_calls_text(l, "  --> ");
-        kr_calls_place(l, c);
-        kr_calls_byte(l, '\n');
-    }
-    kr_calls_text(l, is_first ? "     in " : "     called by ");
-    uint32_t at = c->name;
-    (void)kr_calls_next(l, &at); /* its file */
-    kr_calls_from_table(l, at);
-    if (!is_first && c->line > 0) {
-        kr_calls_text(l, " at ");
-        kr_calls_place(l, c);
-    }
-    if (c->times > 1u) {
-        kr_calls_text(l, " (");
-        kr_calls_number(l, c->times);
-        kr_calls_text(l, " times)");
-    }
-    kr_calls_byte(l, '\n');
-}
-
-/* Shows the one before, or keeps it if there are many. */
-static void kr_calls_flush(KrCallList* l) {
-    if (l->now.name == 0) return;
-    if (l->shown < KR_CALLS_SHOWN) kr_calls_line(l, &l->now);
-    else l->last[l->waiting++ % KR_CALLS_SHOWN] = l->now;
-}
-
-static void kr_calls_add(KrCallList* l, KrCall c) {
-    KrCall* now = &l->now;
-    if (c.name == now->name) {
-        /* A function that calls the one for its own loop. */
-        if (c.line == 0) return;
-        bool is_first = l->shown == 0 && now->times == 1u;
-        if (!is_first && c.line == now->line && c.col == now->col) {
-            now->times++;
-            return;
-        }
-    }
-    kr_calls_flush(l);
-    *now = c;
-    now->times = 1;
-}
-
-/* Adds the functions for the machine code at `pc`: the one that it was written in, and those that clang put that one
- * into. After a call, `pc` is the place where the function goes on. */
-static void kr_calls_at(KrCallList* l, uintptr_t pc, bool is_after_call) {
-    int64_t from = (int64_t)(pc - (is_after_call ? 1u : 0u)) - (int64_t)(uintptr_t)l->table;
-    /* The last function that starts before it. */
-    uint32_t low = 0, high = kr_calls_u32(l, 8);
-    while (low < high) {
-        uint32_t middle = low + (high - low) / 2u;
-        if ((int32_t)kr_calls_u32(l, 12u + 8u * (uint64_t)middle) <= from) low = middle + 1u;
-        else high = middle;
-    }
-    if (low == 0) return;
-    uint64_t entry = 12u + 8u * (uint64_t)(low - 1u);
-    uint64_t offset = (uint64_t)(from - (int32_t)kr_calls_u32(l, entry));
-    uint32_t at = kr_calls_u32(l, entry + 4u);
-    uint32_t size = kr_calls_next(l, &at), name = kr_calls_next(l, &at);
-    bool is_exact = kr_calls_next(l, &at) == 1u;
-    if (offset >= size) return;
-    uint64_t end = 0;
-    for (uint32_t more; (more = kr_calls_next(l, &at)) > 0;) {
-        uint32_t call = kr_calls_next(l, &at);
-        end += more;
-        if (end <= offset) continue;
-        if (is_exact && !(is_after_call && end == offset + 1u)) break;
-        while (call > 0) {
-            uint32_t next = call;
-            KrCall c = {.name = kr_calls_next(l, &next)};
-            c.line = kr_calls_next(l, &next);
-            c.col = kr_calls_next(l, &next);
-            next = kr_calls_next(l, &next);
-            if (c.name > 0) kr_calls_add(l, c);
-            /* The one that comes next was written before. So this ends, also if the table is wrong. */
-            call = next < call ? next : 0;
-        }
-        return;
-    }
-    if (name > 0) kr_calls_add(l, (KrCall){.name = name});
-}
-
-static bool kr_calls_begin(KrCallList* l, bool has_place) {
-    if (kr_calls_start == NULL || kr_calls_end <= kr_calls_start) return false;
-    size_t size = (size_t)(kr_calls_end - kr_calls_start);
-    if (size < 12u || size > INT32_MAX || memcmp(kr_calls_start, "krcalls1", 8) != 0) return false;
-    l->table = kr_calls_start;
-    l->size = (uint32_t)size;
-    l->has_place = has_place;
-    l->now.name = 0;
-    l->shown = l->waiting = l->used = 0;
-    return true;
-}
-
-static void kr_calls_end_list(KrCallList* l) {
-    kr_calls_flush(l);
-    size_t kept = l->waiting < KR_CALLS_SHOWN ? l->waiting : KR_CALLS_SHOWN;
-    if (l->waiting > kept) {
-        kr_calls_text(l, "     ... ");
-        kr_calls_number(l, l->waiting - kept);
-        kr_calls_text(l, " more\n");
-    }
-    for (size_t i = l->waiting - kept; i < l->waiting; i++) kr_calls_line(l, &l->last[i % KR_CALLS_SHOWN]);
-    kr_calls_write(l);
-}
-
-#if defined(__APPLE__)
-
-/* On macOS, each function that calls another one keeps the place of the one before it, and where that goes on. */
-static void kr_calls_walk(KrCallList* l, uintptr_t frame) {
-    uintptr_t high = UINTPTR_MAX;
-#if defined(KR_HAS_STACK_GUARD)
-    if (frame >= kr_stack_guard.low && frame < kr_stack_guard.high) high = kr_stack_guard.high;
-#endif
-    while (frame > 0 && frame % sizeof(void*) == 0 && frame < high - 2u * sizeof(void*)) {
-        const uintptr_t* record = (const uintptr_t*)frame;
-        if (record[1] == 0) break;
-        kr_calls_at(l, record[1], true);
-        if (record[0] <= frame) break;
-        frame = record[0];
-    }
-}
-
-KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_calls_show(bool has_place) {
-    KrCallList l;
-    if (!kr_calls_begin(&l, has_place)) return;
-    kr_calls_walk(&l, (uintptr_t)__builtin_frame_address(0));
-    kr_calls_end_list(&l);
-}
-
-#if defined(KR_HAS_STACK_GUARD)
-KR_NOINLINE KR_COLD KR_CALM static void kr_calls_show_overflow(const ucontext_t* c) {
-    KrCallList l;
-    if (!kr_calls_begin(&l, false)) return;
-#if defined(__aarch64__)
-    uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(c->uc_mcontext->__ss);
-    uintptr_t frame = (uintptr_t)__darwin_arm_thread_state64_get_fp(c->uc_mcontext->__ss);
-#else
-    uintptr_t pc = (uintptr_t)c->uc_mcontext->__ss.__rip;
-    uintptr_t frame = (uintptr_t)c->uc_mcontext->__ss.__rbp;
-#endif
-    kr_calls_at(&l, pc, false);
-    kr_calls_walk(&l, frame);
-    kr_calls_end_list(&l);
-}
-#endif
-
-#elif defined(KR_CLEANS_UP)
-
-static _Unwind_Reason_Code kr_calls_step(struct _Unwind_Context* at, void* list) {
-    int is_here = 0;
-    uintptr_t pc = _Unwind_GetIPInfo(at, &is_here);
-    if (pc == 0) return _URC_END_OF_STACK;
-    kr_calls_at((KrCallList*)list, pc, !is_here);
-    return _URC_NO_REASON;
-}
-
-KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_calls_show(bool has_place) {
-    KrCallList l;
-    if (!kr_calls_begin(&l, has_place)) return;
-    _Unwind_Backtrace(kr_calls_step, &l);
-    kr_calls_end_list(&l);
-}
-
-#if defined(KR_HAS_STACK_GUARD)
-/* It finds the way from the handler to the function that ran out of stack. */
-KR_NOINLINE KR_COLD KR_CALM static void kr_calls_show_overflow(const ucontext_t* c) {
-    (void)c;
-    kr_calls_show(false);
-}
-#endif
-
-#else
-
-KR_UNUSED KR_NOINLINE KR_COLD KR_CALM static void kr_calls_show(bool has_place) {
-    KrCallList l;
-    if (!kr_calls_begin(&l, has_place)) return;
-#if defined(__GLIBC__)
-    /* Such a program has only one thread. This is only used here, and it isn't in the file. */
-    static void* found[64 * 1024];
-    int count = backtrace(found, (int)(sizeof(found) / sizeof(found[0])));
-    for (int i = 0; i < count; i++) kr_calls_at(&l, (uintptr_t)found[i], true);
-#endif
-    kr_calls_end_list(&l);
-}
-
-#if defined(KR_HAS_STACK_GUARD)
-extern const char __executable_start[] __attribute__((weak, visibility("hidden")));
-extern const char __etext[] __attribute__((weak, visibility("hidden")));
-
-/* `backtrace` can load a library, and that needs memory. If the stack ended inside of `malloc`, that would wait
- * for itself. So this only shows something if the stack ended in a function of the program. */
-KR_NOINLINE KR_COLD KR_CALM static void kr_calls_show_overflow(const ucontext_t* c) {
-#if defined(__aarch64__)
-    uintptr_t pc = (uintptr_t)c->uc_mcontext.pc;
-#elif defined(__x86_64__)
-    uintptr_t pc = (uintptr_t)c->uc_mcontext.gregs[REG_RIP];
-#else
-    uintptr_t pc = 0;
-    (void)c;
-#endif
-    if (pc >= (uintptr_t)__executable_start && pc < (uintptr_t)__etext) kr_calls_show(false);
-}
-#endif
-
-#endif
 
 /* ============================================================================
  * Sized-Free Runtime Allocator
@@ -2630,6 +2329,9 @@ typedef struct KrAt {
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub static KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+
+/// Writes the list of functions that led to a crash. A file of its own, which is compiled once and then kept.
+pub static KRAKEN_CALLS_C: &str = include_str!("runtime/calls.c");
 
 /// The table of a map. Needs `KRAKEN_RUNTIME_H` before it. Only programs with a map get it.
 pub static KRAKEN_MAP_H: &str = include_str!("runtime/map.h");

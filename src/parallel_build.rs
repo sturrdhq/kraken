@@ -24,7 +24,7 @@ use crate::codegen_c::{
 };
 use crate::diagnostics::{Failure, why};
 use crate::ir::IrModule;
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
+use crate::runtime::{KRAKEN_CALLS_C, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H, awslc, libdeflate};
 use crate::span::SourceFile;
 use crate::types::TypeRegistry;
 
@@ -225,6 +225,31 @@ pub(crate) fn cached_compress_object(cache_root: &Path) -> Result<PathBuf, Strin
     }
 }
 
+/// Says that a program shows the list of functions that led to a crash.
+pub(crate) const SHOWS_CALLS: &str = "-DKR_SHOWS_CALLS";
+
+/// The code for that, compiled once and then kept in the cache.
+pub(crate) fn cached_calls_object(cache_root: &Path, cleans_up: bool) -> Result<PathBuf, String> {
+    let mut flags = vec!["-std=c11", "-Oz"];
+    if cleans_up {
+        flags.extend(["-fexceptions", "-DKR_CLEANS_UP"]);
+    }
+    let mut key = Sha256::new();
+    // It is the same with any clang, and asking for the version would take longer than all else here.
+    for part in [CACHE_SCHEMA_VERSION].iter().chain(&flags) {
+        key.update(part.as_bytes());
+        key.update(b"\0");
+    }
+    key.update(KRAKEN_CALLS_C.as_bytes());
+    let object = cache_root.join(format!("calls-{}.o", bytes_to_hex(&key.finalize())));
+    if !cache::has(&object) {
+        let source = object.with_extension("c");
+        write_file_once(&source, KRAKEN_CALLS_C, "calls")?;
+        compile_c_to_cached_obj(&source, None, None, &flags, cache_root, &object, "calls")?;
+    }
+    Ok(object)
+}
+
 /// Calls `make` with a new folder and the file to write, if there is no `library` yet. Of several builds at the same
 /// time, only one makes it, and the others wait for it.
 fn make_tls_library_once(
@@ -350,6 +375,7 @@ fn runtime_compile_flags(release: bool, werror: bool, cleans_up: bool) -> Vec<&'
     }
     #[cfg(target_os = "linux")]
     flags.push("-fstack-clash-protection");
+    flags.push(SHOWS_CALLS);
     flags
 }
 
@@ -1022,6 +1048,7 @@ fn compile_sharded(
     let known = Known { callers: &sharded.callers, sources };
     let table = env::temp_dir().join(format!("kraken_calls_{}_{}", std::process::id(), BUILD_SEQ.fetch_add(1, Ordering::Relaxed)));
     let calls = Table::new(&pieces, known).link(&table, &mut link);
+    link.arg(cached_calls_object(&cache_root, sharded.cleans_up)?);
     if release {
         link.args(release_link_flags(c_parts));
     }

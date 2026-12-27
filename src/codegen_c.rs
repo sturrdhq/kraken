@@ -384,21 +384,23 @@ pub fn compile_c(
     #[cfg(target_os = "linux")]
     cmd.arg("-fstack-clash-protection");
     let mut table = None;
-    if let Some(known) = known {
+    // Without a cache folder, the program still works.
+    let calls_object = known.and_then(|_| parallel_build::cached_calls_object(&cache::folder().ok()?, c_source.contains(CLEANS_UP)).ok());
+    if let (Some(known), Some(calls_object)) = (known, &calls_object) {
         // What the table needs is only in the object file.
         let object = temporary("o");
         files.0.push(object.clone());
         if release {
             cmd.args(calls::DESCRIBE);
         }
-        run_clang(cmd.arg("-c").arg(&c_path).arg("-o").arg(&object))?;
+        run_clang(cmd.args([parallel_build::SHOWS_CALLS, "-c"]).arg(&c_path).arg("-o").arg(&object))?;
         cmd = Command::new("clang");
         if let Some(pieces) = Pieces::read(&object, c_source) {
             let file = temporary("calls");
             files.0.push(file.clone());
             table = Table::new(&[pieces], known).link(&file, &mut cmd);
         }
-        cmd.arg(&object);
+        cmd.arg(&object).arg(calls_object);
     } else {
         cmd.arg(&c_path);
     }
@@ -435,7 +437,7 @@ pub fn compile_c(
         table.finish(out_bin);
     }
     // clang does this itself if it makes the program from the C code in one step.
-    if cfg!(target_os = "macos") && !release && known.is_some() {
+    if cfg!(target_os = "macos") && !release && calls_object.is_some() {
         parallel_build::keep_debug_info(out_bin)?;
     }
     Ok(())
