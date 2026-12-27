@@ -10359,11 +10359,24 @@ KR_UNUSED static void _kr_run_{cname}(void* _raw) {{
             None => "a closure".to_string(),
         };
         let shown = escape_c_str(&shown);
-        for (id, name, ty) in &f.params {
-            if matches!(ty, Type::Ref { .. } | Type::CPtr { .. }) {
-                let message = format!("C gave null for `{name}` in {shown}, but its type has no `?`");
-                writeln!(self.out, "    if (KR_UNLIKELY(v{id} == NULL)) kr_fatal(\"{message}\");").unwrap();
+        let never_null: Vec<(LocalId, &str)> = f
+            .params
+            .iter()
+            .filter(|(_, _, ty)| matches!(ty, Type::Ref { .. } | Type::CPtr { .. }))
+            .map(|(id, name, _)| (*id, &name[..]))
+            .collect();
+        if !never_null.is_empty() {
+            // One way out for all of them. With more, clang makes a stack frame in each call.
+            let tests: Vec<String> = never_null.iter().map(|(id, _)| format!("v{id} == NULL")).collect();
+            let mut message = String::new();
+            for (i, (id, name)) in never_null.iter().enumerate() {
+                if i + 1 < never_null.len() {
+                    write!(message, "v{id} == NULL ? ").unwrap();
+                }
+                write!(message, "\"C gave null for `{name}` in {shown}, but its type has no `?`\"").unwrap();
+                message += if i + 1 < never_null.len() { " : " } else { "" };
             }
+            writeln!(self.out, "    if (KR_UNLIKELY({})) kr_fatal({message});", tests.join(" || ")).unwrap();
         }
         let pointers: Vec<(LocalId, &str, bool)> = f
             .params
