@@ -1,0 +1,258 @@
+//! `kraken add`, `kraken remove` and `kraken update`: they change the libraries in `kraken.toml`, and `kraken.lock` with it.
+//!
+//! Both files are only written when everything else worked, so after an error they are as before.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::diagnostics::why_unreadable;
+use crate::git;
+use crate::libraries::problem;
+use crate::lock::{self, Locked};
+use crate::manifest::{self, Dependency, From, Manifest, Problem, edit};
+use crate::releases::{self, Changes, Known};
+use crate::store::Store;
+use crate::versions::{self, Address, Version};
+
+/// What to print, one line for each.
+type Said = Vec<String>;
+
+/// Brings `kraken.lock` in line with `kraken.toml`.
+pub fn lock(project: &Manifest) -> Result<Said, Problem> {
+    let lock = releases::new_lock(project, &Known::new())?;
+    lock.write()?;
+    Ok(said(lock.changes))
+}
+
+/// Adds a library: `github.com/ada/colors`, `github.com/ada/colors@1.4.0` or `../colors`. `word` is what it is called in
+/// this project. Without one, that is its own name.
+pub fn add(project: &Manifest, typed: &str, word: Option<&str>) -> Result<Said, Problem> {
+    let file = project.root.join(manifest::FILE);
+    let wrong = |message: String, help: Option<String>| Problem::Other {
+        code: "wrong-library",
+        file: file.display().to_string(),
+        message,
+        help,
+    };
+    if let Some((why, help)) = word.and_then(manifest::wrong_word) {
+        return Err(wrong(why, help));
+    }
+    let mut known = Known::new();
+    let (name, from, value) = if typed.starts_with(['.', '/']) {
+        let folder = from_root(project, Path::new(typed)).ok_or_else(|| wrong(format!("`{typed}` can't be reached from this project"), None))?;
+        let written = folder.to_str().filter(|path| !path.contains(['\'', '\n', '\r'])).ok_or_else(|| wrong(format!("`{typed}` can't be written there"), None))?;
+        let library = manifest::load_library(manifest::path_of(&project.root, written), word.unwrap_or("this library"))?;
+        // A `'` starts a text in which nothing else has a meaning.
+        let quote = if written.contains(['"', '\\']) { '\'' } else { '"' };
+        (library.name, From::Folder(library.root), format!("{{ path = {quote}{written}{quote} }}"))
+    } else {
+        let (address, version) = versions::split(typed);
+        let address = Address::typed(address).map_err(|why| {
+            let is_folder = Path::new(typed).is_dir();
+            wrong(why, is_folder.then(|| format!("for the folder, write `kraken add ./{typed}`")))
+        })?;
+        let version = version.map(|version| {
+            let plain = version.strip_prefix('v').unwrap_or(version);
+            let help = "a version has three numbers, such as `1.4.0`. Without `@` and a version, you get the newest one";
+            Version::parse(plain).ok_or_else(|| wrong(format!("`{version}` is not a version"), Some(help.to_string())))
+        });
+        let version = version.transpose()?;
+        if let Some(same) = same_library(project, &address, version.as_ref()) {
+            let From::Git(_, there) = &same.from else { unreachable!("it comes from git") };
+            let help = format!("change its version there and run `kraken add`, or run `kraken update {}` for the newest one", same.name);
+            return Err(wrong(format!("this library is there already: `{}` is {address} {there}", same.name), Some(help)));
+        }
+        let store = Store::open().map_err(|why| problem("library-cache", &file, why))?;
+        let version = match version {
+            Some(version) => version,
+            None => newest(&store, &address, None).map_err(|why| wrong(why, None))?,
+        };
+        let new = releases::download(&store, &address, &version).map_err(|refused| wrong(releases::why(refused, &address, &version), None))?;
+        let shown = PathBuf::from(format!("{address} {version}"));
+        let name = releases::name_of(shown, &new.1, word.unwrap_or("this library"))?;
+        known.insert((address.key(), version.clone()), new);
+        let value = format!("{{ git = \"{address}\", version = \"{version}\" }}");
+        (name, From::Git(address, version), value)
+    };
+
+    let word = word.unwrap_or(&name);
+    let other_word = || Some(format!("give it another name here: `kraken add {typed} --as my_{word}`"));
+    if let Some(there) = project.dependencies.iter().find(|one| one.name.eq_ignore_ascii_case(word)) {
+        let is_same = there.name == word && there.from == from;
+        let message = if is_same { format!("`{word}` is there already") } else { format!("another library is called `{}` there", there.name) };
+        return Err(wrong(message, other_word().filter(|_| !is_same)));
+    }
+    let is_library = project.entry.is_none();
+    let is_taken = |name: &str| name.eq_ignore_ascii_case(word) || !is_library && name.strip_suffix(".kr").is_some_and(|name| name.eq_ignore_ascii_case(word));
+    let mut own = fs::read_dir(manifest::here(&project.top)).into_iter().flatten().flatten().map(|entry| entry.file_name());
+    if let Some(own) = own.find(|own| own.to_str().is_some_and(is_taken)) {
+        let own = project.top.join(own);
+        return Err(wrong(format!("the name `{word}` is taken by `{}`", own.display()), other_word()));
+    }
+    let new = Dependency { name: word.to_string(), from, span: Default::default() };
+    let mut wanted: Vec<Dependency> = project.dependencies.clone();
+    wanted.push(new);
+    let by_hand = format!("add this line by hand, and then run `kraken add`: `{word} = {value}`");
+    let mut said = change(project, &wanted, |text| edit::add(text, word, &value), &by_hand, &known)?;
+    said.push(format!("`import \"{word}\"` leads to it"));
+    Ok(said)
+}
+
+/// Removes libraries by the words for them.
+pub fn remove(project: &Manifest, words: &[String]) -> Result<Said, Problem> {
+    for word in words {
+        find(project, word)?;
+    }
+    let wanted: Vec<Dependency> = project.dependencies.iter().filter(|one| !words.contains(&one.name)).cloned().collect();
+    let edit = |text: &str| words.iter().try_fold(text.to_string(), |text, word| edit::remove(&text, word));
+    change(project, &wanted, edit, "remove the line by hand, and then run `kraken add`", &Known::new())
+}
+
+/// Raises libraries to the newest version of their line, such as 1.x.
+pub fn update(project: &Manifest, words: &[String]) -> Result<Said, Problem> {
+    let file = project.root.join(manifest::FILE);
+    let store = Store::open().map_err(|why| problem("library-cache", &file, why))?;
+    let mut wanted = project.dependencies.clone();
+    let mut raised: Vec<(&String, Version)> = Vec::new();
+    let mut said = Said::new();
+    for word in words {
+        let From::Git(address, now) = &find(project, word)?.from else {
+            return Err(problem("wrong-library", &file, format!("`{word}` is a folder, so there are no other versions")));
+        };
+        let newest = newest(&store, address, Some(now)).map_err(|why| problem("library-download", &file, why))?;
+        if newest <= *now {
+            said.push(format!("{word} {now} is the newest version"));
+            continue;
+        }
+        for one in wanted.iter_mut().filter(|one| one.name == *word) {
+            one.from = From::Git(address.clone(), newest.clone());
+        }
+        raised.push((word, newest));
+    }
+    let edit = |text: &str| raised.iter().try_fold(text.to_string(), |text, (word, version)| edit::set_version(&text, word, &version.to_string()));
+    said.extend(change(project, &wanted, edit, "change the version by hand, and then run `kraken add`", &Known::new())?);
+    Ok(said)
+}
+
+/// Says which libraries have newer versions. This changes nothing.
+pub fn news(project: &Manifest) -> Result<Said, Problem> {
+    let file = project.root.join(manifest::FILE);
+    let store = Store::open().map_err(|why| problem("library-cache", &file, why))?;
+    let text = fs::read_to_string(project.root.join(lock::FILE)).unwrap_or_default();
+    let locked = if text.is_empty() { Vec::new() } else { lock::read(&text).unwrap_or_default() };
+    let mut all: Vec<(Option<&str>, Address, Version)> = Vec::new();
+    for one in &project.dependencies {
+        if let From::Git(address, version) = &one.from {
+            all.push((Some(&one.name), address.clone(), version.clone()));
+        }
+    }
+    let is_direct = |locked: &Locked| all.iter().any(|(_, address, version)| address.key() == locked.address.key() && version.line() == locked.version.line());
+    let behind: Vec<_> = locked.into_iter().filter(|locked| locked.is_built && !is_direct(locked)).collect();
+    all.extend(behind.into_iter().map(|locked| (None, locked.address, locked.version)));
+    let found = releases::at_once(&all, |(_, address, _)| {
+        let new = store.new_folder().map_err(|err| git::Problem::Other(why_unreadable(&err)))?;
+        git::versions(address, &new.0)
+    });
+    let mut said = Said::new();
+    for ((word, address, now), versions) in all.iter().zip(found) {
+        let versions = versions.map_err(|why| problem("library-download", &file, releases::why(why, address, now)))?;
+        let newest = |is_line: bool| versions.iter().rfind(|one| !one.is_early() && *one > now && (one.line() == now.line()) == is_line);
+        let name = word.map_or(address.to_string(), str::to_string);
+        if let Some(new) = newest(true) {
+            let how = word.map_or(format!("kraken add {address}@{new}"), |word| format!("kraken update {word}"));
+            said.push(format!("{name} {now}: {new} is there. `{how}` takes it"));
+        }
+        // Another line can break the program, so nothing takes it by itself.
+        let is_there = |new: &Version| all.iter().any(|(_, other, version)| other.key() == address.key() && version.line() == new.line());
+        if let Some(new) = newest(false).filter(|new| !is_there(new)) {
+            said.push(format!("{name} {now}: {new} is there, with changes that can break this program"));
+        }
+    }
+    if said.is_empty() {
+        said.push("every library has its newest version".to_string());
+    }
+    Ok(said)
+}
+
+/// Changes both files, or none.
+fn change(project: &Manifest, wanted: &[Dependency], edit: impl Fn(&str) -> Option<String>, by_hand: &str, known: &Known) -> Result<Said, Problem> {
+    let file = project.root.join(manifest::FILE);
+    let failed = |message: String, help: Option<&str>| Problem::Other {
+        code: "library-manifest",
+        file: file.display().to_string(),
+        message,
+        help: help.map(str::to_string),
+    };
+    let before = fs::read_to_string(&file).map_err(|err| failed(format!("could not read `{}`: {}", file.display(), why_unreadable(&err)), None))?;
+    // The new text is read like every other one, and it has to say exactly what was wanted.
+    let is_right = |new: &Manifest| {
+        let same = |a: &Dependency, b: &Dependency| a.name == b.name && a.from == b.from;
+        new.dependencies.len() == wanted.len() && wanted.iter().all(|one| new.dependencies.iter().any(|new| same(one, new)))
+    };
+    let new = edit(&before).and_then(|text| Some((manifest::load_text(project.root.clone(), &text).ok().filter(is_right)?, text)));
+    let Some((new, text)) = new else {
+        return Err(failed(format!("`[dependencies]` in `{}` is written in a way that this command can't change", file.display()), Some(by_hand)));
+    };
+    let lock = releases::new_lock(&new, known)?;
+    let write = |text: &str| {
+        let written = releases::replace(&file, text);
+        written.map_err(|err| failed(format!("could not write `{}`: {}", file.display(), why_unreadable(&err)), None))
+    };
+    if text != before {
+        write(&text)?;
+    }
+    if let Err(problem) = lock.write() {
+        write(&before)?;
+        return Err(problem);
+    }
+    Ok(said(lock.changes))
+}
+
+fn said(changes: Changes) -> Said {
+    let all = [("added", changes.added), ("changed", changes.other), ("removed", changes.removed), ("not needed, and has no tag:", changes.missing)];
+    all.into_iter().flat_map(|(what, names)| names.into_iter().map(move |name| format!("{what} {name}"))).collect()
+}
+
+fn find<'a>(project: &'a Manifest, word: &str) -> Result<&'a Dependency, Problem> {
+    project.dependencies.iter().find(|one| one.name == word).ok_or_else(|| {
+        let names: Vec<String> = project.dependencies.iter().map(|one| format!("`{}`", one.name)).collect();
+        let help = if names.is_empty() { "this project has no libraries".to_string() } else { format!("there are {}", names.join(", ")) };
+        let file = project.root.join(manifest::FILE).display().to_string();
+        Problem::Other { code: "wrong-library", message: format!("no library is called `{word}` in `{file}`"), file, help: Some(help) }
+    })
+}
+
+/// The library that is there already in the same line of versions. Another line is another library.
+fn same_library<'a>(project: &'a Manifest, address: &Address, version: Option<&Version>) -> Option<&'a Dependency> {
+    project.dependencies.iter().find(|one| match &one.from {
+        From::Git(there, now) => there.key() == address.key() && version.is_none_or(|version| version.line() == now.line()),
+        From::Folder(_) => false,
+    })
+}
+
+/// The newest finished version, or the newest in the line of the version that is used now.
+fn newest(store: &Store, address: &Address, now: Option<&Version>) -> Result<Version, String> {
+    let new = store.new_folder().map_err(|err| why_unreadable(&err))?;
+    let versions = git::versions(address, &new.0).map_err(|why| match why {
+        git::Problem::NoTag => format!("{address} has no versions"),
+        git::Problem::Other(why) => why,
+    })?;
+    let fits = |one: &&Version| !one.is_early() && now.is_none_or(|now| now.line() == one.line());
+    if let Some(newest) = versions.iter().rfind(fits) {
+        return Ok(newest.clone());
+    }
+    match (now, versions.last()) {
+        (Some(now), _) => Ok(now.clone()),
+        (None, Some(early)) => Err(format!("{address} has no finished version yet. For {early}, write `{address}@{early}`")),
+        (None, None) => Err(format!("{address} has no versions. A version is a tag such as `v1.4.0`")),
+    }
+}
+
+/// The path from the folder of the project to one that was written from the current folder.
+fn from_root(project: &Manifest, path: &Path) -> Option<PathBuf> {
+    let folder = manifest::here(path).canonicalize().ok()?;
+    let root = manifest::here(&project.root).canonicalize().ok()?;
+    let same = root.components().zip(folder.components()).take_while(|(a, b)| a == b).count();
+    let up = root.components().skip(same).map(|_| Component::ParentDir);
+    Some(up.chain(folder.components().skip(same)).collect())
+}

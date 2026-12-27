@@ -86,13 +86,7 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
         let got = at_once(&wanted, |(_, locked)| if locked.is_missing { Ok(None) } else { get(&store, locked).map(Some) });
         let mut all_needs = Vec::new();
         for ((release, (word, locked)), got) in new.iter().zip(&wanted).zip(got) {
-            let got = got.map_err(|why| {
-                let why = match why {
-                    Refused::NoTag => no_tag(&locked.address, &locked.version),
-                    Refused::Other(why) => why,
-                };
-                (word.clone(), problem("library-download", &path, why))
-            })?;
+            let got = got.map_err(|refused| (word.clone(), problem("library-download", &path, why(refused, &locked.address, &locked.version))))?;
             let Some(got) = got else {
                 all_needs.push(Vec::new());
                 continue;
@@ -140,18 +134,40 @@ pub fn locked(project: &Manifest, asked: &[Asked]) -> Result<Found, (String, Pro
     Ok(Found { chosen, built })
 }
 
-/// What `kraken add` did to `kraken.lock`.
+/// What is new in a `kraken.lock`.
 #[derive(Default)]
 pub struct Changes {
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    /// `github.com/ada/colors from 1.4.0 to 1.5.0`.
+    pub other: Vec<String>,
     /// Versions that somebody asks for, but that nobody gets, and whose tag is gone.
     pub missing: Vec<String>,
 }
 
-/// Brings `kraken.lock` in line with `kraken.toml`. A version that is in there already stays the same code. After a
-/// problem, the file is as it was before.
-pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
+/// A `kraken.lock` that isn't written yet.
+pub struct NewLock {
+    pub changes: Changes,
+    path: PathBuf,
+    /// None if it stays as it is.
+    text: Option<String>,
+}
+
+impl NewLock {
+    pub fn write(&self) -> Result<(), Problem> {
+        let Some(text) = &self.text else { return Ok(()) };
+        replace(&self.path, text).map_err(|err| {
+            let message = format!("could not write `{}`: {}", self.path.display(), why_unreadable(&err));
+            problem("library-download", &self.path, message)
+        })
+    }
+}
+
+/// What was just downloaded.
+pub type Known = HashMap<Release, (Content, Files)>;
+
+/// The `kraken.lock` for this `kraken.toml`. A version that is in there already stays the same code.
+pub fn new_lock(project: &Manifest, known: &Known) -> Result<NewLock, Problem> {
     let path = project.root.join(lock::FILE);
     let failed = |why: String| problem("library-download", &path, why);
     let asked = libraries::asked_from_git(project).map_err(|(_, problem)| problem)?;
@@ -164,7 +180,7 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
         lock::read(text).map_err(|mistake| in_file(project.root.clone(), path.clone(), text, vec![*mistake]))
     })?;
     if asked.is_empty() && old.is_empty() {
-        return Ok(Changes::default());
+        return Ok(NewLock { changes: Changes::default(), path, text: None });
     }
     let store = Store::open().map_err(|why| problem("library-cache", &path, why))?;
     let mut addresses = Addresses::new(project, &asked);
@@ -181,9 +197,10 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
             .iter()
             .map(|release| (release, addresses.of(&release.0), old.iter().find(|locked| locked.release() == *release)))
             .collect();
-        let found = at_once(&wanted, |(release, address, old)| match address {
-            Some(address) => get_or_add(&store, address, &release.1, *old),
-            None => Ok((None, None)),
+        let found = at_once(&wanted, |(release, address, old)| match (address, known.get(release)) {
+            (_, Some((content, files))) if old.is_none() => Ok((Some(content.clone()), Some(files.clone()))),
+            (Some(address), _) => get_or_add(&store, address, &release.1, *old),
+            (None, _) => Ok((None, None)),
         });
         let mut all_needs = Vec::new();
         for (release, found) in new.iter().zip(found) {
@@ -202,6 +219,12 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
     }
 
     let mut changes = Changes::default();
+    let was_built = |release: &Release| old.iter().any(|locked| locked.is_built && locked.release() == *release);
+    // The version that is there in place of this one, if it is another.
+    let other = |(library, version): &Release| {
+        let mut same = old.iter().filter(|old| old.is_built && old.address.key() == *library && old.version.line() == version.line());
+        same.next().map(|old| old.release()).filter(|old| !chosen.built.contains(old))
+    };
     let mut all = Vec::new();
     for (release, (content, files)) in &got {
         let Some(address) = addresses.of(&release.0) else { continue };
@@ -216,19 +239,22 @@ pub fn write_lock(project: &Manifest) -> Result<Changes, Problem> {
             None => changes.missing.push(name.clone()),
             Some(_) => {}
         }
-        if is_built && !old.iter().any(|locked| locked.is_built && locked.release() == *release) {
-            changes.added.push(name);
+        if is_built && !was_built(release) {
+            match other(release) {
+                Some((library, before)) => changes.other.push(format!("{library} from {before} to {}", release.1)),
+                None => changes.added.push(name),
+            }
         }
         let (address, version) = (address.clone(), release.1.clone());
         all.push(Locked { address, version, content: content.clone(), is_missing: files.is_none(), is_built });
     }
-    let is_gone = |locked: &&Locked| locked.is_built && !chosen.built.contains(&locked.release());
+    let is_gone = |locked: &&Locked| {
+        let (library, version) = locked.release();
+        locked.is_built && chosen.instead_of(&(library, version)).is_none_or(|now| !chosen.built.contains(&now))
+    };
     changes.removed = old.iter().filter(is_gone).map(|locked| format!("{} {}", locked.address.key(), locked.version)).collect();
-    let text = lock::write(&all);
-    if before.as_ref() != Some(&text) {
-        replace(&path, &text).map_err(|err| failed(format!("could not write `{}`: {}", path.display(), why_unreadable(&err))))?;
-    }
-    Ok(changes)
+    let text = Some(lock::write(&all)).filter(|text| before.as_ref() != Some(text));
+    Ok(NewLock { changes, path, text })
 }
 
 /// Writes a file in one step, so it is never there with only a part of the text.
@@ -316,7 +342,7 @@ impl Addresses {
 }
 
 /// Does something for each of these, a few at a time, and gives the results in their order.
-fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn at_once<T: Sync, R: Send>(all: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let mut found = Vec::new();
     for part in all.chunks(AT_ONCE) {
         if let [one] = part {
@@ -361,6 +387,14 @@ fn get(store: &Store, locked: &Locked) -> Result<Files, Refused> {
 
 fn no_tag(address: &Address, version: &Version) -> String {
     format!("{address} has no version {version}: there is no tag `v{version}`")
+}
+
+/// The message for a version that didn't come.
+pub fn why(refused: Refused, address: &Address, version: &Version) -> String {
+    match refused {
+        Refused::NoTag => no_tag(address, version),
+        Refused::Other(why) => why,
+    }
 }
 
 /// The same with a library that needs it, if the project doesn't name it itself.
@@ -464,6 +498,12 @@ fn files_of(fetched: &Fetched, library: &str) -> Result<Files, String> {
 fn needs_of(folder: PathBuf, files: &Files, word: &str) -> Result<(Option<Version>, Vec<Dependency>), Problem> {
     let text = text_of(files, manifest::FILE).map_err(|why| problem("library-files", &folder, why))?;
     manifest::needs(folder, text, word)
+}
+
+/// What a library calls itself.
+pub fn name_of(folder: PathBuf, files: &Files, word: &str) -> Result<String, Problem> {
+    let text = text_of(files, manifest::FILE).map_err(|why| problem("library-files", &folder, why))?;
+    manifest::read_from_git(folder, text, word).map(|manifest| manifest.name)
 }
 
 fn text_of<'a>(files: &'a Files, path: &str) -> Result<&'a str, String> {

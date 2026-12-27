@@ -16,6 +16,8 @@ use crate::scaffold;
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::versions::{Address, Version};
 
+pub mod edit;
+
 pub const FILE: &str = "kraken.toml";
 const DEFAULT_ENTRY: &str = "src/main.kr";
 /// The folder with the code of a library.
@@ -53,7 +55,7 @@ pub struct Dependency {
 }
 
 /// Where a library comes from.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum From {
     Folder(PathBuf),
     /// At least this version.
@@ -148,6 +150,11 @@ fn failure(code: &'static str, file: &str, message: &str, help: &Option<String>)
 /// Reads the `kraken.toml` in the folder that `find_root` found.
 pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
     load_as(root, Kind::Project)
+}
+
+/// Reads a text that is not in the `kraken.toml` of this folder yet.
+pub fn load_text(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
+    read(root, text, Kind::Project)
 }
 
 /// Reads the `kraken.toml` of a library that another one names. `word` is what it is called there.
@@ -377,9 +384,14 @@ fn needed_kraken(text: &str, toml: &[Table]) -> Option<(String, Span)> {
 }
 
 /// The path of a file in the project, without the `.` parts that `entry` can have.
-fn path_of(root: &Path, entry: &str) -> PathBuf {
+pub fn path_of(root: &Path, entry: &str) -> PathBuf {
     let parts = Path::new(entry).components().filter(|part| *part != Component::CurDir);
     root.join(parts.collect::<PathBuf>())
+}
+
+/// The same folder, but the current one is `.` and not empty.
+pub fn here(folder: &Path) -> &Path {
+    if folder.as_os_str().is_empty() { Path::new(".") } else { folder }
 }
 
 /// Leaves out every `..` with the folder in front of it, so that one folder has one path: `/a/c` for `/a/b/../c`. This is
@@ -397,7 +409,7 @@ fn short(path: &Path) -> PathBuf {
 }
 
 /// What is wrong with this word for a library, and what to write instead.
-fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
+pub fn wrong_word(word: &str) -> Option<(String, Option<String>)> {
     if word == "std" || word == "main" {
         return Some((format!("a library can't be called `{word}`"), None));
     }

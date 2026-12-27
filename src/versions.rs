@@ -145,6 +145,22 @@ impl Address {
         Ok(Address { name: format!("{host}{port}/{path}"), ssh_user })
     }
 
+    /// Reads what somebody gives to `kraken add`: also `https://github.com/ada/colors.git` and
+    /// `git@github.com:ada/colors.git`, as servers show it.
+    pub fn typed(text: &str) -> Result<Address, String> {
+        let text = text.strip_suffix('/').unwrap_or(text);
+        let text = text.strip_suffix(".git").unwrap_or(text);
+        if let Some(rest) = text.strip_prefix("https://") {
+            return Address::parse(rest);
+        }
+        if let Some((user, rest)) = text.split_once('@').filter(|_| !text.contains("://"))
+            && let Some((host, path)) = rest.split_once(':')
+        {
+            return Address::parse(&format!("ssh://{user}@{host}/{path}"));
+        }
+        Address::parse(text)
+    }
+
     /// The same for all ways to write it. On github.com, capitals don't count.
     pub fn key(&self) -> String {
         if self.name.starts_with("github.com/") { self.name.to_ascii_lowercase() } else { self.name.clone() }
@@ -219,9 +235,41 @@ pub fn choose<E>(first: &[Release], mut needs: impl FnMut(&[Release]) -> Result<
     Ok(chosen)
 }
 
+/// Splits `github.com/ada/colors@1.4.0`. What comes after the `@` is only there if it could be a version.
+pub fn split(text: &str) -> (&str, Option<&str>) {
+    match text.rsplit_once('@') {
+        Some((address, version)) if address.contains('/') && !version.contains(['/', ':']) => (address, Some(version)),
+        _ => (text, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_somebody_types() {
+        let read = |text: &str| {
+            let (address, version) = split(text);
+            let address = Address::typed(address).map_or_else(|why| why, |address| address.to_string());
+            format!("{address} {}", version.unwrap_or("-"))
+        };
+        for (text, expected) in [
+            ("github.com/ada/colors", "github.com/ada/colors -"),
+            ("GitHub.com/ada/colors@1.4.0", "github.com/ada/colors 1.4.0"),
+            ("https://github.com/ada/colors.git", "github.com/ada/colors -"),
+            ("https://github.com/ada/colors/@1.4.0", "github.com/ada/colors 1.4.0"),
+            ("git@github.com:ada/colors.git", "ssh://git@github.com/ada/colors -"),
+            ("git@github.com:ada/colors.git@1.4.0", "ssh://git@github.com/ada/colors 1.4.0"),
+            ("ssh://git@example.com:22/ada/colors", "ssh://git@example.com:22/ada/colors -"),
+            ("github.com/ada/colors@latest", "github.com/ada/colors latest"),
+        ] {
+            assert_eq!(read(text), expected, "{text}");
+        }
+        for text in ["http://github.com/a", "https://ada:x@github.com/a", "ext::sh -c x/a", "git@-x:a", "-x@a.com:b", "file:///a", "colors", "https://https://a.com/b"] {
+            assert!(Address::typed(split(text).0).is_err(), "{text}");
+        }
+    }
 
     fn version(text: &str) -> Version {
         Version::parse(text).expect(text)

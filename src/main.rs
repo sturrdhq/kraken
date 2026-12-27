@@ -10,6 +10,7 @@ mod closures_here;
 mod codegen_c;
 mod cpu;
 mod crashes;
+mod dependencies;
 mod diagnostics;
 mod doctor;
 mod format;
@@ -84,7 +85,7 @@ struct Usage {
     options: &'static [&'static str],
 }
 
-const COMMANDS: [Usage; 14] = [
+const COMMANDS: [Usage; 16] = [
     Usage { name: "new", text: "usage: kraken new <name>", options: &[] },
     Usage { name: "lex", text: "usage: kraken lex <file.kr>", options: &[] },
     Usage { name: "ast", text: "usage: kraken ast <file.kr>", options: &[] },
@@ -120,7 +121,9 @@ const COMMANDS: [Usage; 14] = [
         text: "usage: kraken lint [paths] [--fix] [--error-format=human|json]",
         options: &["--fix", "--error-format"],
     },
-    Usage { name: "add", text: "usage: kraken add", options: &[] },
+    Usage { name: "add", text: "usage: kraken add [<address>[@<version>] | <folder>] [--as <name>]", options: &["--as"] },
+    Usage { name: "remove", text: "usage: kraken remove <library>...", options: &[] },
+    Usage { name: "update", text: "usage: kraken update [<library>...]", options: &[] },
     Usage { name: "lsp", text: "usage: kraken lsp", options: &[] },
     Usage { name: "doctor", text: "usage: kraken doctor", options: &[] },
 ];
@@ -144,7 +147,9 @@ usage:
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
-  kraken add                       download the libraries in `kraken.toml` and write `kraken.lock`
+  kraken add [library]             add a library, such as github.com/ada/colors, or write `kraken.lock` after a change
+  kraken remove <library>          remove a library
+  kraken update [library]          take the newest version of a library, or show what is new
   kraken lsp                       start the language server (editors run this)
   kraken doctor                    check your installation, clang, and standard library
   kraken --version                 print the compiler version
@@ -187,7 +192,8 @@ fn run_command() {
         "ir" => run_ir(only_file(command, args)),
         "emit-c" => run_emit_c(only_file(command, args)),
         "new" => process::exit(scaffold::run(args)),
-        "add" => add(args),
+        "add" => run_add(args),
+        "remove" | "update" => run_change(command, args),
         "build" => run_build(args),
         "run" => run_exec(args, for_program),
         "test" => test_runner::run(&with_project_folder(args)),
@@ -465,24 +471,52 @@ fn open_project(command: &str, format: ErrorFormat) -> Manifest {
     project
 }
 
-/// Downloads what `kraken.toml` names, and writes `kraken.lock`.
-fn add(args: &[String]) {
-    if let Some(option) = args.iter().find(|arg| arg.starts_with('-')) {
-        fail(ErrorFormat::Human, unknown_option("add", option));
-    }
-    if !args.is_empty() {
-        eprintln!("{}", usage_of("add"));
-        process::exit(1);
+/// Adds a library, or brings `kraken.lock` in line with a `kraken.toml` that was changed by hand.
+fn run_add(args: &[String]) {
+    let (mut library, mut word) = (None, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.strip_prefix("--as") {
+            Some("") if word.is_none() => word = Some(args.next().unwrap_or_else(|| usage("add")).clone()),
+            Some(rest) if rest.starts_with('=') && word.is_none() => word = Some(rest[1..].to_string()),
+            _ if arg.starts_with('-') => stop(unknown_option("add", arg)),
+            _ if library.is_none() => library = Some(arg),
+            _ => usage("add"),
+        }
     }
     let project = open_project("add", ErrorFormat::Human);
-    match releases::write_lock(&project) {
-        Ok(changes) => {
-            for (what, names) in [("added", changes.added), ("removed", changes.removed), ("not needed, and has no tag:", changes.missing)] {
-                names.iter().for_each(|name| println!("{what} {name}"));
-            }
-        }
-        Err(problem) => stop_at(&problem, ErrorFormat::Human),
+    print_changes(match library {
+        Some(library) => dependencies::add(&project, library, word.as_deref()),
+        None if word.is_some() => usage("add"),
+        None => dependencies::lock(&project),
+    });
+}
+
+/// `kraken remove colors`, `kraken update colors`, and `kraken update` to see what is new.
+fn run_change(command: &str, words: &[String]) {
+    if let Some(option) = words.iter().find(|word| word.starts_with('-')) {
+        stop(unknown_option(command, option));
     }
+    if words.is_empty() && command == "remove" {
+        usage(command);
+    }
+    let project = open_project(command, ErrorFormat::Human);
+    print_changes(match command {
+        "remove" => dependencies::remove(&project, words),
+        _ if words.is_empty() => dependencies::news(&project),
+        _ => dependencies::update(&project, words),
+    });
+}
+
+fn print_changes(said: Result<Vec<String>, manifest::Problem>) {
+    let said = said.unwrap_or_else(|problem| stop_at(&problem, ErrorFormat::Human));
+    // Ignored, because the reader may close early, as `head` does.
+    let _ = said.iter().try_for_each(|line| writeln!(io::stdout(), "{line}"));
+}
+
+fn usage(command: &str) -> ! {
+    eprintln!("{}", usage_of(command));
+    process::exit(1)
 }
 
 /// Says what is wrong with a project, and stops.
