@@ -217,7 +217,12 @@ KR_UNUSED static KrRun_X kr_next_run_X(ITEM_X* v, size_t n, ITEM_X* scratch, siz
     if (n >= good && n >= 2) {
         size_t run = 2;
         bool falls = BEFORE_X(v + 1, v);
-        while (run < n && BEFORE_X(v + run, v + run - 1) == falls) run++;
+        /* Two loops, so that a list that is in order already needs only half the time. */
+        if (falls) {
+            while (run < n && BEFORE_X(v + run, v + run - 1)) run++;
+        } else {
+            while (run < n && !BEFORE_X(v + run, v + run - 1)) run++;
+        }
         if (run >= good) {
             for (size_t i = 0; falls && i < run / 2; i++) {
                 ITEM_X item = v[i];

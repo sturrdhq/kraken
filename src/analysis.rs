@@ -60,6 +60,8 @@ pub enum On {
     List,
     TextList,
     Array,
+    /// A list or an array.
+    Items,
     Map,
     Optional,
     Float,
@@ -281,42 +283,42 @@ pub const METHODS: &[Method] = &[
         "True when the list holds nothing.",
     ),
     method(
-        On::List,
+        On::Items,
         "filter",
         "filter(f: &mut fn(&T) -> bool) -> [&T]",
         false,
         "The items that `f` says yes to: `users.filter(|u| u.age > 17)`. Numbers and other small values are copied.",
     ),
     method(
-        On::List,
+        On::Items,
         "map",
         "map(f: &mut fn(&T) -> R) -> [R]",
         false,
         "What `f` gives for each item: `users.map(|u| u.name.len())`.",
     ),
     method(
-        On::List,
+        On::Items,
         "find",
         "find(f: &mut fn(&T) -> bool) -> &T?",
         false,
         "The first item that `f` says yes to, or `none`.",
     ),
     method(
-        On::List,
+        On::Items,
         "any",
         "any(f: &mut fn(&T) -> bool) -> bool",
         false,
         "True when `f` says yes to at least one item. It stops at the first one.",
     ),
     method(
-        On::List,
+        On::Items,
         "all",
         "all(f: &mut fn(&T) -> bool) -> bool",
         false,
         "True when `f` says yes to every item, and for an empty list. It stops at the first no.",
     ),
     method(
-        On::List,
+        On::Items,
         "count",
         "count(f: &mut fn(&T) -> bool) -> usize",
         false,
@@ -330,7 +332,7 @@ pub const METHODS: &[Method] = &[
         "Keeps the items that `f` says yes to, and closes the others: `users.retain(|u| u.age > 17)`.",
     ),
     method(
-        On::List,
+        On::Items,
         "sort_by",
         "sort_by(f: &mut fn(&T, &T) -> bool)",
         true,
@@ -791,6 +793,7 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
             || (is_value && m.on == On::Any)
             || (is_value && m.on == On::Value && on != Some(On::Optional))
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
+            || (m.on == On::Items && matches!(on, Some(On::List | On::Array)))
     };
     METHODS.iter().filter(fits)
 }
@@ -7949,7 +7952,7 @@ pub(crate) mod tests {
                 // The checker handles these by itself.
                 let own = [
                     "len", "is_empty", "contains", "index_of", "push", "pop", "get", "slice",
-                    "swap", "reserve", "filter", "map", "find", "any", "all", "count", "retain", "sort_by",
+                    "swap", "reserve", "retain",
                 ];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
