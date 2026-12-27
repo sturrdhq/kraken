@@ -1,9 +1,9 @@
 //! The questions to clang about the structs of C that have fields in Kraken, and what its answers mean.
 //!
 //! An answer has the size of the struct, and for each field its place, its size and whether its type fits. The texts of
-//! the types, and the names of other fields, are in warnings. clang gives them for lines that are written for that.
+//! the types, and the names of all fields in C, are in messages. clang gives them for lines that are written for that.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::ask::MARK;
 use super::compare::{CError, Guesses, Lines, OneStruct, Place, is_name, kraken_type};
@@ -12,17 +12,11 @@ use crate::span::Diagnostic;
 use crate::types::{CLayout, CPlace};
 
 /// These lines come before the questions, and after the headers.
-pub const RULES: &[&str] = &[
-    "struct kr_type { int kr; };",
-    "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"",
-    "#pragma clang diagnostic warning \"-Wmissing-field-initializers\"",
-    "#pragma clang diagnostic warning \"-Wexcess-initializers\"",
-    "#pragma clang diagnostic warning \"-Wgnu-variable-sized-type-not-at-end\"",
-    SHOW,
-];
+pub const RULES: &[&str] =
+    &["struct kr_type { int kr; };", "#pragma clang diagnostic warning \"-Wincompatible-pointer-types\"", SHOW];
 
-/// clang calls a function like this one for each field that it shows, and says in a note which field that is. An old clang
-/// can't do that. Then it isn't an error if a union has more fields in C.
+/// clang calls a function like this one for each field that it shows, and says in a note which field that is. It also shows
+/// the fields of parts without a name. An older clang can't do that, and then no field is shown.
 const SHOW: &str = "#if __clang_major__ >= 16
 #pragma clang diagnostic warning \"-Wuser-defined-warnings\"
 __attribute__((overloadable)) int kr_show(const char *, ...);
@@ -44,19 +38,13 @@ const MOST_ALIGN: usize = 16;
 const STRUCT: usize = 12;
 const UNION: usize = 13;
 
-/// What the warnings say.
+/// What the messages say.
 #[derive(Default)]
 pub struct Texts {
     /// The type of each field, as it is written in the header, and without other names for types.
     types: HashMap<(usize, usize), [String; 2]>,
-    /// The name of the field after the first ones. The second number is how many come before it.
-    after: HashMap<(usize, usize), String>,
-    /// The names of the fields of a union.
-    in_union: HashMap<usize, Vec<String>>,
-    /// The structs with an array without a length at their end.
-    open: HashSet<usize>,
-    /// The structs that have fewer parts than fields in Kraken.
-    fewer: HashSet<usize>,
+    /// The names of all fields that a struct has in C.
+    names: HashMap<usize, Vec<String>>,
 }
 
 impl Texts {
@@ -71,16 +59,9 @@ impl Texts {
                     let (written, plain) = types.split_once("' (aka '").unwrap_or((types, types));
                     texts.types.entry((i, k)).or_insert_with(|| [written.to_string(), plain.to_string()]);
                 }
-                Some(Place::Count(i, _)) if text.starts_with("(\"") => {
+                Some(Place::Whole(i)) if text.starts_with("(\"") => {
                     let name = text.split("\", \"").nth(3).and_then(|name| name.split('"').next());
-                    texts.in_union.entry(i).or_default().extend(name.map(str::to_string));
-                }
-                Some(Place::Count(i, _)) if text.starts_with("excess elements") => _ = texts.fewer.insert(i),
-                Some(Place::Count(i, _)) if text.contains("variable sized type") => _ = texts.open.insert(i),
-                Some(Place::Count(i, count)) => {
-                    if let Some(name) = text.strip_prefix("missing field '").and_then(|name| name.split('\'').next()) {
-                        texts.after.insert((i, count), name.to_string());
-                    }
+                    texts.names.entry(i).or_default().extend(name.map(str::to_string));
                 }
                 _ => {}
             }
@@ -139,14 +120,16 @@ impl OneStruct<'_> {
             "const {ty} kr_answer_{number} = {{ \"{MARK}\", {number}, sizeof(kr_struct_{i}), _Alignof(kr_struct_{i}), \
              __builtin_classify_type(*(kr_struct_{i} *)0), {{"
         );
-        lines.add(Some(Place::Count(i, 0)), &start);
+        lines.add(Some(Place::Whole(i)), &start);
         for (k, (name, ty, _)) in self.fields.iter().enumerate() {
             let field = field(name);
             let is = |ty: &String| format!("__builtin_types_compatible_p(__typeof__({field}), {ty})");
             let [right, other] = guesses.types_of_field(ty, all);
+            // A `typedef` can have an alignment of its own. The program has the one of the type itself.
+            let plain = right.first().map_or("char", |ty| ty);
             let any = |types: &[String]| types.iter().map(is).chain(["0".to_string()]).collect::<Vec<_>>().join(" || ");
             let line = format!(
-                "{{ __builtin_offsetof(kr_struct_{i}, {name}), sizeof({field}), _Alignof(__typeof__({field})), \
+                "{{ __builtin_offsetof(kr_struct_{i}, {name}), sizeof({field}), _Alignof({plain}), \
                  ({}) ? 1 : ({}) ? 2 : 0, __builtin_classify_type({field}) }},",
                 any(&right),
                 any(&other)
@@ -155,19 +138,10 @@ impl OneStruct<'_> {
         }
         lines.add(None, "} };");
         // What C has more is only a question if the program says that this is everything.
-        if self.known().has_more {
-            return;
-        }
-        if self.known().is_union {
+        if !self.known().has_more {
             let line = format!("void kr_show_{i}(kr_struct_{i} *p) {{ __builtin_dump_struct(p, kr_show); }}");
-            return lines.add(Some(Place::Count(i, 0)), &line);
+            lines.add(Some(Place::Whole(i)), &line);
         }
-        for count in 1..=self.fields.len() {
-            let values = vec!["{0}"; count].join(", ");
-            let line = format!("static kr_struct_{i} kr_first_{i}_{count} = {{ {values} }};");
-            lines.add(Some(Place::Count(i, count)), &line);
-        }
-        lines.add(Some(Place::Count(i, 0)), &format!("struct kr_end_{i} {{ kr_struct_{i} kr; int end; }};"));
     }
 
     /// The layout in the answer, or everything that is wrong. `i` is the number of the struct in the file.
@@ -286,40 +260,20 @@ impl OneStruct<'_> {
         }
         let name = &self.decl.name;
         let start = |message: String| Diagnostic::error(message, name.span).with_code("c-declaration");
-        let is_here = |name: &str| self.fields.iter().any(|(own, ..)| own == name);
-        const LEAVE_OUT: &str = "write `..` after the last field if the program doesn't need them";
-        if self.known().is_union {
-            let all = texts.in_union.get(&i).map_or(&[][..], |all| all);
-            let mut more: Vec<String> = all.iter().filter(|name| !is_here(name)).map(|n| format!("`{n}`")).collect();
-            if more.len() > 3 {
-                more.splice(2.., [format!("{} more", more.len() - 2)]);
-            }
-            let last = more.pop()?;
-            let before = if more.is_empty() { String::new() } else { format!("{} and ", more.join(", ")) };
-            let found = start(format!("`{}` has more fields in C: {before}{last}", name.name));
-            return Some(found.with_help(LEAVE_OUT));
+        let all = texts.names.get(&i).map_or(&[][..], |names| names);
+        if self.fields.iter().any(|(own, ..)| !all.contains(own)) {
+            let found = start(format!("this clang can't say which fields `{}` has", name.name));
+            return Some(found.with_help("use clang 16 or a newer one, or write `..` after the last field"));
         }
-        let after: Vec<&String> = (1..=self.fields.len()).filter_map(|count| texts.after.get(&(i, count))).collect();
-        let is_nameless = |name: &&String| name.is_empty() || name.contains("::(") || name.contains(" at ");
-        if texts.fewer.contains(&i) || after.iter().any(is_nameless) {
-            let found = start(format!("`{}` has a `struct` or `union` without a name in it in C", name.name));
-            return Some(found.with_help("write `..` after the last field, and leave out what is in there"));
+        let is_here = |name: &&String| self.fields.iter().any(|(own, ..)| own == *name);
+        let mut more: Vec<String> = all.iter().filter(|name| !is_here(name)).map(|name| format!("`{name}`")).collect();
+        if more.len() > 3 {
+            more.splice(2.., [format!("{} more", more.len() - 2)]);
         }
-        let missing: Vec<String> = after.iter().filter(|name| !is_here(name)).map(|name| format!("`{name}`")).collect();
-        let what = if !missing.is_empty() {
-            missing.join(" and ")
-        } else if after.len() >= self.fields.len() {
-            format!(
-                "one before `{}`",
-                self.fields.iter().find(|(own, ..)| *own == *after[0]).map_or("", |(own, ..)| own)
-            )
-        } else if texts.open.contains(&i) {
-            "an array without a length at its end".to_string()
-        } else {
-            return None;
-        };
-        let found = start(format!("`{}` has more fields in C: {what}", name.name));
-        Some(found.with_help(LEAVE_OUT))
+        let last = more.pop()?;
+        let before = if more.is_empty() { String::new() } else { format!("{} and ", more.join(", ")) };
+        let found = start(format!("`{}` has more fields in C: {before}{last}", name.name));
+        Some(found.with_help("write `..` after the last field if the program doesn't need them"))
     }
 
     /// Fields in places where Kraken can't have them.
@@ -347,8 +301,7 @@ impl OneStruct<'_> {
         }
         let (k, _) = order.into_iter().find(|(_, place)| place.at % place.align != 0 || place.align > layout.align)?;
         let field = &self.decl.fields[k].name.name;
-        let mut found =
-            start(format!("`{field}` can be in an odd place in memory, because `{}` is packed in C", name.name), k);
+        let mut found = start(format!("`{field}` can be in an odd place in memory in C"), k);
         found.notes.push("a number has to start at a multiple of its size".to_string());
         Some(found)
     }
@@ -360,10 +313,6 @@ impl OneStruct<'_> {
             let message = format!("the header doesn't say what is in `{}`", name.name);
             let found = Diagnostic::error(message, name.span).with_code("c-declaration");
             return vec![found.with_help(format!("write only `struct {}`, and use it with a pointer", name.name))];
-        }
-        if errors.iter().any(|error| error.message.contains("_Atomic")) {
-            let message = format!("`{}` has a field that is `_Atomic` in C", name.name);
-            return vec![Diagnostic::error(message, name.span).with_code("c-declaration").with_help(BY_HAND)];
         }
         let mut found = Vec::new();
         for (k, field) in self.decl.fields.iter().enumerate() {

@@ -61,12 +61,12 @@ fn over_pointer(registry: &TypeRegistry, change: &UnionChange) -> Option<Diagnos
     }
     let mut pointers = Vec::new();
     add_pointers(registry, start(), &mut pointers);
-    // The pointer that the change puts in the place of another one.
-    let instead = |other: &Part| pointers.iter().find(|own| own.is_in(&changed) && own.at == other.at);
-    let is_same = |other: &Part| instead(other).is_some_and(|own| own.ty == other.ty);
+    // The pointers that the change puts in the place of another one.
+    let own: Vec<&Part> = pointers.iter().filter(|own| own.is_in(&changed)).collect();
+    let is_same = |other: &Part| own.iter().any(|own| own.at == other.at && own.ty == other.ty);
     let over = pointers.iter().find(|other| !other.is_in(&changed) && other.overlaps(&changed) && !is_same(other))?;
     let (name, other) = (changed.name(), over.name());
-    let note = match instead(over) {
+    let note = match own.iter().find(|own| own.at == over.at) {
         Some(own) => {
             format!("`{}` and `{other}` are in the same place, and they are two types of pointers", own.name())
         }

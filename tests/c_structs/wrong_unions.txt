@@ -40,24 +40,33 @@ error: `text_event` has no field `mods` in C
   |                                    ^^^^
   = help: check its name, and that it is in `text_event` itself
 
-error: `partly` has more fields in C: `hidden`
- --> main.kr:8:12
+error: `text` is in the same place as `number` in C
+ --> main.kr:8:45
   |
-8 |     struct partly { a: u8, b: u32 }
+8 |     struct tagged { kind: i32, number: f64, text: *u8?, .. }
+  |                                ------       ^^^^
+  |                                |
+  |                                the other field
+  = help: read it with a small C function, in a file that `sources` in `[c]` inside `kraken.toml` names
+
+error: `partly` has more fields in C: `hidden`, `last` and `rest`
+ --> main.kr:9:12
+  |
+9 |     struct partly { a: u8, b: u32 }
   |            ^^^^^^
   = help: write `..` after the last field if the program doesn't need them
 
 error: `code` is different in "unions.h"
- --> main.kr:9:31
-  |
-9 |     struct user_event { code: u32, data: *u8?, .. }
-  |                               ^^^ C has `int32_t`
-  = help: write `code: i32`
+  --> main.kr:10:31
+   |
+10 |     struct user_event { code: u32, data: *u8?, .. }
+   |                               ^^^ C has `int32_t`
+   = help: write `code: i32`
 
 error: `data` is different in "unions.h"
- --> main.kr:9:42
-  |
-9 |     struct user_event { code: u32, data: *u8?, .. }
-  |                                          ^^^^ C has `void *`
-  = help: write `data: *mut u8?`
+  --> main.kr:10:42
+   |
+10 |     struct user_event { code: u32, data: *u8?, .. }
+   |                                          ^^^^ C has `void *`
+   = help: write `data: *mut u8?`
 

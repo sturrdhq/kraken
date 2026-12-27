@@ -21,6 +21,10 @@ extern "C" from "wrong_structs.h" {
     struct packed { a: u8, b: i32 }
     struct either { a: i32, b: f32 }
     struct nameless { kind: i32 }
+    struct value { n: i64, kind: i32 }
+    struct three { a: i32, c: i32 }
+    struct only { n: i32 }
+    struct apart { a: u8, b: i32 }
     struct open { n: i32 }
     struct far { n: i32 }
     struct atom { n: i32 }

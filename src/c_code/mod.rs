@@ -5,6 +5,7 @@
 //! functions, which only exist here. They include the header, so clang compares each declaration with the real one.
 
 mod ask;
+mod callbacks;
 mod compare;
 mod layouts;
 mod unions;

@@ -1537,13 +1537,6 @@ fn main() {}
 //>   |                                                     ^^^
 //>   = help: declare the struct in the `extern` block, and use a pointer to it
 //>
-//> error: C doesn't know the type `fn(i32) -> i32`
-//>  --> main.kr:5:13
-//>   |
-//> 5 |     fn d(f: fn(i32) -> i32, n: i32?, m: i128)
-//>   |             ^^^^^^^^^^^^^^
-//>   = help: C can't call functions of Kraken yet
-//>
 //> error: C doesn't know the type `i32?`
 //>  --> main.kr:5:32
 //>   |

@@ -27,6 +27,7 @@ extern "C" from "structs.h" {
     }
     struct spread { second: u8, first: u8 }
     struct wide { in: u8, fn: i16 }
+    struct parts { a: i32, b: u8, c: u8, d: i32 }
 
     fn fill(m: *mut mixed)
     fn odd(m: *mut mixed, on: i32, off: i32)
@@ -38,6 +39,7 @@ extern "C" from "structs.h" {
     fn link_node(n: *mut node)
     fn spread_sum(s: *spread) -> i32
     fn wide_sum(w: *wide) -> i32
+    fn parts_sum(p: *parts) -> i32
 }
 
 struct Player {
@@ -125,7 +127,11 @@ fn values() {
         (n.next else first_node()) == first_node(),
         n.data == none,
     )
-    print(spread_sum(&spread(first: 1, second: 2)), wide_sum(&wide(in: 3, fn: 4)))
+    print(
+        spread_sum(&spread(first: 1, second: 2)),
+        wide_sum(&wide(in: 3, fn: 4)),
+        parts_sum(&parts(a: 5, b: 6, c: 7, d: 8)),
+    )
 }
 
 fn places() {

@@ -52,6 +52,14 @@ typedef struct {
     short fn;
 } wide;
 
+// A part without a name, and a type that starts at other places than its numbers have to.
+typedef int slow __attribute__((aligned(8)));
+typedef struct {
+    struct { int a; char b; };
+    char c;
+    slow d;
+} parts;
+
 static inline void fill(mixed *m) {
     memset(m, 0, sizeof *m);
     m->on = true, m->big = UINT64_MAX, m->mood = LOUD, m->side = LEFT, m->small = -5, m->when = 99, m->type = -9;
@@ -99,4 +107,8 @@ static inline int spread_sum(const spread *s) {
 
 static inline int wide_sum(const wide *w) {
     return (size_t)w % 16 == 0 ? w->in * 100 + w->fn : -1;
+}
+
+static inline int parts_sum(const parts *p) {
+    return p->a * 1000 + p->b * 100 + p->c * 10 + p->d;
 }

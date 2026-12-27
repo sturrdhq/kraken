@@ -59,6 +59,18 @@ struct partly {
     uint8_t rest;
 };
 
+union two { int *a; const char *b; };
+typedef union { union two one, other; int n; } twice;
+
+// Its union has no name.
+struct tagged {
+    int kind;
+    union { const char *text; double number; };
+    int after;
+};
+
+static inline double tagged_sum(const struct tagged *t) { return t->kind * 100 + t->number * 10 + t->after; }
+
 struct with_union {
     int32_t kind;
     number value;

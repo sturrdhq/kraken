@@ -361,7 +361,17 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(mut sig) = self.registry.functions.get(fname).cloned() {
             if self.registry.c_functions.contains(fname) && sig.params.len() == args.len() {
-                sig = self.c_call(&sig, args);
+                if self.closure_uses_outside(&sig, args) {
+                    return ExprInfo::error();
+                }
+                let given = self.c_call(&sig, args);
+                let declared = std::mem::replace(&mut sig, given);
+                let before = self.diagnostics.len();
+                let result = self.check_user_fn_call(&sig, None, args, span);
+                if self.diagnostics.len() == before {
+                    self.check_given_to_c(&declared, args);
+                }
+                return result;
             }
             return self.check_user_fn_call(&sig, None, args, span);
         }

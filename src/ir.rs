@@ -113,6 +113,11 @@ pub enum IrWay {
     Thread,
     /// Right here, and the program goes on after a panic. The first parameter is the closure.
     Caught,
+    /// Called by C. It ends the program if there is a panic, because that can't go on through the functions of C. If C keeps
+    /// it, C can call it whenever it likes. If not, only until the call that gives it to C is done.
+    FromC {
+        is_kept: bool,
+    },
 }
 
 /// What the function of a closure gets besides its parameters.
@@ -129,6 +134,21 @@ pub struct IrClosure {
 impl IrFunction {
     pub fn captured(&self) -> &[LocalId] {
         self.closure.as_ref().map_or(&[], |closure| &closure.captured)
+    }
+
+    /// Whether it starts a task or catches a panic. Then the program needs the part of the runtime for tasks.
+    pub fn starts_task(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| !matches!(start.way, IrWay::FromC { .. }))
+    }
+
+    /// Whether C calls it, instead of the function after it.
+    pub fn is_called_by_c(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| matches!(start.way, IrWay::FromC { .. }))
+    }
+
+    /// Whether C can still call it after the call that has given it to C.
+    pub fn is_kept_by_c(&self) -> bool {
+        self.starts.as_ref().is_some_and(|start| start.way == IrWay::FromC { is_kept: true })
     }
 
     /// The locals that have a value when the function starts.
@@ -1008,6 +1028,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         }
     }
     keep_used_shows(registry, &mut functions, &tests);
+    let functions = with_ways_from_c(functions);
 
     IrModule {
         structs,
@@ -1017,6 +1038,32 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
         tests,
         sources: Vec::new(),
     }
+}
+
+/// Puts each function that C calls instead of another one right before that one, so that the C compiler can make one out of
+/// both. The same function can go to C in several places, and always has the same address.
+fn with_ways_from_c(functions: Vec<IrFunction>) -> Vec<IrFunction> {
+    if !functions.iter().any(IrFunction::is_called_by_c) {
+        return functions;
+    }
+    let (same, others): (Vec<_>, Vec<_>) = functions.into_iter().partition(IrFunction::is_called_by_c);
+    let mut ways: HashMap<String, IrFunction> = HashMap::new();
+    for way in same {
+        let is_kept = way.is_kept_by_c();
+        let known = ways.entry(way.name.clone()).or_insert(way);
+        if let Some(IrStart { way: IrWay::FromC { is_kept: known }, .. }) = &mut known.starts {
+            *known |= is_kept;
+        }
+    }
+    let mut all = Vec::with_capacity(ways.len() + others.len());
+    for f in others {
+        if let Some(mut way) = ways.remove(&format!("{} for C", f.name)) {
+            way.with_next = true;
+            all.push(way);
+        }
+        all.push(f);
+    }
+    all
 }
 
 /// Keeps the second version of a `string` only if something shows a value of that type.
@@ -6432,7 +6479,11 @@ impl<'a> FnLowerer<'a> {
         let given = |arg: &CallArg| known.and_then(|types| types.get(&arg.value.span)).filter(|ty| matches!(ty, Type::Ref { .. }));
         let types: Vec<&Type> = args.iter().zip(&sig.params).map(|(arg, (_, ty, _))| given(arg).unwrap_or(ty)).collect();
         let mut values = Vec::with_capacity(args.len());
-        for (arg, ty) in args.iter().zip(types) {
+        for ((arg, ty), (_, wanted, _)) in args.iter().zip(types).zip(&sig.params) {
+            if let Some(f) = wanted.as_fn() {
+                values.push(self.lower_function_for_c(&arg.value, f)?);
+                continue;
+            }
             let value = self.lower_expr(&arg.value, Some(ty))?;
             values.push(self.coerce_if_needed(value, ty));
         }
@@ -6464,6 +6515,38 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_c_ptr", pointer);
         self.emit(IrInst::UnwrapSome { dst, opt: given, opt_ty });
         Some(dst)
+    }
+
+    /// Lowers the name of a function or a closure that C is going to call. C gets the address of a function that calls it.
+    fn lower_function_for_c(&mut self, function: &Expr, f: &FnType) -> Option<LocalId> {
+        let wanted = Type::Fn(Box::new(FnType { is_closure: false, ..f.clone() }));
+        let value = self.lower_expr(function, Some(&wanted))?;
+        let made = self.blocks[self.cur_bb].insts.last_mut();
+        let Some(IrInst::Const { value: IrConst::Function(called), .. }) = made else {
+            unreachable!("the checker only lets functions through that are written by their name");
+        };
+        let way = format!("{called} for C");
+        let called = std::mem::replace(called, way.clone());
+
+        let Type::Fn(own) = self.locals[value].ty.clone() else { return None };
+        let mut start = Self::empty(self.registry, self.key.clone(), way, &own.return_type, &None);
+        let names: Vec<&str> = match (&function.kind, self.registry.functions.get(&called)) {
+            (ExprKind::Closure(closure), _) => closure.params.iter().map(|param| &param.name.name[..]).collect(),
+            (_, Some(sig)) => sig.params.iter().map(|(name, _, _)| &name[..]).collect(),
+            _ => Vec::new(),
+        };
+        for (name, ty) in names.into_iter().zip(&own.params) {
+            let id = start.new_local(name, ty.clone());
+            start.params.push((id, name.to_string(), ty.clone()));
+        }
+        let args = start.params.iter().map(|(id, _, _)| *id).collect();
+        let dst = (own.return_type != Type::Void).then(|| start.new_local("_result", own.return_type.clone()));
+        start.emit(IrInst::Call { dst, callee: IrCallee::Function(called), args, at: Span::default() });
+        start.terminate(IrTerm::Return(dst));
+        let mut start = start.finish();
+        start.starts = Some(IrStart { result: own.return_type.clone(), way: IrWay::FromC { is_kept: !f.is_closure } });
+        self.closures.push(start);
+        Some(value)
     }
 
     /// Lowers the name of a function where a value goes.

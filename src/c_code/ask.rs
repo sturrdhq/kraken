@@ -180,7 +180,7 @@ impl CFile<'_> {
             for error in answer.errors {
                 let number = match error.place {
                     Some(Place::Const(i)) => i,
-                    Some(Place::Field(i, _) | Place::Count(i, _)) => self.consts.len() + i,
+                    Some(Place::Field(i, _) | Place::Whole(i)) => self.consts.len() + i,
                     _ => continue,
                 };
                 wrong.entry(number).or_insert_with(Vec::new).push(error);
