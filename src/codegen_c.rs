@@ -13907,6 +13907,11 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
     }
 
     #[test]
+    fn limits_run() {
+        run_programs(include_str!("../tests/programs/limits_run.txt"), 5);
+    }
+
+    #[test]
     fn slices_run() {
         run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
     }
@@ -13927,6 +13932,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
         let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
         all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
         all.extend(checker::tests::programs(include_str!("../tests/programs/traits_modules_run.txt")));
+        all.extend(checker::tests::programs(include_str!("../tests/programs/limits_modules_run.txt")));
         assert!(all.len() > 23);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);

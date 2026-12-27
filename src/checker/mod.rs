@@ -21,6 +21,7 @@ mod decls;
 mod exprs;
 mod generics;
 mod library;
+mod limits;
 mod lists;
 mod stmts;
 mod temporary;
@@ -753,6 +754,8 @@ struct FnChecker<'a> {
     /// What each type parameter stands for in this version.
     env: &'a HashMap<String, Type>,
     kind: BodyKind,
+    /// The limits of the type parameters in this function.
+    limits: &'a [crate::types::Limit],
     findings: Findings,
     /// Generic code this function uses that isn't written out yet. If there is any, the function is
     /// checked again afterwards.
@@ -825,6 +828,7 @@ impl<'a> FnChecker<'a> {
             templates,
             env,
             kind,
+            limits: registry.written_from.get(&decl.key()).map_or(&[], |template| registry.limits_in(template)),
             findings: Findings::default(),
             needs: Vec::new(),
             probed: HashMap::new(),
@@ -908,8 +912,9 @@ impl<'a> FnChecker<'a> {
         checker
     }
 
-    fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.report(Diagnostic::error(msg, span));
+    /// An error with a code. In generic code, only the code tells whether it is one for every type.
+    fn mistake(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.report(Diagnostic::error(msg, span).with_code(code));
     }
 
     fn report(&mut self, diagnostic: Diagnostic) {

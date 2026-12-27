@@ -191,12 +191,21 @@ impl<'a> FnChecker<'a> {
         ordinary.chain(generic).filter(|(name, _)| can_use(name)).collect()
     }
 
+    /// True for a type parameter without a limit. Only the versions for actual types tell what it has, so nobody sees
+    /// an error about the parameter itself, and it needs no help. Finding similar names takes long in a large program.
+    fn is_open_param(&self, name: &str) -> bool {
+        self.registry.stand_ins.contains(name) && !self.registry.limited.contains(name)
+    }
+
     /// `value.method()`, where the type of the value has no such method.
     pub(super) fn no_method(&self, ty: &Type, method: &Ident) -> Diagnostic {
         let name = &method.name;
         let found =
             Diagnostic::error(format!("`{ty}` has no method `{name}`"), method.span).with_code("no-such-member");
         let owner = TypeRegistry::named(ty);
+        if owner.is_some_and(|owner| self.is_open_param(owner)) {
+            return found;
+        }
         if owner.is_some_and(|owner| self.is_only_a_field(owner, name)) {
             return found.with_help(format!("`{name}` is a field; access it without `()`"));
         }
@@ -248,6 +257,9 @@ impl<'a> FnChecker<'a> {
         let name = &member.name;
         let found =
             Diagnostic::error(format!("`{owner}` has no method `{name}`"), member.span).with_code("no-such-member");
+        if self.is_open_param(owner) {
+            return found;
+        }
         let mut known = self.known_methods(owner, false);
         known.extend(self.functions_by_traits(owner, false, member.span));
         or_similar(found, name, known, "defined here")
@@ -262,6 +274,9 @@ impl<'a> FnChecker<'a> {
         let found =
             Diagnostic::error(format!("`{ty}` has no field `{name}`"), field.span).with_code("no-such-member");
         let owner = TypeRegistry::named(ty);
+        if owner.is_some_and(|owner| self.is_open_param(owner)) {
+            return found;
+        }
         let is_method = built_in_methods(ty).any(|method| method == name)
             || owner.is_some_and(|owner| self.known_methods(owner, true).iter().any(|(method, _)| method == name));
         if is_method {
@@ -484,7 +499,7 @@ impl<'a> FnChecker<'a> {
             _ => handle.to_string(),
         };
         // The message doesn't say which types these are.
-        let is_open = self.registry.mentions_stand_in(ty);
+        let is_open = self.is_open(ty);
         let found = Diagnostic::error(message, expr.span)
             .with_code(if is_open { "unhandled-error-of-version" } else { "unhandled-error" })
             .with_help(help);

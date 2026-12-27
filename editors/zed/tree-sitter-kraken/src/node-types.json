@@ -1942,6 +1942,10 @@
         {
           "type": "identifier",
           "named": true
+        },
+        {
+          "type": "named_type",
+          "named": true
         }
       ]
     }

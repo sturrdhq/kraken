@@ -1,0 +1,331 @@
+//! Limits of type parameters: the `Shape` in `fn total[T: Shape](shapes: &[T])`.
+//!
+//! They count in two places. A call, and a type such as `Sorted[int]`, can only use types that have the trait. And
+//! while a generic function is checked by itself, the stand-in for `T` has the functions of the trait and nothing
+//! else, so a mistake in the function is found without any call.
+//!
+//! That check also finds out which trait each call in the function means. The versions for the actual types use the
+//! same one, so another function `area` of a type never takes its place.
+
+use super::generics::{Origin, Template, is_about, is_certain};
+use super::traits::LIMIT_HELP;
+use super::*;
+use crate::names::IN_MODULE;
+use crate::types::{HasTrait, ImplDef, Limit};
+use std::sync::Arc;
+
+/// The codes of mistakes that say nothing about the limits, although the message has a `T` in it: every type can be
+/// shown, and its size doesn't come from a trait.
+const NOT_ABOUT_LIMITS: &[&str] = &["cannot-format", "type-size"];
+
+/// The code for storing a borrow for too long in a type that is only known by its limits.
+pub(super) const STORE_BY_LIMIT: &str = "store-by-limit";
+
+/// The mistakes that are certain if every type parameter that they are about has a limit. Without one, `T` could be a
+/// type that can be copied, a pointer, or one with another function of that name.
+const CERTAIN_WITH_LIMITS: &[&str] = &[
+    "always-none",
+    "no-value",
+    "not-callable",
+    "optional-has-no-error",
+    "optional-value",
+    "receiver-not-mutable",
+    "self-by-value",
+    "takes-no-self",
+    "takes-self",
+];
+
+impl<'p> ProgramChecker<'p> {
+    /// Notes the limits of all type parameters. All traits are known by now.
+    pub(super) fn collect_limits(&mut self, program: &'p Program) {
+        for item in &program.items {
+            let (params, limits) = match item {
+                Item::Struct(s) => (&s.type_params[..], &s.type_limits[..]),
+                Item::Enum(e) => (&e.type_params[..], &e.type_limits[..]),
+                Item::Impl(i) => (&i.type_params[..], &i.type_limits[..]),
+                Item::Fn(_) => (&[][..], &[][..]),
+                Item::Const(_) | Item::Test(_) | Item::Extern(_) | Item::Trait(_) => continue,
+            };
+            let of_type = self.limits_of(params, limits, 0);
+            for f in item.functions() {
+                let own = self.limits_of(&f.type_params, &f.type_limits, params.len());
+                let all: Vec<Limit> = of_type.iter().cloned().chain(own).collect();
+                if !all.is_empty() {
+                    self.registry.limits.insert(f.key(), all);
+                }
+            }
+            if let Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) = item
+                && !of_type.is_empty()
+            {
+                self.registry.limits.insert(name.name.clone(), of_type);
+            }
+        }
+    }
+
+    fn limits_of(&mut self, params: &[Ident], limits: &'p [(usize, TypeExpr)], before: usize) -> Vec<Limit> {
+        let one = |(param, written): &'p (usize, TypeExpr)| {
+            let of_trait = self.trait_named(written, "after `:`", LIMIT_HELP);
+            let name = params.get(*param)?.name.clone();
+            Some(Limit {
+                param: before + param,
+                name,
+                of_trait: of_trait.map(|t| t.name.name.clone()),
+                at: written.span,
+            })
+        };
+        limits.iter().filter_map(one).collect()
+    }
+
+    /// Gives each stand-in the functions of all traits that a `T` with its name has as a limit somewhere. `by_trait`
+    /// only looks at the limits of the function that is checked.
+    pub(super) fn give_functions_to_stand_ins(&mut self) {
+        let all = self.registry.limits.values().flatten();
+        let mut all: Vec<(String, String)> =
+            all.filter_map(|limit| Some((limit.name.clone(), limit.of_trait.clone()?))).collect();
+        all.sort();
+        all.dedup();
+        let before = self.diagnostics.len();
+        let outer = std::mem::replace(&mut self.impossible, Impossible::LeaveOut);
+        for (param, of_trait) in all {
+            if !self.registry.stand_ins.contains(&param) {
+                continue;
+            }
+            let t = self.trait_decl(&of_trait);
+            self.registry.limit(HashSet::from([param.clone()]));
+            let mut def = ImplDef {
+                of_trait: of_trait.clone(),
+                span: t.name.span,
+                functions: HashMap::new(),
+                wrong: HashSet::new(),
+                limits: Vec::new(),
+            };
+            for f in t.functions.iter().filter(|f| f.type_params.is_empty()) {
+                let name = &f.name.name;
+                let stored = format!("{}{IN_MODULE}::{name}", of_trait.replace("::", "/"));
+                let key = format!("{param}.{stored}");
+                let of_param = f.with_self_type(&TypeKind::Named(param.clone()));
+                let mut sig = self.signature_of(&of_param, key.clone());
+                if !self.resolve_from_in(f, &mut sig) || has_mistake(&sig) {
+                    def.wrong.insert(name.clone());
+                }
+                self.registry.functions.insert(key, sig);
+                def.functions.insert(name.clone(), stored);
+            }
+            Arc::make_mut(self.registry.impls.entry(param).or_default()).push(def);
+        }
+        self.impossible = outer;
+        self.registry.limit(HashSet::new());
+        // Mistakes in a trait are reported there.
+        self.diagnostics.truncate(before);
+    }
+
+    /// The type parameters with limits in the function `template`. One with a wrong limit isn't there, because nobody
+    /// knows what it was meant to have.
+    pub(super) fn limited_in(&self, template: &str) -> HashSet<String> {
+        let limits = self.registry.limits_in(template);
+        let wrong: HashSet<&str> = limits.iter().filter(|l| l.of_trait.is_none()).map(|l| l.name.as_str()).collect();
+        limits.iter().filter(|l| !wrong.contains(l.name.as_str())).map(|l| l.name.clone()).collect()
+    }
+
+    /// Takes the mistakes after `before` that are certain because of the limits of the function `template`. Without
+    /// limits, only the actual types tell whether something is one.
+    pub(super) fn take_certain_by_limits(&mut self, template: &str, before: usize) -> Vec<Diagnostic> {
+        let limits = self.registry.limits_in(template);
+        if limits.is_empty() || self.diagnostics.len() == before {
+            return Vec::new();
+        }
+        let open = &self.registry.stand_ins - &self.registry.limited;
+        let is_one_of = |d: &Diagnostic, codes: &[&str]| d.code.is_some_and(|code| codes.contains(&code));
+        let mut found = Vec::new();
+        for d in &self.diagnostics[before..] {
+            let by_limits = is_certain(d, &open) || is_one_of(d, CERTAIN_WITH_LIMITS) && !is_about(d, &open);
+            if !by_limits || is_one_of(d, NOT_ABOUT_LIMITS) || is_certain(d, &self.registry.stand_ins) {
+                continue;
+            }
+            let mut d = d.clone();
+            let about = limits.iter().filter(|limit| d.message.contains(&format!("`{}`", limit.name)));
+            let about: Vec<&Limit> = about.filter(|limit| limit.name == limits[0].name || limits.len() == 1).collect();
+            if let (Some("no-such-member"), Some(first)) = (d.code, about.first()) {
+                let known: Vec<&str> = about.iter().filter_map(|limit| limit.of_trait.as_deref()).map(short).collect();
+                d = d.with_label(first.at, format!("only what {} has can be used here", listed(&known)));
+            }
+            if d.code == Some("map-key-type") && limits.iter().any(|limit| d.mentions(&format!("`{}`", limit.name))) {
+                d.help = Some("no limit allows this yet, so only a type parameter without one can be a key".into());
+            }
+            found.push(d);
+        }
+        found
+    }
+
+    /// Takes the mistakes after `before` where a call stores a borrow for too long in a type with a limit. The plain
+    /// stand-in holds no borrow, so only the other one shows them.
+    pub(super) fn take_stored_by_limits(&self, before: usize) -> Vec<Diagnostic> {
+        self.diagnostics[before..].iter().filter(|d| d.code == Some(STORE_BY_LIMIT)).cloned().collect()
+    }
+
+    /// Reports a type such as `Sorted[int]`, if `int` doesn't have a trait that `Sorted` needs.
+    pub(super) fn check_limits_of_type(&mut self, template: &str, args: &[Type], at: Span) {
+        if !self.registry.limits.contains_key(template) {
+            return;
+        }
+        if !self.impls_known {
+            let (template, args) = (template.to_string(), args.to_vec());
+            self.early_types.push(EarlyType { template, args, at, origin: self.origin });
+            return;
+        }
+        let here = self.registry.limits_in(&self.current);
+        if let Some(found) = unmet_limit(&self.registry, template, args, 0, here, at)
+            && !self.diagnostics.contains(&found)
+        {
+            self.report(found);
+        }
+    }
+
+    /// Does the same for the types that were written out before all `impl`s were known. None of them is in generic
+    /// code that is checked by itself, so there are no limits around them.
+    pub(super) fn check_early_types(&mut self) {
+        self.impls_known = true;
+        for EarlyType { template, args, at, origin } in std::mem::take(&mut self.early_types) {
+            let Some(mut found) = unmet_limit(&self.registry, &template, &args, 0, &[], at) else { continue };
+            if let Some(origin) = origin {
+                found = found.with_label(origin.span, origin.label).with_origin(origin.span);
+            }
+            if !self.diagnostics.contains(&found) {
+                self.report(found);
+            }
+        }
+    }
+}
+
+/// A type such as `Sorted[int]` in a signature or a field.
+#[derive(Clone)]
+pub(super) struct EarlyType {
+    template: String,
+    args: Vec<Type>,
+    at: Span,
+    /// The place that needs the generic code around it, if there is any.
+    origin: Option<Origin>,
+}
+
+/// True if one of the types in it couldn't be resolved.
+pub(super) fn has_mistake(sig: &FnSig) -> bool {
+    let types = sig.params.iter().map(|(_, ty, _)| ty).chain([&sig.return_type]).chain(&sig.error_type);
+    types.into_iter().any(Type::is_error)
+}
+
+impl Template<'_> {
+    /// How many of its type parameters are the ones of the type around it.
+    fn of_owner(&self) -> usize {
+        self.owner_params.len()
+    }
+}
+
+/// The error for the first limit of `template` that the types `args` don't have. The first `skip` types were checked
+/// elsewhere. `here` are the limits of the function around the call.
+fn unmet_limit(
+    registry: &TypeRegistry,
+    template: &str,
+    args: &[Type],
+    skip: usize,
+    here: &[Limit],
+    at: Span,
+) -> Option<Diagnostic> {
+    for limit in registry.limits.get(template)?.iter().filter(|limit| limit.param >= skip) {
+        if let (Some(ty), Some(of_trait)) = (args.get(limit.param), &limit.of_trait)
+            && let Some(found) = lacks_trait(registry, ty, of_trait, here, at)
+        {
+            let name = crate::names::without_impl(short(template)).to_string();
+            return Some(found.with_label(limit.at, format!("`{name}` needs it for `{}`", short(&limit.name))));
+        }
+    }
+    None
+}
+
+/// The error for a type that doesn't have a trait. None if it has it, or if only the actual types can tell.
+pub(super) fn lacks_trait(
+    registry: &TypeRegistry,
+    ty: &Type,
+    of_trait: &str,
+    here: &[Limit],
+    at: Span,
+) -> Option<Diagnostic> {
+    let HasTrait::No { inner, needs } = registry.has_trait(ty, of_trait, here) else { return None };
+    let mut found =
+        Diagnostic::error(format!("`{ty}` doesn't have the trait `{of_trait}`"), at).with_code("lacks-trait");
+    if inner != *ty {
+        found = found.with_note(format!("it has it only if `{inner}` has the trait `{needs}`"));
+    }
+    let name = short(&needs);
+    let help = match &inner {
+        Type::Struct(param) if registry.stand_ins.contains(param) => {
+            let known: Vec<&str> =
+                here.iter().filter(|l| l.name == *param).filter_map(|l| l.of_trait.as_deref()).collect();
+            let all: Vec<&str> = known.iter().map(|name| short(name)).chain([name]).collect();
+            format!("add it to the limits: `{}: {}`", short(param), all.join(" + "))
+        }
+        Type::Ref { .. } | Type::StrView => {
+            let value = inner.behind_pointers();
+            let value = if matches!(value, Type::StrView) { &Type::Str } else { value };
+            match registry.has_trait(value, &needs, here) {
+                HasTrait::No { .. } => return Some(found),
+                _ => format!("`{value}` has it: use the value itself here, not a pointer to it"),
+            }
+        }
+        _ => match TypeRegistry::owner_name(&inner) {
+            Some(owner) => {
+                let declared = registry.declared_name(owner);
+                let params = registry.generic_types.get(declared).map(|all| all.iter().map(|p| short(p)).collect());
+                let brackets = params.map_or(String::new(), |all: Vec<&str>| format!("[{}]", all.join(", ")));
+                format!("write `impl {name} for {}{brackets} {{ ... }}`", short(declared))
+            }
+            // Nobody can write an `impl` for a list.
+            None => return Some(found),
+        },
+    };
+    Some(found.with_help(help))
+}
+
+impl FnChecker<'_> {
+    /// False if the types `args` don't have the traits that `template` needs, which is reported then. The first
+    /// `skip` of them were checked elsewhere.
+    pub(super) fn fits_limits(&mut self, template: &str, args: &[Type], skip: usize, at: Span) -> bool {
+        let found = unmet_limit(self.registry, template, args, skip, self.limits, at);
+        let fits = found.is_none();
+        found.into_iter().for_each(|found| self.report(found));
+        fits
+    }
+
+    /// The same for a generic function or method. The types of `owner` are checked where that type is written.
+    pub(super) fn fits_limits_of_call(&mut self, template: &str, owner: Option<&str>, own: &[Type], at: Span) -> bool {
+        if !self.registry.limits.contains_key(template) {
+            return true;
+        }
+        let of_owner = owner.and_then(|owner| self.registry.instances.get(owner));
+        let all: Vec<Type> = of_owner.into_iter().flat_map(|(_, args)| args).chain(own).cloned().collect();
+        self.fits_limits(template, &all, self.templates.functions[template].of_owner(), at)
+    }
+
+    /// Reports a map that is used with a key of type `key`, if that is a type parameter with a limit. No trait says yet
+    /// that a type can be a key.
+    pub(super) fn check_key_by_limit(&mut self, key: &Type, at: Span) {
+        if matches!(key, Type::Struct(name) if self.registry.limited.contains(name)) {
+            self.report(wrong_map_key(key, at));
+        }
+    }
+
+    /// True if a call that can store a pointer of type `from` in a `holder` does so because of a limit: only the
+    /// signature tells what the `T` in there keeps, as in Rust. Something that has a `T` in it itself, such as a
+    /// value that another call made, could hold no borrow at all.
+    pub(super) fn is_store_by_limit(&self, holder: &Type, from: &Type) -> bool {
+        let registry = self.registry;
+        registry.mentions_one_of(holder, &|name| registry.limited.contains(name))
+            && !self.is_open(holder)
+            && !registry.mentions_stand_in(from)
+    }
+
+    /// True if `ty` has a type parameter in it that no limit says anything about.
+    pub(super) fn is_open(&self, ty: &Type) -> bool {
+        let registry = self.registry;
+        registry.mentions_one_of(ty, &|name| registry.stand_ins.contains(name) && !registry.limited.contains(name))
+    }
+}

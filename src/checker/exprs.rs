@@ -232,7 +232,7 @@ impl<'a> FnChecker<'a> {
                 }
                 if !self.unknown_name(object) {
                     let message = "these brackets hold types, so they can only follow something generic";
-                    self.error(message, expr.span);
+                    self.mistake("argument-form", message, expr.span);
                 }
                 ExprInfo::error()
             }
@@ -364,17 +364,16 @@ impl<'a> FnChecker<'a> {
 
                 if !fits {
                     if negated && !target_int.is_signed() {
-                        self.error(
+                        self.mistake(
+                            "out-of-range",
                             format!("cannot negate unsigned integer type `{}`", target_int.as_str()),
                             span,
                         );
                     } else {
                         let sign = if negated { "-" } else { "" };
-                        self.error(
-                            format!(
-                                "integer literal `{sign}{value}` does not fit in `{}`",
-                                target_int.as_str()
-                            ),
+                        self.mistake(
+                            "out-of-range",
+                            format!("integer literal `{sign}{value}` does not fit in `{}`", target_int.as_str()),
                             span,
                         );
                     }
@@ -392,7 +391,7 @@ impl<'a> FnChecker<'a> {
                     FloatType::F64
                 };
                 if target_float == FloatType::F32 && !single.is_finite() {
-                    self.error("float literal is too large for `f32`", span);
+                    self.mistake("out-of-range", "float literal is too large for `f32`", span);
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(Type::Float(target_float))
@@ -493,11 +492,9 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> ExprInfo {
         if elems.len() != exp_len {
-            self.error(
-                format!(
-                    "expected fixed array of length {exp_len}, found {}",
-                    count(elems.len(), "element")
-                ),
+            self.mistake(
+                "out-of-range",
+                format!("expected fixed array of length {exp_len}, found {}", count(elems.len(), "element")),
                 span,
             );
         }
@@ -565,10 +562,9 @@ impl<'a> FnChecker<'a> {
         };
 
         if !elem_ty.is_error() && !self.registry.is_auto_copy(&elem_ty) {
-            self.error(
-                format!(
-                    "array repeat `[value; {len}]` requires a copyable element type, found `{elem_ty}`"
-                ),
+            self.mistake(
+                "operand-type",
+                format!("array repeat `[value; {len}]` requires a copyable element type, found `{elem_ty}`"),
                 span,
             );
         }
@@ -767,10 +763,7 @@ impl<'a> FnChecker<'a> {
                         ExprInfo::error()
                     }
                     other => {
-                        self.error(
-                            format!("cannot dereference non-pointer type `{other}`"),
-                            span,
-                        );
+                        self.mistake("operand-type", format!("cannot dereference non-pointer type `{other}`"), span);
                         ExprInfo::error()
                     }
                 }
@@ -1165,10 +1158,7 @@ impl<'a> FnChecker<'a> {
             }
             None => {
                 if expect_value {
-                    self.error(
-                        "`if` expression used as a value must have an `else` branch",
-                        span,
-                    );
+                    self.mistake("wrong-else", "`if` expression used as a value must have an `else` branch", span);
                 }
                 (ExprInfo::void(), false)
             }
@@ -1265,7 +1255,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         if arms.is_empty() {
-            self.error("`when` expression must have at least one arm", span);
+            self.mistake("missing-cases", "`when` expression must have at least one arm", span);
             return ExprInfo::error();
         }
 
@@ -1382,24 +1372,18 @@ impl<'a> FnChecker<'a> {
                         literals.entry(value).or_insert(*pspan);
                         if matches!(lit, Literal::None) {
                             if !matches!(scr_info.ty, Type::Optional(_)) {
-                                self.error(
-                                    format!(
-                                        "`none` pattern cannot match non-optional type `{}`",
-                                        scr_info.ty
-                                    ),
-                                    *pspan,
-                                );
+                                let message =
+                                    format!("`none` pattern cannot match non-optional type `{}`", scr_info.ty);
+                                self.report(Diagnostic::error(message, *pspan).with_code("pattern-type"));
                             }
                         } else {
                             let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
                             if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
-                                self.error(
-                                    format!(
-                                        "pattern type `{}` does not match `when` scrutinee `{}`",
-                                        lit_info.ty, scr_info.ty
-                                    ),
-                                    *pspan,
+                                let message = format!(
+                                    "pattern type `{}` does not match `when` scrutinee `{}`",
+                                    lit_info.ty, scr_info.ty
                                 );
+                                self.report(Diagnostic::error(message, *pspan).with_code("pattern-type"));
                             }
                             if let Literal::Bool(b) = lit {
                                 if *b {
@@ -1419,18 +1403,20 @@ impl<'a> FnChecker<'a> {
                     } => {
                         if let Some(module) = module {
                             let name = &module.name;
-                            self.error(format!("cannot find import `{name}` in this file"), module.span);
+                            self.mistake(
+                                "unknown-type",
+                                format!("cannot find import `{name}` in this file"),
+                                module.span,
+                            );
                         }
                         if let Some(ename) = &enum_name {
                             if let Some(q) = qualifier
                                 && q.name != REPORTED
                                 && q.name != self.registry.declared_name(ename)
                             {
-                                self.error(
-                                    format!(
-                                        "pattern qualifier `{}` does not match enum `{ename}`",
-                                        q.name
-                                    ),
+                                self.mistake(
+                                    "pattern-type",
+                                    format!("pattern qualifier `{}` does not match enum `{ename}`", q.name),
                                     q.span,
                                 );
                             }
@@ -1788,6 +1774,7 @@ impl<'a> FnChecker<'a> {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.needs_value(&mut ki, key_expr);
             self.check_assignable_type(k_ty, &mut ki, span);
+            self.check_key_by_limit(k_ty, span);
             self.key_borrows(&ki, span)
         }
     }
@@ -1814,8 +1801,15 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        // `Shape.area`
+        if let ExprKind::Ident(name) = &object.kind
+            && self.registry.traits.contains_key(name)
+            && self.lookup_var(name).is_none()
+        {
+            return self.check_trait_value((object, name), field, expected);
+        }
         // `int.area`, from an `impl` for a built-in type
-        if let Some(owner) = self.built_in_named(object).filter(|owner| !is_built_in_member(owner, &field.name))
+        if let Some(owner) = self.built_in_named(object).filter(|owner| !self.is_of_language(owner, field))
             && let Some(function) = self.check_member_value(&owner, field, None, expected)
         {
             self.findings.names.insert(object.span, owner);
@@ -2051,7 +2045,8 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
         if !a.ty.is_error() && !b.ty.is_error() && a.ty != b.ty {
-            self.error(
+            self.mistake(
+                "operand-type",
                 format!("range endpoints must have the same type, found `{}` and `{}`", a.ty, b.ty),
                 span,
             );
@@ -2063,7 +2058,7 @@ impl<'a> FnChecker<'a> {
     fn is_range_end(&mut self, ty: &Type, which: &str, span: Span) -> bool {
         let is_fine = ty.is_error() || ty.is_int();
         if !is_fine {
-            self.error(format!("range {which} must be an integer, found `{ty}`"), span);
+            self.mistake("operand-type", format!("range {which} must be an integer, found `{ty}`"), span);
         }
         is_fine
     }
@@ -2131,7 +2126,8 @@ impl<'a> FnChecker<'a> {
                 let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
-                    self.error(
+                    self.mistake(
+                        "operand-type",
                         format!("list index must be an integer, found `{}`", idx.ty),
                         index.span,
                     );
@@ -2175,7 +2171,8 @@ impl<'a> FnChecker<'a> {
                 let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
-                    self.error(
+                    self.mistake(
+                        "operand-type",
                         format!("array index must be an integer, found `{}`", idx.ty),
                         index.span,
                     );
