@@ -876,7 +876,7 @@ static size_t kr_last_count;
 static size_t kr_kept_bytes; /* in both arrays */
 
 /* The lock is only held for a moment. A thread that sleeps until then loses far more time, so it tries again first. */
-static void kr_kept_wait(void) {
+KR_NOINLINE static void kr_kept_wait(void) {
     for (size_t i = 0; i < 40u; i++) {
         if (pthread_mutex_trylock(&kr_kept_lock) == 0) return;
         for (size_t k = 0; k < 8u; k++) {
@@ -913,7 +913,7 @@ static void kr_kept_put(size_t i, KrLarge b) {
 }
 
 /* Where `page` is in the array, or `KR_KEPT`. It has no early end, because then the compiler can't compare several at once. */
-static size_t kr_kept_find(const uint32_t* pages, uint32_t page) {
+KR_NOINLINE static size_t kr_kept_find(const uint32_t* pages, uint32_t page) {
     uint32_t found = 0;
     for (uint32_t i = 0; i < (uint32_t)kr_kept_count; i++) {
         uint32_t here = pages[i] == page ? i + 1u : 0;
@@ -938,7 +938,7 @@ static KrLarge kr_large_cut(size_t i, size_t size) {
 
 /* Moves the oldest block out of `kr_last`. Kept blocks that lie side by side become one. If there is no place for it, the
  * caller has to give it back to the system, otherwise the pointer is NULL. The caller holds the lock. */
-static KrLarge kr_large_settle(void) {
+KR_NOINLINE static KrLarge kr_large_settle(void) {
     KrLarge b = kr_last[0];
     kr_last_count--;
     for (size_t i = 0; i < kr_last_count; i++) kr_last[i] = kr_last[i + 1u];
@@ -959,7 +959,7 @@ static KrLarge kr_large_settle(void) {
 }
 
 /* The same for all of them. */
-static void kr_large_settle_all(void) {
+KR_NOINLINE static void kr_large_settle_all(void) {
     while (kr_last_count > 0) {
         KrLarge b = kr_large_settle();
         if (b.ptr != NULL) munmap(b.ptr, b.size);
@@ -991,8 +991,7 @@ static KrLarge kr_large_take(size_t size, size_t least) {
         for (; i <= kr_last_count; i++) kr_last[i - 1u] = kr_last[i];
         break;
     }
-    if (b.ptr == NULL) {
-        kr_large_settle_all();
+    while (b.ptr == NULL) {
         uint32_t need = size > KR_KEPT_BYTES ? UINT32_MAX : (uint32_t)(size >> 14 << 8);
         uint32_t best = UINT32_MAX;
         uint32_t most = 0;
@@ -1002,8 +1001,13 @@ static KrLarge kr_large_take(size_t size, size_t least) {
             best = fits < best ? fits : best;
             most = k > most ? k : most;
         }
+        if (best == UINT32_MAX && kr_last_count > 0) {
+            kr_large_settle_all(); /* Together with others, they can be large enough. */
+            continue;
+        }
         if (best == UINT32_MAX) best = most;
         if (kr_kept_count > 0 && kr_kept[best & 255u].size >= least) b = kr_large_cut(best & 255u, size);
+        break;
     }
     kr_kept_bytes -= b.size;
     kr_unlock(&kr_kept_lock);
@@ -1014,9 +1018,12 @@ static KrLarge kr_large_take(size_t size, size_t least) {
 static size_t kr_large_behind(const uint8_t* end, size_t least, size_t most) {
     size_t got = 0;
     kr_kept_wait();
-    kr_large_settle_all();
-    size_t i = kr_kept_find(kr_kept_start, kr_page(end));
-    if (i < KR_KEPT && kr_kept[i].ptr == end && kr_kept[i].size >= least) got = kr_large_cut(i, most).size;
+    for (;;) {
+        size_t i = kr_kept_find(kr_kept_start, kr_page(end));
+        if (i < KR_KEPT && kr_kept[i].ptr == end && kr_kept[i].size >= least) got = kr_large_cut(i, most).size;
+        if (got > 0 || kr_last_count == 0) break;
+        kr_large_settle_all();
+    }
     kr_kept_bytes -= got;
     kr_unlock(&kr_kept_lock);
     return got;
