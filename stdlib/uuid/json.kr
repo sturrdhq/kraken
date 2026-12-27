@@ -1,0 +1,10 @@
+// A `Uuid` in JSON. This file is only part of the module in a program that also uses "std/json".
+
+import { Codable } from "std/json"
+
+/// A text such as `"0193f0c1-8d2a-7b14-a0c3-5e9d1f7b2c46"`.
+impl Codable for Uuid {
+    fn encode(&self) -> str { return f"{self}" }
+
+    fn decode(text: &str) -> Uuid fails str { return parse(text) else err { fail err } }
+}
