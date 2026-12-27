@@ -264,15 +264,12 @@ fn main() {
 //> this closure can't change `n`
 //> a `Mutex` can be changed by all of them: `let n = sync.mutex(..)`
 
-=== the_list_changes_in_its_own_closure
+=== the_list_is_read_in_its_own_closure
 fn main() {
     let mut fs: [fn(int) -> bool] = [|n| n > 1]
-    fs.retain(|f| {
-        fs.push(f)
-        f(1)
-    })
+    fs.retain(|f| f(1) || fs.len() > 1)
 }
-//> cannot push into `fs` while it is borrowed
+//> cannot borrow `fs` while `.retain()` mutably borrows it
 
 === the_list_changes_in_the_loop
 fn main() {
