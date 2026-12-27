@@ -8,6 +8,8 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
+- Programs with 60 and more functions run faster: a loop over a `Deque` takes a third of the time there, as fast as in a small program. A second build of a large program after a small change takes much less time.
+
 ## 0.2.2
 
 ### New
