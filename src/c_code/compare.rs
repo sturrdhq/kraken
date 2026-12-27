@@ -187,7 +187,7 @@ impl CFile<'_> {
         flags.extend(["-O2", "-Wno-everything", "-ferror-limit=0", "-fno-caret-diagnostics"].map(str::to_string));
         let mut guesses = Guesses::default();
         let mut lines = self.lines(&guesses);
-        let object = Object::new(&flags, &lines.text)?;
+        let object = Object::new(&flags, &lines.text, None)?;
         if let Some(path) = object.find() {
             return Ok(path);
         }
