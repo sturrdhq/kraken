@@ -1,0 +1,161 @@
+import { Deque } from "std/collections"
+
+// Random steps on queues of many types, each compared with a list that takes the same steps. The test also runs this
+// with junk in the empty slots.
+
+struct Point { x: int, y: i32 }
+
+struct Named { name: str, n: int }
+
+enum Shape { Dot, Circle(f64), Box(i32, i32) }
+
+struct Random {
+    state: u64
+
+    fn below(&mut self, limit: usize) -> usize {
+        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        return ((self.state >> 33) % (limit as u64)) as usize
+    }
+}
+
+/// Whether the queue has the values of the list, whichever way they are read.
+fn same[T](queue: &mut Deque[T], list: &mut [T]) -> bool {
+    if queue.len() != list.len() || queue.is_empty() != list.is_empty() { return false }
+    for i in 0..list.len() {
+        let value = queue.get(i) else { return false }
+        if *value != list[i] { return false }
+        let value = queue.get_mut(i) else { return false }
+        if *value != list[i] { return false }
+    }
+    let mut i: usize = 0
+    for value in queue.iter() {
+        if *value != list[i] { return false }
+        i += 1
+    }
+    if i != list.len() { return false }
+    let end = list.len()
+    if queue.get(end).is_some() || queue.get_mut(end).is_some() || queue.get(usize.max).is_some() {
+        return false
+    }
+    if end == 0 {
+        return queue.front().is_none() && queue.back().is_none() && queue.back_mut().is_none()
+    }
+    let front = queue.front() else { return false }
+    let back = queue.back() else { return false }
+    if *front != list[0] || *back != list[end - 1] { return false }
+    let front = queue.front_mut() else { return false }
+    if *front != list[0] { return false }
+    let back = queue.back_mut() else { return false }
+    return *back == list[end - 1]
+}
+
+fn walk[T](name: &str, make: fn(int) -> T) fails str {
+    let mut random = Random(state: 7)
+    let mut queue: Deque[T] = Deque.new()
+    let mut list: [T] = []
+    let mut largest: usize = 0
+    for step in 0..1200 {
+        // Phases that mostly add and phases that mostly take, so that the ring grows from many states.
+        let adds: usize = (step / 100) % 3 == 1 ? 3 : 6
+        let at_front = random.below(2) == 0
+        if random.below(9) < adds {
+            if at_front {
+                queue.push_front(make(step))
+                list.insert(0, make(step))
+            } else {
+                queue.push_back(make(step))
+                list.push(make(step))
+            }
+        } else {
+            let got = at_front ? queue.pop_front() : queue.pop_back()
+            let want = list.is_empty() ? none : at_front ? list.remove(0) : list.pop()
+            if got != want { fail f"{name} takes out another value in step {step}" }
+        }
+        if !list.is_empty() && random.below(4) == 0 {
+            let i = random.below(list.len())
+            let place = queue.get_mut(i) else { fail f"{name} has no place in step {step}" }
+            *place = make(-step)
+            list[i] = make(-step)
+        }
+        if !same(&mut queue, &mut list) { fail f"{name} is another one in step {step}" }
+        if step % 50 == 0 {
+            let mut other = queue.copy()
+            if other != queue || !same(&mut other, &mut list) {
+                fail f"{name} has another copy in step {step}"
+            }
+            // The same values and one more, first at the end and then at the start.
+            other.push_back(make(step))
+            if other == queue || queue == other {
+                fail f"{name} has the same value as a longer one in step {step}"
+            }
+            other.pop_back()
+            other.push_front(make(step + 1))
+            if other == queue || !same(&mut queue, &mut list) {
+                fail f"{name} changes with its copy in step {step}"
+            }
+        }
+        if list.len() > largest { largest = list.len() }
+        if step == 600 {
+            queue.clear()
+            list.clear()
+        }
+    }
+    // The same values, but in other slots.
+    let mut other: Deque[T] = Deque.new()
+    for i in 0..3 { other.push_front(make(i)) }
+    for i in 0..3 { other.pop_back() }
+    while queue.len() > 5 {
+        queue.pop_front()
+        list.remove(0)
+    }
+    for value in &list { other.push_back(value.copy()) }
+    print(name, largest, other == queue)
+    print(queue)
+    print(list)
+    print(queue.iter())
+}
+
+fn an_int(n: int) -> int { return n }
+
+fn a_byte(n: int) -> u8 { return (n & 255) as u8 }
+
+fn a_float(n: int) -> f64 { return n as f64 / 4.0 }
+
+fn a_large(n: int) -> u128 { return ((n & 1023) as u128) << 100 }
+
+fn a_bool(n: int) -> bool { return n % 3 == 0 }
+
+fn a_char(n: int) -> char { return n % 2 == 0 ? 'a' : 'é' }
+
+fn a_point(n: int) -> Point { return Point(x: n, y: 1) }
+
+fn an_array(n: int) -> [int; 2] { return [n, -n] }
+
+fn a_text(n: int) -> str { return f"text {n}" }
+
+fn a_named(n: int) -> Named { return Named(name: f"name {n}", n: n) }
+
+fn a_list(n: int) -> [int] { return [n, n + 1] }
+
+fn a_maybe(n: int) -> int? { return n % 3 == 0 ? none : n }
+
+fn a_shape(n: int) -> Shape {
+    if n % 3 == 0 { return Shape.Dot }
+    return n % 3 == 1 ? Shape.Circle(n as f64) : Shape.Box(n as i32, 2)
+}
+
+fn main() fails str {
+    try walk("int", an_int)
+    try walk("u8", a_byte)
+    try walk("f64", a_float)
+    try walk("u128", a_large)
+    try walk("bool", a_bool)
+    try walk("char", a_char)
+    try walk("Point", a_point)
+    try walk("array", an_array)
+    try walk("Shape", a_shape)
+    try walk("str", a_text)
+    try walk("Named", a_named)
+    try walk("list", a_list)
+    try walk("int?", a_maybe)
+}

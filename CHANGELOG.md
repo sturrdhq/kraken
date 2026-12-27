@@ -8,7 +8,17 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
-- Fixed a hole in the borrow checker: a function could take a struct with two pointers out of a list or another place, and store one of them behind the other as a view, as in `p.views.push(p.nums)`. The caller couldn't see that, so the program could read freed memory. Now such a function is refused. If the caller gives the struct away (`p: Pair` instead of `pairs: &mut [Pair]`), it's allowed as before.
+### Repaired
+
+- The borrow checker missed one form, and such a program could read freed memory: a function could take a struct with two pointers out of a list or another place, and store one of them behind the other as a view, as in `p.views.push(p.nums)`. Now such a function is refused, because its caller can't see that. If the caller gives the struct away (`p: Pair` instead of `pairs: &mut [Pair]`), it's allowed as before.
+
+## 0.2.1
+
+- `Deque` and `BTreeMap` are faster and need less memory: a `Deque` of a million numbers takes 9 MB instead of 17. `insert` and `remove` on a list are faster when only a few items move.
+
+### Repaired
+
+- A function or a C pointer alone in formatted text, such as `f"{handler}"`, crashed the compiler. It shows `<fn>` now, as `print` does.
 
 ## 0.2.0
 
