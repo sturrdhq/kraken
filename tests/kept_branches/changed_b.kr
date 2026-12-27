@@ -1,0 +1,16 @@
+enum Op { Put(to: u8, value: int), Halt }
+
+struct M { ops: [Op], n: int }
+
+fn change(m: &mut M) { m.ops[0] = Op.Put(1, 99) }
+
+fn main() {
+    let mut m = M(ops: [Op.Put(1, 5)], n: 0)
+    when m.ops[0] {
+        Put(to, value) {
+            change(&mut m)
+            if m.ops.len() > 0 { print(value) }
+        }
+        Halt { }
+    }
+}

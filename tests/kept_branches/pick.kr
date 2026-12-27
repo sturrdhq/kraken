@@ -1,0 +1,34 @@
+import "std/os"
+
+// The opposite case: whether the value behind the `if` is needed can't be predicted. pick <items> <rounds> <every: 0 by chance, else a pattern>
+enum Item { Some(on: u8, value: int), Gap }
+
+fn pick(items: &[Item], flags: &[int]) -> int {
+    let mut sum = 0
+    for x in items {
+        when x {
+            Some(on, value) { if flags[on as int] == 1 { sum += value } }
+            Gap { sum += 1 }
+        }
+    }
+    return sum
+}
+
+fn main() {
+    let a = os.args()
+    let n = a[1].parse_int() else 0
+    let rounds = a[2].parse_int() else 0
+    let every = a[3].parse_int() else 0
+    let mut flags: [int] = []
+    for i in 0..256 { flags.push(i % 2) }
+    let mut items: [Item] = []
+    let mut seed = 12345
+    for i in 0..n {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let on = if every == 0 { (seed / 65536) % 256 } else { i / every % 2 }
+        items.push(Item.Some(on as u8, i))
+    }
+    let mut sum = 0
+    for r in 0..rounds { sum += pick(&items, &flags) }
+    print(sum)
+}

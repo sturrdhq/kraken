@@ -1153,6 +1153,14 @@ class Unfinished(Exception):
     """The rest of a request is missing."""
 
 
+def is_utf8(data):
+    try:
+        data.decode()
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
 def is_host(value):
     match = HOST.fullmatch(value)
     return match is not None and int(match[3] or 0) <= 65535
@@ -1204,13 +1212,10 @@ class HttpReader:
         if end != b"\r\n":
             raise Refused(400)
         self.at += len(text) + 2
-        try:
-            text.decode()
-        except UnicodeDecodeError:
-            raise Refused(400)
         return text
 
     def header(self):
+        """The limits come first, whatever is wrong in the line. HTTP leaves that open."""
         line = self.line(self.limits[1] - self.used, 431)
         if not line:
             return None
@@ -1220,7 +1225,7 @@ class HttpReader:
         if self.needs(2, self.count):
             raise Refused(431)
         match = re.fullmatch(rb"(" + TOKEN + rb"):([^\x00-\x08\x0a-\x1f\x7f]*)", line)
-        if not match:
+        if not match or not is_utf8(line):
             raise Refused(400)
         return match[1].decode().lower(), match[2].strip(b" \t")
 
@@ -1276,7 +1281,7 @@ class HttpReader:
         while True:
             line = self.line(self.limits[0], 431)
             match = re.fullmatch(rb"([0-9A-Fa-f]{1,16})((?:[ \t]*;[^\x00-\x08\x0a-\x1f\x7f]*)?)", line)
-            if not match:
+            if not match or not is_utf8(line):
                 raise Refused(400)
             self.needs(0, len(line))
             self.used += len(match[2])
@@ -1513,6 +1518,19 @@ def long_requests():
     line = b"GET /" + b"a" * 8000 + b" HTTP/1.1\r\nHost: a\r\nX: " + b"b" * 32000 + b"\r\n\r\n"
     for data, cut in [(many, 1 << 30), (many, 1000), (body, 1 << 30), (body, 1), (chunks, 1 << 30), (chunks, 1), (line * 20, 1)]:
         yield f"read {' '.join(map(str, LIMITS))} {cut} {data.hex()}", HttpReader(data, LIMITS).answers()
+
+
+def wrong_and_too_many():
+    """A header that is wrong and also one too many. Each kind of mistake has to give the same answer, also if the
+    bytes arrive one by one. The first request is one that a random run found."""
+    found = b"DELETE / HTTP/1.1\r\nTRANSFER-encoding: chunked\r\nHost: a@b\r\nconnectio\xa0\r\nLOSE\r\n\r\n"
+    head = b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n"
+    wrong = [b"X: \xff", b"\xff: 1", b"X\xff", b"X: \0", b"X : 1", b" X: 1", b"X", b": 1"]
+    chunked = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"
+    for data in [found, *(start + line + b"\r\n\r\n" for start in (head, chunked) for line in wrong)]:
+        for most, status in [(2, 431), (3, 400)]:
+            for cut in [1, 7, 1 << 20]:
+                yield f"read 18 60 {most} 48 {cut} {data.hex()}", [f"refused {status}"]
 
 
 def every_byte():
@@ -5630,7 +5648,9 @@ def main():
         jobs["all lengths of bytes"] = pool.submit(fuzz, tested["bytes"], None, write_bytes, "bytes.txt")
         jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], tested["website"], None)
         jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
-        for name, make in [("every byte in HTTP", every_byte), ("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]:
+        fixed = [("every byte in HTTP", every_byte), ("wrong and too many headers", wrong_and_too_many)]
+        fixed += [("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]
+        for name, make in fixed:
             jobs[name] = pool.submit(fuzz, tested["http"], make, write_http, "http.txt")
         for program in tested["server"]:
             kind = program.rsplit("-")[-1]

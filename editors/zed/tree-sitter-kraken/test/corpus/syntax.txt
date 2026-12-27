@@ -1340,3 +1340,82 @@ struct Bag[T: Shape] { all: [T] }
       (list_type
         (named_type
           (identifier))))))
+
+================================================================================
+Functions with a body in a trait
+================================================================================
+
+trait Shape {
+    fn area(&self) -> int
+    fn twice(&self) -> int { return self.area() * 2 }
+    fn write_to[W: Sink](&self, out: &mut W)
+    fn make(n: int) -> Self fails str {
+        return Self.of(n)
+    }
+    fn last() -> Self?
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (trait
+    (identifier)
+    (function
+      (identifier)
+      (parameters
+        (self_parameter))
+      (named_type
+        (identifier)))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter))
+      (named_type
+        (identifier))
+      (block
+        (return
+          (binary_expression
+            (call
+              (member
+                (identifier)
+                (identifier))
+              (arguments))
+            (number)))))
+    (function
+      (identifier)
+      (type_parameters
+        (identifier)
+        (named_type
+          (identifier)))
+      (parameters
+        (self_parameter)
+        (parameter
+          (identifier)
+          (reference_type
+            (named_type
+              (identifier))))))
+    (function
+      (identifier)
+      (parameters
+        (parameter
+          (identifier)
+          (named_type
+            (identifier))))
+      (named_type
+        (identifier))
+      (named_type
+        (identifier))
+      (block
+        (return
+          (call
+            (member
+              (identifier)
+              (identifier))
+            (arguments
+              (identifier))))))
+    (function
+      (identifier)
+      (parameters)
+      (optional_type
+        (named_type
+          (identifier))))))

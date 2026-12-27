@@ -61,13 +61,13 @@ fn main() {
     let out_path = out_dir.join("stdlib_files.rs");
     let mut out = fs::File::create(&out_path).expect("create stdlib_files.rs");
 
-    writeln!(out, "pub const MODULES: &[&str] = &[").expect("write MODULES header");
+    writeln!(out, "pub static MODULES: &[&str] = &[").expect("write MODULES header");
     for (module_name, _) in &modules {
         writeln!(out, "    {module_name:?},").expect("write module name");
     }
     writeln!(out, "];\n").expect("write MODULES footer");
 
-    writeln!(out, "pub const FILES: &[(&str, &str, &str)] = &[").expect("write FILES header");
+    writeln!(out, "pub static FILES: &[(&str, &str, &str)] = &[").expect("write FILES header");
     for (module_name, files) in &modules {
         for file_name in files {
             let rel = format!("/stdlib/{module_name}/{file_name}");

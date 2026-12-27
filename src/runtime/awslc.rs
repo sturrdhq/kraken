@@ -13,10 +13,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The files of the release that are needed, unchanged.
-pub const SOURCE: &[u8] = include_bytes!("awslc/source.tar.gz");
+pub static SOURCE: &[u8] = include_bytes!("awslc/source.tar.gz");
 
 /// What to compile for which platform.
-pub const FILES: &str = include_str!("awslc/files.txt");
+pub static FILES: &str = include_str!("awslc/files.txt");
 
 /// For the command that links the program, on this system. On Linux the library has to come after
 /// the program's own file, because the linker only takes what is missing at that moment. macOS

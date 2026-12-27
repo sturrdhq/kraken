@@ -1,0 +1,29 @@
+struct Named { name: str, n: int }
+enum Shape { Dot, Round(int), Word(str), Two(bool, char) }
+
+fn each[T](value: T) {
+    let mut map: [int: T?] = [1: value.copy(), 2: none]
+    map[3] = none
+    map[1] = none
+    map[2] = value.copy()
+    print(map[1], map[2], map[3])
+    for i in 4..40 { map[i] = none }
+    let mut left = 0
+    for i in 1..40 { if map[i] == none { left += 1 } }
+    print(left, map.remove(1), map.remove(2), map.remove(77))
+    let same = map.copy()
+    print(same == map, same.len())
+}
+
+fn main() {
+    each(str(""))
+    each(false)
+    each('c')
+    each(0)
+    each([str("")])
+    each(Named(name: str(""), n: 0))
+    each(Shape.Dot)
+    each(Shape.Two(false, 'z'))
+    each(Shape.Word(str("")))
+    each([1: 2])
+}
