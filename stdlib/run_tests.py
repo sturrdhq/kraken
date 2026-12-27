@@ -3551,6 +3551,7 @@ KINDS_OF_FILES = {
     "css": "text/css; charset=utf-8",
     "html": "text/html; charset=utf-8",
     "js": "text/javascript; charset=utf-8",
+    "json": "application/json",
     "kr": "text/plain; charset=utf-8",
     "svg": "image/svg+xml",
     "txt": "text/plain; charset=utf-8",
@@ -3708,6 +3709,7 @@ class WebsiteInPython:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title} · Kraken</title>
   <link rel="icon" href="{to_top}img/mark.svg" type="image/svg+xml">
+  <script src="{to_top}js/theme.js"></script>
   <link rel="stylesheet" href="{to_top}css/site.css">
   <link rel="stylesheet" href="{to_top}css/docs.css">
   <script src="{to_top}js/site.js" defer></script>
@@ -4150,6 +4152,10 @@ def wrong_starts(program):
     return "\n".join(problems) or None
 
 
+# The website doesn't have these addresses. `server/downloads.kr` sends them, and has its own tests.
+FILES_OF_THE_SERVER = {"/install.sh": "scripts/install.sh"}
+
+
 def real_website(docs_program, program):
     """Asks for every file in the folder `site`, and then follows each link on each page."""
     files = {}
@@ -4191,7 +4197,10 @@ def real_website(docs_program, program):
                 target = urllib.parse.urljoin(f"http://a.example{address}", link)
                 if target.startswith("http://a.example/"):
                     target = target.removeprefix("http://a.example").partition("#")[0]
-                    if target not in seen and target not in todo:
+                    if target in FILES_OF_THE_SERVER:
+                        if not os.path.isfile(os.path.join(ROOT, FILES_OF_THE_SERVER[target])):
+                            problems.append(f"{address} has a link to {target}, but there is no {FILES_OF_THE_SERVER[target]}")
+                    elif target not in seen and target not in todo:
                         found[target] = address
         todo = found
     missing = [name for name in [*(f"/docs/{name}" for name in pages), "/playground.html", "/search"] if name not in seen]

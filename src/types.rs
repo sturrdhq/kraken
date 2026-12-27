@@ -241,6 +241,12 @@ pub fn is_nullable_pointer(ty: &Type) -> bool {
     matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. } | Type::CPtr { .. }) && !is_view(inner))
 }
 
+/// True if showing a value of this type takes more than one step, so that the program needs a function for it.
+pub fn is_shown_in_steps(ty: &Type) -> bool {
+    use Type::{Array, Enum, List, Map, Optional, Struct};
+    matches!(ty, Struct(_) | Enum(_) | List(_) | Array(..) | Map(..) | Optional(_))
+}
+
 /// True for the data of a `&[u8]` or a `&u8`. Because of `text.bytes()`, such a pointer can also lead into
 /// a text.
 fn can_be_text(mutable: bool, data: &Type) -> bool {
@@ -696,6 +702,11 @@ impl FnSig {
     /// True for `os.exit`: the program ends there, so nothing after it runs.
     pub fn never_returns(&self) -> bool {
         self.name == "std/os::exit"
+    }
+
+    /// The `string` of a type without an `impl Debug`.
+    pub fn string_of(ty: &Type) -> Self {
+        Self::built_in("string", [("self", Type::make_ref(false, ty.clone()))], Type::Str)
     }
 
     /// Something built in that is called like a declared function. A method has a first parameter `self`.
@@ -1300,6 +1311,11 @@ pub const CODABLE: &str = "std/json::Codable";
 /// The two halves of it: only written, and only read.
 pub const ENCODABLE: &str = "std/json::Encodable";
 pub const DECODABLE: &str = "std/json::Decodable";
+/// The trait of the language that says what `print(x)` and `f"{x}"` show. Every type has it, also without an `impl`.
+pub const DEBUG: &str = "std/traits::Debug";
+
+/// The name of its only function.
+pub const STRING: &str = "string";
 
 /// Whether a type has a trait.
 #[derive(Debug, Clone, PartialEq)]
@@ -2659,6 +2675,33 @@ impl TypeRegistry {
         !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
     }
 
+    /// The name that the type `owner` has the function under that shows its values, if it has an `impl Debug`.
+    pub fn own_string(&self, owner: &str) -> Option<&str> {
+        let i = self.impl_of(owner, DEBUG)?;
+        let fits = !matches!(self.fits_impl(owner, i, &[]), HasTrait::No { .. });
+        i.functions.get("string").filter(|_| fits).map(String::as_str)
+    }
+
+    /// The types with a function of their own to show them that showing a value of type `ty` calls. It doesn't look
+    /// inside such a type. A pointer shows what is behind it.
+    pub fn shown(&self, ty: &Type) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        if !self.impls.is_empty() {
+            self.add_shown(ty, &mut HashSet::new(), &mut found);
+        }
+        found
+    }
+
+    fn add_shown(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut BTreeSet<String>) {
+        match ty {
+            Type::Struct(name) | Type::Enum(name) if self.own_string(name).is_some() => {
+                found.insert(name.clone());
+            }
+            Type::Ref { inner, .. } => self.add_shown(inner, visited, found),
+            _ => self.for_each_part(ty, visited, &mut |part, visited| self.add_shown(part, visited, found)),
+        }
+    }
+
     /// True if a pointer kept in a `holder` could point at data that a value of type `owner` holds
     /// itself, and not through a pointer.
     pub fn points_into(&self, holder: &Type, owner: &Type) -> bool {
@@ -2829,6 +2872,15 @@ impl TypeRegistry {
         let no = || HasTrait::No { inner: ty.clone(), needs: of_trait.to_string() };
         let owner = match ty {
             ty if ty.is_error() => return HasTrait::Open,
+            // Every type has it, except for one that can have no value.
+            _ if of_trait == DEBUG => {
+                let is_open = |name: &str| self.stand_ins.contains(name) && !self.limited.contains(name);
+                return match ty.behind_pointers() {
+                    Type::Optional(_) => no(),
+                    Type::Struct(name) if is_open(name) => HasTrait::Open,
+                    _ => HasTrait::Yes,
+                };
+            }
             Type::Struct(name) if self.stand_ins.contains(name) => {
                 let mut own = here.iter().filter(|limit| limit.name == *name).peekable();
                 let is_open = own.peek().is_none() || own.clone().any(|limit| limit.of_trait.is_none());

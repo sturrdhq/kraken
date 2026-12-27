@@ -1,0 +1,62 @@
+import "std/fs"
+import sha256_hex from "std/hash"
+import { Method, Request, Response } from "std/http"
+import "std/sync"
+import Shared from "std/sync"
+
+const PLATFORMS: [&str; 4] = ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64"]
+
+/// A file that all visitors get from the same memory, because an archive has about 10 MB.
+struct Download {
+    name: str
+    content: Shared[[u8]]
+    tag: str
+}
+
+/// The script that installs Kraken, at `/install.sh`, and the archives that it asks for, in `/download/`.
+pub struct Downloads {
+    files: [str: Download]
+
+    /// Reads what is in the folder. A file that isn't there isn't offered, so the website also works without them.
+    pub fn read(folder: &str) -> Downloads fails str {
+        let mut files: [str: Download] = [:]
+        if folder.is_empty() { return Downloads(files: files) }
+        try add(&mut files, folder, "install.sh", "/install.sh")
+        for platform in PLATFORMS {
+            let name = f"kraken-{platform}.tar.gz"
+            try add(&mut files, folder, &name, &f"/download/{name}")
+            try add(&mut files, folder, &f"{name}.sha256", &f"/download/{name}.sha256")
+        }
+        return Downloads(files: files)
+    }
+
+    /// Returns the addresses that have a file.
+    pub fn count(&self) -> int { return self.files.len() as int }
+
+    /// Returns none if this address isn't a download. Then it is for the website.
+    pub fn answer(&self, request: &Request) -> Response? {
+        if request.method != Method.Get && request.method != Method.Head { return none }
+        let file = self.files.get(&request.path) else { return none }
+        let mut response = Response.shared_file(&file.name, &file.content)
+        // Browsers show these as text, so that people can read the script before they run it.
+        if !file.name.ends_with(".gz") {
+            set(&mut response, "content-type", "text/plain; charset=utf-8")
+        }
+        set(&mut response, "etag", &file.tag)
+        set(&mut response, "cache-control", "no-cache")
+        set(&mut response, "x-content-type-options", "nosniff")
+        return response
+    }
+}
+
+fn add(files: &mut [str: Download], folder: &str, name: &str, address: &str) fails str {
+    let place = f"{folder}/{name}"
+    if !fs.is_file(&place) { return }
+    let content = try fs.read_bytes(&place)
+    let tag = f"\"{sha256_hex(&content)}\""
+    files[str(address)] = Download(name: str(name), content: sync.shared(content), tag: tag)
+}
+
+fn set(response: &mut Response, name: &str, value: &str) {
+    response.headers.set(name, value) else _ { return }
+}
