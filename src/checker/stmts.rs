@@ -247,6 +247,7 @@ impl<'a> FnChecker<'a> {
                     self.report(found);
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
+                self.note_given(info.value_depth, &info.borrowed_vars);
                 self.leave_with(&info.borrowed_vars, expr.span);
                 true
             }
@@ -354,6 +355,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
         self.check_result_sources(false, &info.borrowed_vars, expr.span);
+        self.note_given(info.value_depth, &info.borrowed_vars);
         self.leave_with(&info.borrowed_vars, expr.span);
     }
 
@@ -496,6 +498,14 @@ impl<'a> FnChecker<'a> {
         } else if !place.mutable {
             let found = self.cannot_change(Change::Assign, Some(&place), target.span);
             self.report(found);
+        }
+
+        // A closure has a pointer to it, so it has to be there when the closure is made.
+        if let Some(root) = place.root
+            && self.is_outside(root)
+            && self.check_var_available(root, target.span)
+        {
+            self.check_parts_available(&target_info, target.span);
         }
 
         // Check target isn't currently borrowed.
@@ -1326,6 +1336,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            gives: None,
             temp: None,
         }
     }

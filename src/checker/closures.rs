@@ -30,6 +30,14 @@ pub(super) struct Around {
     /// The types of what it gives, and of the error that it can fail with.
     gives: Option<Type>,
     fails: Option<Type>,
+    leads_to: Gives,
+}
+
+/// What the values lead to that a closure gives, or that it fails with: only what is outside of it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Gives {
+    pub depth: usize,
+    pub borrows: Vec<BorrowEntry>,
 }
 
 /// The parameters of a function, or of a closure in it: their variables, and right after those one hidden variable for
@@ -213,11 +221,12 @@ impl<'a> FnChecker<'a> {
             },
             gives: None,
             fails: None,
+            leads_to: Gives::default(),
         });
 
         self.check_closure_rounds(closure, &wanted);
 
-        let Around { mut used, named, gives, fails, .. } = self.closures.pop().unwrap();
+        let Around { mut used, named, gives, fails, leads_to, .. } = self.closures.pop().unwrap();
         // Whatever is only named still has to stay as it is.
         for (id, at) in named {
             if !used.iter().any(|(place, _, _)| place.root == Some(id)) {
@@ -235,7 +244,8 @@ impl<'a> FnChecker<'a> {
         if f.error_type == Some(Type::Unknown) {
             f.error_type = fails.or(f.error_type);
         }
-        self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head)
+        let value = self.value_of_closure(Type::make_ref(can_change, Type::Fn(Box::new(f))), used, head);
+        ExprInfo { gives: Some(Box::new(leads_to)), ..value }
     }
 
     /// The pointers that a parameter of the type `ty` starts with: to the hidden variable `data`.
@@ -372,6 +382,31 @@ impl<'a> FnChecker<'a> {
         {
             closure.gives = Some(ty.clone());
         }
+    }
+
+    /// Writes down what a value leads to that leaves a closure. What the parameters of the closure point at comes from
+    /// the function that calls it.
+    pub(super) fn note_given(&mut self, depth: usize, borrows: &[BorrowEntry]) {
+        let Some(closure) = self.closures.last_mut() else {
+            return;
+        };
+        let outside = borrows.iter().filter(|b| b.target < closure.first_var);
+        let depth = match depth < closure.data_depth {
+            true => depth,
+            false => {
+                let depths = outside.clone().map(|b| self.vars[b.target].declared_depth.max(self.vars[b.target].value_depth));
+                depths.max().unwrap_or(0).min(closure.data_depth - 1)
+            }
+        };
+        closure.leads_to.depth = closure.leads_to.depth.max(depth);
+        for b in outside {
+            push_borrow_unique(&mut closure.leads_to.borrows, b.clone());
+        }
+    }
+
+    /// Whether the variable `id` is outside of a closure that is checked.
+    pub(super) fn is_outside(&self, id: VarId) -> bool {
+        self.closures.last().is_some_and(|c| id < c.first_var)
     }
 
     /// The same for the error it fails with.

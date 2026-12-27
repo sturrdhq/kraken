@@ -486,6 +486,8 @@ struct ExprInfo {
     beyond_depth: Option<usize>,
     /// Set for a new value that closes itself and that nothing keeps yet (see `OpenTemp`).
     temp: Option<usize>,
+    /// For a new closure, what the values that it gives lead to. Nobody can get at anything else behind it.
+    gives: Option<Box<closures::Gives>>,
 }
 
 impl ExprInfo {
@@ -501,6 +503,7 @@ impl ExprInfo {
             diverges: false,
             beyond_depth: None,
             temp: None,
+            gives: None,
         }
     }
 

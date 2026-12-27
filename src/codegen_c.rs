@@ -6741,8 +6741,8 @@ impl<'a> CGenerator<'a> {
         for id in outside.iter().filter(|id| live_locals[**id]) {
             let ct = self.c_type(&f.locals[*id].ty);
             writeln!(self.out, "    {ct}* const c{id} = ((KrOutside_{cname} const*)closure)->c{id};").unwrap();
-            writeln!(self.out, "#define v{id} (*c{id})").unwrap();
         }
+        let start = self.out.len();
 
         // Declare live non-folded locals, packing non-pointer locals of the same C type up to 12 per line.
         let mut by_type_order: Vec<String> = Vec::new();
@@ -6927,8 +6927,9 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        for id in outside.iter().filter(|id| live_locals[**id]) {
-            writeln!(self.out, "#undef v{id}").unwrap();
+        if !outside.is_empty() {
+            let body = self.out.split_off(start);
+            with_outside(&body, outside, &mut self.out);
         }
         writeln!(self.out, "}}\n").unwrap();
 
@@ -13006,6 +13007,40 @@ fn count_fn_defs(f: &IrFunction) -> Vec<usize> {
         }
     }
     defs
+}
+
+/// Writes `body` to `out`, with `(*c5)` for each variable `v5` in `outside`. Such a variable of a closure lives in the
+/// function around it, and `c5` points at it. A field can be called `v5`, too, and stays.
+fn with_outside(body: &str, outside: &[LocalId], out: &mut String) {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = body.as_bytes();
+    let (mut i, mut done) = (0, 0);
+    while i < bytes.len() {
+        let start = i;
+        i += 1;
+        match bytes[start] {
+            quote @ (b'"' | b'\'') => {
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b if is_word(b) => {
+                while i < bytes.len() && is_word(bytes[i]) {
+                    i += 1;
+                }
+                let id = body[start..i].strip_prefix('v').and_then(|id| id.parse::<LocalId>().ok());
+                let is_field = matches!(bytes[..start], [.., b'.'] | [.., b'-', b'>']);
+                if let Some(id) = id.filter(|id| !is_field && outside.contains(id)) {
+                    out.push_str(&body[done..start]);
+                    write!(out, "(*c{id})").unwrap();
+                    done = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(&body[done..]);
 }
 
 pub fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {

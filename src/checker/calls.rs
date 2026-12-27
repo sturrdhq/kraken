@@ -862,6 +862,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            gives: None,
             temp: None,
         }
     }
@@ -1057,6 +1058,11 @@ impl<'a> FnChecker<'a> {
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let Source { param_ty, path, info, is_taken, .. } = *source;
+        if let Some(gives) = &info.gives {
+            let several = self.registry.keeps_several_pointers(holder);
+            let of = |b: &BorrowEntry| BorrowEntry { several: b.several || several, ..b.clone() };
+            return Some((gives.depth, gives.borrows.iter().map(of).collect()));
+        }
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
             self.points_into(holder, t) || self.registry.output_can_borrow_from(holder, t)

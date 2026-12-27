@@ -2376,6 +2376,7 @@ impl<'a> FnChecker<'a> {
             self.report(found);
         }
         self.check_result_sources(true, &info.err_borrows, span);
+        self.note_given(info.err_depth, &info.err_borrows);
         // After a `try` that worked, everything is still there.
         let before = self.in_closure().then(|| self.snapshot_vars());
         self.leave_with(&info.err_borrows, span);
