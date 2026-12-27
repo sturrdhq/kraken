@@ -565,25 +565,27 @@ fn size_of_code(function: &str) -> usize {
     function.lines().skip(1).map(size_of_line).sum()
 }
 
-/// MEASURING ONLY
-fn has_loop(function: &str) -> bool {
-    let mut seen: HashSet<&str> = HashSet::new();
-    for line in function.lines() {
-        let line = line.trim_start();
-        if let Some((label, _)) = line.split_once(":;").filter(|(label, _)| label.starts_with("bb")) {
-            seen.insert(label);
+/// The names in a function, each with whether it is in a loop: between a block and a later jump back to it.
+fn names_and_loops(function: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut blocks: HashMap<&str, usize> = HashMap::new();
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    for line in function.split_inclusive('\n') {
+        let code = line.trim_start();
+        if let Some((block, _)) = code.split_once(":;").filter(|(block, _)| block.starts_with("bb")) {
+            blocks.insert(block, at);
         }
-        for part in line.split("goto ").skip(1) {
-            let to = part.split(';').next().unwrap_or("");
-            if seen.contains(to) {
-                return true;
+        for jump in code.split("goto ").skip(1) {
+            if let Some(start) = jump.split(';').next().and_then(|to| blocks.get(to)) {
+                loops.push((*start, at + line.len()));
             }
         }
-        if line.starts_with("for (") || line.starts_with("while (") {
-            return true;
-        }
+        at += line.len();
     }
-    false
+    generated_names(function).map(move |name| {
+        let at = name.as_ptr() as usize - function.as_ptr() as usize;
+        (name, loops.iter().any(|(start, end)| (*start..*end).contains(&at)))
+    })
 }
 
 /// A function in one of the generated files.
@@ -658,10 +660,6 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         if name.starts_with("kr_drop_") && first.size > knob("KR_DROPS", 100000) {
             return None;
         }
-        // A jump to an earlier block is a loop.
-        if knob("KR_LOOPS", 1) == 0 && has_loop(first.text) {
-            return None;
-        }
         let max = knob("KR_X", MAX_SHARED_FN);
         let mut names: Vec<&'a str> = Vec::new();
         let mut size = 0;
@@ -701,18 +699,22 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
         // The static functions that are in this file already, with the file each is from.
         let mut has: HashMap<&str, usize> = HashMap::new();
         has.extend(statics.keys().filter(|(home, _)| *home == file).map(|(home, name)| (*name, *home)));
-        let mut texts: Vec<&str> = vec![c];
+        // A copy pays off if the call is in a loop, or in a function that is small itself. Anywhere else, the rest of the
+        // function takes much longer than the call.
+        let often = |function: &CFn<'a>| {
+            let is_small = function.size <= MAX_SHARED_FN;
+            names_and_loops(function.text).map(move |(name, in_loop)| (name, in_loop || is_small)).collect::<Vec<_>>()
+        };
+        let mut calls: Vec<(&str, bool)> = found[file].iter().flat_map(|(_, function)| often(function)).collect();
         // A copy can call another small function, so this looks three calls deep.
         for _ in 0..knob("KR_DEPTH", 3) {
-            let mut names: Vec<&str> = texts
-                .iter()
-                .flat_map(|text| generated_names(text))
-                .filter(|name| small.contains_key(name) && shared[name].file != file && seen.insert(*name))
-                .collect();
-            texts.clear();
-            // Always in the same order, or the cache would never have the file.
-            names.sort_unstable_by_key(|name| (size_of(name), *name));
-            for name in names {
+            // The ones that are called often come first. And always in the same order, or the cache would never have the file.
+            calls.retain(|(name, _)| small.contains_key(name) && shared[name].file != file);
+            calls.sort_unstable_by_key(|(name, often)| (!often, size_of(name), *name));
+            for (name, is_often) in std::mem::take(&mut calls) {
+                if !is_often && size_of(name) > knob("KR_COLD", 800) || !seen.insert(name) {
+                    continue;
+                }
                 let function = shared[name];
                 let needed = &small[name];
                 let size: usize = needed.iter().map(|name| statics[&(function.file, *name)].size).sum();
@@ -723,15 +725,15 @@ fn with_copies_to_inline<'a>(header: &'a str, files: &[&'a str]) -> Vec<String> 
                 }
                 room -= size;
                 for name in needed {
-                    let text = statics[&(function.file, *name)].text;
+                    let needed = statics[&(function.file, *name)];
                     if has.insert(*name, function.file).is_none() {
-                        out.push_str(text);
+                        out.push_str(needed.text);
                     }
-                    texts.push(text);
+                    calls.extend(often(needed));
                 }
                 out.push_str("extern inline __attribute__((gnu_inline)) ");
                 out.push_str(function.text);
-                texts.push(function.text);
+                calls.extend(often(function));
             }
         }
         out.push_str(&c[start..]);
