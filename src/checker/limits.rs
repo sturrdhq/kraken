@@ -408,10 +408,12 @@ impl<'p> ProgramChecker<'p> {
             _ => format!("`{name}` needs more of `{param}` than {traits} {say}"),
         };
         let error = Diagnostic::error(message, at).with_code("beyond-limits");
-        match is_std(template) {
-            true => error.with_note(format!("the reason in there is: {}", found.message)),
-            false => error.with_label(found.span, found.message.clone()),
+        if !is_std(template) {
+            return error.with_label(found.span, found.message.clone());
         }
+        let is_order = matches!(used, Some("<" | "<=" | ">" | ">="));
+        let help = is_order.then(|| self.without_an_order(&[template]));
+        error.with_note(format!("the reason in there is: {}", found.message)).with_some_help(help)
     }
 
     /// Reports a type such as `Sorted[int]`, if `int` doesn't have a trait that `Sorted` needs.

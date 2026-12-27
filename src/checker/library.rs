@@ -208,7 +208,12 @@ impl ProgramChecker<'_> {
         };
         let called: HashSet<Number> = calls.by_user.iter().chain(&calls.by_generic).filter_map(called).collect();
         let versions = self.registry.written_from.iter().filter(|(version, _)| called.contains(&number(version)));
-        let templates: Vec<&String> = versions.map(|(_, template)| template).collect();
+        let templates: Vec<&str> = versions.map(|(_, template)| template.as_str()).collect();
+        self.without_an_order(&templates)
+    }
+
+    /// The same for calls of these functions.
+    pub(super) fn without_an_order(&self, templates: &[&str]) -> String {
         let with_order = templates.iter().map(|template| format!("{template}_by"));
         if let Some(first) = with_order.filter(|name| self.templates.functions.contains_key(name)).min() {
             return format!("`{}` takes a function that says which of two comes first", short(&first));

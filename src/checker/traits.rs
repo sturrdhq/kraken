@@ -43,7 +43,7 @@ struct Difference {
 
 fn other_type_params(f: &FnDecl, at: Span, has: usize) -> Difference {
     let message = format!("it has {}, but the trait says {}", count(has, "type parameter"), f.type_params.len());
-    Difference { message, at, in_trait: f.name.span }
+    Difference { message, at, in_trait: f.name.span, help: None }
 }
 
 /// The program with a name for every function of an `impl`, if it doesn't come from `names::join`.
@@ -572,7 +572,8 @@ impl<'p> ProgramChecker<'p> {
             let Some(name) = &limit.of_trait else { continue };
             if !known.iter().any(|k| of_trait(param, k) && k.of_trait.as_ref() == Some(name)) {
                 let message = format!("`{}` needs the trait `{name}`, but the trait doesn't say that", limit.name);
-                return Some(Difference { message, at: limit.at, in_trait: f.type_params[param].span });
+                let in_trait = f.type_params[param].span;
+                return Some(Difference { message, at: limit.at, in_trait, help: None });
             }
         }
         None

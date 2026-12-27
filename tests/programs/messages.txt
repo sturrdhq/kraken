@@ -2226,3 +2226,31 @@ fn main() {
 //> 5 |     print(p.len())
 //>   |           - borrow is still used here
 //>   = help: finish using `p` before calling `xs.reserve`
+
+=== sorting_with_a_limit
+import { is_sorted, sort } from "std/collections"
+
+trait Shape {
+    fn area(&self) -> int
+}
+
+fn sorts[T: Shape](all: &mut [T]) { sort(all) }
+
+fn sorted[T: Shape](all: &[T]) -> bool { return is_sorted(all) }
+
+fn main() {}
+//> error: `sort` uses `<`, which `Shape` doesn't have
+//>  --> main.kr:7:37
+//>   |
+//> 7 | fn sorts[T: Shape](all: &mut [T]) { sort(all) }
+//>   |                                     ^^^^
+//>   = note: the reason in there is: cannot compare `T` and `T` with `<`
+//>   = help: `sort_by` takes a function that says which of two comes first
+//>
+//> error: `is_sorted` uses `<`, which `Shape` doesn't have
+//>  --> main.kr:9:49
+//>   |
+//> 9 | fn sorted[T: Shape](all: &[T]) -> bool { return is_sorted(all) }
+//>   |                                                 ^^^^^^^^^
+//>   = note: the reason in there is: cannot compare `T` and `T` with `<`
+//>   = help: only numbers, `char` and text have an order

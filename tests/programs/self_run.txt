@@ -418,3 +418,43 @@ fn main() {
     print(n, s)
 }
 //> 20 start;line 0;line 1;
+
+=== a_body_that_calls_functions_without_a_limit
+trait Shape {
+    fn area(&self) -> int
+
+    fn doubled(&self) -> int { return twice(self) }
+
+    fn bigger(&self, by: int) -> int { return self.area() + by }
+
+    fn all_of(all: &[Self]) -> int {
+        let mut n = 0
+        for x in all { n += x.area() }
+        return n
+    }
+}
+
+struct Sq { n: int }
+
+impl Shape for Sq {
+    fn area(&self) -> int { return self.n }
+
+    fn bigger(&self, _by: int) -> int { return 100 }
+}
+
+impl Shape for int {
+    fn area(&self) -> int { return *self }
+}
+
+fn twice[U](x: &U) -> int { return x.area() * 2 }
+
+fn f[T: Shape](x: &T, all: &[T]) -> int {
+    return x.doubled() + x.bigger(by: 1) + Shape.bigger(x, by: 2) + T.all_of(all)
+}
+
+fn main() {
+    print(f(&Sq(n: 2), &[Sq(n: 3), Sq(n: 4)]), f(&5, &[6, 7]))
+    print(Sq(n: 2).bigger(by: 7), 5.bigger(by: 7))
+}
+//> 211 36
+//> 100 12
