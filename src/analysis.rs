@@ -4821,8 +4821,12 @@ impl Walker {
     }
 
     fn unknown_name(&mut self, name: &str, span: Span) {
+        self.unknown(name, span, "unknown-name");
+    }
+
+    fn unknown(&mut self, name: &str, span: Span, rule: &'static str) {
         self.error(
-            "unknown-name",
+            rule,
             format!("there is nothing called `{name}` here"),
             span,
         );
@@ -6907,7 +6911,7 @@ impl Walker {
             let first = qualifier.as_ref().unwrap_or(name);
             match self.globals.get(&first.name) {
                 Some(&id) => self.use_symbol(id, first.span),
-                None => self.unknown_name(&first.name, first.span),
+                None => self.unknown(&first.name, first.span, "unknown-constant"),
             }
             return;
         }
