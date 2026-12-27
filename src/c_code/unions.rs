@@ -67,7 +67,9 @@ fn over_pointer(registry: &TypeRegistry, change: &UnionChange) -> Option<Diagnos
     let over = pointers.iter().find(|other| !other.is_in(&changed) && other.overlaps(&changed) && !is_same(other))?;
     let (name, other) = (changed.name(), over.name());
     let note = match instead(over) {
-        Some(own) => format!("`{}` and `{other}` are in the same place, and they are two types of pointers", own.name()),
+        Some(own) => {
+            format!("`{}` and `{other}` are in the same place, and they are two types of pointers", own.name())
+        }
         None => format!("the pointer `{other}` is in the same place, so this could make a pointer out of a number"),
     };
     let message = format!("only C can change `{name}` in the union `{}`", without_modules(&change.union));

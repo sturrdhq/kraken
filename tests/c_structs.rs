@@ -245,18 +245,19 @@ fn unions_and_unknown_fields_work_as_in_c() {
 /// Each struct that isn't as in the header is named, with all of its wrong fields.
 #[test]
 fn wrong_structs_say_what_c_has() {
-    for (name, header, program, want) in [
-        (
-            "wrong_structs.h",
-            include_str!("c_structs/wrong_structs.h"),
-            include_str!("c_structs/wrong_structs.kr"),
-            include_str!("c_structs/wrong_structs.txt"),
-        ),
-        ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_structs.kr"), include_str!("c_structs/refused_structs.txt")),
-        ("structs.h", STRUCTS_HEADER, include_str!("c_structs/refused_uses.kr"), include_str!("c_structs/refused_uses.txt")),
-        ("unions.h", UNIONS_HEADER, include_str!("c_structs/wrong_unions.kr"), include_str!("c_structs/wrong_unions.txt")),
-        ("unions.h", UNIONS_HEADER, include_str!("c_structs/refused_unions.kr"), include_str!("c_structs/refused_unions.txt")),
-        ("unions.h", UNIONS_HEADER, include_str!("c_structs/refused_pointers.kr"), include_str!("c_structs/refused_pointers.txt")),
+    /// A program and its errors.
+    macro_rules! refused {
+        ($name:literal) => {
+            (include_str!(concat!("c_structs/", $name, ".kr")), include_str!(concat!("c_structs/", $name, ".txt")))
+        };
+    }
+    for (name, header, (program, want)) in [
+        ("wrong_structs.h", include_str!("c_structs/wrong_structs.h"), refused!("wrong_structs")),
+        ("structs.h", STRUCTS_HEADER, refused!("refused_structs")),
+        ("structs.h", STRUCTS_HEADER, refused!("refused_uses")),
+        ("unions.h", UNIONS_HEADER, refused!("wrong_unions")),
+        ("unions.h", UNIONS_HEADER, refused!("refused_unions")),
+        ("unions.h", UNIONS_HEADER, refused!("refused_pointers")),
     ] {
         let folder = Folder::new(&[(name, header), ("main.kr", program)]);
         assert_eq!(folder.error(&["build", "main.kr"]), want);
