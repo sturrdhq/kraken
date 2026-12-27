@@ -2138,7 +2138,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
                 closer: None,
-                unions: Vec::new(),
+                unions: None,
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -2201,7 +2201,7 @@ impl<'a> FnChecker<'a> {
             write_depth,
             key_borrows: prev_key_borrows,
             closer: None,
-            unions: Vec::new(),
+            unions: None,
         };
         (place, ref_targets, val_depth, write_depth)
     }

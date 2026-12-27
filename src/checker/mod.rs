@@ -441,8 +441,14 @@ struct PlaceInfo {
     /// A struct with its own `close` that this place is a part of, if there is one. Nothing can be
     /// moved out of it, because `close` gets all of it.
     closer: Option<String>,
-    /// The unions of C that this place is in, and the way to it from each of them.
-    unions: Vec<(String, Vec<UnionStep>)>,
+    /// Only there if this place is in a union of C. It is one pointer, because every place is copied often.
+    unions: Option<Box<InUnions>>,
+}
+
+/// The unions of C that a place is in, and the way to it from each of them.
+#[derive(Debug, Clone, Default)]
+struct InUnions {
+    ways: Vec<(String, Vec<UnionStep>)>,
 }
 
 impl PlaceInfo {
@@ -455,8 +461,10 @@ impl PlaceInfo {
     }
 
     /// The same step from each union around this place.
-    fn step_in_unions(&mut self, step: &UnionStep) {
-        self.unions.iter_mut().for_each(|(_, path)| path.push(step.clone()));
+    fn step_in_unions(&mut self, step: impl Fn() -> UnionStep) {
+        if let Some(unions) = &mut self.unions {
+            unions.ways.iter_mut().for_each(|(_, path)| path.push(step()));
+        }
     }
 
     /// Goes on to a part that has no path of its own, such as an item of a list.

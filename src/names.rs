@@ -1611,14 +1611,16 @@ impl Names<'_> {
             Some(module) if self.is_local(&module.name) => None,
             // A variant has the name of its enum in front of it, so this can only be a constant.
             Some(module) => self.name_in(&module.name, name, Place::Value),
-            None if self.is_local(&name.name) => None,
             None => {
                 let full = match self.imports.get(&name.name) {
                     Some((Imported::Item(full, _), _)) => full.clone(),
                     Some((Imported::Wrong, _)) => REPORTED.to_string(),
+                    // Most arms are variants. Where nothing has this name, `name` alone finds no constant either.
+                    _ if self.module == 0 => return None,
+                    _ if [self.module, 0].iter().all(|&m| !self.items[m].contains_key(&name.name)) => return None,
                     _ => self.full(self.module, &name.name),
                 };
-                (full != name.name).then_some(full)
+                (full != name.name && !self.is_local(&name.name)).then_some(full)
             }
         }
     }
