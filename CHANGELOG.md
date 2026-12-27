@@ -4,7 +4,9 @@ Until Kraken 1.0, the middle number goes up with a change that breaks programs, 
 
 `kraken --version` shows the version, and the commit and day of the compiler: `kraken 0.2.0 (d9cdaff0, 2026-12-27)`.
 
-## 0.2.1
+## Next
+
+What comes with the next version. Each branch adds its line here, and the heading gets the number when the version is made.
 
 - Maps have `get_or_insert`: `*counts.get_or_insert(word, 0) += 1` counts with one search, and `groups.get_or_insert(name, []).push(user)` fills lists. The value goes in only if the key is missing, and a `str` key is copied only then. `kraken lint --fix` changes the long form `m[key] = (m.get(key).copy() else 0) + 1`.
 
