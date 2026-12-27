@@ -30,6 +30,19 @@ fn pretty_value[T](out: &mut str, value: &T, level: int) {
     // The compiler writes this for each type too.
 }
 
+/// Writes `value`, which is the variant with the number `n`, for a `V` that is `[bool; n]`. Only an enum with many variants
+/// needs it: with all of them in one function, each value inside of another one would need the stack for all of them.
+// lint: allow(unused-function, unused-parameter)
+fn write_variant[T, V](out: &mut str, value: &T, level: int) {
+    // The compiler writes this for each variant.
+}
+
+/// The same for `pretty`.
+// lint: allow(unused-function, unused-parameter)
+fn pretty_variant[T, V](out: &mut str, value: &T, level: int) {
+    // The compiler writes this for each variant.
+}
+
 /// An array or object that isn't finished, and how many of its values are written.
 struct Open {
     value: &Json

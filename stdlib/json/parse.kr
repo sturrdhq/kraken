@@ -44,6 +44,14 @@ fn read_value[T](parser: &mut Parser, level: int) -> T? {
     return none
 }
 
+/// The same for one variant of an enum with many of them. It is the one with the number `n`, for a `V` that is `[bool; n]`.
+/// The object starts at `start`, and `form` says how its `type` was read.
+// lint: allow(unused-function, unused-parameter)
+fn read_variant[T, V](parser: &mut Parser, level: int, start: usize, form: u8) -> T? {
+    // The compiler writes this for each variant.
+    return none
+}
+
 fn reader(text: &str) -> Parser {
     return Parser(
         text: text,

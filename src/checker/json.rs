@@ -25,7 +25,7 @@ use crate::types::{
 
 pub(super) const JSON: &str = "std/json::Json";
 /// The functions and types of the library that the code uses by their own names.
-const OF_LIBRARY: [&str; 21] = [
+const OF_LIBRARY: [&str; 24] = [
     "Json",
     "Items",
     "Members",
@@ -35,6 +35,9 @@ const OF_LIBRARY: [&str; 21] = [
     "read_value",
     "write_value",
     "pretty_value",
+    "read_variant",
+    "write_variant",
+    "pretty_variant",
     "write_compact",
     "write_pretty",
     "line_of",
@@ -65,6 +68,9 @@ const TYPE: &str = "type";
 const VALUE: &str = "value";
 /// A message names at most so many variants.
 const MOST_VARIANTS: usize = 8;
+/// An enum with more variants with values than this has a function for each of them. In a debug build, a function has a
+/// place on the stack for each of its variables, and a value inside of another one needs all of that again.
+const MOST_IN_ONE: usize = 6;
 
 /// A function of the library whose body is made here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +80,10 @@ pub(super) enum Made {
     ReadName,
     Write,
     WritePretty,
+    /// These are for one variant of an enum.
+    ReadVariant,
+    WriteVariant,
+    PrettyVariant,
 }
 
 impl Made {
@@ -84,14 +94,17 @@ impl Made {
             "read_name" => Self::ReadName,
             "write_value" => Self::Write,
             "pretty_value" => Self::WritePretty,
+            "read_variant" => Self::ReadVariant,
+            "write_variant" => Self::WriteVariant,
+            "pretty_variant" => Self::PrettyVariant,
             _ => return None,
         })
     }
 
     pub(super) fn way(self) -> Way {
         match self {
-            Self::Parse | Self::Read | Self::ReadName => Way::Read,
-            Self::Write | Self::WritePretty => Way::Write,
+            Self::Parse | Self::Read | Self::ReadName | Self::ReadVariant => Way::Read,
+            Self::Write | Self::WritePretty | Self::WriteVariant | Self::PrettyVariant => Way::Write,
         }
     }
 }
@@ -203,6 +216,11 @@ fn variants<'r>(registry: &'r TypeRegistry, name: &str) -> Vec<Variant<'r>> {
         Variant { declared: &def.name, name, members, places }
     };
     all.map(variant).collect()
+}
+
+/// True if each variant with values gets its own function.
+fn is_split(all: &[Variant]) -> bool {
+    all.iter().filter(|variant| !variant.members.is_empty()).count() > MOST_IN_ONE
 }
 
 /// True for an enum whose variants are only names. Then each one is a text in JSON.
@@ -768,12 +786,13 @@ fn has_decode(registry: &TypeRegistry, ty: &Type) -> bool {
     found
 }
 
-/// The body that `made` has for the type `ty`, and what the names of types in it stand for. Its places start
-/// at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
+/// The body that `made` has for the type `ty` or for one variant of it, and what the names of types in it stand for. Its
+/// places start at `start`. None if there is no JSON for `ty`, which is reported where the user calls it.
 pub(super) fn body(
     registry: &TypeRegistry,
     made: Made,
     ty: &Type,
+    variant: Option<usize>,
     start: usize,
 ) -> Option<(Block, HashMap<String, Type>, usize)> {
     // A type that is only a name can have no JSON by itself, and that is fine.
@@ -783,7 +802,7 @@ pub(super) fn body(
     if has_mistake(registry, ty, made.way()) {
         return None;
     }
-    let is_pretty = made == Made::WritePretty;
+    let is_pretty = matches!(made, Made::WritePretty | Made::PrettyVariant);
     let mut code = Code { fail: "return none", is_pretty, is_deep: is_pretty && has_no_end(registry, ty), ..Code::new(registry) };
     match made {
         Made::Parse => {
@@ -811,6 +830,14 @@ pub(super) fn body(
         Made::Write | Made::WritePretty => {
             code.write_whole(ty);
             code.flush();
+        }
+        Made::ReadVariant => code.read_variant(ty, &variants(registry, name_in(ty)?)[variant?]),
+        Made::WriteVariant | Made::PrettyVariant => {
+            let variant = &variants(registry, name_in(ty)?)[variant?];
+            code.name_lines();
+            code.line("when value {");
+            code.write_variant(variant);
+            code.line("_ {}\n}");
         }
     }
     let text = format!("fn made() {{\n{}}}\n", code.out);
@@ -1220,7 +1247,8 @@ impl<'r> Code<'r> {
             let value = self.nth_variant(name);
             return self.line(&format!("return {value}"));
         }
-        let of = self.ty(&Type::Enum(name.to_string()));
+        let whole = Type::Enum(name.to_string());
+        let of = self.ty(&whole);
         self.line("when next {");
         for (i, variant) in all.iter().enumerate() {
             // The last one is also for every other number, which there is none of.
@@ -1228,14 +1256,29 @@ impl<'r> Code<'r> {
             self.line(&format!("{number} {{"));
             if variant.members.is_empty() {
                 self.line(end);
-                self.line(&format!("return {of}.{}\n}}", variant.declared));
-                continue;
+                self.line(&format!("return {of}.{}", variant.declared));
+            } else if is_split(&all) {
+                let number = self.number(i);
+                self.line(&format!("return read_variant[{of}, {number}](parser, level, start, form)"));
+            } else {
+                self.read_variant(&whole, variant);
             }
-            let values = self.read_members(&variant.members, true);
-            let parts: Vec<_> = variant.places.iter().map(|&(member, i)| values[member][i].as_str()).collect();
-            self.line(&format!("return {of}.{}({})\n}}", variant.declared, parts.join(", ")));
+            self.line("}");
         }
         self.line("}");
+    }
+
+    /// Reads the values of a variant of the enum `ty`.
+    fn read_variant(&mut self, ty: &Type, variant: &Variant) {
+        let values = self.read_members(&variant.members, true);
+        let parts: Vec<_> = variant.places.iter().map(|&(member, i)| values[member][i].as_str()).collect();
+        let of = self.ty(ty);
+        self.line(&format!("return {of}.{}({})", variant.declared, parts.join(", ")));
+    }
+
+    /// The type that stands for the number of a variant.
+    fn number(&mut self, i: usize) -> String {
+        self.ty(&Type::Array(Box::new(Type::Bool), i))
     }
 
     /// Sets `next` to the number of the variant that is called `name`. `wrong` is for every other name.
@@ -1651,40 +1694,55 @@ impl<'r> Code<'r> {
         if contains_itself(self.registry, name) {
             self.line(&format!("if level > {MOST_LEVELS} {{ too_deep() }}"));
         }
-        self.name_lines();
+        let is_split = is_split(&all);
+        if !is_split || all.iter().any(|variant| variant.members.is_empty()) {
+            self.name_lines();
+        }
         self.line("when value {");
-        for variant in &all {
-            let names: Vec<String> = variant.places.iter().map(|&(member, i)| place(member, i)).collect();
-            let values = if names.is_empty() { String::new() } else { format!("({})", names.join(", ")) };
-            self.line(&format!("{}{values} {{", variant.declared));
-            self.add("{");
-            self.between("first");
-            let colon = if self.is_pretty { ": " } else { ":" };
-            self.add(&format!("\"{TYPE}\"{colon}\"{}\"", escaped(variant.name)));
-            for (i, member) in variant.members.iter().enumerate() {
-                self.between("line");
-                if !member.is_list() {
-                    self.write_member(member.name, member.ty, &format!("(*{})", place(i, 0)));
-                    continue;
-                }
-                self.add(&format!("\"{}\"{colon}[", member.name));
-                self.flush();
-                self.line("{\nlet level = level + 1");
-                self.name_lines();
-                for (j, ty) in member.types().enumerate() {
-                    self.between(if j == 0 { "first" } else { "line" });
-                    self.write(ty, &format!("(*{})", place(i, j)), 1);
-                }
-                self.between("last");
-                self.add("]");
-                self.flush();
-                self.line("}");
+        for (i, variant) in all.iter().enumerate() {
+            if !is_split || variant.members.is_empty() {
+                self.write_variant(variant);
+                continue;
+            }
+            let (of, number) = (self.ty(&Type::Enum(name.to_string())), self.number(i));
+            let function = if self.is_pretty { "pretty_variant" } else { "write_variant" };
+            let values = vec!["_"; variant.places.len()].join(", ");
+            self.line(&format!("{}({values}) {{ {function}[{of}, {number}](out, value, level) }}", variant.declared));
+        }
+        self.line("}");
+    }
+
+    /// The arm for a variant in a `when` over the value.
+    fn write_variant(&mut self, variant: &Variant) {
+        let names: Vec<String> = variant.places.iter().map(|&(member, i)| place(member, i)).collect();
+        let values = if names.is_empty() { String::new() } else { format!("({})", names.join(", ")) };
+        self.line(&format!("{}{values} {{", variant.declared));
+        self.add("{");
+        self.between("first");
+        let colon = if self.is_pretty { ": " } else { ":" };
+        self.add(&format!("\"{TYPE}\"{colon}\"{}\"", escaped(variant.name)));
+        for (i, member) in variant.members.iter().enumerate() {
+            self.between("line");
+            if !member.is_list() {
+                self.write_member(member.name, member.ty, &format!("(*{})", place(i, 0)));
+                continue;
+            }
+            self.add(&format!("\"{}\"{colon}[", member.name));
+            self.flush();
+            self.line("{\nlet level = level + 1");
+            self.name_lines();
+            for (j, ty) in member.types().enumerate() {
+                self.between(if j == 0 { "first" } else { "line" });
+                self.write(ty, &format!("(*{})", place(i, j)), 1);
             }
             self.between("last");
-            self.add("}");
+            self.add("]");
             self.flush();
             self.line("}");
         }
+        self.between("last");
+        self.add("}");
+        self.flush();
         self.line("}");
     }
 
