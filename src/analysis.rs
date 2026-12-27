@@ -3446,6 +3446,7 @@ impl Walker {
         item.functions().iter().for_each(|f| self.function(f));
         let owner = match item {
             Item::Struct(s) => self.globals.get(&s.name.name).copied(),
+            Item::Enum(e) => self.globals.get(&e.name.name).copied(),
             Item::Impl(i) => self.item_of_type(&i.ty),
             _ => None,
         };
@@ -3455,7 +3456,7 @@ impl Walker {
         }
     }
 
-    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields.
+    /// The names in the list that `fields()` of an `impl Codable` returns are uses of the fields, or of the variants.
     fn names_in_json(&mut self, owner: SymbolId, f: &FnDecl) {
         let is_codable = |&wanted: &SymbolId| {
             let of_trait = self.symbols[wanted].parent;
