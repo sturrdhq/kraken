@@ -119,8 +119,9 @@ impl Project {
                 let place = found.places.first().copied().unwrap_or_default();
                 let place = Span::new(place, place);
                 let message = format!("`kraken.lock` doesn't say that `{name}` {version} can reach {}", kind.shown());
+                let note = "either somebody changed `kraken.lock`, or this Kraken finds more than the one that wrote it";
                 let help = "run `kraken add`, which asks before it changes that";
-                errors.push(Diagnostic::error(message, place).with_code("library-reach").with_help(help));
+                errors.push(Diagnostic::error(message, place).with_code("library-reach").with_note(note).with_help(help));
             }
         }
         errors

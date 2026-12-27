@@ -1243,6 +1243,21 @@ fn what_libraries_can_reach() {
     computer.kraken("add").has(&["added github.com/ada/colors 2.0.0, which can reach files (", "added github.com/ada/names 1.1.0, which can reach files ("]);
 }
 
+/// The new version of a library can do something new through another library that wasn't there before.
+#[test]
+fn a_new_version_that_brings_another_library() {
+    let computer = libraries_that_reach_things();
+    let quiet = "import \"names\"\npub fn two() -> int { return names.one() + 1 }\n";
+    let needs = "names = { git = \"github.com/ada/names\", version = \"1.1.0\" }\n";
+    computer.publish("github.com/ada/quiet", "1.0.0", "", &[("src/q.kr", "pub fn two() -> int { return 2 }\n")]);
+    computer.publish("github.com/ada/quiet", "1.1.0", needs, &[("src/q.kr", quiet)]);
+    computer.kraken("add github.com/ada/quiet@1.0.0").has(&["added github.com/ada/quiet 1.0.0\n"]);
+    let message = "error: github.com/ada/quiet 1.1.0 wants something new: files (names, in src/q.kr:2:";
+    let new = "\n  new in this program: github.com/ada/names 1.1.0, which can reach files (std/fs, in src/n.kr:3:";
+    computer.kraken("update quiet").says(&[message, new, "`kraken update quiet --allow files`"]);
+    computer.kraken("update quiet --allow files").has(&["changed github.com/ada/quiet from 1.0.0 to 1.1.0, which can reach files", "added github.com/ada/names 1.1.0, which can reach files"]);
+}
+
 /// Every build compares the code with the lock. So nobody can hide something new in it.
 #[test]
 fn a_lock_that_hides_what_a_library_can_reach() {
@@ -1255,7 +1270,7 @@ fn a_lock_that_hides_what_a_library_can_reach() {
         let said = computer.kraken(args);
         assert_eq!(said.code, Some(1), "{args}: {said:?}");
         let all = format!("{}{}", said.out, said.err);
-        for message in ["`kraken.lock` doesn't say that `colors` 1.1.0 can reach files", "`kraken.lock` doesn't say that `names` 1.1.0 can reach files", "src/n.kr:3:"] {
+        for message in ["`kraken.lock` doesn't say that `colors` 1.1.0 can reach files", "`kraken.lock` doesn't say that `names` 1.1.0 can reach files", "or this Kraken finds more than the one that wrote it", "src/n.kr:3:"] {
             assert!(all.contains(message), "{args}: {all}");
         }
         assert_eq!(computer.lock(), less);

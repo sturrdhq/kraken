@@ -555,6 +555,7 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
     };
     let mut uses = HashMap::new();
     let mut wants = Vec::new();
+    let mut first_time = String::new();
     let mut words = allowed.kinds.clone();
     for list in &lists {
         let Part::Library(library) = list.part else { continue };
@@ -570,6 +571,9 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
             wants.push((format!("{} {}", release.0, release.1), text));
             words.extend(list.kinds().into_iter().filter(|kind| !before.contains(kind)));
         }
+        if let (None, Some(new)) = (before, &new) {
+            first_time += &format!("\n  new in this program: {} {}, which can reach {new}", release.0, release.1);
+        }
         uses.insert(release.clone(), Uses { kinds: list.kinds(), new });
     }
     let message = match &wants[..] {
@@ -581,6 +585,7 @@ fn uses(project: &Manifest, found: Found, old: &[Locked], allowed: &Allowed) -> 
         }
     };
     let words: Vec<&str> = reach::Kind::ALL.into_iter().filter(|kind| words.contains(kind)).map(reach::Kind::word).collect();
+    let message = message + &first_time;
     let help = format!("nothing was changed. To accept it: `{} --allow {}`", allowed.command, words.join(","));
     Err(Problem::Other { code: "library-reach", file: path.display().to_string(), message, help: Some(help) })
 }
