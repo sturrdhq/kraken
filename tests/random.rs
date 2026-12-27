@@ -109,8 +109,10 @@ __attribute__((unused)) static inline uint64_t kr_checked(uint64_t number, uint6
 }
 "#;
 
-/// A folder with a `clang` that adds `THREAD_OF_A_STATE` to the runtime, and changes it with `more` for `sed`.
-fn clang_with_threads(folder: &Path, name: &str, more: &str) -> PathBuf {
+/// A folder with a `clang` that adds `THREAD_OF_A_STATE` to the runtime. `moved` is what the runtime asks for the place of
+/// the state with: `kr_random_moved`, or something else that breaks it. If a line of `random.h` that this changes isn't
+/// there any more, the build fails and names it.
+fn clang_with_threads(folder: &Path, name: &str, moved: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var("PATH").unwrap();
     let clang = path.split(':').map(|part| Path::new(part).join("clang")).find(|file| file.is_file()).expect("clang");
@@ -126,7 +128,11 @@ sed -e '/^#define KRAKEN_RANDOM_H$/a\
 ' -e 's/^    KrRandomState state;$/& uint64_t owner;/' \
 -e 's/^        kr_random.is_started = true;$/& kr_random.owner = kr_thread_of((uint64_t)kr_random.state);/' \
 -e 's/^    return \((uint64_t)(\*state += .*)\);$/    return kr_checked(\1, ((KrRandom*)state)->owner);/' \
-{more} "$f" > "$f.$$" && mv "$f.$$" "$f"
+-e 's/kr_random_place(kr_random_moved)/kr_random_place({moved})/' "$f" > "$f.$$"
+for part in '/thread.h"' 'uint64_t owner;' 'kr_random.owner = ' 'return kr_checked(' 'kr_random_place({moved})'; do
+grep -qF "$part" "$f.$$" || {{ echo "error: random.h has changed, and tests/random.rs didn't add: $part" >&2; exit 1; }}
+done
+mv "$f.$$" "$f"
 fi; done;; esac; done
 exec '{clang}' "$@"
 "#,
@@ -138,6 +144,29 @@ exec '{clang}' "$@"
     folder
 }
 
+/// A program that only has a `Random` of its own doesn't need the numbers of the thread, and has no runtime for them.
+#[test]
+fn numbers_with_a_seed_need_no_runtime() {
+    let folder = Folder::new("seed");
+    let source = r#"import { Random } from "std/random"
+
+fn main() {
+    let mut dice = Random.with_seed(1)
+    let mut same = Random.with_seed(1)
+    let mut is_right = true
+    for count in 1..2000 {
+        let n = dice.int(1, count)
+        if n < 1 || n > count || n != same.int(1, count) { is_right = false }
+    }
+    print(is_right, dice.shuffled([1]), dice.pick(&[7]))
+}
+"#;
+    for way in ["--debug", "--release"] {
+        let out = run(&folder.0, way, source);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "true [1] 7\n", "{way}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 /// Each task has to use the state of the thread that it is on, see `kr_random_moved`. The second build has a runtime
 /// where clang may keep the old one. That has to show, or this test would find nothing. One number after a task has
 /// changed its thread is enough. If no task does that in one run, the program runs again.
@@ -147,8 +176,8 @@ fn tasks_never_share_a_state() {
         return;
     }
     let folder = Folder::new("tasks");
-    let right = clang_with_threads(&folder.0, "right", "");
-    let wrong = clang_with_threads(&folder.0, "wrong", "-e 's/kr_random_place(kr_random_moved)/kr_random_place(0)/'");
+    let right = clang_with_threads(&folder.0, "right", "kr_random_moved");
+    let wrong = clang_with_threads(&folder.0, "wrong", "0");
     let start = "import sort from \"std/collections\"\nimport \"std/random\"\nimport \"std/sync\"\n";
     let small = format!("{start}{NUMBERS_OF_TASKS}");
     let in_parts = small.replace("    print(twice)\n", "    print(twice + sum_of_all() - 3160)\n") + &many_functions();
