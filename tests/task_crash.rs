@@ -306,9 +306,14 @@ impl Drop for TempDir {
 
 /// Runs each crash in a task of its own, one after the other.
 fn check_all(mode: &str, start: &str, more_functions: usize) {
+    check_with(mode, start, more_functions, "");
+}
+
+/// The same, and each function starts with `first`.
+fn check_with(mode: &str, start: &str, more_functions: usize, first: &str) {
     let mut src = format!("{START}{TYPES}");
     for crash in CRASHES {
-        src += &format!("fn {}(n: usize) {{\n    {}\n}}\n\n", crash.name, crash.body);
+        src += &format!("fn {}(n: usize) {{\n{first}    {}\n}}\n\n", crash.name, crash.body);
     }
     for i in 0..more_functions {
         src += &format!("fn more_{i}(n: int) -> int {{ return n * {i} + 1 }}\n\n");
@@ -351,6 +356,19 @@ fn a_crash_closes_what_the_task_owns_in_release() {
 fn a_crash_closes_what_the_task_owns_in_a_large_program() {
     check_all("--debug", "sync.spawn1", 60);
     check_all("--release", "sync.spawn1", 60);
+}
+
+/// With more than 32 values to close, the compiler keeps most of them in memory.
+#[test]
+fn a_crash_in_a_function_with_many_values_closes_them_all() {
+    let values = |kind: &str, change: &str| -> String {
+        let one = |i: usize| format!("    {kind} more_{i} = f\"{{n}}\"\n{}", change.replace('#', &i.to_string()));
+        (0..40).map(one).collect()
+    };
+    check_with("--debug", "sync.spawn1", 0, &values("let", ""));
+    check_with("--release", "sync.spawn1", 0, &values("let", ""));
+    // These can change in place, and so only the first of them stay out of memory.
+    check_with("--release", "sync.spawn1", 0, &values("let mut", "    more_#.push_str(\"!\")\n"));
 }
 
 #[test]
