@@ -2020,6 +2020,8 @@ struct FnLowerer<'a> {
     /// How many instructions there are so far.
     emitted: usize,
     scopes: Vec<LowerScope>,
+    /// What the scopes that are over had to close.
+    left: Vec<(LocalId, Option<LocalId>)>,
     loops: Vec<LoopTargets>,
     /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
     /// at statement/branch exit or early divergence (`try` / `return` / `fail` / `break` / `continue`).
@@ -2111,6 +2113,7 @@ impl<'a> FnLowerer<'a> {
             terminated: false,
             emitted: 0,
             scopes: Vec::new(),
+            left: Vec::new(),
             loops: Vec::new(),
             temp_flags: HashMap::new(),
             let_else: None,
@@ -2245,6 +2248,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn finish(mut self) -> IrFunction {
+        self.close_what_stays_open();
         let type_of = |id: LocalId| self.locals[id].ty.clone();
         self.moved_parts.split_drops(self.registry, type_of, &mut self.blocks);
         let mut f = IrFunction {
@@ -2429,7 +2433,10 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn emit_scope_cleanup(&mut self, scope_idx: usize) {
-        let drops = self.scopes[scope_idx].drops.clone();
+        self.emit_drops(self.scopes[scope_idx].drops.clone());
+    }
+
+    fn emit_drops(&mut self, drops: Vec<(LocalId, Option<LocalId>)>) {
         for (local, flag) in drops.into_iter().rev() {
             if self.closing_self == Some(local) {
                 self.drop_fields(local, flag);
@@ -2466,7 +2473,31 @@ impl<'a> FnLowerer<'a> {
         if !self.terminated {
             self.emit_scope_cleanup(idx);
         }
-        self.scopes.pop();
+        self.left.extend(self.scopes.pop().unwrap().drops);
+    }
+
+    /// A function with a loop that never ends has no place where it closes its values. But a crash has to close them, and
+    /// `Crashes::guards` finds them by where they are closed. So that is in a block that nothing jumps to.
+    fn close_what_stays_open(&mut self) {
+        let mut open = std::mem::take(&mut self.left);
+        open.extend(self.scopes.drain(..).flat_map(|scope| scope.drops));
+        if open.is_empty() {
+            return;
+        }
+        let insts = self.blocks.iter().flat_map(|block| &block.insts);
+        let closed: HashSet<LocalId> = insts
+            .filter_map(|inst| match inst {
+                IrInst::Drop { flag, .. } | IrInst::DropParts { flag, .. } => *flag,
+                _ => None,
+            })
+            .collect();
+        open.retain(|(_, flag)| flag.is_some_and(|flag| !closed.contains(&flag)));
+        if !open.is_empty() {
+            let nowhere = self.new_block();
+            self.switch_to(nowhere);
+            self.emit_drops(open);
+            self.terminate(IrTerm::Unreachable);
+        }
     }
 
     fn emit_cleanups_down_to(&mut self, stop_exclusive: usize) {
