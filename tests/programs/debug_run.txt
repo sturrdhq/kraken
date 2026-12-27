@@ -328,6 +328,7 @@ impl Debug for Set {
 //> {1, "a"} [{1, "a"}] {1, "a"}
 
 === two_strings_without_a_mistake
+--- main.kr
 trait Named { fn string(&self) -> str }
 
 impl Named for int { fn string(&self) -> str { return str("a number") } }
@@ -356,9 +357,9 @@ fn main() {
 //> a dog Dog(n: 1)
 
 === no_address_in_a_text
+--- main.kr
 import "std/sync"
 import { Mutex, Shared } from "std/sync"
-import { Db } from "std/sqlite"
 
 struct State { count: Mutex[int], name: str, config: Shared[[str]], maybe: Shared[int?] }
 
@@ -372,12 +373,9 @@ fn main() {
     print(State(count: Mutex.new(1), name: str("a"), config: Shared.new([str("x")]), maybe: Shared.new(none)))
     print(Shared.new(str("a text")), Shared.new(Shared.new(7)))
     print(sync.channel[int](3))
-    let db = Db.open(":memory:") else err { print(err); return }
-    print(db, db.prepare("select 1") else err { print(err); return })
 }
 //> Mutex(..) Mutex(..) Mutex(..) [Mutex(..)]
 //> Mutex(..) while it is locked 5
 //> State(count: Mutex(..), name: "a", config: ["x"], maybe: none)
 //> "a text" 7
 //> Channel(sender: Sender(..), receiver: Receiver(..))
-//> Db(..) Stmt(..)

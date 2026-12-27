@@ -13292,8 +13292,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                 let edits = places.map(|at| (at, new.to_string())).collect();
                                 let reply = doc.edits(edits);
                                 let after = after_edits(files, &reply);
-                                // A type always has an `==`, also without its own `equals`.
-                                let is_broken = old == "equals" || !mistakes(&after).is_empty();
+                                // A type always has an `==` and a `string`, also without its own ones.
+                                let is_broken = ["equals", "string"].contains(&old.as_str())
+                                    || !mistakes(&after).is_empty();
                                 assert!(is_broken, "{place}: {e}");
                                 refused.fetch_add(1, Relaxed);
                                 continue;
