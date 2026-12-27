@@ -94,8 +94,16 @@ pub struct Regex {
         return self.match_at(text, &span, search.groups(&span))
     }
 
-    /// Finds all matches. They don't overlap. One without any characters counts only if it doesn't come directly
-    /// after another one, so `a*` is three times in `baac`: before the `b`, the `aa`, and at the end.
+    /// Goes over all matches, without a list of them. They don't overlap. One without any characters counts only if it
+    /// doesn't come directly after another one, so `a*` is three times in `baac`: before the `b`, the `aa`, and at the
+    /// end.
+    ///
+    ///     for found in regex.matches(text) { print(found.start, found.text()) }
+    pub fn matches(&self, text: &str) -> Matches from self, text {
+        return Matches(regex: self, text: text, search: Search.new(self, text))
+    }
+
+    /// A list with what `matches` gives.
     pub fn find_all(&self, text: &str) -> [Match] from self, text {
         let mut out: [Match] = []
         let mut search = Search.new(self, text)
@@ -140,7 +148,12 @@ pub struct Regex {
         return out
     }
 
-    /// Returns the parts between the matches. There is always one more than there are matches.
+    /// Goes over the parts between the matches, without a list of them. There is always one more than there are matches.
+    pub fn parts(&self, text: &str) -> Parts from self, text {
+        return Parts(text: text, search: Search.new(self, text), at: 0, is_done: false)
+    }
+
+    /// A list with what `parts` gives. The parts can stay when the pattern is gone.
     pub fn split(&self, text: &str) -> [&str] from text {
         let mut out: [&str] = []
         let mut at = 0usize
@@ -165,6 +178,38 @@ pub struct Regex {
     }
 }
 
+/// What `Regex.matches` returns.
+pub struct Matches {
+    regex: &Regex
+    text: &str
+    search: Search
+
+    pub fn next(&mut self) -> Match? from self.regex, self.text {
+        let span = self.search.next() else { return none }
+        return self.regex.match_at(self.text, &span, self.search.groups(&span))
+    }
+}
+
+/// What `Regex.parts` returns.
+pub struct Parts {
+    text: &str
+    search: Search
+    // Where the next part starts.
+    at: usize
+    is_done: bool
+
+    pub fn next(&mut self) -> &str? from self.text {
+        if self.is_done { return none }
+        let start = self.at
+        let found = self.search.next() else {
+            self.is_done = true
+            return self.text.slice(start, self.text.len())
+        }
+        self.at = found.end
+        return self.text.slice(start, found.start)
+    }
+}
+
 /// A place in a text where a pattern matches.
 pub struct Match {
     // The place in bytes, so `text[found.start..found.end]` is the text of the match.
@@ -175,12 +220,14 @@ pub struct Match {
     // The start and the end of the match and of each group. It is empty if the pattern has no groups.
     places: [usize]
 
-    pub fn text(&self) -> &str { return self.full_text.slice(self.start, self.end) else "" }
+    pub fn text(&self) -> &str from self.full_text {
+        return self.full_text.slice(self.start, self.end) else ""
+    }
 
     /// Returns what a group matched. The groups have the numbers from 1 in the order of their `(`, and 0 is the
     /// whole match. It is `none` if this group wasn't used, as one of the two in `(a)|(b)`, or if there is no
     /// group with this number. For a group that matched more than once, this is the last time.
-    pub fn group(&self, number: usize) -> &str? {
+    pub fn group(&self, number: usize) -> &str? from self.full_text {
         if number == 0 { return self.text() }
         if number > self.names.len() { return none }
         let end = self.places[number * 2 + 1]
@@ -189,7 +236,7 @@ pub struct Match {
     }
 
     /// Returns what the group with this name matched, or `none` as `group` does.
-    pub fn named(&self, name: &str) -> &str? {
+    pub fn named(&self, name: &str) -> &str? from self.full_text {
         for i in 0..self.names.len() {
             if &self.names[i] == name && !name.is_empty() { return self.group(i + 1) }
         }
