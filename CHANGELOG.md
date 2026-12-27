@@ -10,7 +10,8 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - **Objective-C files** (`.m`) can be in a project on a Mac: `sources = ["mac/window.m"]` in `[c]` inside `kraken.toml`. They are built with ARC, and the frameworks that they import are linked by themselves. If a `.c` file or an `extern "C"` block uses a framework, name it: `frameworks = ["CoreGraphics"]`. On Linux, building such a project is an error that says so.
 - `include = ["."]` and `folders = ["."]` in `[c]` mean the folder of the project. Before, the error was that this folder doesn't exist.
-- **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again with answers of one size. After 2 seconds without progress, a visitor only loses their answer to a new one of the same size, or of a size that needs less memory together. In all other cases it takes 10 seconds. `DESIGN.md` says what this can't prevent. The old rule was in all versions since 0.2.0.
+- `TcpStream.sending()` in `std/net`: `stream.sending().unconfirmed()` is how much of what was sent hasn't arrived yet, also while the stream is parked.
+- **Web server**: when the memory for waiting answers is full, a slow download isn't cut off any more just because others come again and again with answers of one size. After 2 seconds without progress, a visitor only loses their answer to a new one of the same size, or of a size that needs less memory together. In all other cases it takes 10 seconds. Before that, the server asks the system whether more of the answer has arrived, so somebody who reads slowly keeps theirs. `DESIGN.md` says what this can't prevent. The old rule was in all versions since 0.2.0.
 
 ## 0.3.0
 

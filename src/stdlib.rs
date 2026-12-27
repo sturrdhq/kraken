@@ -581,6 +581,9 @@ pub struct TcpStream {
         return 0
     }
 
+    /// Tells how much of what was sent hasn't arrived yet, also later, while the stream is parked.
+    pub fn sending(&self) -> Sending { return Sending(fd: self.fd) }
+
     /// Half-closes the write side of the TCP connection (reading still works).
     pub fn shutdown_write(&mut self) fails str {}
 
@@ -624,6 +627,21 @@ pub struct TcpStream {
     /// Closes the connection and frees its resources (also runs automatically at end of scope).
     pub auto fn close(self) {}
 }
+
+/// What a connection still has to send, from `TcpStream.sending`. It doesn't keep the connection open, and is of no use
+/// after it has been closed.
+pub struct Sending {
+    fd: int
+
+    /// How many bytes the other side hasn't confirmed yet, or `none` if the system can't tell. If nothing is being sent and
+    /// this gets smaller, the other side reads. The system knows that much sooner than there is room to write again.
+    pub fn unconfirmed(&self) -> usize? {
+        let left = unconfirmed_bytes(self.fd)
+        return left < 0 ? none : left as usize
+    }
+}
+
+fn unconfirmed_bytes(_fd: int) -> int { return -1 }
 
 /// A listening Unix domain socket for local inter-process connections.
 /// Closed automatically when it goes out of scope (the socket file stays on disk).

@@ -612,7 +612,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             half.reader.input = half.reader.input.copy()
             let site = half.visitor.site.get()
             let load = Load(reader: half.reader, unsent: none)
-            let place = keep(&site.waiting, load, half.ticket, false, none, now) else {
+            let place = keep(&site.waiting, load, none, half.ticket, false, none, now) else {
                 refuse(stream, &site.config)
                 return
             }
@@ -630,6 +630,7 @@ fn wait_for[A](stream: net.TcpStream, half: Half[A], next: Next) {
             let place = keep(
                 waiting,
                 load,
+                stream.sending(),
                 ticket,
                 silent_since.is_none(),
                 silent_since,
@@ -697,7 +698,8 @@ fn go_on_with_answer[A](stream: net.TcpStream, reading: Reading[A], reason: Wake
         if moved { reading.shown = sent }
         let waiting = &reading.visitor.site.get().waiting
         let load = Load(reader: reader, unsent: unsent)
-        reading.place = keep(waiting, load, ticket, moved, none, now) else { return }
+        let place = keep(waiting, load, stream.sending(), ticket, moved, none, now)
+        reading.place = place else { return }
         if reading.is_moving {
             reading.from = sent
             reading.is_moving = now < reading.moves_until

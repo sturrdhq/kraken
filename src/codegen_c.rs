@@ -11258,6 +11258,7 @@ KR_UNUSED static void _kr_spawn_tramp_{cname}(void* _raw) {{
     return _res;"
             ),
             "std/net::stopping" => "    return kr_net_stopping();".to_string(),
+            "std/net::unconfirmed_bytes" => format!("    return kr_net_unconfirmed((int)v{});", p(0)),
 
             // ---- std/tls ----
             name if name.starts_with("std/tls::") => {

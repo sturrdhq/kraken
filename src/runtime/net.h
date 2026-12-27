@@ -24,6 +24,9 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#if defined(__linux__)
+#include <sys/ioctl.h>
+#endif
 
 /* ---- Asking the program to stop ----
  *
@@ -804,6 +807,19 @@ KR_UNUSED static ssize_t kr_net_send(int fd, KrStrView first, KrStrView rest) {
     struct iovec both[2] = {{(void*)(uintptr_t)first.ptr, first.len}, {(void*)(uintptr_t)rest.ptr, rest.len}};
     struct msghdr message = {.msg_iov = both, .msg_iovlen = 2};
     return sendmsg(fd, &message, flags);
+}
+
+/* How many bytes the other side has not confirmed yet, or -1. For somebody who does not read, this stays the same as
+ * soon as the system there is full. `fd` can be a connection that a parked visitor owns. */
+KR_UNUSED static int64_t kr_net_unconfirmed(int fd) {
+    int left = 0;
+#if defined(__linux__)
+    bool known = ioctl(fd, TIOCOUTQ, &left) == 0;
+#else
+    socklen_t size = sizeof(left);
+    bool known = getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &size) == 0;
+#endif
+    return known ? left : -1;
 }
 
 /* Sends as much of both texts as there is room for, without waiting. `sent` is how many bytes that

@@ -99,3 +99,52 @@ test "a slow download is lost if others fill the memory in one size, and somebod
     assert(comes(&mut waiting, 1_000_000, 2000, 2000).dropped.len() == 1)
     assert(waiting.entries[SIZES].size == 0)
 }
+
+/// Reads until the system knows that more has arrived. It reports that in steps.
+fn read_a_lot(reader: &mut net.TcpStream, sending: &net.Sending) fails str {
+    let before = sending.unconfirmed() else { fail str("the system can't tell") }
+    let mut part: [u8] = []
+    for _ in 0..10_000 {
+        let left = sending.unconfirmed() else { fail str("the system can't tell") }
+        if left + PART_BYTES <= before { return }
+        try reader.read(&mut part, 10_000, 10_000)
+    }
+    fail str("nothing has arrived")
+}
+
+fn asks_the_system() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0)
+    let mut reader = try net.TcpStream.connect("127.0.0.1", listener.port(), 10_000)
+    let mut stream = try listener.accept(10_000)
+    let mut answer: [u8] = []
+    for _ in 0..1_000_000 { answer.push(97) }
+    // The other side takes much of it by itself, and then there is room for more.
+    let mut last = clock.monotonic_ns()
+    while clock.monotonic_ns() - last < 300 * 1000000 {
+        if try stream.write_some(&answer, &answer) > 0 { last = clock.monotonic_ns() }
+        clock.sleep_ms(1)
+    }
+    let mut waiting = Waiting.new(20_000_000)
+    let place = comes(&mut waiting, 8_000_000, 0, 0).place
+    let sending = stream.sending()
+    waiting.entries[place].left = sending.unconfirmed() else { fail str("the system can't tell") }
+    waiting.entries[place].stream = stream.sending()
+    try read_a_lot(&mut reader, &sending)
+    // The rest of what that made room for arrives by itself.
+    clock.sleep_ms(300)
+    // There was no progress for a minute, but the system knows better.
+    assert(comes(&mut waiting, 13_000_000, 60_000, 60_000).place == 0)
+    assert(waiting.entries[place].moved_at == 60_000 * 1000000)
+    // Nobody has read since then.
+    assert(comes(&mut waiting, 13_000_000, 69_999, 69_999).place == 0)
+    assert(comes(&mut waiting, 13_000_000, 70_000, 70_000).place != 0)
+    assert(waiting.entries[place].size == 0)
+}
+
+test "before somebody loses an answer, the system is asked whether more of it has arrived" {
+    asks_the_system() else err {
+        print(err)
+        assert(false)
+        return
+    }
+}
