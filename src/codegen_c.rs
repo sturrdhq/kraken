@@ -362,19 +362,19 @@ pub fn compile_c(
         .unwrap_or(0);
     // Two threads can read the same time, so the count keeps their files apart.
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let temporary = |end: &str| std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}.{end}"));
-    let c_path = temporary("c");
-    fs::write(&c_path, c_source)
-        .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
-    struct Cleanup(Vec<PathBuf>);
+    struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = fs::remove_file(path);
-            }
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
-    let mut files = Cleanup(vec![c_path.clone()]);
+    let folder = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}"));
+    let failed = |path: &Path, e| format!("failed to write temporary C file `{}`: {e}", path.display());
+    fs::create_dir(&folder).map_err(|e| failed(&folder, e))?;
+    let folder = Cleanup(folder);
+    // On Linux, the name of the C file is in the program. It is always the same, so the same code gives the same program.
+    let c_path = folder.0.join("program.c");
+    fs::write(&c_path, c_source).map_err(|e| failed(&c_path, e))?;
 
     let mut cmd = clang();
     cmd.args(c_flags(werror));
@@ -398,8 +398,7 @@ pub fn compile_c(
     let calls_object = known.and_then(|_| parallel_build::cached_calls_object(&cache::folder().ok()?, c_source.contains(CLEANS_UP)).ok());
     if let (Some(known), Some(calls_object)) = (known, &calls_object) {
         // What the table needs is only in the object file.
-        let object = temporary("o");
-        files.0.push(object.clone());
+        let object = folder.0.join("program.o");
         if release {
             cmd.args(calls::DESCRIBE);
         }
@@ -409,8 +408,7 @@ pub fn compile_c(
         cmd = clang();
         pieces = Pieces::read(&object, c_source);
         if let Some(pieces) = &pieces {
-            let file = temporary("calls");
-            files.0.push(file.clone());
+            let file = folder.0.join("calls");
             table = Table::new(std::slice::from_ref(pieces), known).link(&file, &mut cmd);
         }
         cmd.arg(&object).arg(calls_object);
