@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
-use crate::checker::{bracket_types, fits_several_types, is_name_of};
+use crate::checker::{bracket_types, fits_several_types, is_name_of, json_functions_of};
 use crate::lint::{Fix, Lint, Severity};
 use crate::modules::{LoadedFile, Project};
 use crate::span::Span;
@@ -1344,6 +1344,8 @@ pub struct Symbol {
     pub is_pub: bool,
     /// True for an `auto fn close`, which runs by itself.
     pub is_auto: bool,
+    /// True for the `encode` and `decode` that JSON calls because of an `impl`.
+    pub is_for_json: bool,
     /// The trait that a function is declared in, or that the `impl` around it is about.
     pub of_trait: Option<SymbolId>,
     /// The functions of traits that this one stands for. A function that is written in the type itself can
@@ -1392,6 +1394,16 @@ impl Symbol {
             && by_pointer
             && is_plain
             && matches!(self.ty, Ty::Opt(_))
+    }
+
+    /// True for `fn new()` and `fn is_empty(&self)`, which JSON calls for a field with `OmitEmpty`. This follows
+    /// `has_empty` in `checker/json_fields.rs`.
+    fn is_about_empty(&self) -> bool {
+        let is_one = match self.receiver {
+            None => self.name == "new",
+            Some(receiver) => self.name == "is_empty" && receiver == "&self",
+        };
+        self.kind == Kind::Method && is_one && self.params.is_empty() && self.type_params.is_empty()
     }
 }
 
@@ -2362,6 +2374,7 @@ impl Walker {
             type_defaults: Types::new(),
             is_pub: false,
             is_auto: false,
+            is_for_json: false,
             of_trait: None,
             stands_for: Vec::new(),
             limits: Vec::new(),
@@ -2399,6 +2412,23 @@ impl Walker {
     fn use_symbol(&mut self, id: SymbolId, span: Span) {
         self.symbols[id].uses.push(span);
         self.symbols[id].reads += 1;
+        if self.module == 0 {
+            self.used_by_json(id);
+        }
+    }
+
+    /// JSON loops over the value in a `ListOf` or an `ObjectOf`, and calls `new` and `is_empty` because of an `OmitEmpty`.
+    /// There is no name in the program for that. It may be any type, so these functions of none are unused.
+    fn used_by_json(&mut self, id: SymbolId) {
+        let item = self.symbols[id].origin.as_ref().and_then(|origin| origin.target).unwrap_or(id);
+        let is_called: fn(&Symbol) -> bool = match self.symbols[item].name.as_str() {
+            "ListOf" | "ObjectOf" => Symbol::is_next,
+            "OmitEmpty" => Symbol::is_about_empty,
+            _ => return,
+        };
+        if self.paths.get(self.symbols[item].module).is_some_and(|path| path == "std/json") {
+            self.symbols.iter_mut().filter(|s| is_called(s)).for_each(|s| s.reads += 1);
+        }
     }
 
     fn member(&self, parent: SymbolId, name: &str) -> Option<SymbolId> {
@@ -2830,6 +2860,13 @@ impl Walker {
                     }
                     (None, None) => {}
                 }
+            }
+        }
+        let for_json = of_trait.filter(|&id| self.paths.get(self.symbols[id].module).is_some_and(|path| path == "std/json"));
+        if let (Some(id), Some(parent)) = (for_json, parent) {
+            let names = json_functions_of(&format!("std/json::{}", self.symbols[id].name));
+            for child in self.symbols[parent].children.clone() {
+                self.symbols[child].is_for_json |= names.contains(&self.symbols[child].name.as_str());
             }
         }
     }
@@ -6437,7 +6474,7 @@ impl Walker {
             if matches!(s.kind, Kind::Fn | Kind::Method) {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
                 // Other modules can call a `pub` function.
-                let is_for_compiler = s.is_auto || s.is_equals();
+                let is_for_compiler = s.is_auto || s.is_equals() || s.is_for_json;
                 // What a trait asks for has to be there.
                 let is_for_compiler =
                     is_for_compiler || s.of_trait.is_some() || !s.stands_for.is_empty();
@@ -8365,7 +8402,10 @@ fn up() -> Up { return Up(n: 1) }
             let same = |path: &Path| path.strip_prefix("<std>").map_or(path.to_path_buf(), |path| root.join(path));
             read.extend(project.files.iter().map(|file| same(&file.path)));
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            programs.push((name.to_string(), in_one_text(&project)));
+            // It is about `encode` and `decode`, see `in_one_text`.
+            if name != "test_json_own.kr" {
+                programs.push((name.to_string(), in_one_text(&project)));
+            }
         }
         for folder in top.iter().filter(|path| path.is_dir()) {
             for path in paths(folder).iter().filter(is_code) {
@@ -8419,7 +8459,9 @@ fn up() -> Up { return Up(n: 1) }
                 None => {}
             }
         }
-        let texts = project.files.iter().map(|file| {
+        // JSON knows `encode` by the full name of the trait, and in one text the trait has another name.
+        let files = project.files.iter().filter(|file| !file.path.ends_with("collections/json.kr"));
+        let texts = files.map(|file| {
             let end = file.start + file.source.src.len();
             let here = edits
                 .iter()

@@ -1004,7 +1004,8 @@ impl<'a> CGenerator<'a> {
             }
             _ => false,
         };
-        if uses_sys || insts.any(uses_text_inst) {
+        let is_in_text_h = |f: &IrFunction| in_text_h(self.template_of(f)).is_some();
+        if uses_sys || insts.any(uses_text_inst) || self.all_functions().any(is_in_text_h) {
             self.out.push_str(KRAKEN_TEXT_H);
         }
         if uses_sys {
@@ -9047,25 +9048,20 @@ KR_UNUSED static void _kr_park_tramp_{cname}(void* _raw) {{
         .unwrap();
     }
 
+    /// The name that a function was written with: `std/json::parse` for each of its versions.
+    fn template_of<'f>(&'f self, f: &'f IrFunction) -> &'f str {
+        self.registry.written_from.get(&f.name).map_or(f.name.as_str(), String::as_str)
+    }
+
     /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
     /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
         let ret_ty = Self::fn_ret_type(f);
         let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
-        let template = self
-            .registry
-            .written_from
-            .get(&f.name)
-            .map(String::as_str)
-            .unwrap_or(f.name.as_str());
+        let template = self.template_of(f);
 
-        let in_text_h = match template {
-            "std/json::plain_end" => Some("return kr_text_plain_end"),
-            "std/json::write_text" => Some("kr_text_add_quoted"),
-            _ => None,
-        };
-        if let Some(call) = in_text_h {
+        if let Some(call) = in_text_h(template) {
             writeln!(self.out, "{} {{ {call}(v{}, v{}); }}\n", self.fn_sig_string(f), p(0), p(1)).unwrap();
             return true;
         }
@@ -10852,6 +10848,15 @@ fn escape(name: &str) -> String {
         }
     }
     out
+}
+
+/// The function of `runtime/text.h` that a function of the library stands for.
+fn in_text_h(template: &str) -> Option<&'static str> {
+    Some(match template {
+        "std/json::plain_end" => "return kr_text_plain_end",
+        "std/json::write_text" => "kr_text_add_quoted",
+        _ => return None,
+    })
 }
 
 /// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an

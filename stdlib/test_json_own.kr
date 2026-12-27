@@ -1,0 +1,805 @@
+// Types with their own `encode` and `decode`: a date that is a text, an enum, a list or an object that is read value by
+// value, and `Set`, `Deque` and `BTreeMap` from the library.
+import "std/json"
+import { BTreeMap, Deque, Set } from "std/collections"
+import {
+    Codable,
+    Decodable,
+    Encodable,
+    Field,
+    Items,
+    Json,
+    ListOf,
+    Members,
+    ObjectOf,
+} from "std/json"
+
+/// A date is a text such as "2026-12-26".
+struct Date { year: int, month: int, day: int }
+
+fn part(text: &str, from: usize, to: usize) -> int? {
+    let one = text.slice(from, to) else { return none }
+    return one.parse_int()
+}
+
+fn date_of(text: &str) -> Date? {
+    if text.len() != 10 { return none }
+    let year = part(text, 0, 4) else { return none }
+    let month = part(text, 5, 7) else { return none }
+    let day = part(text, 8, 10) else { return none }
+    return Date(year: year, month: month, day: day)
+}
+
+impl Codable for Date {
+    fn encode(&self) -> str { return f"{self.year}-{self.month:02}-{self.day:02}" }
+
+    fn decode(text: &str) -> Date fails str {
+        return date_of(text) else { fail f"expected a date such as 2026-12-26, found `{text}`" }
+    }
+}
+
+/// Reads a text and writes what came out of it, in all ways.
+fn go[T](text: &str) {
+    let value: T = json.parse(text) else err {
+        print("!", err.to_text())
+        return
+    }
+    let back = json.stringify(&value)
+    print(back)
+    let any: Json = json.parse(&back) else { return }
+    let pretty = json.pretty(&value)
+    if any.to_pretty() != pretty { print("! pretty:", pretty) }
+    let again: T = json.parse(&pretty) else { return }
+    if json.stringify(&again) != back { print("! read back:", json.stringify(&again)) }
+}
+
+struct User { name: str, born: Date, last: Date?, all: [Date], by: [str: Date] }
+
+struct Team { users: [User] }
+
+fn dates() {
+    go[Date]("\"2026-02-03\"")
+    go[Date]("\"\\u0032026-02-03\"")
+    go[Date?]("null")
+    go[Date]("null")
+    go[Date](" \"soon\"")
+    let right = "\"name\": \"a\", \"born\": \"1990-01-02\""
+    go[Team](
+        f"{{\"users\": [{{{right}, \"last\": null, \"all\": [\"1991-01-02\"], \"by\": {{\"x\": \"1992-01-02\"}}}}]}}",
+    )
+    go[Team](f"{{\"users\": [{{{right}, \"all\": [\"1990-01-02\", \"\\u0041\"]}}]}}")
+    go[Team](f"{{\"users\": [{{{right}, \"by\": {{\"x\": \"1992\"}}}}]}}")
+    go[Team](f"{{\"users\": [{{{right}, \"last\": 7}}]}}")
+}
+
+struct Level { n: int }
+
+impl Codable for Level {
+    fn encode(&self) -> int { return self.n }
+
+    fn decode(n: int) -> Level fails str {
+        if n < 0 { fail f"a level can't be {n}" }
+        return Level(n: n)
+    }
+}
+
+enum Color {
+    Red
+    Green
+}
+
+impl Codable for Color {
+    fn encode(&self) -> &str {
+        when self {
+            Red { return "red" }
+            Green { return "green" }
+        }
+    }
+
+    fn decode(text: &str) -> Color fails str {
+        when text {
+            "red" { return Color.Red }
+            "green" { return Color.Green }
+            _ { fail f"no color `{text}`" }
+        }
+    }
+}
+
+/// A type that has itself in it.
+struct Forest { all: [Forest] }
+
+impl Codable for Forest {
+    fn encode(&self) -> &[Forest] { return &self.all }
+
+    fn decode(all: [Forest]) -> Forest { return Forest(all: all) }
+}
+
+/// Something else in JSON that has an own form too.
+struct Badge { color: Color, level: Level }
+
+impl Codable for Badge {
+    fn encode(&self) -> [Level] {
+        return [
+            Level(n: self.level.n),
+            Level(
+                n: when self.color {
+                    Red { 0 }
+                    Green { 1 }
+                },
+            ),
+        ]
+    }
+
+    fn decode(two: [Level]) -> Badge fails str {
+        if two.len() != 2 { fail str("a badge has two numbers") }
+        return Badge(color: two[1].n == 0 ? Color.Red : Color.Green, level: Level(n: two[0].n))
+    }
+}
+
+/// Only with an actual type it is clear what it is.
+struct Wrap[T] { value: T }
+
+impl Codable for Wrap[T] {
+    fn encode(&self) -> &T { return &self.value }
+
+    fn decode(value: T) -> Wrap[T] { return Wrap(value: value) }
+}
+
+struct Log { text: str }
+
+impl Encodable for Log {
+    fn encode(&self) -> Json { return Json.Array([Json.Str(self.text.copy()), Json.Null]) }
+}
+
+struct Port { number: int }
+
+impl Decodable for Port {
+    // A number, or a text with a number.
+    fn decode(value: Json) -> Port fails str {
+        when value {
+            Int(n) { return Port(number: n) }
+            Str(text) { return Port(number: text.parse_int() else { fail f"`{text}` is no port" }) }
+            _ { fail str("a port is a number") }
+        }
+    }
+}
+
+struct Values {
+    level: Level
+    colors: [Color]
+    forest: Forest
+    badge: Badge?
+    wraps: [Wrap[Wrap[Level]?]]
+}
+
+fn values() {
+    go[Values](
+        "{\"level\":3,\"colors\":[\"red\",\"green\"],\"forest\":[[],[[]]],\"badge\":[4,1],\"wraps\":[7,null]}",
+    )
+    go[Values]("{\"level\":-3}")
+    go[Values]("{\"colors\":[\"red\",\"blue\"]}")
+    go[Values]("{\"colors\":{}}")
+    go[Values]("{\"forest\":[[],[[1]]]}")
+    go[Values]("{\"badge\":[4]}")
+    go[Values]("{\"badge\":[4,-1]}")
+    go[Values]("{\"wraps\":[1,-7]}")
+    print(json.stringify(&[Log(text: str("a \"b\""))]))
+    for text in ["80", "\"81\"", "\"x\"", "[]"] {
+        let port: Port = json.parse(text) else err {
+            print("!", err.to_text())
+            continue
+        }
+        print(port.number)
+    }
+}
+
+/// At most three. The values go into it one after the other.
+struct Few[T] {
+    all: [T]
+
+    fn new() -> Few[T] { return Few(all: []) }
+
+    fn is_empty(&self) -> bool { return self.all.is_empty() }
+}
+
+impl Codable for Few[T] {
+    fn encode(&self) -> ListOf[&[T]] { return ListOf(&self.all) }
+
+    fn decode(items: Items[T]) -> Few[T] fails str {
+        let mut all: [T] = []
+        for item in items {
+            if all.len() == 3 { fail str("more than 3") }
+            all.push(item)
+        }
+        return Few(all: all)
+    }
+}
+
+/// Takes the first two, and leaves the rest.
+struct Two { all: [int] }
+
+impl Codable for Two {
+    fn encode(&self) -> &[int] { return &self.all }
+
+    fn decode(items: Items[int]) -> Two {
+        let mut all: [int] = []
+        for item in items {
+            all.push(item)
+            if all.len() == 2 { break }
+        }
+        return Two(all: all)
+    }
+}
+
+/// An object that keeps its order, and each name as often as it is there.
+struct Header { key: str, value: str }
+
+struct Headers { all: [Header] }
+
+struct HeadersIter {
+    all: &[Header]
+    at: usize
+
+    fn next(&mut self) -> &Header? {
+        if self.at == self.all.len() { return none }
+        self.at += 1
+        return &self.all[self.at - 1]
+    }
+}
+
+impl Codable for Headers {
+    fn encode(&self) -> ObjectOf[HeadersIter] {
+        return ObjectOf(HeadersIter(all: &self.all, at: 0))
+    }
+
+    fn decode(members: Members[str, str]) -> Headers fails str {
+        let mut all: [Header] = []
+        for member in members {
+            if member.key.is_empty() { fail str("a header without a name") }
+            all.push(Header(key: member.key, value: member.value))
+        }
+        return Headers(all: all)
+    }
+}
+
+/// The names are dates.
+struct Entry { key: Date, value: Level? }
+
+struct Plan { all: [Entry] }
+
+struct PlanIter {
+    all: &[Entry]
+    at: usize
+
+    fn next(&mut self) -> &Entry? {
+        if self.at == self.all.len() { return none }
+        self.at += 1
+        return &self.all[self.at - 1]
+    }
+}
+
+impl Codable for Plan {
+    fn encode(&self) -> ObjectOf[PlanIter] { return ObjectOf(PlanIter(all: &self.all, at: 0)) }
+
+    fn decode(members: Members[Date, Level?]) -> Plan {
+        let mut all: [Entry] = []
+        for member in members { all.push(Entry(key: member.key, value: member.value)) }
+        return Plan(all: all)
+    }
+}
+
+/// Refuses at three wrong moments. The text is right for all of them, except for a name that is there twice.
+struct Odd { names: [str] }
+
+impl Decodable for Odd {
+    fn decode(members: Members[str, Level]) -> Odd {
+        let mut members = members
+        members.refuse_twice()
+        let mut names: [str] = []
+        while true {
+            let one = members.next() else { break }
+            if names.contains(&one.key) {
+                members.refuse_twice()
+                members.refuse_twice()
+                assert(members.next().is_none())
+            }
+            names.push(one.key)
+        }
+        return Odd(names: names)
+    }
+}
+
+struct Streams { few: Few[Level], two: Two, headers: Headers }
+
+fn streams() {
+    for text in [
+        "{}", "{\"a\":1,\"b\":2}", "{\"a\":1, \"b\":2,\"a\":3,\"a\":4}", "{\"a\":1,\"a\":-4}",
+        "{\"a\":1,\"b\":]",
+    ] {
+        let odd: [Odd] = json.parse(&f"[{text}]") else err {
+            print("!", err.to_text())
+            continue
+        }
+        print(odd[0].names)
+    }
+    go[Streams](
+        "{\"few\":[1,2],\"two\":[1,2,3,[{}]],\"headers\":{\"b\":\"1\",\"a\":\"2\",\"b\":\"3\"}}",
+    )
+    go[Streams]("{\"few\":[],\"two\":[],\"headers\":{}}")
+    go[Few[int]]("[1,2,3,4]")
+    go[Few[int]]("[1,x]")
+    go[Few[int]]("[1,]")
+    go[Few[int]]("[1 2]")
+    go[Few[int]]("[1")
+    go[Few[Few[Level]]]("[[1],[2,-1]]")
+    go[Two]("[1,2,3,x]")
+    go[Two]("[1,2,3")
+    go[Two]("[1,2] 3")
+    go[Two]("{}")
+    go[Headers]("{\"a\":\"1\",\"\":\"2\"}")
+    go[Headers]("{\"a\":\"1\",\"b\":2}")
+    go[Headers]("{\"a\":\"1\",}")
+    go[Headers]("[]")
+    go[Plan]("{\"2026-01-02\":1,\"2025-01-02\":null}")
+    go[Plan]("{\"2026-01-02\":1,\"2025\":2}")
+    go[Plan]("{\"2026-01-02\":-1}")
+}
+
+struct Row {
+    id: int
+    tags: Set[str]
+    last: Deque[int?]
+    by: BTreeMap[str, [Level]]
+    more: BTreeMap[u8, Deque[Date]]?
+}
+
+struct Short {
+    tags: Set[int]
+    last: Deque[int]
+    by: BTreeMap[str, int]
+    few: Few[int]
+    maybe: Set[int]?
+}
+
+impl Codable for Short {
+    fn fields() -> [&str: [Field]] {
+        return [
+            "tags": [Field.OmitEmpty],
+            "last": [Field.OmitEmpty, Field.Name("LAST")],
+            "by": [Field.OmitEmpty],
+            "few": [Field.OmitEmpty],
+            "maybe": [Field.OmitEmpty],
+        ]
+    }
+}
+
+fn collections() {
+    go[Row](
+        "{\"id\":1,\"tags\":[\"a\",\"a\"],\"last\":[1,null,3],\"by\":{\"b\":[1],\"a\":[],\"\\u0063\":[2,3]},\"more\":{\"10\":[\"2026-01-02\"],\"9\":[]}}",
+    )
+    go[Row]("{\"id\":1,\"tags\":[],\"last\":[],\"by\":{}}")
+    go[Row]("{\"tags\":[\"a\",7]}")
+    go[Row]("{\"tags\":{}}")
+    go[Row]("{\"last\":[1,null,\"3\"]}")
+    go[Row]("{\"by\":{\"b\":[1],\"b\":[]}}")
+    go[Row]("{\"by\":{\"b\":[1],\"a\":[-1]}}")
+    go[Row]("{\"more\":{\"x\":[]}}")
+    go[Row]("{\"more\":{\"256\":[]}}")
+    go[Row]("{\"id\":1,\"tags\":[],\"last\":[]}")
+    go[Short]("{}")
+    go[Short]("{\"tags\":[],\"LAST\":[],\"by\":{},\"few\":[],\"maybe\":[]}")
+    go[Short]("{\"tags\":[1],\"LAST\":[1],\"by\":{\"a\":1},\"few\":[1],\"maybe\":[1]}")
+}
+
+/// Each value says when it is made and when it closes.
+struct Loud {
+    name: str
+
+    auto fn close(self) { print("  closes", self.name) }
+}
+
+impl Codable for Loud {
+    fn encode(&self) -> &str { return &self.name }
+
+    fn decode(text: &str) -> Loud fails str {
+        if text == "bad" { fail str("this one is bad") }
+        print("  makes", text)
+        return Loud(name: text.copy())
+    }
+}
+
+/// Makes the second one, if there is one.
+struct Second { a: Loud }
+
+impl Decodable for Second {
+    fn decode(items: Items[Loud]) -> Second fails str {
+        let mut items = items
+        let first = items.next() else { fail str("it is empty") }
+        return Second(a: items.next() else { return Second(a: first) })
+    }
+}
+
+struct Louds { a: Loud, b: Loud?, c: [Loud], d: Deque[Loud], e: BTreeMap[int, Loud] }
+
+fn read[T](text: &str) {
+    print(text)
+    let _value: T = json.parse(text) else err {
+        print("!", err.to_text())
+        return
+    }
+    print("  done")
+}
+
+fn closing() {
+    read[Louds](
+        "{\"a\":\"1\",\"b\":\"2\",\"c\":[\"3\",\"4\"],\"d\":[\"5\",\"6\"],\"e\":{\"7\":\"7\",\"8\":\"8\"}}",
+    )
+    read[Louds]("{\"a\":\"1\",\"b\":\"2\",\"c\":[\"3\",\"4\"],\"d\":[\"5\",\"bad\"]}")
+    read[Louds]("{\"d\":[\"5\"],\"e\":{\"7\":\"7\",\"7\":\"8\"}}")
+    read[Louds]("{\"d\":[\"5\"],\"e\":{\"7\":\"7\",\"8\":\"bad\"}}")
+    read[Louds]("{\"a\":\"1\"}")
+    read[Second]("[]")
+    read[Second]("[\"1\"]")
+    read[Second]("[\"1\",\"2\",\"3\"]")
+    read[Second]("[\"1\",\"2\",\"3\",]")
+    read[Second]("[\"1\",\"bad\"]")
+}
+
+fn save[T: Encodable](value: &T) -> str { return json.stringify(value) }
+
+fn load[T: Decodable](text: &str) -> T? {
+    let value: T = json.parse(text) else { return none }
+    return value
+}
+
+fn both[T: Codable](value: &T) -> str {
+    let again: T = load(&save(value)) else { return str("none") }
+    return save(&again)
+}
+
+fn halves[T: Encodable + Decodable](value: &T) -> str { return both(value) }
+
+fn limits() {
+    let port: Port? = load("80")
+    print(port, save(&[Log(text: str("x"))]))
+    print(both(&Level(n: 1)), halves(&[Level(n: 2)]), halves(&Few(all: [str("a")])))
+}
+
+// Trees through a generic type.
+
+struct Page[T] { all: [T] }
+
+impl Codable for Page[T] {
+    fn encode(&self) -> &[T] { return &self.all }
+
+    fn decode(all: [T]) -> Page[T] { return Page(all: all) }
+}
+
+struct Branch { name: str, kids: Page[Branch] }
+
+struct Leaves { kids: Page[Leaves] }
+
+impl Codable for Leaves {
+    fn encode(&self) -> &Page[Leaves] { return &self.kids }
+
+    fn decode(kids: Page[Leaves]) -> Leaves { return Leaves(kids: kids) }
+}
+
+struct Same[T] { v: T }
+
+impl Codable for Same[T] {
+    fn encode(&self) -> &T { return &self.v }
+
+    fn decode(v: T) -> Same[T] { return Same(v: v) }
+}
+
+struct Woods { trees: [Woods] }
+
+impl Codable for Woods {
+    fn encode(&self) -> Same[&[Woods]] { return Same(v: &self.trees) }
+
+    fn decode(trees: Same[[Woods]]) -> Woods { return Woods(trees: trees.v) }
+}
+
+// `Self`, and traits whose functions have a body.
+
+trait Shown {
+    fn name(&self) -> str
+
+    fn line(&self) -> str { return f"<{self.name()}>" }
+
+    fn same(&self, other: &Self) -> bool { return self.name() == other.name() }
+
+    fn both(&self, other: &Self) -> [str] { return [self.line(), other.line()] }
+}
+
+trait Stored {
+    fn stored(&self) -> str
+
+    fn twice(&self) -> str { return f"{self.stored()}{self.stored()}" }
+}
+
+/// Self in the result and in a list.
+struct Month { y: int, m: int }
+
+impl Codable for Month {
+    fn encode(&self) -> str { return f"{self.y}-{self.m:02}" }
+
+    fn decode(text: &str) -> Self fails str {
+        let at = text.find("-") else { fail f"`{text}` is no month" }
+        let y = text[..at].parse_int() else { fail str("no year") }
+        let m = text[at + 1..].parse_int() else { fail str("no month") }
+        return Self(y: y, m: m)
+    }
+}
+
+impl Shown for Month {
+    fn name(&self) -> str { return json.stringify(self) }
+}
+
+impl Stored for Month {
+    fn stored(&self) -> str { return self.encode() }
+}
+
+/// A tree that is a list of trees.
+struct Trees { kids: [Trees] }
+
+impl Codable for Trees {
+    fn encode(&self) -> &[Self] { return &self.kids }
+
+    fn decode(kids: [Self]) -> Self { return Self(kids: kids) }
+}
+
+/// With items.
+struct Some[T] { all: [T] }
+
+impl Codable for Some[T] {
+    fn encode(&self) -> ListOf[&[T]] { return ListOf(&self.all) }
+
+    fn decode(items: Items[T]) -> Self {
+        let mut all: [T] = []
+        for one in items { all.push(one) }
+        return Self(all: all)
+    }
+}
+
+impl Shown for Some[T] {
+    fn name(&self) -> str { return f"{self.all.len()} values" }
+
+    fn line(&self) -> str { return f"({self.name()})" }
+}
+
+/// `encode` is its own function, and it calls one of a trait that has a body.
+struct Tag {
+    text: str
+
+    fn encode(&self) -> str { return self.line() }
+
+    fn decode(text: &str) -> Tag { return Tag(text: text.copy()) }
+}
+
+impl Shown for Tag {
+    fn name(&self) -> str { return self.text.copy() }
+}
+
+impl Codable for Tag {}
+
+enum Height { Low, High }
+
+impl Codable for Height {
+    fn encode(&self) -> int {
+        when self {
+            Low { return 1 }
+            High { return 2 }
+        }
+    }
+
+    fn decode(n: int) -> Self fails str {
+        return n == 1 ? Self.Low : n == 2 ? Self.High : try none_of(n)
+    }
+}
+
+fn none_of(n: int) -> Height fails str { fail f"no level {n}" }
+
+struct Selves {
+    date: Month
+    last: Month?
+    tree: Trees
+    few: Some[Month]
+    tags: [Tag]
+    set: Set[int]
+    level: Height
+}
+
+fn show_all[T: Shown + Codable](a: &T, b: &T) -> str {
+    return f"{a.both(b).len()} {a.both(b)[1]} {a.same(b)} {json.stringify(a)}"
+}
+
+fn there_and_back[T: Codable + Shown](a: &T) -> str {
+    let back: T = json.parse(&json.stringify(a)) else err { return err.to_text() }
+    return back.line()
+}
+
+fn selves() {
+    let text = "{\"date\":\"2026-12\",\"last\":null,\"tree\":[[],[[]]],\"few\":[\"2025-01\"],\"tags\":[\"x\"],\"set\":[7],\"level\":2}"
+    let all: Selves = json.parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    print(json.stringify(&all))
+    print(all.date.line(), all.date.twice(), all.few.line(), all.tags[0].line())
+    print(show_all(&all.date, &all.few.all[0]))
+    print(show_all(&all.few, &all.few), show_all(&all.tags[0], &all.tags[0]))
+    print(there_and_back(&all.date), there_and_back(&all.few), there_and_back(&all.tags[0]))
+    go[Selves](&text.replace("2025-01", "soon"))
+}
+
+fn main() {
+    dates()
+    print("---- values ----")
+    values()
+    print("---- streams ----")
+    streams()
+    print("---- collections ----")
+    collections()
+    print("---- closing ----")
+    closing()
+    print("---- limits ----")
+    limits()
+    print("---- trees ----")
+    go[Leaves]("[[],[[]]]")
+    go[Woods]("[[],[[],[]]]")
+    go[Leaves]("[[],[7]]")
+    go[Branch]("{\"name\":\"a\",\"kids\":[{\"name\":\"b\",\"kids\":[]}]}")
+    print("---- selves ----")
+    selves()
+}
+
+//> "2026-02-03"
+//> "2026-02-03"
+//> null
+//> ! line 1, column 1: expected text, found null
+//> ! line 1, column 2: expected a date such as 2026-12-26, found `soon`
+//> {"users":[{"name":"a","born":"1990-01-02","last":null,"all":["1991-01-02"],"by":{"x":"1992-01-02"}}]}
+//> ! users[0].all[1]: expected a date such as 2026-12-26, found `A` (line 1, column 70)
+//> ! users[0].by.x: expected a date such as 2026-12-26, found `1992` (line 1, column 60)
+//> ! users[0].last: expected text, found 7 (line 1, column 56)
+//> ---- values ----
+//> {"level":3,"colors":["red","green"],"forest":[[],[[]]],"badge":[4,1],"wraps":[7,null]}
+//> ! level: a level can't be -3 (line 1, column 10)
+//> ! colors[1]: no color `blue` (line 1, column 18)
+//> ! colors: expected a list, found an object (line 1, column 11)
+//> ! forest[1][0][0]: expected a list, found 1 (line 1, column 17)
+//> ! badge: a badge has two numbers (line 1, column 10)
+//> ! badge[1]: a level can't be -1 (line 1, column 13)
+//> ! wraps[1]: a level can't be -7 (line 1, column 13)
+//> [["a \"b\"",null]]
+//> 80
+//> 81
+//> ! line 1, column 1: `x` is no port
+//> ! line 1, column 1: a port is a number
+//> ---- streams ----
+//> []
+//> ["a", "b"]
+//> ! [0]: `a` is there twice (line 1, column 16)
+//> ! [0].a: a level can't be -4 (line 1, column 13)
+//> ! line 1, column 13: expected a value
+//> {"few":[1,2],"two":[1,2],"headers":{"b":"1","a":"2","b":"3"}}
+//> {"few":[],"two":[],"headers":{}}
+//> ! line 1, column 1: more than 3
+//> ! line 1, column 4: expected a value
+//> ! line 1, column 4: expected a value
+//> ! line 1, column 4: expected `,` or `]`
+//> ! line 1, column 3: expected `,` or `]`, but the text ended
+//> ! [1][1]: a level can't be -1 (line 1, column 9)
+//> ! line 1, column 8: expected a value
+//> ! line 1, column 7: expected `,` or `]`, but the text ended
+//> ! line 1, column 7: expected nothing after the value
+//> ! line 1, column 1: expected a list, found an object
+//> ! line 1, column 1: a header without a name
+//> ! b: expected text, found 2 (line 1, column 14)
+//> ! line 1, column 10: expected a name in double quotes
+//> ! line 1, column 1: expected an object, found a list
+//> {"2026-01-02":1,"2025-01-02":null}
+//> ! line 1, column 17: expected a date such as 2026-12-26, found `2025`
+//> ! ["2026-01-02"]: a level can't be -1 (line 1, column 15)
+//> ---- collections ----
+//> {"id":1,"tags":["a"],"last":[1,null,3],"by":{"a":[],"b":[1],"c":[2,3]},"more":{"9":[],"10":["2026-01-02"]}}
+//> {"id":1,"tags":[],"last":[],"by":{},"more":null}
+//> ! tags[1]: expected text, found 7 (line 1, column 14)
+//> ! tags: expected a list, found an object (line 1, column 9)
+//> ! last[2]: expected a number, found "3" (line 1, column 17)
+//> ! by: `b` is there twice (line 1, column 16)
+//> ! by.a[0]: a level can't be -1 (line 1, column 21)
+//> ! more: the name `x` has to be a u8, which goes from 0 to 255 (line 1, column 10)
+//> ! more: the name `256` has to be a u8, which goes from 0 to 255 (line 1, column 10)
+//> ! line 1, column 1: `by` is missing
+//> {}
+//> {}
+//> {"tags":[1],"LAST":[1],"by":{"a":1},"few":[1],"maybe":[1]}
+//> ---- closing ----
+//> {"a":"1","b":"2","c":["3","4"],"d":["5","6"],"e":{"7":"7","8":"8"}}
+//>   makes 1
+//>   makes 2
+//>   makes 3
+//>   makes 4
+//>   makes 5
+//>   makes 6
+//>   makes 7
+//>   makes 8
+//>   done
+//>   closes 1
+//>   closes 2
+//>   closes 3
+//>   closes 4
+//>   closes 5
+//>   closes 6
+//>   closes 7
+//>   closes 8
+//> {"a":"1","b":"2","c":["3","4"],"d":["5","bad"]}
+//>   makes 1
+//>   makes 2
+//>   makes 3
+//>   makes 4
+//>   makes 5
+//>   closes 5
+//>   closes 3
+//>   closes 4
+//>   closes 2
+//>   closes 1
+//> ! d[1]: this one is bad (line 1, column 41)
+//> {"d":["5"],"e":{"7":"7","7":"8"}}
+//>   makes 5
+//>   makes 7
+//>   makes 8
+//>   closes 7
+//>   closes 8
+//>   closes 5
+//> ! e: `7` is there twice (line 1, column 25)
+//> {"d":["5"],"e":{"7":"7","8":"bad"}}
+//>   makes 5
+//>   makes 7
+//>   closes 7
+//>   closes 5
+//> ! e.8: this one is bad (line 1, column 29)
+//> {"a":"1"}
+//>   makes 1
+//>   closes 1
+//> ! line 1, column 1: `c` is missing
+//> []
+//> ! line 1, column 1: it is empty
+//> ["1"]
+//>   makes 1
+//>   done
+//>   closes 1
+//> ["1","2","3"]
+//>   makes 1
+//>   makes 2
+//>   closes 1
+//>   done
+//>   closes 2
+//> ["1","2","3",]
+//>   makes 1
+//>   makes 2
+//>   closes 1
+//>   closes 2
+//> ! line 1, column 14: expected a value
+//> ["1","bad"]
+//>   makes 1
+//>   closes 1
+//> ! [1]: this one is bad (line 1, column 6)
+//> ---- limits ----
+//> Port(number: 80) [["x",null]]
+//> 1 [2] ["a"]
+//> ---- trees ----
+//> [[],[[]]]
+//> [[],[[],[]]]
+//> ! [1][0]: expected a list, found 7 (line 1, column 6)
+//> {"name":"a","kids":[{"name":"b","kids":[]}]}
+//> ---- selves ----
+//> {"date":"2026-12","last":null,"tree":[[],[[]]],"few":["2025-01"],"tags":["<x>"],"set":[7],"level":2}
+//> <"2026-12"> 2026-122026-12 (1 values) <x>
+//> 2 <"2025-01"> false "2026-12"
+//> 2 (1 values) true ["2025-01"] 2 <x> true "<x>"
+//> <"2026-12"> (1 values) <<x>>
+//> ! few[0]: `soon` is no month (line 1, column 55)
