@@ -468,3 +468,56 @@ fn main() {
     })
 }
 //> cannot use `f` while it is mutably borrowed
+
+=== a_function_behind_a_closure_type_in_a_variable
+fn one() -> int { return 1 }
+
+fn main() {
+    let f = one
+    let g: &fn() -> int = &f
+    print(g())
+}
+//> a `&fn(..)` can't be kept in a variable yet
+
+=== one_of_two_functions_in_a_variable
+fn one() -> int { return 1 }
+
+fn main() {
+    let f = one
+    let g: &fn() -> int = f() == 1 ? one : &f
+    print(g())
+}
+//> a `&fn(..)` can't be kept in a variable yet
+
+=== functions_as_closures_in_a_list
+fn one() -> int { return 1 }
+
+fn main() {
+    let fs = [one, one]
+    let mut l: [&fn() -> int] = []
+    for g in &fs { l.push(g) }
+    for h in &l { print(h()) }
+}
+//> cannot push a shorter-lived borrow into `l`
+
+=== a_function_given_back_as_a_closure
+fn one() -> int { return 1 }
+
+fn get() -> &fn() -> int { return one }
+
+fn main() { print(get()()) }
+//> a closure can't be given back yet
+
+=== a_struct_with_a_function_as_a_closure
+struct S { f: &fn() -> int }
+
+fn make(f: &(fn() -> int)) -> S { return S(f: f) }
+
+fn one() -> int { return 1 }
+
+fn main() {
+    let f = one
+    let s = make(&f)
+    print((s.f)())
+}
+//> a closure can't be given back yet

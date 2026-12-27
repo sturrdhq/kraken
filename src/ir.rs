@@ -8499,7 +8499,8 @@ impl<'a> FnLowerer<'a> {
             }
             return val;
         }
-        if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| actual.as_fn().is_some()) {
+        let is_new = actual != *expected.in_sum() && actual.as_fn().is_some();
+        if let Some((_, wanted)) = expected.in_sum().as_closure().filter(|_| is_new) {
             let made = match actual.as_closure() {
                 Some(_) => val,
                 None => self.closure_from_function(val, wanted),
