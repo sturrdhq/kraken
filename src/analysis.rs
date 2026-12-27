@@ -1011,11 +1011,22 @@ impl Ty {
         })
     }
 
-    /// Whether this is the type of a text in quotes that becomes a `str`, because the value after it is one:
-    /// `known ? "none" : name`. Another `&str` in that place is an error.
-    fn is_quoted_before(&self, next: &Ty) -> bool {
-        let own = Ty::named("str");
-        *self == Ty::view() && (*next == own || *next == Ty::opt(own))
+    /// Whether this is the type of a `&str` that becomes a `str`, because the value after it is one: `known ? "none" : name`.
+    fn is_view_before(&self, next: &Ty) -> bool {
+        *self == Ty::view() && next.is_own_text()
+    }
+
+    /// `str` or `str?`.
+    fn is_own_text(&self) -> bool {
+        match self {
+            Ty::Opt(inner) => inner.is_own_text(),
+            ty => *ty == Ty::named("str"),
+        }
+    }
+
+    /// Whether an `actual` can go where this type is wanted, or becomes a `str` there.
+    fn takes(&self, actual: &Ty) -> bool {
+        self.accepts(actual) || self.is_own_text() && *actual.target() == Ty::named("str")
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
@@ -1466,6 +1477,26 @@ impl Probe {
     }
 }
 
+/// What a call gives to a parameter that takes a `str`.
+pub struct TextArg {
+    pub function: SymbolId,
+    /// The parameter, as a place in `params`.
+    pub index: usize,
+    pub value: Span,
+    pub given: GivenText,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GivenText {
+    /// A text in quotes.
+    Quoted,
+    /// A `str` that the caller gives away.
+    Own,
+    /// A `&str`, so the text is copied.
+    View,
+    Unknown,
+}
+
 /// One file of a program, as the analysis reads it.
 struct File<'a> {
     program: &'a Program,
@@ -1503,6 +1534,10 @@ pub struct Analysis {
     /// Each call in a `for` that makes a list of the library, by its name, and the function that gives the
     /// same items one by one.
     pub lists: Vec<(Span, &'static str)>,
+    /// What the calls in the open file give to each parameter with the type `str`.
+    pub text_args: Vec<TextArg>,
+    /// Each `&name` in the open file where a `str` is needed, so the text is copied.
+    pub text_copies: Vec<Span>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
     /// a block are here too, with no value.
     values: Vec<(Span, Ty)>,
@@ -1589,6 +1624,8 @@ impl Analysis {
             filled: walker.filled,
             json_fields: walker.json_fields,
             lists: walker.lists,
+            text_args: walker.text_args,
+            text_copies: walker.text_copies,
             values: walker.values,
             globals: walker.globals,
             types: walker.types,
@@ -2223,8 +2260,8 @@ impl GenericCall {
         };
         let is_complete = |types: &Types| self.params.iter().all(|p| types.contains_key(p));
         let fits = |types: &Types| match self.fill(self.value(), types) {
-            Ty::Opt(inner) if before != Before::Nothing => expected.accepts(&inner),
-            ty => expected.accepts(&ty),
+            Ty::Opt(inner) if before != Before::Nothing => expected.takes(&inner),
+            ty => expected.takes(&ty),
         };
         if before != Before::Nothing {
             let alone = self.solve(&self.known, None);
@@ -2253,7 +2290,7 @@ impl GenericCall {
         let args_fit = self.args.iter().all(|a| {
             let wanted = self.fill(&a.written, &other.0);
             let is_own = || wanted.accepts(&a.actual.map(&|ty| (*ty == Ty::view()).then(|| Ty::named("str"))));
-            a.literal || wanted.accepts(&a.actual) || a.quoted && is_own()
+            a.literal || wanted.takes(&a.actual) || a.quoted && is_own()
         });
         if args_fit && is_complete(&other.0) && fits(&other.0) {
             other
@@ -2321,6 +2358,8 @@ struct Walker {
     filled: HashMap<usize, Types>,
     json_fields: Vec<(SymbolId, Span)>,
     lists: Vec<(Span, &'static str)>,
+    text_args: Vec<TextArg>,
+    text_copies: Vec<Span>,
     /// The generic calls so far, by where the name starts.
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
@@ -4632,7 +4671,7 @@ impl Walker {
                     types.push(ty);
                 }
                 // The first item decides.
-                let own = types.iter().position(|ty| types[0].is_quoted_before(ty)).unwrap_or(0);
+                let own = types.iter().position(|ty| types[0].is_view_before(ty)).unwrap_or(0);
                 let ty = types.into_iter().nth(own).unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
@@ -4647,10 +4686,10 @@ impl Walker {
                     let (k, v) = first.clone().unwrap_or((Ty::Void, Ty::Void));
                     let found = (self.expr_like(key, &k), self.expr_like(value, &v));
                     let (k, v) = first.get_or_insert_with(|| found.clone());
-                    if k.is_quoted_before(&found.0) {
+                    if k.is_view_before(&found.0) {
                         *k = found.0;
                     }
-                    if v.is_quoted_before(&found.1) {
+                    if v.is_view_before(&found.1) {
                         *v = found.1;
                     }
                 }
@@ -4912,6 +4951,11 @@ impl Walker {
             ExprKind::Ident(_) | ExprKind::Field { .. } => {
                 self.expect_result(expr, &[], ty, Before::Nothing);
             }
+            ExprKind::Unary { op: UnaryOp::Ref, expr: text } => {
+                if self.file == 0 && matches!(text.kind, ExprKind::Ident(_)) && ty.is_own_text() {
+                    self.text_copies.push(expr.span);
+                }
+            }
             _ => {}
         }
     }
@@ -5055,6 +5099,8 @@ impl Walker {
         } else {
             self.expr_like(right, &a)
         };
+        // `name == &other` only reads the text.
+        self.text_copies.pop_if(|at| *at == right.span);
         if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
             self.check_zero(right);
         }
@@ -5301,6 +5347,7 @@ impl Walker {
         values: &[CallArg],
         actual: Vec<(Ty, bool)>,
     ) -> Ty {
+        self.remember_texts(id, values, &actual);
         let symbol = self.symbols[id].clone();
         let (params, known) = self.params_of_call(id, owner, given);
         let written = symbol.params.into_iter().map(|(_, ty)| ty);
@@ -5313,6 +5360,30 @@ impl Walker {
         };
         let types = self.solve(name, call, values);
         symbol.ty.fill(&types)
+    }
+
+    /// Remembers what a call of this function gives to its parameters with the type `str`.
+    fn remember_texts(&mut self, function: SymbolId, values: &[CallArg], actual: &[(Ty, bool)]) {
+        if self.file != 0 {
+            return;
+        }
+        let own = Ty::named("str");
+        let params = self.symbols[function].params.iter().map(|(_, ty)| ty);
+        for (index, ((param, value), (ty, _))) in params.zip(values).zip(actual).enumerate() {
+            if *param != own {
+                continue;
+            }
+            let given = if has_only_quoted(&value.value) {
+                GivenText::Quoted
+            } else if *ty == own {
+                GivenText::Own
+            } else if *ty.target() == own {
+                GivenText::View
+            } else {
+                GivenText::Unknown
+            };
+            self.text_args.push(TextArg { function, index, value: value.value.span, given });
+        }
     }
 
     /// Remembers what is known about this value, which has the type `ty`.
@@ -6980,7 +7051,7 @@ fn either(a: Ty, b: Ty) -> Ty {
         (Ty::None, ty @ (Ty::None | Ty::Opt(_))) | (ty @ Ty::Opt(_), Ty::None) => ty,
         (Ty::None, ty) | (ty, Ty::None) => Ty::opt(ty),
         (a, b) if b == Ty::opt(a.settled()) => b,
-        (a, b) if a.is_quoted_before(&b) => b,
+        (a, b) if a.is_view_before(&b) => b,
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
         // Inside the second branch, a literal took the type of the first.
         (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),

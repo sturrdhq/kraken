@@ -1174,7 +1174,7 @@ pub fn in_block<'a>(block: &'a Block, look: &mut dyn FnMut(Node<'a>)) {
 }
 
 /// Looks at an expression and then at everything in it.
-fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
+pub fn in_expr<'a>(expr: &'a Expr, look: &mut dyn FnMut(Node<'a>)) {
     look(Node::Expr(expr));
     let mut all = |parts: &[&'a Expr]| parts.iter().for_each(|part| in_expr(part, look));
     match &expr.kind {

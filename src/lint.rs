@@ -15,6 +15,7 @@ use crate::parser;
 use crate::span::{Diagnostic, Label, LabelStyle, Span};
 use crate::token::{Token, TokenKind};
 
+mod copies;
 mod lists;
 mod recheck;
 mod repair;
@@ -361,6 +362,7 @@ fn with_errors(
         .partition(|l| l.severity == Severity::Error);
     remove_early_mut_advice(program, &errors, is_known, &mut lints);
     lints.extend(lists::advice(program, analysis));
+    lints.extend(copies::advice(program, analysis));
     remove_allowed(src, &mut lints);
     let lines = lexer::lex_with_recovery(src).0;
     let comments = comments(src, &lines);
