@@ -51,6 +51,35 @@ fn main() {
 //> goodbye
 ```
 
+### If C can do without it
+
+Some C functions also take a null instead of a function. Put the type in brackets with a `?` after it, and a call can give `none`:
+
+```kraken
+import "std/c"
+
+extern "C" from "glob.h" {
+    struct glob_t { gl_pathc: usize, .. }
+    fn glob(
+        pattern: *u8,
+        flags: i32,
+        failed: (fn(*u8, i32) -> i32)?,
+        found: *mut glob_t,
+    ) -> i32
+    fn globfree(found: *mut glob_t)
+}
+
+fn main() {
+    let pattern = c.text("/et[c]") else { return }
+    let mut found = glob_t(..)
+    print(glob(&pattern, 0, none, &mut found), found.gl_pathc)
+    globfree(&mut found)
+}
+//> 0 1
+```
+
+Whether null is allowed is in the documentation of the C library. Most headers don't say it. A few do, such as Apple's for `atexit`, but Kraken doesn't check that.
+
 ## What C can get
 
 - the name of a function
@@ -269,4 +298,5 @@ A function for `signal` or `sigaction` is an error, because almost nothing is al
 
 ## Not there yet
 
-A closure with variables that C keeps for later. Give it the name of a function instead.
+- A closure with variables that C keeps for later. Give it the name of a function instead.
+- A `?` after a function with a `&` or with `.data`.
