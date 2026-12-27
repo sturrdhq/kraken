@@ -1542,6 +1542,15 @@ fn main() {
 4. **Compact value layouts & bounds-check elimination**: Stack values by default, 24-byte `str`/`[T]` headers, null-pointer-optimized `&T?` and boxed recursive `T?`, stack tagged unions for `enum` and `fails`, and elided bounds checks on provably safe ranges (`0..list.len()`).
 5. **Planned Struct-of-Arrays (`soa [T]`)**: Cache-packed field arrays for SIMD loops.
 
+### A program for one processor (`--cpu`)
+
+`kraken build` makes a program that runs on every processor of its kind, so it can't use what only newer ones have. `kraken build --cpu=native` makes one for the processor in this computer, and `--cpu=<name>` for another, such as `x86-64-v3` or `znver4`. The names are those of clang, and `clang --print-supported-cpus` lists them. It is the same as `-C target-cpu` in Rust.
+
+- **Never on its own**: Such a program doesn't start on an older processor, or stops there in the middle with "illegal instruction". `kraken run` then says that the processor was the reason.
+- **The same results**: `a * b + c` is still rounded twice, although newer processors can do it in one step. Only the speed changes, mostly in loops over many numbers.
+- **What it is for**: the code of the program, of the library and of the runtime. SQLite, AWS-LC and libdeflate stay as they are. The last two find out what the processor has while they run. C files of the user stay as they are too, because clang would round in another way there.
+- **Only in a release build**. `kraken test` and `kraken.toml` don't have it.
+
 ---
 
 ## 9. Stage 6 Language Design (Approved Roadmap)

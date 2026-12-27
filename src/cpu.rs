@@ -4,8 +4,8 @@
 //! everything that this one processor has. The results are the same: `-ffp-contract=off` stays, so also a processor that can
 //! work out `a * b + c` in one step rounds twice.
 //!
-//! The libraries in C (SQLite, AWS-LC, libdeflate and the C files of the user) are built as always. The first three look
-//! for themselves what the processor has while they run. In C files of the user, clang would round differently.
+//! SQLite, AWS-LC, libdeflate and the C files of the user are built as always. AWS-LC and libdeflate find out what the
+//! processor has while they run. In C files of the user, clang would make one step out of `a * b + c`.
 
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus};
@@ -68,6 +68,10 @@ impl Cpu {
 }
 
 fn unknown(name: &str) -> Failure {
+    if name == "native" {
+        let found = Failure::new("unknown-cpu", "clang can't tell which processor this computer has");
+        return found.with_help("give its name: `clang --print-supported-cpus` lists all names");
+    }
     let known = Command::new("clang").arg("--print-supported-cpus").output();
     let known = known.map(|output| String::from_utf8_lossy(&output.stderr).into_owned()).unwrap_or_default();
     let names = known.lines().filter_map(|line| line.strip_prefix('\t')).map(str::trim);

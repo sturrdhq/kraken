@@ -123,8 +123,8 @@ usage:
   kraken check [file.kr]           type-check and safety-check a project or source file
   kraken ir <file.kr>              lower to Middle IR (kIR) and print
   kraken emit-c <file.kr>          generate C11 source to stdout
-  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)
-  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --overflow=auto|check|wrap)
+  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --cpu=native, --overflow=auto|check|wrap)
+  kraken run [file.kr] [-- args]   compile and run immediately (--debug / --release, --cpu=native, --overflow=auto|check|wrap)
   kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)
   kraken fmt [paths]               format files in place (--check, --stdin)
   kraken lint [paths]              find mistakes and untidy code (--fix)
