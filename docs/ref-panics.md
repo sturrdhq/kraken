@@ -18,12 +18,14 @@ kraken panic: list index out of bounds: index 2, len 2
 
 You don't have to turn anything on for this. It works with `--debug` and `--release`, and costs no time while nothing panics.
 
+A [`close`](ref-closing.md) that runs by itself has no place in its line, because no call for it stands in the code.
+
 In a release build, the list can have gaps, because `clang` puts functions into each other and leaves calls out:
 
 | You see | Why |
 | :--- | :--- |
 | A function is missing | Its last step was the call, so nothing had to come back to it |
-| A line without a place, or `...` | Two calls that are the same became one |
+| Another line without a place, or `...` | Two calls that are the same became one |
 
 The first place is always right. For the whole list, run the program with `--debug`. A call that repeats itself is one line with `(500 times)`, and of more than 32 calls, the ones in the middle are only counted.
 
