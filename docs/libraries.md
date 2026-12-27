@@ -111,7 +111,7 @@ error: the library `colors` needs Kraken 0.4, and this is Kraken 0.3.0
   = help: install a newer Kraken
 ```
 
-Kraken 0.3 doesn't know libraries yet, so it only says that `kraken` is an unknown key.
+Kraken 0.3 doesn't know libraries yet. It stops too, but says `dependencies are not supported yet`.
 
 A program can have this line too.
 
