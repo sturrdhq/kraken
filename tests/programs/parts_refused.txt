@@ -2912,3 +2912,55 @@ fn main() {
     print(p.t)
 }
 //> cannot mutate `q.c` while it is mutably borrowed
+
+=== two_fields_lent_again_and_linked
+struct P { t: &str, c: str }
+
+struct Two { a: &mut P, b: &mut P }
+
+fn look(x: &mut Two) { print(x.a.c, x.b.c) }
+
+fn link(x: Two) { x.a.t = &x.b.c }
+
+fn both(a: &mut P, b: &mut P) -> Two from a, b { return Two(a: a, b: b) }
+
+fn go(x: Two) {
+    let mut y = Two(a: &mut *x.a, b: &mut *x.b)
+    look(&mut y)
+    link(y)
+    x.b.c = str("another text that is long enough for the heap")
+    print(x.a.t)
+}
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut q = P(t: "q", c: str("the text of q, on the heap"))
+    go(Two(a: &mut p, b: &mut q))
+}
+//> cannot use `x.b` while it is mutably borrowed
+
+=== two_fields_lent_again_by_a_function_and_linked
+struct P { t: &str, c: str }
+
+struct Two { a: &mut P, b: &mut P }
+
+fn look(x: &mut Two) { print(x.a.c, x.b.c) }
+
+fn link(x: Two) { x.a.t = &x.b.c }
+
+fn both(a: &mut P, b: &mut P) -> Two from a, b { return Two(a: a, b: b) }
+
+fn go(x: Two) {
+    let mut y = both(&mut *x.a, &mut *x.b)
+    look(&mut y)
+    link(y)
+    x.b.c = str("another text that is long enough for the heap")
+    print(x.a.t)
+}
+
+fn main() {
+    let mut p = P(t: "p", c: str("the text of p, on the heap"))
+    let mut q = P(t: "q", c: str("the text of q, on the heap"))
+    go(Two(a: &mut p, b: &mut q))
+}
+//> cannot use `x.b` while it is mutably borrowed

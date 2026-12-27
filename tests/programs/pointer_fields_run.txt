@@ -855,3 +855,72 @@ fn main() {
     print(both(&mut h))
 }
 //> 2
+
+=== two fields of one type are lent and then given away
+struct P { t: &str, c: str, n: int }
+
+struct Two { a: &mut P, b: &mut P }
+
+struct Outer { two: Two, k: int }
+
+fn count(x: &mut Two) {
+    x.a.n += 1
+    x.b.n += 10
+}
+
+fn copy(x: Two) -> int {
+    x.a.t = x.b.t
+    print(x.a.t, x.b.t, x.a.n, x.b.n)
+    return x.a.n + x.b.n
+}
+
+fn given_away(x: Two) -> int {
+    let mut x = x
+    count(&mut x)
+    count(&mut x)
+    return copy(x)
+}
+
+fn made_again(x: Outer) -> int {
+    let mut y = Two(a: x.two.b, b: x.two.a)
+    count(&mut y)
+    return copy(y) + x.k
+}
+
+fn lent_again(x: Outer) -> int {
+    let mut y = Two(a: &mut *x.two.a, b: &mut *x.two.b)
+    count(&mut y)
+    return copy(y)
+}
+
+fn both(a: &mut P, b: &mut P) -> Two from a, b { return Two(a: a, b: b) }
+
+fn by_a_function(x: Two) -> int {
+    let mut y = both(x.a, x.b)
+    count(&mut y)
+    return copy(y)
+}
+
+fn main() {
+    let texts = [str("one"), str("two")]
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(given_away(Two(a: &mut p, b: &mut q)))
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(made_again(Outer(two: Two(a: &mut p, b: &mut q), k: 100)))
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(lent_again(Outer(two: Two(a: &mut p, b: &mut q), k: 100)))
+    let mut p = P(t: &texts[0], c: str("c"), n: 0)
+    let mut q = P(t: &texts[1], c: str("d"), n: 0)
+    print(by_a_function(Two(a: &mut p, b: &mut q)))
+}
+//> two two 2 20
+//> 22
+//> one one 1 10
+//> 111
+//> two two 1 10
+//> 11
+//> two two 1 10
+//> 11
