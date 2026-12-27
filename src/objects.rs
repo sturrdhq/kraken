@@ -773,3 +773,134 @@ fn lines(data: &[u8], at: usize) -> Option<(Vec<&str>, Vec<Row>)> {
     rows.sort_by_key(|row| (row.addr, !row.is_end));
     Some((files, rows))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Each of the systems that Kraken builds for. clang can compile for all of them everywhere, as long as the code
+    /// needs no header.
+    const SYSTEMS: [&str; 4] = ["arm64-apple-macosx", "x86_64-apple-macosx", "aarch64-linux-gnu", "x86_64-linux-gnu"];
+
+    const CODE: &str = "extern int kr_ask(int);
+_Noreturn extern void kr_panic_it(int);
+static inline int third(int x) { int y = /*c*/kr_ask(x); if (y > 7) kr_panic_it(y); return y * 3; }
+static inline int second(int x) { return /*b*/third(x + 1) + 1; }
+int first(int x) { return /*a*/second(x * 2) + x; }
+__attribute__((noinline)) int by_value(int (*f)(int), int x) { return f(x) + 1; }
+int alone(int x) { return x + 1; }
+";
+
+    fn compile(system: &str, flags: &[&str], code: &str) -> Vec<u8> {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let object = std::env::temp_dir().join(format!("kraken_objects_{}_{count}.o", std::process::id()));
+        let source = object.with_extension("c");
+        std::fs::write(&source, code).unwrap();
+        let mut clang = Command::new("clang");
+        clang.arg(format!("--target={system}")).args(flags).arg("-c").arg(&source).arg("-o").arg(&object);
+        let out = clang.output().unwrap();
+        assert!(out.status.success(), "{system}: {}", String::from_utf8_lossy(&out.stderr));
+        let data = std::fs::read(&object).unwrap();
+        let _ = std::fs::remove_file(object);
+        let _ = std::fs::remove_file(source);
+        data
+    }
+
+    fn function<'a, 'b>(all: &'b [Function<'a>], name: &str) -> &'b Function<'a> {
+        all.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name} in {all:#?}"))
+    }
+
+    /// The function, line and column of each place.
+    fn short<'a>(piece: &Piece<'a>) -> Vec<(&'a str, u32, u32)> {
+        piece.places.iter().map(|place| (place.function, place.line, place.col)).collect()
+    }
+
+    #[test]
+    fn optimized_code_lists_each_call_with_all_functions() {
+        let col = |line: usize, mark: &str| CODE.lines().nth(line - 1).unwrap().find(mark).unwrap() as u32 + 6;
+        let (a, b, c) = (col(5, "/*a*/"), col(4, "/*b*/"), col(3, "/*c*/"));
+        for system in SYSTEMS {
+            let flags = ["-O3", "-gdwarf-4", "-gline-tables-only", "-ffunction-sections"];
+            let binary = Binary::read(compile(system, &flags, CODE)).unwrap();
+            let all = binary.functions().unwrap();
+            let first = function(&all, "first");
+            assert!(first.is_exact, "{system}");
+            let of = |callee: &str| first.pieces.iter().find(|piece| piece.callee == Some(callee)).unwrap();
+            assert_eq!(short(of("kr_ask")), [("third", 3, c), ("second", 4, b), ("first", 5, a)], "{system}");
+            assert_eq!(short(of("kr_panic_it"))[1..], [("second", 4, b), ("first", 5, a)], "{system}");
+            assert_eq!(first.pieces.len(), 2, "{system}: {first:#?}");
+            assert!(first.pieces.iter().all(|piece| piece.end <= first.size && piece.maybe.is_empty()), "{system}");
+            let by_value = function(&all, "by_value");
+            assert_eq!((by_value.pieces.len(), by_value.pieces[0].callee), (1, None), "{system}");
+            assert_eq!(function(&all, "alone").pieces, [], "{system}");
+        }
+    }
+
+    #[test]
+    fn other_code_is_cut_where_the_place_changes() {
+        for system in SYSTEMS {
+            let binary = Binary::read(compile(system, &["-O0", "-gdwarf-4"], CODE)).unwrap();
+            let all = binary.functions().unwrap();
+            let first = function(&all, "first");
+            assert!(!first.is_exact, "{system}");
+            assert_eq!(first.pieces.last().unwrap().end, first.size, "{system}");
+            let col = CODE.lines().nth(4).unwrap().find("second").unwrap() as u32 + 1;
+            assert!(first.pieces.iter().any(|piece| short(piece) == [("first", 5, col)]), "{system}: {first:#?}");
+        }
+    }
+
+    /// clang can make one call out of both here, because the program ends there anyway. For macOS on ARM it does.
+    #[test]
+    fn calls_that_are_put_together_name_every_function() {
+        let code = "_Noreturn extern void kr_panic_it(const int*);
+extern int kr_ask(int);
+extern const int places[];
+static inline int left(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[0]); return y; }
+static inline int right(int x) { int y = kr_ask(x); if (y > 7) kr_panic_it(&places[1]); return y; }
+int both(int x) { return left(x) + right(x + 1); }
+";
+        for system in SYSTEMS {
+            let binary = Binary::read(compile(system, &["-O3", "-gdwarf-4", "-gline-tables-only"], code)).unwrap();
+            let all = binary.functions().unwrap();
+            let both = function(&all, "both");
+            let ends: Vec<_> = both.pieces.iter().filter(|piece| piece.callee == Some("kr_panic_it")).collect();
+            if let [one] = ends[..] {
+                assert_eq!(short(one)[0].0, "both", "{system}");
+                let maybe: Vec<_> = one.maybe.iter().map(|places| places[0].function).collect();
+                assert!(maybe.contains(&"left") && maybe.contains(&"right"), "{system}: {maybe:?}");
+            } else {
+                assert_ne!(system, "arm64-apple-macosx");
+                let functions: Vec<_> = ends.iter().map(|piece| short(piece)[0].0).collect();
+                assert_eq!(functions, ["left", "right"], "{system}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_no_problem() {
+        let mut next = 7u64;
+        let mut random = |below: usize| {
+            next = next.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (next >> 33) as usize % below
+        };
+        for system in SYSTEMS {
+            let right = compile(system, &["-O3", "-gdwarf-4", "-gline-tables-only"], CODE);
+            for _ in 0..3000 {
+                let mut data = right.clone();
+                for _ in 0..=random(4) {
+                    let at = random(data.len());
+                    data[at] = random(256) as u8;
+                }
+                if random(4) == 0 {
+                    data.truncate(random(data.len()));
+                }
+                if let Some(binary) = Binary::read(data) {
+                    let _ = (binary.functions(), binary.addresses());
+                }
+            }
+        }
+    }
+}

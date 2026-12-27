@@ -16497,7 +16497,7 @@ beta-long-str gamma-long-str alpha-long-str\n\
             "kraken_ovf_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, release, true, &CParts::default())
+        compile_c(&c_src, &bin, release, true, &CParts::default(), None)
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let out = Command::new(&bin).output().expect("failed to execute native Kraken binary");

@@ -2483,6 +2483,7 @@ mod tests {
                 ("sqlite.h", KRAKEN_SQLITE_H),
                 ("tls.h", KRAKEN_TLS_H),
                 ("compress.h", KRAKEN_COMPRESS_H),
+                ("calls.c", KRAKEN_CALLS_C),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

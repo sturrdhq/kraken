@@ -2209,7 +2209,7 @@ fn main() {
             }
             let whole = |code: &str| {
                 let code = format!("{start}{code}\nint main(void) {{ return 0; }}\n");
-                codegen_c::compile_c(&code, &program, release, false, &CParts::default())
+                codegen_c::compile_c(&code, &program, release, false, &CParts::default(), None)
             };
             wrong.iter().for_each(|code| assert!(whole(code).is_err(), "{code}"));
             whole(harmless).unwrap();
@@ -2423,7 +2423,7 @@ fn main() {
         ];
         for release in [false, true] {
             let small = dir.join(format!("small_{release}"));
-            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default()).unwrap();
+            codegen_c::compile_c(&small_c.concat(), &small, release, true, &CParts::default(), None).unwrap();
             assert_eq!(run(&small), "asked\n");
         }
 
