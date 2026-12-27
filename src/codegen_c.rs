@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::c_code::CParts;
 use crate::cache;
+use crate::cpu::Cpu;
 use crate::crashes::{self, Crashes, Guard};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst, IrEnum, IrFormatPart,
@@ -331,6 +332,7 @@ pub fn compile_c(
     release: bool,
     werror: bool,
     c_parts: &CParts,
+    cpu: &Cpu,
 ) -> Result<(), String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let uses_sqlite = c_source.contains("#define KR_STD_SQLITE\n");
@@ -365,6 +367,7 @@ pub fn compile_c(
     cmd.args(c_flags(werror));
     if release {
         cmd.args(parallel_build::FAST);
+        cmd.args(cpu.flags());
     } else {
         cmd.arg("-O0").arg("-g");
     }
@@ -14964,7 +14967,7 @@ static inline void t_free(void*p){ if(p)kr_live--; free(p); }
             "kraken_test_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, true, true, &CParts::default())
+        compile_c(&c_src, &bin, true, true, &CParts::default(), &Cpu::default())
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let mut cmd = Command::new(&bin);
@@ -17003,7 +17006,7 @@ beta-long-str gamma-long-str alpha-long-str\n\
             "kraken_ovf_bin_{}_{id}",
             std::process::id()
         ));
-        compile_c(&c_src, &bin, release, true, &CParts::default())
+        compile_c(&c_src, &bin, release, true, &CParts::default(), &Cpu::default())
             .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
 
         let out = Command::new(&bin).output().expect("failed to execute native Kraken binary");
