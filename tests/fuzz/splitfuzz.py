@@ -17,8 +17,8 @@ For each project:
 The shared code also gets a few constants, and every program uses one. In half of the projects, functions of both stand in an `impl` of a
 trait. So a call finds its trait through an import, and an `impl` in work/ is for a type of shared.kr.
 
-Next to each project stands a small one with two traits of the same name in two files, and one type with an `impl` for each, in files of their
-own. Each call has to find the function of its trait. Then one of the two `impl`s gets a mistake, and the error has to be in its file.
+Next to each project stand three small ones, each with two traits of the same name in two files and one type with an `impl` for each, in files
+of their own. Each call has to find the function of its trait. Then one `impl` gets a mistake, and the error has to be in its file.
 
 Usage: splitfuzz.py <kraken> <out> <seed> <count>, with one project for each of `count`."""
 import collections, concurrent.futures as cf, importlib, os, random, re, shutil, subprocess, sys
@@ -169,7 +169,8 @@ def one(K, D, seed):
             m = r.choice(names); write(s, re.sub(rf'^pub (struct|enum|trait|fn|const) {m}\b', rf'\1 {m}', t, flags=re.M)); x = subprocess.run([K, 'check', g], capture_output=True, text=True, errors='replace')
             if x.returncode != 1 or m not in x.stderr or 'panicked' in x.stderr: bad.append(f'{seed} ACCEPTED a use of {m}, which is not `pub`, in {g}'); break
             n['private'] += 1; write(s, t)
-    more, wrong = two_traits(K, D, r); return n + more, bad + [f'{seed} {x}' for x in wrong]
+    for k in range(3): more, wrong = two_traits(K, f'{D}_{k}', r); n += more; bad += [f'{seed} {x}' for x in wrong]
+    return n, bad
 
 
 if __name__ == '__main__':
