@@ -505,7 +505,10 @@ impl Function<'_> {
 
         let params = written.params.join(", ");
         let space = if written.result.ends_with('*') { "" } else { " " };
-        found = found.with_note(format!("in C: `{}{space}{}({params})`", written.result, name.name));
+        let line = format!("{}{space}{}({params})", written.result, name.name);
+        // Only some systems write these into their headers.
+        let line = [" _Nonnull", " _Nullable"].iter().fold(line, |line, word| line.replace(word, ""));
+        found = found.with_note(format!("in C: `{line}`"));
         match self.in_kraken(i, errors, &written, &plain, guesses) {
             Ok((line, structs)) => {
                 let is_new = |name: &&String| !file.structs.iter().any(|s| s.name.name == **name);

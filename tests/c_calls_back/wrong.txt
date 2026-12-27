@@ -3,7 +3,7 @@ error: `atexit` is different in "stdlib.h"
   |
 2 |     fn atexit(f: i32) -> i32
   |                  ^^^ C has `void (*)(void)`
-  = note: in C: `int atexit(void (* _Nonnull)(void))`
+  = note: in C: `int atexit(void (*)(void))`
   = help: write `fn atexit(f: fn()) -> i32`
 
 error: `call_now` is different in "calls.h"
