@@ -10,6 +10,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - After a crash, the message lists the functions that led there, each with file, line and column, in debug and in release: `called by receipt at src/main.kr:21:12`.
 
+## 0.2.3
+
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
+### Repaired
+
+- One more kind of wrong program with pointers in a struct is refused now.
+
 ## 0.2.2
 
 ### New
