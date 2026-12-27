@@ -327,7 +327,16 @@ impl<'p> ProgramChecker<'p> {
                 && !seen.contains(&key)
             {
                 if !known.bodies.contains_key(&key) {
-                    let body = self.check_within(&key, reported);
+                    let template = self.registry.written_from.get(&key).cloned().unwrap_or_default();
+                    let body = match known.endless.contains(&template) {
+                        true => Body::default(),
+                        false => self.check_within(&key, reported),
+                    };
+                    let is_same = |(key, _): &&(String, usize)| self.registry.written_from.get(key) == Some(&template);
+                    // Once isn't enough: it could go to one deep type and stay there.
+                    if body.is_deep && path.iter().filter(is_same).count() > 1 {
+                        known.endless.insert(template);
+                    }
                     known.bodies.insert(key.clone(), body);
                 }
                 let has_one = known.bodies[&key].found.is_some().then_some(&key);
@@ -361,9 +370,9 @@ impl<'p> ProgramChecker<'p> {
         // Nobody has to hear twice that a function has a mistake.
         let code = v.decl.span;
         let is_wrong = reported.iter().any(|at| code.start <= at.start && at.end <= code.end);
-        let mut body = Body::default();
         // A function that calls itself with a longer type each time has no end.
         let is_deep = v.env.values().any(|ty| self.registry.nesting(ty) > MAX_NESTING_WITHIN);
+        let mut body = Body { is_deep, ..Body::default() };
         if gets_one && !is_wrong && !is_deep {
             let before = self.diagnostics.len();
             self.check_function(&v.decl, &v.env);
@@ -487,6 +496,9 @@ struct Known {
     right: HashSet<String>,
     /// The versions that lead to one with a mistake, and which one that is.
     wrong: HashMap<String, String>,
+    /// The functions that call themselves with a longer type each time. Every call of one is an error, so no more
+    /// versions of it are checked once that is known.
+    endless: HashSet<String>,
 }
 
 /// What the check of a body with the limits around it says.
@@ -495,6 +507,8 @@ struct Body {
     /// The first mistake.
     found: Option<Diagnostic>,
     led_to: LimitedBody,
+    /// Its types are nested too deep to check it.
+    is_deep: bool,
 }
 
 /// A type such as `Sorted[int]` in a signature or a field.

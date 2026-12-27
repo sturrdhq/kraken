@@ -1,7 +1,7 @@
 use super::consts::Consts;
 use super::generics::{Origin, Template, TemplateOrigin, Templates, Version, type_params_of, wrong_count};
 use super::json::PrivateInJson;
-use super::library::{Calls, InVersion};
+use super::library::{Calls, InVersion, Number};
 use super::limits::{EarlyDefault, EarlyType};
 use super::own_names::{LedTo, OwnName};
 use super::traits::Traits;
