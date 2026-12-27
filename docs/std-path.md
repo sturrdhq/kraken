@@ -8,8 +8,8 @@ Joins paths and takes them apart. It only works on the text and never looks at t
 import "std/path"
 
 fn main() {
-    let safe = path.join_inside("site", "docs/../index.html") else str("refused")
-    let escape = path.join_inside("site", "../etc/passwd") else str("refused")
+    let safe = path.join_inside("site", "docs/../index.html") else "refused"
+    let escape = path.join_inside("site", "../etc/passwd") else "refused"
 
     print(safe)
     print(escape)

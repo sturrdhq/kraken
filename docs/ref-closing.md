@@ -12,8 +12,8 @@ struct Timer {
 }
 
 fn main() {
-    let a = Timer(name: str("a"))
-    let b = Timer(name: str("b"))
+    let a = Timer(name: "a")
+    let b = Timer(name: "b")
     b.close()
     print("working", a.name)
 }

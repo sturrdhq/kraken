@@ -785,3 +785,86 @@ fn main() {
     )
 }
 //> 2 2 12 21 2 1
+
+=== a_return_ends_a_loop_in_the_closure
+fn call(f: &mut fn() -> int) -> int { return f() }
+
+fn main() {
+    let mut words = [str("a"), str("b")]
+    print(
+        call(|| {
+            for w in words {
+                if w == "b" {
+                    words.clear()
+                    return 1
+                }
+            }
+            return 2
+        }),
+        words,
+    )
+}
+//> 1 []
+
+=== large_values_in_and_around_a_closure
+struct Large {
+    name: str
+    numbers: [int; 8]
+    note: str?
+}
+
+fn made(n: int) -> Large? {
+    if n % 2 == 1 { return none }
+    return Large(name: f"large {n}", numbers: [n; 8], note: n > 2 ? f"note {n}" : none)
+}
+
+fn pick(f: &fn(int) -> Large?, n: int) -> Large? { return f(n) }
+
+fn change(f: &mut fn(Large) -> Large, n: int) -> Large fails str {
+    let mut value = made(n) else { fail f"nothing for {n}" }
+    if n > 2 { value = f(value) }
+    return f(value)
+}
+
+fn main() {
+    let mut last: Large? = none
+    for n in 0..5 {
+        let outside = made(n) else Large(name: "odd", numbers: [0; 8], note: none)
+        let got = pick(
+            |k| {
+                let inside = made(k) else { return none }
+                if inside.numbers[7] > 2 { return inside }
+                return Large(
+                    name: f"{inside.name} and {outside.name}",
+                    numbers: inside.numbers,
+                    note: outside.note.copy(),
+                )
+            },
+            n,
+        )
+        let changed = change(
+            |value| {
+                let mut value = value
+                value.numbers[0] += outside.numbers[1] + 1
+                last = Large(name: value.name.copy(), numbers: value.numbers, note: none)
+                return value
+            },
+            n,
+        ) else err {
+            print(err)
+            continue
+        }
+        if let got = got { print(got.name, got.numbers[7], got.note) }
+        print(changed.name, changed.numbers[0], changed.note)
+    }
+    if let last = last { print(last.name, last.numbers) }
+}
+//> large 0 and large 0 0 none
+//> large 0 1 none
+//> nothing for 1
+//> large 2 and large 2 2 none
+//> large 2 5 none
+//> nothing for 3
+//> large 4 4 "note 4"
+//> large 4 14 "note 4"
+//> large 4 [14, 4, 4, 4, 4, 4, 4, 4]

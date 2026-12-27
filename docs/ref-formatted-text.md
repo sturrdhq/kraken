@@ -88,7 +88,7 @@ They look as they do with [`print`](ref-built-in-functions.md#print). Text and c
 struct User { name: str, age: int }
 
 fn main() {
-    let users = [User(name: str("Ada"), age: 36)]
+    let users = [User(name: "Ada", age: 36)]
     print(f"{users.len()} user: {users}")
 }
 //> 1 user: [User(name: "Ada", age: 36)]

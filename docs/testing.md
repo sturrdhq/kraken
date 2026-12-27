@@ -42,14 +42,14 @@ A test can't use `try`. Handle the error with `else`. To check that something fa
 
 ```kraken
 fn parse_port(text: &str) -> int fails str {
-    let n = text.parse_int() else { fail str("not a number") }
-    if n < 1 || n > 65535 { fail str("out of range") }
+    let n = text.parse_int() else { fail "not a number" }
+    if n < 1 || n > 65535 { fail "out of range" }
     return n
 }
 
 fn port_error(text: &str) -> str {
     let _ = parse_port(text) else err { return err }
-    return str("")
+    return ""
 }
 
 test "reads a port" {
@@ -97,7 +97,7 @@ fn ask(path: &str) -> str fails str {
     let server = try make_server()
     let mut request = try Request.new(Method.Get, path)
     let response = server.handle(&mut request)
-    let body = str.from_utf8(response.body.bytes()) else str("")
+    let body = str.from_utf8(response.body.bytes()) else ""
     return f"{response.status.code()} {body}"
 }
 

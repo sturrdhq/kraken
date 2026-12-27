@@ -61,7 +61,8 @@ impl<'a> FnChecker<'a> {
                 let inner = self.remaining_scopes[i + 1..in_loop].iter().map(|inner| inner.remaining);
                 let passed = inner.chain([&scope.remaining[..=end]]);
                 jump = passed.map(|stmts| search.jump(stmts, false)).max();
-                if jump == Some(Jump::Return) {
+                // A `return` in a closure only leaves the closure, and the loop around that goes on.
+                if jump == Some(Jump::Return) && !self.remaining_scopes[at + 1..i].iter().any(|around| around.is_closure) {
                     return true;
                 }
             }

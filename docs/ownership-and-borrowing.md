@@ -17,7 +17,7 @@ struct User { name: str, age: int }
 fn save(user: User) { print("saved", user.name) }
 
 fn main() {
-    let ada = User(name: str("Ada"), age: 36)
+    let ada = User(name: "Ada", age: 36)
     save(ada)
     print(ada.age)
 }
@@ -60,7 +60,7 @@ fn birthday(user: &mut User) { user.age += 1 }
 fn save(user: User) { print("saved", user.name) }
 
 fn main() {
-    let mut ada = User(name: str("Ada"), age: 36)
+    let mut ada = User(name: "Ada", age: 36)
     show(&ada)
     birthday(&mut ada)
     show(&ada)
@@ -94,9 +94,9 @@ Why? `first` points into the list. `push` may have to move the whole list to a l
 
 ```kraken error
 fn main() {
-    let mut names = [str("Ada")]
+    let mut names: [str] = ["Ada"]
     let first = &names[0]
-    names.push(str("Grace"))
+    names.push("Grace")
     print(first)
 }
 ```
@@ -107,8 +107,8 @@ error: cannot push into `names` while it is borrowed
   |
 3 |     let first = &names[0]
   |                 --------- borrow starts here
-4 |     names.push(str("Grace"))
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^ modified here
+4 |     names.push("Grace")
+  |     ^^^^^^^^^^^^^^^^^^^ modified here
 5 |     print(first)
   |           ----- borrow is still used here
   = help: finish using `first` before calling `names.push`
@@ -118,10 +118,10 @@ A borrow ends when it is used for the last time, and not at the end of the block
 
 ```kraken
 fn main() {
-    let mut names = [str("Ada")]
+    let mut names: [str] = ["Ada"]
     let first = &names[0]
     print(first)
-    names.push(str("Grace"))
+    names.push("Grace")
     print(names.len())
 }
 //> Ada
@@ -138,7 +138,7 @@ A list owns its items. You can't take one out and leave a hole:
 
 ```kraken error
 fn main() {
-    let names = [str("Ada"), str("Grace")]
+    let names: [str] = ["Ada", "Grace"]
     let first = names[0]
     print(first)
 }
@@ -160,7 +160,7 @@ Say what you want instead:
 | Look at it | `&names[0]` |
 | Have a copy | `names[0].copy()` |
 | Take it out of the list | `names.remove(0)`, or `names.pop()` for the last one |
-| Put something else there | `replace(&mut names[0], str("Alan"))`, which gives the old one |
+| Put something else there | `replace(&mut names[0], "Alan")`, which gives the old one |
 
 ## A borrow can't live longer than its owner
 

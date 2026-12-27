@@ -153,6 +153,57 @@ fn no_closure_stores_in_a_parameter() {
     }
 }
 
+/// Leaving a closure doesn't leave what is around it. A `return` in there was once taken for the end of the loop outside, and
+/// then the closure could change the list that the loop goes over.
+#[test]
+fn a_closure_changes_nothing_that_is_still_used_around_it() {
+    let around = [
+        ("for w in words { DO }", "words.clear()"),
+        ("for w in &words { DO }", "words.push(\"b\")"),
+        ("for i, w in words { DO }", "words = []"),
+        ("for part in text.split(\"b\") { DO }", "text = str(\"\")"),
+        ("for w in words { while n < 3 { DO } }", "words.clear()"),
+        ("for w in words {\n        for _ in 0..2 { DO }\n    }", "words.clear()"),
+        ("for w in words {\n        if n > 0 { DO }\n    }", "words.clear()"),
+        ("for w in words {\n        when n {\n            1 { DO }\n            _ {}\n        }\n    }", "words.clear()"),
+        ("for w in words {\n        DO\n        continue\n    }", "words.clear()"),
+        ("if let word = &maybe {\n        DO\n        print(word)\n    }", "maybe = none"),
+        ("when &shape {\n        Named(name) {\n            DO\n            print(name)\n        }\n        Dot {}\n    }", "shape = Shape.Dot"),
+        ("let first = &words[0]\n    while n < 3 {\n        DO\n        print(first)\n    }", "words.clear()"),
+        ("let mut last: &str = \"\"\n    while n < 3 {\n        print(last)\n        last = &words[0]\n        DO\n    }", "words.clear()"),
+        ("for w in words { call(|| { DO }) }", "words.clear()"),
+    ];
+    let leave = [
+        "call(|| { CHANGE })",
+        "call(|| {\n CHANGE\n return\n })",
+        "call(|| {\n if n > 0 {\n CHANGE\n return\n }\n print(n)\n })",
+        "call(|| {\n if n > 5 { return }\n CHANGE\n })",
+        "call(|| {\n for _ in 0..2 {\n CHANGE\n return\n }\n })",
+        "call(|| {\n for _ in 0..2 {\n CHANGE\n break\n }\n })",
+        "call(|| {\n CHANGE\n let m = none_yet() else { return }\n print(m)\n })",
+        "can_fail(|| {\n CHANGE\n fail \"x\"\n })",
+        "can_fail(|| {\n CHANGE\n try check()\n return\n })",
+        "can_fail(|| {\n CHANGE\n if n > 0 { fail \"x\" }\n try check()\n })",
+    ];
+    for (outside, change) in around {
+        for form in leave {
+            let body = outside.replace("DO", &form.replace("CHANGE", change));
+            let src = format!(
+                "enum Shape {{ Named(name: str), Dot }}\n\n\
+                 fn call(f: &mut fn()) {{ f() }}\n\n\
+                 fn can_fail(f: &mut fn() fails str) {{ f() else {{ return }} }}\n\n\
+                 fn check() fails str {{ return }}\n\n\
+                 fn none_yet() -> int? {{ return none }}\n\n\
+                 fn main() {{\n    let mut words = [str(\"a\"), str(\"b\")]\n    let mut text = str(\"abc\")\n    \
+                 let mut maybe: str? = str(\"c\")\n    let mut shape = Shape.Named(str(\"d\"))\n    let n = 1\n    \
+                 {body}\n    print(words, text, maybe, n)\n    shape = Shape.Dot\n}}\n"
+            );
+            let errs = refused(&src);
+            assert!(errs.iter().all(|e| e.code == Some("borrow-conflict")), "{body}: {errs:?}");
+        }
+    }
+}
+
 #[test]
 fn functions_used_as_values_are_checked() {
     let all = programs(include_str!("../../tests/programs/functions_refused.txt"));
