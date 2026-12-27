@@ -10,6 +10,15 @@ What comes with the next version. Each branch adds its line here, and the headin
 
 - Programs with 60 and more functions can run faster: a loop over a `Deque` takes a third of the time there, the same as in a small program. A second build of a large program after a small change takes much less time.
 
+## 0.2.3
+
+- A text in quotes works wherever a `str` is needed: `User(name: "Ada")`, `names.push("Bo")`, `return "none"`. `str("Ada")` still works.
+- `when` works with a `str?`, a `&int`, a `bool?` and other optionals and pointers of texts, numbers, chars and bools.
+
+### Repaired
+
+- One more kind of wrong program with pointers in a struct is refused now.
+
 ## 0.2.2
 
 ### New

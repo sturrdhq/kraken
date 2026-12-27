@@ -380,3 +380,40 @@ fn main() {
     }
 }
 //> cannot reassign `text` while it is borrowed
+=== another type than the optional
+fn main() {
+    let s: str? = str("a")
+    when s {
+        1 { print("one") }
+        _ {}
+    }
+}
+//> pattern type `i64` does not match `when` scrutinee `str?`
+=== a text and none are not every text
+fn main() {
+    let s: str? = str("a")
+    when s {
+        "a" { print("a") }
+        none { print("none") }
+    }
+}
+//> `when` on `str?` is not exhaustive
+=== none is missing for a bool?
+fn main() {
+    let o: bool? = true
+    when o {
+        true { print("yes") }
+        false { print("no") }
+    }
+}
+//> `when` on `bool?` is not exhaustive
+=== a change through the variable in a pointer
+fn main() {
+    let mut s: str? = str("a")
+    let p = &mut s
+    when &s {
+        "a" { *p = none }
+        _ {}
+    }
+}
+//> cannot borrow `s` while it is mutably borrowed

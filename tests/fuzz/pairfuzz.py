@@ -4,6 +4,8 @@ r"""Random programs that pass around structs with two `&mut`, in Kraken and in R
 
 A Pair leads into one Store, or into two. It goes into lists, maps, optionals, Deques, enums and other structs, functions take it out
 again, and what `data` leads to is stored in `views`. After that the program changes some of the data and reads the views.
+On the way, functions move it from one place to another: directly, through other functions, function values, methods and traits, in loops,
+or with its whole list.
 
 In Kraken the parts are functions. In Rust each function stands where it is called, so rustc sees the whole way of every pointer, and no
 lifetimes have to be written. What rustc refuses there is really wrong, or very close to it. So:
@@ -41,6 +43,7 @@ STORES = {
     'struct': (('Keep', 'Keep'), ('Keep(p: none, n: 1)', 'Keep { p: None, n: 1 }'), ('{c}.p = {p}', '{c}.p = Some({p})'), ('{c}.p.take()',) * 2),
     'lists': (('[[Pair]]', 'Vec<Vec<Pair>>'), ('[]', 'vec![]'), ('{c}.push([{p}])', '{c}.push(vec![{p}])'), ('last({m})',) * 2),
     'enums': (('[Slot]', 'Vec<Slot>'), ('[]', 'vec![]'), ('{c}.push(Slot.Full({p}))', '{c}.push(Slot::Full({p}))'), ('open({m})',) * 2),
+    'bag': (('Bag', 'Bag'), ('Bag(l: [])', 'Bag { l: vec![] }'), ('{c}.l.push({p})',) * 2, ('{c}.out()',) * 2),
 }
 
 
@@ -57,8 +60,6 @@ def take_from(kind, name, is_pointer):
     return kraken.format(c=name, m=name if is_pointer else f'&mut {name}'), rust.format(c=name, m=f'&mut *{name}' if is_pointer else f'&mut {name}')
 
 
-
-
 class Program:
     """One program in both languages. Every name is new, so that the body of a function can stand at its call in Rust."""
 
@@ -68,7 +69,7 @@ class Program:
         self.filled, self.taken, self.loops = set(), {}, 0   # where a Pair is
         self.wild = r.choice([0, .1, .3])
         self.leaf, self.views = LEAVES[leaf], VIEWS[views]
-        self.functions, self.out = [], []
+        self.functions, self.out, self.heads = [], [], {}
         known = []
         if r.random() < .7: self.route(known); return
         for _ in range(r.choice([1, 1, 2])): self.declare(known, 'S')
@@ -159,8 +160,48 @@ class Program:
         for n, t, keeps in params:
             others = [m for m, _, _ in params if m != n]
             texts.append(f'{n}: {t}' + (f' from {", ".join(others)}' if keeps and others and self.r.random() < .8 else ''))
+        self.heads[name] = (texts, [n for n, _, _ in params], result, generic)
         self.functions.append([f'fn {name}{generic}({", ".join(texts)}){" -> " + result if result else ""} {{', *('    ' + l for l in body), *([f'    return {gives}'] if gives else []), '}'])
         return name
+
+    def way_to(self, name, types=''):
+        """What a call of this function says: the function itself, another one that calls it, or a variable that holds it. In Rust its body stands
+        at the call, whatever is between."""
+        r = self.r; texts, names, result, generic = self.heads[name]
+        while r.random() < .3:
+            outer = f'part_{self.number}_{len(self.functions)}'; self.heads[outer] = self.heads[name]
+            lines = [f'let v = {name}{types}', f'{"return " if result else ""}v({", ".join(names)})'] if r.random() < .3 and (types or not generic) and not generic else [f'{"return " if result else ""}{name}({", ".join(names)})']
+            self.functions.append([f'fn {outer}{generic}({", ".join(texts)}){" -> " + result if result else ""} {{', *('    ' + l for l in lines), '}']); name = outer
+        if r.random() < .25: v = self.name('f'); self.add(f'let {v} = {name}{types}', ''); return v
+        return name
+
+    def move_on(self, place, new_place, pointer):
+        """The Pair goes from one place to another one, in one of many ways. Returns the new place."""
+        r = self.r; c, kind = place; a, b, x = self.name('q'), self.name('q'), self.name('x'); ways = ['function'] * 4 + ['in a loop', 'called in a loop']
+        if kind == 'list': ways += ['any type'] * 2 + ['whole', 'whole by function', 'all of it']
+        if kind in ('struct', 'bag'): ways += ['method'] * 2 + ['trait'] * 2 + ['trait, any type'] * 2
+        way = r.choice(ways); there = take_from(kind, a, True); t = STORES[kind][0][0]
+        if way in ('whole', 'whole by function'):
+            n = self.name('c')
+            if way == 'whole': self.add(f'let mut {n} = {c}', f'let mut {n} = {c};')
+            else: f = self.way_to(self.function([(a, t, False)], [], t, a)); self.add(f'let mut {n} = {f}({c})', f'let mut {n} = {{ let {a} = {c}; {a} }};')
+            return n, kind
+        to = new_place('list' if way in ('any type', 'all of it', 'method', 'trait', 'trait, any type') else None); put = STORES[to[1]][2]; tt = STORES[to[1]][0][0]
+        k, u = put[0].format(c=b, d='*' + b, p=x), put[1].format(c=b, d='*' + b, p=x) + ';'
+        if way in ('method', 'trait', 'trait, any type'):
+            call = {'method': f'{c}.give(&mut {to[0]})', 'trait': f'{c}.pass(&mut {to[0]})', 'trait, any type': f'{r.choice(["unload", "passes"])}(&mut {c}, &mut {to[0]})'}[way]
+            self.add(call, f'if let Some({x}) = {c}.out() {{ {to[0]}.push({x}); }}'); return to
+        if way == 'any type': params = [(a, '&mut [T]', False), (b, '&mut [T]', True)]
+        elif way == 'all of it': params = [(a, t, False), (b, pointer(tt), True)]
+        else: params = [(a, pointer(t), False), (b, pointer(tt), True)]
+        lines, rust = [f'if let {x} = {there[0]} {{ {k} }}'], f'if let Some({x}) = {there[1]} {{ {u} }}'
+        if way == 'all of it': lines, rust = [f'let mut {x}l = {a}', f'while true {{', f'    let {x} = {x}l.pop() else {{ return }}', f'    {k}', '}'], f'let mut {x}l = {a}; while let Some({x}) = {x}l.pop() {{ {u} }}'
+        if way == 'in a loop': lines, rust = ['for _ in 0..2 {', '    ' + lines[0], '}'], f'for _ in 0..2 {{ {rust} }}'
+        name = self.function(params, lines, '', None, '[T]' if way == 'any type' else ''); f = self.way_to(name, '[Pair]' if way == 'any type' else '')
+        amp = '' if way == 'all of it' else '&mut '; kraken, rust = f'{f}({amp}{c}, &mut {to[0]})', f'{{ let {a} = {amp}{c}; let {b} = &mut {to[0]}; {rust} }}'
+        if way == 'called in a loop': self.add('for _ in 0..2 {', 'for _ in 0..2 {'); self.add(kraken, rust); self.add('}', '}')
+        else: self.add(kraken, rust)
+        return to
 
     def route(self, known):
         """Follows one Pair: from where it is made, through places and functions, to where its data is stored in its views."""
@@ -169,7 +210,7 @@ class Program:
         if r.random() < .8: self.add('if k > 0 {', 'if k > 0 {'); blocks += 1
         pointer = lambda t: f'&mut ({t})' if t.endswith('?') else f'&mut {t}'
         kinds = [k for k in STORES]
-        def new_place(): kind = r.choice(kinds); self.declare_as(kind, name := self.name('c')); return name, kind
+        def new_place(kind=None): kind = kind or r.choice(kinds); self.declare_as(kind, name := self.name('c')); return name, kind
         def put(place, p): kind = place[1]; t = STORES[kind][2]; return lambda c, d: (t[0].format(c=c, d=d, p=p), t[1].format(c=c, d=d, p=p) + ';')
         p = self.name('p')
         if r.random() < .7:
@@ -177,33 +218,37 @@ class Program:
             q, o = self.name('q'), self.name('q'); two = not data.startswith(s); od = o + '.data' if two and other[0] == 's' else o if two else q + '.data'
             params = [(q, '&mut Store', False)] + ([(o, '&mut Store' if other[0] == 's' else pointer(self.leaf[0][0]), False)] if two else [])
             f = self.function(params, [], 'Pair', f'Pair(views: &mut {q}.views, data: {"&mut " * (od != o)}{od})'); more = (f', &mut {other}', f' let {o} = &mut {other};') if two else ('', '')
+            f = self.way_to(f)
             self.add(f'let mut {p} = {f}(&mut {s}{more[0]})', f'let mut {p} = {{ let {q} = &mut {s};{more[1]} Pair {{ views: &mut {q}.views, data: &mut {"*" * (od == o)}{od} }} }};')
         else: self.add(f'let mut {p} = Pair(views: &mut {views}, data: &mut {data})', f'let mut {p} = Pair {{ views: &mut {views}, data: &mut {data} }};')
         place = None
-        for _ in range(r.choice([0, 1, 1, 1, 2, 3, 4])):
+        # Often the way is short: into a place, on to one or two others, and out of it again for the last function. The random steps rarely do that.
+        plan = ['in', *['moved on'] * r.choice([1, 1, 2])] if r.random() < .4 else [None] * r.choice([0, 1, 1, 2, 2, 3, 4, 5]); short = plan[:1] == ['in']
+        for step in plan:
             if not place:
-                to = r.choice(['in', 'in', 'in', 'through'])
+                to = step or r.choice(['in', 'in', 'in', 'through'])
                 if to == 'in':
                     place = new_place(); c, kind = place; t = STORES[kind][0][0]
-                    if r.random() < .7: self.add(*put(place, p)(c, c))
+                    if short or r.random() < .7: self.add(*put(place, p)(c, c))
                     else:
-                        a, b = self.name('q'), self.name('q'); k, u = put(place, b)(a, '*' + a); f = self.function([(a, pointer(t), True), (b, 'Pair', False)], [k])
+                        a, b = self.name('q'), self.name('q'); k, u = put(place, b)(a, '*' + a); f = self.way_to(self.function([(a, pointer(t), True), (b, 'Pair', False)], [k]))
                         self.add(f'{f}(&mut {c}, {p})', f'{{ let {a} = &mut {c}; let {b} = {p}; {u} }}')
                 else:
-                    a, x = self.name('q'), self.name('p'); f = self.function([(a, 'T' if (g := r.random() < .4) else 'Pair', False)], [], 'T' if g else 'Pair', a, '[T]' if g else '')
+                    a, x = self.name('q'), self.name('p'); f = self.function([(a, 'T' if (g := r.random() < .4) else 'Pair', False)], [], 'T' if g else 'Pair', a, '[T]' if g else ''); f = self.way_to(f, '[Pair]' if g else '')
                     self.add(f'let mut {x} = {f}({p})', f'let mut {x} = {{ let {a} = {p}; {a} }};'); p = x
             else:
-                c, kind = place; t = STORES[kind][0][0]; how = r.choice(['here', 'function', 'function', 'moved on', 'moved on']); x, a = self.name('x'), self.name('q')
+                c, kind = place; t = STORES[kind][0][0]; how = step or r.choice(['here', 'here', 'function', 'moved on', 'moved on', 'moved on']); x, a = self.name('x'), self.name('q')
                 here, there = take_from(kind, c, False), take_from(kind, a, True)
-                if how == 'moved on':
-                    to = new_place(); b = self.name('q'); k, u = put(to, x)(b, '*' + b); params = [(a, pointer(t), False), (b, pointer(STORES[to[1]][0][0]), True)]
-                    f = self.function(params, [f'if let {x} = {there[0]} {{ {k} }}'])
-                    self.add(f'{f}(&mut {c}, &mut {to[0]})', f'{{ let {a} = &mut {c}; let {b} = &mut {to[0]}; if let Some({x}) = {there[1]} {{ {u} }} }}'); place = to; continue
+                if how == 'moved on': place = self.move_on(place, new_place, pointer); continue
                 got = here
                 if how == 'function':
-                    g = kind == 'list' and r.random() < .4; f = self.function([(a, '&mut [T]' if g else pointer(t), False)], [], 'T?' if g else 'Pair?', there[0], '[T]' if g else '')
+                    g = kind == 'list' and r.random() < .4; f = self.function([(a, '&mut [T]' if g else pointer(t), False)], [], 'T?' if g else 'Pair?', there[0], '[T]' if g else ''); f = self.way_to(f, '[Pair]' if g else '')
                     got = (f'{f}(&mut {c})', f'{{ let {a} = &mut {c}; {there[1]} }}')
                 p = self.name('p'); self.add(f'if let {x} = {got[0]} {{', f'if let Some({x}) = {got[1]} {{'); self.add(f'let mut {p} = {x}', f'let mut {p} = {x};'); blocks += 1; place = None
+        if place and (short or r.random() < .4):
+            # Taken out here, so that a function can get the Pair itself.
+            x = self.name('x'); got = take_from(place[1], place[0], False); p = self.name('p'); blocks += 1; place = None
+            self.add(f'if let {x} = {got[0]} {{', f'if let Some({x}) = {got[1]} {{'); self.add(f'let mut {p} = {x}', f'let mut {p} = {x};')
         self.last_store(p, place, pointer)
         for _ in range(blocks): self.add('}', '}')
         changed = data if not safe or r.random() < .2 else s + '.data'   # in a safe one, nothing points at what changes
@@ -218,8 +263,14 @@ class Program:
             outer, self.out = self.out, []
             self.put_view((p + '.views', True), (self.turned(f'{p}.data'), f'&*{p}.data')); line = self.out[0]; self.out = outer; return line
         if place:
-            c, kind = place; t = STORES[kind][0][0]; how = r.choice(['in a function', 'in a function', 'here', 'in its place'] if kind == 'list' else ['in a function', 'in a function', 'here'])
+            c, kind = place; t = STORES[kind][0][0]; how = r.choice(['in a function', 'in a function', 'in a method', 'here', 'in its place'] if kind == 'list' else ['in a function', 'in a function', 'here'])
             if how == 'in its place': k, u = store(q); self.add(f'let {q} = &mut {c}[0]', f'let {q} = &mut {c}[0];'); self.add(k, u); return
+            if how == 'in a method':
+                k, u = store(x); own = f'Own_{self.number}_{len(self.functions)}'; b = self.name('b'); body = [f'let mut {x} = self.l.pop() else {{ return }}', k]; is_trait = r.random() < .5
+                method = ['    fn keep(&mut self) {', *('        ' + l for l in body), '    }']
+                self.functions.append([f'struct {own} {{', '    l: [Pair]', *(method if not is_trait else []), '}'] + ([f'impl Keeper for {own} {{', *method, '}'] if is_trait else []))
+                call = r.choice([f'{b}.keep()', f'keeps(&mut {b})']) if is_trait else f'{b}.keep()'
+                self.add(f'let mut {b} = {own}(l: {c})', f'let mut {b} = {c};'); self.add(call, f'if let Some(mut {x}) = {b}.pop() {{ {u} }}'); return
             a = q if how == 'in a function' else c; y = self.name('p'); k, u = store(y); take = take_from(kind, a, a == q)
             kraken = [f'if let {x} = {take[0]} {{', f'    let mut {y} = {x}', f'    {k}', '}']; rust = f'if let Some({x}) = {take[1]} {{ let mut {y} = {x}; {u} }}'
             if kind in INLINE and r.random() < .7:
@@ -229,10 +280,10 @@ class Program:
             if how == 'here':
                 for l in kraken[:-1]: self.add(l.strip(), '')
                 self.add('}', rust); return
-            f = self.function([(q, pointer(t), False)], kraken); self.add(f'{f}(&mut {c})', f'{{ let {q} = &mut {c}; {rust} }}'); return
-        how = r.choice(['here', 'moves in', 'pointer'])
+            f = self.way_to(self.function([(q, pointer(t), False)], kraken)); self.add(f'{f}(&mut {c})', f'{{ let {q} = &mut {c}; {rust} }}'); return
+        how = r.choice(['here', 'moves in', 'moves in', 'moves in', 'pointer'])
         if how == 'here': self.add(*store(p)); return
-        k, u = store(q); f = self.function([(q, 'Pair' if how == 'moves in' else '&mut Pair', False)], [k])
+        k, u = store(q); f = self.way_to(self.function([(q, 'Pair' if how == 'moves in' else '&mut Pair', False)], [k]))
         self.add(f'{f}({p})' if how == 'moves in' else f'{f}(&mut {p})', f'{{ let {q} = {"" if how == "moves in" else "&mut "}{p}; {u} }}')
 
     def part(self, known, count):
@@ -370,7 +421,33 @@ def header(leaf, views):
 struct Hold {{ w: ({kw})? }}
 struct Store {{ views: {kv}, data: {kl} }}
 struct Pair {{ views: &mut {"(" + kv + ")" if kv.endswith("?") else kv}, data: &mut {kl} }}
-struct Keep {{ p: Pair?, n: int }}
+trait Place {{
+    fn out(&mut self) -> Pair?
+    fn pass(&mut self, r: &mut [Pair] from self)
+}}
+trait Keeper {{
+    fn keep(&mut self)
+}}
+struct Keep {{
+    p: Pair?
+    n: int
+    fn give(&mut self, r: &mut [Pair] from self) {{ if let x = self.p.take() {{ r.push(x) }} }}
+}}
+struct Bag {{
+    l: [Pair]
+    fn give(&mut self, r: &mut [Pair] from self) {{ if let x = self.l.pop() {{ r.push(x) }} }}
+}}
+impl Place for Keep {{
+    fn out(&mut self) -> Pair? {{ return self.p.take() }}
+    fn pass(&mut self, r: &mut [Pair] from self) {{ if let x = self.p.take() {{ r.push(x) }} }}
+}}
+impl Place for Bag {{
+    fn out(&mut self) -> Pair? {{ return self.l.pop() }}
+    fn pass(&mut self, r: &mut [Pair] from self) {{ if let x = self.l.pop() {{ r.push(x) }} }}
+}}
+fn unload[A: Place](a: &mut A, r: &mut [Pair] from a) {{ if let x = a.out() {{ r.push(x) }} }}
+fn passes[A: Place](a: &mut A, r: &mut [Pair] from a) {{ a.pass(r) }}
+fn keeps[A: Keeper](a: &mut A) {{ a.keep() }}
 enum Slot {{
     Full(p: Pair)
     Empty
@@ -394,6 +471,9 @@ struct Hold<'v> {{ w: Option<{rw}> }}
 struct Store<'v> {{ views: {rv}, data: {rl} }}
 struct Pair<'p, 'd, 'v> {{ views: &'p mut {rv}, data: &'d mut {rl} }}
 struct Keep<'p, 'd, 'v> {{ p: Option<Pair<'p, 'd, 'v>>, n: i64 }}
+struct Bag<'p, 'd, 'v> {{ l: Vec<Pair<'p, 'd, 'v>> }}
+impl<'p, 'd, 'v> Keep<'p, 'd, 'v> {{ fn out(&mut self) -> Option<Pair<'p, 'd, 'v>> {{ self.p.take() }} }}
+impl<'p, 'd, 'v> Bag<'p, 'd, 'v> {{ fn out(&mut self) -> Option<Pair<'p, 'd, 'v>> {{ self.l.pop() }} }}
 enum Slot<'p, 'd, 'v> {{ Full(Pair<'p, 'd, 'v>), Empty }}
 fn last<'p, 'd, 'v>(c: &mut Vec<Vec<Pair<'p, 'd, 'v>>>) -> Option<Pair<'p, 'd, 'v>> {{ c.pop()?.pop() }}
 fn open<'p, 'd, 'v>(c: &mut Vec<Slot<'p, 'd, 'v>>) -> Option<Pair<'p, 'd, 'v>> {{ match c.pop()? {{ Slot::Full(p) => Some(p), Slot::Empty => None }} }}
